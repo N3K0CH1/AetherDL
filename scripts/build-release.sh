@@ -59,7 +59,7 @@ done
 uninstall_app() {
   rm -rf "$APP_DIR"
   rm -f "$BIN_DIR/aether-dl"
-  rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg"
+  rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg" "$ICON_ROOT"/*/apps/${APP_ID}.png
   rm -f "$DESKTOP_DIR/${APP_ID}.desktop" "$DESKTOP_DIR/aether-dl.desktop"
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
   echo "AetherDL uninstalled. Your downloads and database in $APP_HOME/aether.db were preserved."
@@ -135,6 +135,12 @@ fi
 ln -sf "$APP_DIR/run.sh" "$BIN_DIR/aether-dl"
 cp "$APP_DIR/assets/aether-dl.svg" "$ICON_DIR/${APP_ID}.svg"
 cp "$APP_DIR/assets/aether-dl.svg" "$ICON_DIR/aether-dl.svg"
+SRCASSETS="$APP_DIR/assets"
+for s in 16 32 48 64 96 128 256 512; do
+  mkdir -p "$ICON_ROOT/${s}x${s}/apps"
+  cp "$SRCASSETS/icons/${s}.png" "$ICON_ROOT/${s}x${s}/apps/${APP_ID}.png"
+done
+rm -f "$ICON_ROOT/icon-theme.cache"
 rm -f "$DESKTOP_DIR/aether-dl.desktop"
 
 cat > "$DESKTOP_DIR/${APP_ID}.desktop" <<DESKTOP_EOF
@@ -157,7 +163,7 @@ cat > "$APP_HOME/uninstall.sh" <<UNINSTALL_EOF
 set -euo pipefail
 rm -rf "$APP_DIR"
 rm -f "$BIN_DIR/aether-dl"
-rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg"
+rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg" "$ICON_ROOT"/*/apps/${APP_ID}.png
 rm -f "$DESKTOP_DIR/${APP_ID}.desktop" "$DESKTOP_DIR/aether-dl.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 echo "AetherDL removed cleanly."
@@ -168,8 +174,8 @@ if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate "$DESKTOP_DIR/${APP_ID}.desktop"
 fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
-command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
-command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
+
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
 
 echo ""
 echo "AetherDL Version 1.0.0 installed successfully!"

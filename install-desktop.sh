@@ -11,6 +11,12 @@ mkdir -p "$ICON_DIR" "$APP_DIR"
 
 cp "$SCRIPT_DIR/assets/aether-dl.svg" "$ICON_DIR/${APP_ID}.svg"
 cp "$SCRIPT_DIR/assets/aether-dl.svg" "$ICON_DIR/aether-dl.svg"
+SRCASSETS="$SCRIPT_DIR/assets"
+for s in 16 32 48 64 96 128 256 512; do
+  mkdir -p "$ICON_ROOT/${s}x${s}/apps"
+  cp "$SRCASSETS/icons/${s}.png" "$ICON_ROOT/${s}x${s}/apps/${APP_ID}.png"
+done
+rm -f "$ICON_ROOT/icon-theme.cache"
 
 # Remove legacy duplicate desktop entry if present
 rm -f "$APP_DIR/aether-dl.desktop"
@@ -32,7 +38,6 @@ EOF
 chmod +x "$SCRIPT_DIR/run.sh" "$APP_DIR/${APP_ID}.desktop"
 command -v desktop-file-validate >/dev/null 2>&1 && desktop-file-validate "$APP_DIR/${APP_ID}.desktop" || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
-command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
-command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
 
 echo "Installed AetherDL desktop entry to $APP_DIR/${APP_ID}.desktop"
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true

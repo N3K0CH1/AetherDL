@@ -105,12 +105,21 @@ class AetherWindow(Gtk.ApplicationWindow):
         css.load_from_string(
             """
             window.aether-frameless,
+            window.aether-frameless.background,
+            window.aether-frameless.csd,
+            window.aether-frameless.solid-csd,
             window.aether-frameless > contents {
                 background-color: transparent;
+                background-image: none;
+                border: none;
                 border-radius: 20px;
                 box-shadow: none;
+                outline: none;
+                margin: 0;
             }
             window.aether-frameless.maximized,
+            window.aether-frameless.fullscreen,
+            window.aether-frameless.tiled,
             window.aether-frameless.maximized > contents {
                 border-radius: 0px;
             }
@@ -335,6 +344,7 @@ class AetherWindow(Gtk.ApplicationWindow):
         def _show() -> bool:
             try:
                 n = Notify.Notification.new(title, body, APP_ID)
+                n.set_hint("desktop-entry", GLib.Variant.new_string(APP_ID))
                 n.show()
             except Exception:
                 pass

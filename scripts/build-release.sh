@@ -152,7 +152,9 @@ Comment=Universal Linux Download Manager
 Exec=$APP_DIR/run.sh %U
 Icon=$APP_ID
 Terminal=false
-Categories=Network;FileTransfer;
+Categories=Network;FileTransfer;GTK;
+Keywords=download;downloader;yt-dlp;youtube;torrent;jdownloader;
+X-GNOME-UsesNotifications=true
 StartupNotify=true
 StartupWMClass=$APP_ID
 DESKTOP_EOF

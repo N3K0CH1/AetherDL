@@ -46,6 +46,10 @@ cd AetherDL-1.0.0-linux
 ./scripts/build-release.sh
 ```
 
+## Desktop Environments
+
+Built on plain GTK4 + WebKitGTK 6.0, so it runs on **GNOME**, **KDE Plasma**, and other Wayland/X11 desktops. The window is frameless with its own minimize/maximize/close buttons, native edge resizing and drag-to-move, and the app icon is matched via the `dev.n3k0ch1.AetherDL` app id. On GNOME, the Fedora/Ubuntu/Arch dependency commands in the installer apply as-is.
+
 ## Running from Source
 
 ```bash

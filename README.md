@@ -2,7 +2,7 @@
 
 **Version 1.0.0** • Developer: **N3K0CH1**
 
-A modern Linux desktop download manager inspired by JDownloader, featuring an **iOS 27 Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
+A modern Linux desktop download manager inspired by JDownloader, featuring an **Liquid Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
 
 ## Highlights
 
@@ -18,7 +18,7 @@ A modern Linux desktop download manager inspired by JDownloader, featuring an **
 - **Integrity & Access**: SHA-256 verifier in the Transfer Inspector; optional browser cookies for age-gated media.
 - **Built-in Updater** (Tools → Package & Engine Updater): shows installed vs. latest version of yt-dlp, httpx, beautifulsoup4, lxml with one-click update.
 - **Auto-Extract Archives**: Automatically unpacks `.zip`, `.tar.gz`, `.tar.xz`, `.7z`, and `.rar` files.
-- **iOS 27 Liquid Glass UI**: Frosted translucent glass surfaces, interactive specular light sheen, category-colored breathing glows, live speed sparkline, disk telemetry footer, and Dark/Light themes.
+- **Liquid Glass UI**: Frosted translucent glass surfaces, interactive specular light sheen, category-colored breathing glows, live speed sparkline, disk telemetry footer, and Dark/Light themes.
 
 ## Installing on Any Linux Distro (Shareable Release)
 

@@ -1,5 +1,5 @@
 /* ============================================================================
-   AetherDL — iOS 27 Liquid Glass + Dynamic Glow Design System
+   AetherDL — Liquid Glass + Dynamic Glow Design System
    Supports Dark Obsidian & Light Pearl themes
    ============================================================================ */
 
@@ -224,7 +224,7 @@ html[data-downloading="true"] .aurora-orb {
   100% { transform: translate3d(60px, -65px, 0) scale(1.1); }
 }
 
-/* ---------------- iOS 27 LIQUID GLASS PRIMITIVES ---------------- */
+/* ---------------- LIQUID GLASS PRIMITIVES ---------------- */
 .glass-surface {
   background: var(--refraction-fill), var(--glass-bg);
   backdrop-filter: blur(30px) saturate(195%);

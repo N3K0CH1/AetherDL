@@ -1,0 +1,1220 @@
+"""Multi-chunk HTTP/HTTPS, FTP/FTPS, Data-URI, and yt-dlp download engine."""
+
+from __future__ import annotations
+
+import base64
+import ftplib
+import hashlib
+import os
+import shutil
+import subprocess
+import tarfile
+import threading
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import unquote, urlparse
+
+import httpx
+
+from .database import Database
+from .link_analyzer import (
+    USER_AGENT,
+    normalize_share_url,
+    origin_referer,
+    parse_content_disposition,
+    sanitize_filename,
+)
+from .models import AppSettings, DownloadItem
+
+try:
+    import yt_dlp
+except ImportError:  # pragma: no cover
+    yt_dlp = None  # type: ignore[assignment]
+
+
+ARCHIVE_SUFFIXES = (".zip", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".7z", ".rar")
+CHUNK_THRESHOLD_BYTES = 1024 * 1024  # 1 MiB
+MAX_CHUNK_RETRIES = 3
+
+
+class _DownloadPaused(Exception):
+    """Internal control-flow signal when a user pauses an active download."""
+
+
+class _DownloadCancelled(Exception):
+    """Internal control-flow signal when a user removes an active download."""
+
+
+class TokenBucketLimiter:
+    """Thread-safe shared bandwidth limiter across all active workers."""
+
+    def __init__(self, kbps: int = 0) -> None:
+        self._lock = threading.Lock()
+        self._rate_bps = max(0, kbps) * 1024
+        self._tokens = float(self._rate_bps)
+        self._last = time.monotonic()
+
+    def set_limit_kbps(self, kbps: int) -> None:
+        with self._lock:
+            self._rate_bps = max(0, int(kbps)) * 1024
+            self._tokens = float(self._rate_bps)
+            self._last = time.monotonic()
+
+    def consume(self, num_bytes: int, stop_check: Callable[[], bool]) -> None:
+        if num_bytes <= 0:
+            return
+        while True:
+            with self._lock:
+                if self._rate_bps <= 0:
+                    return
+                now = time.monotonic()
+                elapsed = max(0.0, now - self._last)
+                self._last = now
+                self._tokens = min(float(self._rate_bps), self._tokens + elapsed * self._rate_bps)
+                if self._tokens >= num_bytes:
+                    self._tokens -= num_bytes
+                    return
+                needed = (num_bytes - self._tokens) / self._rate_bps
+            if stop_check():
+                return
+            time.sleep(min(0.15, max(0.01, needed)))
+
+
+def _unique_target_path(save_dir: Path, filename: str) -> Path:
+    """Return a non-colliding file path in save_dir."""
+    save_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = sanitize_filename(filename, "download")
+    candidate = save_dir / safe_name
+    if not candidate.exists() and not Path(f"{candidate}.aetherpart").exists():
+        return candidate
+
+    lower = safe_name.lower()
+    stem = safe_name
+    suffix = ""
+    for multi_ext in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
+        if lower.endswith(multi_ext):
+            stem = safe_name[: -len(multi_ext)]
+            suffix = safe_name[-len(multi_ext) :]
+            break
+    else:
+        p = Path(safe_name)
+        stem = p.stem
+        suffix = p.suffix
+
+    counter = 1
+    while True:
+        alt = save_dir / f"{stem} ({counter}){suffix}"
+        if not alt.exists() and not Path(f"{alt}.aetherpart").exists():
+            return alt
+        counter += 1
+
+
+def _archive_stem(path: Path) -> str:
+    lower = path.name.lower()
+    for multi_ext in (".tar.gz", ".tar.xz", ".tar.bz2"):
+        if lower.endswith(multi_ext):
+            return path.name[: -len(multi_ext)]
+    return path.stem
+
+
+def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        for member in zf.infolist():
+            target = (dest_dir / member.filename).resolve()
+            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+                raise ValueError(f"Unsafe zip path: {member.filename}")
+        zf.extractall(dest_dir)
+
+
+def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(archive_path, "r:*") as tf:
+        for member in tf.getmembers():
+            target = (dest_dir / member.name).resolve()
+            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+                raise ValueError(f"Unsafe tar path: {member.name}")
+        tf.extractall(dest_dir)
+
+
+def extract_archive(archive_path: Path) -> Path | None:
+    """Auto-extract supported archives into a sibling subfolder."""
+    lower = archive_path.name.lower()
+    if not lower.endswith(ARCHIVE_SUFFIXES):
+        return None
+    dest_dir = archive_path.parent / _archive_stem(archive_path)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    if lower.endswith(".zip"):
+        try:
+            _safe_extract_zip(archive_path, dest_dir)
+            return dest_dir
+        except Exception:
+            if shutil.which("unzip"):
+                subprocess.run(
+                    ["unzip", "-o", str(archive_path), "-d", str(dest_dir)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                return dest_dir
+            raise
+
+    if lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2")):
+        _safe_extract_tar(archive_path, dest_dir)
+        return dest_dir
+
+    if lower.endswith(".7z") and shutil.which("7z"):
+        subprocess.run(
+            ["7z", "x", "-y", f"-o{dest_dir}", str(archive_path)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        return dest_dir
+
+    if lower.endswith(".rar"):
+        if shutil.which("unrar"):
+            subprocess.run(
+                ["unrar", "x", "-o+", str(archive_path), str(dest_dir) + os.sep],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            return dest_dir
+        if shutil.which("7z"):
+            subprocess.run(
+                ["7z", "x", "-y", f"-o{dest_dir}", str(archive_path)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            return dest_dir
+
+    return None
+
+
+def compute_file_sha256(file_path: Path) -> str:
+    """Compute SHA-256 hex digest of a file in 1 MiB streaming blocks."""
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as fp:
+        while True:
+            block = fp.read(1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class DownloadManager:
+    """Schedules and executes concurrent HTTP, FTP, Data-URI, and yt-dlp downloads."""
+
+    def __init__(
+        self,
+        db: Database,
+        settings: AppSettings,
+        on_update: Callable[[dict[str, Any]], None] | None = None,
+        on_notify: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.db = db
+        self.settings = settings
+        self._on_update = on_update
+        self._on_notify = on_notify
+
+        self._lock = threading.RLock()
+        self._items: dict[str, DownloadItem] = {}
+        for item in self.db.get_all_downloads():
+            self._items[item.id] = item
+
+        self._active_threads: dict[str, threading.Thread] = {}
+        self._pause_flags: dict[str, threading.Event] = {}
+        self._cancel_flags: dict[str, threading.Event] = {}
+
+        self._limiter = TokenBucketLimiter(settings.speed_limit_kbps)
+        self._speed_history: list[float] = [0.0] * 60
+        self._peak_speed_bps: float = 0.0
+        self._stop_manager = threading.Event()
+        self._last_broadcast = 0.0
+
+        self._scheduler_thread = threading.Thread(
+            target=self._scheduler_loop, name="aether-scheduler", daemon=True
+        )
+        self._scheduler_thread.start()
+
+    def set_callbacks(
+        self,
+        on_update: Callable[[dict[str, Any]], None] | None,
+        on_notify: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self._on_update = on_update
+        self._on_notify = on_notify
+
+    def update_settings(self, settings: AppSettings) -> None:
+        with self._lock:
+            self.settings = settings
+            self._limiter.set_limit_kbps(settings.speed_limit_kbps)
+
+    def get_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            ordered = sorted(
+                self._items.values(),
+                key=lambda x: (x.priority, x.created_at),
+                reverse=True,
+            )
+            total_speed = sum(
+                item.speed_bps for item in ordered if item.status == "downloading"
+            )
+            if total_speed > self._peak_speed_bps:
+                self._peak_speed_bps = total_speed
+            active_count = sum(
+                1 for item in ordered if item.status in ("downloading", "extracting")
+            )
+            queued_count = sum(1 for item in ordered if item.status == "queued")
+            return {
+                "downloads": [item.to_dict() for item in ordered],
+                "total_speed_bps": total_speed,
+                "peak_speed_bps": self._peak_speed_bps,
+                "active_count": active_count,
+                "queued_count": queued_count,
+                "speed_history": list(self._speed_history),
+            }
+
+    def _emit_update(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_broadcast) < 0.22:
+            return
+        self._last_broadcast = now
+        if self._on_update:
+            try:
+                self._on_update(self.get_snapshot())
+            except Exception:
+                pass
+
+    def enqueue_items(self, items: list[DownloadItem]) -> list[DownloadItem]:
+        with self._lock:
+            for item in items:
+                self._items[item.id] = item
+                self.db.upsert_download(item)
+        self._emit_update(force=True)
+        return items
+
+    def move_to_top(self, download_id: str) -> None:
+        """Promote a download to highest priority."""
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item:
+                return
+            max_prio = max((i.priority for i in self._items.values()), default=0)
+            item.priority = max_prio + 1
+            self.db.upsert_download(item)
+        self._emit_update(force=True)
+
+    def force_start(self, download_id: str) -> None:
+        """Start a download immediately regardless of max_concurrent slots."""
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item or item.status in ("downloading", "extracting", "completed"):
+                return
+            if download_id in self._active_threads and self._active_threads[download_id].is_alive():
+                return
+            max_prio = max((i.priority for i in self._items.values()), default=0)
+            item.priority = max_prio + 1
+            pause_ev = threading.Event()
+            cancel_ev = threading.Event()
+            self._pause_flags[item.id] = pause_ev
+            self._cancel_flags[item.id] = cancel_ev
+            item.status = "downloading"
+            item.error = ""
+            self.db.upsert_download(item)
+            worker = threading.Thread(
+                target=self._run_worker,
+                args=(item.id, pause_ev, cancel_ev),
+                name=f"aether-dl-force-{item.id}",
+                daemon=True,
+            )
+            self._active_threads[item.id] = worker
+            worker.start()
+        self._emit_update(force=True)
+
+    def compute_sha256(self, download_id: str) -> str:
+        """Compute and persist SHA-256 hash of a completed download file."""
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item:
+                raise ValueError("Download not found")
+            file_path = Path(item.save_dir) / item.filename
+
+        if not file_path.exists():
+            raise FileNotFoundError(f"File not found on disk: {file_path}")
+
+        digest = compute_file_sha256(file_path)
+        with self._lock:
+            item = self._items.get(download_id)
+            if item:
+                item.sha256 = digest
+                self.db.upsert_download(item)
+        self._emit_update(force=True)
+        return digest
+
+    def pause(self, download_id: str) -> None:
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item:
+                return
+            if download_id in self._pause_flags:
+                self._pause_flags[download_id].set()
+            if item.status in ("queued", "downloading"):
+                item.status = "paused"
+                item.speed_bps = 0.0
+                item.eta_seconds = 0
+                self.db.upsert_download(item)
+        self._emit_update(force=True)
+
+    def resume(self, download_id: str) -> None:
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item:
+                return
+            if item.status in ("paused", "failed"):
+                item.status = "queued"
+                item.error = ""
+                item.speed_bps = 0.0
+                item.eta_seconds = 0
+                self.db.upsert_download(item)
+        self._emit_update(force=True)
+
+    def retry(self, download_id: str) -> None:
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item:
+                return
+            was_failed = item.status == "failed"
+            item.status = "queued"
+            item.error = ""
+            item.speed_bps = 0.0
+            item.eta_seconds = 0
+            if was_failed and not item.chunks:
+                item.downloaded_bytes = 0
+            self.db.upsert_download(item)
+        self._emit_update(force=True)
+
+    def remove(self, download_id: str, delete_file: bool = False) -> None:
+        target_path: Path | None = None
+        part_path: Path | None = None
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item:
+                return
+            if download_id in self._cancel_flags:
+                self._cancel_flags[download_id].set()
+            if download_id in self._pause_flags:
+                self._pause_flags[download_id].set()
+            target_path = Path(item.save_dir) / item.filename
+            part_path = Path(f"{target_path}.aetherpart")
+            del self._items[download_id]
+            self.db.delete_download(download_id)
+
+        if part_path and part_path.exists():
+            try:
+                part_path.unlink()
+            except OSError:
+                pass
+        if delete_file and target_path and target_path.exists():
+            try:
+                target_path.unlink()
+            except OSError:
+                pass
+        self._emit_update(force=True)
+
+    def start_all(self) -> None:
+        with self._lock:
+            for item in self._items.values():
+                if item.status in ("paused", "failed"):
+                    item.status = "queued"
+                    item.error = ""
+                    self.db.upsert_download(item)
+        self._emit_update(force=True)
+
+    def pause_all(self) -> None:
+        with self._lock:
+            for did, item in list(self._items.items()):
+                if did in self._pause_flags:
+                    self._pause_flags[did].set()
+                if item.status in ("queued", "downloading"):
+                    item.status = "paused"
+                    item.speed_bps = 0.0
+                    item.eta_seconds = 0
+                    self.db.upsert_download(item)
+        self._emit_update(force=True)
+
+    def clear_completed(self) -> None:
+        with self._lock:
+            removed_ids = self.db.clear_completed_downloads()
+            for did in removed_ids:
+                self._items.pop(did, None)
+        self._emit_update(force=True)
+
+    def shutdown(self) -> None:
+        self._stop_manager.set()
+        self.pause_all()
+        with self._lock:
+            threads = list(self._active_threads.values())
+        for t in threads:
+            t.join(timeout=2.0)
+
+    def _scheduler_loop(self) -> None:
+        last_sample = time.monotonic()
+        while not self._stop_manager.is_set():
+            started_any = False
+            with self._lock:
+                finished = [did for did, t in self._active_threads.items() if not t.is_alive()]
+                for did in finished:
+                    self._active_threads.pop(did, None)
+                    self._pause_flags.pop(did, None)
+                    self._cancel_flags.pop(did, None)
+
+                active_count = len(self._active_threads)
+                slots = max(0, self.settings.max_concurrent - active_count)
+                if slots > 0:
+                    queued = sorted(
+                        (i for i in self._items.values() if i.status == "queued"),
+                        key=lambda x: (-x.priority, x.created_at),
+                    )
+                    for item in queued[:slots]:
+                        pause_ev = threading.Event()
+                        cancel_ev = threading.Event()
+                        self._pause_flags[item.id] = pause_ev
+                        self._cancel_flags[item.id] = cancel_ev
+                        item.status = "downloading"
+                        item.error = ""
+                        self.db.upsert_download(item)
+                        worker = threading.Thread(
+                            target=self._run_worker,
+                            args=(item.id, pause_ev, cancel_ev),
+                            name=f"aether-dl-{item.id}",
+                            daemon=True,
+                        )
+                        self._active_threads[item.id] = worker
+                        worker.start()
+                        started_any = True
+
+                now = time.monotonic()
+                if now - last_sample >= 0.5:
+                    last_sample = now
+                    total_speed = sum(
+                        i.speed_bps
+                        for i in self._items.values()
+                        if i.status == "downloading"
+                    )
+                    if total_speed > self._peak_speed_bps:
+                        self._peak_speed_bps = total_speed
+                    self._speed_history.append(total_speed)
+                    if len(self._speed_history) > 60:
+                        self._speed_history.pop(0)
+                    has_active = any(
+                        i.status in ("downloading", "extracting")
+                        for i in self._items.values()
+                    )
+                else:
+                    has_active = False
+
+            if started_any or has_active:
+                self._emit_update(force=started_any)
+            time.sleep(0.25)
+
+    def _run_worker(
+        self,
+        download_id: str,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+    ) -> None:
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item:
+                return
+            engine = item.engine
+            raw_url = item.url
+
+        # Auto-detect protocol if legacy row had engine='http' on ftp/data URL
+        if raw_url.lower().startswith("data:"):
+            engine = "data"
+        elif raw_url.lower().startswith(("ftp://", "ftps://")):
+            engine = "ftp"
+
+        try:
+            if engine == "data":
+                final_path = self._download_data_uri(download_id, pause_ev, cancel_ev)
+            elif engine == "ftp":
+                final_path = self._download_ftp(download_id, pause_ev, cancel_ev)
+            elif engine == "ytdlp" and yt_dlp is not None:
+                final_path = self._download_ytdlp(download_id, pause_ev, cancel_ev)
+            else:
+                final_path = self._download_http(download_id, pause_ev, cancel_ev)
+
+            if cancel_ev.is_set():
+                return
+            if pause_ev.is_set():
+                raise _DownloadPaused()
+
+            # Optional archive auto-extraction
+            with self._lock:
+                item = self._items.get(download_id)
+                do_extract = bool(item and item.auto_extract)
+            if do_extract and final_path and final_path.name.lower().endswith(ARCHIVE_SUFFIXES):
+                with self._lock:
+                    item = self._items.get(download_id)
+                    if item:
+                        item.status = "extracting"
+                        item.speed_bps = 0.0
+                        item.eta_seconds = 0
+                        self.db.upsert_download(item)
+                self._emit_update(force=True)
+                extract_archive(final_path)
+
+            with self._lock:
+                item = self._items.get(download_id)
+                if item and not cancel_ev.is_set():
+                    item.status = "completed"
+                    item.speed_bps = 0.0
+                    item.eta_seconds = 0
+                    item.completed_at = time.time()
+                    if final_path and final_path.exists():
+                        actual_size = final_path.stat().st_size
+                        item.total_bytes = max(item.total_bytes, actual_size)
+                        item.downloaded_bytes = item.total_bytes
+                        item.filename = final_path.name
+                    self.db.upsert_download(item)
+                    if self._on_notify and self.settings.notifications:
+                        self._on_notify(
+                            "Download Completed",
+                            f"{item.filename} is ready in {item.save_dir}",
+                        )
+            self._emit_update(force=True)
+
+        except _DownloadPaused:
+            with self._lock:
+                item = self._items.get(download_id)
+                if item and not cancel_ev.is_set():
+                    item.status = "paused"
+                    item.speed_bps = 0.0
+                    item.eta_seconds = 0
+                    self.db.upsert_download(item)
+            self._emit_update(force=True)
+
+        except _DownloadCancelled:
+            return
+
+        except Exception as exc:
+            with self._lock:
+                item = self._items.get(download_id)
+                if item and not cancel_ev.is_set():
+                    item.status = "failed"
+                    item.speed_bps = 0.0
+                    item.eta_seconds = 0
+                    item.error = str(exc)[:300]
+                    self.db.upsert_download(item)
+                    if self._on_notify and self.settings.notifications:
+                        self._on_notify("Download Failed", f"{item.filename}: {item.error}")
+            self._emit_update(force=True)
+
+    def _download_data_uri(
+        self,
+        download_id: str,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+    ) -> Path:
+        with self._lock:
+            item = self._items[download_id]
+            url = item.url
+            save_dir = Path(item.save_dir)
+            target_path = _unique_target_path(save_dir, item.filename)
+            item.filename = target_path.name
+
+        if cancel_ev.is_set():
+            raise _DownloadCancelled()
+        if pause_ev.is_set():
+            raise _DownloadPaused()
+
+        header, _, payload = url.partition(",")
+        is_b64 = ";base64" in header.lower()
+        raw = base64.b64decode(payload) if is_b64 else unquote(payload).encode("utf-8")
+        target_path.write_bytes(raw)
+        with self._lock:
+            it = self._items.get(download_id)
+            if it:
+                it.total_bytes = len(raw)
+                it.downloaded_bytes = len(raw)
+                self.db.upsert_download(it)
+        return target_path
+
+    def _download_ftp(
+        self,
+        download_id: str,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+    ) -> Path:
+        with self._lock:
+            item = self._items[download_id]
+            url = item.resolved_url or item.url
+            save_dir = Path(item.save_dir)
+            save_dir.mkdir(parents=True, exist_ok=True)
+            part_candidate = save_dir / f"{item.filename}.aetherpart"
+            if part_candidate.exists():
+                target_path = save_dir / item.filename
+            else:
+                target_path = _unique_target_path(save_dir, item.filename)
+                item.filename = target_path.name
+                self.db.upsert_download(item)
+            part_path = Path(f"{target_path}.aetherpart")
+
+        def should_stop() -> bool:
+            return pause_ev.is_set() or cancel_ev.is_set() or self._stop_manager.is_set()
+
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        port = parsed.port or (990 if parsed.scheme.lower() == "ftps" else 21)
+        remote_path = unquote(parsed.path)
+        existing = part_path.stat().st_size if part_path.exists() else 0
+
+        ftp_cls = ftplib.FTP_TLS if parsed.scheme.lower() == "ftps" else ftplib.FTP
+        ftp = ftp_cls()
+        ftp.connect(host, port, timeout=20)
+        try:
+            ftp.login(parsed.username or "anonymous", parsed.password or "anonymous@")
+            if isinstance(ftp, ftplib.FTP_TLS):
+                ftp.prot_p()
+            ftp.voidcmd("TYPE I")
+            total_sz = 0
+            try:
+                sz = ftp.size(remote_path)
+                if sz and sz > 0:
+                    total_sz = int(sz)
+            except Exception:
+                pass
+
+            mode = "ab" if existing > 0 else "wb"
+            written = existing
+            speed_window: list[tuple[float, int]] = []
+            last_persist = time.monotonic()
+
+            with open(part_path, mode) as fp:
+                conn = ftp.transfercmd(f"RETR {remote_path}", rest=existing if existing > 0 else None)
+                try:
+                    while not should_stop():
+                        data = conn.recv(65536)
+                        if not data:
+                            break
+                        self._limiter.consume(len(data), should_stop)
+                        if should_stop():
+                            break
+                        fp.write(data)
+                        written += len(data)
+                        now = time.monotonic()
+                        speed_window.append((now, len(data)))
+                        cutoff = now - 2.0
+                        while speed_window and speed_window[0][0] < cutoff:
+                            speed_window.pop(0)
+                        bps = sum(b for _, b in speed_window) / 2.0
+                        eta = int((total_sz - written) / bps) if (total_sz > written and bps > 1) else 0
+                        with self._lock:
+                            it = self._items.get(download_id)
+                            if it:
+                                it.downloaded_bytes = written
+                                if total_sz > 0:
+                                    it.total_bytes = total_sz
+                                it.speed_bps = bps
+                                it.eta_seconds = eta
+                                if now - last_persist >= 1.5:
+                                    last_persist = now
+                                    self.db.upsert_download(it)
+                        self._emit_update()
+                finally:
+                    conn.close()
+        finally:
+            try:
+                ftp.close()
+            except Exception:
+                pass
+
+        if cancel_ev.is_set():
+            raise _DownloadCancelled()
+        if pause_ev.is_set() or self._stop_manager.is_set():
+            raise _DownloadPaused()
+
+        part_path.replace(target_path)
+        return target_path
+
+    def _download_http(
+        self,
+        download_id: str,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+    ) -> Path:
+        with self._lock:
+            item = self._items[download_id]
+            url = normalize_share_url(item.resolved_url or item.url)
+            save_dir = Path(item.save_dir)
+            save_dir.mkdir(parents=True, exist_ok=True)
+            resuming = bool(item.chunks) or Path(save_dir / f"{item.filename}.aetherpart").exists()
+            if resuming:
+                target_path = save_dir / item.filename
+            else:
+                target_path = _unique_target_path(save_dir, item.filename)
+                item.filename = target_path.name
+                self.db.upsert_download(item)
+            part_path = Path(f"{target_path}.aetherpart")
+            desired_chunks = self.settings.chunks_per_download
+
+        def should_stop() -> bool:
+            return pause_ev.is_set() or cancel_ev.is_set() or self._stop_manager.is_set()
+
+        headers = {"User-Agent": USER_AGENT, "Referer": origin_referer(url)}
+        with httpx.Client(
+            follow_redirects=True,
+            timeout=httpx.Timeout(20.0, connect=10.0),
+            headers=headers,
+        ) as client:
+            if not item.chunks and (item.total_bytes == 0 or not item.supports_range):
+                try:
+                    head = client.head(url)
+                    if head.status_code in (403, 405, 501):
+                        with client.stream("GET", url, headers={"Range": "bytes=0-0"}) as r:
+                            self._apply_http_headers(download_id, r, save_dir, resuming)
+                    else:
+                        self._apply_http_headers(download_id, head, save_dir, resuming)
+                except httpx.HTTPError:
+                    pass
+
+        with self._lock:
+            item = self._items[download_id]
+            url = normalize_share_url(item.resolved_url or item.url)
+            target_path = Path(item.save_dir) / item.filename
+            part_path = Path(f"{target_path}.aetherpart")
+            total_bytes = item.total_bytes
+            supports_range = item.supports_range
+
+        use_multi_chunk = (
+            supports_range
+            and total_bytes >= CHUNK_THRESHOLD_BYTES
+            and desired_chunks > 1
+        )
+
+        if use_multi_chunk:
+            self._run_multi_chunk_http(
+                download_id, url, part_path, total_bytes, desired_chunks, pause_ev, cancel_ev, should_stop
+            )
+        else:
+            self._run_single_stream_http(
+                download_id, url, part_path, supports_range, pause_ev, cancel_ev, should_stop
+            )
+
+        if cancel_ev.is_set():
+            raise _DownloadCancelled()
+        if pause_ev.is_set() or self._stop_manager.is_set():
+            raise _DownloadPaused()
+
+        part_path.replace(target_path)
+        return target_path
+
+    def _apply_http_headers(
+        self,
+        download_id: str,
+        resp: httpx.Response,
+        save_dir: Path,
+        resuming: bool,
+    ) -> None:
+        clen = 0
+        content_range = resp.headers.get("content-range") or ""
+        if "/" in content_range:
+            part = content_range.rsplit("/", 1)[-1].strip()
+            if part.isdigit():
+                clen = int(part)
+        if clen == 0:
+            raw_len = resp.headers.get("content-length") or ""
+            if raw_len.isdigit():
+                clen = int(raw_len)
+        accept_ranges = (resp.headers.get("accept-ranges") or "").lower()
+        supports_range = "bytes" in accept_ranges or bool(content_range)
+        cd_name = parse_content_disposition(resp.headers.get("content-disposition"))
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item:
+                return
+            item.resolved_url = str(resp.url)
+            if clen > 0:
+                item.total_bytes = clen
+            if supports_range:
+                item.supports_range = True
+            if cd_name and not resuming:
+                unique = _unique_target_path(save_dir, cd_name)
+                item.filename = unique.name
+            self.db.upsert_download(item)
+
+    def _sleep_interruptible(self, seconds: float, should_stop: Callable[[], bool]) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if should_stop():
+                return
+            time.sleep(0.08)
+
+    def _run_multi_chunk_http(
+        self,
+        download_id: str,
+        url: str,
+        part_path: Path,
+        total_bytes: int,
+        num_chunks: int,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+        should_stop: Callable[[], bool],
+    ) -> None:
+        with self._lock:
+            item = self._items[download_id]
+            if item.chunks and part_path.exists():
+                chunks = [dict(c) for c in item.chunks]
+            else:
+                chunks = []
+                step = total_bytes // num_chunks
+                for idx in range(num_chunks):
+                    start = idx * step
+                    end = (total_bytes - 1) if idx == num_chunks - 1 else (start + step - 1)
+                    chunks.append({"id": idx, "start": start, "end": end, "current": start})
+                item.chunks = chunks
+                self.db.upsert_download(item)
+
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            current_size = os.fstat(fd).st_size
+            if current_size != total_bytes:
+                os.ftruncate(fd, total_bytes)
+
+            chunk_lock = threading.Lock()
+            speed_window: list[tuple[float, int]] = []
+            last_persist = [time.monotonic()]
+            worker_errors: list[Exception] = []
+            ref_hdr = origin_referer(url)
+
+            def download_chunk(chunk_idx: int) -> None:
+                c = chunks[chunk_idx]
+                end = c["end"]
+                attempt = 0
+                while True:
+                    pos = c["current"]
+                    if pos > end or should_stop():
+                        return
+                    headers = {
+                        "User-Agent": USER_AGENT,
+                        "Range": f"bytes={pos}-{end}",
+                    }
+                    if ref_hdr:
+                        headers["Referer"] = ref_hdr
+                    try:
+                        with httpx.Client(
+                            follow_redirects=True,
+                            timeout=httpx.Timeout(30.0, connect=10.0),
+                        ) as client:
+                            with client.stream("GET", url, headers=headers) as resp:
+                                if resp.status_code not in (200, 206):
+                                    raise RuntimeError(f"HTTP {resp.status_code} on chunk {chunk_idx}")
+                                skip_bytes = pos if resp.status_code == 200 else 0
+                                for data in resp.iter_bytes(chunk_size=65536):
+                                    if should_stop():
+                                        return
+                                    if skip_bytes > 0:
+                                        if len(data) <= skip_bytes:
+                                            skip_bytes -= len(data)
+                                            continue
+                                        data = data[skip_bytes:]
+                                        skip_bytes = 0
+
+                                    remaining = (end - pos) + 1
+                                    if len(data) > remaining:
+                                        data = data[:remaining]
+                                    if not data:
+                                        break
+
+                                    self._limiter.consume(len(data), should_stop)
+                                    if should_stop():
+                                        return
+
+                                    os.pwrite(fd, data, pos)
+                                    pos += len(data)
+
+                                    with chunk_lock:
+                                        c["current"] = pos
+                                        now = time.monotonic()
+                                        speed_window.append((now, len(data)))
+                                        cutoff = now - 2.0
+                                        while speed_window and speed_window[0][0] < cutoff:
+                                            speed_window.pop(0)
+
+                                    if pos > end:
+                                        break
+                        return
+                    except Exception as exc:
+                        attempt += 1
+                        if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                            raise exc
+                        self._sleep_interruptible(float(attempt), should_stop)
+
+            def monitor_progress() -> None:
+                while not should_stop():
+                    with chunk_lock:
+                        now = time.monotonic()
+                        cutoff = now - 2.0
+                        while speed_window and speed_window[0][0] < cutoff:
+                            speed_window.pop(0)
+                        window_bytes = sum(b for _, b in speed_window)
+                        bps = window_bytes / 2.0
+                        total_done = sum(c["current"] - c["start"] for c in chunks)
+                        snapshot_chunks = [dict(c) for c in chunks]
+                    remaining = max(0, total_bytes - total_done)
+                    eta = int(remaining / bps) if bps > 1 else 0
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it:
+                            it.downloaded_bytes = total_done
+                            it.speed_bps = bps
+                            it.eta_seconds = eta
+                            it.chunks = snapshot_chunks
+                            if time.monotonic() - last_persist[0] >= 1.5:
+                                last_persist[0] = time.monotonic()
+                                self.db.upsert_download(it)
+                    self._emit_update()
+                    if total_done >= total_bytes:
+                        break
+                    time.sleep(0.2)
+
+            monitor = threading.Thread(target=monitor_progress, daemon=True)
+            monitor.start()
+
+            with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+                futures = [pool.submit(download_chunk, i) for i in range(len(chunks))]
+                for f in futures:
+                    try:
+                        f.result()
+                    except Exception as exc:
+                        worker_errors.append(exc)
+                        pause_ev.set()
+
+            monitor.join(timeout=1.0)
+            with self._lock:
+                it = self._items.get(download_id)
+                if it:
+                    it.chunks = [dict(c) for c in chunks]
+                    it.downloaded_bytes = sum(c["current"] - c["start"] for c in chunks)
+                    self.db.upsert_download(it)
+
+            if worker_errors and not cancel_ev.is_set():
+                raise worker_errors[0]
+        finally:
+            os.close(fd)
+
+    def _run_single_stream_http(
+        self,
+        download_id: str,
+        url: str,
+        part_path: Path,
+        supports_range: bool,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+        should_stop: Callable[[], bool],
+    ) -> None:
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        attempt = 0
+        ref_hdr = origin_referer(url)
+
+        while True:
+            existing = part_path.stat().st_size if (part_path.exists() and supports_range) else 0
+            req_headers = {"User-Agent": USER_AGENT}
+            if ref_hdr:
+                req_headers["Referer"] = ref_hdr
+            if existing > 0:
+                req_headers["Range"] = f"bytes={existing}-"
+
+            speed_window: list[tuple[float, int]] = []
+            last_persist = time.monotonic()
+
+            try:
+                with httpx.Client(
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(30.0, connect=10.0),
+                ) as client:
+                    with client.stream("GET", url, headers=req_headers) as resp:
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"HTTP {resp.status_code} while downloading")
+                        append_mode = resp.status_code == 206 and existing > 0
+                        mode = "ab" if append_mode else "wb"
+                        written = existing if append_mode else 0
+
+                        clen_raw = resp.headers.get("content-length") or ""
+                        stream_len = int(clen_raw) if clen_raw.isdigit() else 0
+                        expected_total = (written + stream_len) if (append_mode and stream_len > 0) else stream_len
+
+                        with open(part_path, mode) as fp:
+                            for data in resp.iter_bytes(chunk_size=65536):
+                                if should_stop():
+                                    break
+                                self._limiter.consume(len(data), should_stop)
+                                if should_stop():
+                                    break
+                                fp.write(data)
+                                written += len(data)
+                                now = time.monotonic()
+                                speed_window.append((now, len(data)))
+                                cutoff = now - 2.0
+                                while speed_window and speed_window[0][0] < cutoff:
+                                    speed_window.pop(0)
+                                bps = sum(b for _, b in speed_window) / 2.0
+                                eta = int((expected_total - written) / bps) if (expected_total > written and bps > 1) else 0
+                                with self._lock:
+                                    it = self._items.get(download_id)
+                                    if it:
+                                        it.downloaded_bytes = written
+                                        if expected_total > 0:
+                                            it.total_bytes = expected_total
+                                        it.speed_bps = bps
+                                        it.eta_seconds = eta
+                                        if now - last_persist >= 1.5:
+                                            last_persist = now
+                                            self.db.upsert_download(it)
+                                self._emit_update()
+                break
+            except Exception as exc:
+                attempt += 1
+                if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                    raise exc
+                self._sleep_interruptible(float(attempt), should_stop)
+
+        with self._lock:
+            it = self._items.get(download_id)
+            if it:
+                it.downloaded_bytes = part_path.stat().st_size if part_path.exists() else 0
+                self.db.upsert_download(it)
+
+    def _download_ytdlp(
+        self,
+        download_id: str,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+    ) -> Path:
+        if yt_dlp is None:
+            raise RuntimeError("yt-dlp is not installed")
+
+        with self._lock:
+            item = self._items[download_id]
+            url = item.url
+            save_dir = Path(item.save_dir)
+            save_dir.mkdir(parents=True, exist_ok=True)
+            fmt_choice = item.format_id
+            stem = Path(sanitize_filename(item.filename, "media")).stem
+            cookies_browser = self.settings.cookies_browser
+
+        format_map = {
+            "best": "bestvideo+bestaudio/best",
+            "2160p": "bestvideo[height<=2160]+bestaudio/best[height<=2160]/best",
+            "1080p": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "720p": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+            "audio_mp3": "bestaudio/best",
+            "audio_flac": "bestaudio/best",
+        }
+        ydl_format = format_map.get(fmt_choice, "bestvideo+bestaudio/best")
+        postprocessors: list[dict[str, Any]] = []
+        if fmt_choice == "audio_mp3":
+            postprocessors.append(
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "320",
+                }
+            )
+        elif fmt_choice == "audio_flac":
+            postprocessors.append(
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "flac",
+                }
+            )
+
+        outtmpl = str(save_dir / f"{stem}.%(ext)s")
+        final_filepath: list[str] = []
+        last_persist = [time.monotonic()]
+
+        def progress_hook(d: dict[str, Any]) -> None:
+            if cancel_ev.is_set():
+                raise _DownloadCancelled()
+            if pause_ev.is_set() or self._stop_manager.is_set():
+                raise _DownloadPaused()
+
+            status = d.get("status")
+            if status == "downloading":
+                downloaded = int(d.get("downloaded_bytes") or 0)
+                total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+                speed = float(d.get("speed") or 0.0)
+                eta = int(d.get("eta") or 0)
+                with self._lock:
+                    it = self._items.get(download_id)
+                    if it:
+                        it.downloaded_bytes = downloaded
+                        if total > 0:
+                            it.total_bytes = total
+                        it.speed_bps = speed
+                        it.eta_seconds = eta
+                        now = time.monotonic()
+                        if now - last_persist[0] >= 1.5:
+                            last_persist[0] = now
+                            self.db.upsert_download(it)
+                self._emit_update()
+            elif status == "finished":
+                fn = d.get("filename")
+                if fn:
+                    final_filepath.append(str(fn))
+
+        def postprocessor_hook(d: dict[str, Any]) -> None:
+            info = d.get("info_dict") or {}
+            fp = info.get("filepath")
+            if fp:
+                final_filepath.append(str(fp))
+
+        ydl_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "format": ydl_format,
+            "outtmpl": outtmpl,
+            "merge_output_format": "mp4",
+            "postprocessors": postprocessors,
+            "progress_hooks": [progress_hook],
+            "postprocessor_hooks": [postprocessor_hook],
+            "retries": 5,
+            "fragment_retries": 5,
+            "continuedl": True,
+        }
+        if cookies_browser and cookies_browser != "none":
+            ydl_opts["cookiesfrombrowser"] = (cookies_browser,)
+        if self.settings.speed_limit_kbps > 0:
+            ydl_opts["ratelimit"] = self.settings.speed_limit_kbps * 1024
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if info and not final_filepath:
+                prepared = ydl.prepare_filename(info)
+                final_filepath.append(prepared)
+
+        if final_filepath:
+            candidate = Path(final_filepath[-1])
+            if fmt_choice == "audio_mp3":
+                mp3_cand = candidate.with_suffix(".mp3")
+                if mp3_cand.exists():
+                    return mp3_cand
+            elif fmt_choice == "audio_flac":
+                flac_cand = candidate.with_suffix(".flac")
+                if flac_cand.exists():
+                    return flac_cand
+            if candidate.exists():
+                return candidate
+        return save_dir / item.filename

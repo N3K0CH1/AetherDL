@@ -1,0 +1,1908 @@
+/* ============================================================================
+   AetherDL Frontend Controller & Native WebKitGTK6 Bridge
+   ============================================================================ */
+
+(() => {
+  "use strict";
+
+  // ---------------- Native Bridge Client ----------------
+  let reqSeq = 1;
+  const pending = new Map();
+
+  function callBackend(action, payload = {}) {
+    return new Promise((resolve, reject) => {
+      const reqId = `req_${reqSeq++}`;
+      pending.set(reqId, { resolve, reject });
+      const msg = JSON.stringify({ reqId, action, payload });
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.aether) {
+        window.webkit.messageHandlers.aether.postMessage(msg);
+      } else {
+        pending.delete(reqId);
+        reject(new Error("Native WebKit bridge unavailable"));
+      }
+    });
+  }
+
+  window.AetherBridge = {
+    onResponse(reqId, ok, data, error) {
+      const entry = pending.get(reqId);
+      if (!entry) return;
+      pending.delete(reqId);
+      if (ok) entry.resolve(data);
+      else entry.reject(new Error(error || "Request failed"));
+    },
+    onEvent(name, payload) {
+      handleBackendEvent(name, payload);
+    },
+  };
+
+  // ---------------- Application State ----------------
+  const state = {
+    app: { name: "AetherDL", version: "1.0.0", developer: "N3K0CH1", tagline: "" },
+    settings: {
+      download_dir: "",
+      max_concurrent: 3,
+      chunks_per_download: 8,
+      speed_limit_kbps: 0,
+      theme: "dark",
+      glow_intensity: "vivid",
+      card_density: "comfortable",
+      clipboard_monitor: true,
+      auto_extract: true,
+      deep_page_scan: true,
+      auto_start_direct: false,
+      default_quality: "best",
+      cookies_browser: "none",
+      show_speed_graph: true,
+      notifications: true,
+    },
+    downloads: [],
+    grabbed: [],
+    collapsedPackages: new Set(),
+    analyzingCount: 0,
+    totalSpeedBps: 0,
+    peakSpeedBps: 0,
+    activeCount: 0,
+    queuedCount: 0,
+    diskFreeBytes: 0,
+    diskTotalBytes: 0,
+    speedHistory: new Array(60).fill(0),
+    engines: [],
+    installedPackages: {},
+    updaterData: null,
+    updaterChecking: false,
+    updatingNames: new Set(),
+    updaterRestartBanner: false,
+    updaterModalOpen: false,
+    activeView: "downloads",
+    filterStatus: "all",
+    filterCategory: "all",
+    searchDownloads: "",
+    searchHistory: "",
+    inspectedId: null,
+    deleteConfirmId: null,
+    shaExpected: "",
+    shaComputingId: null,
+    renderedDownloadIds: [],
+    renderedInspectorId: null,
+  };
+
+  // ---------------- Helpers ----------------
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let idx = 0;
+    let val = n;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    return `${val.toFixed(idx === 0 ? 0 : val >= 100 ? 0 : 1)} ${units[idx]}`;
+  }
+
+  function formatSpeed(bps) {
+    return `${formatBytes(bps)}/s`;
+  }
+
+  function formatEta(secs) {
+    const s = Math.max(0, Math.floor(Number(secs || 0)));
+    if (s <= 0) return "--";
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${sec}s`;
+    return `${sec}s`;
+  }
+
+  function formatDate(ts) {
+    if (!ts) return "";
+    return new Date(ts * 1000).toLocaleString();
+  }
+
+  function categoryIcon(cat) {
+    switch (cat) {
+      case "video":
+        return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="14" height="14" rx="2"/><path d="m17 10 4-2.5v9L17 14"/></svg>`;
+      case "audio":
+        return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`;
+      case "archive":
+        return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7Z"/><path d="M3 7V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2"/><path d="M10 12h4"/></svg>`;
+      case "software":
+        return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg>`;
+      case "image":
+        return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5-11 10"/></svg>`;
+      case "document":
+        return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>`;
+      default:
+        return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
+    }
+  }
+
+  function primaryActionButtonHtml(d) {
+    if (d.status === "downloading" || d.status === "queued") {
+      return `<button class="icon-btn" data-dl-act="pause" data-id="${esc(d.id)}" title="Pause">
+        <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+      </button>`;
+    }
+    if (d.status === "paused") {
+      return `<button class="icon-btn" data-dl-act="resume" data-id="${esc(d.id)}" title="Resume">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+      </button>`;
+    }
+    if (d.status === "failed") {
+      return `<button class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="Retry">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+      </button>`;
+    }
+    return `<button class="icon-btn" data-dl-act="open-file" data-id="${esc(d.id)}" title="Open File">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7m0-7L10 14"/><path d="M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6"/></svg>
+    </button>`;
+  }
+
+  function showToast(title, message = "", type = "info") {
+    const stack = $("#toast-stack");
+    const el = document.createElement("div");
+    el.className = `toast ${type}`;
+    el.innerHTML = `<div class="toast-title">${esc(title)}</div>${message ? `<div class="toast-msg">${esc(message)}</div>` : ""}`;
+    stack.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transform = "translateY(8px)";
+      el.style.transition = "all 0.25s ease";
+      setTimeout(() => el.remove(), 260);
+    }, 3600);
+  }
+
+  // ---------------- Custom Liquid Glass Popover Select System ----------------
+  let activeSelectTrigger = null;
+
+  function closeSelectPortal() {
+    const portal = $("#glass-select-portal");
+    if (portal) portal.classList.add("hidden");
+    if (activeSelectTrigger) {
+      activeSelectTrigger.classList.remove("open");
+      activeSelectTrigger = null;
+    }
+  }
+
+  function enhanceSelect(selectEl) {
+    if (!selectEl || selectEl.dataset.enhanced === "1") return;
+    selectEl.dataset.enhanced = "1";
+    selectEl.classList.add("native-enhanced");
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "custom-select-trigger";
+    if (selectEl.classList.contains("hidden")) trigger.classList.add("hidden");
+    trigger.title = selectEl.title || "";
+
+    const updateLabel = () => {
+      const opt = selectEl.options[selectEl.selectedIndex] || selectEl.options[0];
+      trigger.textContent = opt ? opt.textContent : "";
+      trigger.classList.toggle("hidden", selectEl.classList.contains("hidden"));
+    };
+    updateLabel();
+    selectEl._syncCustomLabel = updateLabel;
+
+    trigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeContextMenu();
+      closeAllMenus();
+      const portal = $("#glass-select-portal");
+      if (activeSelectTrigger === trigger && !portal.classList.contains("hidden")) {
+        closeSelectPortal();
+        return;
+      }
+      closeSelectPortal();
+      activeSelectTrigger = trigger;
+      trigger.classList.add("open");
+
+      portal.innerHTML = Array.from(selectEl.options)
+        .filter((o) => o.value !== "" || selectEl.selectedIndex === 0)
+        .map((o) => `
+          <button type="button" class="portal-opt ${o.value === selectEl.value ? "selected" : ""}" data-val="${esc(o.value)}">
+            <span>${esc(o.textContent)}</span>
+            ${o.value === selectEl.value ? "<span>✓</span>" : ""}
+          </button>`)
+        .join("");
+
+      portal.classList.remove("hidden");
+      const shellRect = $("#window-shell").getBoundingClientRect();
+      const rect = trigger.getBoundingClientRect();
+      const pWidth = Math.max(rect.width, 196);
+      portal.style.minWidth = `${pWidth}px`;
+      let left = rect.left - shellRect.left;
+      if (left + pWidth > shellRect.width - 12) left = shellRect.width - pWidth - 12;
+      let top = rect.bottom - shellRect.top + 6;
+      const pHeight = portal.offsetHeight || 220;
+      if (top + pHeight > shellRect.height - 12) {
+        top = Math.max(12, rect.top - shellRect.top - pHeight - 6);
+      }
+      portal.style.left = `${Math.max(12, left)}px`;
+      portal.style.top = `${top}px`;
+
+      portal.querySelectorAll(".portal-opt").forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          selectEl.value = btn.dataset.val;
+          updateLabel();
+          closeSelectPortal();
+          selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+      });
+    });
+
+    selectEl.insertAdjacentElement("afterend", trigger);
+  }
+
+  function syncAllCustomSelects() {
+    $$("select[data-custom-select='true']").forEach((sel) => {
+      enhanceSelect(sel);
+      if (sel._syncCustomLabel) sel._syncCustomLabel();
+    });
+  }
+
+  // ---------------- Custom Liquid Glass Context Menu ----------------
+  function closeContextMenu() {
+    const cm = $("#context-menu");
+    if (cm) cm.classList.add("hidden");
+  }
+
+  function showContextMenu(x, y, items) {
+    closeAllMenus();
+    closeSelectPortal();
+    const cm = $("#context-menu");
+    cm.innerHTML = items
+      .map((it) =>
+        it.sep
+          ? `<div class="menu-sep"></div>`
+          : `<button type="button" class="ctx-item ${it.danger ? "danger" : ""}" data-ctx-idx="${it.idx}">
+               <span>${esc(it.label)}</span>
+               ${it.hint ? `<span style="font-size:11px;color:var(--text-muted)">${esc(it.hint)}</span>` : ""}
+             </button>`
+      )
+      .join("");
+    cm.classList.remove("hidden");
+
+    const shellRect = $("#window-shell").getBoundingClientRect();
+    const w = cm.offsetWidth || 210;
+    const h = cm.offsetHeight || 200;
+    const left = Math.min(x - shellRect.left, shellRect.width - w - 12);
+    const top = Math.min(y - shellRect.top, shellRect.height - h - 12);
+    cm.style.left = `${Math.max(10, left)}px`;
+    cm.style.top = `${Math.max(10, top)}px`;
+
+    cm.querySelectorAll("[data-ctx-idx]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.ctxIdx);
+        closeContextMenu();
+        const entry = items.find((i) => i.idx === idx);
+        if (entry && entry.run) entry.run();
+      });
+    });
+  }
+
+  // ---------------- Theme & Visual Settings ----------------
+  function applyVisualSettings() {
+    const html = document.documentElement;
+    html.setAttribute("data-theme", state.settings.theme || "dark");
+    html.setAttribute("data-glow", state.settings.glow_intensity || "vivid");
+    html.setAttribute("data-density", state.settings.card_density || "comfortable");
+
+    const isDark = state.settings.theme !== "light";
+    $("#theme-label-text").textContent = isDark ? "Dark" : "Light";
+    $("#theme-icon-slot").innerHTML = isDark
+      ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`
+      : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>`;
+
+    $("#menu-check-extract").classList.toggle("on", !!state.settings.auto_extract);
+    $("#menu-check-clip").classList.toggle("on", !!state.settings.clipboard_monitor);
+    $("#menu-check-deep").classList.toggle("on", !!state.settings.deep_page_scan);
+    $("#menu-check-autodirect").classList.toggle("on", !!state.settings.auto_start_direct);
+    $("#menu-check-graph").classList.toggle("on", !!state.settings.show_speed_graph);
+
+    $$("[data-speed]").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.speed) === Number(state.settings.speed_limit_kbps));
+    });
+    $$("[data-glow-opt]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.glowOpt === state.settings.glow_intensity);
+    });
+    $$("[data-density-opt]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.densityOpt === state.settings.card_density);
+    });
+    $$("[data-theme-pick]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.themePick === state.settings.theme);
+    });
+
+    $("#clip-indicator").classList.toggle("on", !!state.settings.clipboard_monitor);
+    $("#clip-status-label").textContent = state.settings.clipboard_monitor ? "Active" : "Paused";
+    $("#speed-widget").classList.toggle("hidden", !state.settings.show_speed_graph);
+
+    syncSettingsForm();
+    renderTelemetry();
+  }
+
+  function syncSettingsForm() {
+    $("#set-download-dir").value = state.settings.download_dir || "";
+    $("#set-auto-extract").checked = !!state.settings.auto_extract;
+    $("#set-max-concurrent").value = state.settings.max_concurrent;
+    $("#val-max-concurrent").textContent = state.settings.max_concurrent;
+    $("#set-chunks").value = state.settings.chunks_per_download;
+    $("#val-chunks").textContent = state.settings.chunks_per_download;
+    $("#set-speed-limit").value = state.settings.speed_limit_kbps;
+    $("#set-clipboard-monitor").checked = !!state.settings.clipboard_monitor;
+    $("#set-deep-scan").checked = !!state.settings.deep_page_scan;
+    $("#set-auto-start-direct").checked = !!state.settings.auto_start_direct;
+    $("#set-default-quality").value = state.settings.default_quality || "best";
+    $("#set-cookies-browser").value = state.settings.cookies_browser || "none";
+    $("#set-glow-intensity").value = state.settings.glow_intensity || "vivid";
+    $("#set-notifications").checked = !!state.settings.notifications;
+    $("#set-show-graph").checked = !!state.settings.show_speed_graph;
+
+    const summaryEl = $("#settings-pkg-summary");
+    if (summaryEl && state.installedPackages && Object.keys(state.installedPackages).length) {
+      const ytdlpVer = state.installedPackages["yt-dlp"] || "missing";
+      const httpxVer = state.installedPackages["httpx"] || "missing";
+      summaryEl.textContent = `yt-dlp ${ytdlpVer} • httpx ${httpxVer} • +2 parsers`;
+    }
+    syncAllCustomSelects();
+  }
+
+  function updateSetting(patch) {
+    Object.assign(state.settings, patch);
+    applyVisualSettings();
+    callBackend("update_settings", patch).catch((e) => showToast("Settings Error", e.message, "error"));
+  }
+
+  // ---------------- Live Sparkline & Telemetry ----------------
+  function renderThroughput() {
+    const speedStr = formatSpeed(state.totalSpeedBps);
+    $("#top-speed-text").textContent = speedStr;
+    $("#widget-speed-val").textContent = speedStr;
+    $("#top-active-dot").classList.toggle("active", state.activeCount > 0);
+    document.documentElement.setAttribute("data-downloading", state.activeCount > 0 ? "true" : "false");
+
+    $("#top-active-text").textContent =
+      state.activeCount > 0 ? `${state.activeCount} active` : state.queuedCount > 0 ? `${state.queuedCount} queued` : "Idle";
+    $("#widget-active-meta").textContent = `${state.activeCount} active • ${state.queuedCount} queued`;
+    $("#widget-peak-meta").textContent = `Peak: ${formatSpeed(state.peakSpeedBps)}`;
+
+    const hist = state.speedHistory.length ? state.speedHistory : [0, 0];
+    const maxVal = Math.max(1024, ...hist);
+    const w = 220;
+    const h = 58;
+    const pts = hist.map((val, i) => {
+      const x = (i / Math.max(1, hist.length - 1)) * w;
+      const y = h - Math.min(1, val / maxVal) * (h - 6) - 2;
+      return [x, y];
+    });
+    const lineD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ");
+    const areaD = `${lineD} L${w} 62 L0 62 Z`;
+    $("#spark-line").setAttribute("d", lineD);
+    $("#spark-area").setAttribute("d", areaD);
+    renderTelemetry();
+  }
+
+  function renderTelemetry() {
+    const diskEl = $("#telemetry-disk");
+    diskEl.textContent = state.diskFreeBytes > 0 ? `Free: ${formatBytes(state.diskFreeBytes)}` : "Disk: --";
+    $("#telemetry-slots").textContent = `Slots: ${state.activeCount} / ${state.settings.max_concurrent}`;
+    const kbps = Number(state.settings.speed_limit_kbps || 0);
+    $("#telemetry-speed-btn").textContent = kbps > 0 ? `Limit: ${formatSpeed(kbps * 1024)}` : "Limit: Unlimited";
+  }
+
+  // ---------------- Navigation & Badges ----------------
+  function switchView(viewName) {
+    state.activeView = viewName;
+    $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === viewName));
+    $$(".view-pane").forEach((v) => v.classList.toggle("active", v.id === `view-${viewName}`));
+  }
+
+  function updateBadges() {
+    const completed = state.downloads.filter((d) => d.status === "completed").length;
+    $("#badge-downloads").textContent = state.downloads.length;
+    $("#badge-grabber").textContent = state.grabbed.length;
+    $("#badge-history").textContent = completed;
+    $("#grabber-selected-count").textContent = state.grabbed.filter((g) => g.selected).length;
+
+    // Update sidebar category counts
+    const counts = { all: state.downloads.length, video: 0, audio: 0, archive: 0, software: 0, document: 0 };
+    state.downloads.forEach((d) => {
+      if (counts[d.category] !== undefined) counts[d.category]++;
+    });
+    Object.entries(counts).forEach(([k, val]) => {
+      const el = $(`#cat-count-${k}`);
+      if (el) el.textContent = val;
+    });
+
+    const hasMedia = state.grabbed.some((g) => g.engine === "ytdlp");
+    const batchSel = $("#grabber-batch-format");
+    batchSel.classList.toggle("hidden", !hasMedia);
+    if (batchSel._syncCustomLabel) batchSel._syncCustomLabel();
+
+    const pill = $("#analyzing-pill");
+    const beam = $("#omnibar-shell");
+    if (state.analyzingCount > 0) {
+      pill.classList.remove("hidden");
+      beam.classList.add("scanning");
+      $("#analyzing-text").textContent = `Analyzing ${state.analyzingCount} link${state.analyzingCount > 1 ? "s" : ""}…`;
+    } else {
+      pill.classList.add("hidden");
+      beam.classList.remove("scanning");
+    }
+  }
+
+  // ---------------- Render Downloads (Flicker-Free In-Place Patching) ----------------
+  function buildDownloadCardHtml(d) {
+    const pct = d.total_bytes > 0
+      ? Math.min(100, (d.downloaded_bytes / d.total_bytes) * 100)
+      : d.status === "completed" ? 100 : 0;
+    const isIndet = d.status === "downloading" && d.total_bytes <= 0;
+    const statusLabel = d.status === "extracting" ? "Extracting" : d.status.charAt(0).toUpperCase() + d.status.slice(1);
+    const sizeStr = d.total_bytes > 0
+      ? `${formatBytes(d.downloaded_bytes)} / ${formatBytes(d.total_bytes)}`
+      : formatBytes(d.downloaded_bytes);
+    const thumbHtml = d.thumbnail
+      ? `<img src="${esc(d.thumbnail)}" alt="" />`
+      : categoryIcon(d.category);
+
+    const chunkStrip = d.chunks && d.chunks.length > 1 && d.status !== "completed"
+      ? `<div class="chunk-strip" style="grid-template-columns: repeat(${d.chunks.length}, 1fr)">
+          ${d.chunks.map((c) => {
+            const span = Math.max(1, c.end - c.start + 1);
+            const cpct = Math.min(100, ((c.current - c.start) / span) * 100);
+            return `<div class="chunk-seg"><div class="chunk-seg-fill" style="width:${cpct.toFixed(1)}%"></div></div>`;
+          }).join("")}
+         </div>`
+      : "";
+
+    return `
+      <article class="dl-card glass-card status-${esc(d.status)}" data-id="${esc(d.id)}" data-status="${esc(d.status)}" data-category="${esc(d.status === "failed" ? "failed" : d.category)}">
+        <div class="dl-top">
+          <div class="cat-thumb">${thumbHtml}</div>
+          <div class="dl-info">
+            <div class="dl-title-row">
+              <span class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</span>
+              <span class="chip status-${esc(d.status)}" data-role="status-chip">${esc(statusLabel)}</span>
+              <span class="chip">${esc(d.quality_label)}</span>
+            </div>
+            <div class="dl-meta-row" data-role="meta-row">
+              <span>${esc(d.package_name)}</span>
+              <span>•</span>
+              <span class="dl-meta-mono">${esc(sizeStr)}</span>
+              ${d.status === "downloading" ? `<span>•</span><span class="dl-meta-mono">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span>ETA ${esc(formatEta(d.eta_seconds))}</span>` : ""}
+              ${d.error ? `<span>•</span><span style="color:var(--accent-rose)">${esc(d.error)}</span>` : ""}
+            </div>
+          </div>
+          <div class="dl-actions">
+            <span class="dl-meta-mono" data-role="pct">${isIndet ? "…" : `${pct.toFixed(0)}%`}</span>
+            <span data-role="primary-btn">${primaryActionButtonHtml(d)}</span>
+            <button class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="Open Folder">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+            </button>
+            <button class="icon-btn danger" data-dl-act="remove" data-id="${esc(d.id)}" title="Remove">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="progress-track ${isIndet ? "indeterminate" : ""}" data-role="track">
+          <div class="progress-fill" data-role="fill" style="width:${pct.toFixed(1)}%"></div>
+        </div>
+        <div data-role="chunks-wrap">${chunkStrip}</div>
+      </article>`;
+  }
+
+  function patchDownloadCard(card, d) {
+    const pct = d.total_bytes > 0
+      ? Math.min(100, (d.downloaded_bytes / d.total_bytes) * 100)
+      : d.status === "completed" ? 100 : 0;
+    const isIndet = d.status === "downloading" && d.total_bytes <= 0;
+    const prevStatus = card.dataset.status;
+
+    if (prevStatus !== d.status) {
+      card.className = `dl-card glass-card status-${d.status}`;
+      card.dataset.status = d.status;
+      card.dataset.category = d.status === "failed" ? "failed" : d.category;
+      const statusLabel = d.status === "extracting" ? "Extracting" : d.status.charAt(0).toUpperCase() + d.status.slice(1);
+      const chip = card.querySelector('[data-role="status-chip"]');
+      if (chip) {
+        chip.className = `chip status-${d.status}`;
+        chip.textContent = statusLabel;
+      }
+      const pWrap = card.querySelector('[data-role="primary-btn"]');
+      if (pWrap) pWrap.innerHTML = primaryActionButtonHtml(d);
+    }
+
+    const nameEl = card.querySelector(".dl-filename");
+    if (nameEl && nameEl.textContent !== d.filename) {
+      nameEl.textContent = d.filename;
+      nameEl.title = d.filename;
+    }
+
+    const sizeStr = d.total_bytes > 0
+      ? `${formatBytes(d.downloaded_bytes)} / ${formatBytes(d.total_bytes)}`
+      : formatBytes(d.downloaded_bytes);
+    const metaEl = card.querySelector('[data-role="meta-row"]');
+    if (metaEl) {
+      metaEl.innerHTML = `
+        <span>${esc(d.package_name)}</span>
+        <span>•</span>
+        <span class="dl-meta-mono">${esc(sizeStr)}</span>
+        ${d.status === "downloading" ? `<span>•</span><span class="dl-meta-mono">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span>ETA ${esc(formatEta(d.eta_seconds))}</span>` : ""}
+        ${d.error ? `<span>•</span><span style="color:var(--accent-rose)">${esc(d.error)}</span>` : ""}`;
+    }
+
+    const pctEl = card.querySelector('[data-role="pct"]');
+    if (pctEl) pctEl.textContent = isIndet ? "…" : `${pct.toFixed(0)}%`;
+
+    const trackEl = card.querySelector('[data-role="track"]');
+    if (trackEl) trackEl.classList.toggle("indeterminate", isIndet);
+
+    const fillEl = card.querySelector('[data-role="fill"]');
+    if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
+
+    const chunksWrap = card.querySelector('[data-role="chunks-wrap"]');
+    if (chunksWrap) {
+      if (d.chunks && d.chunks.length > 1 && d.status !== "completed") {
+        const existingSegs = chunksWrap.querySelectorAll(".chunk-seg-fill");
+        if (existingSegs.length === d.chunks.length) {
+          d.chunks.forEach((c, idx) => {
+            const span = Math.max(1, c.end - c.start + 1);
+            const cpct = Math.min(100, ((c.current - c.start) / span) * 100);
+            existingSegs[idx].style.width = `${cpct.toFixed(1)}%`;
+          });
+        } else {
+          chunksWrap.innerHTML = `<div class="chunk-strip" style="grid-template-columns: repeat(${d.chunks.length}, 1fr)">
+            ${d.chunks.map((c) => {
+              const span = Math.max(1, c.end - c.start + 1);
+              const cpct = Math.min(100, ((c.current - c.start) / span) * 100);
+              return `<div class="chunk-seg"><div class="chunk-seg-fill" style="width:${cpct.toFixed(1)}%"></div></div>`;
+            }).join("")}
+          </div>`;
+        }
+      } else if (chunksWrap.innerHTML) {
+        chunksWrap.innerHTML = "";
+      }
+    }
+  }
+
+  function renderDownloads() {
+    const container = $("#downloads-list");
+    const q = state.searchDownloads.trim().toLowerCase();
+    const list = state.downloads.filter((d) => {
+      if (state.filterCategory !== "all" && d.category !== state.filterCategory) return false;
+      if (state.filterStatus === "active" && !["downloading", "extracting"].includes(d.status)) return false;
+      if (state.filterStatus === "queued" && d.status !== "queued") return false;
+      if (state.filterStatus === "completed" && d.status !== "completed") return false;
+      if (state.filterStatus === "failed" && d.status !== "failed") return false;
+      if (q && !d.filename.toLowerCase().includes(q) && !d.package_name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (!list.length) {
+      state.renderedDownloadIds = [];
+      container.innerHTML = `
+        <div class="empty-state glass-surface">
+          <div class="empty-orb">${categoryIcon(state.filterCategory === "all" ? "other" : state.filterCategory)}</div>
+          <h3>${state.downloads.length ? "No Matching Transfers" : "Ready for Any Download Link"}</h3>
+          <p>Paste direct HTTP/FTP links, YouTube/streaming playlists, Google Drive, Dropbox, GitHub files, or [01-10] sequences above—or copy any URL and Clipboard Watch will catch it.</p>
+        </div>`;
+      return;
+    }
+
+    const nextIds = list.map((d) => d.id);
+    const sameOrder =
+      nextIds.length === state.renderedDownloadIds.length &&
+      nextIds.every((id, idx) => id === state.renderedDownloadIds[idx]);
+
+    if (sameOrder) {
+      list.forEach((d) => {
+        const card = container.querySelector(`.dl-card[data-id="${CSS.escape(d.id)}"]`);
+        if (card) patchDownloadCard(card, d);
+      });
+      return;
+    }
+
+    state.renderedDownloadIds = nextIds;
+    container.innerHTML = list.map(buildDownloadCardHtml).join("");
+  }
+
+  // ---------------- Render LinkGrabber (With Collapsible Packages) ----------------
+  function buildGrabberRowHtml(g) {
+    const thumbHtml = g.thumbnail ? `<img src="${esc(g.thumbnail)}" alt="" />` : categoryIcon(g.category);
+    const formatSelect = g.formats && g.formats.length > 1
+      ? `<select class="glass-select" data-custom-select="true" data-grab-fmt="${esc(g.id)}">
+          ${g.formats.map((f) => `<option value="${esc(f.id)}" ${f.id === g.selected_format ? "selected" : ""}>${esc(f.label)}</option>`).join("")}
+         </select>`
+      : `<span class="chip">${esc(g.engine === "ytdlp" ? "Media" : g.engine.toUpperCase())}</span>`;
+
+    return `
+      <div class="grab-card glass-card" data-grab-id="${esc(g.id)}" data-category="${esc(g.category)}">
+        <input type="checkbox" class="grab-checkbox" data-grab-sel="${esc(g.id)}" ${g.selected ? "checked" : ""} />
+        <div class="cat-thumb">${thumbHtml}</div>
+        <div class="grab-fields">
+          <input type="text" class="grab-name-input" data-grab-name="${esc(g.id)}" value="${esc(g.filename)}" />
+          <div class="dl-meta-row">
+            <span>${esc(g.package_name)}</span>
+            <span>•</span>
+            <span class="dl-meta-mono">${g.size_bytes > 0 ? esc(formatBytes(g.size_bytes)) : "Size auto"}</span>
+            ${g.duration > 0 ? `<span>•</span><span>${esc(formatEta(g.duration))}</span>` : ""}
+            <span>•</span>
+            <span title="${esc(g.url)}">${esc(g.url.slice(0, 54))}${g.url.length > 54 ? "…" : ""}</span>
+          </div>
+        </div>
+        <div class="grab-controls">
+          ${formatSelect}
+          <button class="icon-btn" data-grab-dir="${esc(g.id)}" title="Save folder: ${esc(g.save_dir || state.settings.download_dir)}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+          </button>
+          <button class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="Remove">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>`;
+  }
+
+  function renderGrabber(force = false) {
+    const container = $("#grabber-list");
+    const activeEl = document.activeElement;
+    if (!force && activeEl && activeEl.hasAttribute("data-grab-name") && container.contains(activeEl)) {
+      return;
+    }
+
+    if (!state.grabbed.length) {
+      container.innerHTML = `
+        <div class="empty-state glass-surface">
+          <div class="empty-orb">${categoryIcon("software")}</div>
+          <h3>LinkGrabber is Clear</h3>
+          <p>Paste URLs in the Omnibar, use <strong>Tools → Batch Link Pattern Generator</strong>, drop a <code>.txt</code> list, or copy any link to stage packages and pick formats before downloading.</p>
+        </div>`;
+      return;
+    }
+
+    // Group items by package_name while preserving discovery order
+    const groups = new Map();
+    state.grabbed.forEach((g) => {
+      const key = g.package_name || "Grabbed Links";
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(g);
+    });
+
+    const htmlParts = [];
+    for (const [pkgName, items] of groups.entries()) {
+      if (items.length === 1) {
+        htmlParts.push(buildGrabberRowHtml(items[0]));
+      } else {
+        const allChecked = items.every((i) => i.selected);
+        const totalBytes = items.reduce((acc, i) => acc + (i.size_bytes || 0), 0);
+        const collapsed = state.collapsedPackages.has(pkgName);
+        htmlParts.push(`
+          <section class="pkg-group glass-surface ${collapsed ? "collapsed" : ""}" data-pkg="${esc(pkgName)}">
+            <div class="pkg-header" data-pkg-toggle="${esc(pkgName)}">
+              <svg class="pkg-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6" stroke-linecap="round"/></svg>
+              <input type="checkbox" class="grab-checkbox" data-pkg-check="${esc(pkgName)}" ${allChecked ? "checked" : ""} />
+              <span class="pkg-title">${esc(pkgName)}</span>
+              <span class="chip">${items.length} files${totalBytes > 0 ? ` • ${esc(formatBytes(totalBytes))}` : ""}</span>
+              <button class="icon-btn" data-pkg-dir="${esc(pkgName)}" title="Set folder for entire package">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+              </button>
+            </div>
+            <div class="pkg-items">
+              ${items.map(buildGrabberRowHtml).join("")}
+            </div>
+          </section>`);
+      }
+    }
+
+    container.innerHTML = htmlParts.join("");
+    container.querySelectorAll("select[data-custom-select='true']").forEach((sel) => enhanceSelect(sel));
+  }
+
+  // ---------------- Render History ----------------
+  function renderHistory() {
+    const container = $("#history-list");
+    const q = state.searchHistory.trim().toLowerCase();
+    const completed = state.downloads.filter(
+      (d) => d.status === "completed" && (!q || d.filename.toLowerCase().includes(q) || d.package_name.toLowerCase().includes(q))
+    );
+    if (!completed.length) {
+      container.innerHTML = `
+        <div class="empty-state glass-surface">
+          <div class="empty-orb">${categoryIcon("archive")}</div>
+          <h3>No Completed Downloads Yet</h3>
+          <p>Finished transfers will appear here with quick open, SHA-256 checksum verification, folder reveal, and re-download controls.</p>
+        </div>`;
+      return;
+    }
+
+    container.innerHTML = completed.map((d) => `
+      <div class="grab-card glass-card" data-category="${esc(d.category)}">
+        <div class="cat-thumb">${d.thumbnail ? `<img src="${esc(d.thumbnail)}" alt="" />` : categoryIcon(d.category)}</div>
+        <div class="grab-fields">
+          <div class="dl-filename">${esc(d.filename)}</div>
+          <div class="dl-meta-row">
+            <span class="dl-meta-mono">${esc(formatBytes(d.total_bytes))}</span>
+            <span>•</span>
+            <span>${esc(formatDate(d.completed_at))}</span>
+            <span>•</span>
+            <span>${esc(d.save_dir)}</span>
+          </div>
+        </div>
+        <div class="grab-controls">
+          <button class="glass-btn subtle" data-dl-act="open-file" data-id="${esc(d.id)}">Open</button>
+          <button class="icon-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="Inspect &amp; Verify SHA-256">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          </button>
+          <button class="icon-btn" data-dl-act="redownload" data-id="${esc(d.id)}" title="Re-download">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          </button>
+          <button class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="Open Folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+          </button>
+          <button class="icon-btn" data-dl-act="copy-url" data-id="${esc(d.id)}" title="Copy URL">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          </button>
+        </div>
+      </div>`).join("");
+  }
+
+  // ---------------- Inspector Drawer (With SHA-256 Verifier) ----------------
+  function renderInspector(forceRebuild = false) {
+    const drawer = $("#inspector-drawer");
+    if (!state.inspectedId) {
+      state.renderedInspectorId = null;
+      state.deleteConfirmId = null;
+      drawer.classList.add("hidden");
+      return;
+    }
+    const item = state.downloads.find((d) => d.id === state.inspectedId);
+    if (!item) {
+      state.inspectedId = null;
+      state.renderedInspectorId = null;
+      drawer.classList.add("hidden");
+      return;
+    }
+    drawer.classList.remove("hidden");
+    $("#insp-filename").textContent = item.filename;
+
+    if (!forceRebuild && state.renderedInspectorId === item.id) {
+      const statusEl = $("#insp-status-val");
+      const bytesEl = $("#insp-bytes-val");
+      if (statusEl) {
+        statusEl.textContent = `${item.status.toUpperCase()} • ${item.engine === "ytdlp" ? "yt-dlp Media Engine" : item.engine === "ftp" ? "FTP Engine" : "Multi-Chunk HTTP"} (${item.quality_label})`;
+      }
+      if (bytesEl) {
+        bytesEl.textContent = `${formatBytes(item.downloaded_bytes)} / ${item.total_bytes > 0 ? formatBytes(item.total_bytes) : "Unknown"}`;
+      }
+      if (item.chunks && item.chunks.length) {
+        const fills = $$("#insp-chunks .progress-fill");
+        const pcts = $$("#insp-chunks .chunk-pct");
+        if (fills.length === item.chunks.length) {
+          item.chunks.forEach((c, idx) => {
+            const span = Math.max(1, c.end - c.start + 1);
+            const pct = Math.min(100, ((c.current - c.start) / span) * 100);
+            fills[idx].style.width = `${pct.toFixed(1)}%`;
+            if (pcts[idx]) pcts[idx].textContent = `${pct.toFixed(0)}%`;
+          });
+          return;
+        }
+      } else if (item.status !== "completed") {
+        return;
+      }
+    }
+
+    state.renderedInspectorId = item.id;
+    const chunksHtml = item.chunks && item.chunks.length
+      ? `<div class="insp-block">
+           <div class="insp-label">Parallel Chunk Connections (${item.chunks.length})</div>
+           <div class="chunk-bars-list" id="insp-chunks">
+             ${item.chunks.map((c) => {
+               const span = Math.max(1, c.end - c.start + 1);
+               const pct = Math.min(100, ((c.current - c.start) / span) * 100);
+               return `<div class="chunk-bar-row">
+                 <span>Chunk ${c.id + 1}</span>
+                 <div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>
+                 <span class="chunk-pct">${pct.toFixed(0)}%</span>
+               </div>`;
+             }).join("")}
+           </div>
+         </div>`
+      : "";
+
+    let shaVerifyBadge = "";
+    const expectedClean = state.shaExpected.trim().toLowerCase();
+    if (item.sha256 && expectedClean) {
+      const matches = item.sha256.toLowerCase() === expectedClean;
+      shaVerifyBadge = matches
+        ? `<span class="chip status-completed">✓ SHA-256 Match Verified</span>`
+        : `<span class="chip status-failed">✕ Checksum Mismatch</span>`;
+    }
+
+    const shaBlock = item.status === "completed"
+      ? `<div class="insp-block">
+           <div class="insp-label">SHA-256 Integrity Checksum</div>
+           ${item.sha256
+             ? `<div class="sha-hash-box">${esc(item.sha256)}</div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <button class="glass-btn subtle" id="btn-insp-copy-sha">Copy Hash</button>
+                  ${shaVerifyBadge}
+                </div>
+                <input type="text" class="glass-input" id="insp-sha-expected" placeholder="Paste expected SHA-256 to compare…" value="${esc(state.shaExpected)}" style="margin-top:4px;font-size:12px" />`
+             : `<button class="glass-btn subtle" id="btn-insp-calc-sha" ${state.shaComputingId === item.id ? "disabled" : ""}>
+                  ${state.shaComputingId === item.id ? "Computing SHA-256…" : "Compute SHA-256 Checksum"}
+                </button>`}
+         </div>`
+      : "";
+
+    const confirmDelete = state.deleteConfirmId === item.id;
+    $("#inspector-body").innerHTML = `
+      <div class="insp-block">
+        <div class="insp-label">Status &amp; Engine</div>
+        <div class="insp-value" id="insp-status-val">${esc(item.status.toUpperCase())} • ${esc(item.engine === "ytdlp" ? "yt-dlp Media Engine" : item.engine === "ftp" ? "FTP Engine" : "Multi-Chunk HTTP")} (${esc(item.quality_label)})</div>
+      </div>
+      <div class="insp-block">
+        <div class="insp-label">Transferred</div>
+        <div class="insp-value" id="insp-bytes-val">${esc(formatBytes(item.downloaded_bytes))} / ${item.total_bytes > 0 ? esc(formatBytes(item.total_bytes)) : "Unknown"}</div>
+      </div>
+      <div class="insp-block">
+        <div class="insp-label">Source URL</div>
+        <div class="insp-value">${esc(item.url)}</div>
+        <button class="glass-btn subtle" style="margin-top:6px" id="btn-insp-copy">Copy URL</button>
+      </div>
+      <div class="insp-block">
+        <div class="insp-label">Destination</div>
+        <div class="insp-value">${esc(item.save_dir)}/${esc(item.filename)}</div>
+      </div>
+      ${shaBlock}
+      ${chunksHtml}
+      <div class="insp-block">
+        <div class="insp-label">Transfer Controls</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
+          ${["queued", "paused"].includes(item.status) ? `<button class="glass-btn primary" id="btn-insp-force">Force Start Now</button>` : ""}
+          <button class="glass-btn subtle" id="btn-insp-redownload">Re-download</button>
+          <button class="glass-btn btn-danger-outline" id="btn-insp-delete-disk">${confirmDelete ? "Confirm Delete File?" : "Delete File from Disk"}</button>
+        </div>
+      </div>
+    `;
+
+    const copyBtn = $("#btn-insp-copy");
+    if (copyBtn) {
+      copyBtn.onclick = () => {
+        callBackend("copy_text", { text: item.url });
+        showToast("Copied", "Download URL copied to clipboard", "success");
+      };
+    }
+    const calcShaBtn = $("#btn-insp-calc-sha");
+    if (calcShaBtn) {
+      calcShaBtn.onclick = () => {
+        state.shaComputingId = item.id;
+        renderInspector(true);
+        callBackend("download_compute_sha256", { id: item.id })
+          .then((res) => {
+            state.shaComputingId = null;
+            const target = state.downloads.find((d) => d.id === item.id);
+            if (target && res.sha256) target.sha256 = res.sha256;
+            renderInspector(true);
+          })
+          .catch((err) => {
+            state.shaComputingId = null;
+            renderInspector(true);
+            showToast("Checksum Error", err.message, "error");
+          });
+      };
+    }
+    const copyShaBtn = $("#btn-insp-copy-sha");
+    if (copyShaBtn) {
+      copyShaBtn.onclick = () => {
+        callBackend("copy_text", { text: item.sha256 });
+        showToast("Copied", "SHA-256 digest copied to clipboard", "success");
+      };
+    }
+    const shaExpIn = $("#insp-sha-expected");
+    if (shaExpIn) {
+      shaExpIn.oninput = (ev) => {
+        state.shaExpected = ev.target.value;
+        renderInspector(true);
+        const refocused = $("#insp-sha-expected");
+        if (refocused) {
+          refocused.focus();
+          refocused.setSelectionRange(refocused.value.length, refocused.value.length);
+        }
+      };
+    }
+    const forceBtn = $("#btn-insp-force");
+    if (forceBtn) {
+      forceBtn.onclick = () => {
+        callBackend("download_force_start", { id: item.id });
+        showToast("Force Started", `Starting ${item.filename} immediately`, "info");
+      };
+    }
+    const redlBtn = $("#btn-insp-redownload");
+    if (redlBtn) {
+      redlBtn.onclick = () => {
+        callBackend("download_redownload", { id: item.id });
+        showToast("Queued", `Re-downloading ${item.filename}`, "info");
+      };
+    }
+    const delBtn = $("#btn-insp-delete-disk");
+    if (delBtn) {
+      delBtn.onclick = () => {
+        if (state.deleteConfirmId !== item.id) {
+          state.deleteConfirmId = item.id;
+          renderInspector(true);
+          return;
+        }
+        state.deleteConfirmId = null;
+        state.inspectedId = null;
+        callBackend("download_remove", { id: item.id, delete_file: true });
+        showToast("Deleted", `${item.filename} removed from disk`, "warning");
+      };
+    }
+  }
+
+  // ---------------- Modals ----------------
+  function openModal(title, html) {
+    $("#modal-title").textContent = title;
+    $("#modal-content").innerHTML = html;
+    $("#modal-backdrop").classList.remove("hidden");
+  }
+
+  function closeModal() {
+    state.updaterModalOpen = false;
+    $("#modal-backdrop").classList.add("hidden");
+  }
+
+  function openBatchGeneratorModal() {
+    openModal(
+      "Batch Link Pattern Generator",
+      `<p>Generate numbered sequences using <code>[start-end]</code> syntax (leading zeros are preserved automatically):</p>
+       <input type="text" id="batch-pattern-input" class="glass-input" value="https://example.com/archive.part[01-05].rar" style="width:100%" />
+       <div id="batch-preview" class="insp-block" style="max-height:140px;overflow-y:auto;font-family:var(--font-mono);font-size:11.5px"></div>
+       <div style="display:flex;justify-content:flex-end;gap:8px">
+         <button class="glass-btn subtle" id="btn-batch-grab" type="button">Send to LinkGrabber</button>
+         <button class="glass-btn primary glow-cta" id="btn-batch-dl-now" type="button">Download All Now</button>
+       </div>`
+    );
+    const patIn = $("#batch-pattern-input");
+    const preview = $("#batch-preview");
+    const updatePreview = () => {
+      const val = patIn.value.trim();
+      const m = val.match(/\[(\d{1,5})-(\d{1,5})\]/);
+      if (!m) {
+        preview.textContent = val || "Enter a pattern containing [01-10]";
+        return;
+      }
+      const s = Number(m[1]);
+      const e = Number(m[2]);
+      const w = m[1].startsWith("0") ? m[1].length : 0;
+      if (e < s || e - s + 1 > 200) {
+        preview.textContent = "Range must be between 1 and 200 items.";
+        return;
+      }
+      const sample = [];
+      for (let i = s; i <= Math.min(e, s + 4); i++) {
+        const tok = w ? String(i).padStart(w, "0") : String(i);
+        sample.push(val.replace(m[0], tok));
+      }
+      if (e - s + 1 > 5) sample.push(`… (${e - s + 1} total URLs)`);
+      preview.innerHTML = sample.map((l) => `<div>${esc(l)}</div>`).join("");
+    };
+    updatePreview();
+    patIn.addEventListener("input", updatePreview);
+    $("#btn-batch-grab").onclick = () => {
+      const text = patIn.value.trim();
+      closeModal();
+      if (text) {
+        switchView("grabber");
+        callBackend("grab_links", { text, source: "manual" });
+      }
+    };
+    $("#btn-batch-dl-now").onclick = () => {
+      const text = patIn.value.trim();
+      closeModal();
+      if (text) {
+        switchView("downloads");
+        callBackend("instant_download", { text });
+      }
+    };
+  }
+
+  function openAboutModal() {
+    openModal(
+      "About AetherDL",
+      `<div class="about-hero">
+         <div class="logo-orb" style="width:56px;height:56px">
+           <svg viewBox="0 0 48 48" fill="none"><path d="M24 4L41 14v20L24 44 7 34V14L24 4z" fill="rgba(56,189,248,0.28)" stroke="#38bdf8" stroke-width="2.4"/><path d="M24 13v16m0 0-6-6m6 6 6-6" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+         </div>
+         <div>
+           <h2 style="font-size:20px;color:var(--text-primary)">${esc(state.app.name)} <span class="version-badge">Version ${esc(state.app.version)}</span></h2>
+           <p style="margin-top:4px">${esc(state.app.tagline || "Universal Download Manager")}</p>
+         </div>
+       </div>
+       <div class="dev-showcase">
+         <span style="font-weight:600;color:var(--text-primary)">Developer</span>
+         <span class="dev-badge">${esc(state.app.developer || "N3K0CH1")}</span>
+       </div>
+       <p>Powered by a multi-chunk segmented HTTP/HTTPS &amp; FTP engine, cloud-share URL resolvers, <strong>yt-dlp</strong> (1,000+ streaming platforms &amp; playlists), <strong>FFmpeg</strong> media muxing, SHA-256 verification, and automatic archive extraction inside a native GTK4 + WebKitGTK 6.0 shell.</p>`
+    );
+  }
+
+  function openShortcutsModal() {
+    const rows = [
+      ["Focus Omnibar", "Ctrl + N"],
+      ["Instant Download Now", "Ctrl + Shift + Enter"],
+      ["Paste & Grab Clipboard", "Ctrl + Shift + V"],
+      ["Batch Pattern Generator", "Ctrl + B"],
+      ["Import Link List (.txt)", "Ctrl + I"],
+      ["Toggle Clipboard Monitor", "Ctrl + M"],
+      ["Open Downloads Folder", "Ctrl + O"],
+      ["Switch Dark / Light Theme", "Ctrl + T"],
+      ["Start / Resume All", "F5"],
+      ["Pause All Downloads", "F6"],
+      ["Send Selected in LinkGrabber", "Ctrl + Enter"],
+      ["Quit AetherDL", "Ctrl + Q"],
+    ];
+    openModal(
+      "Keyboard Shortcuts",
+      rows.map(([label, key]) => `<div class="shortcut-row"><span>${esc(label)}</span><kbd class="chip">${esc(key)}</kbd></div>`).join("")
+    );
+  }
+
+  function openEnginesModal() {
+    callBackend("get_engines").then((res) => {
+      state.engines = res.engines || [];
+      openModal(
+        "Supported Sites & Engines",
+        `${state.engines.map((e) => `
+          <div class="engine-row">
+            <div>
+              <div style="font-weight:650;color:var(--text-primary)">${esc(e.name)}</div>
+              <div style="font-size:12px;color:var(--text-muted)">${esc(e.role)}</div>
+            </div>
+            <span class="chip ${e.available ? "status-completed" : "status-failed"}">${esc(e.version)}</span>
+          </div>`).join("")}
+        <div style="display:flex;justify-content:flex-end;margin-top:4px">
+          <button class="glass-btn primary glow-cta" id="btn-engines-check-updates" type="button">Check for Package Updates</button>
+        </div>`
+      );
+      const updBtn = $("#btn-engines-check-updates");
+      if (updBtn) updBtn.onclick = () => openUpdaterModal();
+    });
+  }
+
+  function renderUpdaterModal() {
+    const data = state.updaterData;
+    const pkgs = (data && data.packages) || [];
+    const availNames = pkgs.filter((p) => p.update_available).map((p) => p.name);
+    const isBusy = state.updaterChecking || state.updatingNames.size > 0;
+
+    const toolbarHtml = `
+      <div class="updater-toolbar">
+        <span style="font-size:12.5px;color:var(--text-secondary)">
+          ${state.updaterChecking
+            ? "Checking PyPI for latest releases…"
+            : data
+              ? (availNames.length ? `${availNames.length} package update${availNames.length > 1 ? "s" : ""} available` : "All managed packages are up to date")
+              : "Ready to check"}
+        </span>
+        <div style="display:flex;gap:8px">
+          <button class="glass-btn subtle" id="btn-upd-recheck" type="button" ${isBusy ? "disabled" : ""}>${state.updaterChecking ? "Checking…" : "Check Again"}</button>
+          ${availNames.length ? `<button class="glass-btn primary glow-cta" id="btn-upd-all" type="button" ${isBusy ? "disabled" : ""}>Update All (${availNames.length})</button>` : ""}
+        </div>
+      </div>`;
+
+    const bannerHtml = state.updaterRestartBanner
+      ? `<div class="updater-banner">Packages updated cleanly. Restart AetherDL to load the new version into memory.</div>`
+      : "";
+
+    const rowsHtml = pkgs.length
+      ? pkgs.map((p) => {
+          const isUpdating = state.updatingNames.has(p.name);
+          const curLabel = p.current_version ? `Current: ${p.current_version}` : "Not installed";
+          let statusRight = "";
+          if (p.status === "update_available" || p.status === "not_installed") {
+            statusRight = `
+              <button class="glass-btn primary glow-cta" type="button" data-upd-pkg="${esc(p.name)}" ${isUpdating || state.updaterChecking ? "disabled" : ""}>
+                ${isUpdating ? "Updating…" : p.current_version ? "Update" : "Install"}
+              </button>`;
+          } else if (p.status === "error") {
+            statusRight = `<span class="chip status-failed" title="${esc(p.error)}">Check failed</span>`;
+          } else {
+            statusRight = `<span class="chip status-completed">Up to date</span>`;
+          }
+
+          return `
+            <div class="updater-row">
+              <div class="updater-pkg-info">
+                <div class="updater-pkg-name">${esc(p.name)}</div>
+                <div class="updater-pkg-role">${esc(p.role)}</div>
+                <div class="updater-ver-row">
+                  <span class="chip">${esc(curLabel)}</span>
+                  ${p.update_available && p.latest_version ? `<span class="ver-pill-new">→ New: ${esc(p.latest_version)}</span>` : ""}
+                  ${!p.update_available && p.latest_version ? `<span class="chip">Latest: ${esc(p.latest_version)}</span>` : ""}
+                </div>
+              </div>
+              <div class="updater-actions">${statusRight}</div>
+            </div>`;
+        }).join("")
+      : `<div class="updater-row"><span style="color:var(--text-muted)">Fetching installed &amp; latest PyPI versions…</span></div>`;
+
+    openModal("Package & Engine Updater", `${toolbarHtml}${bannerHtml}${rowsHtml}`);
+    state.updaterModalOpen = true;
+
+    const recheckBtn = $("#btn-upd-recheck");
+    if (recheckBtn) recheckBtn.onclick = () => runCheckUpdates();
+    const updAllBtn = $("#btn-upd-all");
+    if (updAllBtn) updAllBtn.onclick = () => runUpdatePackages(availNames);
+    $$("[data-upd-pkg]").forEach((btn) => {
+      btn.onclick = () => runUpdatePackages([btn.dataset.updPkg]);
+    });
+  }
+
+  function runCheckUpdates() {
+    state.updaterChecking = true;
+    if (state.updaterModalOpen) renderUpdaterModal();
+    callBackend("check_updates")
+      .then((res) => {
+        state.updaterChecking = false;
+        state.updaterData = res;
+        (res.packages || []).forEach((p) => {
+          if (p.current_version) state.installedPackages[p.name] = p.current_version;
+        });
+        syncSettingsForm();
+        if (state.updaterModalOpen) renderUpdaterModal();
+      })
+      .catch((err) => {
+        state.updaterChecking = false;
+        if (state.updaterModalOpen) renderUpdaterModal();
+        showToast("Update Check Failed", err.message, "error");
+      });
+  }
+
+  function runUpdatePackages(names) {
+    if (!names || !names.length) return;
+    names.forEach((n) => state.updatingNames.add(n));
+    state.updaterRestartBanner = false;
+    if (state.updaterModalOpen) renderUpdaterModal();
+    callBackend("update_packages", { names })
+      .then((res) => {
+        names.forEach((n) => state.updatingNames.delete(n));
+        state.updaterData = res;
+        if (res.ok) state.updaterRestartBanner = true;
+        (res.packages || []).forEach((p) => {
+          if (p.current_version) state.installedPackages[p.name] = p.current_version;
+        });
+        syncSettingsForm();
+        if (state.updaterModalOpen) renderUpdaterModal();
+      })
+      .catch((err) => {
+        names.forEach((n) => state.updatingNames.delete(n));
+        if (state.updaterModalOpen) renderUpdaterModal();
+        showToast("Update Failed", err.message, "error");
+      });
+  }
+
+  function openUpdaterModal() {
+    state.updaterModalOpen = true;
+    renderUpdaterModal();
+    runCheckUpdates();
+  }
+
+  // ---------------- Backend Event Handler ----------------
+  function handleBackendEvent(name, payload) {
+    if (name === "downloads_updated") {
+      state.downloads = payload.downloads || [];
+      state.totalSpeedBps = payload.total_speed_bps || 0;
+      state.peakSpeedBps = Math.max(state.peakSpeedBps, payload.peak_speed_bps || 0);
+      state.activeCount = payload.active_count || 0;
+      state.queuedCount = payload.queued_count || 0;
+      if (typeof payload.disk_free_bytes === "number") state.diskFreeBytes = payload.disk_free_bytes;
+      if (typeof payload.disk_total_bytes === "number") state.diskTotalBytes = payload.disk_total_bytes;
+      state.speedHistory = payload.speed_history || state.speedHistory;
+      renderThroughput();
+      updateBadges();
+      renderDownloads();
+      renderHistory();
+      renderInspector(false);
+    } else if (name === "grabber_updated") {
+      state.grabbed = payload.grabbed || [];
+      state.analyzingCount = payload.analyzing_count || 0;
+      updateBadges();
+      renderGrabber(false);
+    } else if (name === "settings_updated") {
+      Object.assign(state.settings, payload || {});
+      if (typeof payload.disk_free_bytes === "number") state.diskFreeBytes = payload.disk_free_bytes;
+      applyVisualSettings();
+    } else if (name === "updates_checked") {
+      state.updaterData = payload;
+    } else if (name === "window_state_changed") {
+      applyWindowState(!!(payload && payload.maximized));
+    } else if (name === "toast") {
+      showToast(payload.title || "Notice", payload.message || "", payload.type || "info");
+    }
+  }
+
+  // ---------------- Commands & Event Listeners ----------------
+  function submitOmnibar(instant = false) {
+    const input = $("#omnibar-input");
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    input.style.height = "auto";
+    if (instant) {
+      switchView("downloads");
+      callBackend("instant_download", { text }).catch((e) =>
+        showToast("Download Failed", e.message, "error")
+      );
+    } else {
+      switchView("grabber");
+      callBackend("grab_links", { text, source: "manual" }).catch((e) =>
+        showToast("Analyze Failed", e.message, "error")
+      );
+    }
+  }
+
+  const INLINE_MENU_TOGGLES = new Set([
+    "toggle-auto-extract",
+    "toggle-clipboard",
+    "toggle-deep-scan",
+    "toggle-auto-direct",
+    "toggle-theme",
+    "toggle-speed-graph",
+  ]);
+
+  function runCommand(cmd, fromMenu = false) {
+    if (!fromMenu || !INLINE_MENU_TOGGLES.has(cmd)) {
+      closeAllMenus();
+    }
+    switch (cmd) {
+      case "focus-omnibar":
+        $("#omnibar-input").focus();
+        break;
+      case "paste-grab":
+        callBackend("paste_and_grab").then((r) => {
+          if (r && r.count > 0) switchView("grabber");
+          else showToast("Clipboard Empty", "No URLs found in your clipboard.", "warning");
+        });
+        break;
+      case "import-file":
+        callBackend("import_link_file").then((r) => {
+          if (r && !r.cancelled && r.count > 0) switchView("grabber");
+        });
+        break;
+      case "open-downloads-dir":
+        callBackend("open_folder", { path: state.settings.download_dir });
+        break;
+      case "quit":
+        callBackend("quit_app");
+        break;
+      case "start-all":
+        callBackend("download_start_all");
+        break;
+      case "pause-all":
+        callBackend("download_pause_all");
+        break;
+      case "clear-completed":
+        callBackend("download_clear_completed");
+        break;
+      case "toggle-auto-extract":
+        updateSetting({ auto_extract: !state.settings.auto_extract });
+        break;
+      case "toggle-clipboard":
+        updateSetting({ clipboard_monitor: !state.settings.clipboard_monitor });
+        break;
+      case "toggle-deep-scan":
+        updateSetting({ deep_page_scan: !state.settings.deep_page_scan });
+        break;
+      case "toggle-auto-direct":
+        updateSetting({ auto_start_direct: !state.settings.auto_start_direct });
+        break;
+      case "grabber-start-selected":
+        callBackend("grabber_start_selected").then((r) => {
+          if (r && r.started > 0) switchView("downloads");
+        });
+        break;
+      case "grabber-clear":
+        callBackend("grabber_clear");
+        break;
+      case "toggle-theme":
+        updateSetting({ theme: state.settings.theme === "dark" ? "light" : "dark" });
+        break;
+      case "toggle-speed-graph":
+        updateSetting({ show_speed_graph: !state.settings.show_speed_graph });
+        break;
+      case "open-batch-gen":
+        openBatchGeneratorModal();
+        break;
+      case "open-shortcuts":
+        openShortcutsModal();
+        break;
+      case "open-engines":
+        openEnginesModal();
+        break;
+      case "open-updater":
+        openUpdaterModal();
+        break;
+      case "open-about":
+        openAboutModal();
+        break;
+    }
+  }
+
+  function applyWindowState(isMax) {
+    document.documentElement.classList.toggle("is-maximized", isMax);
+    const maxBtn = $("#btn-win-max");
+    if (maxBtn) {
+      maxBtn.title = isMax ? "Restore" : "Maximize";
+      maxBtn.innerHTML = isMax
+        ? `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3" y="5" width="7.5" height="7.5" rx="1.6"/><path d="M5.5 5V3.8A1.3 1.3 0 0 1 6.8 2.5h5.4a1.3 1.3 0 0 1 1.3 1.3v5.4a1.3 1.3 0 0 1-1.3 1.3H11"/></svg>`
+        : `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.5" y="3.5" width="9" height="9" rx="2"/></svg>`;
+    }
+  }
+
+  function closeAllMenus() {
+    $$(".menu-root.open").forEach((m) => m.classList.remove("open"));
+  }
+
+  function wireUI() {
+    // Menu bar triggers & dropdowns
+    $$(".menu-root").forEach((root) => {
+      const btn = root.querySelector(".menu-trigger");
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeSelectPortal();
+        closeContextMenu();
+        const wasOpen = root.classList.contains("open");
+        closeAllMenus();
+        if (!wasOpen) root.classList.add("open");
+      });
+    });
+    $$(".menu-dropdown").forEach((dd) => {
+      dd.addEventListener("click", (e) => e.stopPropagation());
+    });
+    document.addEventListener("click", () => {
+      closeAllMenus();
+      closeSelectPortal();
+      closeContextMenu();
+    });
+
+    $$(".menu-action[data-cmd]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        runCommand(btn.dataset.cmd, true);
+      });
+    });
+
+    $$("[data-speed]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        updateSetting({ speed_limit_kbps: Number(btn.dataset.speed) });
+      });
+    });
+    $$("[data-glow-opt]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        updateSetting({ glow_intensity: btn.dataset.glowOpt });
+      });
+    });
+    $$("[data-density-opt]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        updateSetting({ card_density: btn.dataset.densityOpt });
+      });
+    });
+
+    // Frameless Window Drag & Controls (never steals clicks from modals/buttons)
+    const menubar = $(".menubar");
+    menubar.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .status-pill")) return;
+      if (!$("#modal-backdrop").classList.contains("hidden")) return;
+      closeAllMenus();
+      closeSelectPortal();
+      closeContextMenu();
+      callBackend("window_begin_drag").catch(() => {});
+    });
+    menubar.addEventListener("dblclick", (e) => {
+      if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .status-pill")) return;
+      callBackend("window_toggle_maximize").catch(() => {});
+    });
+
+    $("#btn-win-min").addEventListener("click", () => callBackend("window_minimize"));
+    $("#btn-win-max").addEventListener("click", () => callBackend("window_toggle_maximize"));
+    $("#btn-win-close").addEventListener("click", () => callBackend("window_close"));
+
+    // Sidebar navigation & Category quick filters
+    $$(".nav-btn").forEach((btn) => {
+      btn.addEventListener("click", () => switchView(btn.dataset.view));
+    });
+    $$(".cat-filter-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $$(".cat-filter-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.filterCategory = btn.dataset.catFilter;
+        state.renderedDownloadIds = [];
+        switchView("downloads");
+        renderDownloads();
+      });
+    });
+
+    $("#btn-top-theme").addEventListener("click", () => runCommand("toggle-theme"));
+    $("#btn-quick-clipboard").addEventListener("click", () => runCommand("toggle-clipboard"));
+    $("#telemetry-speed-btn").addEventListener("click", () => {
+      switchView("settings");
+      $("#set-speed-limit").focus();
+    });
+
+    // Omnibar
+    const omnibar = $("#omnibar-input");
+    omnibar.addEventListener("input", () => {
+      omnibar.style.height = "auto";
+      omnibar.style.height = `${Math.min(92, omnibar.scrollHeight)}px`;
+    });
+    omnibar.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.ctrlKey && e.shiftKey) {
+        e.preventDefault();
+        submitOmnibar(true);
+      } else if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        submitOmnibar(false);
+      }
+    });
+    $("#btn-grab-links").addEventListener("click", () => submitOmnibar(false));
+    $("#btn-download-now").addEventListener("click", () => submitOmnibar(true));
+    $("#btn-paste-grab").addEventListener("click", () => runCommand("paste-grab"));
+
+    // Downloads toolbar
+    $$(".filter-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $$(".filter-pill").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        state.filterStatus = btn.dataset.filter;
+        state.renderedDownloadIds = [];
+        renderDownloads();
+      });
+    });
+    $("#search-downloads").addEventListener("input", (e) => {
+      state.searchDownloads = e.target.value;
+      state.renderedDownloadIds = [];
+      renderDownloads();
+    });
+    $("#btn-start-all").addEventListener("click", () => runCommand("start-all"));
+    $("#btn-pause-all").addEventListener("click", () => runCommand("pause-all"));
+    $("#btn-clear-completed").addEventListener("click", () => runCommand("clear-completed"));
+
+    // LinkGrabber toolbar & batch controls
+    $("#grabber-batch-format").addEventListener("change", (e) => {
+      const fmt = e.target.value;
+      if (!fmt) return;
+      e.target.value = "";
+      if (e.target._syncCustomLabel) e.target._syncCustomLabel();
+      callBackend("grabber_set_all_format", { selected_format: fmt });
+    });
+    $("#btn-grabber-batch-dir").addEventListener("click", () => {
+      callBackend("pick_folder", { initial: state.settings.download_dir }).then((res) => {
+        if (res && res.path) {
+          callBackend("grabber_set_all_dir", { save_dir: res.path });
+          showToast("Folder Updated", `All staged links set to ${res.path}`, "info");
+        }
+      });
+    });
+    $("#btn-grabber-select-all").addEventListener("click", () => callBackend("grabber_toggle_all", { selected: true }));
+    $("#btn-grabber-deselect").addEventListener("click", () => callBackend("grabber_toggle_all", { selected: false }));
+    $("#btn-grabber-clear").addEventListener("click", () => runCommand("grabber-clear"));
+    $("#btn-grabber-start").addEventListener("click", () => runCommand("grabber-start-selected"));
+
+    // History toolbar
+    $("#search-history").addEventListener("input", (e) => {
+      state.searchHistory = e.target.value;
+      renderHistory();
+    });
+    $("#btn-history-open-folder").addEventListener("click", () => runCommand("open-downloads-dir"));
+    $("#btn-history-clear").addEventListener("click", () => runCommand("clear-completed"));
+
+    // Delegated Download card events
+    const dlList = $("#downloads-list");
+    dlList.addEventListener("click", (e) => {
+      const actBtn = e.target.closest("[data-dl-act]");
+      if (actBtn) {
+        e.stopPropagation();
+        const id = actBtn.dataset.id;
+        const act = actBtn.dataset.dlAct;
+        const item = state.downloads.find((d) => d.id === id);
+        if (act === "pause") callBackend("download_pause", { id });
+        else if (act === "resume") callBackend("download_resume", { id });
+        else if (act === "retry") callBackend("download_retry", { id });
+        else if (act === "remove") {
+          if (state.inspectedId === id) state.inspectedId = null;
+          callBackend("download_remove", { id });
+        } else if (act === "open-file" && item) {
+          callBackend("open_file", { path: `${item.save_dir}/${item.filename}` });
+        } else if (act === "open-folder" && item) {
+          callBackend("open_folder", { path: item.save_dir });
+        }
+        return;
+      }
+      const card = e.target.closest(".dl-card[data-id]");
+      if (card) {
+        state.deleteConfirmId = null;
+        state.shaExpected = "";
+        state.inspectedId = state.inspectedId === card.dataset.id ? null : card.dataset.id;
+        renderInspector(true);
+      }
+    });
+    dlList.addEventListener("dblclick", (e) => {
+      const card = e.target.closest(".dl-card[data-id]");
+      if (!card) return;
+      const item = state.downloads.find((d) => d.id === card.dataset.id);
+      if (item && item.status === "completed") {
+        callBackend("open_file", { path: `${item.save_dir}/${item.filename}` });
+      }
+    });
+
+    // Custom Right-Click Context Menu across the app
+    document.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const card = e.target.closest(".dl-card[data-id]");
+      if (card) {
+        const item = state.downloads.find((d) => d.id === card.dataset.id);
+        if (!item) return;
+        const menuItems = [];
+        let idx = 1;
+        if (item.status === "completed") {
+          menuItems.push({ idx: idx++, label: "Open File", run: () => callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }) });
+        }
+        menuItems.push({ idx: idx++, label: "Show in Folder", run: () => callBackend("open_folder", { path: item.save_dir }) });
+        if (["downloading", "queued"].includes(item.status)) {
+          menuItems.push({ idx: idx++, label: "Pause Transfer", run: () => callBackend("download_pause", { id: item.id }) });
+        } else if (item.status === "paused") {
+          menuItems.push({ idx: idx++, label: "Resume Transfer", run: () => callBackend("download_resume", { id: item.id }) });
+        } else if (item.status === "failed") {
+          menuItems.push({ idx: idx++, label: "Retry Transfer", run: () => callBackend("download_retry", { id: item.id }) });
+        }
+        if (["queued", "paused"].includes(item.status)) {
+          menuItems.push({ idx: idx++, label: "Force Start Immediately", run: () => callBackend("download_force_start", { id: item.id }) });
+          menuItems.push({ idx: idx++, label: "Move to Top of Queue", run: () => callBackend("download_move_top", { id: item.id }) });
+        }
+        menuItems.push({ sep: true });
+        menuItems.push({
+          idx: idx++,
+          label: item.status === "completed" ? "Inspect & Verify SHA-256" : "Inspect Chunks & Details",
+          run: () => {
+            state.inspectedId = item.id;
+            renderInspector(true);
+          },
+        });
+        menuItems.push({
+          idx: idx++,
+          label: "Copy Source URL",
+          run: () => {
+            callBackend("copy_text", { text: item.url });
+            showToast("Copied", "Source URL copied to clipboard", "success");
+          },
+        });
+        menuItems.push({
+          idx: idx++,
+          label: "Re-download Copy",
+          run: () => callBackend("download_redownload", { id: item.id }),
+        });
+        menuItems.push({ sep: true });
+        menuItems.push({
+          idx: idx++,
+          label: "Remove from List",
+          danger: true,
+          run: () => {
+            if (state.inspectedId === item.id) state.inspectedId = null;
+            callBackend("download_remove", { id: item.id, delete_file: false });
+          },
+        });
+        showContextMenu(e.clientX, e.clientY, menuItems);
+        return;
+      }
+
+      if (e.target.closest("#omnibar-shell, .cards-scroll")) {
+        showContextMenu(e.clientX, e.clientY, [
+          { idx: 1, label: "Paste & Analyze in LinkGrabber", hint: "Ctrl+Shift+V", run: () => runCommand("paste-grab") },
+          {
+            idx: 2,
+            label: "Paste & Download Immediately",
+            run: () => {
+              callBackend("paste_and_grab").then(() => {
+                setTimeout(() => callBackend("grabber_start_selected"), 600);
+              });
+            },
+          },
+          { sep: true },
+          { idx: 3, label: "Batch Pattern Generator…", hint: "Ctrl+B", run: () => openBatchGeneratorModal() },
+          { idx: 4, label: "Import Link List (.txt)…", hint: "Ctrl+I", run: () => runCommand("import-file") },
+        ]);
+      }
+    });
+
+    // Delegated History actions
+    $("#history-list").addEventListener("click", (e) => {
+      const actBtn = e.target.closest("[data-dl-act]");
+      if (!actBtn) return;
+      const id = actBtn.dataset.id;
+      const act = actBtn.dataset.dlAct;
+      const item = state.downloads.find((d) => d.id === id);
+      if (!item) return;
+      if (act === "open-file") callBackend("open_file", { path: `${item.save_dir}/${item.filename}` });
+      else if (act === "open-folder") callBackend("open_folder", { path: item.save_dir });
+      else if (act === "inspect") {
+        state.inspectedId = id;
+        renderInspector(true);
+      } else if (act === "redownload") {
+        callBackend("download_redownload", { id });
+        showToast("Queued", `Re-downloading ${item.filename}`, "info");
+      } else if (act === "copy-url") {
+        callBackend("copy_text", { text: item.url });
+        showToast("Copied", "URL copied to clipboard", "success");
+      }
+    });
+
+    // Delegated LinkGrabber events (including Collapsible Packages)
+    const grabList = $("#grabber-list");
+    grabList.addEventListener("change", (e) => {
+      const pkgChk = e.target.closest("[data-pkg-check]");
+      if (pkgChk) {
+        callBackend("grabber_toggle_package", {
+          package_name: pkgChk.dataset.pkgCheck,
+          selected: pkgChk.checked,
+        });
+        return;
+      }
+      const sel = e.target.closest("[data-grab-sel]");
+      if (sel) {
+        callBackend("grabber_update_item", { id: sel.dataset.grabSel, selected: sel.checked });
+        return;
+      }
+      const fmt = e.target.closest("[data-grab-fmt]");
+      if (fmt) {
+        callBackend("grabber_update_item", { id: fmt.dataset.grabFmt, selected_format: fmt.value });
+        return;
+      }
+      const nameIn = e.target.closest("[data-grab-name]");
+      if (nameIn) {
+        callBackend("grabber_update_item", { id: nameIn.dataset.grabName, filename: nameIn.value });
+      }
+    });
+    grabList.addEventListener("click", (e) => {
+      const pkgDir = e.target.closest("[data-pkg-dir]");
+      if (pkgDir) {
+        e.stopPropagation();
+        const pkgName = pkgDir.dataset.pkgDir;
+        callBackend("pick_folder", { initial: state.settings.download_dir }).then((res) => {
+          if (res && res.path) {
+            callBackend("grabber_set_package_dir", { package_name: pkgName, save_dir: res.path });
+            showToast("Package Folder Set", `${pkgName} → ${res.path}`, "info");
+          }
+        });
+        return;
+      }
+      if (e.target.closest("[data-pkg-check]")) {
+        e.stopPropagation();
+        return;
+      }
+      const pkgToggle = e.target.closest("[data-pkg-toggle]");
+      if (pkgToggle) {
+        const pkgName = pkgToggle.dataset.pkgToggle;
+        if (state.collapsedPackages.has(pkgName)) state.collapsedPackages.delete(pkgName);
+        else state.collapsedPackages.add(pkgName);
+        const grp = pkgToggle.closest(".pkg-group");
+        if (grp) grp.classList.toggle("collapsed");
+        return;
+      }
+      const rm = e.target.closest("[data-grab-rm]");
+      if (rm) {
+        callBackend("grabber_remove", { id: rm.dataset.grabRm });
+        return;
+      }
+      const dirBtn = e.target.closest("[data-grab-dir]");
+      if (dirBtn) {
+        const id = dirBtn.dataset.grabDir;
+        callBackend("pick_folder", { initial: state.settings.download_dir }).then((res) => {
+          if (res && res.path) {
+            callBackend("grabber_update_item", { id, save_dir: res.path });
+          }
+        });
+      }
+    });
+
+    // Settings controls
+    $("#btn-browse-dir").addEventListener("click", () => {
+      callBackend("pick_folder", { initial: state.settings.download_dir }).then((res) => {
+        if (res && res.path) updateSetting({ download_dir: res.path });
+      });
+    });
+    $("#set-auto-extract").addEventListener("change", (e) => updateSetting({ auto_extract: e.target.checked }));
+    $("#set-max-concurrent").addEventListener("input", (e) => {
+      $("#val-max-concurrent").textContent = e.target.value;
+    });
+    $("#set-max-concurrent").addEventListener("change", (e) => updateSetting({ max_concurrent: Number(e.target.value) }));
+    $("#set-chunks").addEventListener("input", (e) => {
+      $("#val-chunks").textContent = e.target.value;
+    });
+    $("#set-chunks").addEventListener("change", (e) => updateSetting({ chunks_per_download: Number(e.target.value) }));
+    $("#set-speed-limit").addEventListener("change", (e) => updateSetting({ speed_limit_kbps: Math.max(0, Number(e.target.value)) }));
+    $("#set-clipboard-monitor").addEventListener("change", (e) => updateSetting({ clipboard_monitor: e.target.checked }));
+    $("#set-deep-scan").addEventListener("change", (e) => updateSetting({ deep_page_scan: e.target.checked }));
+    $("#set-auto-start-direct").addEventListener("change", (e) => updateSetting({ auto_start_direct: e.target.checked }));
+    $("#set-default-quality").addEventListener("change", (e) => updateSetting({ default_quality: e.target.value }));
+    $("#set-cookies-browser").addEventListener("change", (e) => updateSetting({ cookies_browser: e.target.value }));
+    $("#set-glow-intensity").addEventListener("change", (e) => updateSetting({ glow_intensity: e.target.value }));
+    $("#set-notifications").addEventListener("change", (e) => updateSetting({ notifications: e.target.checked }));
+    $("#set-show-graph").addEventListener("change", (e) => updateSetting({ show_speed_graph: e.target.checked }));
+    $("#btn-open-updater").addEventListener("click", () => openUpdaterModal());
+    $$("[data-theme-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => updateSetting({ theme: btn.dataset.themePick }));
+    });
+
+    // Inspector & Modal close
+    $("#btn-close-inspector").addEventListener("click", () => {
+      state.inspectedId = null;
+      renderInspector(false);
+    });
+    $("#btn-close-modal").addEventListener("click", closeModal);
+    $("#modal-backdrop").addEventListener("click", (e) => {
+      if (e.target.id === "modal-backdrop") closeModal();
+    });
+
+    // Interactive Liquid Glass Specular Sheen tracking
+    document.addEventListener("pointermove", (e) => {
+      const target = e.target.closest(".glass-card, .omnibar-shell, .settings-card");
+      if (!target) return;
+      const rect = target.getBoundingClientRect();
+      target.style.setProperty("--mx", `${e.clientX - rect.left}px`);
+      target.style.setProperty("--my", `${e.clientY - rect.top}px`);
+    });
+
+    // Full-window Drag & Drop URLs or .txt files
+    let dragDepth = 0;
+    const dropOverlay = $("#drop-overlay");
+    window.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      dragDepth++;
+      dropOverlay.classList.remove("hidden");
+    });
+    window.addEventListener("dragover", (e) => e.preventDefault());
+    window.addEventListener("dragleave", () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dropOverlay.classList.add("hidden");
+    });
+    window.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      dropOverlay.classList.add("hidden");
+      let text = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain") || "";
+      if (!text && e.dataTransfer.files && e.dataTransfer.files.length) {
+        const chunks = [];
+        for (const f of e.dataTransfer.files) {
+          if (f.size < 2 * 1024 * 1024) {
+            chunks.push(await f.text());
+          }
+        }
+        text = chunks.join("\n");
+      }
+      if (text.trim()) {
+        switchView("grabber");
+        callBackend("grab_links", { text, source: "drop" });
+      }
+    });
+
+    // Global Keyboard Shortcuts
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        closeAllMenus();
+        closeSelectPortal();
+        closeContextMenu();
+        closeModal();
+        state.inspectedId = null;
+        renderInspector(false);
+      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        runCommand("paste-grab");
+      } else if (e.ctrlKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        runCommand("focus-omnibar");
+      } else if (e.ctrlKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        openBatchGeneratorModal();
+      } else if (e.ctrlKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        runCommand("import-file");
+      } else if (e.ctrlKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        runCommand("toggle-clipboard");
+      } else if (e.ctrlKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        runCommand("open-downloads-dir");
+      } else if (e.ctrlKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        runCommand("toggle-theme");
+      } else if (e.ctrlKey && e.key.toLowerCase() === "q") {
+        e.preventDefault();
+        runCommand("quit");
+      } else if (e.ctrlKey && e.key === "Enter" && state.activeView === "grabber") {
+        e.preventDefault();
+        runCommand("grabber-start-selected");
+      } else if (e.key === "F5") {
+        e.preventDefault();
+        runCommand("start-all");
+      } else if (e.key === "F6") {
+        e.preventDefault();
+        runCommand("pause-all");
+      } else if (e.key === "?" && document.activeElement.tagName !== "TEXTAREA" && document.activeElement.tagName !== "INPUT") {
+        openShortcutsModal();
+      }
+    });
+  }
+
+  // ---------------- Boot ----------------
+  document.addEventListener("DOMContentLoaded", () => {
+    wireUI();
+    syncAllCustomSelects();
+    callBackend("init")
+      .then((data) => {
+        if (data.app) state.app = data.app;
+        if (data.settings) Object.assign(state.settings, data.settings);
+        state.downloads = data.downloads || [];
+        state.grabbed = data.grabbed || [];
+        state.analyzingCount = data.analyzing_count || 0;
+        state.totalSpeedBps = data.total_speed_bps || 0;
+        state.peakSpeedBps = data.peak_speed_bps || 0;
+        state.activeCount = data.active_count || 0;
+        state.queuedCount = data.queued_count || 0;
+        state.diskFreeBytes = data.disk_free_bytes || 0;
+        state.diskTotalBytes = data.disk_total_bytes || 0;
+        state.speedHistory = data.speed_history || state.speedHistory;
+        state.engines = data.engines || [];
+        state.installedPackages = data.installed_packages || {};
+
+        applyWindowState(!!data.maximized);
+        applyVisualSettings();
+        renderThroughput();
+        updateBadges();
+        renderDownloads();
+        renderGrabber(true);
+        renderHistory();
+      })
+      .catch((err) => {
+        showToast("Initialization Error", err.message, "error");
+      });
+  });
+})();

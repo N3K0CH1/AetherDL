@@ -1,0 +1,383 @@
+"""GTK4 + WebKitGTK 6.0 native Linux window, clipboard monitor, and notifications."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Callable
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("WebKit", "6.0")
+gi.require_version("Notify", "0.7")
+
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Notify, WebKit
+
+from . import APP_ID, APP_NAME
+from .bridge import Bridge
+from .database import Database
+from .downloader import DownloadManager
+from .link_analyzer import extract_urls
+
+
+class AetherWindow(Gtk.ApplicationWindow):
+    """Frameless rounded desktop window embedding the WebKitGTK 6.0 UI."""
+
+    RESIZE_MARGIN = 8
+
+    def __init__(self, app: Gtk.Application) -> None:
+        super().__init__(application=app, title=APP_NAME)
+        self.set_default_size(1340, 860)
+        self.set_size_request(960, 640)
+        self.set_decorated(False)
+        self.add_css_class("aether-frameless")
+        self.set_icon_name(APP_ID)
+
+        self._drag_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self._last_press: tuple[Gdk.Device | None, float, float, int] = (None, 0.0, 0.0, 0)
+        self._init_icon_theme_and_css()
+
+        self.db = Database()
+        self.settings = self.db.load_settings()
+        self.downloader = DownloadManager(self.db, self.settings)
+        self.bridge = Bridge(self, self.db, self.downloader, self.settings)
+
+        self._last_clip_hash = ""
+        self._own_copied_hash = ""
+        self._clip_seeded = False
+        self._notif_ready = Notify.init(APP_NAME)
+
+        # Configure WebKitGTK 6.0 UserContentManager & WebView
+        ucm = WebKit.UserContentManager()
+        ucm.register_script_message_handler("aether", None)
+        ucm.connect("script-message-received::aether", self._on_script_message)
+
+        self.webview = WebKit.WebView(user_content_manager=ucm)
+        ws = self.webview.get_settings()
+        ws.set_enable_developer_extras(True)
+        ws.set_allow_file_access_from_file_urls(True)
+        ws.set_allow_universal_access_from_file_urls(True)
+        ws.set_enable_smooth_scrolling(True)
+
+        self.set_theme_bg(self.settings.theme)
+
+        self.webview.connect("context-menu", self._on_context_menu)
+        self.set_child(self.webview)
+
+        # Native Wayland edge resizing & titlebar drag spacer
+        motion_ctrl = Gtk.EventControllerMotion.new()
+        motion_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        motion_ctrl.connect("motion", self._on_pointer_motion)
+        self.add_controller(motion_ctrl)
+
+        click_ctrl = Gtk.GestureClick.new()
+        click_ctrl.set_button(1)
+        click_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click_ctrl.connect("pressed", self._on_pointer_pressed)
+        self.add_controller(click_ctrl)
+
+        self.connect("notify::maximized", self._on_maximized_changed)
+
+        ui_index = Path(__file__).resolve().parent / "ui" / "index.html"
+        self.webview.load_uri(ui_index.as_uri())
+
+        # Wayland-compatible Clipboard Monitoring
+        display = Gdk.Display.get_default()
+        self._clipboard = display.get_clipboard() if display else None
+        if self._clipboard is not None:
+            self._clipboard.connect("changed", self._on_clipboard_changed)
+        self.connect("notify::is-active", self._on_active_changed)
+        self.connect("close-request", self._on_close_request)
+
+    def _init_icon_theme_and_css(self) -> None:
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+        assets_dir = Path(__file__).resolve().parent.parent / "assets"
+        if assets_dir.exists():
+            icon_theme = Gtk.IconTheme.get_for_display(display)
+            icon_theme.add_search_path(str(assets_dir))
+        Gtk.Window.set_default_icon_name(APP_ID)
+
+        css = Gtk.CssProvider()
+        css.load_from_string(
+            """
+            window.aether-frameless,
+            window.aether-frameless > contents {
+                background-color: transparent;
+                border-radius: 20px;
+                box-shadow: none;
+            }
+            window.aether-frameless.maximized,
+            window.aether-frameless.maximized > contents {
+                border-radius: 0px;
+            }
+            """
+        )
+        Gtk.StyleContext.add_provider_for_display(
+            display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    def _edge_at(self, x: float, y: float) -> tuple[Gdk.SurfaceEdge | None, str]:
+        if self.is_maximized():
+            return None, "default"
+        w = self.get_width()
+        h = self.get_height()
+        m = self.RESIZE_MARGIN
+        left = x <= m
+        right = x >= (w - m)
+        top = y <= m
+        bottom = y >= (h - m)
+
+        if top and left:
+            return Gdk.SurfaceEdge.NORTH_WEST, "nw-resize"
+        if top and right:
+            return Gdk.SurfaceEdge.NORTH_EAST, "ne-resize"
+        if bottom and left:
+            return Gdk.SurfaceEdge.SOUTH_WEST, "sw-resize"
+        if bottom and right:
+            return Gdk.SurfaceEdge.SOUTH_EAST, "se-resize"
+        if top:
+            return Gdk.SurfaceEdge.NORTH, "n-resize"
+        if bottom:
+            return Gdk.SurfaceEdge.SOUTH, "s-resize"
+        if left:
+            return Gdk.SurfaceEdge.WEST, "w-resize"
+        if right:
+            return Gdk.SurfaceEdge.EAST, "e-resize"
+        return None, "default"
+
+    def _on_pointer_motion(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
+        _edge, cursor_name = self._edge_at(x, y)
+        self.set_cursor(Gdk.Cursor.new_from_name(cursor_name, None))
+
+    def _on_pointer_pressed(
+        self, gesture: Gtk.GestureClick, _n_press: int, x: float, y: float
+    ) -> None:
+        surface = self.get_surface()
+        if not isinstance(surface, Gdk.Toplevel):
+            return
+        device = gesture.get_current_event_device()
+        timestamp = gesture.get_current_event_time()
+        self._last_press = (device, x, y, timestamp)
+
+        edge, _ = self._edge_at(x, y)
+        if edge is not None:
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            surface.begin_resize(edge, device, 1, x, y, timestamp)
+
+    def window_begin_drag(self) -> bool:
+        """Initiate native Wayland/X11 window move using the latest pointer press serial."""
+        surface = self.get_surface()
+        device, x, y, timestamp = self._last_press
+        if isinstance(surface, Gdk.Toplevel) and device is not None:
+            surface.begin_move(device, 1, x, y, timestamp)
+        return False
+
+    def _on_maximized_changed(self, *_args: object) -> None:
+        is_max = self.is_maximized()
+        if is_max:
+            self.add_css_class("maximized")
+        else:
+            self.remove_css_class("maximized")
+        self.bridge.emit_event("window_state_changed", {"maximized": is_max})
+
+    def set_drag_region(self, x1: float, x2: float, y1: float, y2: float) -> bool:
+        self._drag_rect = (float(x1), float(x2), float(y1), float(y2))
+        return False
+
+    def window_minimize(self) -> bool:
+        self.minimize()
+        return False
+
+    def window_toggle_maximize(self) -> bool:
+        if self.is_maximized():
+            self.unmaximize()
+        else:
+            self.maximize()
+        return False
+
+    def window_close(self) -> bool:
+        self.close()
+        return False
+
+    def _on_context_menu(self, *_args: object) -> bool:
+        # Suppress default WebKit context menu so our custom glass UI feels native
+        return True
+
+    def _on_script_message(self, _ucm: WebKit.UserContentManager, js_value: object) -> None:
+        try:
+            raw = js_value.to_string()  # type: ignore[attr-defined]
+        except Exception:
+            return
+        self.bridge.handle_message(raw)
+
+    def set_theme_bg(self, theme: str) -> bool:
+        """Use transparent WebView backdrop so frameless rounded window corners clip cleanly."""
+        bg = Gdk.RGBA()
+        bg.red = 0.0
+        bg.green = 0.0
+        bg.blue = 0.0
+        bg.alpha = 0.0
+        self.webview.set_background_color(bg)
+        return False
+
+    def eval_js(self, script: str) -> bool:
+        """Evaluate JavaScript on the WebView (must run on GTK main thread)."""
+        try:
+            self.webview.evaluate_javascript(script, -1, None, None, None, None, None)
+        except Exception:
+            pass
+        return False
+
+    def _on_clipboard_changed(self, clipboard: Gdk.Clipboard) -> None:
+        if not self.bridge.settings.clipboard_monitor:
+            return
+        self._check_clipboard(clipboard)
+
+    def _on_active_changed(self, *_args: object) -> None:
+        if self.is_active() and self.bridge.settings.clipboard_monitor and self._clipboard:
+            self._check_clipboard(self._clipboard)
+
+    def _check_clipboard(self, clipboard: Gdk.Clipboard) -> None:
+        clipboard.read_text_async(None, self._on_clipboard_text_ready)
+
+    def _on_clipboard_text_ready(self, clipboard: Gdk.Clipboard, res: Gio.AsyncResult) -> None:
+        try:
+            text = clipboard.read_text_finish(res)
+        except Exception:
+            self._clip_seeded = True
+            return
+        if not text:
+            self._clip_seeded = True
+            return
+        digest = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
+        if not self._clip_seeded:
+            self._clip_seeded = True
+            self._last_clip_hash = digest
+            return
+        if digest == self._last_clip_hash or digest == self._own_copied_hash:
+            return
+        self._last_clip_hash = digest
+        urls = extract_urls(text)
+        if urls:
+            self.bridge.grab_links_from_text("\n".join(urls), source="clipboard")
+
+    def read_clipboard_text(self, callback: Callable[[str | None], None]) -> None:
+        if not self._clipboard:
+            callback(None)
+            return
+
+        def on_done(cb: Gdk.Clipboard, res: Gio.AsyncResult) -> None:
+            try:
+                callback(cb.read_text_finish(res))
+            except Exception:
+                callback(None)
+
+        self._clipboard.read_text_async(None, on_done)
+
+    def copy_to_clipboard(self, text: str) -> None:
+        if not self._clipboard:
+            return
+        self._own_copied_hash = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
+        val = GObject.Value(str, text)
+        self._clipboard.set_content(Gdk.ContentProvider.new_for_value(val))
+
+    def pick_folder(self, initial_dir: str, callback: Callable[[str | None], None]) -> None:
+        dialog = Gtk.FileDialog(title="Select Download Folder")
+        if initial_dir and Path(initial_dir).exists():
+            dialog.set_initial_folder(Gio.File.new_for_path(initial_dir))
+
+        def on_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                folder = dlg.select_folder_finish(res)
+                callback(folder.get_path() if folder else None)
+            except Exception:
+                callback(None)
+
+        dialog.select_folder(self, None, on_done)
+
+    def pick_text_file(self, callback: Callable[[str | None, str | None], None]) -> None:
+        dialog = Gtk.FileDialog(title="Import Link List (.txt)")
+        filt = Gtk.FileFilter()
+        filt.set_name("Text & Link Files")
+        filt.add_pattern("*.txt")
+        filt.add_pattern("*.urls")
+        filt.add_pattern("*.list")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(filt)
+        dialog.set_filters(filters)
+
+        def on_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gfile = dlg.open_finish(res)
+                if not gfile:
+                    callback(None, None)
+                    return
+                path = gfile.get_path()
+                if not path:
+                    callback(None, None)
+                    return
+                p = Path(path)
+                content = p.read_text(encoding="utf-8", errors="replace")
+                callback(content, p.name)
+            except Exception:
+                callback(None, None)
+
+        dialog.open(self, None, on_done)
+
+    def send_notification(self, title: str, body: str) -> None:
+        if not self._notif_ready:
+            return
+
+        def _show() -> bool:
+            try:
+                n = Notify.Notification.new(title, body, APP_ID)
+                n.show()
+            except Exception:
+                pass
+            return False
+
+        GLib.idle_add(_show)
+
+    def _on_close_request(self, *_args: object) -> bool:
+        self.downloader.shutdown()
+        self.db.close()
+        return False
+
+
+class AetherApplication(Gtk.Application):
+    """GTK4 Application wrapper for AetherDL."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self._window: AetherWindow | None = None
+
+    def do_activate(self) -> None:
+        if self._window is None:
+            self._window = AetherWindow(self)
+        self._window.present()
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        self.activate()
+        args = command_line.get_arguments()[1:]
+        if args and self._window is not None:
+            collected: list[str] = []
+            for arg in args:
+                p = Path(arg)
+                if p.is_file() and p.stat().st_size < 2 * 1024 * 1024:
+                    try:
+                        collected.append(p.read_text(encoding="utf-8", errors="replace"))
+                        continue
+                    except OSError:
+                        pass
+                collected.append(arg)
+            joined = "\n".join(collected)
+            if joined.strip():
+                self._window.bridge.grab_links_from_text(joined, source="cli")
+        return 0

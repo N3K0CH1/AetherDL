@@ -1,0 +1,65 @@
+# AetherDL
+
+**Version 1.0.0** • Developer: **N3K0CH1**
+
+A modern Linux desktop download manager inspired by JDownloader, featuring an **iOS 27 Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
+
+## Highlights
+
+- **Universal Link Support**:
+  - **Multi-Chunk HTTP/HTTPS Engine** (up to 16 parallel byte-range connections with pause/resume).
+  - **`yt-dlp` + `ffmpeg` Integration** for 1,000+ video/audio platforms, playlists, 4K/1080p/720p muxing, and MP3/FLAC extraction.
+  - **Deep Webpage Link Scraper** (BeautifulSoup4) for release pages, directory listings, and embedded media.
+- **LinkGrabber Workflow**: Paste URLs, drop `.txt` lists anywhere, pass URLs via CLI (`aether-dl <url>`), or let the **Wayland-aware Clipboard Monitor** auto-capture copied links.
+- **Instant Download Mode**: Use **Download Now** (`Ctrl+Shift+Enter`) or enable **Auto-Start Direct Links** in Settings to skip staging for single direct files.
+- **Cloud & Obfuscated Links**: Google Drive, Dropbox, GitHub `/blob/`, Pixeldrain, OneDrive and MediaFire share links resolve to direct downloads; FTP/FTPS, `data:` URIs, `hxxps://` and Base64-encoded URLs are understood.
+- **Batch Patterns** (`Ctrl+B`, Tools menu): expand `file[01-10].zip` into many links.
+- **Organisation**: category filters (Video, Audio, Archives, Software, Documents), collapsible LinkGrabber packages, right-click context menus, move-to-top / force-start.
+- **Integrity & Access**: SHA-256 verifier in the Transfer Inspector; optional browser cookies for age-gated media.
+- **Built-in Updater** (Tools → Package & Engine Updater): shows installed vs. latest version of yt-dlp, httpx, beautifulsoup4, lxml with one-click update.
+- **Auto-Extract Archives**: Automatically unpacks `.zip`, `.tar.gz`, `.tar.xz`, `.7z`, and `.rar` files.
+- **iOS 27 Liquid Glass UI**: Frosted translucent glass surfaces, interactive specular light sheen, category-colored breathing glows, live speed sparkline, disk telemetry footer, and Dark/Light themes.
+
+## Installing on Any Linux Distro (Shareable Release)
+
+Share either `dist/AetherDL-1.0.0-linux-installer.run` or `dist/AetherDL-1.0.0-linux.tar.gz`:
+
+### Option A — Single-File Installer (Recommended)
+```bash
+chmod +x AetherDL-1.0.0-linux-installer.run
+./AetherDL-1.0.0-linux-installer.run
+```
+- Installs cleanly under `~/.local/share/aether-dl/app` without `sudo`.
+- Checks GTK4 + WebKitGTK 6.0 bindings (and prints distro-specific install commands for Fedora/Bazzite, Ubuntu/Debian, Arch, or openSUSE if missing).
+- Creates `~/.local/bin/aether-dl` and adds **AetherDL** to your Linux app menu.
+- Uninstall anytime with `~/.local/share/aether-dl/uninstall.sh`.
+
+### Option B — Portable Archive
+```bash
+tar -xzf AetherDL-1.0.0-linux.tar.gz
+cd AetherDL-1.0.0-linux
+./install.sh
+```
+
+### Building Release Artifacts Yourself
+```bash
+./scripts/build-release.sh
+```
+
+## Running from Source
+
+```bash
+./run.sh
+```
+
+## Shortcuts
+
+- `Ctrl+N` — Focus Omnibar
+- `Ctrl+Shift+Enter` — Instant Download Now
+- `Ctrl+I` — Import `.txt` link list
+- `Ctrl+M` — Toggle Clipboard Monitor
+- `Ctrl+O` — Open Downloads folder
+- `Ctrl+T` — Toggle Dark / Light theme
+- `F5` / `F6` — Start All / Pause All
+- `Ctrl+Enter` — Send selected LinkGrabber items to Downloads
+- `Ctrl+Q` — Quit

@@ -1,0 +1,214 @@
+"""Core data models for AetherDL."""
+
+from __future__ import annotations
+
+import os
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+VALID_COOKIES_BROWSERS = ("none", "firefox", "chrome", "chromium", "brave", "edge")
+
+
+def default_download_dir() -> str:
+    """Return the user's Downloads directory or home fallback."""
+    xdg_dl = Path.home() / "Downloads"
+    if xdg_dl.exists() or os.access(Path.home(), os.W_OK):
+        return str(xdg_dl)
+    return str(Path.home())
+
+
+@dataclass
+class ChunkState:
+    """Progress state of a single HTTP byte-range chunk."""
+
+    id: int
+    start: int
+    end: int
+    current: int
+
+    def to_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ChunkState":
+        return cls(
+            id=int(data.get("id", 0)),
+            start=int(data.get("start", 0)),
+            end=int(data.get("end", 0)),
+            current=int(data.get("current", 0)),
+        )
+
+
+@dataclass
+class DownloadItem:
+    """Represents a queued, active, paused, completed, or failed download."""
+
+    url: str
+    filename: str
+    save_dir: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    resolved_url: str = ""
+    package_name: str = "Direct Downloads"
+    engine: str = "http"  # "http" | "ytdlp" | "ftp" | "data"
+    format_id: str = "best"
+    quality_label: str = "Original"
+    category: str = "other"  # video | audio | archive | software | document | image | other
+    thumbnail: str = ""
+    total_bytes: int = 0
+    downloaded_bytes: int = 0
+    speed_bps: float = 0.0
+    eta_seconds: int = 0
+    status: str = "queued"  # queued | downloading | paused | extracting | completed | failed
+    error: str = ""
+    chunks: list[dict[str, int]] = field(default_factory=list)
+    supports_range: bool = False
+    created_at: float = field(default_factory=time.time)
+    completed_at: float | None = None
+    auto_extract: bool = True
+    priority: int = 0
+    sha256: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DownloadItem":
+        return cls(
+            id=str(data.get("id") or uuid.uuid4().hex[:12]),
+            url=str(data.get("url", "")),
+            resolved_url=str(data.get("resolved_url", "")),
+            filename=str(data.get("filename", "download")),
+            package_name=str(data.get("package_name", "Direct Downloads")),
+            save_dir=str(data.get("save_dir") or default_download_dir()),
+            engine=str(data.get("engine", "http")),
+            format_id=str(data.get("format_id", "best")),
+            quality_label=str(data.get("quality_label", "Original")),
+            category=str(data.get("category", "other")),
+            thumbnail=str(data.get("thumbnail", "")),
+            total_bytes=int(data.get("total_bytes", 0) or 0),
+            downloaded_bytes=int(data.get("downloaded_bytes", 0) or 0),
+            speed_bps=float(data.get("speed_bps", 0.0) or 0.0),
+            eta_seconds=int(data.get("eta_seconds", 0) or 0),
+            status=str(data.get("status", "queued")),
+            error=str(data.get("error", "")),
+            chunks=list(data.get("chunks") or []),
+            supports_range=bool(data.get("supports_range", False)),
+            created_at=float(data.get("created_at") or time.time()),
+            completed_at=data.get("completed_at"),
+            auto_extract=bool(data.get("auto_extract", True)),
+            priority=int(data.get("priority", 0) or 0),
+            sha256=str(data.get("sha256", "") or ""),
+        )
+
+
+@dataclass
+class GrabbedItem:
+    """Staged item inside LinkGrabber awaiting user confirmation."""
+
+    url: str
+    filename: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    resolved_url: str = ""
+    package_name: str = "Grabbed Links"
+    size_bytes: int = 0
+    engine: str = "http"
+    category: str = "other"
+    thumbnail: str = ""
+    duration: int = 0
+    uploader: str = ""
+    formats: list[dict[str, str]] = field(default_factory=list)
+    selected_format: str = "best"
+    selected: bool = True
+    status: str = "ready"  # ready | analyzing | error
+    error: str = ""
+    supports_range: bool = False
+    save_dir: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "GrabbedItem":
+        return cls(
+            id=str(data.get("id") or uuid.uuid4().hex[:12]),
+            url=str(data.get("url", "")),
+            resolved_url=str(data.get("resolved_url", "")),
+            filename=str(data.get("filename", "download")),
+            package_name=str(data.get("package_name", "Grabbed Links")),
+            size_bytes=int(data.get("size_bytes", 0) or 0),
+            engine=str(data.get("engine", "http")),
+            category=str(data.get("category", "other")),
+            thumbnail=str(data.get("thumbnail", "")),
+            duration=int(data.get("duration", 0) or 0),
+            uploader=str(data.get("uploader", "")),
+            formats=list(data.get("formats") or []),
+            selected_format=str(data.get("selected_format", "best")),
+            selected=bool(data.get("selected", True)),
+            status=str(data.get("status", "ready")),
+            error=str(data.get("error", "")),
+            supports_range=bool(data.get("supports_range", False)),
+            save_dir=str(data.get("save_dir", "")),
+        )
+
+
+@dataclass
+class AppSettings:
+    """User preferences persisted in SQLite."""
+
+    download_dir: str = field(default_factory=default_download_dir)
+    max_concurrent: int = 3
+    chunks_per_download: int = 8
+    speed_limit_kbps: int = 0  # 0 = unlimited
+    theme: str = "dark"  # dark | light
+    glow_intensity: str = "vivid"  # subtle | vivid | ultra
+    card_density: str = "comfortable"  # comfortable | compact
+    clipboard_monitor: bool = True
+    auto_extract: bool = True
+    deep_page_scan: bool = True
+    auto_start_direct: bool = False
+    default_quality: str = "best"  # best | 2160p | 1080p | 720p | audio_mp3 | audio_flac
+    cookies_browser: str = "none"  # none | firefox | chrome | chromium | brave | edge
+    show_speed_graph: bool = True
+    notifications: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "AppSettings":
+        defaults = cls()
+        cb = str(data.get("cookies_browser", defaults.cookies_browser)).lower()
+        return cls(
+            download_dir=str(data.get("download_dir") or defaults.download_dir),
+            max_concurrent=max(1, min(10, int(data.get("max_concurrent", defaults.max_concurrent)))),
+            chunks_per_download=max(1, min(16, int(data.get("chunks_per_download", defaults.chunks_per_download)))),
+            speed_limit_kbps=max(0, int(data.get("speed_limit_kbps", defaults.speed_limit_kbps))),
+            theme=data.get("theme") if data.get("theme") in ("dark", "light") else defaults.theme,
+            glow_intensity=(
+                data.get("glow_intensity")
+                if data.get("glow_intensity") in ("subtle", "vivid", "ultra")
+                else defaults.glow_intensity
+            ),
+            card_density=(
+                data.get("card_density")
+                if data.get("card_density") in ("comfortable", "compact")
+                else defaults.card_density
+            ),
+            clipboard_monitor=bool(data.get("clipboard_monitor", defaults.clipboard_monitor)),
+            auto_extract=bool(data.get("auto_extract", defaults.auto_extract)),
+            deep_page_scan=bool(data.get("deep_page_scan", defaults.deep_page_scan)),
+            auto_start_direct=bool(data.get("auto_start_direct", defaults.auto_start_direct)),
+            default_quality=(
+                data.get("default_quality")
+                if data.get("default_quality")
+                in ("best", "2160p", "1080p", "720p", "audio_mp3", "audio_flac")
+                else defaults.default_quality
+            ),
+            cookies_browser=cb if cb in VALID_COOKIES_BROWSERS else defaults.cookies_browser,
+            show_speed_graph=bool(data.get("show_speed_graph", defaults.show_speed_graph)),
+            notifications=bool(data.get("notifications", defaults.notifications)),
+        )

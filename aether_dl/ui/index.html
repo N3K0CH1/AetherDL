@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-glow="vivid" data-density="comfortable" data-downloading="false">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AetherDL</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="window-shell" id="window-shell">
+    <!-- Living iOS 27 Liquid Glass Ambient Aurora Backdrop -->
+    <div class="ambient-backdrop" aria-hidden="true">
+      <div class="aurora-orb orb-1"></div>
+      <div class="aurora-orb orb-2"></div>
+      <div class="aurora-orb orb-3"></div>
+      <div class="aurora-orb orb-4"></div>
+      <div class="ambient-grid"></div>
+    </div>
+
+    <!-- Full-window Drag & Drop Portal Overlay -->
+    <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+      <div class="drop-portal glass-surface">
+        <div class="drop-portal-ring"></div>
+        <svg class="drop-portal-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <path d="M12 3v12m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round"/>
+        </svg>
+        <h2>Drop Any Link, Playlist, or .txt List</h2>
+        <p>Direct HTTP/FTP, YouTube &amp; 1,000+ media sites, Google Drive, Dropbox, GitHub, and webpage assets</p>
+      </div>
+    </div>
+
+    <div class="app-frame">
+      <!-- Unified Top Liquid Glass Title & Menu Bar -->
+      <header class="menubar glass-surface" data-drag-region="true">
+        <div class="menubar-left" data-drag-region="true">
+          <div class="menu-brand" data-drag-region="true" title="AetherDL — Universal Download Manager">
+            <div class="brand-prism-mini">
+              <svg viewBox="0 0 32 32" fill="none">
+                <defs>
+                  <linearGradient id="brandMiniGrad" x1="4" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#38bdf8"/>
+                    <stop offset="50%" stop-color="#818cf8"/>
+                    <stop offset="100%" stop-color="#f472b6"/>
+                  </linearGradient>
+                </defs>
+                <path d="M16 3L27.5 9.6v12.8L16 29 4.5 22.4V9.6L16 3z" fill="url(#brandMiniGrad)" fill-opacity="0.28" stroke="url(#brandMiniGrad)" stroke-width="2"/>
+                <path d="M16 9v11m0 0-4.2-4.2M16 20l4.2-4.2" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <span class="brand-name-mini">AetherDL</span>
+          </div>
+
+          <nav class="menu-items" role="menubar">
+            <!-- File Menu -->
+            <div class="menu-root" data-menu="file">
+              <button class="menu-trigger" type="button">File</button>
+              <div class="menu-dropdown glass-surface">
+                <button class="menu-action" data-cmd="focus-omnibar">
+                  <span>Add Links</span><kbd>Ctrl+N</kbd>
+                </button>
+                <button class="menu-action" data-cmd="paste-grab">
+                  <span>Paste &amp; Analyze Clipboard</span><kbd>Ctrl+Shift+V</kbd>
+                </button>
+                <button class="menu-action" data-cmd="import-file">
+                  <span>Import Link List (.txt)…</span><kbd>Ctrl+I</kbd>
+                </button>
+                <button class="menu-action" data-cmd="open-downloads-dir">
+                  <span>Open Downloads Folder</span><kbd>Ctrl+O</kbd>
+                </button>
+                <div class="menu-sep"></div>
+                <button class="menu-action danger" data-cmd="quit">
+                  <span>Quit AetherDL</span><kbd>Ctrl+Q</kbd>
+                </button>
+              </div>
+            </div>
+
+            <!-- Downloads Menu -->
+            <div class="menu-root" data-menu="downloads">
+              <button class="menu-trigger" type="button">Downloads</button>
+              <div class="menu-dropdown glass-surface">
+                <button class="menu-action" data-cmd="start-all">
+                  <span>Start / Resume All</span><kbd>F5</kbd>
+                </button>
+                <button class="menu-action" data-cmd="pause-all">
+                  <span>Pause All</span><kbd>F6</kbd>
+                </button>
+                <button class="menu-action" data-cmd="clear-completed">
+                  <span>Clear Completed</span>
+                </button>
+                <div class="menu-sep"></div>
+                <button class="menu-action" data-cmd="toggle-auto-extract">
+                  <span>Auto-Extract Archives</span>
+                  <span class="menu-check" id="menu-check-extract">✓</span>
+                </button>
+                <div class="menu-sep"></div>
+                <div class="menu-label">Speed Limit</div>
+                <div class="menu-speed-grid">
+                  <button class="menu-pill" data-speed="0">Unlimited</button>
+                  <button class="menu-pill" data-speed="20480">20 MB/s</button>
+                  <button class="menu-pill" data-speed="10240">10 MB/s</button>
+                  <button class="menu-pill" data-speed="5120">5 MB/s</button>
+                  <button class="menu-pill" data-speed="1024">1 MB/s</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- LinkGrabber Menu -->
+            <div class="menu-root" data-menu="grabber">
+              <button class="menu-trigger" type="button">LinkGrabber</button>
+              <div class="menu-dropdown glass-surface">
+                <button class="menu-action" data-cmd="toggle-clipboard">
+                  <span>Clipboard Monitor</span>
+                  <span style="display:flex;align-items:center;gap:8px"><kbd>Ctrl+M</kbd><span class="menu-check" id="menu-check-clip">✓</span></span>
+                </button>
+                <button class="menu-action" data-cmd="toggle-deep-scan">
+                  <span>Deep Webpage Link Scan</span>
+                  <span class="menu-check" id="menu-check-deep">✓</span>
+                </button>
+                <button class="menu-action" data-cmd="toggle-auto-direct">
+                  <span>Auto-Start Direct Links</span>
+                  <span class="menu-check" id="menu-check-autodirect">✓</span>
+                </button>
+                <div class="menu-sep"></div>
+                <button class="menu-action" data-cmd="grabber-start-selected">
+                  <span>Send Selected to Downloads</span><kbd>Ctrl+Enter</kbd>
+                </button>
+                <button class="menu-action danger" data-cmd="grabber-clear">
+                  <span>Clear LinkGrabber</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Tools Menu -->
+            <div class="menu-root" data-menu="tools">
+              <button class="menu-trigger" type="button">Tools</button>
+              <div class="menu-dropdown glass-surface">
+                <button class="menu-action" data-cmd="open-batch-gen">
+                  <span>Batch Link Pattern Generator…</span><kbd>Ctrl+B</kbd>
+                </button>
+                <button class="menu-action" data-cmd="open-updater">
+                  <span>Package &amp; Engine Updater…</span>
+                </button>
+                <button class="menu-action" data-cmd="open-engines">
+                  <span>Inspect Active Engines…</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- View Menu -->
+            <div class="menu-root" data-menu="view">
+              <button class="menu-trigger" type="button">View</button>
+              <div class="menu-dropdown glass-surface">
+                <button class="menu-action" data-cmd="toggle-theme">
+                  <span>Switch Dark / Light Theme</span><kbd>Ctrl+T</kbd>
+                </button>
+                <button class="menu-action" data-cmd="toggle-speed-graph">
+                  <span>Show Live Speed Graph</span>
+                  <span class="menu-check" id="menu-check-graph">✓</span>
+                </button>
+                <div class="menu-sep"></div>
+                <div class="menu-label">Glow Intensity</div>
+                <div class="menu-speed-grid">
+                  <button class="menu-pill" data-glow-opt="subtle">Subtle</button>
+                  <button class="menu-pill" data-glow-opt="vivid">Vivid</button>
+                  <button class="menu-pill" data-glow-opt="ultra">Ultra</button>
+                </div>
+                <div class="menu-sep"></div>
+                <div class="menu-label">Card Density</div>
+                <div class="menu-speed-grid">
+                  <button class="menu-pill" data-density-opt="comfortable">Comfortable</button>
+                  <button class="menu-pill" data-density-opt="compact">Compact</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Help Menu -->
+            <div class="menu-root" data-menu="help">
+              <button class="menu-trigger" type="button">Help</button>
+              <div class="menu-dropdown glass-surface">
+                <button class="menu-action" data-cmd="open-shortcuts">
+                  <span>Keyboard Shortcuts</span><kbd>?</kbd>
+                </button>
+                <button class="menu-action" data-cmd="open-engines">
+                  <span>Supported Sites &amp; Engines</span>
+                </button>
+                <button class="menu-action" data-cmd="open-updater">
+                  <span>Check for Package Updates…</span>
+                </button>
+                <button class="menu-action" data-cmd="open-about">
+                  <span>About AetherDL</span>
+                </button>
+                <div class="menu-sep"></div>
+                <div class="menu-meta-row">
+                  <span>Version</span>
+                  <span class="version-badge">Version 1.0.0</span>
+                </div>
+                <button class="menu-action developer-credit-item" data-cmd="open-about">
+                  <span>Developer</span>
+                  <span class="dev-badge">N3K0CH1</span>
+                </button>
+              </div>
+            </div>
+          </nav>
+        </div>
+
+        <div class="menubar-drag-spacer" id="menubar-drag-spacer" data-drag-region="true" title="Drag to move window • Double-click to maximize"></div>
+
+        <div class="menubar-right">
+          <div class="status-pill glass-pill" id="top-speed-pill" title="Aggregate active download speed">
+            <span class="pulse-dot" id="top-active-dot"></span>
+            <span id="top-speed-text">0 B/s</span>
+            <span class="pill-sep">•</span>
+            <span id="top-active-text">Idle</span>
+          </div>
+          <button class="icon-pill-btn glass-pill" id="btn-top-theme" title="Toggle Dark / Light Theme (Ctrl+T)">
+            <span id="theme-icon-slot"></span>
+            <span id="theme-label-text">Dark</span>
+          </button>
+
+          <div class="window-controls">
+            <button class="win-btn" id="btn-win-min" title="Minimize" type="button">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3.5 8.5h9" stroke-linecap="round"/></svg>
+            </button>
+            <button class="win-btn" id="btn-win-max" title="Maximize" type="button">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.5" y="3.5" width="9" height="9" rx="2"/></svg>
+            </button>
+            <button class="win-btn close" id="btn-win-close" title="Close" type="button">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Main Workspace Shell -->
+      <div class="workspace">
+        <!-- Floating Left Liquid Glass Sidebar -->
+        <aside class="sidebar glass-surface">
+          <div class="sidebar-section-label">WORKSPACE</div>
+          <nav class="sidebar-nav">
+            <button class="nav-btn active" data-view="downloads">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 3v12m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round"/>
+                </svg>
+              </span>
+              <span class="nav-label">Downloads</span>
+              <span class="nav-badge" id="badge-downloads">0</span>
+            </button>
+
+            <button class="nav-btn" data-view="grabber">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke-linecap="round"/>
+                  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke-linecap="round"/>
+                </svg>
+              </span>
+              <span class="nav-label">LinkGrabber</span>
+              <span class="nav-badge accent" id="badge-grabber">0</span>
+            </button>
+
+            <button class="nav-btn" data-view="history">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="9"/>
+                  <path d="M12 7v5l3 2" stroke-linecap="round"/>
+                </svg>
+              </span>
+              <span class="nav-label">Completed</span>
+              <span class="nav-badge" id="badge-history">0</span>
+            </button>
+
+            <button class="nav-btn" data-view="settings">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="3"/>
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+                </svg>
+              </span>
+              <span class="nav-label">Settings</span>
+            </button>
+          </nav>
+
+          <div class="sidebar-divider"></div>
+          <div class="sidebar-section-label">CATEGORIES</div>
+          <div class="category-nav" id="category-nav">
+            <button class="cat-filter-btn active" data-cat-filter="all">
+              <span class="cat-dot all"></span>
+              <span class="cat-label">All Types</span>
+              <span class="cat-count" id="cat-count-all">0</span>
+            </button>
+            <button class="cat-filter-btn" data-cat-filter="video">
+              <span class="cat-dot video"></span>
+              <span class="cat-label">Video</span>
+              <span class="cat-count" id="cat-count-video">0</span>
+            </button>
+            <button class="cat-filter-btn" data-cat-filter="audio">
+              <span class="cat-dot audio"></span>
+              <span class="cat-label">Audio</span>
+              <span class="cat-count" id="cat-count-audio">0</span>
+            </button>
+            <button class="cat-filter-btn" data-cat-filter="archive">
+              <span class="cat-dot archive"></span>
+              <span class="cat-label">Archives</span>
+              <span class="cat-count" id="cat-count-archive">0</span>
+            </button>
+            <button class="cat-filter-btn" data-cat-filter="software">
+              <span class="cat-dot software"></span>
+              <span class="cat-label">Software</span>
+              <span class="cat-count" id="cat-count-software">0</span>
+            </button>
+            <button class="cat-filter-btn" data-cat-filter="document">
+              <span class="cat-dot document"></span>
+              <span class="cat-label">Documents</span>
+              <span class="cat-count" id="cat-count-document">0</span>
+            </button>
+          </div>
+
+          <!-- Live Bandwidth Sparkline Widget -->
+          <div class="speed-widget glass-card" id="speed-widget">
+            <div class="speed-widget-head">
+              <span class="speed-widget-title">LIVE THROUGHPUT</span>
+              <span class="speed-widget-value" id="widget-speed-val">0 B/s</span>
+            </div>
+            <svg class="speed-sparkline" viewBox="0 0 220 62" preserveAspectRatio="none">
+              <defs>
+                <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="var(--accent-cyan)" stop-opacity="0.45"/>
+                  <stop offset="100%" stop-color="var(--accent-cyan)" stop-opacity="0.0"/>
+                </linearGradient>
+                <linearGradient id="sparkStroke" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="var(--accent-cyan)"/>
+                  <stop offset="50%" stop-color="var(--accent-indigo)"/>
+                  <stop offset="100%" stop-color="var(--accent-pink)"/>
+                </linearGradient>
+              </defs>
+              <path id="spark-area" d="M0 62 L220 62 Z" fill="url(#sparkFill)"/>
+              <path id="spark-line" d="M0 60 L220 60" fill="none" stroke="url(#sparkStroke)" stroke-width="2.4" stroke-linecap="round"/>
+            </svg>
+            <div class="speed-widget-meta">
+              <span id="widget-active-meta">0 active</span>
+              <span id="widget-peak-meta">Peak: 0 B/s</span>
+            </div>
+          </div>
+
+          <!-- Quick Status Toggles -->
+          <div class="sidebar-footer">
+            <button class="quick-toggle-card glass-card" id="btn-quick-clipboard" title="Toggle Automatic Clipboard URL Capture (Ctrl+M)">
+              <span class="toggle-indicator" id="clip-indicator"></span>
+              <div class="toggle-text">
+                <div class="toggle-title">Clipboard Watch</div>
+                <div class="toggle-sub" id="clip-status-label">Active</div>
+              </div>
+            </button>
+          </div>
+        </aside>
+
+        <!-- Main Stage -->
+        <main class="main-stage">
+          <!-- Universal Omnibar -->
+          <section class="omnibar-shell glass-surface" id="omnibar-shell">
+            <div class="scan-beam" id="omnibar-scan-beam"></div>
+            <div class="omnibar-icon" title="Universal Link Engine">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke-linecap="round"/>
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <textarea
+              id="omnibar-input"
+              rows="1"
+              placeholder="Paste any URL, playlist, cloud share, FTP, or [01-10] pattern…"
+              spellcheck="false"
+            ></textarea>
+            <div class="omnibar-actions">
+              <button class="glass-btn subtle" id="btn-paste-grab" title="Paste from clipboard into LinkGrabber (Ctrl+Shift+V)">
+                Paste
+              </button>
+              <button class="glass-btn subtle" id="btn-grab-links" title="Inspect &amp; pick formats in LinkGrabber (Enter)">
+                Grab Links
+              </button>
+              <button class="glass-btn primary glow-cta" id="btn-download-now" title="Start downloading immediately (Ctrl+Shift+Enter)">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
+                  <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span>Download Now</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- View: Downloads -->
+          <section class="view-pane active" id="view-downloads">
+            <div class="view-toolbar">
+              <div class="filter-pills glass-surface">
+                <button class="filter-pill active" data-filter="all">All</button>
+                <button class="filter-pill" data-filter="active">Active</button>
+                <button class="filter-pill" data-filter="queued">Queued</button>
+                <button class="filter-pill" data-filter="completed">Completed</button>
+                <button class="filter-pill" data-filter="failed">Failed</button>
+              </div>
+              <div class="toolbar-right">
+                <input type="search" id="search-downloads" class="glass-input compact" placeholder="Search transfers…" />
+                <button class="glass-btn subtle" id="btn-start-all" title="Start or resume all transfers (F5)">Start All</button>
+                <button class="glass-btn subtle" id="btn-pause-all" title="Pause all active transfers (F6)">Pause All</button>
+                <button class="glass-btn subtle" id="btn-clear-completed">Clear Done</button>
+              </div>
+            </div>
+            <div class="cards-scroll" id="downloads-list"></div>
+          </section>
+
+          <!-- View: LinkGrabber -->
+          <section class="view-pane" id="view-grabber">
+            <div class="view-toolbar">
+              <div class="toolbar-left">
+                <h2 class="view-heading">LinkGrabber Staging</h2>
+                <span class="analyzing-pill hidden" id="analyzing-pill">
+                  <span class="spinner-dot"></span>
+                  <span id="analyzing-text">Analyzing links…</span>
+                </span>
+              </div>
+              <div class="toolbar-right">
+                <select class="glass-select hidden" id="grabber-batch-format" data-custom-select="true" title="Set quality for all media links">
+                  <option value="">Batch Quality…</option>
+                  <option value="best">All: Best Quality</option>
+                  <option value="2160p">All: 4K (2160p)</option>
+                  <option value="1080p">All: 1080p HD</option>
+                  <option value="720p">All: 720p HD</option>
+                  <option value="audio_mp3">All: MP3 320k</option>
+                  <option value="audio_flac">All: FLAC Lossless</option>
+                </select>
+                <button class="glass-btn subtle" id="btn-grabber-batch-dir" title="Set destination folder for all staged items">Folder for All…</button>
+                <button class="glass-btn subtle" id="btn-grabber-select-all">Select All</button>
+                <button class="glass-btn subtle" id="btn-grabber-deselect">None</button>
+                <button class="glass-btn subtle" id="btn-grabber-clear">Clear</button>
+                <button class="glass-btn primary glow-cta" id="btn-grabber-start">
+                  <span>Start Selected (<span id="grabber-selected-count">0</span>)</span>
+                </button>
+              </div>
+            </div>
+            <div class="cards-scroll" id="grabber-list"></div>
+          </section>
+
+          <!-- View: History -->
+          <section class="view-pane" id="view-history">
+            <div class="view-toolbar">
+              <h2 class="view-heading">Completed Downloads</h2>
+              <div class="toolbar-right">
+                <input type="search" id="search-history" class="glass-input compact" placeholder="Search completed…" />
+                <button class="glass-btn subtle" id="btn-history-open-folder">Open Folder</button>
+                <button class="glass-btn subtle" id="btn-history-clear">Clear History</button>
+              </div>
+            </div>
+            <div class="cards-scroll" id="history-list"></div>
+          </section>
+
+          <!-- View: Settings -->
+          <section class="view-pane" id="view-settings">
+            <div class="settings-scroll">
+              <div class="settings-grid">
+                <!-- Destination & Storage -->
+                <div class="settings-card glass-surface">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg></span>
+                    <span>Storage &amp; Extraction</span>
+                  </h3>
+                  <div class="setting-row column">
+                    <label>Default Download Directory</label>
+                    <div class="input-with-btn">
+                      <input type="text" id="set-download-dir" class="glass-input" readonly />
+                      <button class="glass-btn subtle" id="btn-browse-dir">Browse…</button>
+                    </div>
+                  </div>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Auto-Extract Archives</div>
+                      <div class="switch-sub">Automatically unpack .zip, .tar.*, .7z, and .rar files</div>
+                    </div>
+                    <input type="checkbox" id="set-auto-extract" class="glass-switch" />
+                  </label>
+                </div>
+
+                <!-- Speed & Parallelism -->
+                <div class="settings-card glass-surface">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" stroke-linejoin="round"/></svg></span>
+                    <span>Speed &amp; Multi-Chunk Engine</span>
+                  </h3>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Max Concurrent Downloads</div>
+                      <div class="switch-sub">Active queue slots (<span id="val-max-concurrent">3</span>)</div>
+                    </div>
+                    <input type="range" id="set-max-concurrent" min="1" max="8" step="1" class="glass-range" />
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Parallel Chunks per File</div>
+                      <div class="switch-sub">Segmented HTTP connections (<span id="val-chunks">8</span>)</div>
+                    </div>
+                    <input type="range" id="set-chunks" min="1" max="16" step="1" class="glass-range" />
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Global Speed Limit (KB/s)</div>
+                      <div class="switch-sub">0 = Unlimited bandwidth</div>
+                    </div>
+                    <input type="number" id="set-speed-limit" min="0" step="256" class="glass-input narrow" />
+                  </div>
+                </div>
+
+                <!-- LinkGrabber & Media -->
+                <div class="settings-card glass-surface">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>
+                    <span>Universal LinkGrabber</span>
+                  </h3>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Automatic Clipboard Monitor</div>
+                      <div class="switch-sub">Capture copied links into LinkGrabber automatically</div>
+                    </div>
+                    <input type="checkbox" id="set-clipboard-monitor" class="glass-switch" />
+                  </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Deep Webpage Link Scan</div>
+                      <div class="switch-sub">Extract downloadable assets from release &amp; index pages</div>
+                    </div>
+                    <input type="checkbox" id="set-deep-scan" class="glass-switch" />
+                  </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Auto-Start Direct Links</div>
+                      <div class="switch-sub">Queue single direct files immediately without staging</div>
+                    </div>
+                    <input type="checkbox" id="set-auto-start-direct" class="glass-switch" />
+                  </label>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Default Media Quality</div>
+                      <div class="switch-sub">Preferred preset for yt-dlp streams</div>
+                    </div>
+                    <select id="set-default-quality" class="glass-select" data-custom-select="true">
+                      <option value="best">Best Quality (Auto)</option>
+                      <option value="2160p">4K Ultra HD (2160p)</option>
+                      <option value="1080p">Full HD (1080p)</option>
+                      <option value="720p">HD (720p)</option>
+                      <option value="audio_mp3">Audio Only (MP3 320k)</option>
+                      <option value="audio_flac">Audio Only (FLAC)</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Browser Session Cookies</div>
+                      <div class="switch-sub">Authenticate age-gated or private media downloads</div>
+                    </div>
+                    <select id="set-cookies-browser" class="glass-select" data-custom-select="true">
+                      <option value="none">None (Public)</option>
+                      <option value="firefox">Firefox</option>
+                      <option value="chrome">Chrome</option>
+                      <option value="chromium">Chromium</option>
+                      <option value="brave">Brave</option>
+                      <option value="edge">Edge</option>
+                    </select>
+                  </div>
+                </div>
+
+                <!-- Appearance & Glow -->
+                <div class="settings-card glass-surface">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2"/></svg></span>
+                    <span>Appearance &amp; Glow</span>
+                  </h3>
+                  <div class="theme-picker-row">
+                    <button class="theme-preview-card" data-theme-pick="dark" type="button">
+                      <span class="preview-swatch dark"></span>
+                      <span>Dark Obsidian</span>
+                    </button>
+                    <button class="theme-preview-card" data-theme-pick="light" type="button">
+                      <span class="preview-swatch light"></span>
+                      <span>Light Pearl</span>
+                    </button>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Glow Intensity</div>
+                      <div class="switch-sub">Adjust ambient neon halo &amp; progress aura</div>
+                    </div>
+                    <select id="set-glow-intensity" class="glass-select" data-custom-select="true">
+                      <option value="subtle">Subtle</option>
+                      <option value="vivid">Vivid</option>
+                      <option value="ultra">Ultra Neon</option>
+                    </select>
+                  </div>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Desktop Notifications</div>
+                      <div class="switch-sub">Notify on completed or failed downloads</div>
+                    </div>
+                    <input type="checkbox" id="set-notifications" class="glass-switch" />
+                  </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Live Speed Sparkline</div>
+                      <div class="switch-sub">Show real-time throughput graph in sidebar</div>
+                    </div>
+                    <input type="checkbox" id="set-show-graph" class="glass-switch" />
+                  </label>
+                </div>
+
+                <!-- Package & Engine Updates -->
+                <div class="settings-card glass-surface">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></span>
+                    <span>Package &amp; Engine Updates</span>
+                  </h3>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Included Python Engines</div>
+                      <div class="switch-sub" id="settings-pkg-summary">yt-dlp, httpx, beautifulsoup4, lxml</div>
+                    </div>
+                    <button class="glass-btn primary glow-cta" id="btn-open-updater" type="button">Check for Updates</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Bottom Liquid Glass Telemetry Bar -->
+          <footer class="telemetry-bar glass-surface">
+            <div class="telemetry-left">
+              <span class="telemetry-item" id="telemetry-disk">Disk: --</span>
+              <span class="pill-sep">•</span>
+              <span class="telemetry-item" id="telemetry-slots">Slots: 0 / 3</span>
+              <span class="pill-sep">•</span>
+              <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
+            </div>
+            <div class="telemetry-right">
+              <span class="telemetry-ver">AetherDL • Version 1.0.0</span>
+            </div>
+          </footer>
+        </main>
+
+        <!-- Docked Right-Side Liquid Glass Inspector Pane -->
+        <aside class="inspector-drawer glass-surface hidden" id="inspector-drawer">
+          <div class="inspector-head">
+            <div>
+              <div class="inspector-kicker">TRANSFER INSPECTOR</div>
+              <h3 id="insp-filename">File Details</h3>
+            </div>
+            <button class="icon-btn" id="btn-close-inspector" title="Close" type="button">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <div class="inspector-body" id="inspector-body"></div>
+        </aside>
+      </div>
+    </div>
+
+    <!-- Custom Liquid Glass Select Popover Portal -->
+    <div id="glass-select-portal" class="glass-select-portal glass-surface hidden"></div>
+
+    <!-- Custom Liquid Glass Context Menu -->
+    <div id="context-menu" class="context-menu glass-surface hidden" role="menu"></div>
+
+    <!-- Modal Backdrop -->
+    <div class="modal-backdrop hidden" id="modal-backdrop">
+      <div class="modal-card glass-surface" id="modal-card">
+        <div class="modal-head">
+          <h3 id="modal-title">Modal</h3>
+          <button class="icon-btn" id="btn-close-modal" title="Close" type="button">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <div class="modal-content" id="modal-content"></div>
+      </div>
+    </div>
+
+    <!-- Floating Glass Toasts -->
+    <div class="toast-stack" id="toast-stack"></div>
+  </div><!-- /.window-shell -->
+
+  <script src="app.js"></script>
+</body>
+</html>

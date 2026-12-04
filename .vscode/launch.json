@@ -1,0 +1,6 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    { "name": "AetherDL", "type": "debugpy", "request": "launch", "module": "aether_dl.main", "console": "integratedTerminal" }
+  ]
+}

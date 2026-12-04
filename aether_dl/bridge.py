@@ -1,0 +1,585 @@
+"""RPC bridge between WebKitGTK 6.0 frontend and Python download backend."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from gi.repository import GLib
+
+from . import APP_NAME, APP_VERSION, DEVELOPER, TAGLINE
+from .database import Database
+from .downloader import DownloadManager
+from .link_analyzer import analyze_url, extract_urls, get_engine_status
+from .models import AppSettings, DownloadItem, GrabbedItem
+from .updater import check_package_updates, get_installed_versions, update_packages
+
+if TYPE_CHECKING:
+    from .app_window import AetherWindow
+
+
+QUALITY_LABELS = {
+    "best": "Best Quality",
+    "2160p": "4K (2160p)",
+    "1080p": "1080p HD",
+    "720p": "720p HD",
+    "audio_mp3": "MP3 320k",
+    "audio_flac": "FLAC Lossless",
+}
+
+
+class Bridge:
+    """Dispatches frontend actions and pushes live events back to WebKit."""
+
+    def __init__(
+        self,
+        window: "AetherWindow",
+        db: Database,
+        downloader: DownloadManager,
+        settings: AppSettings,
+    ) -> None:
+        self.window = window
+        self.db = db
+        self.downloader = downloader
+        self.settings = settings
+
+        self._grab_lock = threading.RLock()
+        self._grabbed: list[GrabbedItem] = []
+        self._analyzing_count = 0
+        self._analyzer_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="aether-grab")
+
+        self.downloader.set_callbacks(
+            on_update=lambda snap: self.emit_event(
+                "downloads_updated", {**snap, **self._get_disk_usage()}
+            ),
+            on_notify=self.window.send_notification,
+        )
+
+    def _get_disk_usage(self) -> dict[str, int]:
+        path = Path(self.settings.download_dir)
+        while not path.exists() and path.parent != path:
+            path = path.parent
+        try:
+            usage = shutil.disk_usage(str(path))
+            return {
+                "disk_free_bytes": int(usage.free),
+                "disk_total_bytes": int(usage.total),
+            }
+        except OSError:
+            return {"disk_free_bytes": 0, "disk_total_bytes": 0}
+
+    def emit_event(self, event_name: str, payload: Any) -> None:
+        """Send an asynchronous event to the frontend on the GTK main thread."""
+        serialized = json.dumps(payload, ensure_ascii=False)
+        js = (
+            f"window.AetherBridge && window.AetherBridge.onEvent("
+            f"{json.dumps(event_name)}, {serialized});"
+        )
+        GLib.idle_add(self.window.eval_js, js)
+
+    def _reply(self, req_id: str | None, ok: bool, data: Any = None, error: str | None = None) -> None:
+        if not req_id:
+            return
+        js = (
+            f"window.AetherBridge && window.AetherBridge.onResponse("
+            f"{json.dumps(req_id)}, {json.dumps(ok)}, {json.dumps(data)}, {json.dumps(error)});"
+        )
+        GLib.idle_add(self.window.eval_js, js)
+
+    def handle_message(self, raw_json: str) -> None:
+        """Parse and execute a JSON message sent from JS."""
+        req_id: str | None = None
+        try:
+            msg = json.loads(raw_json)
+            req_id = msg.get("reqId")
+            action = str(msg.get("action") or "")
+            payload = msg.get("payload") or {}
+        except Exception as exc:
+            self._reply(req_id, False, error=f"Malformed bridge message: {exc}")
+            return
+
+        # Actions that must interact with GTK dialogs or clipboard on main thread
+        if action == "pick_folder":
+            initial = str(payload.get("initial") or self.settings.download_dir)
+            self.window.pick_folder(
+                initial,
+                lambda path: self._reply(req_id, True, {"path": path}),
+            )
+            return
+
+        if action == "import_link_file":
+            self.window.pick_text_file(
+                lambda content, fname: self._handle_imported_file(req_id, content, fname)
+            )
+            return
+
+        if action == "paste_and_grab":
+            self.window.read_clipboard_text(
+                lambda text: self._handle_paste_and_grab(req_id, text)
+            )
+            return
+
+        if action == "copy_text":
+            self.window.copy_to_clipboard(str(payload.get("text") or ""))
+            self._reply(req_id, True, {"copied": True})
+            return
+
+        if action == "quit_app" or action == "window_close":
+            self._reply(req_id, True, {})
+            GLib.idle_add(self.window.window_close)
+            return
+
+        if action == "window_minimize":
+            GLib.idle_add(self.window.window_minimize)
+            self._reply(req_id, True, {})
+            return
+
+        if action == "window_toggle_maximize":
+            GLib.idle_add(self.window.window_toggle_maximize)
+            self._reply(req_id, True, {})
+            return
+
+        if action == "window_begin_drag":
+            GLib.idle_add(self.window.window_begin_drag)
+            self._reply(req_id, True, {})
+            return
+
+        if action == "window_set_drag_region":
+            x1 = float(payload.get("x1", 0))
+            x2 = float(payload.get("x2", 0))
+            y1 = float(payload.get("y1", 0))
+            y2 = float(payload.get("y2", 0))
+            GLib.idle_add(self.window.set_drag_region, x1, x2, y1, y2)
+            self._reply(req_id, True, {})
+            return
+
+        # Run remaining actions off the GTK main thread if needed, or directly when fast
+        threading.Thread(
+            target=self._dispatch_worker,
+            args=(req_id, action, payload),
+            daemon=True,
+        ).start()
+
+    def _handle_imported_file(self, req_id: str | None, content: str | None, fname: str | None) -> None:
+        if content is None:
+            self._reply(req_id, True, {"count": 0, "cancelled": True})
+            return
+        count = self.grab_links_from_text(content, source=f"file:{fname or 'links.txt'}")
+        self._reply(req_id, True, {"count": count, "cancelled": False})
+
+    def _handle_paste_and_grab(self, req_id: str | None, text: str | None) -> None:
+        if not text:
+            self._reply(req_id, True, {"count": 0})
+            return
+        count = self.grab_links_from_text(text, source="paste")
+        self._reply(req_id, True, {"count": count})
+
+    def _dispatch_worker(self, req_id: str | None, action: str, payload: dict[str, Any]) -> None:
+        try:
+            res = self._execute_action(action, payload)
+            self._reply(req_id, True, res)
+        except Exception as exc:
+            self._reply(req_id, False, error=str(exc))
+
+    def _execute_action(self, action: str, payload: dict[str, Any]) -> Any:
+        if action == "init":
+            snap = self.downloader.get_snapshot()
+            with self._grab_lock:
+                grabbed = [g.to_dict() for g in self._grabbed]
+                analyzing = self._analyzing_count
+            return {
+                "app": {
+                    "name": APP_NAME,
+                    "version": APP_VERSION,
+                    "developer": DEVELOPER,
+                    "tagline": TAGLINE,
+                },
+                "settings": self.settings.to_dict(),
+                "grabbed": grabbed,
+                "analyzing_count": analyzing,
+                "engines": get_engine_status(),
+                "installed_packages": get_installed_versions(),
+                "maximized": bool(getattr(self.window, "is_maximized", lambda: False)()),
+                **self._get_disk_usage(),
+                **snap,
+            }
+
+        if action == "grab_links":
+            raw_text = str(payload.get("text") or "")
+            source = str(payload.get("source") or "manual")
+            count = self.grab_links_from_text(raw_text, source=source)
+            return {"count": count}
+
+        if action == "instant_download":
+            raw_text = str(payload.get("text") or "")
+            count = self.grab_links_from_text(raw_text, source="instant", instant=True)
+            return {"count": count}
+
+        if action == "grabber_start_selected":
+            ids = payload.get("ids")
+            started = self.start_grabbed_items(ids if isinstance(ids, list) else None)
+            return {"started": started}
+
+        if action == "grabber_set_all_format":
+            fmt = str(payload.get("selected_format") or "best")
+            with self._grab_lock:
+                for g in self._grabbed:
+                    if g.engine == "ytdlp":
+                        self._apply_grabbed_format(g, fmt)
+            self._emit_grabber()
+            return {"ok": True}
+
+        if action == "grabber_set_all_dir":
+            new_dir = str(payload.get("save_dir") or "").strip()
+            if new_dir:
+                with self._grab_lock:
+                    for g in self._grabbed:
+                        g.save_dir = new_dir
+                self._emit_grabber()
+            return {"ok": True}
+
+        if action == "grabber_set_package_dir":
+            pkg = str(payload.get("package_name") or "")
+            new_dir = str(payload.get("save_dir") or "").strip()
+            if pkg and new_dir:
+                with self._grab_lock:
+                    for g in self._grabbed:
+                        if g.package_name == pkg:
+                            g.save_dir = new_dir
+                self._emit_grabber()
+            return {"ok": True}
+
+        if action == "grabber_toggle_package":
+            pkg = str(payload.get("package_name") or "")
+            selected = bool(payload.get("selected", True))
+            with self._grab_lock:
+                for g in self._grabbed:
+                    if g.package_name == pkg:
+                        g.selected = selected
+            self._emit_grabber()
+            return {"ok": True}
+
+        if action == "grabber_update_item":
+            item_id = str(payload.get("id") or "")
+            self._update_grabbed_item(item_id, payload)
+            return {"ok": True}
+
+        if action == "grabber_remove":
+            item_id = str(payload.get("id") or "")
+            with self._grab_lock:
+                self._grabbed = [g for g in self._grabbed if g.id != item_id]
+            self._emit_grabber()
+            return {"ok": True}
+
+        if action == "grabber_clear":
+            with self._grab_lock:
+                self._grabbed.clear()
+            self._emit_grabber()
+            return {"ok": True}
+
+        if action == "grabber_toggle_all":
+            selected = bool(payload.get("selected", True))
+            with self._grab_lock:
+                for g in self._grabbed:
+                    g.selected = selected
+            self._emit_grabber()
+            return {"ok": True}
+
+        if action == "download_pause":
+            self.downloader.pause(str(payload.get("id") or ""))
+            return {"ok": True}
+
+        if action == "download_resume":
+            self.downloader.resume(str(payload.get("id") or ""))
+            return {"ok": True}
+
+        if action == "download_retry":
+            self.downloader.retry(str(payload.get("id") or ""))
+            return {"ok": True}
+
+        if action == "download_move_top":
+            self.downloader.move_to_top(str(payload.get("id") or ""))
+            return {"ok": True}
+
+        if action == "download_force_start":
+            self.downloader.force_start(str(payload.get("id") or ""))
+            return {"ok": True}
+
+        if action == "download_compute_sha256":
+            did = str(payload.get("id") or "")
+            digest = self.downloader.compute_sha256(did)
+            return {"id": did, "sha256": digest}
+
+        if action == "download_redownload":
+            did = str(payload.get("id") or "")
+            snap = self.downloader.get_snapshot()["downloads"]
+            src = next((d for d in snap if d["id"] == did), None)
+            if not src:
+                raise ValueError("Download item not found")
+            new_dl = DownloadItem(
+                url=src["url"],
+                resolved_url=src.get("resolved_url") or src["url"],
+                filename=src["filename"],
+                package_name=src["package_name"],
+                save_dir=src["save_dir"] or self.settings.download_dir,
+                engine=src["engine"],
+                format_id=src["format_id"],
+                quality_label=src["quality_label"],
+                category=src["category"],
+                thumbnail=src.get("thumbnail", ""),
+                total_bytes=int(src.get("total_bytes") or 0),
+                supports_range=bool(src.get("supports_range", False)),
+                auto_extract=self.settings.auto_extract,
+                status="queued",
+            )
+            self.downloader.enqueue_items([new_dl])
+            return {"id": new_dl.id}
+
+        if action == "download_remove":
+            self.downloader.remove(
+                str(payload.get("id") or ""),
+                delete_file=bool(payload.get("delete_file", False)),
+            )
+            return {"ok": True}
+
+        if action == "download_start_all":
+            self.downloader.start_all()
+            return {"ok": True}
+
+        if action == "download_pause_all":
+            self.downloader.pause_all()
+            return {"ok": True}
+
+        if action == "download_clear_completed":
+            self.downloader.clear_completed()
+            return {"ok": True}
+
+        if action == "open_file":
+            path = Path(str(payload.get("path") or ""))
+            if path.exists():
+                subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return {"ok": True}
+            raise FileNotFoundError(f"File not found: {path}")
+
+        if action == "open_folder":
+            raw_path = str(payload.get("path") or self.settings.download_dir)
+            path = Path(raw_path)
+            target = path if path.is_dir() else path.parent
+            if not target.exists():
+                target.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {"ok": True}
+
+        if action == "update_settings":
+            merged = self.settings.to_dict()
+            merged.update(payload)
+            new_settings = AppSettings.from_dict(merged)
+            theme_changed = new_settings.theme != self.settings.theme
+            self.settings = new_settings
+            self.db.save_settings(new_settings)
+            self.downloader.update_settings(new_settings)
+            if theme_changed:
+                GLib.idle_add(self.window.set_theme_bg, new_settings.theme)
+            self.emit_event("settings_updated", {**new_settings.to_dict(), **self._get_disk_usage()})
+            return {"settings": new_settings.to_dict(), **self._get_disk_usage()}
+
+        if action == "get_engines":
+            return {"engines": get_engine_status()}
+
+        if action == "get_installed_packages":
+            return {"installed_packages": get_installed_versions()}
+
+        if action == "check_updates":
+            res = check_package_updates()
+            self.emit_event("updates_checked", res)
+            return res
+
+        if action == "update_packages":
+            names = payload.get("names")
+            if not isinstance(names, list):
+                single = payload.get("name")
+                names = [single] if single else []
+            res = update_packages([str(n) for n in names])
+            self.emit_event("updates_checked", res)
+            if res.get("ok"):
+                updated_list = ", ".join(res.get("updated_names") or [])
+                self.emit_event(
+                    "toast",
+                    {
+                        "type": "success",
+                        "title": "Packages Updated",
+                        "message": f"Updated {updated_list}. Restart AetherDL to load new versions.",
+                    },
+                )
+            else:
+                self.emit_event(
+                    "toast",
+                    {
+                        "type": "error",
+                        "title": "Package Update Failed",
+                        "message": str(res.get("error") or "pip update failed"),
+                    },
+                )
+            return res
+
+        raise ValueError(f"Unknown action: {action}")
+
+    def grab_links_from_text(
+        self, raw_text: str, source: str = "manual", instant: bool = False
+    ) -> int:
+        """Extract URLs from text and analyze each asynchronously into LinkGrabber (or start directly)."""
+        urls = extract_urls(raw_text)
+        if not urls:
+            if source in ("manual", "instant"):
+                self.emit_event(
+                    "toast",
+                    {
+                        "type": "warning",
+                        "title": "No Valid URLs Found",
+                        "message": "Paste any HTTP, HTTPS, or FTP link to download.",
+                    },
+                )
+            return 0
+
+        deep_scan = self.settings.deep_page_scan
+        def_quality = self.settings.default_quality
+        auto_direct = self.settings.auto_start_direct
+        cookies_browser = self.settings.cookies_browser
+
+        with self._grab_lock:
+            self._analyzing_count += len(urls)
+        self._emit_grabber()
+
+        def analyze_one(target_url: str) -> None:
+            direct_enqueue: list[DownloadItem] = []
+            try:
+                found = analyze_url(
+                    target_url,
+                    deep_page_scan=deep_scan,
+                    default_quality=def_quality,
+                    cookies_browser=cookies_browser,
+                )
+                for item in found:
+                    if not item.save_dir:
+                        item.save_dir = self.settings.download_dir
+
+                should_instant = instant or (
+                    auto_direct and len(found) == 1 and found[0].engine == "http"
+                )
+                if should_instant:
+                    direct_enqueue = [self._grabbed_to_download_item(item) for item in found]
+                else:
+                    with self._grab_lock:
+                        existing_urls = {g.url for g in self._grabbed}
+                        for item in found:
+                            if item.url not in existing_urls:
+                                self._grabbed.insert(0, item)
+                                existing_urls.add(item.url)
+            finally:
+                with self._grab_lock:
+                    self._analyzing_count = max(0, self._analyzing_count - 1)
+                if direct_enqueue:
+                    self.downloader.enqueue_items(direct_enqueue)
+                    self.emit_event(
+                        "toast",
+                        {
+                            "type": "success",
+                            "title": "Download Started",
+                            "message": f"Queued {len(direct_enqueue)} transfer{'s' if len(direct_enqueue) > 1 else ''}.",
+                        },
+                    )
+                self._emit_grabber()
+
+        for u in urls:
+            self._analyzer_pool.submit(analyze_one, u)
+
+        if source == "clipboard":
+            self.emit_event(
+                "toast",
+                {
+                    "type": "info",
+                    "title": "Clipboard Link Captured",
+                    "message": f"Analyzing {len(urls)} link{'s' if len(urls) > 1 else ''}…",
+                },
+            )
+        return len(urls)
+
+    def _apply_grabbed_format(self, g: GrabbedItem, fmt: str) -> None:
+        g.selected_format = fmt
+        if fmt == "audio_mp3":
+            g.category = "audio"
+            g.filename = str(Path(g.filename).with_suffix(".mp3"))
+        elif fmt == "audio_flac":
+            g.category = "audio"
+            g.filename = str(Path(g.filename).with_suffix(".flac"))
+        elif g.engine == "ytdlp":
+            g.category = "video"
+            if Path(g.filename).suffix.lower() in (".mp3", ".flac"):
+                g.filename = str(Path(g.filename).with_suffix(".mp4"))
+
+    def _grabbed_to_download_item(self, g: GrabbedItem) -> DownloadItem:
+        q_label = QUALITY_LABELS.get(g.selected_format, "Original")
+        if g.engine == "http":
+            q_label = "Direct"
+        return DownloadItem(
+            url=g.url,
+            resolved_url=g.resolved_url or g.url,
+            filename=g.filename,
+            package_name=g.package_name,
+            save_dir=g.save_dir or self.settings.download_dir,
+            engine=g.engine,
+            format_id=g.selected_format,
+            quality_label=q_label,
+            category=g.category,
+            thumbnail=g.thumbnail,
+            total_bytes=g.size_bytes,
+            supports_range=g.supports_range,
+            auto_extract=self.settings.auto_extract,
+            status="queued",
+        )
+
+    def _update_grabbed_item(self, item_id: str, payload: dict[str, Any]) -> None:
+        with self._grab_lock:
+            for g in self._grabbed:
+                if g.id == item_id:
+                    if "selected" in payload:
+                        g.selected = bool(payload["selected"])
+                    if "filename" in payload and str(payload["filename"]).strip():
+                        g.filename = str(payload["filename"]).strip()
+                    if "save_dir" in payload and str(payload["save_dir"]).strip():
+                        g.save_dir = str(payload["save_dir"]).strip()
+                    if "selected_format" in payload:
+                        self._apply_grabbed_format(g, str(payload["selected_format"]))
+                    break
+        self._emit_grabber()
+
+    def start_grabbed_items(self, ids: list[str] | None = None) -> int:
+        to_start: list[DownloadItem] = []
+        id_set = set(ids) if ids is not None else None
+        with self._grab_lock:
+            remaining: list[GrabbedItem] = []
+            for g in self._grabbed:
+                should_take = (g.id in id_set) if id_set is not None else g.selected
+                if should_take:
+                    to_start.append(self._grabbed_to_download_item(g))
+                else:
+                    remaining.append(g)
+            self._grabbed = remaining
+
+        if to_start:
+            self.downloader.enqueue_items(to_start)
+        self._emit_grabber()
+        return len(to_start)
+
+    def _emit_grabber(self) -> None:
+        with self._grab_lock:
+            payload = {
+                "grabbed": [g.to_dict() for g in self._grabbed],
+                "analyzing_count": self._analyzing_count,
+            }
+        self.emit_event("grabber_updated", payload)

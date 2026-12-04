@@ -1439,8 +1439,18 @@ html[data-density="compact"] .dl-card {
   position: relative;
   height: 100%;
   border-radius: var(--radius-pill);
-  background: linear-gradient(90deg, var(--accent-cyan), var(--cat-color), var(--accent-indigo));
-  background-size: 200% 100%;
+  /* Symmetric (first stop == last stop) so the repeating tile joins seamlessly */
+  background-color: var(--accent-cyan);
+  background-image: linear-gradient(
+    90deg,
+    var(--accent-cyan),
+    var(--cat-color),
+    var(--accent-indigo),
+    var(--cat-color),
+    var(--accent-cyan)
+  );
+  background-size: 360px 100%;
+  background-repeat: repeat-x;
   transition: width 0.24s ease;
   box-shadow: 0 0 calc(14px * var(--glow-strength)) color-mix(in srgb, var(--cat-color) 70%, transparent);
 }
@@ -1464,7 +1474,8 @@ html[data-density="compact"] .dl-card {
 }
 
 .dl-card.status-completed .progress-fill {
-  background: linear-gradient(90deg, var(--accent-emerald), var(--accent-cyan));
+  background-image: linear-gradient(90deg, var(--accent-emerald), var(--accent-cyan));
+  background-size: 100% 100%;
 }
 .dl-card.status-completed .progress-fill::after { opacity: 0; }
 
@@ -1479,8 +1490,8 @@ html[data-density="compact"] .dl-card {
 }
 
 @keyframes liquidShimmer {
-  0%   { background-position: 200% 0; }
-  100% { background-position: 0% 0; }
+  0%   { background-position: 360px 0; }
+  100% { background-position: 0 0; }
 }
 
 .chunk-strip {

@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.2.6", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.2.7", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -562,7 +562,7 @@
 
     if (sub && activeObj) {
       if (activeObj.id !== "webkit") {
-        sub.textContent = `Active: ${activeObj.name} • Full Cloudflare Turnstile compatibility`;
+        sub.textContent = `Active: ${activeObj.name} • Full Cloudflare Turnstile support; closes automatically once download starts`;
       } else {
         sub.textContent = "Active: Built-in WebKitGTK • Install Chrome, Chromium, or Brave for strictest Cloudflare sites";
       }

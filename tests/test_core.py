@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.6")
+        self.assertEqual(APP_VERSION, "1.2.7")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.6")
+                self.assertEqual(init_data["app"]["version"], "1.2.7")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -2988,6 +2988,105 @@ class AetherCoreTests(unittest.TestCase):
             finally:
                 dm.shutdown()
                 db.close()
+
+    def test_v127_preintercept_native_handoff_and_virgin_single_use(self) -> None:
+        import http.server
+        import threading
+        from aether_dl.web_capture import _guess_preintercept_filename, is_preintercept_download_url
+
+        orig_rg = "https://rapidgator.net/file/123456/RJ01066593.zip.html"
+        # 1. Landing/CAPTCHA/auth/POST URLs must NEVER be pre-intercepted
+        for skip_url, kw in [
+            (orig_rg, {}),
+            ("https://rapidgator.net/download/captcha", {}),
+            ("https://rapidgator.net/download/index", {}),
+            ("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b", {}),
+            ("https://rapidgator.net/download/captcha", {"method": "POST"}),
+            ("https://popads.net/ad.html", {}),
+        ]:
+            self.assertFalse(is_preintercept_download_url(skip_url, orig_rg, **kw), skip_url)
+
+        # 2. Final CDN/token/redirect download URLs MUST be pre-intercepted before Chrome touches the network
+        for hit_url, orig_ref, kw in [
+            ("https://pr1234.rapidgator.net/download/RJ01066593.zip?key=abc", orig_rg, {}),
+            ("https://pr1234.rapidgator.net/d/opaque123", orig_rg, {"is_redirect": True}),
+            ("https://storage2.workupload.com/download/abcd", "https://workupload.com/file/xyz", {}),
+            ("https://d1.usersdrive.com/files/archive.rar", "https://usersdrive.com/xyz.html", {}),
+            ("https://rapidgator.net/cdn_once_token/987", orig_rg, {"is_redirect": True}),
+        ]:
+            self.assertTrue(is_preintercept_download_url(hit_url, orig_ref, **kw), hit_url)
+
+        self.assertEqual(_guess_preintercept_filename("https://pr1.rapidgator.net/d/opaque", orig_rg), "RJ01066593.zip")
+        self.assertEqual(_guess_preintercept_filename("https://pr1.rapidgator.net/d/foo.rar?k=1", orig_rg), "foo.rar")
+
+        # 3. Native _download_http sends ZERO HEAD requests on Rapidgator single-connection host & renames from Content-Disposition
+        payload = b"NATIVE_RAPIDGATOR_ONCE_OK_" * 2048
+        counts = {"head": 0, "get": 0}
+        clk = threading.Lock()
+
+        class _StrictServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+
+            def do_HEAD(self):
+                with clk:
+                    counts["head"] += 1
+                self.send_response(404)
+                self.end_headers()
+
+            def do_GET(self):
+                with clk:
+                    counts["get"] += 1
+                    hit = counts["get"]
+                if hit > 1:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", 'attachment; filename="RJ01066593.zip"')
+                self.send_header("Accept-Ranges", "none")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StrictServer)
+        s_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "native.db")
+            dm = DownloadManager(db, AppSettings(download_dir=tmp, notifications=False, auto_extract=False))
+            try:
+                it = DownloadItem(
+                    url=orig_rg,
+                    resolved_url=f"http://127.0.0.1:{s_port}/opaque/123456",
+                    filename="capture_download",
+                    package_name="Rapidgator",
+                    save_dir=tmp,
+                    engine="http",
+                    quality_label="Captured",
+                    host_key="rapidgator",
+                    supports_range=False,
+                    auto_extract=False,
+                    extra_headers={"User-Agent": "TestUA"},
+                )
+                dm.enqueue_items([it])
+                deadline = time.monotonic() + 5.0
+                row = None
+                while time.monotonic() < deadline:
+                    row = dm.get_snapshot()["downloads"][0]
+                    if row["status"] in ("completed", "failed"):
+                        break
+                    time.sleep(0.05)
+                assert row is not None
+                self.assertEqual(row["status"], "completed")
+                self.assertEqual(row["filename"], "RJ01066593.zip")
+                self.assertEqual(counts, {"head": 0, "get": 1})
+                self.assertEqual((Path(tmp) / "RJ01066593.zip").read_bytes(), payload)
+            finally:
+                dm.shutdown()
+                db.close()
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

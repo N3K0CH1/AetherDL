@@ -1441,6 +1441,10 @@ class DownloadManager:
         if pause_ev.is_set() or self._stop_manager.is_set():
             raise _DownloadPaused()
 
+        with self._lock:
+            latest = self._items.get(download_id)
+            if latest:
+                target_path = Path(latest.save_dir) / latest.filename
         part_path.replace(target_path)
         return target_path
 
@@ -1523,7 +1527,7 @@ class DownloadManager:
         ) as client:
             pre_hk = item.host_key or host_key_from_url(orig_url) or host_key_from_url(url)
             eff_chunks_pre = self._effective_chunks_for_item(orig_url, url, pre_hk, desired_chunks)
-            if not item.chunks and (item.total_bytes == 0 or (not item.supports_range and eff_chunks_pre > 1)):
+            if not item.chunks and eff_chunks_pre > 1 and (item.total_bytes == 0 or not item.supports_range):
                 try:
                     head = client.head(url)
                     if head.status_code in (403, 410) and is_file_host(orig_url) and url != orig_url:
@@ -1601,6 +1605,10 @@ class DownloadManager:
         if pause_ev.is_set() or self._stop_manager.is_set():
             raise _DownloadPaused()
 
+        with self._lock:
+            latest = self._items.get(download_id)
+            if latest:
+                target_path = Path(latest.save_dir) / latest.filename
         part_path.replace(target_path)
         return target_path
 
@@ -1862,6 +1870,113 @@ class DownloadManager:
         finally:
             os.close(fd)
 
+    def _consume_single_stream_chunks(
+        self,
+        download_id: str,
+        chunk_iter: Any,
+        part_path: Path,
+        append_mode: bool,
+        written_start: int,
+        expected_total: int,
+        should_stop: Callable[[], bool],
+        host_key: str,
+        quota_buf: list[int],
+    ) -> None:
+        mode = "ab" if append_mode else "wb"
+        written = written_start
+        speed_window: list[tuple[float, int]] = []
+        last_persist = time.monotonic()
+        with open(part_path, mode) as fp:
+            for data in chunk_iter:
+                if not data:
+                    continue
+                if should_stop():
+                    break
+                self._limiter.consume(len(data), should_stop)
+                if should_stop():
+                    break
+                fp.write(data)
+                written += len(data)
+                if host_key:
+                    quota_buf[0] += len(data)
+                    if quota_buf[0] >= 524288:
+                        self.quotas.record_transfer(host_key, quota_buf[0])
+                        quota_buf[0] = 0
+                now = time.monotonic()
+                speed_window.append((now, len(data)))
+                cutoff = now - 2.0
+                while speed_window and speed_window[0][0] < cutoff:
+                    speed_window.pop(0)
+                bps = sum(b for _, b in speed_window) / 2.0
+                eta = int((expected_total - written) / bps) if (expected_total > written and bps > 1) else 0
+                with self._lock:
+                    it = self._items.get(download_id)
+                    if it:
+                        it.downloaded_bytes = written
+                        if expected_total > 0:
+                            it.total_bytes = expected_total
+                        it.speed_bps = bps
+                        it.eta_seconds = eta
+                        if now - last_persist >= 1.5:
+                            last_persist = now
+                            self.db.upsert_download(it)
+                self._emit_update()
+
+    def _try_curl_cffi_stream(
+        self,
+        download_id: str,
+        url: str,
+        req_headers: dict[str, str],
+        part_path: Path,
+        existing: int,
+        should_stop: Callable[[], bool],
+        host_key: str,
+        expect_file: bool,
+        quota_buf: list[int],
+    ) -> bool:
+        try:
+            from curl_cffi import requests as curl_requests  # type: ignore[import-not-found]
+        except Exception:
+            return False
+        try:
+            with curl_requests.Session(impersonate="chrome") as sess:
+                resp = sess.get(url, headers=req_headers, stream=True, timeout=30)
+                if resp.status_code >= 400:
+                    return False
+                if expect_file:
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    cdisp = (resp.headers.get("content-disposition") or "").lower()
+                    if "text/html" in ctype and "attachment" not in cdisp:
+                        return False
+                append_mode = resp.status_code == 206 and existing > 0
+                written = existing if append_mode else 0
+                raw_cd = resp.headers.get("content-disposition") or ""
+                if not append_mode and raw_cd:
+                    cd_name = parse_content_disposition(raw_cd)
+                    if cd_name:
+                        with self._lock:
+                            it = self._items.get(download_id)
+                            if it and it.filename != cd_name:
+                                it.filename = _unique_target_path(part_path.parent, cd_name).name
+                                self.db.upsert_download(it)
+                clen_raw = resp.headers.get("content-length") or ""
+                stream_len = int(clen_raw) if str(clen_raw).isdigit() else 0
+                expected_total = (written + stream_len) if (append_mode and stream_len > 0) else stream_len
+                self._consume_single_stream_chunks(
+                    download_id,
+                    resp.iter_content(chunk_size=65536),
+                    part_path,
+                    append_mode,
+                    written,
+                    expected_total,
+                    should_stop,
+                    host_key,
+                    quota_buf,
+                )
+                return True
+        except Exception:
+            return False
+
     def _run_single_stream_http(
         self,
         download_id: str,
@@ -1886,8 +2001,6 @@ class DownloadManager:
             if existing > 0:
                 req_headers["Range"] = f"bytes={existing}-"
 
-            speed_window: list[tuple[float, int]] = []
-            last_persist = time.monotonic()
             quota_buf = [0]
 
             try:
@@ -1907,58 +2020,58 @@ class DownloadManager:
                                 f"Host quota / rate limit reached (HTTP {resp.status_code})",
                                 exact=has_hdr,
                             )
+                        if resp.status_code == 403 and extra_headers.get("Cookie"):
+                            if self._try_curl_cffi_stream(
+                                download_id,
+                                url,
+                                req_headers,
+                                part_path,
+                                existing,
+                                should_stop,
+                                host_key,
+                                expect_file,
+                                quota_buf,
+                            ):
+                                break
                         if resp.status_code in (400, 401, 403, 404, 410, 451):
                             raise _PermanentHttpError(f"HTTP {resp.status_code} while downloading")
                         if resp.status_code >= 400:
                             raise RuntimeError(f"HTTP {resp.status_code} while downloading")
+                        raw_cdisp = resp.headers.get("content-disposition") or ""
                         if expect_file:
                             ctype = (resp.headers.get("content-type") or "").lower()
-                            cdisp = (resp.headers.get("content-disposition") or "").lower()
-                            if "text/html" in ctype and "attachment" not in cdisp:
+                            cdisp_low = raw_cdisp.lower()
+                            if "text/html" in ctype and "attachment" not in cdisp_low:
                                 raise _HtmlResponseError(
                                     "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
                                 )
                         append_mode = resp.status_code == 206 and existing > 0
-                        mode = "ab" if append_mode else "wb"
                         written = existing if append_mode else 0
+
+                        if not append_mode and raw_cdisp:
+                            cd_name = parse_content_disposition(raw_cdisp)
+                            if cd_name:
+                                with self._lock:
+                                    it = self._items.get(download_id)
+                                    if it and it.filename != cd_name:
+                                        it.filename = _unique_target_path(part_path.parent, cd_name).name
+                                        self.db.upsert_download(it)
 
                         clen_raw = resp.headers.get("content-length") or ""
                         stream_len = int(clen_raw) if clen_raw.isdigit() else 0
                         expected_total = (written + stream_len) if (append_mode and stream_len > 0) else stream_len
 
-                        with open(part_path, mode) as fp:
-                            for data in resp.iter_bytes(chunk_size=65536):
-                                if should_stop():
-                                    break
-                                self._limiter.consume(len(data), should_stop)
-                                if should_stop():
-                                    break
-                                fp.write(data)
-                                written += len(data)
-                                if host_key:
-                                    quota_buf[0] += len(data)
-                                    if quota_buf[0] >= 524288:
-                                        self.quotas.record_transfer(host_key, quota_buf[0])
-                                        quota_buf[0] = 0
-                                now = time.monotonic()
-                                speed_window.append((now, len(data)))
-                                cutoff = now - 2.0
-                                while speed_window and speed_window[0][0] < cutoff:
-                                    speed_window.pop(0)
-                                bps = sum(b for _, b in speed_window) / 2.0
-                                eta = int((expected_total - written) / bps) if (expected_total > written and bps > 1) else 0
-                                with self._lock:
-                                    it = self._items.get(download_id)
-                                    if it:
-                                        it.downloaded_bytes = written
-                                        if expected_total > 0:
-                                            it.total_bytes = expected_total
-                                        it.speed_bps = bps
-                                        it.eta_seconds = eta
-                                        if now - last_persist >= 1.5:
-                                            last_persist = now
-                                            self.db.upsert_download(it)
-                                self._emit_update()
+                        self._consume_single_stream_chunks(
+                            download_id,
+                            resp.iter_bytes(chunk_size=65536),
+                            part_path,
+                            append_mode,
+                            written,
+                            expected_total,
+                            should_stop,
+                            host_key,
+                            quota_buf,
+                        )
                 break
             except (_QuotaCooldownError, _PermanentHttpError):
                 raise

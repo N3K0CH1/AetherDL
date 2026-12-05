@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_VERSION="1.2.6"
+APP_VERSION="1.2.7"
 PKG_NAME="AetherDL-${APP_VERSION}-linux"
 DIST_DIR="$ROOT_DIR/dist"
 STAGE_ROOT="$(mktemp -d)"
@@ -279,7 +279,7 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
 
 echo ""
-echo "AetherDL Version 1.2.6 installed successfully!"
+echo "AetherDL Version 1.2.7 installed successfully!"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "  Note: add $BIN_DIR to your PATH to run 'aether-dl' from a terminal." ;;

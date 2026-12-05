@@ -78,6 +78,131 @@ def should_keep_browser_stream(orig_url: str, final_url: str) -> bool:
     return False
 
 
+_PREINTERCEPT_NON_DL_PREFIXES = (
+    "/captcha",
+    "/download/captcha",
+    "/download/index",
+    "/download/wait",
+    "/verify",
+    "/login",
+    "/auth",
+    "/register",
+    "/premium",
+    "/cdn-cgi/",
+)
+_PREINTERCEPT_HTML_EXTS = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
+_PREINTERCEPT_BIN_EXTS = (
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2",
+    ".iso", ".dmg", ".exe", ".msi", ".deb", ".rpm", ".apk", ".appimage", ".bin",
+    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".mp3", ".flac", ".wav", ".m4a",
+    ".pdf", ".epub", ".pkg",
+)
+_PREINTERCEPT_SERVER_SUBDOMAIN_RE = re.compile(
+    r"^(?:pr|s|dl|d|f|fs|cdn|store|storage|download|files|get|srv|node|[a-z]-)\d*[.-]"
+)
+_PREINTERCEPT_TOKEN_QUERY_KEYS = ("key", "token", "hash", "sig", "expires", "download", "attachment", "file")
+_PREINTERCEPT_CDN_HOSTS = (
+    "drive.usercontent.google.com",
+    "objects.githubusercontent.com",
+    "real-debrid.com",
+    "alldebrid.com",
+    "torbox.app",
+)
+
+
+def is_preintercept_download_url(
+    url: str,
+    orig_url: str,
+    *,
+    current_url: str = "",
+    is_redirect: bool = False,
+    method: str = "GET",
+) -> bool:
+    """Return True if a browser-level Document GET request is unmistakably the final file download URL."""
+    if (method or "GET").upper() != "GET":
+        return False
+    clean = (url or "").strip()
+    if not clean or not clean.lower().startswith(("http://", "https://")):
+        return False
+    if is_known_ad_url(clean):
+        return False
+    parsed = urlparse(clean)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if any(host == dom or host.endswith(f".{dom}") for dom in _ALLOWED_AUTH_CHALLENGE_SUFFIXES):
+        if host != "drive.usercontent.google.com":
+            return False
+
+    path_low = (parsed.path or "/").lower()
+    if "/cdn-cgi/" in path_low or any(path_low.startswith(p) for p in _PREINTERCEPT_NON_DL_PREFIXES):
+        return False
+    if path_low.endswith(_PREINTERCEPT_HTML_EXTS):
+        return False
+
+    orig_parsed = urlparse(orig_url or "")
+    orig_host = (orig_parsed.hostname or "").lower()
+    orig_path = (orig_parsed.path or "/").lower()
+    if orig_host and host == orig_host and path_low == orig_path:
+        return False
+    if orig_host and host == orig_host and path_low.startswith("/file/"):
+        return False
+
+    cur_parsed = urlparse(current_url or "")
+    cur_host = (cur_parsed.hostname or "").lower()
+    reg_target = _registrable_domain(host)
+    same_site = any(
+        ref_host and reg_target == _registrable_domain(ref_host)
+        for ref_host in (orig_host, cur_host)
+    )
+
+    # A. Dedicated file-server / storage subdomain (e.g. pr1234.rapidgator.net, storage3.workupload.com) or known CDN
+    if any(host == dom or host.endswith(f".{dom}") for dom in _PREINTERCEPT_CDN_HOSTS):
+        return True
+    if same_site and host != orig_host and not host.startswith("www.") and _PREINTERCEPT_SERVER_SUBDOMAIN_RE.match(host):
+        return True
+
+    # B. Binary file extension with download signal (CDN subdomain, 302 redirect, download path, or token query)
+    query_low = (parsed.query or "").lower()
+    has_token_query = any(f"{k}=" in query_low for k in _PREINTERCEPT_TOKEN_QUERY_KEYS)
+    if path_low.endswith(_PREINTERCEPT_BIN_EXTS):
+        if (orig_host and host != orig_host) or is_redirect or "/download" in path_low or "/dl/" in path_low or "/get/" in path_low or has_token_query:
+            return True
+
+    # C. 302 redirect directly into a download/CDN endpoint
+    if is_redirect:
+        if same_site and cur_host and host != cur_host and not host.startswith("www."):
+            return True
+        if "/download" in path_low or "/dl/" in path_low or "/cdn" in path_low or has_token_query:
+            return True
+
+    return False
+
+
+def _guess_preintercept_filename(url: str, orig_url: str) -> str:
+    """Derive a clean filename for a pre-intercepted URL before Content-Disposition arrives."""
+    for cand in (url, orig_url):
+        if not cand:
+            continue
+        p = urlparse(cand)
+        raw_name = Path(p.path or "").name
+        if raw_name:
+            low = raw_name.lower()
+            if low.endswith(_PREINTERCEPT_HTML_EXTS):
+                stripped = raw_name.rsplit(".", 1)[0]
+                if any(stripped.lower().endswith(ext) for ext in _PREINTERCEPT_BIN_EXTS):
+                    return sanitize_filename(stripped, "capture_download")
+            elif "." in raw_name and not low.startswith("."):
+                return sanitize_filename(raw_name, "capture_download")
+    for cand in (url, orig_url):
+        if not cand:
+            continue
+        fallback = filename_from_url(cand)
+        if fallback and fallback != "download" and not fallback.lower().endswith(_PREINTERCEPT_HTML_EXTS):
+            return sanitize_filename(fallback, "capture_download")
+    return "capture_download"
+
+
 _SECOND_LEVEL_TLDS = {"co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "net.au", "co.nz", "co.jp", "com.br"}
 _ALLOWED_AUTH_CHALLENGE_SUFFIXES = (
     "cloudflare.com",
@@ -1115,6 +1240,7 @@ class ChromiumCaptureManager:
         self._primary_session_id = ""
         self._current_url = ""
         self._unwrap_mode = False
+        self._preintercept_claimed = False
         self._context: dict[str, str] = {}
         self._live_downloads: dict[str, dict[str, Any]] = {}
         self._staging_dir = _chromium_capture_root() / "staging"
@@ -1177,6 +1303,7 @@ class ChromiumCaptureManager:
                 "replace_download_id": replace_download_id,
             }
             self._unwrap_mode = bool(unwrap_mode)
+            self._preintercept_claimed = False
             self._current_url = clean
 
         if self.is_running():
@@ -1257,6 +1384,14 @@ class ChromiumCaptureManager:
                 timeout=4.0,
             )
             ws.call("Target.setDiscoverTargets", {"discover": True}, timeout=4.0)
+            try:
+                ws.call(
+                    "Fetch.enable",
+                    {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]},
+                    timeout=4.0,
+                )
+            except Exception:
+                pass
             t_res = ws.call("Target.getTargets", {}, timeout=3.0)
             for t in t_res.get("targetInfos") or []:
                 if t.get("type") == "page":
@@ -1381,6 +1516,54 @@ class ChromiumCaptureManager:
                         args=(grabbed_id, turl),
                         daemon=True,
                     ).start()
+            return
+
+        if method == "Fetch.requestPaused":
+            req_id = str(params.get("requestId") or "")
+            if not req_id:
+                return
+            req = params.get("request") or {}
+            url = str(req.get("url") or "")
+            http_method = str(req.get("method") or "GET")
+            is_redirect = bool(params.get("redirectedRequestId"))
+            req_headers = dict(req.get("headers") or {}) if isinstance(req.get("headers"), dict) else {}
+            with self._lock:
+                ws = self._ws
+                orig_url = self._context.get("orig_url", "")
+                cur_url = self._current_url or orig_url
+                unwrap = self._unwrap_mode
+                claimed = self._preintercept_claimed
+                intercept = (
+                    not unwrap
+                    and not claimed
+                    and is_preintercept_download_url(
+                        url,
+                        orig_url,
+                        current_url=cur_url,
+                        is_redirect=is_redirect,
+                        method=http_method,
+                    )
+                )
+                if intercept:
+                    self._preintercept_claimed = True
+            if ws is None or ws._closed:
+                return
+            if intercept:
+                try:
+                    ws.send("Fetch.failRequest", {"requestId": req_id, "errorReason": "Aborted"})
+                except Exception:
+                    return
+                threading.Thread(
+                    target=self._handle_preintercept_download,
+                    args=(url, req_headers),
+                    name="aether-cdp-preintercept",
+                    daemon=True,
+                ).start()
+            else:
+                try:
+                    ws.send("Fetch.continueRequest", {"requestId": req_id})
+                except Exception:
+                    pass
             return
 
         if method == "Target.targetDestroyed":
@@ -1577,6 +1760,60 @@ class ChromiumCaptureManager:
                 ws.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "minimized"}})
         except Exception:
             pass
+
+    def _handle_preintercept_download(self, final_url: str, req_headers: dict[str, Any]) -> None:
+        exported = self._export_cookies()
+        cookie_hdr = _cookie_header_for_url(exported, final_url)
+        with self._lock:
+            ctx = dict(self._context or {})
+            save_dir = Path(ctx.get("save_dir") or self.bridge.settings.download_dir)
+            orig_url = ctx.get("orig_url", "") or final_url
+            referer = self._current_url or orig_url
+            grabbed_id = ctx.get("grabbed_id", "")
+            replace_download_id = ctx.get("replace_download_id", "")
+            ua = self._user_agent
+
+        for k, v in req_headers.items():
+            if str(k).lower() == "referer" and str(v or "").strip():
+                referer = str(v).strip()
+                break
+
+        extra_headers: dict[str, str] = {"User-Agent": ua}
+        if referer:
+            extra_headers["Referer"] = referer
+        if cookie_hdr:
+            extra_headers["Cookie"] = cookie_hdr
+
+        # Close Chromium immediately BEFORE starting native HTTP transfer (0 packets left Chrome -> virgin URL)
+        self.close_window(force=True)
+
+        fname = _guess_preintercept_filename(final_url, orig_url)
+        cap_state = {
+            "orig_url": orig_url,
+            "save_dir": save_dir,
+            "mime": "",
+        }
+        dl_item = _make_capture_download_item(
+            cap_state,
+            engine="http",
+            resolved_url=final_url,
+            filename=fname,
+            size_bytes=0,
+            supports_range=not should_keep_browser_stream(orig_url, final_url),
+            extra_headers=extra_headers,
+            quality_label="Captured",
+            auto_extract=self.bridge.settings.auto_extract,
+        )
+        self.bridge.on_capture_completed(grabbed_id, replace_download_id)
+        self.bridge.downloader.enqueue_items([dl_item])
+        self.bridge.emit_event(
+            "toast",
+            {
+                "type": "success",
+                "title": "Captured — Downloading Natively",
+                "message": f"{dl_item.filename} — browser closed, downloading directly in AetherDL.",
+            },
+        )
 
     def _promote_completed_stream(
         self,

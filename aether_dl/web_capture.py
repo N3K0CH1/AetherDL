@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 import httpx
 
@@ -28,6 +28,7 @@ from .net_utils import (
     USER_AGENT,
     filename_from_url,
     infer_category,
+    parse_content_disposition,
     probe_http,
     sanitize_filename,
 )
@@ -83,6 +84,18 @@ _PREINTERCEPT_NON_DL_PREFIXES = (
     "/download/captcha",
     "/download/index",
     "/download/wait",
+    "/download/free",
+    "/download/started",
+    "/download/start",
+    "/download/premium",
+    "/download/slow",
+    "/download/fast",
+    "/download/regular",
+    "/download/prepare",
+    "/download/limit",
+    "/download/error",
+    "/download/check",
+    "/download/confirm",
     "/verify",
     "/login",
     "/auth",
@@ -90,6 +103,35 @@ _PREINTERCEPT_NON_DL_PREFIXES = (
     "/premium",
     "/cdn-cgi/",
 )
+_PREINTERCEPT_NON_DL_SEGMENTS: frozenset[str] = frozenset({
+    "captcha",
+    "index",
+    "wait",
+    "free",
+    "started",
+    "start",
+    "premium",
+    "slow",
+    "fast",
+    "regular",
+    "prepare",
+    "limit",
+    "error",
+    "check",
+    "confirm",
+    "app",
+    "apps",
+    "client",
+    "desktop",
+    "mobile",
+    "help",
+    "faq",
+    "guide",
+    "terms",
+    "privacy",
+    "login",
+    "register",
+})
 _PREINTERCEPT_HTML_EXTS = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
 _PREINTERCEPT_BIN_EXTS = (
     ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2",
@@ -98,8 +140,10 @@ _PREINTERCEPT_BIN_EXTS = (
     ".pdf", ".epub", ".pkg",
 )
 _PREINTERCEPT_SERVER_SUBDOMAIN_RE = re.compile(
-    r"^(?:pr|s|dl|d|f|fs|cdn|store|storage|download|files|get|srv|node|[a-z]-)\d*[.-]"
+    r"^(?:(?:pr|dl|fs|cdn|store|storage|download|files|get|srv|server|node|edge)\d*|[a-z]\d+|[a-z]-\d*)[.-]"
 )
+_PREINTERCEPT_SAME_HOST_DL_RE = re.compile(r"^/download/([a-z0-9_-]{4,})/?$")
+_PREINTERCEPT_TRAILING_DL_RE = re.compile(r"^/[a-z0-9_-]{4,}/download/?$")
 _PREINTERCEPT_TOKEN_QUERY_KEYS = ("key", "token", "hash", "sig", "expires", "download", "attachment", "file")
 _PREINTERCEPT_CDN_HOSTS = (
     "drive.usercontent.google.com",
@@ -107,6 +151,13 @@ _PREINTERCEPT_CDN_HOSTS = (
     "real-debrid.com",
     "alldebrid.com",
     "torbox.app",
+    "r2.dev",
+    "r2.cloudflarestorage.com",
+    "backblazeb2.com",
+    "s3.amazonaws.com",
+    "b-cdn.net",
+    "fikper-cdn.net",
+    "fikper-cdn.com",
 )
 
 
@@ -117,6 +168,8 @@ def is_preintercept_download_url(
     current_url: str = "",
     is_redirect: bool = False,
     method: str = "GET",
+    redirect_from_method: str = "",
+    redirect_from_url: str = "",
 ) -> bool:
     """Return True if a browser-level Document GET request is unmistakably the final file download URL."""
     if (method or "GET").upper() != "GET":
@@ -140,12 +193,30 @@ def is_preintercept_download_url(
     if path_low.endswith(_PREINTERCEPT_HTML_EXTS):
         return False
 
+    query_items = [(k.lower(), v.lower()) for k, v in parse_qsl(parsed.query or "", keep_blank_values=True)]
+    has_attachment_query = any(
+        k in ("response-content-disposition", "content-disposition", "disposition") and "attachment" in v
+        for k, v in query_items
+    )
+    has_bare_download_flag = any(
+        k in ("download", "dl", "attachment") and v in ("", "1", "true", "yes")
+        for k, v in query_items
+    )
+    has_token_query = (
+        any(k in _PREINTERCEPT_TOKEN_QUERY_KEYS and bool(v) for k, v in query_items)
+        or has_attachment_query
+        or has_bare_download_flag
+    )
+
     orig_parsed = urlparse(orig_url or "")
     orig_host = (orig_parsed.hostname or "").lower()
     orig_path = (orig_parsed.path or "/").lower()
     if orig_host and host == orig_host and path_low == orig_path:
         return False
-    if orig_host and host == orig_host and path_low.startswith("/file/"):
+
+    is_cdn_host = any(host == dom or host.endswith(f".{dom}") for dom in _PREINTERCEPT_CDN_HOSTS)
+    is_server_sub = (not host.startswith("www.")) and bool(_PREINTERCEPT_SERVER_SUBDOMAIN_RE.match(host))
+    if path_low.startswith("/file/") and not (is_cdn_host or is_server_sub or has_attachment_query or has_bare_download_flag):
         return False
 
     cur_parsed = urlparse(current_url or "")
@@ -156,25 +227,50 @@ def is_preintercept_download_url(
         for ref_host in (orig_host, cur_host)
     )
 
-    # A. Dedicated file-server / storage subdomain (e.g. pr1234.rapidgator.net, storage3.workupload.com) or known CDN
-    if any(host == dom or host.endswith(f".{dom}") for dom in _PREINTERCEPT_CDN_HOSTS):
+    # A. Known CDN / attachment disposition / dedicated file-server subdomain (same-site or cross-domain)
+    if is_cdn_host or has_attachment_query:
         return True
-    if same_site and host != orig_host and not host.startswith("www.") and _PREINTERCEPT_SERVER_SUBDOMAIN_RE.match(host):
+    if same_site and host != orig_host and is_server_sub:
+        return True
+    if orig_host and host != orig_host and is_server_sub and (
+        "/dl/" in path_low or "/download" in path_low or "/d/" in path_low or "/get/" in path_low or has_token_query
+    ):
         return True
 
-    # B. Binary file extension with download signal (CDN subdomain, 302 redirect, download path, or token query)
-    query_low = (parsed.query or "").lower()
-    has_token_query = any(f"{k}=" in query_low for k in _PREINTERCEPT_TOKEN_QUERY_KEYS)
+    # B. Same-host extensionless file download endpoints (e.g. /api/file/<id>?download, /download/<id>, /<id>/download)
+    if path_low.startswith(("/api/file/", "/api/files/")):
+        return True
+    if same_site and orig_host:
+        m_dl = _PREINTERCEPT_SAME_HOST_DL_RE.match(path_low)
+        if m_dl and m_dl.group(1) not in _PREINTERCEPT_NON_DL_SEGMENTS:
+            return True
+        if _PREINTERCEPT_TRAILING_DL_RE.match(path_low):
+            return True
+
+    # C. Binary file extension with download signal (CDN subdomain, 302 redirect, download path, or token query)
     if path_low.endswith(_PREINTERCEPT_BIN_EXTS):
         if (orig_host and host != orig_host) or is_redirect or "/download" in path_low or "/dl/" in path_low or "/get/" in path_low or has_token_query:
             return True
 
-    # C. 302 redirect directly into a download/CDN endpoint
+    # D. 302 redirect directly into a download/CDN endpoint (including POST -> 302 to an external storage CDN)
     if is_redirect:
         if same_site and cur_host and host != cur_host and not host.startswith("www."):
             return True
         if "/download" in path_low or "/dl/" in path_low or "/cdn" in path_low or has_token_query:
             return True
+        if (redirect_from_method or "").upper() == "POST":
+            prev_parsed = urlparse(redirect_from_url or "")
+            prev_host = (prev_parsed.hostname or "").lower()
+            prev_path = (prev_parsed.path or "/").lower()
+            if (
+                prev_host
+                and host != prev_host
+                and not host.startswith("www.")
+                and path_low != "/"
+                and not any(tok in prev_path for tok in ("/captcha", "/login", "/auth", "/verify", "/register"))
+                and not path_low.startswith(("/login", "/auth", "/register", "/captcha", "/verify", "/account", "/user"))
+            ):
+                return True
 
     return False
 
@@ -185,7 +281,16 @@ def _guess_preintercept_filename(url: str, orig_url: str) -> str:
         if not cand:
             continue
         p = urlparse(cand)
-        raw_name = Path(p.path or "").name
+        for k, v in parse_qsl(p.query or "", keep_blank_values=True):
+            if k.lower() in ("response-content-disposition", "content-disposition") and v:
+                cd_name = parse_content_disposition(v)
+                if cd_name:
+                    return sanitize_filename(cd_name, "capture_download")
+    for cand in (url, orig_url):
+        if not cand:
+            continue
+        p = urlparse(cand)
+        raw_name = Path(unquote(p.path or "")).name
         if raw_name:
             low = raw_name.lower()
             if low.endswith(_PREINTERCEPT_HTML_EXTS):
@@ -198,7 +303,13 @@ def _guess_preintercept_filename(url: str, orig_url: str) -> str:
         if not cand:
             continue
         fallback = filename_from_url(cand)
-        if fallback and fallback != "download" and not fallback.lower().endswith(_PREINTERCEPT_HTML_EXTS):
+        cand_host = (urlparse(cand).hostname or "").lower()
+        if (
+            fallback
+            and fallback != "download"
+            and fallback.lower() != cand_host
+            and not fallback.lower().endswith(_PREINTERCEPT_HTML_EXTS)
+        ):
             return sanitize_filename(fallback, "capture_download")
     return "capture_download"
 
@@ -1241,6 +1352,7 @@ class ChromiumCaptureManager:
         self._current_url = ""
         self._unwrap_mode = False
         self._preintercept_claimed = False
+        self._recent_requests: dict[str, tuple[str, str]] = {}
         self._context: dict[str, str] = {}
         self._live_downloads: dict[str, dict[str, Any]] = {}
         self._staging_dir = _chromium_capture_root() / "staging"
@@ -1304,6 +1416,7 @@ class ChromiumCaptureManager:
             }
             self._unwrap_mode = bool(unwrap_mode)
             self._preintercept_claimed = False
+            self._recent_requests.clear()
             self._current_url = clean
 
         if self.is_running():
@@ -1525,7 +1638,8 @@ class ChromiumCaptureManager:
             req = params.get("request") or {}
             url = str(req.get("url") or "")
             http_method = str(req.get("method") or "GET")
-            is_redirect = bool(params.get("redirectedRequestId"))
+            redir_id = str(params.get("redirectedRequestId") or "")
+            is_redirect = bool(redir_id)
             req_headers = dict(req.get("headers") or {}) if isinstance(req.get("headers"), dict) else {}
             with self._lock:
                 ws = self._ws
@@ -1533,6 +1647,10 @@ class ChromiumCaptureManager:
                 cur_url = self._current_url or orig_url
                 unwrap = self._unwrap_mode
                 claimed = self._preintercept_claimed
+                prev_method, prev_url = self._recent_requests.get(redir_id, ("", "")) if redir_id else ("", "")
+                if len(self._recent_requests) >= 64:
+                    self._recent_requests.pop(next(iter(self._recent_requests)))
+                self._recent_requests[req_id] = (http_method.upper(), url)
                 intercept = (
                     not unwrap
                     and not claimed
@@ -1542,6 +1660,8 @@ class ChromiumCaptureManager:
                         current_url=cur_url,
                         is_redirect=is_redirect,
                         method=http_method,
+                        redirect_from_method=prev_method,
+                        redirect_from_url=prev_url,
                     )
                 )
                 if intercept:

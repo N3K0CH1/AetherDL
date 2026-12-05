@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.7")
+        self.assertEqual(APP_VERSION, "1.2.8")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.7")
+                self.assertEqual(init_data["app"]["version"], "1.2.8")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -3082,6 +3082,172 @@ class AetherCoreTests(unittest.TestCase):
                 self.assertEqual(row["filename"], "RJ01066593.zip")
                 self.assertEqual(counts, {"head": 0, "get": 1})
                 self.assertEqual((Path(tmp) / "RJ01066593.zip").read_bytes(), payload)
+            finally:
+                dm.shutdown()
+                db.close()
+                srv.shutdown()
+                srv.server_close()
+
+    def test_v128_universal_filehoster_preintercept_and_zero_head(self) -> None:
+        import http.server
+        import threading
+        from unittest.mock import MagicMock, patch
+        from aether_dl.web_capture import (
+            ChromiumCaptureManager,
+            _guess_preintercept_filename,
+            is_preintercept_download_url,
+        )
+
+        # 1. Previously-missed filehoster patterns & generic CDNs now pre-intercept before TCP/TLS
+        hits = [
+            ("https://workupload.com/download/abc123", "https://workupload.com/file/abc123", {}),
+            ("https://buzzheavier.com/abc123/download", "https://buzzheavier.com/abc123", {}),
+            ("https://pixeldrain.com/api/file/abc123?download", "https://pixeldrain.com/u/abc123", {}),
+            ("https://fs12.fikper-cdn.net/dl/xyz123", "https://fikper.com/xyz123/file.zip.html", {}),
+            ("https://pub-12345.r2.dev/abc123?response-content-disposition=attachment", "https://vikingfile.com/f/abc123", {}),
+            ("https://g4.hitfile.net/download/redirect/xyz", "https://hitfile.net/xyz", {}),
+            ("https://cdn2.unknown-cdn.net/d/opaque99", "https://newhost.example/f/99", {}),
+            ("https://server2.uploady.io/d/opaque", "https://uploady.io/opaque", {}),
+        ]
+        for url, orig, kw in hits:
+            self.assertTrue(is_preintercept_download_url(url, orig, **kw), url)
+
+        # 2. Regression guards: HTML countdown/alias/mobile/auth redirects must NEVER pre-intercept
+        skips = [
+            ("https://rapidgator.net/file/123/RJ.zip", "https://rg.to/file/123/RJ.zip", {"is_redirect": True}),
+            ("https://turbobit.net/download/free/abc123", "https://turbobit.net/abc123.html", {}),
+            ("https://hitfile.net/download/started/abc123", "https://hitfile.net/abc123", {}),
+            ("https://m.rapidgator.net/file/123", "https://rapidgator.net/file/123", {}),
+            (
+                "https://rapidgator.net/download/index",
+                "https://rapidgator.net/file/123",
+                {"is_redirect": True, "redirect_from_method": "POST", "redirect_from_url": "https://rapidgator.net/download/captcha"},
+            ),
+            (
+                "https://other.examplehost.com/dashboard",
+                "https://examplehost.com/file/123",
+                {"is_redirect": True, "redirect_from_method": "POST", "redirect_from_url": "https://examplehost.com/login"},
+            ),
+        ]
+        for url, orig, kw in skips:
+            self.assertFalse(is_preintercept_download_url(url, orig, **kw), url)
+
+        # 3. POST -> 302 to an opaque external CDN tracked via Fetch.requestPaused
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "post_redir.db")
+            dm = DownloadManager(db, AppSettings(download_dir=tmp, notifications=False))
+            bridge = MagicMock()
+            bridge.settings = AppSettings(download_dir=tmp, notifications=False)
+            bridge.downloader = dm
+            cmgr = ChromiumCaptureManager(bridge)
+            fake_ws = MagicMock()
+            fake_ws._closed = False
+            cmgr._ws = fake_ws
+            cmgr._context = {"orig_url": "https://newhost.example/f/99", "save_dir": tmp, "grabbed_id": "gb99", "replace_download_id": ""}
+            cmgr._current_url = "https://newhost.example/f/99"
+            try:
+                with patch.object(cmgr, "_handle_preintercept_download") as handle_mock:
+                    cmgr._on_cdp_event(
+                        "Fetch.requestPaused",
+                        {"requestId": "r1", "request": {"url": "https://newhost.example/f/99", "method": "POST", "headers": {}}},
+                    )
+                    fake_ws.send.assert_called_with("Fetch.continueRequest", {"requestId": "r1"})
+                    handle_mock.assert_not_called()
+
+                    cmgr._on_cdp_event(
+                        "Fetch.requestPaused",
+                        {
+                            "requestId": "r2",
+                            "redirectedRequestId": "r1",
+                            "request": {"url": "https://opaque-storage.net/f8a92b7c", "method": "GET", "headers": {"Referer": "https://newhost.example/f/99"}},
+                        },
+                    )
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and not handle_mock.called:
+                        time.sleep(0.02)
+                    fake_ws.send.assert_called_with("Fetch.failRequest", {"requestId": "r2", "errorReason": "Aborted"})
+                    handle_mock.assert_called_once()
+                    self.assertEqual(handle_mock.call_args[0][0], "https://opaque-storage.net/f8a92b7c")
+            finally:
+                dm.shutdown()
+                db.close()
+
+        # 4. Improved filename guessing (query disposition + skip hostname fallback)
+        self.assertEqual(
+            _guess_preintercept_filename(
+                "https://pub-12345.r2.dev/opaque123?response-content-disposition=attachment%3B%20filename%3D%22GameArchive.zip%22",
+                "https://vikingfile.com/f/opaque123",
+            ),
+            "GameArchive.zip",
+        )
+        self.assertEqual(
+            _guess_preintercept_filename("https://buzzheavier.com/abc123/download", "https://buzzheavier.com/abc123"),
+            "abc123",
+        )
+
+        # 5. Unlisted single-use host Captured transfer gets ZERO HEAD requests and renames from Content-Disposition
+        payload = b"UNLISTED_SINGLE_USE_OK_" * 1500
+        counts = {"head": 0, "get": 0}
+        clk = threading.Lock()
+
+        class _UnlistedStrictServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+
+            def do_HEAD(self):
+                with clk:
+                    counts["head"] += 1
+                self.send_response(404)
+                self.end_headers()
+
+            def do_GET(self):
+                with clk:
+                    counts["get"] += 1
+                    hit = counts["get"]
+                if hit > 1:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", 'attachment; filename="UnlistedRelease.rar"')
+                self.send_header("Accept-Ranges", "none")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _UnlistedStrictServer)
+        s_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "unlisted.db")
+            dm = DownloadManager(db, AppSettings(download_dir=tmp, notifications=False, auto_extract=False))
+            try:
+                it = DownloadItem(
+                    url="https://brandnew-unlisted-host.example/f/1",
+                    resolved_url=f"http://127.0.0.1:{s_port}/dl/once_only",
+                    filename="capture_download",
+                    package_name="Unlisted",
+                    save_dir=tmp,
+                    engine="http",
+                    quality_label="Captured",
+                    host_key="brandnew-unlisted-host",
+                    supports_range=False,
+                    auto_extract=False,
+                    extra_headers={"User-Agent": "TestUA"},
+                )
+                dm.enqueue_items([it])
+                deadline = time.monotonic() + 5.0
+                row = None
+                while time.monotonic() < deadline:
+                    row = dm.get_snapshot()["downloads"][0]
+                    if row["status"] in ("completed", "failed"):
+                        break
+                    time.sleep(0.05)
+                assert row is not None
+                self.assertEqual(row["status"], "completed")
+                self.assertEqual(row["filename"], "UnlistedRelease.rar")
+                self.assertEqual(counts, {"head": 0, "get": 1})
+                self.assertEqual((Path(tmp) / "UnlistedRelease.rar").read_bytes(), payload)
             finally:
                 dm.shutdown()
                 db.close()

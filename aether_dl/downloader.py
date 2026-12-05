@@ -53,6 +53,7 @@ SINGLE_CONNECTION_HOSTS: frozenset[str] = frozenset({
     "usersdrive",
     "katfile",
     "rapidgator",
+    "rg.to",
     "ddownload",
     "ddl.to",
     "fileq",
@@ -64,6 +65,7 @@ SINGLE_CONNECTION_HOSTS: frozenset[str] = frozenset({
     "keep2share",
     "hitfile",
     "fikper",
+    "fikper-cdn",
     "vikingfile",
     "vik1ngf1le",
     "send.cm",
@@ -1527,7 +1529,8 @@ class DownloadManager:
         ) as client:
             pre_hk = item.host_key or host_key_from_url(orig_url) or host_key_from_url(url)
             eff_chunks_pre = self._effective_chunks_for_item(orig_url, url, pre_hk, desired_chunks)
-            if not item.chunks and eff_chunks_pre > 1 and (item.total_bytes == 0 or not item.supports_range):
+            skip_head_probe = (eff_chunks_pre <= 1) or (item.quality_label == "Captured" and not item.supports_range)
+            if not item.chunks and not skip_head_probe and (item.total_bytes == 0 or not item.supports_range):
                 try:
                     head = client.head(url)
                     if head.status_code in (403, 410) and is_file_host(orig_url) and url != orig_url:

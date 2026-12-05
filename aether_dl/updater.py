@@ -20,6 +20,14 @@ MANAGED_PACKAGES: list[dict[str, str]] = [
         "role": "Universal Media Extractor (1,000+ sites & playlists)",
     },
     {
+        "name": "yt-dlp-ejs",
+        "role": "YouTube JS Challenge Solver Scripts",
+    },
+    {
+        "name": "deno",
+        "role": "JavaScript Runtime for YouTube Extraction",
+    },
+    {
         "name": "httpx",
         "role": "Multi-Chunk HTTP/HTTPS Download Engine",
     },

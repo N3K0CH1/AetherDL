@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -51,6 +52,29 @@ def find_unrar() -> str | None:
 
 def has_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
+
+
+def detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """Discover JS runtimes (deno/node/bun/quickjs) including the active venv bin."""
+    bin_dirs = [Path(sys.executable).parent, Path(sys.prefix) / "bin"]
+    runtimes: dict[str, dict[str, str]] = {}
+    for runtime_name, exe_name in (
+        ("deno", "deno"),
+        ("node", "node"),
+        ("bun", "bun"),
+        ("quickjs", "qjs"),
+    ):
+        for bdir in bin_dirs:
+            cand = bdir / exe_name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                runtimes[runtime_name] = {"path": str(cand)}
+                break
+        if runtime_name in runtimes:
+            continue
+        found = shutil.which(exe_name)
+        if found:
+            runtimes[runtime_name] = {"path": found}
+    return runtimes
 
 
 def open_path(path: str | Path) -> bool:

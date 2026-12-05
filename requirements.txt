@@ -1,5 +1,7 @@
 # PyGObject (GTK4, WebKitGTK 6.0) must come from your distro packages.
 yt-dlp
+yt-dlp-ejs
+deno
 httpx
 beautifulsoup4
 lxml

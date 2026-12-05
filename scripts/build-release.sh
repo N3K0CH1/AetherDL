@@ -192,8 +192,8 @@ echo "==> Setting up Python virtual environment..."
 "$PYTHON_BIN" -m venv --system-site-packages "$APP_DIR/.venv"
 
 if [[ "$SKIP_PIP" -eq 0 ]]; then
-  echo "==> Installing Python packages (yt-dlp, httpx, beautifulsoup4, lxml)..."
-  PKGS=("yt-dlp")
+  echo "==> Installing Python packages (yt-dlp, yt-dlp-ejs, deno, httpx, beautifulsoup4, lxml)..."
+  PKGS=("yt-dlp" "yt-dlp-ejs" "deno")
   "$APP_DIR/.venv/bin/python" -c "import httpx" 2>/dev/null || PKGS+=("httpx")
   "$APP_DIR/.venv/bin/python" -c "import bs4" 2>/dev/null || PKGS+=("beautifulsoup4")
   "$APP_DIR/.venv/bin/python" -c "import lxml" 2>/dev/null || PKGS+=("lxml")

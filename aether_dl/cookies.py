@@ -11,6 +11,7 @@ import os
 import shutil
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,20 +21,21 @@ except ImportError:  # pragma: no cover
     extract_cookies_from_browser = None  # type: ignore[assignment]
 
 _HOME = Path.home()
+_CFG = Path(os.environ.get("XDG_CONFIG_HOME") or (_HOME / ".config"))
 _VAR = _HOME / ".var" / "app"
 _SNAP = _HOME / "snap"
 
 # key -> (yt-dlp browser name, label, candidate profile roots)
 BROWSERS: dict[str, tuple[str, str, list[Path]]] = {
     "firefox": ("firefox", "Firefox", [
-        Path(os.environ.get("XDG_CONFIG_HOME") or (_HOME / ".config")) / "mozilla" / "firefox",  # Firefox 147+
+        _CFG / "mozilla" / "firefox",  # Firefox 147+
         _VAR / "org.mozilla.firefox" / "config" / "mozilla" / "firefox",
         _HOME / ".mozilla" / "firefox",
         _VAR / "org.mozilla.firefox" / ".mozilla" / "firefox",
         _SNAP / "firefox" / "common" / ".mozilla" / "firefox",
     ]),
     "librewolf": ("firefox", "LibreWolf", [
-        _HOME / ".config" / "librewolf" / "librewolf",
+        _CFG / "librewolf" / "librewolf",
         _VAR / "io.gitlab.librewolf-community" / "config" / "librewolf" / "librewolf",
         _HOME / ".librewolf",
         _VAR / "io.gitlab.librewolf-community" / ".librewolf",
@@ -43,30 +45,30 @@ BROWSERS: dict[str, tuple[str, str, list[Path]]] = {
         _VAR / "net.waterfox.waterfox" / ".waterfox",
     ]),
     "chrome": ("chrome", "Google Chrome", [
-        _HOME / ".config" / "google-chrome",
+        _CFG / "google-chrome",
         _VAR / "com.google.Chrome" / "config" / "google-chrome",
         _VAR / "com.google.ChromeDev" / "config" / "google-chrome-unstable",
     ]),
     "chromium": ("chromium", "Chromium", [
-        _HOME / ".config" / "chromium",
+        _CFG / "chromium",
         _VAR / "org.chromium.Chromium" / "config" / "chromium",
         _VAR / "io.github.ungoogled_software.ungoogled_chromium" / "config" / "chromium",
         _SNAP / "chromium" / "common" / "chromium",
     ]),
     "brave": ("brave", "Brave", [
-        _HOME / ".config" / "BraveSoftware" / "Brave-Browser",
+        _CFG / "BraveSoftware" / "Brave-Browser",
         _VAR / "com.brave.Browser" / "config" / "BraveSoftware" / "Brave-Browser",
     ]),
     "edge": ("edge", "Microsoft Edge", [
-        _HOME / ".config" / "microsoft-edge",
+        _CFG / "microsoft-edge",
         _VAR / "com.microsoft.Edge" / "config" / "microsoft-edge",
     ]),
     "vivaldi": ("vivaldi", "Vivaldi", [
-        _HOME / ".config" / "vivaldi",
+        _CFG / "vivaldi",
         _VAR / "com.vivaldi.Vivaldi" / "config" / "vivaldi",
     ]),
     "opera": ("opera", "Opera", [
-        _HOME / ".config" / "opera",
+        _CFG / "opera",
         _VAR / "com.opera.Opera" / "config" / "opera",
     ]),
 }
@@ -210,6 +212,24 @@ def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieRe
 
 
 def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
-    """yt-dlp options for the chosen source; empty when unavailable (never raises)."""
+    """yt-dlp options with an isolated per-call cookiefile copy so concurrent tasks don't clash."""
     res = prepare(source, custom_file)
-    return {"cookiefile": res.path} if res.ok and res.path else {}
+    if not (res.ok and res.path):
+        return {}
+    runs_dir = _cache_dir() / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    # Prune old per-run cookie copies (> 1 hour old)
+    cutoff = time.time() - 3600
+    try:
+        for old in runs_dir.iterdir():
+            if old.is_file() and old.stat().st_mtime < cutoff:
+                old.unlink(missing_ok=True)
+    except OSError:
+        pass
+    copy_path = runs_dir / f"ck-{source}-{uuid.uuid4().hex[:10]}.txt"
+    try:
+        shutil.copyfile(res.path, copy_path)
+        copy_path.chmod(0o600)
+        return {"cookiefile": str(copy_path)}
+    except OSError:
+        return {"cookiefile": res.path}

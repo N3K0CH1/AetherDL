@@ -1,4 +1,4 @@
-"""Universal link extraction, cloud-share resolvers, HTTP/FTP/Data probing, yt-dlp, and deep scraping."""
+"""Universal link extraction, media catalog/codec analysis, FTP/Data probing, yt-dlp, and deep scraping."""
 
 from __future__ import annotations
 
@@ -16,8 +16,28 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .cookies import ydl_cookie_opts
-from .platform_utils import find_7z, find_unrar
+from .host_resolvers import resolve_file_host
 from .models import GrabbedItem
+from .net_utils import (
+    ALL_DOWNLOAD_EXTS,
+    ARCHIVE_EXTS,
+    AUDIO_EXTS,
+    DOCUMENT_EXTS,
+    IMAGE_EXTS,
+    SOFTWARE_EXTS,
+    USER_AGENT,
+    VIDEO_EXTS,
+    detect_captcha_or_challenge,
+    extract_probe_info,
+    filename_from_url,
+    infer_category,
+    is_direct_extension,
+    origin_referer,
+    parse_content_disposition,
+    probe_http,
+    sanitize_filename,
+)
+from .platform_utils import detect_js_runtimes, find_7z, find_unrar
 
 try:
     import yt_dlp
@@ -25,60 +45,101 @@ except ImportError:  # pragma: no cover
     yt_dlp = None  # type: ignore[assignment]
 
 
-USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+# Re-export net_utils aliases for callers/tests
+_probe_http = probe_http
+_extract_probe_info = extract_probe_info
+_filename_from_url = filename_from_url
+_is_direct_extension = is_direct_extension
 
 # Note: keep ']' allowed inside URLs temporarily so [01-10] bracket patterns can be expanded!
 URL_REGEX = re.compile(
     r"""(?:https?|hxxps?|ftps?|ftp)://[^\s"'<>]+|data:[a-zA-Z0-9.+/-]+(?:;base64)?,[A-Za-z0-9+/=%_-]+""",
     re.IGNORECASE,
 )
-B64_CANDIDATE_REGEX = re.compile(r"\b(aHR0cHM6Ly[A-Za-z0-9+/=]{8,}|aHR0cDov[A-Za-z0-9+/=]{8,}|ZnRwOi8v[A-Za-z0-9+/=]{8,})\b")
+B64_CANDIDATE_REGEX = re.compile(
+    r"\b(aHR0cHM6Ly[A-Za-z0-9+/=]{8,}|aHR0cDov[A-Za-z0-9+/=]{8,}|ZnRwOi8v[A-Za-z0-9+/=]{8,})\b"
+)
 RANGE_PATTERN_REGEX = re.compile(r"\[(\d{1,5})-(\d{1,5})\]")
 
-ARCHIVE_EXTS = {
-    ".zip", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz",
-    ".7z", ".rar", ".zst", ".lz4", ".iso", ".img",
-}
-VIDEO_EXTS = {
-    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".wmv", ".m4v",
-    ".ts", ".m3u8", ".mpd",
-}
-AUDIO_EXTS = {
-    ".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac", ".wma", ".alac",
-}
-SOFTWARE_EXTS = {
-    ".appimage", ".deb", ".rpm", ".flatpak", ".flatpakref", ".snap",
-    ".exe", ".msi", ".dmg", ".pkg", ".apk", ".bin", ".run", ".sh", ".jar", ".whl",
-}
-DOCUMENT_EXTS = {
-    ".pdf", ".epub", ".mobi", ".azw3", ".doc", ".docx", ".xls", ".xlsx",
-    ".ppt", ".pptx", ".csv", ".txt", ".md", ".json", ".xml", ".odt",
-}
-IMAGE_EXTS = {
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".tiff",
-    ".avif", ".heic", ".raw", ".psd",
-}
-
-ALL_DOWNLOAD_EXTS = (
-    ARCHIVE_EXTS
-    | VIDEO_EXTS
-    | AUDIO_EXTS
-    | SOFTWARE_EXTS
-    | DOCUMENT_EXTS
-    | IMAGE_EXTS
+KNOWN_MEDIA_HOSTS = (
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "twitch.tv",
+    "vimeo.com",
+    "tiktok.com",
+    "soundcloud.com",
+    "instagram.com",
+    "twitter.com",
+    "x.com",
+    "dailymotion.com",
+    "dai.ly",
+    "kick.com",
+    "rumble.com",
+    "bilibili.com",
+    "reddit.com",
+    "v.redd.it",
+    "facebook.com",
+    "fb.watch",
+    "streamable.com",
+    "bandcamp.com",
 )
 
-MEDIA_QUALITY_FORMATS: list[dict[str, str]] = [
-    {"id": "best", "label": "Best Quality (Auto)", "ext": "mp4"},
-    {"id": "2160p", "label": "4K Ultra HD (2160p)", "ext": "mp4"},
-    {"id": "1080p", "label": "Full HD (1080p)", "ext": "mp4"},
-    {"id": "720p", "label": "HD (720p)", "ext": "mp4"},
-    {"id": "audio_mp3", "label": "Audio Only (MP3 320k)", "ext": "mp3"},
-    {"id": "audio_flac", "label": "Audio Only (FLAC)", "ext": "flac"},
+# Default fallback quality list (used when detailed streams aren't populated yet, e.g., flat playlists)
+MEDIA_QUALITY_FORMATS: list[dict[str, Any]] = [
+    {"id": "best", "label": "Best Quality (Auto)", "ext": "mp4", "available": True},
+    {"id": "2160p", "label": "4K Ultra HD (2160p)", "ext": "mp4", "available": True},
+    {"id": "1080p", "label": "Full HD (1080p)", "ext": "mp4", "available": True},
+    {"id": "720p", "label": "HD (720p)", "ext": "mp4", "available": True},
+    {"id": "audio_mp3", "label": "Audio Only (MP3 320k)", "ext": "mp3", "available": True},
+    {"id": "audio_flac", "label": "Audio Only (FLAC)", "ext": "flac", "available": True},
 ]
+
+# Full ordered video resolution tiers with height matching bands (min_h, max_h)
+RESOLUTION_TIERS: list[tuple[str, str, tuple[int, int] | None, bool]] = [
+    # (id, label, height_band, always_show)
+    ("best", "Best Quality (Auto)", None, True),
+    ("2160p", "4K Ultra HD (2160p)", (2000, 9999), True),
+    ("1440p", "2K QHD (1440p)", (1300, 1999), False),
+    ("1080p", "Full HD (1080p)", (960, 1299), True),
+    ("720p", "HD (720p)", (640, 959), True),
+    ("480p", "SD (480p)", (420, 639), False),
+    ("360p", "360p", (300, 419), False),
+    ("240p", "240p", (200, 299), False),
+    ("144p", "144p", (1, 199), False),
+]
+
+_TIER_BANDS: dict[str, tuple[int, int]] = {
+    tid: band for tid, _lbl, band, _always in RESOLUTION_TIERS if band is not None
+}
+
+_CODEC_LABELS: dict[str, str] = {
+    "av01": "AV1",
+    "vp9": "VP9",
+    "avc1": "H.264",
+    "hevc": "HEVC",
+    "mp4a": "AAC",
+    "opus": "Opus",
+}
+_CODEC_ORDER = {"av01": 0, "vp9": 1, "hevc": 2, "avc1": 3}
+
+_TYPICAL_VIDEO_KBPS: dict[str, int] = {
+    "best": 5000,
+    "2160p": 16000,
+    "1440p": 9000,
+    "1080p": 5000,
+    "720p": 2500,
+    "480p": 1200,
+    "360p": 700,
+    "240p": 400,
+    "144p": 200,
+}
+
+
+def is_media_host(url: str) -> bool:
+    """Return True if URL belongs to a known video/audio streaming platform."""
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == dom or host.endswith(f".{dom}") for dom in KNOWN_MEDIA_HOSTS)
 
 
 def expand_url_pattern(url: str, max_items: int = 200) -> list[str]:
@@ -124,7 +185,6 @@ def extract_urls(raw_text: str) -> list[str]:
 
     for match in URL_REGEX.findall(enriched):
         cleaned = match.rstrip(".,;:!?)\"'")
-        # Strip trailing ']' only if unbalanced (not part of [01-10])
         if cleaned.endswith("]") and cleaned.count("[") < cleaned.count("]"):
             cleaned = cleaned.rstrip("]")
 
@@ -154,7 +214,6 @@ def normalize_share_url(url: str) -> str:
     host = parsed.netloc.lower()
     path = parsed.path
 
-    # 1. GitHub blob -> raw.githubusercontent.com
     if host in ("github.com", "www.github.com"):
         parts = [p for p in path.split("/") if p]
         if len(parts) >= 4 and parts[2] == "blob":
@@ -163,7 +222,6 @@ def normalize_share_url(url: str) -> str:
             if rest:
                 return f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{rest}"
 
-    # 2. Google Drive file share -> direct usercontent download
     if host in ("drive.google.com", "docs.google.com"):
         file_m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", path)
         qs = parse_qs(parsed.query)
@@ -171,160 +229,25 @@ def normalize_share_url(url: str) -> str:
         if file_id and "/folders/" not in path:
             return f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
 
-    # 3. Dropbox share -> dl=1
     if host.endswith("dropbox.com") and ("/s/" in path or "/scl/fi/" in path):
         qs = parse_qs(parsed.query, keep_blank_values=True)
         qs["dl"] = ["1"]
         new_query = urlencode(qs, doseq=True)
         return urlunparse(parsed._replace(query=new_query))
 
-    # 4. Pixeldrain -> direct API file download
     if host in ("pixeldrain.com", "www.pixeldrain.com"):
         pd_m = re.match(r"^/u/([a-zA-Z0-9_-]+)$", path)
         if pd_m:
             return f"https://pixeldrain.com/api/file/{pd_m.group(1)}?download"
 
-    # 5. OneDrive share -> download=1
+    if host == "huggingface.co" and "/blob/" in path:
+        return url.replace("/blob/", "/resolve/", 1)
+
     if host in ("onedrive.live.com",) and "download=1" not in parsed.query:
         sep = "&" if parsed.query else ""
         return urlunparse(parsed._replace(query=f"{parsed.query}{sep}download=1"))
 
     return url
-
-
-def sanitize_filename(name: str, fallback: str = "download") -> str:
-    """Make a filename safe for Linux filesystems without dropping extensions."""
-    cleaned = unquote(name).strip().replace("\x00", "")
-    cleaned = cleaned.split("/")[-1].split("\\")[-1]
-    cleaned = re.sub(r'[<>:"|?*]+', "_", cleaned)
-    cleaned = cleaned.strip(" .")
-    return cleaned or fallback
-
-
-def parse_content_disposition(header_val: str | None) -> str | None:
-    """Extract filename from Content-Disposition (supports RFC 5987 filename*=)."""
-    if not header_val:
-        return None
-    rfc5987 = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)?''([^;]+)", header_val)
-    if rfc5987:
-        return sanitize_filename(unquote(rfc5987.group(1)))
-    quoted = re.search(r'filename\s*=\s*"([^"]+)"', header_val)
-    if quoted:
-        return sanitize_filename(quoted.group(1))
-    unquoted = re.search(r"filename\s*=\s*([^;\s]+)", header_val)
-    if unquoted:
-        return sanitize_filename(unquoted.group(1))
-    return None
-
-
-def infer_category(filename: str, content_type: str = "") -> str:
-    """Infer semantic category from filename extension and MIME type."""
-    lower = filename.lower()
-    ext = Path(lower).suffix
-    if lower.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")):
-        return "archive"
-    if ext in ARCHIVE_EXTS:
-        return "archive"
-    if ext in VIDEO_EXTS or content_type.startswith("video/"):
-        return "video"
-    if ext in AUDIO_EXTS or content_type.startswith("audio/"):
-        return "audio"
-    if ext in SOFTWARE_EXTS:
-        return "software"
-    if ext in DOCUMENT_EXTS or content_type == "application/pdf":
-        return "document"
-    if ext in IMAGE_EXTS or content_type.startswith("image/"):
-        return "image"
-    if "zip" in content_type or "tar" in content_type or "compressed" in content_type:
-        return "archive"
-    return "other"
-
-
-def _filename_from_url(url: str, content_type: str = "") -> str:
-    parsed = urlparse(url)
-    candidate = sanitize_filename(Path(unquote(parsed.path)).name, "")
-    if not candidate or candidate in ("download", "uc"):
-        host = parsed.netloc.split(":")[0] or "download"
-        ext = ""
-        if content_type and not content_type.startswith("text/html"):
-            ext = mimetypes.guess_extension(content_type.split(";")[0].strip()) or ""
-        return sanitize_filename(f"{host}{ext}", "download")
-    if "." not in candidate and content_type and not content_type.startswith("text/html"):
-        ext = mimetypes.guess_extension(content_type.split(";")[0].strip()) or ""
-        if ext:
-            candidate = f"{candidate}{ext}"
-    return candidate
-
-
-def _is_direct_extension(url: str) -> bool:
-    path_lower = unquote(urlparse(url).path).lower()
-    if path_lower.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")):
-        return True
-    return Path(path_lower).suffix in ALL_DOWNLOAD_EXTS
-
-
-def origin_referer(url: str) -> str:
-    """Build a polite origin Referer header for hotlink-protected servers."""
-    p = urlparse(url)
-    if p.scheme in ("http", "https") and p.netloc:
-        return f"{p.scheme}://{p.netloc}/"
-    return ""
-
-
-def _probe_http(url: str) -> dict[str, Any]:
-    """Perform fast HEAD (with Range GET & Referer fallback) probe to inspect headers."""
-    base_headers = {"User-Agent": USER_AGENT}
-    with httpx.Client(
-        follow_redirects=True,
-        timeout=httpx.Timeout(12.0, connect=8.0),
-        headers=base_headers,
-    ) as client:
-        resp: httpx.Response | None = None
-        try:
-            resp = client.head(url)
-            if resp.status_code == 403:
-                resp = client.head(url, headers={"Referer": origin_referer(url)})
-            if resp.status_code in (403, 405, 501):
-                resp = None
-        except httpx.HTTPError:
-            resp = None
-
-        if resp is None:
-            req_hdrs = {"Range": "bytes=0-0", "Referer": origin_referer(url)}
-            with client.stream("GET", url, headers=req_hdrs) as stream_resp:
-                return _extract_probe_info(stream_resp)
-        return _extract_probe_info(resp)
-
-
-def _extract_probe_info(resp: httpx.Response) -> dict[str, Any]:
-    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-    cdisp = resp.headers.get("content-disposition") or ""
-    clen = 0
-    content_range = resp.headers.get("content-range") or ""
-    if "/" in content_range:
-        total_part = content_range.rsplit("/", 1)[-1].strip()
-        if total_part.isdigit():
-            clen = int(total_part)
-    if clen == 0:
-        raw_len = resp.headers.get("content-length") or ""
-        if raw_len.isdigit():
-            clen = int(raw_len)
-    accept_ranges = (resp.headers.get("accept-ranges") or "").lower()
-    supports_range = "bytes" in accept_ranges or bool(content_range)
-    resolved_url = str(resp.url)
-    cd_name = parse_content_disposition(cdisp)
-    filename = cd_name or _filename_from_url(resolved_url, ctype)
-    is_attachment = "attachment" in cdisp.lower()
-    return {
-        "status_code": resp.status_code,
-        "resolved_url": resolved_url,
-        "content_type": ctype,
-        "content_length": clen,
-        "supports_range": supports_range,
-        "filename": filename,
-        "is_attachment": is_attachment,
-        "is_html": ctype in ("text/html", "application/xhtml+xml"),
-    }
 
 
 def _analyze_ftp(url: str) -> list[GrabbedItem]:
@@ -400,6 +323,11 @@ def _analyze_data_uri(url: str) -> list[GrabbedItem]:
 
 
 class _SilentYdlLogger:
+    """Captures yt-dlp errors cleanly without spamming stdout/stderr."""
+
+    def __init__(self) -> None:
+        self.last_error = ""
+
     def debug(self, msg: str) -> None:
         return
 
@@ -407,16 +335,374 @@ class _SilentYdlLogger:
         return
 
     def error(self, msg: str) -> None:
+        cleaned = re.sub(r"^ERROR:\s*", "", str(msg).strip())
+        if cleaned:
+            self.last_error = cleaned
+
+
+def _normalize_vcodec(raw: str | None) -> tuple[str, str]:
+    v = (raw or "").strip().lower()
+    if v.startswith("av01"):
+        return "av01", "AV1"
+    if v.startswith(("vp9", "vp09")):
+        return "vp9", "VP9"
+    if v.startswith(("avc1", "h264")):
+        return "avc1", "H.264"
+    if v.startswith(("hev1", "hvc1", "hevc", "h265")):
+        return "hevc", "HEVC"
+    short = v.split(".")[0] or "unknown"
+    return short, _CODEC_LABELS.get(short, short.upper())
+
+
+def _fmt_size_and_est(f: dict[str, Any], duration: int) -> tuple[int, bool]:
+    exact = f.get("filesize")
+    if exact:
+        return int(exact), False
+    approx = f.get("filesize_approx")
+    if approx:
+        return int(approx), True
+    tbr = f.get("tbr") or 0
+    if tbr and duration:
+        return int(float(tbr) * 1000 / 8 * duration), True
+    return 0, True
+
+
+def extract_media_catalog(info: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Normalize yt-dlp raw formats into deduplicated video and audio stream catalogs."""
+    formats = info.get("formats") or []
+    duration = int(info.get("duration") or 0)
+    is_live = bool(info.get("is_live"))
+
+    has_direct_video = any(
+        "m3u8" not in str(f.get("protocol") or "").lower()
+        and f.get("vcodec") not in (None, "none", "images")
+        and f.get("height")
+        for f in formats
+    )
+
+    # Group best candidate per (ext, height, fps, vcodec)
+    best_video: dict[tuple[str, int, int, str], tuple[tuple[Any, ...], dict[str, Any]]] = {}
+    audio_list: list[dict[str, Any]] = []
+
+    for f in formats:
+        ext = (f.get("ext") or "").lower()
+        vcodec_raw = f.get("vcodec")
+        acodec_raw = f.get("acodec")
+        if ext == "mhtml" or vcodec_raw == "images":
+            continue
+        if vcodec_raw in (None, "none") and acodec_raw in (None, "none"):
+            continue
+
+        fid = str(f.get("format_id") or "")
+        if not fid:
+            if vcodec_raw not in (None, "none") and f.get("height"):
+                fid = f"v{int(f['height'])}"
+            elif acodec_raw not in (None, "none"):
+                fid = "audio"
+            else:
+                continue
+        proto = str(f.get("protocol") or "").lower()
+        note = str(f.get("format_note") or "")
+        is_hls = "m3u8" in proto
+        if not is_live and has_direct_video and is_hls and vcodec_raw not in (None, "none"):
+            # Skip redundant HLS variants on non-live videos when direct HTTPS DASH streams exist
+            continue
+        score_untested = 0 if (not is_live and "untested" in note.lower() and is_hls) else 1
+
+        if vcodec_raw not in (None, "none") and f.get("height"):
+            height = int(f["height"])
+            fps = int(round(float(f.get("fps") or 30)))
+            vcodec_id, vcodec_label = _normalize_vcodec(str(vcodec_raw))
+            tbr_kbps = int(round(float(f.get("vbr") or f.get("tbr") or 0)))
+            size_bytes, is_est = _fmt_size_and_est(f, duration)
+            has_audio = acodec_raw not in (None, "none")
+
+            # Score prefers tested, direct HTTPS, separate video stream (or progressive), highest bitrate/exact size
+            score = (
+                score_untested,
+                1 if "m3u8" not in proto else 0,
+                1 if not has_audio else 0,
+                1 if not is_est else 0,
+                tbr_kbps,
+            )
+            entry = {
+                "format_id": fid,
+                "ext": ext or "mp4",
+                "height": height,
+                "fps": fps,
+                "vcodec": vcodec_id,
+                "vcodec_label": vcodec_label,
+                "tbr_kbps": tbr_kbps,
+                "filesize": 0 if is_live else size_bytes,
+                "estimated": False if is_live else is_est,
+                "has_audio": has_audio,
+                "direct": 0 if is_hls else 1,
+            }
+            key = (entry["ext"], height, fps, vcodec_id)
+            prev = best_video.get(key)
+            if prev is None or score > prev[0]:
+                best_video[key] = (score, entry)
+        elif vcodec_raw in (None, "none") and acodec_raw not in (None, "none"):
+            if acodec_raw == "unknown" and "m3u8" in proto:
+                continue
+            abr = int(round(float(f.get("abr") or f.get("tbr") or 0)))
+            sz, is_est = _fmt_size_and_est(f, duration)
+            audio_list.append(
+                {
+                    "format_id": fid,
+                    "ext": ext or "m4a",
+                    "acodec": str(acodec_raw),
+                    "abr_kbps": abr,
+                    "filesize": 0 if is_live else sz,
+                    "estimated": False if is_live else is_est,
+                    "score": (score_untested, 1 if "m3u8" not in proto else 0, abr),
+                }
+            )
+
+    media_streams = [pair[1] for pair in best_video.values()]
+    media_streams.sort(key=lambda s: (s["height"], s["fps"], s["tbr_kbps"]), reverse=True)
+    audio_list.sort(key=lambda a: a["score"], reverse=True)
+    for a in audio_list:
+        a.pop("score", None)
+    return media_streams, audio_list
+
+
+def _match_tier_streams(streams: list[dict[str, Any]], tier_id: str) -> list[dict[str, Any]]:
+    if not streams:
+        return []
+    if tier_id == "best":
+        max_h = max(s["height"] for s in streams)
+        return [s for s in streams if s["height"] >= max_h - 20]
+    band = _TIER_BANDS.get(tier_id)
+    if not band:
+        return []
+    lo, hi = band
+    return [s for s in streams if lo <= s["height"] <= hi]
+
+
+def _pick_audio_for_container(audio_streams: list[dict[str, Any]], container: str) -> dict[str, Any] | None:
+    if not audio_streams:
+        return None
+    if container == "mp4":
+        for a in audio_streams:
+            if a["ext"] in ("m4a", "mp4"):
+                return a
+    elif container == "webm":
+        for a in audio_streams:
+            if a["ext"] == "webm":
+                return a
+    return audio_streams[0]
+
+
+def resolve_grabbed_media_selection(item: GrabbedItem) -> None:
+    """Recompute available containers, resolutions, codecs, size, bitrate, and format spec for a GrabbedItem."""
+    if item.engine != "ytdlp":
         return
 
+    media_streams = item.media_streams or []
+    audio_streams = item.audio_streams or []
+    duration = int(item.duration or 0)
+    is_live = bool(item.is_live)
 
-_HEIGHT_CAPS: dict[str, int | None] = {"best": None, "2160p": 2160, "1080p": 1080, "720p": 720}
-# Typical combined video bitrates (kbit/s) used only when real format data is unavailable
-_TYPICAL_VIDEO_KBPS: dict[str, int] = {"best": 5000, "2160p": 16000, "1080p": 5000, "720p": 2500}
+    # Keep available flag synced across displayed tiers even when audio preset is picked later
+    present_exts: list[str] = []
+    for ext_name in ("mp4", "webm", "mkv"):
+        if any(s["ext"] == ext_name for s in media_streams):
+            present_exts.append(ext_name)
+    for s in media_streams:
+        if s["ext"] not in present_exts:
+            present_exts.append(s["ext"])
+
+    if len(present_exts) > 1:
+        avail_containers = [{"id": "auto", "label": "Auto"}] + [
+            {"id": e, "label": e.upper() if e != "webm" else "WebM"} for e in present_exts
+        ]
+    elif len(present_exts) == 1:
+        e = present_exts[0]
+        avail_containers = [{"id": e, "label": e.upper() if e != "webm" else "WebM"}]
+    else:
+        avail_containers = []
+
+    valid_c_ids = {c["id"] for c in avail_containers}
+    if avail_containers and item.selected_container not in valid_c_ids:
+        item.selected_container = avail_containers[0]["id"]
+
+    pool_c = (
+        media_streams
+        if (not avail_containers or item.selected_container == "auto")
+        else [s for s in media_streams if s["ext"] == item.selected_container]
+    )
+
+    # Determine which resolution tiers should appear in the Quality menu:
+    # Always show 'best', 2160p, 1080p, 720p, plus any other tier present anywhere in media_streams
+    present_tiers_any = {
+        tid
+        for tid, _lbl, band, _always in RESOLUTION_TIERS
+        if band is not None and _match_tier_streams(media_streams, tid)
+    }
+    ext_display = "webm" if item.selected_container == "webm" else "mp4"
+
+    if media_streams:
+        formats_out: list[dict[str, Any]] = []
+        for tid, label, band, always_show in RESOLUTION_TIERS:
+            if not always_show and tid not in present_tiers_any:
+                continue
+            avail = bool(pool_c) if tid == "best" else bool(_match_tier_streams(pool_c, tid))
+            formats_out.append({"id": tid, "label": label, "ext": ext_display, "available": avail})
+        formats_out.append({"id": "audio_mp3", "label": "Audio Only (MP3 320k)", "ext": "mp3", "available": True})
+        formats_out.append({"id": "audio_flac", "label": "Audio Only (FLAC)", "ext": "flac", "available": True})
+        item.formats = formats_out
+
+        # Ensure selected_format is valid and available in pool_c
+        avail_map = {f["id"]: bool(f.get("available", True)) for f in item.formats}
+        if not avail_map.get(item.selected_format, False):
+            item.selected_format = "best"
+    elif item.formats:
+        # Flat playlist / metadata-less fallback: keep existing formats untouched
+        pass
+
+    # Audio-only handling
+    if item.selected_format in ("audio_mp3", "audio_flac"):
+        item.category = "audio"
+        item.available_containers = []
+        item.available_codecs = []
+        ext_target = ".mp3" if item.selected_format == "audio_mp3" else ".flac"
+        item.filename = str(Path(item.filename).with_suffix(ext_target))
+        best_a = audio_streams[0] if audio_streams else None
+        if item.selected_format == "audio_mp3":
+            item.bitrate_kbps = 320
+            item.fps = 0
+            item.size_bytes = 0 if is_live else (int(duration * 320_000 / 8) if duration else (best_a["filesize"] if best_a else 0))
+            item.size_estimated = not is_live and item.size_bytes > 0
+        else:
+            item.bitrate_kbps = 850
+            item.fps = 0
+            if is_live:
+                item.size_bytes = 0
+                item.size_estimated = False
+            elif best_a and best_a.get("filesize"):
+                item.size_bytes = int(best_a["filesize"] * 5.5)
+                item.size_estimated = True
+            elif duration:
+                item.size_bytes = int(duration * 850_000 / 8)
+                item.size_estimated = True
+            else:
+                item.size_bytes = 0
+                item.size_estimated = False
+        item.resolved_format_spec = "bestaudio/best"
+        return
+
+    # Video handling
+    item.category = "video"
+    item.available_containers = avail_containers
+
+    if not pool_c:
+        # Flat entry without detailed format list: use size_by_format if available
+        if item.size_by_format.get(item.selected_format):
+            item.size_bytes = item.size_by_format[item.selected_format]
+        item.available_codecs = []
+        item.resolved_format_spec = ""
+        return
+
+    pool_r = _match_tier_streams(pool_c, item.selected_format) or _match_tier_streams(pool_c, "best")
+
+    # Available codecs ONLY for this (container, resolution) slice!
+    seen_codecs: list[str] = []
+    for s in pool_r:
+        if s["vcodec"] not in seen_codecs:
+            seen_codecs.append(s["vcodec"])
+    seen_codecs.sort(key=lambda c: (_CODEC_ORDER.get(c, 99), c))
+
+    if len(seen_codecs) > 1:
+        avail_codecs = [{"id": "auto", "label": "Auto"}] + [
+            {"id": c, "label": _CODEC_LABELS.get(c, c.upper())} for c in seen_codecs
+        ]
+    elif len(seen_codecs) == 1:
+        c = seen_codecs[0]
+        avail_codecs = [{"id": c, "label": _CODEC_LABELS.get(c, c.upper())}]
+    else:
+        avail_codecs = []
+
+    item.available_codecs = avail_codecs
+    valid_codec_ids = {c["id"] for c in avail_codecs}
+    if avail_codecs and item.selected_codec not in valid_codec_ids:
+        item.selected_codec = avail_codecs[0]["id"]
+
+    pool_rc = (
+        pool_r
+        if (not avail_codecs or item.selected_codec == "auto")
+        else [s for s in pool_r if s["vcodec"] == item.selected_codec]
+    ) or pool_r
+
+    win_v = max(
+        pool_rc,
+        key=lambda s: (
+            s.get("direct", 1),
+            not s.get("estimated", True),
+            s.get("fps", 30),
+            s.get("tbr_kbps", 0),
+            s.get("height", 0),
+        ),
+    )
+    pair_audio = None if win_v.get("has_audio") else _pick_audio_for_container(audio_streams, win_v["ext"])
+
+    item.fps = int(win_v.get("fps") or 0)
+    item.bitrate_kbps = int(win_v.get("tbr_kbps") or 0) + (
+        int(pair_audio.get("abr_kbps") or 0) if pair_audio else 0
+    )
+
+    if is_live:
+        item.size_bytes = 0
+        item.size_estimated = False
+    else:
+        v_sz = int(win_v.get("filesize") or 0)
+        a_sz = int(pair_audio.get("filesize") or 0) if pair_audio else 0
+        item.size_bytes = v_sz + a_sz
+        item.size_estimated = bool(
+            win_v.get("estimated", True)
+            or v_sz == 0
+            or (pair_audio is not None and pair_audio.get("estimated", True))
+        )
+
+    # Extension matching chosen container/streams
+    if is_live:
+        out_ext = ".ts"
+    elif item.selected_container in ("mp4", "webm", "mkv"):
+        out_ext = f".{item.selected_container}"
+    elif win_v["ext"] == "webm" and (pair_audio is None or pair_audio["ext"] == "webm"):
+        out_ext = ".webm"
+    else:
+        out_ext = ".mp4"
+    item.filename = str(Path(item.filename).with_suffix(out_ext))
+
+    # Build exact yt-dlp format selector matching user's choice, with safe fallback
+    v_id = win_v["format_id"]
+    if pair_audio is not None:
+        item.resolved_format_spec = f"{v_id}+{pair_audio['format_id']}/{v_id}+bestaudio/best"
+    else:
+        item.resolved_format_spec = f"{v_id}/best"
+
+    # Also keep size_by_format populated for summary/compatibility
+    sizes: dict[str, int] = {}
+    for f_entry in item.formats:
+        tid = f_entry["id"]
+        if tid == "audio_mp3":
+            sizes[tid] = int(duration * 320_000 / 8) if duration else 0
+        elif tid == "audio_flac":
+            best_a = audio_streams[0] if audio_streams else None
+            sizes[tid] = int(best_a["filesize"] * 5.5) if (best_a and best_a.get("filesize")) else (int(duration * 850_000 / 8) if duration else 0)
+        elif f_entry.get("available"):
+            cand_list = _match_tier_streams(pool_c, tid)
+            if cand_list:
+                best_v = max(cand_list, key=lambda s: (s.get("fps", 30), s.get("tbr_kbps", 0)))
+                aud = None if best_v.get("has_audio") else _pick_audio_for_container(audio_streams, best_v["ext"])
+                sizes[tid] = int(best_v.get("filesize") or 0) + (int(aud.get("filesize") or 0) if aud else 0)
+    if sizes:
+        item.size_by_format = sizes
 
 
 def estimate_media_sizes(info: dict[str, Any], duration: int) -> tuple[dict[str, int], bool]:
-    """Estimate download size for every quality preset. Returns (sizes, is_estimate)."""
+    """Estimate download size for standard quality presets from a yt-dlp info dict."""
     formats = info.get("formats") or []
 
     def fsize(f: dict[str, Any]) -> int:
@@ -434,49 +720,77 @@ def estimate_media_sizes(info: dict[str, Any], duration: int) -> tuple[dict[str,
     audio_size = fsize(best_audio) if best_audio else 0
 
     sizes: dict[str, int] = {}
-    exact_all = True
+    any_video_estimated = False
     if videos:
-        for fid, cap in _HEIGHT_CAPS.items():
-            pool = [f for f in videos if cap is None or int(f["height"]) <= cap]
-            if not pool:
-                pool = [min(videos, key=lambda f: int(f["height"]))]
-            pick = max(pool, key=lambda f: (int(f["height"]), f.get("tbr") or 0))
-            size = fsize(pick)
-            if size and pick.get("acodec") in (None, "none"):
-                size += audio_size
-            if size:
-                sizes[fid] = size
-            else:
-                exact_all = False
+        for tid in ("best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p"):
+            band = _TIER_BANDS.get(tid)
+            pool = videos if band is None else [f for f in videos if band[0] <= int(f["height"]) <= band[1]]
+            if not pool and tid != "best":
+                pool = [f for f in videos if int(f["height"]) <= (band[1] if band else 9999)] or [
+                    min(videos, key=lambda f: int(f["height"]))
+                ]
+            if pool:
+                pick = max(pool, key=lambda f: (int(f["height"]), f.get("tbr") or 0))
+                size = fsize(pick)
+                if not pick.get("filesize"):
+                    any_video_estimated = True
+                if size and pick.get("acodec") in (None, "none"):
+                    size += audio_size
+                    if best_audio and not best_audio.get("filesize"):
+                        any_video_estimated = True
+                if size:
+                    sizes[tid] = size
     if duration:
         sizes["audio_mp3"] = int(duration * 320_000 / 8)
-        sizes["audio_flac"] = int(audio_size * 6) if audio_size else int(duration * 800_000 / 8)
-        exact_all = False  # transcoded sizes are always approximate
+        sizes["audio_flac"] = int(audio_size * 5.5) if audio_size else int(duration * 850_000 / 8)
         for fid, kbps in _TYPICAL_VIDEO_KBPS.items():
             if fid not in sizes:
                 sizes[fid] = int(duration * (kbps + 128) * 1000 / 8)
-    return sizes, not exact_all or not videos
+                any_video_estimated = True
+    return sizes, any_video_estimated or not videos
 
 
 def _apply_size_estimates(item: GrabbedItem, info: dict[str, Any], default_quality: str) -> None:
+    """Populate media_streams, audio_streams, and resolve initial selection for a GrabbedItem."""
+    if info.get("formats"):
+        media_streams, audio_streams = extract_media_catalog(info)
+        item.media_streams = media_streams
+        item.audio_streams = audio_streams
+        item.selected_format = default_quality
+        resolve_grabbed_media_selection(item)
+        return
+
     duration = int(info.get("duration") or 0)
     sizes, estimated = estimate_media_sizes(info, duration)
     if not sizes:
         return
     item.size_by_format = sizes
-    heights = [int(f["height"]) for f in (info.get("formats") or []) if f.get("height") and f.get("vcodec") not in (None, "none")]
-    if heights:
-        max_h = max(heights)
-        # Small tolerance: ultra-wide / cropped uploads report e.g. 1072 for "1080p"
-        floors = {"2160p": 2000, "1080p": 1000, "720p": 680}
-        item.formats = [
-            {**f, "available": max_h >= floors.get(f["id"], 0)} for f in item.formats
-        ]
-        if not next((f for f in item.formats if f["id"] == default_quality), {"available": True})["available"]:
-            default_quality = "best"
-            item.selected_format = "best"
-    item.size_estimated = estimated or not (info.get("filesize") or info.get("filesize_approx"))
+    item.size_estimated = estimated
     item.size_bytes = sizes.get(default_quality, item.size_bytes)
+
+
+def _ydl_extract(url: str, cookie_opts: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+    logger = _SilentYdlLogger()
+    ydl_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "logger": logger,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+        "socket_timeout": 30,
+        "js_runtimes": detect_js_runtimes(),
+        "remote_components": ["ejs:github"],
+    }
+    if cookie_opts:
+        ydl_opts.update(cookie_opts)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        return info, logger.last_error
+    except Exception as exc:
+        err = logger.last_error or str(exc)
+        err = re.sub(r"^ERROR:\s*", "", err.strip())
+        return None, err
 
 
 def _analyze_with_ytdlp(
@@ -485,27 +799,38 @@ def _analyze_with_ytdlp(
     cookies_browser: str = "none",
     cookies_file: str = "",
 ) -> list[GrabbedItem]:
-    """Use yt-dlp to extract single video/audio or playlist entries."""
+    """Use yt-dlp to extract single video/audio, livestream, or playlist entries."""
     if yt_dlp is None:
         return []
-    ydl_opts: dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "logger": _SilentYdlLogger(),
-        "skip_download": True,
-        "extract_flat": "in_playlist",
-        "ignoreerrors": True,
-        "socket_timeout": 15,
-    }
-    ydl_opts.update(ydl_cookie_opts(cookies_browser, cookies_file))
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception:
-        return []
+    cookie_opts = ydl_cookie_opts(cookies_browser, cookies_file)
+    info, err_msg = _ydl_extract(url, cookie_opts)
+
+    # If authenticated extraction failed on a public link, automatically retry once without cookies
+    if info is None and cookie_opts:
+        info_no_ck, err_no_ck = _ydl_extract(url, {})
+        if info_no_ck is not None:
+            info = info_no_ck
+            err_msg = ""
+        elif err_no_ck:
+            err_msg = f"{err_msg or err_no_ck}"
 
     if not info:
+        if is_media_host(url):
+            host = (urlparse(url).hostname or "Media").replace("www.", "")
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=url,
+                    filename=filename_from_url(url),
+                    package_name=host,
+                    engine="ytdlp",
+                    category="video",
+                    selected=False,
+                    status="error",
+                    error=err_msg or "Failed to extract media formats",
+                )
+            ]
         return []
 
     entries = info.get("entries")
@@ -527,56 +852,65 @@ def _analyze_with_ytdlp(
             thumb = entry.get("thumbnail") or ""
             if not thumb and entry.get("thumbnails"):
                 thumb = entry["thumbnails"][-1].get("url", "")
-            items.append(
-                GrabbedItem(
-                    url=entry_url,
-                    resolved_url=entry_url,
-                    filename=fname,
-                    package_name=pkg_name,
-                    size_bytes=int(entry.get("filesize") or entry.get("filesize_approx") or 0),
-                    engine="ytdlp",
-                    category=category,
-                    thumbnail=thumb,
-                    duration=int(entry.get("duration") or 0),
-                    uploader=str(entry.get("uploader") or entry.get("channel") or info.get("uploader") or ""),
-                    formats=list(MEDIA_QUALITY_FORMATS),
-                    selected_format=default_quality,
-                    status="ready",
-                )
+            g_item = GrabbedItem(
+                url=entry_url,
+                resolved_url=entry_url,
+                filename=fname,
+                package_name=pkg_name,
+                size_bytes=int(entry.get("filesize") or entry.get("filesize_approx") or 0),
+                engine="ytdlp",
+                category=category,
+                thumbnail=thumb,
+                duration=int(entry.get("duration") or 0),
+                uploader=str(entry.get("uploader") or entry.get("channel") or info.get("uploader") or ""),
+                formats=list(MEDIA_QUALITY_FORMATS),
+                selected_format=default_quality,
+                is_live=bool(entry.get("is_live")),
+                was_live=bool(entry.get("was_live")),
+                status="ready",
             )
-            _apply_size_estimates(items[-1], entry, default_quality)
+            _apply_size_estimates(g_item, entry, default_quality)
+            items.append(g_item)
         return items
 
+    is_live = bool(info.get("is_live"))
+    was_live = bool(info.get("was_live"))
     title = sanitize_filename(info.get("title") or "media", "media")
-    ext = "mp3" if default_quality == "audio_mp3" else ("flac" if default_quality == "audio_flac" else (info.get("ext") or "mp4"))
+    ext = (
+        "mp3"
+        if default_quality == "audio_mp3"
+        else ("flac" if default_quality == "audio_flac" else ("ts" if is_live else (info.get("ext") or "mp4")))
+    )
     fname = title if title.lower().endswith(f".{ext}") else f"{title}.{ext}"
-    size_bytes = int(info.get("filesize") or info.get("filesize_approx") or 0)
+    size_bytes = 0 if is_live else int(info.get("filesize") or info.get("filesize_approx") or 0)
     category = "audio" if (default_quality.startswith("audio_") or info.get("vcodec") == "none") else "video"
     thumb = info.get("thumbnail") or ""
     if not thumb and info.get("thumbnails"):
         thumb = info["thumbnails"][-1].get("url", "")
     uploader = str(info.get("uploader") or info.get("channel") or urlparse(url).netloc)
     single = GrabbedItem(
-            url=url,
-            resolved_url=str(info.get("webpage_url") or url),
-            filename=fname,
-            package_name=uploader or "Media Downloads",
-            size_bytes=size_bytes,
-            engine="ytdlp",
-            category=category,
-            thumbnail=thumb,
-            duration=int(info.get("duration") or 0),
-            uploader=uploader,
-            formats=list(MEDIA_QUALITY_FORMATS),
-            selected_format=default_quality,
-            status="ready",
-        )
+        url=url,
+        resolved_url=str(info.get("webpage_url") or url),
+        filename=fname,
+        package_name=uploader or "Media Downloads",
+        size_bytes=size_bytes,
+        engine="ytdlp",
+        category=category,
+        thumbnail=thumb,
+        duration=int(info.get("duration") or 0),
+        uploader=uploader,
+        formats=list(MEDIA_QUALITY_FORMATS),
+        selected_format=default_quality,
+        is_live=is_live,
+        was_live=was_live,
+        status="ready",
+    )
     _apply_size_estimates(single, info, default_quality)
     return [single]
 
 
 def _scrape_download_links(url: str) -> list[GrabbedItem]:
-    """Scan an HTML page (including MediaFire, GitHub Releases, directory listings) for files."""
+    """Scan a generic HTML page (directory listings, release pages, media tags) for files."""
     headers = {"User-Agent": USER_AGENT, "Referer": origin_referer(url)}
     try:
         with httpx.Client(
@@ -590,31 +924,12 @@ def _scrape_download_links(url: str) -> list[GrabbedItem]:
             ctype = (resp.headers.get("content-type") or "").lower()
             if "html" not in ctype:
                 return []
+            if detect_captcha_or_challenge(resp.text, resp.status_code):
+                return []
             base_url = str(resp.url)
             soup = BeautifulSoup(resp.text, "lxml")
     except Exception:
         return []
-
-    # Special direct-button extraction for MediaFire file pages
-    mf_btn = soup.find("a", {"id": "downloadButton"})
-    if mf_btn and mf_btn.get("href"):
-        mf_href = str(mf_btn.get("href")).strip()
-        if mf_href.startswith(("http://", "https://")):
-            fname = _filename_from_url(mf_href)
-            return [
-                GrabbedItem(
-                    url=url,
-                    resolved_url=mf_href,
-                    filename=fname,
-                    package_name="MediaFire",
-                    size_bytes=0,
-                    engine="http",
-                    category=infer_category(fname),
-                    formats=[{"id": "best", "label": "Direct File", "ext": Path(fname).suffix.lstrip(".")}],
-                    selected_format="best",
-                    status="ready",
-                )
-            ]
 
     title_tag = soup.find("title")
     page_title = sanitize_filename(
@@ -641,13 +956,13 @@ def _scrape_download_links(url: str) -> list[GrabbedItem]:
             abs_url = normalize_share_url(urljoin(base_url, raw_ref))
             if abs_url in seen:
                 continue
-            if _is_direct_extension(abs_url):
+            if is_direct_extension(abs_url):
                 seen.add(abs_url)
                 found_urls.append(abs_url)
 
     items: list[GrabbedItem] = []
     for link in found_urls[:100]:
-        fname = _filename_from_url(link)
+        fname = filename_from_url(link)
         items.append(
             GrabbedItem(
                 url=link,
@@ -672,7 +987,7 @@ def analyze_url(
     cookies_browser: str = "none",
     cookies_file: str = "",
 ) -> list[GrabbedItem]:
-    """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, Cloud Share, Media, Webpage) into GrabbedItems."""
+    """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, File Hosts, Media, Webpage) into GrabbedItems."""
     if url.lower().startswith("data:"):
         return _analyze_data_uri(url)
 
@@ -680,15 +995,31 @@ def analyze_url(
     if parsed_orig.scheme.lower() in ("ftp", "ftps"):
         return _analyze_ftp(url)
 
+    # 1. Dedicated file host resolvers (MediaFire, Google Drive, GoFile, Pixeldrain, SourceForge, GitHub Releases, etc.)
+    host_items = resolve_file_host(url)
+    if host_items:
+        return host_items
+
+    # 2. Known video/audio/livestream platforms go straight to yt-dlp (and never fall back to HTTP 'watch')
+    if is_media_host(url):
+        return _analyze_with_ytdlp(
+            url,
+            default_quality=default_quality,
+            cookies_browser=cookies_browser,
+            cookies_file=cookies_file,
+        )
+
     effective_url = normalize_share_url(url)
     parsed = urlparse(effective_url)
     host_pkg = parsed_orig.netloc.split(":")[0] or "Direct Downloads"
 
-    # Fast path for streaming manifests (.m3u8/.mpd)
+    # 3. Streaming manifests (.m3u8/.mpd)
     path_lower = unquote(parsed.path).lower()
     if path_lower.endswith((".m3u8", ".mpd")):
         media_items = _analyze_with_ytdlp(
-            effective_url, default_quality=default_quality, cookies_browser=cookies_browser,
+            effective_url,
+            default_quality=default_quality,
+            cookies_browser=cookies_browser,
             cookies_file=cookies_file,
         )
         if media_items:
@@ -696,16 +1027,16 @@ def analyze_url(
 
     probe: dict[str, Any] | None = None
     try:
-        probe = _probe_http(effective_url)
+        probe = probe_http(effective_url)
     except Exception:
         probe = None
 
-    # Phase A: Direct binary/file download
+    # 4. Direct binary/file download
     if probe is not None:
         is_direct_file = (
             probe["is_attachment"]
             or (probe["content_type"] and not probe["is_html"])
-            or _is_direct_extension(probe["resolved_url"])
+            or is_direct_extension(probe["resolved_url"])
         )
         if is_direct_file and not probe["is_html"]:
             fname = probe["filename"]
@@ -726,22 +1057,24 @@ def analyze_url(
                 )
             ]
 
-    # Phase B: yt-dlp universal media extractor (1000+ sites)
+    # 5. yt-dlp universal media extractor (other 1000+ supported sites)
     media_items = _analyze_with_ytdlp(
-        url, default_quality=default_quality, cookies_browser=cookies_browser,
-            cookies_file=cookies_file,
+        url,
+        default_quality=default_quality,
+        cookies_browser=cookies_browser,
+        cookies_file=cookies_file,
     )
     if media_items:
         return media_items
 
-    # Phase C: Deep HTML page scraping for downloadable assets
+    # 6. Deep HTML page scraping for downloadable assets
     if deep_page_scan and (probe is None or probe["is_html"]):
         scraped = _scrape_download_links(effective_url)
         if scraped:
             return scraped
 
-    # Phase D: Resilient fallback so no link is ever dropped
-    fallback_name = probe["filename"] if probe else _filename_from_url(effective_url)
+    # 7. Resilient fallback so valid direct/unknown links aren't dropped
+    fallback_name = probe["filename"] if probe else filename_from_url(effective_url)
     return [
         GrabbedItem(
             url=url,
@@ -760,13 +1093,17 @@ def analyze_url(
 
 
 def get_engine_status() -> list[dict[str, Any]]:
-    """Inspect installed engines and binary extractors for the Help dialog."""
+    """Return installed engines and CLI tools for Help -> Supported Engines."""
+    runtimes = detect_js_runtimes()
+    deno_info = runtimes.get("deno")
+    js_label = ", ".join(f"{k} ({Path(v['path']).name})" for k, v in runtimes.items()) if runtimes else "Missing"
+
     engines: list[dict[str, Any]] = [
         {
-            "name": "Multi-Chunk HTTP/HTTPS + Cloud Resolver",
+            "name": "Multi-Chunk HTTP/HTTPS + Host Resolvers",
             "available": True,
-            "version": f"httpx {httpx.__version__} (16 chunks + GDrive/Dropbox/GitHub/FTP)",
-            "role": "Segmented downloads, Range resume, FTP/FTPS, Base64 & cloud share links",
+            "version": f"httpx {httpx.__version__} (16 chunks + MediaFire/GDrive/GoFile/Pixeldrain/GitHub)",
+            "role": "Segmented downloads, Range resume, FTP/FTPS, Base64 & file hosting sites",
         }
     ]
 
@@ -777,7 +1114,7 @@ def get_engine_status() -> list[dict[str, Any]]:
                 "name": "yt-dlp Universal Media Extractor",
                 "available": True,
                 "version": str(yt_ver),
-                "role": "1,000+ video/audio sites, playlists, HLS/DASH streams & browser cookies",
+                "role": "1,000+ video/audio sites, livestreams, codecs & browser cookies",
             }
         )
     else:
@@ -790,13 +1127,22 @@ def get_engine_status() -> list[dict[str, Any]]:
             }
         )
 
+    engines.append(
+        {
+            "name": "JavaScript Runtime (YouTube EJS)",
+            "available": bool(runtimes),
+            "version": "Installed: " + js_label if deno_info or runtimes else "Missing (install deno)",
+            "role": "Solves YouTube JS challenges so cookie-authenticated downloads work",
+        }
+    )
+
     for binary, label, role in (
-        ("ffmpeg", "FFmpeg Muxer & Transcoder", "Merging 4K/1080p streams & MP3/FLAC extraction"),
+        ("ffmpeg", "FFmpeg Muxer & Transcoder", "Merging 4K/1080p streams, livestreams & MP3/FLAC conversion"),
         ("7z", "7-Zip Archive Extractor", "Auto-extracting .7z, .zip, .iso, and split archives"),
         ("unrar", "UnRAR Extractor", "Auto-extracting .rar archives"),
         ("unzip", "Info-ZIP Extractor", "Fast .zip archive fallback"),
     ):
-        path = (find_7z() if binary == "7z" else find_unrar() if binary == "unrar" else shutil.which(binary))
+        path = find_7z() if binary == "7z" else find_unrar() if binary == "unrar" else shutil.which(binary)
         version = "Missing"
         if path:
             version = "Installed"

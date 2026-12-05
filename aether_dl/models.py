@@ -73,12 +73,20 @@ class DownloadItem:
     auto_extract: bool = True
     priority: int = 0
     sha256: str = ""
+    bitrate_kbps: int = 0
+    is_live: bool = False
+    live_from_start: bool = False
+    container: str = "auto"
+    codec: str = "auto"
+    ydl_format_spec: str = ""
+    extra_headers: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DownloadItem":
+        raw_headers = data.get("extra_headers") or {}
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:12]),
             url=str(data.get("url", "")),
@@ -104,6 +112,13 @@ class DownloadItem:
             auto_extract=bool(data.get("auto_extract", True)),
             priority=int(data.get("priority", 0) or 0),
             sha256=str(data.get("sha256", "") or ""),
+            bitrate_kbps=int(data.get("bitrate_kbps", 0) or 0),
+            is_live=bool(data.get("is_live", False)),
+            live_from_start=bool(data.get("live_from_start", False)),
+            container=str(data.get("container", "auto") or "auto"),
+            codec=str(data.get("codec", "auto") or "auto"),
+            ydl_format_spec=str(data.get("ydl_format_spec", "") or ""),
+            extra_headers={str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {},
         )
 
 
@@ -122,7 +137,7 @@ class GrabbedItem:
     thumbnail: str = ""
     duration: int = 0
     uploader: str = ""
-    formats: list[dict[str, str]] = field(default_factory=list)
+    formats: list[dict[str, Any]] = field(default_factory=list)
     selected_format: str = "best"
     selected: bool = True
     status: str = "ready"  # ready | analyzing | error
@@ -131,12 +146,26 @@ class GrabbedItem:
     save_dir: str = ""
     size_by_format: dict[str, int] = field(default_factory=dict)
     size_estimated: bool = False
+    bitrate_kbps: int = 0
+    fps: int = 0
+    is_live: bool = False
+    was_live: bool = False
+    live_from_start: bool = False
+    selected_container: str = "auto"
+    selected_codec: str = "auto"
+    available_containers: list[dict[str, Any]] = field(default_factory=list)
+    available_codecs: list[dict[str, Any]] = field(default_factory=list)
+    media_streams: list[dict[str, Any]] = field(default_factory=list)
+    audio_streams: list[dict[str, Any]] = field(default_factory=list)
+    resolved_format_spec: str = ""
+    extra_headers: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GrabbedItem":
+        raw_headers = data.get("extra_headers") or {}
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:12]),
             url=str(data.get("url", "")),
@@ -158,6 +187,19 @@ class GrabbedItem:
             save_dir=str(data.get("save_dir", "")),
             size_by_format={str(k): int(v) for k, v in (data.get("size_by_format") or {}).items()},
             size_estimated=bool(data.get("size_estimated", False)),
+            bitrate_kbps=int(data.get("bitrate_kbps", 0) or 0),
+            fps=int(data.get("fps", 0) or 0),
+            is_live=bool(data.get("is_live", False)),
+            was_live=bool(data.get("was_live", False)),
+            live_from_start=bool(data.get("live_from_start", False)),
+            selected_container=str(data.get("selected_container", "auto") or "auto"),
+            selected_codec=str(data.get("selected_codec", "auto") or "auto"),
+            available_containers=list(data.get("available_containers") or []),
+            available_codecs=list(data.get("available_codecs") or []),
+            media_streams=list(data.get("media_streams") or []),
+            audio_streams=list(data.get("audio_streams") or []),
+            resolved_format_spec=str(data.get("resolved_format_spec", "") or ""),
+            extra_headers={str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {},
         )
 
 

@@ -116,6 +116,13 @@
     return `${formatBytes(bps)}/s`;
   }
 
+  function formatBitrate(kbps) {
+    const n = Number(kbps || 0);
+    if (n <= 0) return "";
+    if (n >= 1000) return `${(n / 1000).toFixed(1)} Mbps`;
+    return `${Math.round(n)} kbps`;
+  }
+
   function formatEta(secs) {
     const s = Math.max(0, Math.floor(Number(secs || 0)));
     if (s <= 0) return "--";
@@ -224,7 +231,8 @@
 
     const trigger = document.createElement("button");
     trigger.type = "button";
-    trigger.className = "custom-select-trigger";
+    const isCompact = selectEl.dataset.compact === "true";
+    trigger.className = `custom-select-trigger${isCompact ? " compact" : ""}`;
     if (selectEl.classList.contains("hidden")) trigger.classList.add("hidden");
     trigger.title = selectEl.title || "";
 
@@ -261,7 +269,8 @@
       portal.classList.remove("hidden");
       const shellRect = $("#window-shell").getBoundingClientRect();
       const rect = trigger.getBoundingClientRect();
-      const pWidth = Math.max(rect.width, 196);
+      const minPopW = trigger.classList.contains("compact") ? 120 : 196;
+      const pWidth = Math.max(rect.width, minPopW);
       portal.style.minWidth = `${pWidth}px`;
       let left = rect.left - shellRect.left;
       if (left + pWidth > shellRect.width - 12) left = shellRect.width - pWidth - 12;
@@ -518,8 +527,10 @@
           <div class="dl-info">
             <div class="dl-title-row">
               <span class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</span>
+              ${d.is_live ? `<span class="chip status-live">● LIVE</span>` : ""}
               <span class="chip status-${esc(d.status)}" data-role="status-chip">${esc(statusLabel)}</span>
               <span class="chip">${esc(d.quality_label)}</span>
+              ${d.bitrate_kbps > 0 ? `<span class="chip">${esc(formatBitrate(d.bitrate_kbps))}</span>` : ""}
             </div>
             <div class="dl-meta-row" data-role="meta-row">
               <span>${esc(d.package_name)}</span>
@@ -664,30 +675,89 @@
 
   // ---------------- Render LinkGrabber (With Collapsible Packages) ----------------
   function buildGrabberRowHtml(g) {
+    if (g.status === "error") {
+      return `
+        <div class="grab-card glass-card status-failed" data-grab-id="${esc(g.id)}" data-category="failed">
+          <div class="cat-thumb">${categoryIcon(g.category)}</div>
+          <div class="grab-fields">
+            <div class="dl-title-row">
+              <span class="dl-filename">${esc(g.url)}</span>
+              <span class="chip status-failed">Extraction Error</span>
+            </div>
+            <div class="dl-meta-row">
+              <span>${esc(g.package_name)}</span>
+              <span>•</span>
+              <span style="color:var(--accent-rose)">${esc(g.error || "Could not analyze link")}</span>
+            </div>
+          </div>
+          <div class="grab-controls">
+            <button class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="Remove">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+        </div>`;
+    }
+
     const thumbHtml = g.thumbnail ? `<img src="${esc(g.thumbnail)}" alt="" />` : categoryIcon(g.category);
+    const isAudioMode = g.selected_format && g.selected_format.startsWith("audio_");
+
+    const containerSelect = (!isAudioMode && g.available_containers && g.available_containers.length > 0)
+      ? `<select class="glass-select" data-custom-select="true" data-compact="true" data-grab-container="${esc(g.id)}" title="Container Format">
+          ${g.available_containers.map((c) => `<option value="${esc(c.id)}" ${c.id === g.selected_container ? "selected" : ""}>${esc(c.label)}</option>`).join("")}
+         </select>`
+      : "";
+
     const formatSelect = g.formats && g.formats.length > 1
-      ? `<select class="glass-select" data-custom-select="true" data-grab-fmt="${esc(g.id)}">
+      ? `<select class="glass-select" data-custom-select="true" data-grab-fmt="${esc(g.id)}" title="Resolution / Quality">
           ${g.formats.map((f) => `<option value="${esc(f.id)}" ${f.id === g.selected_format ? "selected" : ""} ${f.available === false ? "disabled" : ""}>${esc(f.label)}</option>`).join("")}
          </select>`
       : `<span class="chip">${esc(g.engine === "ytdlp" ? "Media" : g.engine.toUpperCase())}</span>`;
+
+    const codecSelect = (!isAudioMode && g.available_codecs && g.available_codecs.length > 0)
+      ? `<select class="glass-select" data-custom-select="true" data-compact="true" data-grab-codec="${esc(g.id)}" title="Video Codec">
+          ${g.available_codecs.map((c) => `<option value="${esc(c.id)}" ${c.id === g.selected_codec ? "selected" : ""}>${esc(c.label)}</option>`).join("")}
+         </select>`
+      : "";
+
+    const liveStartToggle = g.is_live
+      ? `<button type="button" class="glass-btn subtle live-toggle-btn ${g.live_from_start ? "active" : ""}" data-grab-live-start="${esc(g.id)}" data-val="${g.live_from_start ? "1" : "0"}" title="Record livestream from beginning of DVR buffer (if supported)">From Start</button>`
+      : "";
+
+    const sizeBadge = g.is_live
+      ? `<span class="chip status-live">● LIVE</span>`
+      : g.was_live
+        ? `<span class="chip">VOD Stream</span>`
+        : "";
+
+    const sizeText = g.is_live
+      ? "Live Stream"
+      : (g.size_bytes > 0 ? `${g.size_estimated ? "~" : ""}${formatBytes(g.size_bytes)}` : "Size auto");
+    const bitrateText = formatBitrate(g.bitrate_kbps);
 
     return `
       <div class="grab-card glass-card" data-grab-id="${esc(g.id)}" data-category="${esc(g.category)}">
         <input type="checkbox" class="grab-checkbox" data-grab-sel="${esc(g.id)}" ${g.selected ? "checked" : ""} />
         <div class="cat-thumb">${thumbHtml}</div>
         <div class="grab-fields">
-          <input type="text" class="grab-name-input" data-grab-name="${esc(g.id)}" value="${esc(g.filename)}" />
+          <div class="grab-title-wrap">
+            <input type="text" class="grab-name-input" data-grab-name="${esc(g.id)}" value="${esc(g.filename)}" />
+            ${sizeBadge}
+          </div>
           <div class="dl-meta-row">
             <span>${esc(g.package_name)}</span>
             <span>•</span>
-            <span class="dl-meta-mono">${g.size_bytes > 0 ? esc((g.size_estimated ? "~" : "") + formatBytes(g.size_bytes)) : "Size auto"}</span>
+            <span class="dl-meta-mono">${esc(sizeText)}</span>
+            ${bitrateText ? `<span>•</span><span class="dl-meta-mono">${esc(bitrateText)}</span>` : ""}
+            ${g.fps > 30 ? `<span>•</span><span class="dl-meta-mono">${g.fps}fps</span>` : ""}
             ${g.duration > 0 ? `<span>•</span><span>${esc(formatEta(g.duration))}</span>` : ""}
-            <span>•</span>
-            <span title="${esc(g.url)}">${esc(g.url.slice(0, 54))}${g.url.length > 54 ? "…" : ""}</span>
           </div>
+          <div class="grab-url-sub" title="${esc(g.url)}">${esc(g.url)}</div>
         </div>
         <div class="grab-controls">
+          ${containerSelect}
           ${formatSelect}
+          ${codecSelect}
+          ${liveStartToggle}
           <button class="icon-btn" data-grab-dir="${esc(g.id)}" title="Save folder: ${esc(g.save_dir || state.settings.download_dir)}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
           </button>
@@ -703,6 +773,9 @@
     const activeEl = document.activeElement;
     if (!force && activeEl && activeEl.hasAttribute("data-grab-name") && container.contains(activeEl)) {
       return;
+    }
+    if (activeSelectTrigger && container.contains(activeSelectTrigger)) {
+      closeSelectPortal();
     }
 
     if (!state.grabbed.length) {
@@ -895,6 +968,11 @@
         <div class="insp-label">Status &amp; Engine</div>
         <div class="insp-value" id="insp-status-val">${esc(item.status.toUpperCase())} • ${esc(item.engine === "ytdlp" ? "yt-dlp Media Engine" : item.engine === "ftp" ? "FTP Engine" : "Multi-Chunk HTTP")} (${esc(item.quality_label)})</div>
       </div>
+      ${item.bitrate_kbps > 0 || (item.container && item.container !== "auto") || (item.codec && item.codec !== "auto") ? `
+      <div class="insp-block">
+        <div class="insp-label">Media Stream Profile</div>
+        <div class="insp-value">${[item.container && item.container !== "auto" ? item.container.toUpperCase() : "", item.codec && item.codec !== "auto" ? item.codec.toUpperCase() : "", formatBitrate(item.bitrate_kbps)].filter(Boolean).join(" • ")}</div>
+      </div>` : ""}
       <div class="insp-block">
         <div class="insp-label">Transferred</div>
         <div class="insp-value" id="insp-bytes-val">${esc(formatBytes(item.downloaded_bytes))} / ${item.total_bytes > 0 ? esc(formatBytes(item.total_bytes)) : "Unknown"}</div>
@@ -1712,9 +1790,19 @@
         callBackend("grabber_update_item", { id: sel.dataset.grabSel, selected: sel.checked });
         return;
       }
+      const cont = e.target.closest("[data-grab-container]");
+      if (cont) {
+        callBackend("grabber_update_item", { id: cont.dataset.grabContainer, selected_container: cont.value });
+        return;
+      }
       const fmt = e.target.closest("[data-grab-fmt]");
       if (fmt) {
         callBackend("grabber_update_item", { id: fmt.dataset.grabFmt, selected_format: fmt.value });
+        return;
+      }
+      const codecSel = e.target.closest("[data-grab-codec]");
+      if (codecSel) {
+        callBackend("grabber_update_item", { id: codecSel.dataset.grabCodec, selected_codec: codecSel.value });
         return;
       }
       const nameIn = e.target.closest("[data-grab-name]");
@@ -1746,6 +1834,12 @@
         else state.collapsedPackages.add(pkgName);
         const grp = pkgToggle.closest(".pkg-group");
         if (grp) grp.classList.toggle("collapsed");
+        return;
+      }
+      const liveBtn = e.target.closest("[data-grab-live-start]");
+      if (liveBtn) {
+        const nextVal = liveBtn.dataset.val !== "1";
+        callBackend("grabber_update_item", { id: liveBtn.dataset.grabLiveStart, live_from_start: nextVal });
         return;
       }
       const rm = e.target.closest("[data-grab-rm]");

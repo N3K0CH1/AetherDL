@@ -2,21 +2,21 @@
 
 **Version 1.0.0** • Developer: **N3K0CH1**
 
-A modern Linux desktop download manager inspired by JDownloader, featuring an **Liquid Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
+A modern Linux desktop download manager inspired by JDownloader, featuring a **Liquid Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
 
 ## Highlights
 
 - **Universal Link Support**:
   - **Multi-Chunk HTTP/HTTPS Engine** (up to 16 parallel byte-range connections with pause/resume).
-  - **`yt-dlp` + `ffmpeg` Integration** for 1,000+ video/audio platforms, playlists, 4K/1080p/720p muxing, and MP3/FLAC extraction.
+  - **`yt-dlp` + `ffmpeg` + `deno` Integration** for 1,000+ video/audio platforms, playlists, livestreams (live or finished, with optional DVR "From Start"), dynamic Container/Resolution/Codec/Bitrate selection, and MP3/FLAC extraction.
   - **Deep Webpage Link Scraper** (BeautifulSoup4) for release pages, directory listings, and embedded media.
 - **LinkGrabber Workflow**: Paste URLs, drop `.txt` lists anywhere, pass URLs via CLI (`aether-dl <url>`), or let the **Wayland-aware Clipboard Monitor** auto-capture copied links.
 - **Instant Download Mode**: Use **Download Now** (`Ctrl+Shift+Enter`) or enable **Auto-Start Direct Links** in Settings to skip staging for single direct files.
-- **Cloud & Obfuscated Links**: Google Drive, Dropbox, GitHub `/blob/`, Pixeldrain, OneDrive and MediaFire share links resolve to direct downloads; FTP/FTPS, `data:` URIs, `hxxps://` and Base64-encoded URLs are understood.
+- **File Hosting & Obfuscated Links**: Dedicated resolvers for MediaFire (files & folders), Google Drive (with virus-scan confirmation), GoFile, Pixeldrain, GitHub Releases & `/blob/`, SourceForge, Buzzheavier, HuggingFace, Dropbox, and OneDrive; FTP/FTPS, `data:` URIs, `hxxps://` and Base64-encoded URLs are understood.
 - **Batch Patterns** (`Ctrl+B`, Tools menu): expand `file[01-10].zip` into many links.
 - **Organisation**: category filters (Video, Audio, Archives, Software, Documents), collapsible LinkGrabber packages, right-click context menus, move-to-top / force-start.
-- **Integrity & Access**: SHA-256 verifier in the Transfer Inspector; optional browser cookies for age-gated media.
-- **Built-in Updater** (Tools → Package & Engine Updater): shows installed vs. latest version of yt-dlp, httpx, beautifulsoup4, lxml with one-click update.
+- **Integrity & Access**: SHA-256 verifier in the Transfer Inspector; browser cookies (native/Flatpak/Snap + custom `cookies.txt`) with integrated Deno EJS solver.
+- **Built-in Updater** (Tools → Package & Engine Updater): shows installed vs. latest version of yt-dlp, yt-dlp-ejs, deno, httpx, beautifulsoup4, lxml with one-click update.
 - **Auto-Extract Archives**: Automatically unpacks `.zip`, `.tar.gz`, `.tar.xz`, `.7z`, and `.rar` files.
 - **Liquid Glass UI**: Frosted translucent glass surfaces, interactive specular light sheen, category-colored breathing glows, live speed sparkline, disk telemetry footer, and Dark/Light themes.
 

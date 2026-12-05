@@ -209,7 +209,10 @@ class AetherCoreTests(unittest.TestCase):
         lg = GrabbedItem(url="u", filename="a.mp4", engine="ytdlp", formats=list(MEDIA_QUALITY_FORMATS), selected_format="1080p")
         _apply_size_estimates(lg, low, "1080p")
         avail = {f["id"]: f["available"] for f in lg.formats}
-        self.assertEqual(avail, {"best": True, "2160p": False, "1080p": False, "720p": False, "audio_mp3": True, "audio_flac": True})
+        self.assertEqual(
+            avail,
+            {"best": True, "2160p": False, "1080p": False, "720p": False, "360p": True, "audio_mp3": True, "audio_flac": True},
+        )
         self.assertEqual(lg.selected_format, "best")
 
         class _W:
@@ -248,7 +251,10 @@ class AetherCoreTests(unittest.TestCase):
             self.assertTrue(res.ok)
             self.assertEqual(res.count, 2)
             self.assertNotEqual(res.path, str(good))  # private copy, original untouched
-            self.assertEqual(ck.ydl_cookie_opts("file", str(good)), {"cookiefile": res.path})
+            opts = ck.ydl_cookie_opts("file", str(good))
+            self.assertIn("cookiefile", opts)
+            self.assertNotEqual(opts["cookiefile"], str(good))
+            self.assertEqual(Path(opts["cookiefile"]).read_text(encoding="utf-8"), Path(res.path).read_text(encoding="utf-8"))
 
             empty = Path(tmp) / "empty.txt"
             empty.write_text("# nothing\n", encoding="utf-8")
@@ -268,6 +274,132 @@ class AetherCoreTests(unittest.TestCase):
             finally:
                 ck.BROWSERS["chrome"] = orig
             os.environ.pop("XDG_CACHE_HOME", None)
+
+    def test_container_codec_bitrate_and_live_catalog(self) -> None:
+        from aether_dl.link_analyzer import (
+            MEDIA_QUALITY_FORMATS,
+            _apply_size_estimates,
+            is_media_host,
+            resolve_grabbed_media_selection,
+        )
+        from aether_dl.models import GrabbedItem
+        from aether_dl.platform_utils import detect_js_runtimes
+
+        self.assertIn("deno", detect_js_runtimes())
+        self.assertTrue(is_media_host("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertFalse(is_media_host("https://www.mediafire.com/file/abc/test.zip/file"))
+
+        info = {
+            "duration": 120,
+            "formats": [
+                {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128, "filesize": 2_000_000, "protocol": "https"},
+                {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160, "filesize": 2_400_000, "protocol": "https"},
+                {"format_id": "134", "ext": "mp4", "vcodec": "avc1.4D401E", "acodec": "none", "height": 360, "fps": 30, "vbr": 558, "filesize": 8_000_000, "protocol": "https"},
+                {"format_id": "243", "ext": "webm", "vcodec": "vp9", "acodec": "none", "height": 360, "fps": 30, "vbr": 368, "filesize": 5_500_000, "protocol": "https"},
+                {"format_id": "299", "ext": "mp4", "vcodec": "avc1.64002A", "acodec": "none", "height": 1080, "fps": 60, "vbr": 4252, "filesize": 64_000_000, "protocol": "https"},
+                {"format_id": "399", "ext": "mp4", "vcodec": "av01.0.09M.08", "acodec": "none", "height": 1080, "fps": 60, "vbr": 3610, "filesize": 54_000_000, "protocol": "https"},
+                # Bloated HLS variant that must be ignored because direct HTTPS formats exist
+                {"format_id": "605", "ext": "mp4", "vcodec": "vp09.00.21.08", "acodec": "none", "height": 360, "fps": 30, "vbr": 900, "filesize_approx": 15_000_000, "protocol": "m3u8_native", "format_note": "Untested"},
+            ],
+        }
+        g = GrabbedItem(url="https://youtube.com/watch?v=test", filename="vid.mp4", engine="ytdlp", duration=120, formats=list(MEDIA_QUALITY_FORMATS))
+        _apply_size_estimates(g, info, "best")
+
+        # Switching to WebM: only 360p exists, higher tiers disabled, codec is strictly VP9
+        g.selected_container = "webm"
+        resolve_grabbed_media_selection(g)
+        avail = {f["id"]: f["available"] for f in g.formats}
+        self.assertTrue(avail["360p"])
+        self.assertFalse(avail["1080p"])
+        self.assertFalse(avail["2160p"])
+        self.assertEqual([c["id"] for c in g.available_codecs], ["vp9"])
+        self.assertEqual(g.selected_codec, "vp9")
+        self.assertEqual(g.bitrate_kbps, 368 + 160)
+        self.assertEqual(g.size_bytes, 5_500_000 + 2_400_000)
+        self.assertFalse(g.size_estimated)
+        self.assertEqual(g.resolved_format_spec, "243+251/243+bestaudio/best")
+        self.assertTrue(g.filename.endswith(".webm"))
+
+        # Switching to MP4 1080p: shows AV1 and H.264 (not VP9!), reports fps=60 and exact bitrate/size
+        g.selected_container = "mp4"
+        g.selected_format = "1080p"
+        resolve_grabbed_media_selection(g)
+        codec_ids = [c["id"] for c in g.available_codecs]
+        self.assertEqual(codec_ids, ["auto", "av01", "avc1"])
+        self.assertEqual(g.fps, 60)
+        self.assertGreater(g.bitrate_kbps, 3000)
+
+        # Livestream item preserves bitrate & clears static size
+        live_g = GrabbedItem(
+            url="https://youtube.com/watch?v=live",
+            filename="stream.ts",
+            engine="ytdlp",
+            is_live=True,
+            formats=list(MEDIA_QUALITY_FORMATS),
+        )
+        _apply_size_estimates(
+            live_g,
+            {
+                "is_live": True,
+                "formats": [
+                    {"format_id": "96", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "height": 1080, "fps": 60, "tbr": 5400, "protocol": "m3u8"}
+                ],
+            },
+            "best",
+        )
+        self.assertTrue(live_g.is_live)
+        self.assertEqual(live_g.size_bytes, 0)
+        self.assertEqual(live_g.bitrate_kbps, 5400)
+
+    def test_file_host_html_and_api_parsers(self) -> None:
+        from aether_dl.host_resolvers import (
+            is_file_host,
+            parse_gdrive_confirm_html,
+            parse_gofile_response,
+            parse_mediafire_html,
+        )
+
+        self.assertTrue(is_file_host("https://www.mediafire.com/file/xyz/archive.zip/file"))
+        self.assertTrue(is_file_host("https://gofile.io/d/AbCdEf"))
+
+        scrambled = base64.b64encode(b"https://download123.mediafire.com/tok/archive.7z").decode("ascii")
+        mf_html_scrambled = f'<a id="downloadButton" data-scrambled-url="{scrambled}" href="#">Download</a>'
+        self.assertEqual(
+            parse_mediafire_html(mf_html_scrambled, "https://www.mediafire.com/file/xyz/archive.7z/file"),
+            "https://download123.mediafire.com/tok/archive.7z",
+        )
+        mf_html_href = '<a aria-label="Download file" href="https://download99.mediafire.com/tok/tool.zip">DL</a>'
+        self.assertEqual(
+            parse_mediafire_html(mf_html_href, "https://www.mediafire.com/file/xyz/tool.zip/file"),
+            "https://download99.mediafire.com/tok/tool.zip",
+        )
+
+        gd_html = (
+            '<form id="download-form" action="https://drive.usercontent.google.com/download" method="get">'
+            '<input type="hidden" name="id" value="FILE123">'
+            '<input type="hidden" name="export" value="download">'
+            '<input type="hidden" name="confirm" value="t">'
+            '<input type="hidden" name="uuid" value="abc-def">'
+            "</form>"
+        )
+        gd_url = parse_gdrive_confirm_html(gd_html, "https://drive.usercontent.google.com/download")
+        self.assertIn("id=FILE123", gd_url or "")
+        self.assertIn("uuid=abc-def", gd_url or "")
+
+        gf_payload = {
+            "status": "ok",
+            "data": {
+                "name": "MyBundle",
+                "children": {
+                    "f1": {"type": "file", "name": "rom.zip", "size": 123456, "link": "https://store1.gofile.io/download/rom.zip", "mimetype": "application/zip"}
+                },
+            },
+        }
+        gf_items = parse_gofile_response(gf_payload, "tok_xyz", "https://gofile.io/d/123")
+        self.assertEqual(len(gf_items), 1)
+        self.assertEqual(gf_items[0].filename, "rom.zip")
+        self.assertEqual(gf_items[0].size_bytes, 123456)
+        self.assertEqual(gf_items[0].extra_headers.get("Cookie"), "accountToken=tok_xyz")
 
     def test_data_uri_download_sha256_and_priority(self) -> None:
         raw_bytes = b"AetherDL Universal Data URI Payload!"
@@ -376,8 +508,9 @@ class AetherCoreTests(unittest.TestCase):
     def test_engine_status(self) -> None:
         engines = get_engine_status()
         names = {e["name"]: e["available"] for e in engines}
-        self.assertTrue(names.get("Multi-Chunk HTTP/HTTPS + Cloud Resolver"))
+        self.assertTrue(names.get("Multi-Chunk HTTP/HTTPS + Host Resolvers"))
         self.assertTrue(names.get("yt-dlp Universal Media Extractor"))
+        self.assertTrue(names.get("JavaScript Runtime (YouTube EJS)"))
         self.assertTrue(names.get("FFmpeg Muxer & Transcoder"))
 
     def test_multi_chunk_download_and_pause_resume(self) -> None:

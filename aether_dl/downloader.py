@@ -21,15 +21,19 @@ import httpx
 
 from .cookies import ydl_cookie_opts
 from .database import Database
-from .platform_utils import find_7z, find_unrar, has_ffmpeg
+from .host_resolvers import is_file_host, resolve_file_host
 from .link_analyzer import (
-    USER_AGENT,
+    _SilentYdlLogger,
     normalize_share_url,
+)
+from .models import AppSettings, DownloadItem
+from .net_utils import (
+    USER_AGENT,
     origin_referer,
     parse_content_disposition,
     sanitize_filename,
 )
-from .models import AppSettings, DownloadItem
+from .platform_utils import detect_js_runtimes, find_7z, find_unrar, has_ffmpeg
 
 try:
     import yt_dlp
@@ -751,6 +755,15 @@ class DownloadManager:
         part_path.replace(target_path)
         return target_path
 
+    def _http_headers(self, url: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+        headers = {"User-Agent": USER_AGENT}
+        ref = origin_referer(url)
+        if ref:
+            headers["Referer"] = ref
+        if extra:
+            headers.update(extra)
+        return headers
+
     def _download_http(
         self,
         download_id: str,
@@ -759,7 +772,9 @@ class DownloadManager:
     ) -> Path:
         with self._lock:
             item = self._items[download_id]
+            orig_url = item.url
             url = normalize_share_url(item.resolved_url or item.url)
+            extra_headers = dict(item.extra_headers or {})
             save_dir = Path(item.save_dir)
             save_dir.mkdir(parents=True, exist_ok=True)
             resuming = bool(item.chunks) or Path(save_dir / f"{item.filename}.aetherpart").exists()
@@ -775,7 +790,33 @@ class DownloadManager:
         def should_stop() -> bool:
             return pause_ev.is_set() or cancel_ev.is_set() or self._stop_manager.is_set()
 
-        headers = {"User-Agent": USER_AGENT, "Referer": origin_referer(url)}
+        # Refresh host-specific direct URL & headers when an unresolved/stale host URL is queued
+        if not resuming and is_file_host(orig_url) and (url == orig_url or not extra_headers):
+            try:
+                resolved_list = resolve_file_host(orig_url)
+                if resolved_list:
+                    first = resolved_list[0]
+                    if first.status == "error":
+                        raise RuntimeError(first.error or "Failed to resolve host download link")
+                    if first.resolved_url:
+                        url = first.resolved_url
+                        extra_headers = dict(first.extra_headers or {})
+                        with self._lock:
+                            it = self._items.get(download_id)
+                            if it:
+                                it.resolved_url = url
+                                it.extra_headers = extra_headers
+                                if first.size_bytes > 0 and it.total_bytes == 0:
+                                    it.total_bytes = first.size_bytes
+                                if first.supports_range:
+                                    it.supports_range = True
+                                self.db.upsert_download(it)
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+
+        headers = self._http_headers(url, extra_headers)
         with httpx.Client(
             follow_redirects=True,
             timeout=httpx.Timeout(20.0, connect=10.0),
@@ -795,6 +836,7 @@ class DownloadManager:
         with self._lock:
             item = self._items[download_id]
             url = normalize_share_url(item.resolved_url or item.url)
+            extra_headers = dict(item.extra_headers or {})
             target_path = Path(item.save_dir) / item.filename
             part_path = Path(f"{target_path}.aetherpart")
             total_bytes = item.total_bytes
@@ -808,11 +850,11 @@ class DownloadManager:
 
         if use_multi_chunk:
             self._run_multi_chunk_http(
-                download_id, url, part_path, total_bytes, desired_chunks, pause_ev, cancel_ev, should_stop
+                download_id, url, extra_headers, part_path, total_bytes, desired_chunks, pause_ev, cancel_ev, should_stop
             )
         else:
             self._run_single_stream_http(
-                download_id, url, part_path, supports_range, pause_ev, cancel_ev, should_stop
+                download_id, url, extra_headers, part_path, supports_range, pause_ev, cancel_ev, should_stop
             )
 
         if cancel_ev.is_set():
@@ -868,6 +910,7 @@ class DownloadManager:
         self,
         download_id: str,
         url: str,
+        extra_headers: dict[str, str],
         part_path: Path,
         total_bytes: int,
         num_chunks: int,
@@ -910,12 +953,8 @@ class DownloadManager:
                     pos = c["current"]
                     if pos > end or should_stop():
                         return
-                    headers = {
-                        "User-Agent": USER_AGENT,
-                        "Range": f"bytes={pos}-{end}",
-                    }
-                    if ref_hdr:
-                        headers["Referer"] = ref_hdr
+                    headers = self._http_headers(url, extra_headers)
+                    headers["Range"] = f"bytes={pos}-{end}"
                     try:
                         with httpx.Client(
                             follow_redirects=True,
@@ -1022,6 +1061,7 @@ class DownloadManager:
         self,
         download_id: str,
         url: str,
+        extra_headers: dict[str, str],
         part_path: Path,
         supports_range: bool,
         pause_ev: threading.Event,
@@ -1030,13 +1070,10 @@ class DownloadManager:
     ) -> None:
         part_path.parent.mkdir(parents=True, exist_ok=True)
         attempt = 0
-        ref_hdr = origin_referer(url)
 
         while True:
             existing = part_path.stat().st_size if (part_path.exists() and supports_range) else 0
-            req_headers = {"User-Agent": USER_AGENT}
-            if ref_hdr:
-                req_headers["Referer"] = ref_hdr
+            req_headers = self._http_headers(url, extra_headers)
             if existing > 0:
                 req_headers["Range"] = f"bytes={existing}-"
 
@@ -1115,6 +1152,10 @@ class DownloadManager:
             save_dir = Path(item.save_dir)
             save_dir.mkdir(parents=True, exist_ok=True)
             fmt_choice = item.format_id
+            ydl_format_spec = item.ydl_format_spec
+            container = item.container
+            is_live = item.is_live
+            live_from_start = item.live_from_start
             stem = Path(sanitize_filename(item.filename, "media")).stem
             cookies_browser = self.settings.cookies_browser
             cookies_file = self.settings.cookies_file
@@ -1122,20 +1163,28 @@ class DownloadManager:
         format_map = {
             "best": "bestvideo+bestaudio/best",
             "2160p": "bestvideo[height<=2160]+bestaudio/best[height<=2160]/best",
+            "1440p": "bestvideo[height<=1440]+bestaudio/best[height<=1440]/best",
             "1080p": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
             "720p": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+            "480p": "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+            "360p": "bestvideo[height<=360]+bestaudio/best[height<=360]/best",
+            "240p": "bestvideo[height<=240]+bestaudio/best[height<=240]/best",
+            "144p": "bestvideo[height<=144]+bestaudio/best[height<=144]/best",
             "audio_mp3": "bestaudio/best",
             "audio_flac": "bestaudio/best",
         }
-        if not has_ffmpeg():
-            # Without ffmpeg yt-dlp cannot merge or transcode: use single-file formats.
+        ffmpeg_ok = has_ffmpeg()
+        if not ffmpeg_ok:
             if fmt_choice in ("audio_mp3", "audio_flac"):
                 raise RuntimeError("ffmpeg is required for audio conversion. Install ffmpeg and retry.")
-            caps = {"2160p": 2160, "1080p": 1080, "720p": 720}
+            caps = {"2160p": 2160, "1440p": 1440, "1080p": 1080, "720p": 720, "480p": 480, "360p": 360, "240p": 240, "144p": 144}
             cap = caps.get(fmt_choice)
-            format_map = {k: (f"best[height<={cap}]/best" if cap else "best") for k in format_map}
-            format_map["best"] = "best"
-        ydl_format = format_map.get(fmt_choice, "bestvideo+bestaudio/best" if has_ffmpeg() else "best")
+            ydl_format = f"best[height<={cap}]/best" if cap else "best"
+        elif ydl_format_spec:
+            ydl_format = ydl_format_spec
+        else:
+            ydl_format = format_map.get(fmt_choice, "bestvideo+bestaudio/best")
+
         postprocessors: list[dict[str, Any]] = []
         if fmt_choice == "audio_mp3":
             postprocessors.append(
@@ -1193,29 +1242,70 @@ class DownloadManager:
             if fp:
                 final_filepath.append(str(fp))
 
+        logger = _SilentYdlLogger()
         ydl_opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "noprogress": True,
+            "logger": logger,
             "format": ydl_format,
             "outtmpl": outtmpl,
-            "merge_output_format": "mp4",
             "postprocessors": postprocessors,
             "progress_hooks": [progress_hook],
             "postprocessor_hooks": [postprocessor_hook],
             "retries": 5,
             "fragment_retries": 5,
             "continuedl": True,
+            "socket_timeout": 30,
+            "js_runtimes": detect_js_runtimes(),
+            "remote_components": ["ejs:github"],
         }
-        ydl_opts.update(ydl_cookie_opts(cookies_browser, cookies_file))
+        if not fmt_choice.startswith("audio_") and not is_live and ffmpeg_ok:
+            ydl_opts["merge_output_format"] = "webm" if container == "webm" else "mp4"
+        if is_live:
+            ydl_opts["hls_use_mpegts"] = True
+            ydl_opts["hls_prefer_native"] = True
+            if live_from_start:
+                ydl_opts["live_from_start"] = True
+
+        cookie_opts = ydl_cookie_opts(cookies_browser, cookies_file)
+        if cookie_opts:
+            ydl_opts.update(cookie_opts)
         if self.settings.speed_limit_kbps > 0:
             ydl_opts["ratelimit"] = self.settings.speed_limit_kbps * 1024
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if info and not final_filepath:
-                prepared = ydl.prepare_filename(info)
-                final_filepath.append(prepared)
+        def run_ydl(opts: dict[str, Any]) -> None:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if info and not final_filepath:
+                    prepared = ydl.prepare_filename(info)
+                    final_filepath.append(prepared)
+
+        try:
+            run_ydl(ydl_opts)
+        except (_DownloadCancelled, _DownloadPaused):
+            raise
+        except Exception as first_exc:
+            # If live_from_start was unsupported by the broadcast, retry from current live edge
+            if is_live and ydl_opts.get("live_from_start"):
+                retry_live = {k: v for k, v in ydl_opts.items() if k != "live_from_start"}
+                try:
+                    run_ydl(retry_live)
+                    first_exc = None  # type: ignore[assignment]
+                except Exception as exc2:
+                    first_exc = exc2
+            if first_exc is not None:
+                # If cookies triggered a session/challenge failure on a public stream, retry once without cookies
+                if cookie_opts and not cancel_ev.is_set() and not pause_ev.is_set():
+                    no_ck_opts = {k: v for k, v in ydl_opts.items() if k != "cookiefile"}
+                    no_ck_opts.pop("live_from_start", None)
+                    try:
+                        run_ydl(no_ck_opts)
+                        first_exc = None  # type: ignore[assignment]
+                    except Exception:
+                        pass
+            if first_exc is not None:
+                raise RuntimeError(logger.last_error or str(first_exc)) from first_exc
 
         if final_filepath:
             candidate = Path(final_filepath[-1])
@@ -1229,4 +1319,8 @@ class DownloadManager:
                     return flac_cand
             if candidate.exists():
                 return candidate
+            for alt_ext in (".ts", ".mp4", ".webm", ".mkv"):
+                alt = candidate.with_suffix(alt_ext)
+                if alt.exists():
+                    return alt
         return save_dir / item.filename

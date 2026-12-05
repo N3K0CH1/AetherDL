@@ -1031,6 +1031,13 @@ html[data-downloading="true"] .aurora-orb {
   min-width: 164px;
 }
 
+.custom-select-trigger.compact {
+  min-width: 78px;
+  padding: 7px 26px 7px 10px;
+  background-position: right 8px center;
+  font-size: 12.2px;
+}
+
 .glass-select:hover,
 .custom-select-trigger:hover {
   border-color: var(--glass-border-strong);
@@ -1413,6 +1420,12 @@ html[data-density="compact"] .dl-card {
   border-color: rgba(129, 140, 248, 0.45);
   background: rgba(129, 140, 248, 0.14);
 }
+.chip.status-live {
+  color: var(--accent-rose);
+  border-color: rgba(251, 113, 133, 0.55);
+  background: rgba(251, 113, 133, 0.16);
+  box-shadow: 0 0 calc(10px * var(--glow-strength)) rgba(251, 113, 133, 0.35);
+}
 
 .dl-meta-row {
   display: flex;
@@ -1610,8 +1623,16 @@ html[data-density="compact"] .dl-card {
   gap: 5px;
 }
 
+.grab-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .grab-name-input {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 8px;
@@ -1630,10 +1651,29 @@ html[data-density="compact"] .dl-card {
   outline: none;
 }
 
+.grab-url-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .grab-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.live-toggle-btn {
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+.live-toggle-btn.active {
+  color: var(--accent-rose);
+  border-color: rgba(251, 113, 133, 0.55);
+  background: rgba(251, 113, 133, 0.16);
 }
 
 /* ---------------- EMPTY STATES ---------------- */

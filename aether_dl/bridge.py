@@ -16,7 +16,12 @@ from . import APP_NAME, APP_VERSION, DEVELOPER, TAGLINE
 from .cookies import installed_browsers, prepare as prepare_cookies
 from .database import Database
 from .downloader import DownloadManager
-from .link_analyzer import analyze_url, extract_urls, get_engine_status
+from .link_analyzer import (
+    analyze_url,
+    extract_urls,
+    get_engine_status,
+    resolve_grabbed_media_selection,
+)
 from .models import AppSettings, DownloadItem, GrabbedItem
 from .platform_utils import open_path
 from .updater import check_package_updates, get_installed_versions, update_packages
@@ -28,8 +33,13 @@ if TYPE_CHECKING:
 QUALITY_LABELS = {
     "best": "Best Quality",
     "2160p": "4K (2160p)",
+    "1440p": "2K (1440p)",
     "1080p": "1080p HD",
     "720p": "720p HD",
+    "480p": "SD (480p)",
+    "360p": "360p",
+    "240p": "240p",
+    "144p": "144p",
     "audio_mp3": "MP3 320k",
     "audio_flac": "FLAC Lossless",
 }
@@ -494,7 +504,10 @@ class Bridge:
                         item.save_dir = self.settings.download_dir
 
                 should_instant = instant or (
-                    auto_direct and len(found) == 1 and found[0].engine == "http"
+                    auto_direct
+                    and len(found) == 1
+                    and found[0].engine == "http"
+                    and found[0].status != "error"
                 )
                 if should_instant:
                     direct_enqueue = [self._grabbed_to_download_item(item) for item in found]
@@ -539,6 +552,9 @@ class Bridge:
         if fmt in unavailable:
             fmt = "best"
         g.selected_format = fmt
+        if g.media_streams:
+            resolve_grabbed_media_selection(g)
+            return
         if g.size_by_format.get(fmt):
             g.size_bytes = g.size_by_format[fmt]
         if fmt == "audio_mp3":
@@ -556,6 +572,11 @@ class Bridge:
         q_label = QUALITY_LABELS.get(g.selected_format, "Original")
         if g.engine == "http":
             q_label = "Direct"
+        elif g.engine == "ytdlp" and g.selected_codec not in ("", "auto") and not g.selected_format.startswith("audio_"):
+            codec_lbl = {"av01": "AV1", "vp9": "VP9", "avc1": "H.264", "hevc": "HEVC"}.get(
+                g.selected_codec, g.selected_codec.upper()
+            )
+            q_label = f"{q_label} • {codec_lbl}"
         return DownloadItem(
             url=g.url,
             resolved_url=g.resolved_url or g.url,
@@ -571,6 +592,13 @@ class Bridge:
             supports_range=g.supports_range,
             auto_extract=self.settings.auto_extract,
             status="queued",
+            bitrate_kbps=g.bitrate_kbps,
+            is_live=g.is_live,
+            live_from_start=g.live_from_start,
+            container=g.selected_container,
+            codec=g.selected_codec,
+            ydl_format_spec=g.resolved_format_spec,
+            extra_headers=dict(g.extra_headers or {}),
         )
 
     def _update_grabbed_item(self, item_id: str, payload: dict[str, Any]) -> None:
@@ -583,8 +611,23 @@ class Bridge:
                         g.filename = str(payload["filename"]).strip()
                     if "save_dir" in payload and str(payload["save_dir"]).strip():
                         g.save_dir = str(payload["save_dir"]).strip()
+                    if "live_from_start" in payload:
+                        g.live_from_start = bool(payload["live_from_start"])
+                    media_changed = False
+                    if "selected_container" in payload:
+                        g.selected_container = str(payload["selected_container"] or "auto")
+                        media_changed = True
+                    if "selected_codec" in payload:
+                        g.selected_codec = str(payload["selected_codec"] or "auto")
+                        media_changed = True
                     if "selected_format" in payload:
-                        self._apply_grabbed_format(g, str(payload["selected_format"]))
+                        g.selected_format = str(payload["selected_format"] or "best")
+                        media_changed = True
+                    if media_changed:
+                        if g.media_streams:
+                            resolve_grabbed_media_selection(g)
+                        elif "selected_format" in payload:
+                            self._apply_grabbed_format(g, g.selected_format)
                     break
         self._emit_grabber()
 
@@ -595,7 +638,7 @@ class Bridge:
             remaining: list[GrabbedItem] = []
             for g in self._grabbed:
                 should_take = (g.id in id_set) if id_set is not None else g.selected
-                if should_take:
+                if should_take and g.status != "error":
                     to_start.append(self._grabbed_to_download_item(g))
                 else:
                     remaining.append(g)

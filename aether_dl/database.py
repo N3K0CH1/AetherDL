@@ -60,7 +60,14 @@ class Database:
                     completed_at REAL,
                     auto_extract INTEGER NOT NULL DEFAULT 1,
                     priority INTEGER NOT NULL DEFAULT 0,
-                    sha256 TEXT NOT NULL DEFAULT ''
+                    sha256 TEXT NOT NULL DEFAULT '',
+                    bitrate_kbps INTEGER NOT NULL DEFAULT 0,
+                    is_live INTEGER NOT NULL DEFAULT 0,
+                    live_from_start INTEGER NOT NULL DEFAULT 0,
+                    container TEXT NOT NULL DEFAULT 'auto',
+                    codec TEXT NOT NULL DEFAULT 'auto',
+                    ydl_format_spec TEXT NOT NULL DEFAULT '',
+                    extra_headers_json TEXT NOT NULL DEFAULT '{}'
                 );
                 """
             )
@@ -69,14 +76,21 @@ class Database:
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(downloads);").fetchall()
             }
-            if "priority" not in existing_cols:
-                self._conn.execute(
-                    "ALTER TABLE downloads ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;"
-                )
-            if "sha256" not in existing_cols:
-                self._conn.execute(
-                    "ALTER TABLE downloads ADD COLUMN sha256 TEXT NOT NULL DEFAULT '';"
-                )
+            for col_name, col_def in (
+                ("priority", "INTEGER NOT NULL DEFAULT 0"),
+                ("sha256", "TEXT NOT NULL DEFAULT ''"),
+                ("bitrate_kbps", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_live", "INTEGER NOT NULL DEFAULT 0"),
+                ("live_from_start", "INTEGER NOT NULL DEFAULT 0"),
+                ("container", "TEXT NOT NULL DEFAULT 'auto'"),
+                ("codec", "TEXT NOT NULL DEFAULT 'auto'"),
+                ("ydl_format_spec", "TEXT NOT NULL DEFAULT ''"),
+                ("extra_headers_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE downloads ADD COLUMN {col_name} {col_def};"
+                    )
 
             self._conn.execute(
                 """
@@ -113,13 +127,17 @@ class Database:
                     engine, format_id, quality_label, category, thumbnail,
                     total_bytes, downloaded_bytes, speed_bps, eta_seconds,
                     status, error, chunks_json, supports_range,
-                    created_at, completed_at, auto_extract, priority, sha256
+                    created_at, completed_at, auto_extract, priority, sha256,
+                    bitrate_kbps, is_live, live_from_start, container, codec,
+                    ydl_format_spec, extra_headers_json
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     url = excluded.url,
@@ -143,7 +161,14 @@ class Database:
                     completed_at = excluded.completed_at,
                     auto_extract = excluded.auto_extract,
                     priority = excluded.priority,
-                    sha256 = excluded.sha256;
+                    sha256 = excluded.sha256,
+                    bitrate_kbps = excluded.bitrate_kbps,
+                    is_live = excluded.is_live,
+                    live_from_start = excluded.live_from_start,
+                    container = excluded.container,
+                    codec = excluded.codec,
+                    ydl_format_spec = excluded.ydl_format_spec,
+                    extra_headers_json = excluded.extra_headers_json;
                 """,
                 (
                     item.id,
@@ -170,6 +195,13 @@ class Database:
                     1 if item.auto_extract else 0,
                     int(item.priority),
                     str(item.sha256),
+                    int(item.bitrate_kbps),
+                    1 if item.is_live else 0,
+                    1 if item.live_from_start else 0,
+                    str(item.container),
+                    str(item.codec),
+                    str(item.ydl_format_spec),
+                    json.dumps(item.extra_headers or {}),
                 ),
             )
             self._conn.commit()
@@ -183,8 +215,11 @@ class Database:
         for row in rows:
             data = dict(row)
             data["chunks"] = json.loads(data.pop("chunks_json", "[]") or "[]")
+            data["extra_headers"] = json.loads(data.pop("extra_headers_json", "{}") or "{}")
             data["supports_range"] = bool(data.get("supports_range", 0))
             data["auto_extract"] = bool(data.get("auto_extract", 1))
+            data["is_live"] = bool(data.get("is_live", 0))
+            data["live_from_start"] = bool(data.get("live_from_start", 0))
             items.append(DownloadItem.from_dict(data))
         return items
 

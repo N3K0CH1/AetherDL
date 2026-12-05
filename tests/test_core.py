@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.1.2")
+        self.assertEqual(APP_VERSION, "1.1.3")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -674,7 +674,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.1.2")
+                self.assertEqual(init_data["app"]["version"], "1.1.3")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1023,6 +1023,68 @@ class AetherCoreTests(unittest.TestCase):
         # 4. Updater includes certifi and httpcore
         self.assertIn("certifi", MANAGED_PACKAGE_NAMES)
         self.assertIn("httpcore", MANAGED_PACKAGE_NAMES)
+
+    def test_v113_web_capture_handoff_and_webkit_lifecycle(self) -> None:
+        from aether_dl.web_capture import should_handoff_to_http
+
+        # Routing decisions: binary + range/size -> HTTP 16-chunk handoff; 403/HTML -> WebKit stream fallback
+        self.assertTrue(should_handoff_to_http({"status_code": 200, "is_html": False, "supports_range": True, "content_length": 1024}))
+        self.assertTrue(should_handoff_to_http({"status_code": 206, "is_html": False, "supports_range": False, "content_length": 50000}))
+        self.assertFalse(should_handoff_to_http({"status_code": 403, "is_html": False, "supports_range": True, "content_length": 1024}))
+        self.assertFalse(should_handoff_to_http({"status_code": 200, "is_html": True, "supports_range": True, "content_length": 1024}))
+        self.assertFalse(should_handoff_to_http(None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "capture.db")
+            try:
+                cfg = AppSettings(download_dir=tmp, notifications=False, auto_extract=False, auto_open_capture=False)
+                db.save_settings(cfg)
+                self.assertFalse(db.load_settings().auto_open_capture)
+
+                mgr = DownloadManager(db, cfg)
+                try:
+                    cancelled_ids: list[str] = []
+                    wk_item = DownloadItem(
+                        url="https://buzzheavier.com/demo123",
+                        resolved_url="https://cdn.example/demo.bin",
+                        filename="demo.bin",
+                        package_name="Buzzheavier",
+                        save_dir=tmp,
+                        host_key="buzzheavier",
+                        total_bytes=12,
+                    )
+                    mgr.register_webkit_download(wk_item, lambda: cancelled_ids.append(wk_item.id))
+                    mgr.update_webkit_progress(wk_item.id, 6, 12, 1024.0)
+                    snap = mgr.get_snapshot()
+                    row = next(d for d in snap["downloads"] if d["id"] == wk_item.id)
+                    self.assertEqual(row["engine"], "webkit")
+                    self.assertEqual(row["downloaded_bytes"], 6)
+
+                    part = Path(tmp) / "demo.bin.wk.aetherpart"
+                    target = Path(tmp) / "demo.bin"
+                    part.write_bytes(b"hello_webkit")
+                    mgr.finish_webkit_download(wk_item.id, part, target)
+                    self.assertTrue(target.exists())
+                    self.assertFalse(part.exists())
+                    done_row = next(d for d in mgr.get_snapshot()["downloads"] if d["id"] == wk_item.id)
+                    self.assertEqual(done_row["status"], "completed")
+                    buzz_q = next(h for h in mgr.quotas.get_snapshot()["hosts"] if h["host"] == "buzzheavier")
+                    self.assertEqual(buzz_q["used_bytes"], 12)
+
+                    # Cancel callback invoked on remove()
+                    wk2 = DownloadItem(
+                        url="https://workupload.com/file/abc",
+                        filename="fail_or_cancel.bin",
+                        package_name="Workupload",
+                        save_dir=tmp,
+                    )
+                    mgr.register_webkit_download(wk2, lambda: cancelled_ids.append(wk2.id))
+                    mgr.remove(wk2.id)
+                    self.assertIn(wk2.id, cancelled_ids)
+                finally:
+                    mgr.shutdown()
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

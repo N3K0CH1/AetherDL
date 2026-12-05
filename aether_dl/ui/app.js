@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.1.2", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.1.3", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -51,6 +51,7 @@
       auto_extract: true,
       deep_page_scan: true,
       auto_start_direct: false,
+      auto_open_capture: true,
       default_quality: "best",
       cookies_browser: "none",
       show_speed_graph: true,
@@ -204,7 +205,10 @@
       </button>`;
     }
     if (d.status === "failed") {
-      return `<button class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="Retry">
+      const capBtn = (d.engine === "http" || d.engine === "webkit")
+        ? `<button class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Verify / capture inside AetherDL browser window">Verify in App</button>`
+        : "";
+      return `${capBtn}<button class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="Retry">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
       </button>`;
     }
@@ -435,6 +439,7 @@
     $("#set-clipboard-monitor").checked = !!state.settings.clipboard_monitor;
     $("#set-deep-scan").checked = !!state.settings.deep_page_scan;
     $("#set-auto-start-direct").checked = !!state.settings.auto_start_direct;
+    if ($("#set-auto-open-capture")) $("#set-auto-open-capture").checked = state.settings.auto_open_capture !== false;
     $("#set-default-quality").value = state.settings.default_quality || "best";
     $("#set-cookies-browser").value = state.settings.cookies_browser || "none";
     $("#set-cookies-file").value = state.settings.cookies_file || "";
@@ -804,7 +809,7 @@
             </div>
           </div>
           <div class="grab-controls">
-            ${g.can_open_browser ? `<button class="glass-btn subtle open-browser-btn" data-grab-open-browser="${esc(g.url)}" type="button" title="Open link in your default web browser">Open in Browser</button>` : ""}
+            ${g.can_open_browser ? `<button class="glass-btn primary glow-cta compact-btn" data-grab-verify-app="${esc(g.id)}" data-url="${esc(g.url)}" type="button" title="Complete Cloudflare / CAPTCHA check inside AetherDL and capture the download automatically">Verify in App</button><button class="glass-btn subtle open-browser-btn" data-grab-open-browser="${esc(g.url)}" type="button" title="Open link in external system browser">Browser</button>` : ""}
             <button class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="Remove">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
             </button>
@@ -1325,6 +1330,29 @@
     switchView("quotas");
   }
 
+  function openCapturePromptModal() {
+    openModal(
+      "Built-in Browser Capture",
+      `<p>Open any filehost, Cloudflare-protected page, or member download link in AetherDL's built-in capture window. Once you complete any check and click Download, AetherDL intercepts the transfer automatically:</p>
+       <input type="text" id="capture-url-input" class="glass-input" placeholder="https://workupload.com/file/..." style="width:100%" />
+       <div style="display:flex;justify-content:flex-end;gap:8px">
+         <button class="glass-btn subtle" id="btn-cap-cancel" type="button">Cancel</button>
+         <button class="glass-btn primary glow-cta" id="btn-cap-open" type="button">Open Capture Window</button>
+       </div>`
+    );
+    const inp = $("#capture-url-input");
+    const submit = () => {
+      const url = inp.value.trim();
+      if (!url) return;
+      closeModal();
+      callBackend("capture_open_url", { url }).catch((e) => showToast("Capture Error", e.message, "error"));
+    };
+    $("#btn-cap-cancel").onclick = closeModal;
+    $("#btn-cap-open").onclick = submit;
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    setTimeout(() => inp.focus(), 40);
+  }
+
   function openBatchGeneratorModal() {
     openModal(
       "Batch Link Pattern Generator",
@@ -1593,6 +1621,8 @@
       state.updaterData = payload;
     } else if (name === "window_state_changed") {
       applyWindowState(!!(payload && payload.maximized));
+    } else if (name === "navigate_view" && payload && payload.view) {
+      switchView(payload.view);
     } else if (name === "toast") {
       showToast(payload.title || "Notice", payload.message || "", payload.type || "info");
     }
@@ -1692,6 +1722,9 @@
         break;
       case "open-quotas":
         openQuotasModal();
+        break;
+      case "open-capture-prompt":
+        openCapturePromptModal();
         break;
       case "open-shortcuts":
         openShortcutsModal();
@@ -1893,6 +1926,9 @@
         else if (act === "stop-seeding") callBackend("torrent_stop_seeding", { id });
         else if (act === "resume") callBackend("download_resume", { id });
         else if (act === "retry") callBackend("download_retry", { id });
+        else if (act === "verify-app" && item) {
+          callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir });
+        }
         else if (act === "remove") {
           if (state.inspectedId === id) state.inspectedId = null;
           callBackend("download_remove", { id });
@@ -1942,6 +1978,9 @@
           menuItems.push({ idx: idx++, label: "Resume Transfer", run: () => callBackend("download_resume", { id: item.id }) });
         } else if (item.status === "failed") {
           menuItems.push({ idx: idx++, label: "Retry Transfer", run: () => callBackend("download_retry", { id: item.id }) });
+          if (item.engine === "http" || item.engine === "webkit") {
+            menuItems.push({ idx: idx++, label: "Verify & Capture in App", run: () => callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir }) });
+          }
         }
         if (["queued", "paused"].includes(item.status)) {
           menuItems.push({ idx: idx++, label: "Force Start Immediately", run: () => callBackend("download_force_start", { id: item.id }) });
@@ -2092,6 +2131,17 @@
         callBackend("grabber_update_item", { id: liveBtn.dataset.grabLiveStart, live_from_start: nextVal });
         return;
       }
+      const verifyAppBtn = e.target.closest("[data-grab-verify-app]");
+      if (verifyAppBtn) {
+        const gid = verifyAppBtn.dataset.grabVerifyApp;
+        const gItem = state.grabbed.find((x) => x.id === gid);
+        callBackend("capture_open_url", {
+          url: verifyAppBtn.dataset.url || (gItem && gItem.url) || "",
+          grabbed_id: gid,
+          save_dir: (gItem && gItem.save_dir) || state.settings.download_dir,
+        }).catch((err) => showToast("Capture Error", err.message, "error"));
+        return;
+      }
       const openBrBtn = e.target.closest("[data-grab-open-browser]");
       if (openBrBtn) {
         callBackend("open_external_url", { url: openBrBtn.dataset.grabOpenBrowser }).catch((err) =>
@@ -2134,6 +2184,16 @@
     $("#set-clipboard-monitor").addEventListener("change", (e) => updateSetting({ clipboard_monitor: e.target.checked }));
     $("#set-deep-scan").addEventListener("change", (e) => updateSetting({ deep_page_scan: e.target.checked }));
     $("#set-auto-start-direct").addEventListener("change", (e) => updateSetting({ auto_start_direct: e.target.checked }));
+    if ($("#set-auto-open-capture")) {
+      $("#set-auto-open-capture").addEventListener("change", (e) => updateSetting({ auto_open_capture: e.target.checked }));
+    }
+    if ($("#btn-clear-capture-session")) {
+      $("#btn-clear-capture-session").addEventListener("click", () => {
+        callBackend("capture_clear_session")
+          .then(() => showToast("Capture Session Cleared", "In-app browser verification cookies and cache cleared.", "success"))
+          .catch((err) => showToast("Clear Failed", err.message, "error"));
+      });
+    }
     $("#set-default-quality").addEventListener("change", (e) => updateSetting({ default_quality: e.target.value }));
     $("#set-cookies-browser").addEventListener("change", (e) => {
       setCookiesStatus("Not tested yet", "");

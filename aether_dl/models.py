@@ -236,6 +236,7 @@ class AppSettings:
     auto_extract: bool = True
     deep_page_scan: bool = True
     auto_start_direct: bool = False
+    auto_open_capture: bool = True
     default_quality: str = "best"  # best | 2160p | 1080p | 720p | audio_mp3 | audio_flac
     cookies_browser: str = "none"  # none | file | firefox | chrome | chromium | brave | edge | ...
     cookies_file: str = ""  # path to a Netscape cookies.txt (used when cookies_browser == "file")
@@ -281,6 +282,7 @@ class AppSettings:
             auto_extract=bool(data.get("auto_extract", defaults.auto_extract)),
             deep_page_scan=bool(data.get("deep_page_scan", defaults.deep_page_scan)),
             auto_start_direct=bool(data.get("auto_start_direct", defaults.auto_start_direct)),
+            auto_open_capture=bool(data.get("auto_open_capture", defaults.auto_open_capture)),
             default_quality=(
                 data.get("default_quality")
                 if data.get("default_quality")

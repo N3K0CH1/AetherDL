@@ -26,6 +26,7 @@ from .bridge import Bridge
 from .database import Database
 from .downloader import DownloadManager
 from .link_analyzer import extract_urls
+from .web_capture import CaptureSessionManager
 
 
 class AetherWindow(Gtk.ApplicationWindow):
@@ -49,6 +50,7 @@ class AetherWindow(Gtk.ApplicationWindow):
         self.settings = self.db.load_settings()
         self.downloader = DownloadManager(self.db, self.settings)
         self.bridge = Bridge(self, self.db, self.downloader, self.settings)
+        self.capture_manager = CaptureSessionManager(self, self.bridge)
 
         self._native_dialog = None
         self._last_clip_hash = ""
@@ -416,7 +418,26 @@ class AetherWindow(Gtk.ApplicationWindow):
 
         GLib.idle_add(_show)
 
+    def open_capture_window(
+        self,
+        url: str,
+        *,
+        save_dir: str = "",
+        grabbed_id: str = "",
+        replace_download_id: str = "",
+    ) -> None:
+        self.capture_manager.open_url(
+            url,
+            save_dir=save_dir or self.settings.download_dir,
+            grabbed_id=grabbed_id,
+            replace_download_id=replace_download_id,
+        )
+
+    def clear_capture_session(self, callback: Callable[[], None] | None = None) -> None:
+        self.capture_manager.clear_session_data(on_done=callback)
+
     def _on_close_request(self, *_args: object) -> bool:
+        self.capture_manager.close_window()
         self.downloader.shutdown()
         self.db.close()
         return False

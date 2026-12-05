@@ -135,6 +135,9 @@
             <div class="menu-root" data-menu="tools">
               <button class="menu-trigger" type="button">Tools</button>
               <div class="menu-dropdown glass-surface">
+                <button class="menu-action" data-cmd="open-capture-prompt">
+                  <span>Built-in Browser Capture…</span>
+                </button>
                 <button class="menu-action" data-cmd="open-quotas">
                   <span>Host Quotas &amp; Limits…</span>
                 </button>
@@ -197,7 +200,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge">Version 1.1.2</span>
+                  <span class="version-badge">Version 1.1.3</span>
                 </div>
                 <button class="menu-action developer-credit-item" data-cmd="open-about">
                   <span>Developer</span>
@@ -584,6 +587,20 @@
                     </div>
                     <input type="checkbox" id="set-auto-start-direct" class="glass-switch" />
                   </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Auto-Open In-App Verification</div>
+                      <div class="switch-sub">Open built-in WebKit capture window automatically on Cloudflare / human gates</div>
+                    </div>
+                    <input type="checkbox" id="set-auto-open-capture" class="glass-switch" />
+                  </label>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">In-App Capture Session</div>
+                      <div class="switch-sub">Persistent Cloudflare &amp; host verification cookies inside AetherDL</div>
+                    </div>
+                    <button class="glass-btn subtle" id="btn-clear-capture-session" type="button">Clear Session</button>
+                  </div>
                   <div class="setting-row">
                     <div>
                       <div class="switch-title">Default Media Quality</div>
@@ -804,7 +821,7 @@
               <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
             </div>
             <div class="telemetry-right">
-              <span class="telemetry-ver">AetherDL • Version 1.1.2</span>
+              <span class="telemetry-ver">AetherDL • Version 1.1.3</span>
             </div>
           </footer>
         </main>

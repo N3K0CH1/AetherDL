@@ -148,6 +148,36 @@ class Bridge:
             self._reply(req_id, True, {"copied": True})
             return
 
+        if action == "capture_open_url":
+            cap_url = str(payload.get("url") or "").strip()
+            if not cap_url:
+                self._reply(req_id, False, error="No URL specified for capture browser")
+                return
+            if hasattr(self.window, "open_capture_window"):
+                GLib.idle_add(
+                    lambda: self.window.open_capture_window(
+                        cap_url,
+                        save_dir=str(payload.get("save_dir") or self.settings.download_dir),
+                        grabbed_id=str(payload.get("grabbed_id") or ""),
+                        replace_download_id=str(payload.get("download_id") or ""),
+                    )
+                    or False
+                )
+            self._reply(req_id, True, {"opened": True})
+            return
+
+        if action == "capture_clear_session":
+            if hasattr(self.window, "clear_capture_session"):
+                GLib.idle_add(
+                    lambda: self.window.clear_capture_session(
+                        callback=lambda: self._reply(req_id, True, {"cleared": True})
+                    )
+                    or False
+                )
+            else:
+                self._reply(req_id, True, {"cleared": True})
+            return
+
         if action == "quit_app" or action == "window_close":
             self._reply(req_id, True, {})
             GLib.idle_add(self.window.window_close)
@@ -600,6 +630,22 @@ class Bridge:
                             if item.url not in existing_urls:
                                 self._grabbed.insert(0, item)
                                 existing_urls.add(item.url)
+                    if (
+                        len(urls) == 1
+                        and self.settings.auto_open_capture
+                        and len(found) == 1
+                        and found[0].status == "error"
+                        and found[0].can_open_browser
+                    ):
+                        gate_item = found[0]
+                        GLib.idle_add(
+                            lambda: self._auto_open_capture_if_idle(
+                                gate_item.url,
+                                gate_item.save_dir,
+                                gate_item.id,
+                            )
+                            or False
+                        )
             finally:
                 with self._grab_lock:
                     self._analyzing_count = max(0, self._analyzing_count - 1)
@@ -735,6 +781,21 @@ class Bridge:
             self.downloader.enqueue_items(to_start)
         self._emit_grabber()
         return len(to_start)
+
+    def _auto_open_capture_if_idle(self, url: str, save_dir: str, grabbed_id: str) -> None:
+        cm = getattr(self.window, "capture_manager", None)
+        if cm is not None and not cm.is_window_open():
+            cm.open_url(url, save_dir=save_dir, grabbed_id=grabbed_id)
+
+    def on_capture_completed(self, grabbed_id: str = "", replace_download_id: str = "") -> None:
+        """Clean up superseded error card / failed download after in-app capture succeeds."""
+        if grabbed_id:
+            with self._grab_lock:
+                self._grabbed = [g for g in self._grabbed if g.id != grabbed_id]
+            self._emit_grabber()
+        if replace_download_id:
+            self.downloader.remove(replace_download_id, delete_file=False)
+        self.emit_event("navigate_view", {"view": "downloads"})
 
     def _emit_grabber(self) -> None:
         with self._grab_lock:

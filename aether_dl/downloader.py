@@ -253,6 +253,8 @@ class DownloadManager:
         self._active_threads: dict[str, threading.Thread] = {}
         self._pause_flags: dict[str, threading.Event] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
+        self._webkit_cancels: dict[str, Callable[[], None]] = {}
+        self._webkit_last_persist: dict[str, float] = {}
 
         self._limiter = TokenBucketLimiter(settings.speed_limit_kbps)
         self.quotas = QuotaTracker(db)
@@ -404,12 +406,14 @@ class DownloadManager:
 
     def pause(self, download_id: str) -> None:
         torrent_gid = ""
+        wk_cancel: Callable[[], None] | None = None
         with self._lock:
             item = self._items.get(download_id)
             if not item:
                 return
             if download_id in self._pause_flags:
                 self._pause_flags[download_id].set()
+            wk_cancel = self._webkit_cancels.pop(download_id, None)
             if item.torrent_gid:
                 torrent_gid = item.torrent_gid
             if item.status in ("queued", "downloading", "seeding"):
@@ -417,7 +421,14 @@ class DownloadManager:
                 item.speed_bps = 0.0
                 item.upload_bps = 0.0
                 item.eta_seconds = 0
+                if wk_cancel is not None:
+                    item.error = "Browser stream paused (use Verify in App to re-capture)"
                 self.db.upsert_download(item)
+        if wk_cancel:
+            try:
+                wk_cancel()
+            except Exception:
+                pass
         if torrent_gid:
             self.torrent_rpc.pause(torrent_gid)
         self._record_zero_if_idle()
@@ -481,6 +492,7 @@ class DownloadManager:
         target_path: Path | None = None
         part_path: Path | None = None
         torrent_gid = ""
+        wk_cancel: Callable[[], None] | None = None
         with self._lock:
             item = self._items.get(download_id)
             if not item:
@@ -489,12 +501,18 @@ class DownloadManager:
                 self._cancel_flags[download_id].set()
             if download_id in self._pause_flags:
                 self._pause_flags[download_id].set()
+            wk_cancel = self._webkit_cancels.pop(download_id, None)
             torrent_gid = item.torrent_gid
             target_path = Path(item.save_dir) / item.filename
             part_path = Path(f"{target_path}.aetherpart")
             del self._items[download_id]
             self.db.delete_download(download_id)
 
+        if wk_cancel:
+            try:
+                wk_cancel()
+            except Exception:
+                pass
         if torrent_gid:
             self.torrent_rpc.remove(torrent_gid)
         if part_path and part_path.exists():
@@ -523,15 +541,181 @@ class DownloadManager:
         self._emit_update(force=True)
 
     def pause_all(self) -> None:
+        wk_cancels: list[Callable[[], None]] = []
         with self._lock:
             for did, item in list(self._items.items()):
                 if did in self._pause_flags:
                     self._pause_flags[did].set()
+                wk_cb = self._webkit_cancels.pop(did, None)
+                if wk_cb:
+                    wk_cancels.append(wk_cb)
                 if item.status in ("queued", "downloading"):
                     item.status = "paused"
                     item.speed_bps = 0.0
                     item.eta_seconds = 0
                     self.db.upsert_download(item)
+        for wk_cb in wk_cancels:
+            try:
+                wk_cb()
+            except Exception:
+                pass
+        self._record_zero_if_idle()
+        self._emit_update(force=True)
+
+    # ---------------- WebKit Fallback Transfer Hooks ----------------
+
+    def register_webkit_download(
+        self,
+        item: DownloadItem,
+        cancel_cb: Callable[[], None],
+    ) -> DownloadItem:
+        """Register an active WebKitGTK Download stream directly into the transfer queue."""
+        save_dir = Path(item.save_dir or self.settings.download_dir)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        unique_target = _unique_target_path(save_dir, item.filename)
+        item.save_dir = str(save_dir)
+        item.filename = unique_target.name
+        item.engine = "webkit"
+        item.status = "downloading"
+        item.error = ""
+        item.speed_bps = 0.0
+        item.eta_seconds = 0
+        with self._lock:
+            self._items[item.id] = item
+            self._webkit_cancels[item.id] = cancel_cb
+            self._webkit_last_persist[item.id] = time.monotonic()
+            self.db.upsert_download(item)
+        self._emit_update(force=True)
+        return item
+
+    def update_webkit_progress(
+        self,
+        download_id: str,
+        downloaded_bytes: int,
+        total_bytes: int,
+        speed_bps: float,
+    ) -> None:
+        now = time.monotonic()
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item or item.status != "downloading":
+                return
+            item.downloaded_bytes = max(0, int(downloaded_bytes))
+            if total_bytes > 0:
+                item.total_bytes = int(total_bytes)
+            item.speed_bps = max(0.0, float(speed_bps))
+            rem = max(0, item.total_bytes - item.downloaded_bytes)
+            item.eta_seconds = int(rem / item.speed_bps) if (item.total_bytes > 0 and item.speed_bps > 1) else 0
+            last_map = getattr(self, "_webkit_last_persist", None)
+            if last_map is None:
+                last_map = {}
+                self._webkit_last_persist = last_map
+            if now - last_map.get(download_id, 0.0) >= 1.5:
+                last_map[download_id] = now
+                self.db.upsert_download(item)
+        self._emit_update()
+
+    def finish_webkit_download(
+        self,
+        download_id: str,
+        part_path: Path,
+        target_path: Path,
+    ) -> None:
+        """Promote a finished WebKit .aetherpart file, record quota, and run optional extraction."""
+        do_extract = False
+        host_key = ""
+        notify_msg: tuple[str, str] | None = None
+        final_target = target_path
+
+        with self._lock:
+            self._webkit_cancels.pop(download_id, None)
+            if hasattr(self, "_webkit_last_persist"):
+                self._webkit_last_persist.pop(download_id, None)
+            item = self._items.get(download_id)
+            if not item:
+                if part_path.exists():
+                    try:
+                        part_path.unlink()
+                    except OSError:
+                        pass
+                return
+            if part_path.exists():
+                if final_target.exists() and part_path.resolve() != final_target.resolve():
+                    final_target = _unique_target_path(final_target.parent, final_target.name)
+                os.replace(part_path, final_target)
+                actual_size = final_target.stat().st_size
+            elif final_target.exists():
+                actual_size = final_target.stat().st_size
+            else:
+                actual_size = item.downloaded_bytes
+
+            item.filename = final_target.name
+            item.total_bytes = max(item.total_bytes, actual_size)
+            item.downloaded_bytes = item.total_bytes
+            item.speed_bps = 0.0
+            item.eta_seconds = 0
+            host_key = item.host_key
+            do_extract = bool(item.auto_extract) and final_target.name.lower().endswith(ARCHIVE_SUFFIXES)
+            if do_extract:
+                item.status = "extracting"
+            else:
+                item.status = "completed"
+                item.completed_at = time.time()
+                notify_msg = ("Download Completed", f"{item.filename} is ready in {item.save_dir}")
+            self.db.upsert_download(item)
+
+        if host_key and actual_size > 0:
+            self.quotas.record_transfer(host_key, actual_size)
+
+        if do_extract:
+            self._record_zero_if_idle()
+            self._emit_update(force=True)
+
+            def _extract_worker() -> None:
+                try:
+                    extract_archive(final_target)
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it:
+                            it.status = "completed"
+                            it.completed_at = time.time()
+                            self.db.upsert_download(it)
+                            if self._on_notify and self.settings.notifications:
+                                self._on_notify("Download Completed", f"{it.filename} is ready in {it.save_dir}")
+                except Exception as exc:
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it:
+                            it.status = "failed"
+                            it.error = str(exc)[:300]
+                            self.db.upsert_download(it)
+                finally:
+                    self._record_zero_if_idle()
+                    self._emit_update(force=True)
+
+            threading.Thread(target=_extract_worker, name=f"aether-wk-ext-{download_id}", daemon=True).start()
+            return
+
+        if notify_msg and self._on_notify and self.settings.notifications:
+            self._on_notify(*notify_msg)
+        self._record_zero_if_idle()
+        self._emit_update(force=True)
+
+    def fail_webkit_download(self, download_id: str, error: str) -> None:
+        with self._lock:
+            self._webkit_cancels.pop(download_id, None)
+            if hasattr(self, "_webkit_last_persist"):
+                self._webkit_last_persist.pop(download_id, None)
+            item = self._items.get(download_id)
+            if not item or item.status in ("paused", "completed"):
+                return
+            item.status = "failed"
+            item.speed_bps = 0.0
+            item.eta_seconds = 0
+            item.error = str(error)[:300]
+            self.db.upsert_download(item)
+            if self._on_notify and self.settings.notifications:
+                self._on_notify("Download Failed", f"{item.filename}: {item.error}")
         self._record_zero_if_idle()
         self._emit_update(force=True)
 

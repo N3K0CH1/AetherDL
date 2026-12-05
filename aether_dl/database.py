@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 from .models import AppSettings, DownloadItem
@@ -67,7 +68,14 @@ class Database:
                     container TEXT NOT NULL DEFAULT 'auto',
                     codec TEXT NOT NULL DEFAULT 'auto',
                     ydl_format_spec TEXT NOT NULL DEFAULT '',
-                    extra_headers_json TEXT NOT NULL DEFAULT '{}'
+                    extra_headers_json TEXT NOT NULL DEFAULT '{}',
+                    host_key TEXT NOT NULL DEFAULT '',
+                    quota_reset_at REAL NOT NULL DEFAULT 0.0,
+                    seeders INTEGER NOT NULL DEFAULT 0,
+                    peers INTEGER NOT NULL DEFAULT 0,
+                    upload_bps REAL NOT NULL DEFAULT 0.0,
+                    share_ratio REAL NOT NULL DEFAULT 0.0,
+                    torrent_gid TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -86,11 +94,44 @@ class Database:
                 ("codec", "TEXT NOT NULL DEFAULT 'auto'"),
                 ("ydl_format_spec", "TEXT NOT NULL DEFAULT ''"),
                 ("extra_headers_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("host_key", "TEXT NOT NULL DEFAULT ''"),
+                ("quota_reset_at", "REAL NOT NULL DEFAULT 0.0"),
+                ("seeders", "INTEGER NOT NULL DEFAULT 0"),
+                ("peers", "INTEGER NOT NULL DEFAULT 0"),
+                ("upload_bps", "REAL NOT NULL DEFAULT 0.0"),
+                ("share_ratio", "REAL NOT NULL DEFAULT 0.0"),
+                ("torrent_gid", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(
                         f"ALTER TABLE downloads ADD COLUMN {col_name} {col_def};"
                     )
+
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS quota_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    host TEXT NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    ts REAL NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_quota_host_ts ON quota_events (host, ts);
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS host_cooldowns (
+                    host TEXT PRIMARY KEY,
+                    reset_at REAL NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    exact INTEGER NOT NULL DEFAULT 1
+                );
+                """
+            )
 
             self._conn.execute(
                 """
@@ -129,7 +170,8 @@ class Database:
                     status, error, chunks_json, supports_range,
                     created_at, completed_at, auto_extract, priority, sha256,
                     bitrate_kbps, is_live, live_from_start, container, codec,
-                    ydl_format_spec, extra_headers_json
+                    ydl_format_spec, extra_headers_json,
+                    host_key, quota_reset_at, seeders, peers, upload_bps, share_ratio, torrent_gid
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
@@ -137,7 +179,8 @@ class Database:
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
-                    ?, ?
+                    ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     url = excluded.url,
@@ -168,7 +211,14 @@ class Database:
                     container = excluded.container,
                     codec = excluded.codec,
                     ydl_format_spec = excluded.ydl_format_spec,
-                    extra_headers_json = excluded.extra_headers_json;
+                    extra_headers_json = excluded.extra_headers_json,
+                    host_key = excluded.host_key,
+                    quota_reset_at = excluded.quota_reset_at,
+                    seeders = excluded.seeders,
+                    peers = excluded.peers,
+                    upload_bps = excluded.upload_bps,
+                    share_ratio = excluded.share_ratio,
+                    torrent_gid = excluded.torrent_gid;
                 """,
                 (
                     item.id,
@@ -202,6 +252,13 @@ class Database:
                     str(item.codec),
                     str(item.ydl_format_spec),
                     json.dumps(item.extra_headers or {}),
+                    str(item.host_key),
+                    float(item.quota_reset_at),
+                    int(item.seeders),
+                    int(item.peers),
+                    float(item.upload_bps),
+                    float(item.share_ratio),
+                    str(item.torrent_gid),
                 ),
             )
             self._conn.commit()
@@ -261,3 +318,64 @@ class Database:
                     (key, json.dumps(value)),
                 )
             self._conn.commit()
+
+    def record_quota_bytes(self, host: str, num_bytes: int, ts: float | None = None) -> None:
+        """Record transferred bytes for rolling host-quota transparency."""
+        if not host or num_bytes <= 0:
+            return
+        now = time.time() if ts is None else float(ts)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO quota_events (host, bytes, ts) VALUES (?, ?, ?);",
+                (host, int(num_bytes), now),
+            )
+            # Prune events older than 48h to keep the table tiny
+            self._conn.execute("DELETE FROM quota_events WHERE ts < ?;", (now - 48 * 3600,))
+            self._conn.commit()
+
+    def get_rolling_quota_bytes(self, host: str, window_seconds: int) -> int:
+        cutoff = time.time() - max(1, int(window_seconds))
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(bytes), 0) AS total FROM quota_events WHERE host = ? AND ts >= ?;",
+                (host, cutoff),
+            ).fetchone()
+        return int(row["total"] if row else 0)
+
+    def set_host_cooldown(self, host: str, reset_at: float, reason: str = "", exact: bool = True) -> None:
+        if not host:
+            return
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO host_cooldowns (host, reset_at, reason, exact)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(host) DO UPDATE SET
+                    reset_at = excluded.reset_at,
+                    reason = excluded.reason,
+                    exact = excluded.exact;
+                """,
+                (host, float(reset_at), str(reason), 1 if exact else 0),
+            )
+            self._conn.commit()
+
+    def clear_host_cooldown(self, host: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM host_cooldowns WHERE host = ?;", (host,))
+            self._conn.commit()
+
+    def get_all_host_cooldowns(self) -> dict[str, dict[str, object]]:
+        now = time.time()
+        with self._lock:
+            # Clean up expired cooldowns automatically
+            self._conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?;", (now,))
+            self._conn.commit()
+            rows = self._conn.execute("SELECT host, reset_at, reason, exact FROM host_cooldowns;").fetchall()
+        return {
+            str(r["host"]): {
+                "reset_at": float(r["reset_at"]),
+                "reason": str(r["reason"] or ""),
+                "exact": bool(r["exact"]),
+            }
+            for r in rows
+        }

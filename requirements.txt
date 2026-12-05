@@ -5,3 +5,4 @@ deno
 httpx
 beautifulsoup4
 lxml
+cryptography

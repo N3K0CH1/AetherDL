@@ -1,4 +1,4 @@
-"""Multi-chunk HTTP/HTTPS, FTP/FTPS, Data-URI, and yt-dlp download engine."""
+"""Multi-chunk HTTP/HTTPS, MEGA AES-CTR, BitTorrent (aria2c), FTP/FTPS, Data-URI, and yt-dlp download engine."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from .link_analyzer import (
     _SilentYdlLogger,
     normalize_share_url,
 )
+from .mega_engine import MegaQuotaExceeded, parse_mega_time_left, resolve_mega_url, stream_mega_file
 from .models import AppSettings, DownloadItem
 from .net_utils import (
     USER_AGENT,
@@ -34,6 +35,8 @@ from .net_utils import (
     sanitize_filename,
 )
 from .platform_utils import detect_js_runtimes, find_7z, find_unrar, has_ffmpeg
+from .quotas import QuotaTracker, host_key_from_url
+from .torrent_engine import Aria2RpcManager, has_aria2c
 
 try:
     import yt_dlp
@@ -52,6 +55,16 @@ class _DownloadPaused(Exception):
 
 class _DownloadCancelled(Exception):
     """Internal control-flow signal when a user removes an active download."""
+
+
+class _QuotaCooldownError(Exception):
+    """Signals that a file host reported a quota/rate-limit cooldown."""
+
+    def __init__(self, wait_seconds: int, host_key: str, message: str, exact: bool = True) -> None:
+        super().__init__(message)
+        self.wait_seconds = max(60, int(wait_seconds))
+        self.host_key = host_key
+        self.exact = exact
 
 
 class TokenBucketLimiter:
@@ -242,6 +255,8 @@ class DownloadManager:
         self._cancel_flags: dict[str, threading.Event] = {}
 
         self._limiter = TokenBucketLimiter(settings.speed_limit_kbps)
+        self.quotas = QuotaTracker(db)
+        self.torrent_rpc = Aria2RpcManager()
         self._speed_history: list[float] = [0.0] * 60
         self._peak_speed_bps: float = 0.0
         self._stop_manager = threading.Event()
@@ -264,6 +279,10 @@ class DownloadManager:
         with self._lock:
             self.settings = settings
             self._limiter.set_limit_kbps(settings.speed_limit_kbps)
+        self.torrent_rpc.update_global_limits(
+            settings.speed_limit_kbps,
+            settings.torrent_upload_limit_kbps,
+        )
 
     def get_snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -278,17 +297,21 @@ class DownloadManager:
             if total_speed > self._peak_speed_bps:
                 self._peak_speed_bps = total_speed
             active_count = sum(
-                1 for item in ordered if item.status in ("downloading", "extracting")
+                1 for item in ordered if item.status in ("downloading", "extracting", "seeding")
             )
             queued_count = sum(1 for item in ordered if item.status == "queued")
-            return {
-                "downloads": [item.to_dict() for item in ordered],
-                "total_speed_bps": total_speed,
-                "peak_speed_bps": self._peak_speed_bps,
-                "active_count": active_count,
-                "queued_count": queued_count,
-                "speed_history": list(self._speed_history),
-            }
+            downloads_list = [item.to_dict() for item in ordered]
+            speed_hist = list(self._speed_history)
+            peak_speed = self._peak_speed_bps
+        return {
+            "downloads": downloads_list,
+            "total_speed_bps": total_speed,
+            "peak_speed_bps": peak_speed,
+            "active_count": active_count,
+            "queued_count": queued_count,
+            "speed_history": speed_hist,
+            "quotas": self.quotas.get_snapshot(),
+        }
 
     def _emit_update(self, force: bool = False) -> None:
         now = time.monotonic()
@@ -368,17 +391,44 @@ class DownloadManager:
         return digest
 
     def pause(self, download_id: str) -> None:
+        torrent_gid = ""
         with self._lock:
             item = self._items.get(download_id)
             if not item:
                 return
             if download_id in self._pause_flags:
                 self._pause_flags[download_id].set()
-            if item.status in ("queued", "downloading"):
+            if item.torrent_gid:
+                torrent_gid = item.torrent_gid
+            if item.status in ("queued", "downloading", "seeding"):
                 item.status = "paused"
                 item.speed_bps = 0.0
+                item.upload_bps = 0.0
                 item.eta_seconds = 0
                 self.db.upsert_download(item)
+        if torrent_gid:
+            self.torrent_rpc.pause(torrent_gid)
+        self._emit_update(force=True)
+
+    def stop_seeding(self, download_id: str) -> None:
+        """Finish a seeding BitTorrent download cleanly without deleting downloaded files."""
+        torrent_gid = ""
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item:
+                return
+            if download_id in self._cancel_flags:
+                self._cancel_flags[download_id].set()
+            torrent_gid = item.torrent_gid
+            item.torrent_gid = ""
+            item.status = "completed"
+            item.speed_bps = 0.0
+            item.upload_bps = 0.0
+            item.eta_seconds = 0
+            item.completed_at = item.completed_at or time.time()
+            self.db.upsert_download(item)
+        if torrent_gid:
+            self.torrent_rpc.remove(torrent_gid)
         self._emit_update(force=True)
 
     def resume(self, download_id: str) -> None:
@@ -389,7 +439,9 @@ class DownloadManager:
             if item.status in ("paused", "failed"):
                 item.status = "queued"
                 item.error = ""
+                item.quota_reset_at = 0.0
                 item.speed_bps = 0.0
+                item.upload_bps = 0.0
                 item.eta_seconds = 0
                 self.db.upsert_download(item)
         self._emit_update(force=True)
@@ -402,7 +454,9 @@ class DownloadManager:
             was_failed = item.status == "failed"
             item.status = "queued"
             item.error = ""
+            item.quota_reset_at = 0.0
             item.speed_bps = 0.0
+            item.upload_bps = 0.0
             item.eta_seconds = 0
             if was_failed and not item.chunks:
                 item.downloaded_bytes = 0
@@ -412,6 +466,7 @@ class DownloadManager:
     def remove(self, download_id: str, delete_file: bool = False) -> None:
         target_path: Path | None = None
         part_path: Path | None = None
+        torrent_gid = ""
         with self._lock:
             item = self._items.get(download_id)
             if not item:
@@ -420,11 +475,14 @@ class DownloadManager:
                 self._cancel_flags[download_id].set()
             if download_id in self._pause_flags:
                 self._pause_flags[download_id].set()
+            torrent_gid = item.torrent_gid
             target_path = Path(item.save_dir) / item.filename
             part_path = Path(f"{target_path}.aetherpart")
             del self._items[download_id]
             self.db.delete_download(download_id)
 
+        if torrent_gid:
+            self.torrent_rpc.remove(torrent_gid)
         if part_path and part_path.exists():
             try:
                 part_path.unlink()
@@ -432,7 +490,10 @@ class DownloadManager:
                 pass
         if delete_file and target_path and target_path.exists():
             try:
-                target_path.unlink()
+                if target_path.is_dir():
+                    shutil.rmtree(target_path, ignore_errors=True)
+                else:
+                    target_path.unlink()
             except OSError:
                 pass
         self._emit_update(force=True)
@@ -472,6 +533,7 @@ class DownloadManager:
             threads = list(self._active_threads.values())
         for t in threads:
             t.join(timeout=2.0)
+        self.torrent_rpc.shutdown()
 
     def _scheduler_loop(self) -> None:
         last_sample = time.monotonic()
@@ -483,6 +545,19 @@ class DownloadManager:
                     self._active_threads.pop(did, None)
                     self._pause_flags.pop(did, None)
                     self._cancel_flags.pop(did, None)
+
+                # Auto-resume quota-paused downloads once their cooldown timer expires
+                now_wall = time.time()
+                if self.settings.quota_auto_resume:
+                    for qitem in self._items.values():
+                        if qitem.status == "paused" and 0.0 < qitem.quota_reset_at <= now_wall:
+                            if qitem.host_key:
+                                self.quotas.clear_cooldown(qitem.host_key)
+                            qitem.status = "queued"
+                            qitem.quota_reset_at = 0.0
+                            qitem.error = ""
+                            self.db.upsert_download(qitem)
+                            started_any = True
 
                 active_count = len(self._active_threads)
                 slots = max(0, self.settings.max_concurrent - active_count)
@@ -498,6 +573,7 @@ class DownloadManager:
                         self._cancel_flags[item.id] = cancel_ev
                         item.status = "downloading"
                         item.error = ""
+                        item.quota_reset_at = 0.0
                         self.db.upsert_download(item)
                         worker = threading.Thread(
                             target=self._run_worker,
@@ -523,7 +599,7 @@ class DownloadManager:
                     if len(self._speed_history) > 60:
                         self._speed_history.pop(0)
                     has_active = any(
-                        i.status in ("downloading", "extracting")
+                        i.status in ("downloading", "extracting", "seeding")
                         for i in self._items.values()
                     )
                 else:
@@ -546,17 +622,24 @@ class DownloadManager:
             engine = item.engine
             raw_url = item.url
 
-        # Auto-detect protocol if legacy row had engine='http' on ftp/data URL
-        if raw_url.lower().startswith("data:"):
+        # Auto-detect protocol if legacy row had engine='http'
+        low_url = raw_url.lower()
+        if low_url.startswith("data:"):
             engine = "data"
-        elif raw_url.lower().startswith(("ftp://", "ftps://")):
+        elif low_url.startswith(("ftp://", "ftps://")):
             engine = "ftp"
+        elif low_url.startswith("magnet:"):
+            engine = "torrent"
 
         try:
             if engine == "data":
                 final_path = self._download_data_uri(download_id, pause_ev, cancel_ev)
             elif engine == "ftp":
                 final_path = self._download_ftp(download_id, pause_ev, cancel_ev)
+            elif engine == "mega":
+                final_path = self._download_mega(download_id, pause_ev, cancel_ev)
+            elif engine == "torrent":
+                final_path = self._download_torrent(download_id, pause_ev, cancel_ev)
             elif engine == "ytdlp" and yt_dlp is not None:
                 final_path = self._download_ytdlp(download_id, pause_ev, cancel_ev)
             else:
@@ -608,8 +691,30 @@ class DownloadManager:
                 if item and not cancel_ev.is_set():
                     item.status = "paused"
                     item.speed_bps = 0.0
+                    item.upload_bps = 0.0
                     item.eta_seconds = 0
                     self.db.upsert_download(item)
+            self._emit_update(force=True)
+
+        except _QuotaCooldownError as qexc:
+            reset_ts = self.quotas.set_cooldown(
+                qexc.host_key,
+                qexc.wait_seconds,
+                reason=str(qexc),
+                exact=qexc.exact,
+            )
+            with self._lock:
+                item = self._items.get(download_id)
+                if item and not cancel_ev.is_set():
+                    item.status = "paused"
+                    item.speed_bps = 0.0
+                    item.upload_bps = 0.0
+                    item.eta_seconds = 0
+                    item.quota_reset_at = reset_ts
+                    item.error = str(qexc)[:300]
+                    self.db.upsert_download(item)
+                    if self._on_notify and self.settings.notifications:
+                        self._on_notify("Host Quota Reached", f"{item.filename}: {item.error}")
             self._emit_update(force=True)
 
         except _DownloadCancelled:
@@ -657,6 +762,257 @@ class DownloadManager:
                 it.downloaded_bytes = len(raw)
                 self.db.upsert_download(it)
         return target_path
+
+    def _download_mega(
+        self,
+        download_id: str,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+    ) -> Path:
+        with self._lock:
+            item = self._items[download_id]
+            orig_url = item.url
+            resolved_url = item.resolved_url or ""
+            save_dir = Path(item.save_dir)
+            save_dir.mkdir(parents=True, exist_ok=True)
+            part_candidate = save_dir / f"{item.filename}.aetherpart"
+            if part_candidate.exists():
+                target_path = save_dir / item.filename
+            else:
+                target_path = _unique_target_path(save_dir, item.filename)
+                item.filename = target_path.name
+                self.db.upsert_download(item)
+            part_path = Path(f"{target_path}.aetherpart")
+            if not item.host_key:
+                item.host_key = "mega"
+
+        def should_stop() -> bool:
+            return pause_ev.is_set() or cancel_ev.is_set() or self._stop_manager.is_set()
+
+        # Resolve initial node metadata only if resolved_url is empty
+        if not resolved_url:
+            resolved_items = resolve_mega_url(orig_url)
+            if not resolved_items:
+                raise RuntimeError("Could not resolve MEGA download link")
+            chosen = next((x for x in resolved_items if x.filename == target_path.name), resolved_items[0])
+            if chosen.status == "error":
+                raise RuntimeError(chosen.error or "MEGA link error")
+            resolved_url = chosen.resolved_url
+            with self._lock:
+                it = self._items.get(download_id)
+                if it:
+                    it.resolved_url = resolved_url
+                    if chosen.size_bytes > 0 and it.total_bytes == 0:
+                        it.total_bytes = chosen.size_bytes
+                    it.supports_range = True
+                    self.db.upsert_download(it)
+
+        speed_window: list[tuple[float, int]] = []
+        last_persist = [time.monotonic()]
+        quota_buf = [0]
+        last_written = [part_path.stat().st_size if part_path.exists() else 0]
+
+        def on_chunk(written: int, total_bytes: int) -> None:
+            delta = max(0, written - last_written[0])
+            last_written[0] = written
+            if delta > 0:
+                quota_buf[0] += delta
+                if quota_buf[0] >= 524288:
+                    self.quotas.record_transfer("mega", quota_buf[0])
+                    quota_buf[0] = 0
+            now = time.monotonic()
+            speed_window.append((now, delta))
+            cutoff = now - 2.0
+            while speed_window and speed_window[0][0] < cutoff:
+                speed_window.pop(0)
+            bps = sum(b for _, b in speed_window) / 2.0
+            eta = int((total_bytes - written) / bps) if (total_bytes > written and bps > 1) else 0
+            with self._lock:
+                it = self._items.get(download_id)
+                if it:
+                    it.downloaded_bytes = written
+                    if total_bytes > 0:
+                        it.total_bytes = total_bytes
+                    it.speed_bps = bps
+                    it.eta_seconds = eta
+                    if now - last_persist[0] >= 1.5:
+                        last_persist[0] = now
+                        self.db.upsert_download(it)
+            self._emit_update()
+
+        try:
+            stream_mega_file(
+                orig_url,
+                resolved_url,
+                part_path,
+                consume_rate=self._limiter.consume,
+                should_stop=should_stop,
+                on_chunk=on_chunk,
+            )
+        except MegaQuotaExceeded as exc:
+            raise _QuotaCooldownError(exc.wait_seconds, "mega", str(exc), exact=True) from exc
+        finally:
+            if quota_buf[0] > 0:
+                self.quotas.record_transfer("mega", quota_buf[0])
+                quota_buf[0] = 0
+
+        if cancel_ev.is_set():
+            raise _DownloadCancelled()
+        if pause_ev.is_set():
+            raise _DownloadPaused()
+        if part_path.exists():
+            os.replace(part_path, target_path)
+        return target_path
+
+    def _download_torrent(
+        self,
+        download_id: str,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+    ) -> Path:
+        if not has_aria2c():
+            raise RuntimeError(
+                "BitTorrent requires aria2c. Install it on Linux (e.g. sudo pacman -S aria2, sudo dnf install aria2, or sudo apt install aria2)."
+            )
+
+        with self._lock:
+            item = self._items[download_id]
+            orig_url = item.url
+            resolved_url = item.resolved_url or item.url
+            save_dir = Path(item.save_dir)
+            save_dir.mkdir(parents=True, exist_ok=True)
+            gid = item.torrent_gid
+
+        self.torrent_rpc.ensure_running(
+            dl_limit_kbps=self.settings.speed_limit_kbps,
+            ul_limit_kbps=self.settings.torrent_upload_limit_kbps,
+            seed_ratio=self.settings.torrent_seed_ratio,
+        )
+
+        # Resume existing gid or enqueue magnet / torrent base64 into aria2c
+        if gid:
+            try:
+                st = self.torrent_rpc.tell_status(gid)
+                if st.get("status") in ("error", "removed"):
+                    gid = ""
+            except Exception:
+                gid = ""
+
+        if not gid:
+            if resolved_url.startswith("torrent_b64:"):
+                gid = self.torrent_rpc.add_torrent_b64(resolved_url[len("torrent_b64:"):], str(save_dir))
+            else:
+                magnet = orig_url if orig_url.lower().startswith("magnet:") else resolved_url
+                gid = self.torrent_rpc.add_magnet(magnet, str(save_dir))
+            with self._lock:
+                it = self._items.get(download_id)
+                if it:
+                    it.torrent_gid = gid
+                    self.db.upsert_download(it)
+
+        last_persist = time.monotonic()
+        final_name = ""
+        while not self._stop_manager.is_set():
+            if cancel_ev.is_set():
+                self.torrent_rpc.remove(gid)
+                raise _DownloadCancelled()
+            if pause_ev.is_set():
+                self.torrent_rpc.pause(gid)
+                raise _DownloadPaused()
+
+            try:
+                st = self.torrent_rpc.tell_status(gid)
+            except Exception as exc:
+                raise RuntimeError(f"aria2c RPC error: {exc}") from exc
+
+            a_status = str(st.get("status") or "")
+            if a_status == "error":
+                raise RuntimeError(str(st.get("errorMessage") or "BitTorrent download error"))
+            if a_status == "removed":
+                raise _DownloadCancelled()
+
+            # Once metadata arrives for a magnet link, aria2c may follow with a real content GID
+            followed_by = st.get("followedBy") or []
+            if a_status == "complete" and followed_by:
+                gid = str(followed_by[0])
+                with self._lock:
+                    it = self._items.get(download_id)
+                    if it:
+                        it.torrent_gid = gid
+                        self.db.upsert_download(it)
+                time.sleep(0.25)
+                continue
+
+            done = int(st.get("completedLength") or 0)
+            total = int(st.get("totalLength") or 0)
+            dl_bps = float(st.get("downloadSpeed") or 0)
+            ul_bps = float(st.get("uploadSpeed") or 0)
+            ul_bytes = int(st.get("uploadLength") or 0)
+            seeders = int(st.get("numSeeders") or 0)
+            peers = int(st.get("connections") or 0)
+            ratio = round(ul_bytes / total, 2) if total > 0 else 0.0
+            eta = int((total - done) / dl_bps) if (total > done and dl_bps > 1) else 0
+
+            bt_info = (st.get("bittorrent") or {}).get("info") or {}
+            bt_name = str(bt_info.get("name") or "")
+            if bt_name:
+                final_name = sanitize_filename(bt_name)
+            elif not final_name:
+                files = st.get("files") or []
+                if files and files[0].get("path"):
+                    final_name = sanitize_filename(Path(str(files[0]["path"])).name)
+
+            now = time.monotonic()
+            seeding_now = total > 0 and done >= total and a_status == "active"
+            with self._lock:
+                it = self._items.get(download_id)
+                if it:
+                    if final_name and it.filename.startswith("magnet_") or (final_name and not it.filename.endswith(".torrent") and bt_name):
+                        it.filename = final_name
+                    it.downloaded_bytes = done
+                    if total > 0:
+                        it.total_bytes = total
+                    it.speed_bps = 0.0 if seeding_now else dl_bps
+                    it.upload_bps = ul_bps
+                    it.seeders = seeders
+                    it.peers = peers
+                    it.share_ratio = ratio
+                    it.eta_seconds = 0 if seeding_now else eta
+                    it.status = "seeding" if seeding_now else "downloading"
+                    if now - last_persist >= 1.5:
+                        last_persist = now
+                        self.db.upsert_download(it)
+            self._emit_update()
+
+            if seeding_now and self.settings.torrent_seed_ratio <= 0.0:
+                self.torrent_rpc.remove(gid)
+                with self._lock:
+                    it = self._items.get(download_id)
+                    if it:
+                        it.torrent_gid = ""
+                        self.db.upsert_download(it)
+                break
+
+            if a_status == "complete":
+                with self._lock:
+                    it = self._items.get(download_id)
+                    if it:
+                        it.torrent_gid = ""
+                        self.db.upsert_download(it)
+                break
+
+            time.sleep(0.5)
+
+        if pause_ev.is_set():
+            self.torrent_rpc.pause(gid)
+            raise _DownloadPaused()
+        if cancel_ev.is_set():
+            self.torrent_rpc.remove(gid)
+            raise _DownloadCancelled()
+
+        with self._lock:
+            it = self._items[download_id]
+            return Path(it.save_dir) / (final_name or it.filename)
 
     def _download_ftp(
         self,
@@ -793,7 +1149,11 @@ class DownloadManager:
         # Refresh host-specific direct URL & headers when an unresolved/stale host URL is queued
         if not resuming and is_file_host(orig_url) and (url == orig_url or not extra_headers):
             try:
-                resolved_list = resolve_file_host(orig_url)
+                resolved_list = resolve_file_host(
+                    orig_url,
+                    debrid_provider=self.settings.debrid_provider,
+                    debrid_api_key=self.settings.debrid_api_key,
+                )
                 if resolved_list:
                     first = resolved_list[0]
                     if first.status == "error":
@@ -806,6 +1166,8 @@ class DownloadManager:
                             if it:
                                 it.resolved_url = url
                                 it.extra_headers = extra_headers
+                                if first.host_key:
+                                    it.host_key = first.host_key
                                 if first.size_bytes > 0 and it.total_bytes == 0:
                                     it.total_bytes = first.size_bytes
                                 if first.supports_range:
@@ -841,6 +1203,7 @@ class DownloadManager:
             part_path = Path(f"{target_path}.aetherpart")
             total_bytes = item.total_bytes
             supports_range = item.supports_range
+            host_key = item.host_key or host_key_from_url(orig_url) or host_key_from_url(url)
 
         use_multi_chunk = (
             supports_range
@@ -850,11 +1213,11 @@ class DownloadManager:
 
         if use_multi_chunk:
             self._run_multi_chunk_http(
-                download_id, url, extra_headers, part_path, total_bytes, desired_chunks, pause_ev, cancel_ev, should_stop
+                download_id, url, extra_headers, part_path, total_bytes, desired_chunks, pause_ev, cancel_ev, should_stop, host_key=host_key
             )
         else:
             self._run_single_stream_http(
-                download_id, url, extra_headers, part_path, supports_range, pause_ev, cancel_ev, should_stop
+                download_id, url, extra_headers, part_path, supports_range, pause_ev, cancel_ev, should_stop, host_key=host_key
             )
 
         if cancel_ev.is_set():
@@ -917,6 +1280,8 @@ class DownloadManager:
         pause_ev: threading.Event,
         cancel_ev: threading.Event,
         should_stop: Callable[[], bool],
+        *,
+        host_key: str = "",
     ) -> None:
         with self._lock:
             item = self._items[download_id]
@@ -932,6 +1297,7 @@ class DownloadManager:
                 item.chunks = chunks
                 self.db.upsert_download(item)
 
+        initial_done = sum(c["current"] - c["start"] for c in chunks)
         part_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR, 0o644)
         try:
@@ -961,6 +1327,16 @@ class DownloadManager:
                             timeout=httpx.Timeout(30.0, connect=10.0),
                         ) as client:
                             with client.stream("GET", url, headers=headers) as resp:
+                                if resp.status_code in (429, 509):
+                                    hdrs = dict(resp.headers)
+                                    wait_s = parse_mega_time_left(hdrs)
+                                    has_hdr = bool(hdrs.get("retry-after") or hdrs.get("x-mega-time-left"))
+                                    raise _QuotaCooldownError(
+                                        wait_s,
+                                        host_key or "http",
+                                        f"Host quota / rate limit reached (HTTP {resp.status_code})",
+                                        exact=has_hdr,
+                                    )
                                 if resp.status_code not in (200, 206):
                                     raise RuntimeError(f"HTTP {resp.status_code} on chunk {chunk_idx}")
                                 skip_bytes = pos if resp.status_code == 200 else 0
@@ -998,11 +1374,15 @@ class DownloadManager:
                                     if pos > end:
                                         break
                         return
+                    except _QuotaCooldownError:
+                        raise
                     except Exception as exc:
                         attempt += 1
                         if should_stop() or attempt > MAX_CHUNK_RETRIES:
                             raise exc
                         self._sleep_interruptible(float(attempt), should_stop)
+
+            last_recorded = [initial_done]
 
             def monitor_progress() -> None:
                 while not should_stop():
@@ -1015,6 +1395,9 @@ class DownloadManager:
                         bps = window_bytes / 2.0
                         total_done = sum(c["current"] - c["start"] for c in chunks)
                         snapshot_chunks = [dict(c) for c in chunks]
+                    if host_key and (total_done - last_recorded[0]) >= 524288:
+                        self.quotas.record_transfer(host_key, total_done - last_recorded[0])
+                        last_recorded[0] = total_done
                     remaining = max(0, total_bytes - total_done)
                     eta = int(remaining / bps) if bps > 1 else 0
                     with self._lock:
@@ -1045,11 +1428,14 @@ class DownloadManager:
                         pause_ev.set()
 
             monitor.join(timeout=1.0)
+            final_done = sum(c["current"] - c["start"] for c in chunks)
+            if host_key and final_done > last_recorded[0]:
+                self.quotas.record_transfer(host_key, final_done - last_recorded[0])
             with self._lock:
                 it = self._items.get(download_id)
                 if it:
                     it.chunks = [dict(c) for c in chunks]
-                    it.downloaded_bytes = sum(c["current"] - c["start"] for c in chunks)
+                    it.downloaded_bytes = final_done
                     self.db.upsert_download(it)
 
             if worker_errors and not cancel_ev.is_set():
@@ -1067,6 +1453,8 @@ class DownloadManager:
         pause_ev: threading.Event,
         cancel_ev: threading.Event,
         should_stop: Callable[[], bool],
+        *,
+        host_key: str = "",
     ) -> None:
         part_path.parent.mkdir(parents=True, exist_ok=True)
         attempt = 0
@@ -1079,6 +1467,7 @@ class DownloadManager:
 
             speed_window: list[tuple[float, int]] = []
             last_persist = time.monotonic()
+            quota_buf = [0]
 
             try:
                 with httpx.Client(
@@ -1086,6 +1475,16 @@ class DownloadManager:
                     timeout=httpx.Timeout(30.0, connect=10.0),
                 ) as client:
                     with client.stream("GET", url, headers=req_headers) as resp:
+                        if resp.status_code in (429, 509):
+                            hdrs = dict(resp.headers)
+                            wait_s = parse_mega_time_left(hdrs)
+                            has_hdr = bool(hdrs.get("retry-after") or hdrs.get("x-mega-time-left"))
+                            raise _QuotaCooldownError(
+                                wait_s,
+                                host_key or "http",
+                                f"Host quota / rate limit reached (HTTP {resp.status_code})",
+                                exact=has_hdr,
+                            )
                         if resp.status_code >= 400:
                             raise RuntimeError(f"HTTP {resp.status_code} while downloading")
                         append_mode = resp.status_code == 206 and existing > 0
@@ -1105,6 +1504,11 @@ class DownloadManager:
                                     break
                                 fp.write(data)
                                 written += len(data)
+                                if host_key:
+                                    quota_buf[0] += len(data)
+                                    if quota_buf[0] >= 524288:
+                                        self.quotas.record_transfer(host_key, quota_buf[0])
+                                        quota_buf[0] = 0
                                 now = time.monotonic()
                                 speed_window.append((now, len(data)))
                                 cutoff = now - 2.0
@@ -1125,11 +1529,17 @@ class DownloadManager:
                                             self.db.upsert_download(it)
                                 self._emit_update()
                 break
+            except _QuotaCooldownError:
+                raise
             except Exception as exc:
                 attempt += 1
                 if should_stop() or attempt > MAX_CHUNK_RETRIES:
                     raise exc
                 self._sleep_interruptible(float(attempt), should_stop)
+            finally:
+                if host_key and quota_buf[0] > 0:
+                    self.quotas.record_transfer(host_key, quota_buf[0])
+                    quota_buf[0] = 0
 
         with self._lock:
             it = self._items.get(download_id)

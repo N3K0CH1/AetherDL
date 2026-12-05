@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_VERSION="1.1.0"
+APP_VERSION="1.1.1"
 PKG_NAME="AetherDL-${APP_VERSION}-linux"
 DIST_DIR="$ROOT_DIR/dist"
 STAGE_ROOT="$(mktemp -d)"
@@ -168,7 +168,7 @@ if command -v 7z >/dev/null 2>&1 || command -v 7zz >/dev/null 2>&1 || command -v
 else
   echo "  [Optional] 7-Zip not found (.7z/.rar auto-extract limited)"
 fi
-for opt_bin in unrar unzip; do
+for opt_bin in unrar unzip aria2c; do
   if command -v "$opt_bin" >/dev/null 2>&1; then
     echo "  [OK] $opt_bin found"
   else
@@ -192,8 +192,9 @@ echo "==> Setting up Python virtual environment..."
 "$PYTHON_BIN" -m venv --system-site-packages "$APP_DIR/.venv"
 
 if [[ "$SKIP_PIP" -eq 0 ]]; then
-  echo "==> Installing Python packages (yt-dlp, yt-dlp-ejs, deno, httpx, beautifulsoup4, lxml)..."
+  echo "==> Installing Python packages (yt-dlp, yt-dlp-ejs, deno, cryptography, httpx, beautifulsoup4, lxml)..."
   PKGS=("yt-dlp" "yt-dlp-ejs" "deno")
+  "$APP_DIR/.venv/bin/python" -c "import cryptography" 2>/dev/null || PKGS+=("cryptography")
   "$APP_DIR/.venv/bin/python" -c "import httpx" 2>/dev/null || PKGS+=("httpx")
   "$APP_DIR/.venv/bin/python" -c "import bs4" 2>/dev/null || PKGS+=("beautifulsoup4")
   "$APP_DIR/.venv/bin/python" -c "import lxml" 2>/dev/null || PKGS+=("lxml")
@@ -251,7 +252,7 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
 
 echo ""
-echo "AetherDL Version 1.1.0 installed successfully!"
+echo "AetherDL Version 1.1.1 installed successfully!"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "  Note: add $BIN_DIR to your PATH to run 'aether-dl' from a terminal." ;;

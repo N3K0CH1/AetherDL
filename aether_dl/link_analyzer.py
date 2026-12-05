@@ -18,6 +18,8 @@ from bs4 import BeautifulSoup
 from .cookies import ydl_cookie_opts
 from .host_resolvers import resolve_file_host
 from .models import GrabbedItem
+from .quotas import host_key_from_url
+from .torrent_engine import analyze_torrent_source, has_aria2c
 from .net_utils import (
     ALL_DOWNLOAD_EXTS,
     ARCHIVE_EXTS,
@@ -53,7 +55,7 @@ _is_direct_extension = is_direct_extension
 
 # Note: keep ']' allowed inside URLs temporarily so [01-10] bracket patterns can be expanded!
 URL_REGEX = re.compile(
-    r"""(?:https?|hxxps?|ftps?|ftp)://[^\s"'<>]+|data:[a-zA-Z0-9.+/-]+(?:;base64)?,[A-Za-z0-9+/=%_-]+""",
+    r"""magnet:\?[^\s"'<>]+|(?:https?|hxxps?|ftps?|ftp)://[^\s"'<>]+|data:[a-zA-Z0-9.+/-]+(?:;base64)?,[A-Za-z0-9+/=%_-]+""",
     re.IGNORECASE,
 )
 B64_CANDIDATE_REGEX = re.compile(
@@ -197,7 +199,8 @@ def extract_urls(raw_text: str) -> list[str]:
         for expanded in expand_url_pattern(cleaned):
             if expanded in seen:
                 continue
-            if expanded.lower().startswith("data:"):
+            low_exp = expanded.lower()
+            if low_exp.startswith(("data:", "magnet:")):
                 seen.add(expanded)
                 urls.append(expanded)
                 continue
@@ -1027,17 +1030,27 @@ def analyze_url(
     default_quality: str = "best",
     cookies_browser: str = "none",
     cookies_file: str = "",
+    debrid_provider: str = "none",
+    debrid_api_key: str = "",
 ) -> list[GrabbedItem]:
-    """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, File Hosts, Media, Webpage) into GrabbedItems."""
-    if url.lower().startswith("data:"):
+    """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, Magnet/.torrent, File Hosts, Media, Webpage) into GrabbedItems."""
+    low = url.lower()
+    if low.startswith("data:"):
         return _analyze_data_uri(url)
+
+    if low.startswith("magnet:") or (low.endswith(".torrent") and Path(url).is_file()):
+        return analyze_torrent_source(url)
 
     parsed_orig = urlparse(url)
     if parsed_orig.scheme.lower() in ("ftp", "ftps"):
         return _analyze_ftp(url)
 
-    # 1. Dedicated file host resolvers (MediaFire, Google Drive, GoFile, Pixeldrain, SourceForge, GitHub Releases, etc.)
-    host_items = resolve_file_host(url)
+    # 1. Dedicated file host resolvers (MEGA, MediaFire, Google Drive, GoFile, Pixeldrain, Yandex, pCloud, Debrid, etc.)
+    host_items = resolve_file_host(
+        url,
+        debrid_provider=debrid_provider,
+        debrid_api_key=debrid_api_key,
+    )
     if host_items:
         return host_items
 
@@ -1094,6 +1107,7 @@ def analyze_url(
                     formats=[{"id": "best", "label": "Original File", "ext": Path(fname).suffix.lstrip(".")}],
                     selected_format="best",
                     supports_range=bool(probe["supports_range"]),
+                    host_key=host_key_from_url(probe["resolved_url"] or url),
                     status="ready",
                 )
             ]
@@ -1141,12 +1155,45 @@ def get_engine_status() -> list[dict[str, Any]]:
 
     engines: list[dict[str, Any]] = [
         {
-            "name": "Multi-Chunk HTTP/HTTPS + Host Resolvers",
+            "name": "Multi-Chunk HTTP/HTTPS + 30+ Host Resolvers",
             "available": True,
-            "version": f"httpx {httpx.__version__} (16 chunks + 15+ file hosts: MediaFire, GDrive, GoFile, Pixeldrain, Archive.org, Krakenfiles, GitHub)",
-            "role": "Segmented downloads, Range resume, FTP/FTPS, Base64 & file hosting sites",
+            "version": f"httpx {httpx.__version__} (MEGA, MediaFire, GDrive, GoFile, Pixeldrain, Yandex, pCloud, SwissTransfer, + Debrid)",
+            "role": "Segmented downloads, Range resume, FTP/FTPS, Base64 & dedicated host extractors",
         }
     ]
+
+    try:
+        import cryptography  # type: ignore[import-untyped]
+        crypto_ver = getattr(cryptography, "__version__", "installed")
+        crypto_ok = True
+    except ImportError:
+        crypto_ver = "Not installed (pip install cryptography)"
+        crypto_ok = False
+    engines.append(
+        {
+            "name": "MEGA Native AES-CTR Engine",
+            "available": crypto_ok,
+            "version": crypto_ver,
+            "role": "Streaming decryption & Range resume for mega.nz files and folders",
+        }
+    )
+
+    aria_ok = has_aria2c()
+    aria_ver = "Missing (install aria2)"
+    if aria_ok:
+        try:
+            aria_out = subprocess.check_output(["aria2c", "--version"], text=True, stderr=subprocess.STDOUT, timeout=2)
+            aria_ver = (aria_out.splitlines()[0] if aria_out else "installed").replace("aria2 version ", "")
+        except Exception:
+            aria_ver = "Installed"
+    engines.append(
+        {
+            "name": "BitTorrent Engine (aria2c)",
+            "available": aria_ok,
+            "version": aria_ver,
+            "role": "Magnet links & .torrent downloads with DHT, PEX & seed ratio control",
+        }
+    )
 
     if yt_dlp is not None:
         yt_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "installed")

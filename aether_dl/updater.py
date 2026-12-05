@@ -39,6 +39,10 @@ MANAGED_PACKAGES: list[dict[str, str]] = [
         "name": "lxml",
         "role": "High-Speed HTML/XML Parser",
     },
+    {
+        "name": "cryptography",
+        "role": "MEGA AES-CTR Streaming Decryption",
+    },
 ]
 
 MANAGED_PACKAGE_NAMES = {pkg["name"] for pkg in MANAGED_PACKAGES}

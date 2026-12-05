@@ -1,6 +1,6 @@
 # AetherDL
 
-**Version 1.1.0** • Developer: **N3K0CH1**
+**Version 1.1.1** • Developer: **N3K0CH1**
 
 A modern Linux desktop download manager inspired by JDownloader, featuring a **Liquid Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
 
@@ -10,9 +10,12 @@ A modern Linux desktop download manager inspired by JDownloader, featuring a **L
   - **Multi-Chunk HTTP/HTTPS Engine** (up to 16 parallel byte-range connections with pause/resume).
   - **`yt-dlp` + `ffmpeg` + `deno` Integration** for 1,000+ video/audio platforms, playlists, livestreams (live or finished, with optional DVR "From Start"), dynamic Container/Resolution/Codec/Bitrate selection, and MP3/FLAC extraction.
   - **Deep Webpage Link Scraper** (BeautifulSoup4) for release pages, directory listings, and embedded media.
-- **LinkGrabber Workflow**: Paste URLs, drop `.txt` lists anywhere, pass URLs via CLI (`aether-dl <url>`), or let the **Wayland-aware Clipboard Monitor** auto-capture copied links.
+  - **Native MEGA (`mega.nz` / `mega.co.nz`) Engine**: Client-side API resolution for files & folders with seekable AES-128-CTR decryption, `.aetherpart` Range resume, and HTTP `509` / `X-MEGA-Time-Left` quota awareness.
+  - **BitTorrent (`magnet:` & `.torrent`)**: Loopback-only `aria2c` JSON-RPC daemon with DHT/PEX, live seeders/peers & share ratio telemetry, upload speed limit, target seed ratio, and Stop Seeding controls.
+  - **Transparent Host Quotas & Reset Timers**: Rolling-window local device byte ledger in SQLite + exact server-reported cooldown countdowns (`MEGA`, `Pixeldrain`, `1Fichier`, `Google Drive`) with live footer indicator and optional Auto-Resume After Quota Reset.
+- **LinkGrabber Workflow**: Paste URLs or `magnet:` links, drop `.txt`/`.torrent` files anywhere, pass URLs via CLI (`aether-dl <url>`), or let the **Wayland-aware Clipboard Monitor** auto-capture copied links.
 - **Instant Download Mode**: Use **Download Now** (`Ctrl+Shift+Enter`) or enable **Auto-Start Direct Links** in Settings to skip staging for single direct files.
-- **File Hosting & Obfuscated Links**: Dedicated resolvers for MediaFire (files & folders), Google Drive (with virus-scan confirmation), GoFile, Pixeldrain, Archive.org, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin, Catbox/Litterbox/0x0.st, GitHub Releases & `/blob/`, GitLab/Codeberg, SourceForge, Buzzheavier, Bunkr/CyberDrop, HuggingFace, Dropbox, and OneDrive; FTP/FTPS, `data:` URIs, `hxxps://` and Base64-encoded URLs are understood.
+- **File Hosting, Debrid & Obfuscated Links**: 30+ hosters including **MEGA**, MediaFire (files & folders), Google Drive, GoFile, Pixeldrain, Archive.org, **Yandex Disk**, **pCloud**, **SwissTransfer**, **Modrinth**, **Qiwi.gg**, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin, Catbox/Litterbox/0x0.st/Uguu/Pomf/AnonDrop, GitHub/GitLab/Codeberg, SourceForge, Buzzheavier, Bunkr/CyberDrop, HuggingFace, Dropbox, OneDrive, Box, Mail.ru Cloud, VikingFile, Send.cm, DataNodes, and Nextcloud/OwnCloud shares — plus optional **Real-Debrid / AllDebrid / TorBox** multi-hoster unrestriction and one-click **Open in Browser** for CAPTCHA gates. FTP/FTPS, `data:` URIs, `hxxps://` and Base64-encoded URLs are understood.
 - **Batch Patterns** (`Ctrl+B`, Tools menu): expand `file[01-10].zip` into many links.
 - **Organisation**: category filters (Video, Audio, Archives, Software, Documents), collapsible LinkGrabber packages, right-click context menus, move-to-top / force-start.
 - **Integrity & Access**: SHA-256 verifier in the Transfer Inspector; browser cookies (native/Flatpak/Snap + custom `cookies.txt`) with integrated Deno EJS solver.
@@ -22,12 +25,12 @@ A modern Linux desktop download manager inspired by JDownloader, featuring a **L
 
 ## Installing on Any Linux Distro (Shareable Release)
 
-Share either `dist/AetherDL-1.1.0-linux-installer.run` or `dist/AetherDL-1.1.0-linux.tar.gz`:
+Share either `dist/AetherDL-1.1.1-linux-installer.run` or `dist/AetherDL-1.1.1-linux.tar.gz`:
 
 ### Option A — Single-File Installer (Recommended)
 ```bash
-chmod +x AetherDL-1.1.0-linux-installer.run
-./AetherDL-1.1.0-linux-installer.run
+chmod +x AetherDL-1.1.1-linux-installer.run
+./AetherDL-1.1.1-linux-installer.run
 ```
 - Installs cleanly under `~/.local/share/aether-dl/app` without `sudo`.
 - Checks GTK4 + WebKitGTK 6.0 bindings (and prints the exact install command for your distro — Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS — if something is missing).
@@ -36,8 +39,8 @@ chmod +x AetherDL-1.1.0-linux-installer.run
 
 ### Option B — Portable Archive
 ```bash
-tar -xzf AetherDL-1.1.0-linux.tar.gz
-cd AetherDL-1.1.0-linux
+tar -xzf AetherDL-1.1.1-linux.tar.gz
+cd AetherDL-1.1.1-linux
 ./install.sh
 ```
 
@@ -52,7 +55,7 @@ Built on plain GTK4 + WebKitGTK 6.0, so it runs on **GNOME**, **KDE Plasma**, an
 
 ### Requirements & tested distros
 
-Python 3.9+, PyGObject, GTK 4 and WebKitGTK 6.0 (from your distro). Optional: `ffmpeg` (HD merging, MP3/FLAC), 7-Zip / `unrar` (.7z/.rar), libnotify. Without ffmpeg the app falls back to single-file formats. Install and launch were verified in clean containers on **Ubuntu 24.04, Debian 12 (older GTK 4.8), Fedora and Arch**; file dialogs, notifications, folder opening, Downloads path and archive tools adapt to what the system provides (XDG paths, Flatpak/Snap browsers for cookies, `7z`/`7zz`/`7za`).
+Python 3.9+, PyGObject, GTK 4 and WebKitGTK 6.0 (from your distro). Optional: `ffmpeg` (HD merging, MP3/FLAC), `aria2` (`aria2c` for BitTorrent / `magnet:` & `.torrent`), 7-Zip / `unrar` (.7z/.rar), libnotify. Without `ffmpeg` the app falls back to single-file formats; without `aria2c` other download engines still run normally. Install and launch were verified in clean containers on **Ubuntu 24.04, Debian 12 (older GTK 4.8), Fedora and Arch**; file dialogs, notifications, folder opening, Downloads path and archive tools adapt to what the system provides (XDG paths, Flatpak/Snap browsers for cookies, `7z`/`7zz`/`7za`).
 
 ## Running from Source
 

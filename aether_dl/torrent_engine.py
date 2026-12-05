@@ -1,0 +1,351 @@
+"""BitTorrent metadata parser and loopback aria2c JSON-RPC manager."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+import httpx
+
+from .models import GrabbedItem
+from .net_utils import infer_category, sanitize_filename
+
+
+def has_aria2c() -> bool:
+    return shutil.which("aria2c") is not None
+
+
+# ---------------- Pure-Python Bencode Parser ----------------
+
+def _bdecode_next(buf: bytes, idx: int) -> tuple[Any, int]:
+    if idx >= len(buf):
+        raise ValueError("Unexpected end of bencoded data")
+    ch = buf[idx : idx + 1]
+    if ch == b"i":
+        end = buf.index(b"e", idx + 1)
+        return int(buf[idx + 1 : end]), end + 1
+    if ch == b"l":
+        idx += 1
+        out: list[Any] = []
+        while buf[idx : idx + 1] != b"e":
+            val, idx = _bdecode_next(buf, idx)
+            out.append(val)
+        return out, idx + 1
+    if ch == b"d":
+        idx += 1
+        out_d: dict[bytes, Any] = {}
+        while buf[idx : idx + 1] != b"e":
+            k, idx = _bdecode_next(buf, idx)
+            v, idx = _bdecode_next(buf, idx)
+            out_d[bytes(k)] = v
+        return out_d, idx + 1
+    if ch.isdigit():
+        colon = buf.index(b":", idx)
+        length = int(buf[idx:colon])
+        start = colon + 1
+        return buf[start : start + length], start + length
+    raise ValueError(f"Invalid bencode token at {idx}: {ch!r}")
+
+
+def bdecode(buf: bytes) -> Any:
+    val, _ = _bdecode_next(buf, 0)
+    return val
+
+
+def _bencode_raw(val: Any) -> bytes:
+    if isinstance(val, int):
+        return f"i{val}e".encode("ascii")
+    if isinstance(val, bytes):
+        return f"{len(val)}:".encode("ascii") + val
+    if isinstance(val, str):
+        b = val.encode("utf-8")
+        return f"{len(b)}:".encode("ascii") + b
+    if isinstance(val, list):
+        return b"l" + b"".join(_bencode_raw(x) for x in val) + b"e"
+    if isinstance(val, dict):
+        items = sorted(
+            ((k if isinstance(k, bytes) else str(k).encode("utf-8")), v)
+            for k, v in val.items()
+        )
+        return b"d" + b"".join(_bencode_raw(k) + _bencode_raw(v) for k, v in items) + b"e"
+    raise TypeError(f"Unsupported bencode type: {type(val)}")
+
+
+def parse_torrent_bytes(raw: bytes) -> dict[str, Any]:
+    """Parse a .torrent file into name, info_hash, total_size, and file entries."""
+    root = bdecode(raw)
+    if not isinstance(root, dict) or b"info" not in root:
+        raise ValueError("Invalid .torrent file (missing info dictionary)")
+    info = root[b"info"]
+    info_hash = hashlib.sha1(_bencode_raw(info)).hexdigest()
+    name = sanitize_filename(
+        (info.get(b"name") or b"torrent").decode("utf-8", errors="replace"),
+        "torrent",
+    )
+    files_out: list[dict[str, Any]] = []
+    if b"files" in info and isinstance(info[b"files"], list):
+        total_size = 0
+        for f in info[b"files"]:
+            sz = int(f.get(b"length") or 0)
+            parts = [p.decode("utf-8", errors="replace") for p in (f.get(b"path") or [])]
+            files_out.append({"path": "/".join(parts) or name, "size": sz})
+            total_size += sz
+    else:
+        total_size = int(info.get(b"length") or 0)
+        files_out.append({"path": name, "size": total_size})
+    return {
+        "name": name,
+        "info_hash": info_hash,
+        "total_size": total_size,
+        "files": files_out,
+    }
+
+
+def parse_magnet_url(url: str) -> dict[str, Any]:
+    """Extract display name, infohash, and optional byte size from a magnet:? URI."""
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    dn_raw = (qs.get("dn") or [""])[0]
+    dn = sanitize_filename(unquote(dn_raw), "") if dn_raw else ""
+    xt_list = qs.get("xt") or []
+    info_hash = ""
+    for xt in xt_list:
+        if "urn:btih:" in xt.lower():
+            info_hash = xt.split(":")[-1].strip()
+            break
+    xl_raw = (qs.get("xl") or ["0"])[0]
+    size = int(xl_raw) if xl_raw.isdigit() else 0
+    return {
+        "name": dn or (f"torrent-{info_hash[:10]}" if info_hash else "Magnet Download"),
+        "info_hash": info_hash,
+        "size": size,
+    }
+
+
+def analyze_torrent_source(url_or_path: str, raw_bytes: bytes | None = None) -> list[GrabbedItem]:
+    """Create a staged GrabbedItem for a magnet:? URI or local .torrent file."""
+    missing_err = (
+        "BitTorrent requires aria2c. Install it: sudo dnf install aria2 / "
+        "sudo apt install aria2 / sudo pacman -S aria2"
+    )
+    is_magnet = url_or_path.lower().startswith("magnet:")
+    if is_magnet:
+        meta = parse_magnet_url(url_or_path)
+        fname = meta["name"]
+        sz = meta["size"]
+        resolved = url_or_path
+        cat = infer_category(fname) if "." in fname else "archive"
+    else:
+        if raw_bytes is None:
+            raw_bytes = Path(url_or_path).read_bytes()
+        meta = parse_torrent_bytes(raw_bytes)
+        fname = meta["name"]
+        sz = meta["total_size"]
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        resolved = f"torrent-b64://{b64}"
+        cat = infer_category(fname) if len(meta["files"]) == 1 else "archive"
+
+    if not has_aria2c():
+        return [
+            GrabbedItem(
+                url=url_or_path,
+                resolved_url=resolved,
+                filename=fname,
+                package_name="BitTorrent",
+                size_bytes=sz,
+                engine="torrent",
+                category=cat,
+                selected=False,
+                status="error",
+                error=missing_err,
+            )
+        ]
+
+    return [
+        GrabbedItem(
+            url=url_or_path,
+            resolved_url=resolved,
+            filename=fname,
+            package_name="BitTorrent",
+            size_bytes=sz,
+            engine="torrent",
+            category=cat,
+            formats=[{"id": "best", "label": "BitTorrent P2P", "ext": "torrent"}],
+            selected_format="best",
+            supports_range=True,
+            status="ready",
+        )
+    ]
+
+
+# ---------------- Loopback aria2c JSON-RPC Daemon ----------------
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class Aria2RpcManager:
+    """Manages an isolated, loopback-only aria2c daemon for BitTorrent transfers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._port = 0
+        self._secret = secrets.token_hex(16)
+        self._rpc_url = ""
+
+    def ensure_running(self, dl_limit_kbps: int = 0, ul_limit_kbps: int = 0, seed_ratio: float = 0.0) -> None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return
+            aria2_bin = shutil.which("aria2c")
+            if not aria2_bin:
+                raise RuntimeError(
+                    "aria2c is not installed. Install aria2 with your package manager to download torrents."
+                )
+            self._port = _free_port()
+            self._rpc_url = f"http://127.0.0.1:{self._port}/jsonrpc"
+            ul_str = f"{int(ul_limit_kbps)}K" if ul_limit_kbps > 0 else "0"
+            dl_str = f"{int(dl_limit_kbps)}K" if dl_limit_kbps > 0 else "0"
+            ratio_str = f"{max(0.0, seed_ratio):.2f}" if seed_ratio >= 0 else "0.0"
+
+            cmd = [
+                aria2_bin,
+                "--enable-rpc=true",
+                f"--rpc-listen-port={self._port}",
+                "--rpc-listen-all=false",
+                f"--rpc-secret={self._secret}",
+                "--quiet=true",
+                "--enable-dht=true",
+                "--bt-enable-lpd=true",
+                "--enable-peer-exchange=true",
+                "--follow-torrent=true",
+                "--continue=true",
+                f"--max-overall-download-limit={dl_str}",
+                f"--max-overall-upload-limit={ul_str}",
+                f"--seed-ratio={ratio_str}",
+                "--bt-stop-timeout=0",
+            ]
+            if seed_ratio < 0:
+                cmd.append("--seed-time=999999")
+            elif seed_ratio == 0.0:
+                cmd.append("--seed-time=0")
+
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+            # Wait briefly for RPC endpoint to listen
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    raise RuntimeError("aria2c RPC daemon exited unexpectedly")
+                try:
+                    self._call("aria2.getVersion")
+                    return
+                except Exception:
+                    time.sleep(0.08)
+            raise RuntimeError("Timed out waiting for aria2c RPC daemon")
+
+    def _call(self, method: str, params: list[Any] | None = None) -> Any:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": "aether",
+            "method": method,
+            "params": [f"token:{self._secret}", *(params or [])],
+        }
+        with httpx.Client(timeout=6.0) as client:
+            r = client.post(self._rpc_url, json=payload)
+            r.raise_for_status()
+            data = r.json()
+        if "error" in data:
+            raise RuntimeError(str(data["error"].get("message") or data["error"]))
+        return data.get("result")
+
+    def add_magnet(self, magnet_url: str, save_dir: str) -> str:
+        return str(self._call("aria2.addUri", [[magnet_url], {"dir": save_dir}]))
+
+    def add_torrent_b64(self, torrent_b64: str, save_dir: str) -> str:
+        return str(self._call("aria2.addTorrent", [torrent_b64, [], {"dir": save_dir}]))
+
+    def tell_status(self, gid: str) -> dict[str, Any]:
+        keys = [
+            "gid",
+            "status",
+            "totalLength",
+            "completedLength",
+            "uploadLength",
+            "downloadSpeed",
+            "uploadSpeed",
+            "connections",
+            "numSeeders",
+            "errorMessage",
+            "followedBy",
+            "bittorrent",
+            "files",
+        ]
+        return dict(self._call("aria2.tellStatus", [gid, keys]))
+
+    def pause(self, gid: str) -> None:
+        try:
+            self._call("aria2.forcePause", [gid])
+        except Exception:
+            pass
+
+    def remove(self, gid: str) -> None:
+        try:
+            self._call("aria2.forceRemove", [gid])
+        except Exception:
+            pass
+        try:
+            self._call("aria2.removeDownloadResult", [gid])
+        except Exception:
+            pass
+
+    def update_global_limits(self, dl_limit_kbps: int, ul_limit_kbps: int) -> None:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return
+        dl_str = f"{int(dl_limit_kbps)}K" if dl_limit_kbps > 0 else "0"
+        ul_str = f"{int(ul_limit_kbps)}K" if ul_limit_kbps > 0 else "0"
+        try:
+            self._call(
+                "aria2.changeGlobalOption",
+                [{"max-overall-download-limit": dl_str, "max-overall-upload-limit": ul_str}],
+            )
+        except Exception:
+            pass
+
+    def shutdown(self) -> None:
+        with self._lock:
+            proc = self._proc
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None and self._rpc_url:
+                    self._call("aria2.forceShutdown")
+                    proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            self._proc = None

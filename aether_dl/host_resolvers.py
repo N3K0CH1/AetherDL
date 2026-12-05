@@ -1,8 +1,9 @@
-"""Dedicated file-hosting resolvers for MediaFire, Google Drive, GoFile, Pixeldrain, Archive.org, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin/Catbox/0x0.st, GitHub/GitLab/Codeberg, SourceForge, Buzzheavier, Bunkr/CyberDrop, Dropbox, HuggingFace, OneDrive, and honest Mega.nz detection."""
+"""Dedicated file-hosting resolvers for MEGA, MediaFire, Google Drive, GoFile, Pixeldrain, Archive.org, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin/Catbox/0x0.st/AnonDrop/Uguu, GitHub/GitLab/Codeberg, SourceForge, Buzzheavier, Bunkr/CyberDrop, Dropbox, HuggingFace, OneDrive, Yandex Disk, pCloud, SwissTransfer, Modrinth, Qiwi.gg, VikingFile, Send.cm, Box, Mail.ru Cloud, DataNodes, Nextcloud/OwnCloud, and Debrid multi-hoster unrestriction."""
 
 from __future__ import annotations
 
 import base64
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,8 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse, urlunpar
 import httpx
 from bs4 import BeautifulSoup
 
+from .debrid import DEBRID_ONLY_DOMAINS, is_debrid_only_host, unrestrict_link
+from .mega_engine import resolve_mega_url
 from .models import GrabbedItem
 from .net_utils import (
     USER_AGENT,
@@ -21,6 +24,7 @@ from .net_utils import (
     probe_http,
     sanitize_filename,
 )
+from .quotas import host_key_from_url
 
 FILE_HOST_DOMAINS = (
     "mediafire.com",
@@ -59,13 +63,39 @@ FILE_HOST_DOMAINS = (
     "1drv.ms",
     "mega.nz",
     "mega.co.nz",
+    "disk.yandex.com",
+    "disk.yandex.ru",
+    "yadi.sk",
+    "pcloud.link",
+    "pcloud.com",
+    "swisstransfer.com",
+    "modrinth.com",
+    "qiwi.gg",
+    "vikingfile.com",
+    "send.cm",
+    "send.now",
+    "anondrop.net",
+    "uguu.se",
+    "pomf2.lain.la",
+    "qu.ax",
+    "bashupload.com",
+    "temp.sh",
+    "box.com",
+    "cloud.mail.ru",
+    "datanodes.to",
+    *DEBRID_ONLY_DOMAINS,
 )
 
 
 def is_file_host(url: str) -> bool:
-    """Return True when the URL belongs to a known dedicated file host."""
-    host = (urlparse(url).hostname or "").lower()
-    return any(host == dom or host.endswith(f".{dom}") for dom in FILE_HOST_DOMAINS)
+    """Return True when the URL belongs to a known dedicated file host or Nextcloud/OwnCloud share."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if any(host == dom or host.endswith(f".{dom}") for dom in FILE_HOST_DOMAINS):
+        return True
+    if re.search(r"/(?:index\.php/)?s/[A-Za-z0-9]{8,}", parsed.path):
+        return True
+    return False
 
 
 def _make_direct_item(
@@ -78,6 +108,7 @@ def _make_direct_item(
     supports_range: bool = False,
     content_type: str = "",
     extra_headers: dict[str, str] | None = None,
+    host_key: str = "",
 ) -> GrabbedItem:
     ext = Path(filename).suffix.lstrip(".")
     return GrabbedItem(
@@ -92,11 +123,37 @@ def _make_direct_item(
         selected_format="best",
         supports_range=supports_range,
         extra_headers=dict(extra_headers or {}),
+        host_key=host_key or host_key_from_url(url),
         status="ready",
     )
 
 
-def _make_error_item(url: str, package_name: str, message: str) -> GrabbedItem:
+def _make_error_item(
+    url: str,
+    package_name: str,
+    message: str,
+    *,
+    can_open_browser: bool | None = None,
+) -> GrabbedItem:
+    if can_open_browser is None:
+        lower = message.lower()
+        can_open_browser = any(
+            kw in lower
+            for kw in (
+                "captcha",
+                "turnstile",
+                "cloudflare",
+                "challenge",
+                "cooldown",
+                "browser",
+                "wait",
+                "anti-bot",
+                "premium",
+                "debrid",
+                "403",
+                "gated",
+            )
+        )
     return GrabbedItem(
         url=url,
         resolved_url=url,
@@ -105,6 +162,8 @@ def _make_error_item(url: str, package_name: str, message: str) -> GrabbedItem:
         engine="http",
         category="other",
         selected=False,
+        host_key=host_key_from_url(url),
+        can_open_browser=bool(can_open_browser),
         status="error",
         error=message,
     )
@@ -954,74 +1013,523 @@ def _resolve_bunkr_cyberdrop(url: str, host_label: str) -> list[GrabbedItem]:
     return []
 
 
-def resolve_file_host(url: str) -> list[GrabbedItem] | None:
+# ---------------- Yandex Disk, pCloud, SwissTransfer, Modrinth ----------------
+
+def parse_yandex_disk_resource(data: dict[str, Any], dl_href: str, url: str) -> list[GrabbedItem]:
+    """Parse Yandex Disk public resource metadata + download href into GrabbedItem(s)."""
+    rtype = str(data.get("type") or "")
+    if rtype == "file" and dl_href:
+        fname = sanitize_filename(str(data.get("name") or filename_from_url(dl_href) or "yandex_file"))
+        return [
+            _make_direct_item(
+                url=url,
+                resolved_url=dl_href,
+                filename=fname,
+                package_name="Yandex Disk",
+                size_bytes=int(data.get("size") or 0),
+                supports_range=True,
+                content_type=str(data.get("mime_type") or ""),
+            )
+        ]
+    embedded = (data.get("_embedded") or {}).get("items") or []
+    pkg = sanitize_filename(str(data.get("name") or "Yandex Disk Folder"))
+    items: list[GrabbedItem] = []
+    for entry in embedded:
+        if entry.get("type") != "file":
+            continue
+        f_url = str(entry.get("file") or "")
+        if not f_url:
+            continue
+        fname = sanitize_filename(str(entry.get("name") or "file"))
+        items.append(
+            _make_direct_item(
+                url=f_url,
+                resolved_url=f_url,
+                filename=fname,
+                package_name=pkg,
+                size_bytes=int(entry.get("size") or 0),
+                supports_range=True,
+                content_type=str(entry.get("mime_type") or ""),
+            )
+        )
+    if items:
+        return items
+    if dl_href:
+        fname = sanitize_filename(str(data.get("name") or "yandex_archive.zip"))
+        return [
+            _make_direct_item(
+                url=url,
+                resolved_url=dl_href,
+                filename=fname,
+                package_name="Yandex Disk",
+                size_bytes=int(data.get("size") or 0),
+                supports_range=True,
+            )
+        ]
+    return []
+
+
+def _resolve_yandex_disk(url: str) -> list[GrabbedItem]:
+    api = "https://cloud-api.yandex.net/v1/disk/public/resources"
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+            meta_r = client.get(api, params={"public_key": url, "limit": 100})
+            if meta_r.status_code != 200:
+                return [_make_error_item(url, "Yandex Disk", f"Yandex Disk returned HTTP {meta_r.status_code}")]
+            data = meta_r.json()
+            dl_r = client.get(f"{api}/download", params={"public_key": url})
+            dl_href = str(dl_r.json().get("href") or "") if dl_r.status_code == 200 else ""
+            items = parse_yandex_disk_resource(data, dl_href, url)
+            if items:
+                return items
+    except Exception as exc:
+        return [_make_error_item(url, "Yandex Disk", f"Yandex Disk error: {exc}")]
+    return [_make_error_item(url, "Yandex Disk", "Could not locate downloadable Yandex Disk file")]
+
+
+def parse_pcloud_json(payload: dict[str, Any], url: str, fallback_name: str = "") -> list[GrabbedItem]:
+    """Parse pCloud getpublinkdownload JSON response into a direct GrabbedItem."""
+    if payload.get("result") != 0:
+        err = str(payload.get("error") or f"pCloud API error {payload.get('result')}")
+        return [_make_error_item(url, "pCloud", err)]
+    hosts = payload.get("hosts") or []
+    path = str(payload.get("path") or "")
+    if not hosts or not path:
+        return []
+    direct = f"https://{hosts[0]}{path}"
+    fname = sanitize_filename(fallback_name or filename_from_url(path) or "pcloud_download")
+    return [
+        _make_direct_item(
+            url=url,
+            resolved_url=direct,
+            filename=fname,
+            package_name="pCloud",
+            supports_range=True,
+        )
+    ]
+
+
+def _resolve_pcloud(url: str) -> list[GrabbedItem]:
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    code = (qs.get("code") or [""])[0]
+    if not code:
+        m = re.search(r"/publink/show\?code=([^&]+)", url)
+        if m:
+            code = m.group(1)
+    if not code and parsed.path.strip("/"):
+        code = parsed.path.strip("/").split("/")[-1]
+    api_host = "eapi.pcloud.com" if parsed.hostname and parsed.hostname.startswith("e.") else "api.pcloud.com"
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+            fallback_name = ""
+            page_r = client.get(url)
+            if page_r.status_code == 200:
+                m_code = re.search(r'"code"\s*:\s*"([A-Za-z0-9]+)"', page_r.text)
+                if m_code:
+                    code = m_code.group(1)
+                m_name = re.search(r'"name"\s*:\s*"([^"]+)"', page_r.text)
+                if m_name:
+                    fallback_name = m_name.group(1)
+            if not code:
+                return [_make_error_item(url, "pCloud", "Could not find pCloud share code")]
+            api_r = client.get(f"https://{api_host}/getpublinkdownload", params={"code": code})
+            items = parse_pcloud_json(api_r.json(), url, fallback_name=fallback_name)
+            if items and items[0].status == "ready":
+                try:
+                    info = probe_http(items[0].resolved_url)
+                    items[0].size_bytes = int(info["content_length"] or items[0].size_bytes)
+                    items[0].supports_range = bool(info["supports_range"])
+                    if info["filename"]:
+                        items[0].filename = info["filename"]
+                except Exception:
+                    pass
+                return items
+            return items or [_make_error_item(url, "pCloud", "pCloud returned no files")]
+    except Exception as exc:
+        return [_make_error_item(url, "pCloud", f"pCloud error: {exc}")]
+
+
+def parse_swisstransfer_json(payload: dict[str, Any], link_uuid: str, url: str) -> list[GrabbedItem]:
+    """Parse SwissTransfer /api/links/{uuid} metadata payload."""
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    container = data.get("container") or {}
+    download_host = str(data.get("downloadHost") or "download.swisstransfer.com")
+    files = container.get("files") or []
+    pkg = sanitize_filename(str(container.get("message") or f"SwissTransfer ({link_uuid[:8]})"))
+    items: list[GrabbedItem] = []
+    for f in files:
+        fid = str(f.get("UUID") or f.get("uuid") or "")
+        fname = sanitize_filename(str(f.get("fileName") or "file"))
+        if not fid:
+            continue
+        dl_url = f"https://{download_host}/api/download/{link_uuid}/{fid}"
+        items.append(
+            _make_direct_item(
+                url=dl_url,
+                resolved_url=dl_url,
+                filename=fname,
+                package_name=pkg,
+                size_bytes=int(f.get("fileSizeInBytes") or f.get("size") or 0),
+                supports_range=True,
+                content_type=str(f.get("mimeType") or ""),
+            )
+        )
+    return items
+
+
+def _resolve_swisstransfer(url: str) -> list[GrabbedItem]:
+    m = re.search(r"/d/([0-9a-fA-F-]+)", urlparse(url).path)
+    if not m:
+        return [_make_error_item(url, "SwissTransfer", "Could not extract SwissTransfer transfer UUID")]
+    uuid = m.group(1)
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}) as client:
+            r = client.get(f"https://www.swisstransfer.com/api/links/{uuid}")
+            if r.status_code != 200:
+                return [_make_error_item(url, "SwissTransfer", f"SwissTransfer API HTTP {r.status_code}")]
+            items = parse_swisstransfer_json(r.json(), uuid, url)
+            if items:
+                return items
+    except Exception as exc:
+        return [_make_error_item(url, "SwissTransfer", f"SwissTransfer error: {exc}")]
+    return [_make_error_item(url, "SwissTransfer", "No downloadable files found in SwissTransfer link")]
+
+
+def parse_modrinth_versions(versions: list[dict[str, Any]], project_slug: str, url: str) -> list[GrabbedItem]:
+    """Extract the primary release file from Modrinth /v2/project/{slug}/version payload."""
+    if not versions:
+        return []
+    ver = versions[0]
+    files = ver.get("files") or []
+    primary = next((f for f in files if f.get("primary")), files[0] if files else None)
+    if not primary or not primary.get("url"):
+        return []
+    fname = sanitize_filename(str(primary.get("filename") or filename_from_url(primary["url"])))
+    return [
+        _make_direct_item(
+            url=url,
+            resolved_url=str(primary["url"]),
+            filename=fname,
+            package_name=f"Modrinth ({project_slug})",
+            size_bytes=int(primary.get("size") or 0),
+            supports_range=True,
+        )
+    ]
+
+
+def _resolve_modrinth(url: str) -> list[GrabbedItem]:
+    parsed = urlparse(url)
+    if parsed.hostname and parsed.hostname.startswith("cdn."):
+        return _resolve_generic_direct(url, "Modrinth")
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) < 2:
+        return []
+    slug = parts[1]
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+            r = client.get(f"https://api.modrinth.com/v2/project/{quote(slug)}/version")
+            if r.status_code == 200:
+                items = parse_modrinth_versions(r.json(), slug, url)
+                if items:
+                    return items
+    except Exception as exc:
+        return [_make_error_item(url, "Modrinth", f"Modrinth error: {exc}")]
+    return []
+
+
+# ---------------- Qiwi.gg, VikingFile, Send.cm, AnonDrop, Box, Mail.ru, DataNodes, Nextcloud ----------------
+
+def parse_qiwigg_html(html_text: str, page_url: str) -> tuple[str | None, str]:
+    """Extract direct CDN download URL and filename from a Qiwi.gg HTML page."""
+    soup = BeautifulSoup(html_text, "lxml")
+    title_el = soup.select_one("h1, .page_TextHeading__file, title")
+    fname = sanitize_filename(title_el.get_text(strip=True)) if title_el else ""
+    for sel in ("a#DownloadButton", "a[href*='spyderrock.com']", "a[href*='qiwi.lol']", "a[download]"):
+        el = soup.select_one(sel)
+        if el and el.get("href"):
+            return urljoin(page_url, str(el["href"]).strip()), fname
+    m = re.search(r"""https?://(?:spyderrock\.com|qiwi\.lol)/[^\s"'<>]+""", html_text)
+    return (m.group(0), fname) if m else (None, fname)
+
+
+def _resolve_qiwigg(url: str) -> list[GrabbedItem]:
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+            r = client.get(url)
+            gate = detect_captcha_or_challenge(r.text, r.status_code)
+            if gate:
+                return [_make_error_item(url, "Qiwi.gg", gate, can_open_browser=True)]
+            direct, fname = parse_qiwigg_html(r.text, str(r.url))
+            if not direct:
+                return [_make_error_item(url, "Qiwi.gg", "Could not extract Qiwi.gg direct download URL", can_open_browser=True)]
+            info = probe_http(direct, extra_headers={"Referer": str(r.url)})
+            return [
+                _make_direct_item(
+                    url=url,
+                    resolved_url=info["resolved_url"],
+                    filename=info["filename"] or fname or "qiwi_download",
+                    package_name="Qiwi.gg",
+                    size_bytes=int(info["content_length"] or 0),
+                    supports_range=bool(info["supports_range"]),
+                    content_type=info["content_type"],
+                    extra_headers={"Referer": str(r.url)},
+                )
+            ]
+    except Exception as exc:
+        return [_make_error_item(url, "Qiwi.gg", f"Qiwi.gg error: {exc}", can_open_browser=True)]
+
+
+def _resolve_sendcm_or_datanodes(url: str, label: str) -> list[GrabbedItem]:
+    parsed = urlparse(url)
+    fid = next((p for p in parsed.path.split("/") if p and len(p) >= 6), "")
+    if not fid:
+        return []
+    try:
+        with httpx.Client(follow_redirects=False, timeout=15.0, headers=_browser_headers(url)) as client:
+            r = client.get(url)
+            gate = detect_captcha_or_challenge(r.text, r.status_code)
+            if gate:
+                return [_make_error_item(url, label, gate, can_open_browser=True)]
+            soup = BeautifulSoup(r.text, "lxml")
+            form = soup.find("form", {"name": "F1"}) or soup.find("form")
+            if form:
+                data: dict[str, str] = {}
+                for inp in form.find_all("input"):
+                    name = inp.get("name")
+                    if name:
+                        data[str(name)] = str(inp.get("value") or "")
+                action = urljoin(url, str(form.get("action") or ""))
+                post_r = client.post(action, data=data, headers={"User-Agent": USER_AGENT, "Referer": url})
+                loc = post_r.headers.get("location")
+                if loc and loc.startswith(("http://", "https://")):
+                    info = probe_http(loc, extra_headers={"Referer": url})
+                    return [
+                        _make_direct_item(
+                            url=url,
+                            resolved_url=info["resolved_url"],
+                            filename=info["filename"],
+                            package_name=label,
+                            size_bytes=int(info["content_length"] or 0),
+                            supports_range=bool(info["supports_range"]),
+                            content_type=info["content_type"],
+                            extra_headers={"Referer": url},
+                        )
+                    ]
+            return [_make_error_item(url, label, f"{label} requires completing a browser gate or Debrid unrestriction.", can_open_browser=True)]
+    except Exception as exc:
+        return [_make_error_item(url, label, f"{label} error: {exc}", can_open_browser=True)]
+
+
+def _resolve_box_or_mailru_or_viking(url: str, host: str) -> list[GrabbedItem]:
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+            r = client.get(url)
+            gate = detect_captcha_or_challenge(r.text, r.status_code)
+            if gate:
+                return [_make_error_item(url, host, gate, can_open_browser=True)]
+            if "cloud.mail.ru" in host:
+                m_disp = re.search(r'"weblink_get"\s*:\s*\[\s*\{\s*[^}]*"url"\s*:\s*"([^"]+)"', r.text)
+                m_id = re.search(r"/public/([^?#]+)", url)
+                if m_disp and m_id:
+                    direct = f"{m_disp.group(1).rstrip('/')}/{m_id.group(1)}"
+                    info = probe_http(direct)
+                    return [
+                        _make_direct_item(
+                            url=url,
+                            resolved_url=info["resolved_url"],
+                            filename=info["filename"],
+                            package_name="Mail.ru Cloud",
+                            size_bytes=int(info["content_length"] or 0),
+                            supports_range=bool(info["supports_range"]),
+                            content_type=info["content_type"],
+                        )
+                    ]
+            if "box.com" in host:
+                m_fid = re.search(r'"typedID"\s*:\s*"f_(\d+)"', r.text)
+                m_sname = re.search(r"/s/([a-zA-Z0-9]+)", url)
+                if m_fid and m_sname:
+                    parsed = urlparse(url)
+                    direct = f"{parsed.scheme}://{parsed.netloc}/index.php?rm=box_download_shared_file&shared_name={m_sname.group(1)}&file_id=f_{m_fid.group(1)}"
+                    info = probe_http(direct)
+                    if not info["is_html"]:
+                        return [
+                            _make_direct_item(
+                                url=url,
+                                resolved_url=info["resolved_url"],
+                                filename=info["filename"],
+                                package_name="Box",
+                                size_bytes=int(info["content_length"] or 0),
+                                supports_range=bool(info["supports_range"]),
+                                content_type=info["content_type"],
+                            )
+                        ]
+            soup = BeautifulSoup(r.text, "lxml")
+            for sel in ("a#download-btn", "a#downloadButton", "a.download-btn", "a[download]", "a[href*='/dl/']"):
+                el = soup.select_one(sel)
+                if el and el.get("href"):
+                    direct = urljoin(str(r.url), str(el["href"]).strip())
+                    info = probe_http(direct, extra_headers={"Referer": str(r.url)})
+                    if not info["is_html"]:
+                        return [
+                            _make_direct_item(
+                                url=url,
+                                resolved_url=info["resolved_url"],
+                                filename=info["filename"],
+                                package_name=host,
+                                size_bytes=int(info["content_length"] or 0),
+                                supports_range=bool(info["supports_range"]),
+                                content_type=info["content_type"],
+                                extra_headers={"Referer": str(r.url)},
+                            )
+                        ]
+    except Exception as exc:
+        return [_make_error_item(url, host, f"{host} error: {exc}", can_open_browser=True)]
+    return [_make_error_item(url, host, f"Could not extract direct download link from {host}.", can_open_browser=True)]
+
+
+def parse_nextcloud_html(html_text: str, page_url: str) -> str | None:
+    """Detect a Nextcloud / OwnCloud public share page and build its direct /download URL."""
+    lower = html_text.lower()
+    if not any(marker in lower for marker in ("nextcloud", "owncloud", "oc-dialog", "data-requesttoken", "sharingtoken")):
+        return None
+    parsed = urlparse(page_url)
+    clean_path = parsed.path.rstrip("/")
+    if not clean_path.endswith("/download"):
+        return urlunparse(parsed._replace(path=f"{clean_path}/download", query=""))
+    return page_url
+
+
+def _resolve_nextcloud(url: str) -> list[GrabbedItem]:
+    try:
+        with httpx.Client(follow_redirects=True, timeout=12.0, headers=_browser_headers(url)) as client:
+            r = client.get(url)
+            direct = parse_nextcloud_html(r.text, str(r.url))
+            if not direct:
+                return []
+            info = probe_http(direct)
+            if not info["is_html"] and info["status_code"] < 400:
+                return [
+                    _make_direct_item(
+                        url=url,
+                        resolved_url=info["resolved_url"],
+                        filename=info["filename"],
+                        package_name="Nextcloud",
+                        size_bytes=int(info["content_length"] or 0),
+                        supports_range=bool(info["supports_range"]),
+                        content_type=info["content_type"],
+                    )
+                ]
+    except Exception:
+        pass
+    return []
+
+
+def resolve_file_host(
+    url: str,
+    *,
+    debrid_provider: str = "none",
+    debrid_api_key: str = "",
+) -> list[GrabbedItem] | None:
     """Resolve a known file-hosting URL into direct GrabbedItem(s), or None if not matched."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
 
     if host in ("mega.nz", "mega.co.nz") or host.endswith(".mega.nz"):
+        return resolve_mega_url(url)
+
+    # Premium/Captcha-heavy hosters handled via optional Debrid account
+    if is_debrid_only_host(url):
+        if debrid_provider and debrid_provider != "none" and debrid_api_key.strip():
+            item = unrestrict_link(debrid_provider, debrid_api_key, url)
+            if item:
+                return [item]
         return [
             _make_error_item(
                 url,
-                "MEGA",
-                "MEGA encrypts files client-side with a fragment key (#...). Use megacmd/megatools or download in your browser.",
+                host,
+                f"{host} enforces strict CAPTCHA / speed / premium gates. Configure a Debrid key in Settings or open in your browser.",
+                can_open_browser=True,
             )
         ]
+
+    res: list[GrabbedItem] | None = None
     if host == "mediafire.com" or host.endswith(".mediafire.com"):
-        return _resolve_mediafire(url)
-    if host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
-        return _resolve_gdrive(url)
-    if host == "gofile.io" or host.endswith(".gofile.io"):
-        return _resolve_gofile(url)
-    if host in ("pixeldrain.com", "www.pixeldrain.com"):
-        return _resolve_pixeldrain(url)
-    if host == "archive.org" or host.endswith(".archive.org"):
-        return _resolve_archive_org(url) or None
-    if host == "krakenfiles.com" or host.endswith(".krakenfiles.com"):
-        return _resolve_krakenfiles(url)
-    if host == "workupload.com" or host.endswith(".workupload.com"):
-        return _resolve_workupload(url)
-    if host == "fuckingfast.co" or host.endswith(".fuckingfast.co"):
-        return _resolve_fuckingfast(url)
-    if host == "1fichier.com" or host.endswith(".1fichier.com"):
-        return _resolve_1fichier(url)
-    if host == "filebin.net" or host.endswith(".filebin.net"):
-        return _resolve_filebin(url) or None
-    if host in ("catbox.moe", "files.catbox.moe", "litterbox.catbox.moe", "0x0.st", "transfer.sh"):
-        return _resolve_generic_direct(url, host) or None
-    if host in ("github.com", "www.github.com"):
-        res = _resolve_github(url)
-        return res or None
-    if host == "gitlab.com" or host.endswith(".gitlab.com"):
-        return _resolve_gitlab_codeberg(url, "GitLab") or None
-    if host == "codeberg.org":
-        return _resolve_gitlab_codeberg(url, "Codeberg") or None
-    if host == "sourceforge.net" or host.endswith(".sourceforge.net"):
-        res = _resolve_sourceforge(url)
-        return res or None
-    if host == "buzzheavier.com" or host.endswith(".buzzheavier.com"):
-        res = _resolve_buzzheavier(url)
-        return res or None
-    if "bunkr" in host or "cyberdrop" in host:
+        res = _resolve_mediafire(url)
+    elif host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
+        res = _resolve_gdrive(url)
+    elif host == "gofile.io" or host.endswith(".gofile.io"):
+        res = _resolve_gofile(url)
+    elif host in ("pixeldrain.com", "www.pixeldrain.com"):
+        res = _resolve_pixeldrain(url)
+    elif host == "archive.org" or host.endswith(".archive.org"):
+        res = _resolve_archive_org(url) or None
+    elif host == "krakenfiles.com" or host.endswith(".krakenfiles.com"):
+        res = _resolve_krakenfiles(url)
+    elif host == "workupload.com" or host.endswith(".workupload.com"):
+        res = _resolve_workupload(url)
+    elif host == "fuckingfast.co" or host.endswith(".fuckingfast.co"):
+        res = _resolve_fuckingfast(url)
+    elif host == "1fichier.com" or host.endswith(".1fichier.com"):
+        res = _resolve_1fichier(url)
+    elif host == "filebin.net" or host.endswith(".filebin.net"):
+        res = _resolve_filebin(url) or None
+    elif host in ("catbox.moe", "files.catbox.moe", "litterbox.catbox.moe", "0x0.st", "transfer.sh", "uguu.se", "pomf2.lain.la", "qu.ax", "bashupload.com", "temp.sh"):
+        res = _resolve_generic_direct(url, host) or None
+    elif host in ("github.com", "www.github.com"):
+        res = _resolve_github(url) or None
+    elif host == "gitlab.com" or host.endswith(".gitlab.com"):
+        res = _resolve_gitlab_codeberg(url, "GitLab") or None
+    elif host == "codeberg.org":
+        res = _resolve_gitlab_codeberg(url, "Codeberg") or None
+    elif host == "sourceforge.net" or host.endswith(".sourceforge.net"):
+        res = _resolve_sourceforge(url) or None
+    elif host == "buzzheavier.com" or host.endswith(".buzzheavier.com"):
+        res = _resolve_buzzheavier(url) or None
+    elif "bunkr" in host or "cyberdrop" in host:
         label = "Bunkr" if "bunkr" in host else "CyberDrop"
-        return _resolve_bunkr_cyberdrop(url, label) or None
-    if host.endswith("dropbox.com") and ("/s/" in parsed.path or "/scl/fi/" in parsed.path):
+        res = _resolve_bunkr_cyberdrop(url, label) or None
+    elif host.endswith("dropbox.com") and ("/s/" in parsed.path or "/scl/fi/" in parsed.path):
         qs = parse_qs(parsed.query, keep_blank_values=True)
         qs["dl"] = ["1"]
         direct = urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
-        return _resolve_generic_direct(direct, "Dropbox") or [
+        res = _resolve_generic_direct(direct, "Dropbox") or [
             _make_direct_item(url=url, resolved_url=direct, filename=filename_from_url(direct), package_name="Dropbox")
         ]
-    if host == "huggingface.co" and "/blob/" in parsed.path:
+    elif host == "huggingface.co" and "/blob/" in parsed.path:
         direct = url.replace("/blob/", "/resolve/", 1)
-        return _resolve_generic_direct(direct, "HuggingFace") or [
+        res = _resolve_generic_direct(direct, "HuggingFace") or [
             _make_direct_item(url=url, resolved_url=direct, filename=filename_from_url(direct), package_name="HuggingFace")
         ]
-    if host in ("onedrive.live.com", "1drv.ms"):
+    elif host in ("onedrive.live.com", "1drv.ms"):
         direct = url
         if host == "onedrive.live.com" and "download=1" not in parsed.query:
             sep = "&" if parsed.query else ""
             direct = urlunparse(parsed._replace(query=f"{parsed.query}{sep}download=1"))
-        return _resolve_generic_direct(direct, "OneDrive") or None
+        res = _resolve_generic_direct(direct, "OneDrive") or None
+    elif host in ("disk.yandex.com", "disk.yandex.ru", "yadi.sk"):
+        res = _resolve_yandex_disk(url)
+    elif "pcloud.link" in host or host == "my.pcloud.com":
+        res = _resolve_pcloud(url)
+    elif host in ("swisstransfer.com", "www.swisstransfer.com"):
+        res = _resolve_swisstransfer(url)
+    elif host in ("modrinth.com", "www.modrinth.com", "cdn.modrinth.com"):
+        res = _resolve_modrinth(url) or None
+    elif host == "qiwi.gg" or host.endswith(".qiwi.gg"):
+        res = _resolve_qiwigg(url)
+    elif host in ("send.cm", "www.send.cm", "send.now", "www.send.now"):
+        res = _resolve_sendcm_or_datanodes(url, "Send.cm")
+    elif host in ("datanodes.to", "www.datanodes.to"):
+        res = _resolve_sendcm_or_datanodes(url, "DataNodes")
+    elif host in ("anondrop.net", "www.anondrop.net", "vikingfile.com", "www.vikingfile.com", "box.com", "app.box.com", "cloud.mail.ru"):
+        res = _resolve_box_or_mailru_or_viking(url, host)
+    elif re.search(r"/(?:index\.php/)?s/[A-Za-z0-9]{8,}", parsed.path):
+        res = _resolve_nextcloud(url) or None
 
-    return None
+    # Optional Debrid fallback when a free host hits a CAPTCHA/cooldown gate
+    if res and len(res) == 1 and res[0].status == "error" and debrid_provider and debrid_provider != "none" and debrid_api_key.strip():
+        debrid_item = unrestrict_link(debrid_provider, debrid_api_key, url)
+        if debrid_item and debrid_item.status == "ready":
+            return [debrid_item]
+
+    return res

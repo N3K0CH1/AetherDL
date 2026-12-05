@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 from pathlib import Path
 from typing import Callable
@@ -373,15 +374,19 @@ class AetherWindow(Gtk.ApplicationWindow):
                 return
             try:
                 p = Path(path)
-                callback(p.read_text(encoding="utf-8", errors="replace"), p.name)
+                if p.suffix.lower() == ".torrent":
+                    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+                    callback(f"__TORRENT_B64__:{b64}", p.name)
+                else:
+                    callback(p.read_text(encoding="utf-8", errors="replace"), p.name)
             except Exception:
                 callback(None, None)
 
         self._file_dialog(
-            "Import Link List (.txt)",
+            "Import Link List or Torrent (.txt / .torrent)",
             "open",
             on_path,
-            [("Text & Link Files", ["*.txt", "*.urls", "*.list"]), ("All files", ["*"])],
+            [("Link & Torrent Files", ["*.txt", "*.urls", "*.list", "*.torrent"]), ("All files", ["*"])],
         )
 
     def pick_cookies_file(self, callback: Callable[[str | None], None]) -> None:
@@ -439,6 +444,12 @@ class AetherApplication(Gtk.Application):
             collected: list[str] = []
             for arg in args:
                 p = Path(arg)
+                if p.is_file() and p.suffix.lower() == ".torrent" and p.stat().st_size < 10 * 1024 * 1024:
+                    try:
+                        self._window.bridge.grab_torrent_bytes(p.read_bytes(), str(p))
+                        continue
+                    except OSError:
+                        pass
                 if p.is_file() and p.stat().st_size < 2 * 1024 * 1024:
                     try:
                         collected.append(p.read_text(encoding="utf-8", errors="replace"))

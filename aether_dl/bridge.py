@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ from gi.repository import GLib
 from . import APP_NAME, APP_VERSION, DEVELOPER, TAGLINE
 from .cookies import installed_browsers, prepare as prepare_cookies
 from .database import Database
+from .debrid import test_account as test_debrid_account
 from .downloader import DownloadManager
 from .link_analyzer import (
     analyze_url,
@@ -24,6 +26,7 @@ from .link_analyzer import (
 )
 from .models import AppSettings, DownloadItem, GrabbedItem
 from .platform_utils import open_path
+from .torrent_engine import analyze_torrent_source
 from .updater import check_package_updates, get_installed_versions, update_packages
 
 if TYPE_CHECKING:
@@ -185,6 +188,12 @@ class Bridge:
         if content is None:
             self._reply(req_id, True, {"count": 0, "cancelled": True})
             return
+        if content.startswith("__TORRENT_B64__:"):
+            b64_payload = content[len("__TORRENT_B64__:"):]
+            raw = base64.b64decode(b64_payload)
+            count = self.grab_torrent_bytes(raw, fname or "download.torrent")
+            self._reply(req_id, True, {"count": count, "cancelled": False})
+            return
         count = self.grab_links_from_text(content, source=f"file:{fname or 'links.txt'}")
         self._reply(req_id, True, {"count": count, "cancelled": False})
 
@@ -229,6 +238,15 @@ class Bridge:
             raw_text = str(payload.get("text") or "")
             source = str(payload.get("source") or "manual")
             count = self.grab_links_from_text(raw_text, source=source)
+            return {"count": count}
+
+        if action == "grab_torrent_b64":
+            b64 = str(payload.get("data") or "")
+            fname = str(payload.get("filename") or "download.torrent")
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            raw = base64.b64decode(b64)
+            count = self.grab_torrent_bytes(raw, fname)
             return {"count": count}
 
         if action == "instant_download":
@@ -326,6 +344,10 @@ class Bridge:
             self.downloader.force_start(str(payload.get("id") or ""))
             return {"ok": True}
 
+        if action == "torrent_stop_seeding":
+            self.downloader.stop_seeding(str(payload.get("id") or ""))
+            return {"ok": True}
+
         if action == "download_compute_sha256":
             did = str(payload.get("id") or "")
             digest = self.downloader.compute_sha256(did)
@@ -351,6 +373,7 @@ class Bridge:
                 total_bytes=int(src.get("total_bytes") or 0),
                 supports_range=bool(src.get("supports_range", False)),
                 auto_extract=self.settings.auto_extract,
+                host_key=str(src.get("host_key") or ""),
                 status="queued",
             )
             self.downloader.enqueue_items([new_dl])
@@ -417,6 +440,35 @@ class Bridge:
         if action == "cookies_browsers":
             return {"browsers": installed_browsers()}
 
+        if action == "quotas_get":
+            return self.downloader.quotas.get_snapshot()
+
+        if action == "quotas_clear_cooldown":
+            host_key = str(payload.get("host_key") or "").strip().lower()
+            if host_key:
+                self.downloader.quotas.clear_cooldown(host_key)
+                self.emit_event(
+                    "downloads_updated",
+                    {**self.downloader.get_snapshot(), **self._get_disk_usage()},
+                )
+            return self.downloader.quotas.get_snapshot()
+
+        if action == "debrid_test":
+            provider = str(payload.get("provider") or self.settings.debrid_provider)
+            api_key = str(payload.get("api_key") if payload.get("api_key") is not None else self.settings.debrid_api_key)
+            return test_debrid_account(provider, api_key)
+
+        if action == "open_external_url":
+            ext_url = str(payload.get("url") or "").strip()
+            if not ext_url.lower().startswith(("http://", "https://")):
+                raise ValueError("Only http:// or https:// URLs can be opened in browser")
+            opener = shutil.which("xdg-open") or shutil.which("gio")
+            if not opener:
+                raise RuntimeError("No browser launcher found (xdg-open missing)")
+            cmd = [opener, "open", ext_url] if Path(opener).name == "gio" else [opener, ext_url]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return {"ok": True}
+
         if action == "get_engines":
             return {"engines": get_engine_status()}
 
@@ -458,6 +510,22 @@ class Bridge:
 
         raise ValueError(f"Unknown action: {action}")
 
+    def grab_torrent_bytes(self, raw_bytes: bytes, source_name: str = "download.torrent") -> int:
+        """Analyze a dropped or selected .torrent binary file into LinkGrabber."""
+        items = analyze_torrent_source(source_name, raw_bytes=raw_bytes)
+        added = 0
+        with self._grab_lock:
+            existing_urls = {g.url for g in self._grabbed}
+            for item in items:
+                if not item.save_dir:
+                    item.save_dir = self.settings.download_dir
+                if item.url not in existing_urls:
+                    self._grabbed.insert(0, item)
+                    existing_urls.add(item.url)
+                    added += 1
+        self._emit_grabber()
+        return added
+
     def grab_links_from_text(
         self, raw_text: str, source: str = "manual", instant: bool = False
     ) -> int:
@@ -470,7 +538,7 @@ class Bridge:
                     {
                         "type": "warning",
                         "title": "No Valid URLs Found",
-                        "message": "Paste any HTTP, HTTPS, or FTP link to download.",
+                        "message": "Paste any HTTP/HTTPS, FTP, MEGA, or magnet: link (or drop a .torrent file).",
                     },
                 )
             return 0
@@ -480,6 +548,8 @@ class Bridge:
         auto_direct = self.settings.auto_start_direct
         cookies_browser = self.settings.cookies_browser
         cookies_file = self.settings.cookies_file
+        debrid_provider = self.settings.debrid_provider
+        debrid_api_key = self.settings.debrid_api_key
         if cookies_browser != "none":
             ck = prepare_cookies(cookies_browser, cookies_file)
             if not ck.ok:
@@ -498,6 +568,8 @@ class Bridge:
                     default_quality=def_quality,
                     cookies_browser=cookies_browser,
                     cookies_file=cookies_file,
+                    debrid_provider=debrid_provider,
+                    debrid_api_key=debrid_api_key,
                 )
                 for item in found:
                     if not item.save_dir:
@@ -572,6 +644,10 @@ class Bridge:
         q_label = QUALITY_LABELS.get(g.selected_format, "Original")
         if g.engine == "http":
             q_label = "Direct"
+        elif g.engine == "mega":
+            q_label = "MEGA"
+        elif g.engine == "torrent":
+            q_label = "Torrent"
         elif g.engine == "ytdlp" and g.selected_codec not in ("", "auto") and not g.selected_format.startswith("audio_"):
             codec_lbl = {"av01": "AV1", "vp9": "VP9", "avc1": "H.264", "hevc": "HEVC"}.get(
                 g.selected_codec, g.selected_codec.upper()
@@ -599,6 +675,7 @@ class Bridge:
             codec=g.selected_codec,
             ydl_format_spec=g.resolved_format_spec,
             extra_headers=dict(g.extra_headers or {}),
+            host_key=g.host_key,
         )
 
     def _update_grabbed_item(self, item_id: str, payload: dict[str, Any]) -> None:

@@ -25,8 +25,8 @@
           <path d="M12 3v12m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
           <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round"/>
         </svg>
-        <h2>Drop Any Link, Playlist, or .txt List</h2>
-        <p>Direct HTTP/FTP, YouTube &amp; 1,000+ media sites, Google Drive, Dropbox, GitHub, and webpage assets</p>
+        <h2>Drop Any Link, Magnet, Playlist, .torrent, or .txt List</h2>
+        <p>HTTP/FTP, MEGA, BitTorrent (magnet/.torrent), YouTube &amp; 1,000+ media sites, and 30+ file hosts</p>
       </div>
     </div>
 
@@ -63,7 +63,7 @@
                   <span>Paste &amp; Analyze Clipboard</span><kbd>Ctrl+Shift+V</kbd>
                 </button>
                 <button class="menu-action" data-cmd="import-file">
-                  <span>Import Link List (.txt)…</span><kbd>Ctrl+I</kbd>
+                  <span>Import Links or .torrent…</span><kbd>Ctrl+I</kbd>
                 </button>
                 <button class="menu-action" data-cmd="open-downloads-dir">
                   <span>Open Downloads Folder</span><kbd>Ctrl+O</kbd>
@@ -135,6 +135,9 @@
             <div class="menu-root" data-menu="tools">
               <button class="menu-trigger" type="button">Tools</button>
               <div class="menu-dropdown glass-surface">
+                <button class="menu-action" data-cmd="open-quotas">
+                  <span>Host Quotas &amp; Limits…</span>
+                </button>
                 <button class="menu-action" data-cmd="open-batch-gen">
                   <span>Batch Link Pattern Generator…</span><kbd>Ctrl+B</kbd>
                 </button>
@@ -194,7 +197,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge">Version 1.1.0</span>
+                  <span class="version-badge">Version 1.1.1</span>
                 </div>
                 <button class="menu-action developer-credit-item" data-cmd="open-about">
                   <span>Developer</span>
@@ -371,7 +374,7 @@
             <textarea
               id="omnibar-input"
               rows="1"
-              placeholder="Paste any URL, playlist, cloud share, FTP, or [01-10] pattern…"
+              placeholder="Paste any URL, MEGA, magnet:, playlist, cloud share, FTP, or [01-10] pattern (or drop .torrent)…"
               spellcheck="false"
             ></textarea>
             <div class="omnibar-actions">
@@ -511,6 +514,13 @@
                     </div>
                     <input type="number" id="set-speed-limit" min="0" step="256" class="glass-input narrow" />
                   </div>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Auto-Resume After Quota Reset</div>
+                      <div class="switch-sub">Automatically requeue host downloads once their quota cooldown expires</div>
+                    </div>
+                    <input type="checkbox" id="set-quota-auto-resume" class="glass-switch" />
+                  </label>
                 </div>
 
                 <!-- LinkGrabber & Media -->
@@ -633,6 +643,63 @@
                   </label>
                 </div>
 
+                <!-- BitTorrent (aria2c) -->
+                <div class="settings-card glass-surface">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8" stroke-linecap="round"/></svg></span>
+                    <span>BitTorrent (aria2c)</span>
+                    <span class="engine-mini-pill" id="torrent-engine-badge">Checking…</span>
+                  </h3>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Upload Speed Limit (KB/s)</div>
+                      <div class="switch-sub">0 = Unlimited seeding bandwidth</div>
+                    </div>
+                    <input type="number" id="set-torrent-upload-limit" min="0" step="64" class="glass-input narrow" />
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Target Seed Ratio</div>
+                      <div class="switch-sub">Stop seeding automatically after reaching ratio</div>
+                    </div>
+                    <select id="set-torrent-seed-ratio" class="glass-select" data-custom-select="true">
+                      <option value="0">0.0 (Stop immediately)</option>
+                      <option value="0.5">0.5</option>
+                      <option value="1">1.0</option>
+                      <option value="2">2.0</option>
+                      <option value="5">5.0</option>
+                    </select>
+                  </div>
+                </div>
+
+                <!-- Debrid & Multi-Hoster -->
+                <div class="settings-card glass-surface">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z" stroke-linejoin="round"/></svg></span>
+                    <span>Debrid &amp; Multi-Hoster</span>
+                  </h3>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Debrid Provider</div>
+                      <div class="switch-sub">Unrestrict Rapidgator, Nitroflare, Turbobit &amp; gated links</div>
+                    </div>
+                    <select id="set-debrid-provider" class="glass-select" data-custom-select="true">
+                      <option value="none">None</option>
+                      <option value="realdebrid">Real-Debrid</option>
+                      <option value="alldebrid">AllDebrid</option>
+                      <option value="torbox">TorBox</option>
+                    </select>
+                  </div>
+                  <div class="setting-row column hidden" id="debrid-key-row">
+                    <label>API Token / Key</label>
+                    <div class="input-with-btn">
+                      <input type="password" id="set-debrid-api-key" class="glass-input" placeholder="Paste API key…" autocomplete="off" />
+                      <button class="glass-btn subtle" id="btn-test-debrid" type="button">Test Key</button>
+                    </div>
+                    <div class="switch-sub" id="debrid-test-status">Enter key and click Test Key to verify account</div>
+                  </div>
+                </div>
+
                 <!-- Package & Engine Updates -->
                 <div class="settings-card glass-surface">
                   <h3 class="settings-card-title">
@@ -642,7 +709,7 @@
                   <div class="setting-row">
                     <div>
                       <div class="switch-title">Included Python Engines</div>
-                      <div class="switch-sub" id="settings-pkg-summary">yt-dlp, yt-dlp-ejs, deno, httpx, beautifulsoup4, lxml</div>
+                      <div class="switch-sub" id="settings-pkg-summary">yt-dlp, yt-dlp-ejs, deno, cryptography, httpx, bs4, lxml</div>
                     </div>
                     <button class="glass-btn primary glow-cta" id="btn-open-updater" type="button">Check for Updates</button>
                   </div>
@@ -659,9 +726,11 @@
               <span class="telemetry-item" id="telemetry-slots">Slots: 0 / 3</span>
               <span class="pill-sep">•</span>
               <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
+              <span class="pill-sep">•</span>
+              <button class="telemetry-link quota-pill" id="telemetry-quotas-btn" title="View File Host Quotas & Reset Timers" type="button">Quotas: Clear</button>
             </div>
             <div class="telemetry-right">
-              <span class="telemetry-ver">AetherDL • Version 1.1.0</span>
+              <span class="telemetry-ver">AetherDL • Version 1.1.1</span>
             </div>
           </footer>
         </main>

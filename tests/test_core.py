@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.1.0")
+        self.assertEqual(APP_VERSION, "1.1.1")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -581,7 +581,9 @@ class AetherCoreTests(unittest.TestCase):
     def test_engine_status(self) -> None:
         engines = get_engine_status()
         names = {e["name"]: e["available"] for e in engines}
-        self.assertTrue(names.get("Multi-Chunk HTTP/HTTPS + Host Resolvers"))
+        self.assertTrue(names.get("Multi-Chunk HTTP/HTTPS + 30+ Host Resolvers"))
+        self.assertTrue(names.get("MEGA Native AES-CTR Engine"))
+        self.assertIn("BitTorrent Engine (aria2c)", names)
         self.assertTrue(names.get("yt-dlp Universal Media Extractor"))
         self.assertTrue(names.get("JavaScript Runtime (YouTube EJS)"))
         self.assertTrue(names.get("FFmpeg Muxer & Transcoder"))
@@ -672,7 +674,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.1.0")
+                self.assertEqual(init_data["app"]["version"], "1.1.1")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -726,6 +728,230 @@ class AetherCoreTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             update_packages(["not-a-managed-pkg"])
+
+    def test_mega_crypto_and_url_parser(self) -> None:
+        import json
+        import struct
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from aether_dl.mega_engine import (
+            decrypt_attr,
+            make_ctr_decryptor,
+            mega_b64decode,
+            mega_b64encode,
+            parse_mega_time_left,
+            parse_mega_url,
+            split_file_key,
+        )
+
+        # Build a realistic 32-byte scrambled MEGA key
+        aes_key = bytes(range(16))
+        nonce = bytes(range(16, 24))
+        meta_mac = b"\xaa\xbb\xcc\xdd\xee\xff\x11\x22"
+        aes_words = struct.unpack(">4I", aes_key)
+        nonce_words = struct.unpack(">2I", nonce)
+        mac_words = struct.unpack(">2I", meta_mac)
+        raw_key = struct.pack(
+            ">8I",
+            aes_words[0] ^ nonce_words[0],
+            aes_words[1] ^ nonce_words[1],
+            aes_words[2] ^ mac_words[0],
+            aes_words[3] ^ mac_words[1],
+            nonce_words[0],
+            nonce_words[1],
+            mac_words[0],
+            mac_words[1],
+        )
+        key_b64 = mega_b64encode(raw_key)
+        self.assertEqual(mega_b64decode(key_b64), raw_key)
+
+        parsed_file = parse_mega_url(f"https://mega.nz/file/AbC12345#{key_b64}")
+        self.assertIsNotNone(parsed_file)
+        self.assertEqual(parsed_file["kind"], "file")
+        self.assertEqual(parsed_file["id"], "AbC12345")
+        self.assertEqual(parsed_file["key"], key_b64)
+
+        parsed_folder = parse_mega_url("https://mega.nz/folder/Folder1#FoldKey9/file/NodeX")
+        self.assertIsNotNone(parsed_folder)
+        self.assertEqual(parsed_folder["kind"], "folder")
+        self.assertEqual(parsed_folder["node_id"], "NodeX")
+
+        parsed_legacy = parse_mega_url(f"https://mega.co.nz/#!LegId!{key_b64}")
+        self.assertIsNotNone(parsed_legacy)
+        self.assertEqual(parsed_legacy["kind"], "file")
+        self.assertEqual(parsed_legacy["id"], "LegId")
+
+        dk, n64 = split_file_key(raw_key)
+        self.assertEqual(dk, aes_key)
+        self.assertEqual(n64, nonce)
+
+        # Encrypt MEGA attribute payload & verify decrypt_attr
+        attr_plain = b"MEGA" + json.dumps({"n": "Linux-Distro.iso"}).encode("utf-8")
+        attr_plain += b"\x00" * ((16 - len(attr_plain) % 16) % 16)
+        enc = Cipher(algorithms.AES(aes_key), modes.CBC(b"\x00" * 16)).encryptor()
+        enc_attr = enc.update(attr_plain) + enc.finalize()
+        self.assertEqual(decrypt_attr(mega_b64encode(enc_attr), aes_key)["n"], "Linux-Distro.iso")
+
+        # Encrypt 256 bytes using offset=0 CTR and verify resume decryption at offset 0 AND unaligned offset 103
+        plain_data = os.urandom(256)
+        enc_ctr, _ = make_ctr_decryptor(aes_key, n64, offset=0)
+        cipher_data = enc_ctr.update(plain_data)
+        dec0, _ = make_ctr_decryptor(aes_key, n64, offset=0)
+        self.assertEqual(dec0.update(cipher_data), plain_data)
+        dec103, skip103 = make_ctr_decryptor(aes_key, n64, offset=103)
+        self.assertEqual(skip103, 103 % 16)
+        self.assertEqual(dec103.update(cipher_data[103:]), plain_data[103:])
+
+        self.assertEqual(parse_mega_time_left({"x-mega-time-left": "1842"}), 1842)
+        self.assertEqual(parse_mega_time_left({"retry-after": "95"}), 95)
+
+    def test_quota_tracker_ledger_and_cooldowns(self) -> None:
+        from aether_dl.quotas import QuotaTracker, host_key_from_url
+
+        self.assertEqual(host_key_from_url("https://mega.nz/file/abc#xyz"), "mega")
+        self.assertEqual(host_key_from_url("https://pixeldrain.com/u/abc"), "pixeldrain")
+        self.assertEqual(host_key_from_url("https://1fichier.com/?xyz"), "1fichier")
+        self.assertEqual(host_key_from_url("https://drive.google.com/file/d/123/view"), "gdrive")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "quotas.db")
+            try:
+                qt = QuotaTracker(db)
+                qt.record_transfer("mega", 1048576)
+                qt.record_transfer("mega", 524288)
+                snap = qt.get_snapshot()
+                mega_row = next(h for h in snap["hosts"] if h["host"] == "mega")
+                self.assertEqual(mega_row["used_bytes"], 1572864)
+                self.assertEqual(mega_row["remaining_seconds"], 0)
+
+                qt.set_cooldown("mega", 900, "Bandwidth limit reached", exact=True)
+                snap2 = qt.get_snapshot()
+                mega_row2 = next(h for h in snap2["hosts"] if h["host"] == "mega")
+                self.assertGreater(mega_row2["remaining_seconds"], 800)
+                self.assertGreater(snap2["next_reset_seconds"], 800)
+
+                qt.clear_cooldown("mega")
+                snap3 = qt.get_snapshot()
+                mega_row3 = next(h for h in snap3["hosts"] if h["host"] == "mega")
+                self.assertEqual(mega_row3["remaining_seconds"], 0)
+            finally:
+                db.close()
+
+    def test_torrent_bencode_magnet_and_extract_urls(self) -> None:
+        from aether_dl.torrent_engine import bdecode, parse_magnet_url, parse_torrent_bytes
+
+        # Synthetic .torrent bencode blob
+        def _benc(obj: object) -> bytes:
+            if isinstance(obj, int):
+                return f"i{obj}e".encode("ascii")
+            if isinstance(obj, bytes):
+                return f"{len(obj)}:".encode("ascii") + obj
+            if isinstance(obj, str):
+                b = obj.encode("utf-8")
+                return f"{len(b)}:".encode("ascii") + b
+            if isinstance(obj, list):
+                return b"l" + b"".join(_benc(x) for x in obj) + b"e"
+            if isinstance(obj, dict):
+                items = sorted((k.encode("utf-8") if isinstance(k, str) else k, v) for k, v in obj.items())
+                return b"d" + b"".join(_benc(k) + _benc(v) for k, v in items) + b"e"
+            raise TypeError(type(obj))
+
+        raw_torrent = _benc(
+            {
+                "announce": "https://tracker.example.org/announce",
+                "info": {
+                    "name": "debian-12.iso",
+                    "piece length": 262144,
+                    "pieces": b"\x00" * 20,
+                    "length": 671088640,
+                },
+            }
+        )
+        decoded = bdecode(raw_torrent)
+        self.assertEqual(decoded[b"announce"], b"https://tracker.example.org/announce")
+        meta = parse_torrent_bytes(raw_torrent)
+        self.assertEqual(meta["name"], "debian-12.iso")
+        self.assertEqual(meta["total_size"], 671088640)
+        self.assertEqual(len(meta["info_hash"]), 40)
+
+        mag = parse_magnet_url(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Fedora+Workstation&xl=2147483648"
+        )
+        self.assertEqual(mag["name"], "Fedora Workstation")
+        self.assertEqual(mag["size"], 2147483648)
+        self.assertEqual(mag["info_hash"], "0123456789abcdef0123456789abcdef01234567")
+
+        extracted = extract_urls(
+            "Download magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Test and https://example.com/a.zip"
+        )
+        self.assertEqual(len(extracted), 2)
+        self.assertTrue(extracted[0].startswith("magnet:?"))
+
+    def test_debrid_and_expanded_filehost_parsers(self) -> None:
+        from aether_dl.debrid import is_debrid_only_host
+        from aether_dl.host_resolvers import (
+            parse_modrinth_versions,
+            parse_nextcloud_html,
+            parse_pcloud_json,
+            parse_qiwigg_html,
+            parse_swisstransfer_json,
+            parse_yandex_disk_resource,
+            resolve_file_host,
+        )
+
+        self.assertTrue(is_debrid_only_host("https://rapidgator.net/file/12345/archive.rar"))
+        self.assertFalse(is_debrid_only_host("https://mediafire.com/file/12345/archive.rar"))
+        rg_res = resolve_file_host("https://rapidgator.net/file/12345/archive.rar")
+        self.assertIsNotNone(rg_res)
+        self.assertEqual(rg_res[0].status, "error")
+        self.assertTrue(rg_res[0].can_open_browser)
+
+        yd = parse_yandex_disk_resource(
+            {"type": "file", "name": "notes.pdf", "size": 4096, "mime_type": "application/pdf"},
+            "https://downloader.disk.yandex.ru/disk/notes.pdf",
+            "https://disk.yandex.com/i/abc",
+        )
+        self.assertEqual(yd[0].filename, "notes.pdf")
+        self.assertEqual(yd[0].size_bytes, 4096)
+
+        pc = parse_pcloud_json(
+            {"result": 0, "hosts": ["p-fra1.pcloud.com"], "path": "/cBZ/rom.zip"},
+            "https://u.pcloud.link/publink/show?code=XYZ",
+        )
+        self.assertEqual(pc[0].resolved_url, "https://p-fra1.pcloud.com/cBZ/rom.zip")
+
+        st = parse_swisstransfer_json(
+            {
+                "data": {
+                    "downloadHost": "dl.swisstransfer.com",
+                    "container": {
+                        "message": "Assets",
+                        "files": [{"UUID": "file-1", "fileName": "pack.7z", "fileSizeInBytes": 123456}],
+                    },
+                }
+            },
+            "uuid-999",
+            "https://www.swisstransfer.com/d/uuid-999",
+        )
+        self.assertEqual(st[0].resolved_url, "https://dl.swisstransfer.com/api/download/uuid-999/file-1")
+
+        mr = parse_modrinth_versions(
+            [{"files": [{"primary": True, "url": "https://cdn.modrinth.com/data/x/mod.jar", "filename": "mod.jar", "size": 55000}]}],
+            "sodium",
+            "https://modrinth.com/mod/sodium",
+        )
+        self.assertEqual(mr[0].filename, "mod.jar")
+
+        q_url, q_name = parse_qiwigg_html(
+            '<h1>bundle.zip</h1><a id="DownloadButton" href="https://spyderrock.com/abc.zip">DL</a>',
+            "https://qiwi.gg/file/abc",
+        )
+        self.assertEqual(q_url, "https://spyderrock.com/abc.zip")
+        self.assertEqual(q_name, "bundle.zip")
+
+        self.assertEqual(
+            parse_nextcloud_html('<div id="nextcloud"></div>', "https://cloud.example.org/s/Tok123456"),
+            "https://cloud.example.org/s/Tok123456/download",
+        )
 
 
 if __name__ == "__main__":

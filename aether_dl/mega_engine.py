@@ -1,0 +1,459 @@
+"""Native MEGA (mega.nz) link resolver & streaming AES-128-CTR decryptor with Range resume and HTTP 509 cooldown parsing."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+
+from .models import GrabbedItem
+from .net_utils import USER_AGENT, infer_category, sanitize_filename
+
+try:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+except ImportError:  # pragma: no cover
+    Cipher = None  # type: ignore[assignment]
+    algorithms = None  # type: ignore[assignment]
+    modes = None  # type: ignore[assignment]
+
+MEGA_API_URL = "https://g.api.mega.co.nz/cs"
+
+
+class MegaQuotaExceeded(RuntimeError):
+    """Raised when MEGA returns HTTP 509 Bandwidth Limit Exceeded."""
+
+    def __init__(self, wait_seconds: int, message: str = "") -> None:
+        self.wait_seconds = max(60, int(wait_seconds))
+        super().__init__(message or f"MEGA bandwidth quota exceeded (resets in {self.wait_seconds}s)")
+
+
+def mega_b64decode(s: str) -> bytes:
+    """Decode MEGA URL-safe unpadded Base64."""
+    clean = s.strip().replace("-", "+").replace("_", "/")
+    clean += "=" * ((4 - len(clean) % 4) % 4)
+    return base64.b64decode(clean)
+
+
+def mega_b64encode(data: bytes) -> str:
+    """Encode bytes into MEGA URL-safe unpadded Base64."""
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def split_file_key(raw_key: bytes) -> tuple[bytes, bytes]:
+    """Split a 32-byte MEGA file key into (16-byte AES key, 8-byte CTR nonce)."""
+    if len(raw_key) < 24:
+        raise ValueError("Invalid MEGA file key length")
+    if len(raw_key) >= 32:
+        aes_key = bytes(raw_key[i] ^ raw_key[i + 16] for i in range(16))
+        iv_nonce = raw_key[16:24]
+        return aes_key, iv_nonce
+    return raw_key[:16], b"\x00" * 8
+
+
+def decrypt_attr(attr_b64: str, aes_key: bytes) -> dict[str, Any]:
+    """Decrypt a MEGA base64 attribute payload ('MEGA{...}') using AES-128-CBC."""
+    if Cipher is None:
+        raise RuntimeError("cryptography library is required for MEGA downloads")
+    raw = mega_b64decode(attr_b64)
+    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(b"\x00" * 16))
+    dec = cipher.decryptor()
+    plain = (dec.update(raw) + dec.finalize()).rstrip(b"\x00")
+    if not plain.startswith(b"MEGA"):
+        raise ValueError("Failed to decrypt MEGA metadata (wrong key)")
+    json_bytes = plain[4:]
+    end = json_bytes.rfind(b"}")
+    if end != -1:
+        json_bytes = json_bytes[: end + 1]
+    return json.loads(json_bytes.decode("utf-8", errors="replace"))
+
+
+def _aes_ecb_decrypt(data: bytes, key: bytes) -> bytes:
+    if Cipher is None:
+        raise RuntimeError("cryptography library is required for MEGA downloads")
+    cipher = Cipher(algorithms.AES(key), modes.ECB())
+    dec = cipher.decryptor()
+    return dec.update(data) + dec.finalize()
+
+
+def parse_mega_url(url: str) -> dict[str, str] | None:
+    """Parse modern and legacy mega.nz/mega.co.nz file or folder URLs."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if not (host in ("mega.nz", "mega.co.nz") or host.endswith(".mega.nz") or host.endswith(".mega.co.nz")):
+        return None
+
+    path = parsed.path.strip("/")
+    frag = parsed.fragment.strip()
+
+    # Modern: /file/{id}#{key} or /folder/{id}#{key}[/file/{node_id}]
+    m_file = re.match(r"^file/([a-zA-Z0-9_-]+)$", path)
+    if m_file and frag:
+        key_part = frag.split("/", 1)[0].split("?", 1)[0]
+        return {"kind": "file", "id": m_file.group(1), "key": key_part, "node_id": ""}
+
+    m_folder = re.match(r"^folder/([a-zA-Z0-9_-]+)$", path)
+    if m_folder and frag:
+        parts = frag.split("/")
+        key_part = parts[0].split("?", 1)[0]
+        sub_file = parts[2] if len(parts) >= 3 and parts[1] == "file" else ""
+        return {"kind": "folder", "id": m_folder.group(1), "key": key_part, "node_id": sub_file}
+
+    # Legacy: /#!{id}!{key} or /#F!{id}!{key}
+    if frag.startswith("!"):
+        segs = [s for s in frag[1:].split("!") if s]
+        if len(segs) >= 2:
+            return {"kind": "file", "id": segs[0], "key": segs[1], "node_id": ""}
+    elif frag.startswith("F!"):
+        segs = [s for s in frag[2:].split("!") if s]
+        if len(segs) >= 2:
+            return {"kind": "folder", "id": segs[0], "key": segs[1], "node_id": ""}
+
+    return None
+
+
+def _api_error_message(code: int) -> str:
+    table = {
+        -2: "Invalid MEGA link or missing key.",
+        -3: "Temporary MEGA server congestion — retry shortly.",
+        -4: "MEGA API rate limit reached — wait a moment.",
+        -9: "File or folder no longer exists on MEGA.",
+        -11: "Access denied by MEGA.",
+        -14: "MEGA decryption key mismatch.",
+        -16: "This MEGA account or link has been suspended.",
+        -17: "MEGA quota limit exceeded.",
+        -18: "Resource temporarily unavailable on MEGA.",
+    }
+    return table.get(code, f"MEGA API error code {code}")
+
+
+def fetch_mega_file_download(file_id: str, raw_key: bytes, folder_id: str = "") -> dict[str, Any]:
+    """Query MEGA API for file metadata and fresh encrypted HTTPS stream URL."""
+    aes_key, iv_nonce = split_file_key(raw_key)
+    req_obj: dict[str, Any] = {"a": "g", "g": 1}
+    params: dict[str, str] = {"id": "1"}
+    if folder_id:
+        req_obj["n"] = file_id
+        params["n"] = folder_id
+    else:
+        req_obj["p"] = file_id
+
+    with httpx.Client(timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+        resp = client.post(MEGA_API_URL, params=params, json=[req_obj])
+        data = resp.json()
+
+    if isinstance(data, int) and data < 0:
+        raise RuntimeError(_api_error_message(data))
+    if not isinstance(data, list) or not data:
+        raise RuntimeError("Unexpected response from MEGA API")
+    entry = data[0]
+    if isinstance(entry, int) and entry < 0:
+        raise RuntimeError(_api_error_message(entry))
+
+    attrs = decrypt_attr(str(entry.get("at") or ""), aes_key)
+    fname = sanitize_filename(str(attrs.get("n") or f"mega_{file_id}"))
+    return {
+        "filename": fname,
+        "size": int(entry.get("s") or 0),
+        "dl_url": str(entry.get("g") or ""),
+        "aes_key": aes_key,
+        "iv_nonce": iv_nonce,
+    }
+
+
+def resolve_mega_url(url: str) -> list[GrabbedItem]:
+    """Resolve a MEGA file or folder URL into GrabbedItems without bypassing anything."""
+    parsed = parse_mega_url(url)
+    if not parsed:
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=url,
+                filename="mega_link",
+                package_name="MEGA",
+                engine="mega",
+                host_key="mega",
+                selected=False,
+                status="error",
+                error="Missing MEGA decryption key (#...) or invalid link format.",
+            )
+        ]
+
+    if Cipher is None:
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=url,
+                filename="mega_link",
+                package_name="MEGA",
+                engine="mega",
+                host_key="mega",
+                selected=False,
+                status="error",
+                error="Python 'cryptography' package is required for native MEGA downloads.",
+            )
+        ]
+
+    try:
+        raw_key = mega_b64decode(parsed["key"])
+    except Exception:
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=url,
+                filename="mega_link",
+                package_name="MEGA",
+                engine="mega",
+                host_key="mega",
+                selected=False,
+                status="error",
+                error="Invalid Base64 key in MEGA URL.",
+            )
+        ]
+
+    if parsed["kind"] == "file":
+        try:
+            meta = fetch_mega_file_download(parsed["id"], raw_key)
+            fname = meta["filename"]
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=meta["dl_url"],
+                    filename=fname,
+                    package_name="MEGA",
+                    size_bytes=meta["size"],
+                    engine="mega",
+                    host_key="mega",
+                    category=infer_category(fname),
+                    formats=[{"id": "best", "label": "MEGA Encrypted Stream", "ext": Path(fname).suffix.lstrip(".")}],
+                    selected_format="best",
+                    supports_range=True,
+                    status="ready",
+                )
+            ]
+        except Exception as exc:
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=url,
+                    filename=f"mega_{parsed['id']}",
+                    package_name="MEGA",
+                    engine="mega",
+                    host_key="mega",
+                    selected=False,
+                    status="error",
+                    error=str(exc),
+                )
+            ]
+
+    # Public folder: list tree via API
+    folder_id = parsed["id"]
+    folder_key = raw_key[:16]
+    try:
+        with httpx.Client(timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+            resp = client.post(
+                MEGA_API_URL,
+                params={"id": "1", "n": folder_id},
+                json=[{"a": "f", "c": 1, "r": 1}],
+            )
+            data = resp.json()
+        if isinstance(data, int) and data < 0:
+            raise RuntimeError(_api_error_message(data))
+        nodes = (data[0] if isinstance(data, list) and data else {}).get("f") or []
+        if isinstance(nodes, int) and nodes < 0:
+            raise RuntimeError(_api_error_message(nodes))
+
+        # Find folder title from root folder node (t == 1)
+        folder_name = f"MEGA ({folder_id})"
+        items: list[GrabbedItem] = []
+        only_sub = parsed.get("node_id") or ""
+
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            ntype = node.get("t")
+            nid = str(node.get("h") or "")
+            raw_k = str(node.get("k") or "")
+            if not nid or ":" not in raw_k:
+                continue
+            enc_key_b64 = raw_k.split(":", 1)[1]
+            node_raw_key = _aes_ecb_decrypt(mega_b64decode(enc_key_b64), folder_key)
+
+            if ntype == 1 and node.get("h") == folder_id or (ntype == 1 and folder_name == f"MEGA ({folder_id})"):
+                try:
+                    f_attrs = decrypt_attr(str(node.get("a") or ""), node_raw_key[:16])
+                    if f_attrs.get("n"):
+                        folder_name = sanitize_filename(str(f_attrs["n"]), folder_name)
+                except Exception:
+                    pass
+                continue
+
+            if ntype != 0:
+                continue
+            if only_sub and nid != only_sub:
+                continue
+
+            try:
+                aes_key, _nonce = split_file_key(node_raw_key)
+                attrs = decrypt_attr(str(node.get("a") or ""), aes_key)
+                fname = sanitize_filename(str(attrs.get("n") or f"mega_{nid}"))
+            except Exception:
+                fname = f"mega_{nid}.bin"
+
+            node_key_b64 = mega_b64encode(node_raw_key)
+            node_url = f"https://mega.nz/file/{nid}#{node_key_b64}"
+            # Keep folder context encoded in resolved_url marker so download step passes folder_id
+            items.append(
+                GrabbedItem(
+                    url=node_url,
+                    resolved_url=f"mega-node://{folder_id}/{nid}",
+                    filename=fname,
+                    package_name=folder_name,
+                    size_bytes=int(node.get("s") or 0),
+                    engine="mega",
+                    host_key="mega",
+                    category=infer_category(fname),
+                    formats=[{"id": "best", "label": "MEGA Encrypted Stream", "ext": Path(fname).suffix.lstrip(".")}],
+                    selected_format="best",
+                    supports_range=True,
+                    status="ready",
+                )
+            )
+            if len(items) >= 150:
+                break
+
+        for it in items:
+            it.package_name = folder_name
+
+        if items:
+            return items
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=url,
+                filename=folder_name,
+                package_name="MEGA",
+                engine="mega",
+                host_key="mega",
+                selected=False,
+                status="error",
+                error="No downloadable files found in MEGA folder.",
+            )
+        ]
+    except Exception as exc:
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=url,
+                filename=f"mega_{folder_id}",
+                package_name="MEGA",
+                engine="mega",
+                host_key="mega",
+                selected=False,
+                status="error",
+                error=str(exc),
+            )
+        ]
+
+
+def make_ctr_decryptor(aes_key: bytes, iv_nonce: bytes, offset: int = 0) -> tuple[Any, int]:
+    """Create a seekable AES-128-CTR decryptor positioned at exact byte offset."""
+    if Cipher is None:
+        raise RuntimeError("cryptography library is required for MEGA downloads")
+    block_idx = offset // 16
+    intra_skip = offset % 16
+    base_ctr = int.from_bytes(iv_nonce[:8] + b"\x00" * 8, "big") + block_idx
+    counter_bytes = (base_ctr & ((1 << 128) - 1)).to_bytes(16, "big")
+    cipher = Cipher(algorithms.AES(aes_key), modes.CTR(counter_bytes))
+    dec = cipher.decryptor()
+    if intra_skip:
+        dec.update(b"\x00" * intra_skip)
+    return dec, intra_skip
+
+
+def parse_mega_time_left(headers: Any) -> int:
+    """Parse X-MEGA-Time-Left cooldown header (seconds), falling back to 3600s."""
+    raw = str(headers.get("x-mega-time-left") or headers.get("retry-after") or "").strip()
+    if raw.isdigit():
+        return max(60, int(raw))
+    return 3600
+
+
+def stream_mega_file(
+    url: str,
+    resolved_url: str,
+    part_path: Path,
+    consume_rate: Callable[[int, Callable[[], bool]], None],
+    should_stop: Callable[[], bool],
+    on_chunk: Callable[[int, int], None],
+) -> tuple[str, int]:
+    """Download and decrypt a MEGA file with Range resume and HTTP 509 quota handling."""
+    parsed = parse_mega_url(url)
+    if not parsed:
+        raise RuntimeError("Invalid MEGA URL")
+    raw_key = mega_b64decode(parsed["key"])
+
+    folder_id = ""
+    file_id = parsed["id"]
+    if resolved_url.startswith("mega-node://"):
+        parts = resolved_url[len("mega-node://") :].split("/", 1)
+        if len(parts) == 2:
+            folder_id, file_id = parts[0], parts[1]
+
+    meta = fetch_mega_file_download(file_id, raw_key, folder_id=folder_id)
+    dl_url = meta["dl_url"]
+    total_size = int(meta["size"])
+    aes_key = meta["aes_key"]
+    iv_nonce = meta["iv_nonce"]
+    filename = meta["filename"]
+
+    part_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = part_path.stat().st_size if part_path.exists() else 0
+    if existing > total_size > 0:
+        existing = 0
+
+    if existing == total_size and total_size > 0:
+        on_chunk(existing, total_size)
+        return filename, total_size
+
+    headers = {"User-Agent": USER_AGENT}
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+
+    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+        with client.stream("GET", dl_url, headers=headers) as resp:
+            if resp.status_code == 509:
+                wait_s = parse_mega_time_left(resp.headers)
+                raise MegaQuotaExceeded(wait_s)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"MEGA stream returned HTTP {resp.status_code}")
+
+            append = resp.status_code == 206 and existing > 0
+            offset = existing if append else 0
+            mode = "ab" if append else "wb"
+            dec, _ = make_ctr_decryptor(aes_key, iv_nonce, offset=offset)
+
+            written = offset
+            with open(part_path, mode) as fp:
+                for enc_chunk in resp.iter_bytes(chunk_size=65536):
+                    if should_stop():
+                        break
+                    consume_rate(len(enc_chunk), should_stop)
+                    if should_stop():
+                        break
+                    plain_chunk = dec.update(enc_chunk)
+                    fp.write(plain_chunk)
+                    written += len(plain_chunk)
+                    on_chunk(written, total_size)
+                if not should_stop():
+                    tail = dec.finalize()
+                    if tail:
+                        fp.write(tail)
+                        written += len(tail)
+                        on_chunk(written, total_size)
+
+    return filename, total_size

@@ -80,6 +80,13 @@ class DownloadItem:
     codec: str = "auto"
     ydl_format_spec: str = ""
     extra_headers: dict[str, str] = field(default_factory=dict)
+    host_key: str = ""
+    quota_reset_at: float = 0.0
+    seeders: int = 0
+    peers: int = 0
+    upload_bps: float = 0.0
+    share_ratio: float = 0.0
+    torrent_gid: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -119,6 +126,13 @@ class DownloadItem:
             codec=str(data.get("codec", "auto") or "auto"),
             ydl_format_spec=str(data.get("ydl_format_spec", "") or ""),
             extra_headers={str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {},
+            host_key=str(data.get("host_key", "") or ""),
+            quota_reset_at=float(data.get("quota_reset_at", 0.0) or 0.0),
+            seeders=int(data.get("seeders", 0) or 0),
+            peers=int(data.get("peers", 0) or 0),
+            upload_bps=float(data.get("upload_bps", 0.0) or 0.0),
+            share_ratio=float(data.get("share_ratio", 0.0) or 0.0),
+            torrent_gid=str(data.get("torrent_gid", "") or ""),
         )
 
 
@@ -159,6 +173,8 @@ class GrabbedItem:
     audio_streams: list[dict[str, Any]] = field(default_factory=list)
     resolved_format_spec: str = ""
     extra_headers: dict[str, str] = field(default_factory=dict)
+    host_key: str = ""
+    can_open_browser: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -200,6 +216,8 @@ class GrabbedItem:
             audio_streams=list(data.get("audio_streams") or []),
             resolved_format_spec=str(data.get("resolved_format_spec", "") or ""),
             extra_headers={str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {},
+            host_key=str(data.get("host_key", "") or ""),
+            can_open_browser=bool(data.get("can_open_browser", False)),
         )
 
 
@@ -221,6 +239,11 @@ class AppSettings:
     default_quality: str = "best"  # best | 2160p | 1080p | 720p | audio_mp3 | audio_flac
     cookies_browser: str = "none"  # none | file | firefox | chrome | chromium | brave | edge | ...
     cookies_file: str = ""  # path to a Netscape cookies.txt (used when cookies_browser == "file")
+    debrid_provider: str = "none"  # none | realdebrid | alldebrid | torbox
+    debrid_api_key: str = ""
+    quota_auto_resume: bool = True
+    torrent_upload_limit_kbps: int = 0
+    torrent_seed_ratio: float = 0.0
     show_speed_graph: bool = True
     notifications: bool = True
 
@@ -231,6 +254,7 @@ class AppSettings:
     def from_dict(cls, data: dict[str, Any]) -> "AppSettings":
         defaults = cls()
         cb = str(data.get("cookies_browser", defaults.cookies_browser)).lower()
+        dp = str(data.get("debrid_provider", defaults.debrid_provider)).lower()
         return cls(
             download_dir=str(data.get("download_dir") or defaults.download_dir),
             max_concurrent=max(1, min(10, int(data.get("max_concurrent", defaults.max_concurrent)))),
@@ -254,11 +278,16 @@ class AppSettings:
             default_quality=(
                 data.get("default_quality")
                 if data.get("default_quality")
-                in ("best", "2160p", "1080p", "720p", "audio_mp3", "audio_flac")
+                in ("best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "audio_mp3", "audio_flac")
                 else defaults.default_quality
             ),
             cookies_browser=cb if cb in VALID_COOKIES_BROWSERS else defaults.cookies_browser,
             cookies_file=str(data.get("cookies_file", defaults.cookies_file) or ""),
+            debrid_provider=dp if dp in ("none", "realdebrid", "alldebrid", "torbox") else defaults.debrid_provider,
+            debrid_api_key=str(data.get("debrid_api_key", defaults.debrid_api_key) or "").strip(),
+            quota_auto_resume=bool(data.get("quota_auto_resume", defaults.quota_auto_resume)),
+            torrent_upload_limit_kbps=max(0, int(data.get("torrent_upload_limit_kbps", defaults.torrent_upload_limit_kbps))),
+            torrent_seed_ratio=float(data.get("torrent_seed_ratio", defaults.torrent_seed_ratio) or 0.0),
             show_speed_graph=bool(data.get("show_speed_graph", defaults.show_speed_graph)),
             notifications=bool(data.get("notifications", defaults.notifications)),
         )

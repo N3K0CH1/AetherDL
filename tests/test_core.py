@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.2")
+        self.assertEqual(APP_VERSION, "1.2.3")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.2")
+                self.assertEqual(init_data["app"]["version"], "1.2.3")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -2356,6 +2356,93 @@ class AetherCoreTests(unittest.TestCase):
             self.assertEqual(st["status"], "active")
             self.assertEqual(st["totalLength"], "4096")
             self.assertEqual(st["bittorrent"]["info"]["name"], "Ubuntu.iso")
+            mgr.shutdown()
+
+    def test_v123_announce_all_tiers_and_tracker_priority(self) -> None:
+        import sys
+        import types
+        from unittest.mock import MagicMock, patch
+        from aether_dl.torrent_engine import (
+            DEFAULT_PUBLIC_TRACKERS,
+            LibtorrentSessionManager,
+            _bencode_raw,
+            bdecode,
+            inject_trackers_into_torrent,
+            parse_torrent_bytes,
+        )
+
+        # 1. Blochy 90-tier public .torrent promotes DEFAULT_PUBLIC_TRACKERS near top while keeping SHA-1 hash
+        stale = [f"udp://dead{i}.example.invalid:6969/announce" for i in range(90)]
+        pub_raw = _bencode_raw(
+            {
+                b"announce": stale[0].encode("utf-8"),
+                b"announce-list": [[t.encode("utf-8")] for t in stale],
+                b"info": {b"name": b"Topaz.rar", b"piece length": 65536, b"pieces": b"\x04" * 20, b"length": 4096},
+            }
+        )
+        orig_hash = parse_torrent_bytes(pub_raw)["info_hash"]
+        injected = inject_trackers_into_torrent(pub_raw, ["udp://magnet.tracker:1337/announce"])
+        self.assertEqual(parse_torrent_bytes(injected)["info_hash"], orig_hash)
+        tiers = [tier[0].decode("utf-8") for tier in bdecode(injected)[b"announce-list"]]
+        self.assertEqual(tiers[0], "udp://magnet.tracker:1337/announce")
+        opentrackr_pos = tiers.index(DEFAULT_PUBLIC_TRACKERS[0])
+        self.assertLess(opentrackr_pos, 10)
+
+        # Private torrent must NEVER get public trackers injected
+        priv_raw = _bencode_raw(
+            {
+                b"announce": b"https://private.site/ann",
+                b"info": {b"name": b"Priv.bin", b"piece length": 65536, b"pieces": b"\x05" * 20, b"length": 4096, b"private": 1},
+            }
+        )
+        priv_inj = inject_trackers_into_torrent(priv_raw)
+        self.assertNotIn(DEFAULT_PUBLIC_TRACKERS[0].encode("utf-8"), priv_inj)
+
+        # 2. LibtorrentSessionManager configures all-tiers, dual-stack, unbounded active slots & stall recovery
+        fake_lt = types.ModuleType("libtorrent")
+        fake_st = types.SimpleNamespace(
+            error="",
+            total_wanted=4096,
+            total_wanted_done=0,
+            total_payload_upload=0,
+            download_rate=0,
+            upload_rate=0,
+            num_peers=0,
+            num_seeds=0,
+            paused=False,
+            is_finished=False,
+            has_metadata=True,
+            name="Topaz.rar",
+        )
+        fake_handle = MagicMock()
+        fake_handle.is_valid.return_value = True
+        fake_handle.status.return_value = fake_st
+        fake_ses = MagicMock()
+        fake_ses.add_torrent.return_value = fake_handle
+        fake_lt.session = MagicMock(return_value=fake_ses)  # type: ignore[attr-defined]
+        fake_lt.parse_magnet_uri = MagicMock(return_value=MagicMock(trackers=[]))  # type: ignore[attr-defined]
+
+        with patch.dict(sys.modules, {"libtorrent": fake_lt}):
+            mgr = LibtorrentSessionManager()
+            mgr.ensure_running(listen_port=6881, max_peers=55, enable_dht=True)
+            cfg = fake_lt.session.call_args[0][0]
+            self.assertEqual(cfg["listen_interfaces"], "0.0.0.0:6881,[::]:6881")
+            self.assertTrue(cfg["announce_to_all_tiers"])
+            self.assertTrue(cfg["announce_to_all_trackers"])
+            self.assertEqual(cfg["active_downloads"], -1)
+            self.assertEqual(cfg["active_seeds"], -1)
+            self.assertEqual(cfg["active_limit"], -1)
+            self.assertGreaterEqual(cfg["connections_limit"], 200)
+
+            gid = mgr.add_magnet("magnet:?xt=urn:btih:3F6F34A672141729F9950964AF7B801019F2B687", "/tmp")
+            fake_handle.set_max_connections.assert_called_with(55)
+            # Simulate 25s stall with 0 peers -> tell_status should trigger force_reannounce & force_dht_announce
+            mgr._meta_times[gid] = (0.0, 0.0)
+            with patch("aether_dl.torrent_engine.time.monotonic", return_value=25.0):
+                st = mgr.tell_status(gid)
+            self.assertEqual(st["status"], "active")
+            fake_handle.force_reannounce.assert_called_once()
+            fake_handle.force_dht_announce.assert_called_once()
             mgr.shutdown()
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -56,6 +57,9 @@ class AetherWindow(Gtk.ApplicationWindow):
         self._last_clip_hash = ""
         self._own_copied_hash = ""
         self._clip_seeded = False
+        self._clip_cancellable: Gio.Cancellable | None = None
+        self._last_cursor_name = ""
+        self._cursor_cache: dict[str, Gdk.Cursor | None] = {}
         self._notif_ready = bool(Notify and Notify.init(APP_NAME))
 
         # Configure WebKitGTK 6.0 UserContentManager & WebView
@@ -173,7 +177,13 @@ class AetherWindow(Gtk.ApplicationWindow):
 
     def _on_pointer_motion(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
         _edge, cursor_name = self._edge_at(x, y)
-        self.set_cursor(Gdk.Cursor.new_from_name(cursor_name, None))
+        if cursor_name != self._last_cursor_name:
+            self._last_cursor_name = cursor_name
+            cur = self._cursor_cache.get(cursor_name)
+            if cur is None and cursor_name not in self._cursor_cache:
+                cur = Gdk.Cursor.new_from_name(cursor_name, None)
+                self._cursor_cache[cursor_name] = cur
+            self.set_cursor(cur)
 
     def _on_pointer_pressed(
         self, gesture: Gtk.GestureClick, _n_press: int, x: float, y: float
@@ -263,16 +273,46 @@ class AetherWindow(Gtk.ApplicationWindow):
         if self.is_active() and self.bridge.settings.clipboard_monitor and self._clipboard:
             self._check_clipboard(self._clipboard)
 
+    def _clipboard_has_text(self, clipboard: Gdk.Clipboard) -> bool:
+        try:
+            formats = clipboard.get_formats()
+            if formats is None:
+                return True
+            if formats.contain_gtype(GObject.TYPE_STRING):
+                return True
+            for mime in formats.get_mime_types() or []:
+                mlow = str(mime or "").lower()
+                if mlow.startswith("text/") or mlow in ("utf8_string", "string", "text"):
+                    return True
+            return False
+        except Exception:
+            return True
+
     def _check_clipboard(self, clipboard: Gdk.Clipboard) -> None:
-        clipboard.read_text_async(None, self._on_clipboard_text_ready)
+        if not self._clipboard_has_text(clipboard):
+            self._clip_seeded = True
+            return
+        if self._clip_cancellable is not None:
+            try:
+                self._clip_cancellable.cancel()
+            except Exception:
+                pass
+        cancellable = Gio.Cancellable()
+        self._clip_cancellable = cancellable
+        clipboard.read_text_async(cancellable, self._on_clipboard_text_ready)
 
     def _on_clipboard_text_ready(self, clipboard: Gdk.Clipboard, res: Gio.AsyncResult) -> None:
         try:
             text = clipboard.read_text_finish(res)
+        except GLib.Error as err:
+            if err.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                return
+            self._clip_seeded = True
+            return
         except Exception:
             self._clip_seeded = True
             return
-        if not text:
+        if not text or len(text) > 512_000:
             self._clip_seeded = True
             return
         digest = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
@@ -283,9 +323,13 @@ class AetherWindow(Gtk.ApplicationWindow):
         if digest == self._last_clip_hash or digest == self._own_copied_hash:
             return
         self._last_clip_hash = digest
-        urls = extract_urls(text)
-        if urls:
-            self.bridge.grab_links_from_text("\n".join(urls), source="clipboard")
+
+        def _scan_and_grab(raw_text: str) -> None:
+            urls = extract_urls(raw_text)
+            if urls:
+                self.bridge.grab_links_from_text("\n".join(urls), source="clipboard")
+
+        threading.Thread(target=_scan_and_grab, args=(text,), name="aether-clip-scan", daemon=True).start()
 
     def read_clipboard_text(self, callback: Callable[[str | None], None]) -> None:
         if not self._clipboard:
@@ -441,6 +485,12 @@ class AetherWindow(Gtk.ApplicationWindow):
         self.capture_manager.clear_session_data(on_done=callback)
 
     def _on_close_request(self, *_args: object) -> bool:
+        if self._clip_cancellable is not None:
+            try:
+                self._clip_cancellable.cancel()
+            except Exception:
+                pass
+        self.bridge.shutdown()
         self.downloader.shutdown()
         self.capture_manager.close_window(force=True)
         self.db.close()

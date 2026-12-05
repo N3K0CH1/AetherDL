@@ -813,6 +813,8 @@ class DownloadManager:
     def shutdown(self) -> None:
         self._stop_manager.set()
         self.pause_all()
+        if self._scheduler_thread.is_alive():
+            self._scheduler_thread.join(timeout=1.5)
         with self._lock:
             threads = list(self._active_threads.values())
         for t in threads:
@@ -1447,7 +1449,9 @@ class DownloadManager:
             latest = self._items.get(download_id)
             if latest:
                 target_path = Path(latest.save_dir) / latest.filename
-        part_path.replace(target_path)
+        renamed_part = Path(f"{target_path}.aetherpart")
+        src_part = renamed_part if renamed_part.exists() else part_path
+        src_part.replace(target_path)
         return target_path
 
     def _http_headers(self, url: str, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -1612,7 +1616,9 @@ class DownloadManager:
             latest = self._items.get(download_id)
             if latest:
                 target_path = Path(latest.save_dir) / latest.filename
-        part_path.replace(target_path)
+        renamed_part = Path(f"{target_path}.aetherpart")
+        src_part = renamed_part if renamed_part.exists() else part_path
+        src_part.replace(target_path)
         return target_path
 
     def _apply_http_headers(
@@ -1961,6 +1967,7 @@ class DownloadManager:
                             it = self._items.get(download_id)
                             if it and it.filename != cd_name:
                                 it.filename = _unique_target_path(part_path.parent, cd_name).name
+                                part_path = Path(f"{part_path.parent / it.filename}.aetherpart")
                                 self.db.upsert_download(it)
                 clen_raw = resp.headers.get("content-length") or ""
                 stream_len = int(clen_raw) if str(clen_raw).isdigit() else 0
@@ -2058,6 +2065,7 @@ class DownloadManager:
                                     it = self._items.get(download_id)
                                     if it and it.filename != cd_name:
                                         it.filename = _unique_target_path(part_path.parent, cd_name).name
+                                        part_path = Path(f"{part_path.parent / it.filename}.aetherpart")
                                         self.db.upsert_download(it)
 
                         clen_raw = resp.headers.get("content-length") or ""

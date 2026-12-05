@@ -1342,6 +1342,7 @@ class ChromiumCaptureManager:
         self._on_unwrapped_url = on_unwrapped_url
         self._extra_args = list(extra_args or [])
         self._lock = threading.RLock()
+        self._launch_lock = threading.Lock()
         self._proc: subprocess.Popen[Any] | None = None
         self._ws: _CdpWebSocket | None = None
         self._cdp_port = 0
@@ -1402,117 +1403,118 @@ class ChromiumCaptureManager:
         if not clean:
             raise ValueError("Empty URL")
 
-        root = _chromium_capture_root()
-        profile_dir = root / "profile"
-        staging_dir = root / "staging"
-        with self._lock:
-            self._staging_dir = staging_dir
-            self._browser_short_name = str(browser_spec.get("short_name") or "Chrome")
-            self._context = {
-                "orig_url": clean,
-                "save_dir": save_dir or self.bridge.settings.download_dir,
-                "grabbed_id": grabbed_id,
-                "replace_download_id": replace_download_id,
-            }
-            self._unwrap_mode = bool(unwrap_mode)
-            self._preintercept_claimed = False
-            self._recent_requests.clear()
-            self._current_url = clean
+        with self._launch_lock:
+            root = _chromium_capture_root()
+            profile_dir = root / "profile"
+            staging_dir = root / "staging"
+            with self._lock:
+                self._staging_dir = staging_dir
+                self._browser_short_name = str(browser_spec.get("short_name") or "Chrome")
+                self._context = {
+                    "orig_url": clean,
+                    "save_dir": save_dir or self.bridge.settings.download_dir,
+                    "grabbed_id": grabbed_id,
+                    "replace_download_id": replace_download_id,
+                }
+                self._unwrap_mode = bool(unwrap_mode)
+                self._preintercept_claimed = False
+                self._recent_requests.clear()
+                self._current_url = clean
 
-        if self.is_running():
-            if self._navigate_existing(clean):
-                return
-            self._terminate_proc()
+            if self.is_running():
+                if self._navigate_existing(clean):
+                    return
+                self._terminate_proc()
 
-        cdp_port = _free_local_port()
-        chrome_args = [
-            f"--user-data-dir={profile_dir}",
-            f"--remote-debugging-port={cdp_port}",
-            "--remote-debugging-address=127.0.0.1",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--window-size=1040,760",
-            *self._extra_args,
-            f"--app={clean}",
-        ]
-        if browser_spec.get("kind") == "flatpak":
-            fp_id = str(browser_spec.get("flatpak_id") or "")
-            cmd = ["flatpak", "run", f"--filesystem={root}", fp_id, *chrome_args]
-        else:
-            base_cmd = list(browser_spec.get("command") or [])
-            if not base_cmd:
-                raise RuntimeError("Missing browser executable")
-            cmd = [*base_cmd, *chrome_args]
+            cdp_port = _free_local_port()
+            chrome_args = [
+                f"--user-data-dir={profile_dir}",
+                f"--remote-debugging-port={cdp_port}",
+                "--remote-debugging-address=127.0.0.1",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--window-size=1040,760",
+                *self._extra_args,
+                f"--app={clean}",
+            ]
+            if browser_spec.get("kind") == "flatpak":
+                fp_id = str(browser_spec.get("flatpak_id") or "")
+                cmd = ["flatpak", "run", f"--filesystem={root}", fp_id, *chrome_args]
+            else:
+                base_cmd = list(browser_spec.get("command") or [])
+                if not base_cmd:
+                    raise RuntimeError("Missing browser executable")
+                cmd = [*base_cmd, *chrome_args]
 
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        ver_info: dict[str, Any] | None = None
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            try:
-                r = httpx.get(f"http://127.0.0.1:{cdp_port}/json/version", timeout=0.5)
-                if r.status_code == 200:
-                    ver_info = r.json()
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            ver_info: dict[str, Any] | None = None
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
                     break
-            except Exception:
-                time.sleep(0.2)
+                try:
+                    r = httpx.get(f"http://127.0.0.1:{cdp_port}/json/version", timeout=0.5)
+                    if r.status_code == 200:
+                        ver_info = r.json()
+                        break
+                except Exception:
+                    time.sleep(0.2)
 
-        if not ver_info or not ver_info.get("webSocketDebuggerUrl"):
+            if not ver_info or not ver_info.get("webSocketDebuggerUrl"):
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                raise RuntimeError("Timed out connecting to Chromium DevTools Protocol")
+
             try:
-                proc.terminate()
-            except Exception:
-                pass
-            raise RuntimeError("Timed out connecting to Chromium DevTools Protocol")
-
-        try:
-            ws = _CdpWebSocket(
-                str(ver_info["webSocketDebuggerUrl"]),
-                on_event=self._on_cdp_event,
-                on_disconnect=self._on_ws_disconnect,
-                timeout=5.0,
-            )
-        except Exception:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            raise
-
-        with self._lock:
-            self._proc = proc
-            self._ws = ws
-            self._cdp_port = cdp_port
-            self._user_agent = str(ver_info.get("User-Agent") or USER_AGENT)
-
-        try:
-            ws.call(
-                "Browser.setDownloadBehavior",
-                {"behavior": "allowAndName", "downloadPath": str(staging_dir), "eventsEnabled": True},
-                timeout=4.0,
-            )
-            ws.call("Target.setDiscoverTargets", {"discover": True}, timeout=4.0)
-            try:
-                ws.call(
-                    "Fetch.enable",
-                    {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]},
-                    timeout=4.0,
+                ws = _CdpWebSocket(
+                    str(ver_info["webSocketDebuggerUrl"]),
+                    on_event=self._on_cdp_event,
+                    on_disconnect=self._on_ws_disconnect,
+                    timeout=5.0,
                 )
             except Exception:
-                pass
-            t_res = ws.call("Target.getTargets", {}, timeout=3.0)
-            for t in t_res.get("targetInfos") or []:
-                if t.get("type") == "page":
-                    self._bind_primary_target(str(t.get("targetId") or ""))
-                    break
-        except Exception as exc:
-            self._terminate_proc()
-            raise RuntimeError(f"Failed initializing Chromium CDP capture: {exc}") from exc
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                raise
+
+            with self._lock:
+                self._proc = proc
+                self._ws = ws
+                self._cdp_port = cdp_port
+                self._user_agent = str(ver_info.get("User-Agent") or USER_AGENT)
+
+            try:
+                ws.call(
+                    "Browser.setDownloadBehavior",
+                    {"behavior": "allowAndName", "downloadPath": str(staging_dir), "eventsEnabled": True},
+                    timeout=4.0,
+                )
+                ws.call("Target.setDiscoverTargets", {"discover": True}, timeout=4.0)
+                try:
+                    ws.call(
+                        "Fetch.enable",
+                        {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]},
+                        timeout=4.0,
+                    )
+                except Exception:
+                    pass
+                t_res = ws.call("Target.getTargets", {}, timeout=3.0)
+                for t in t_res.get("targetInfos") or []:
+                    if t.get("type") == "page":
+                        self._bind_primary_target(str(t.get("targetId") or ""))
+                        break
+            except Exception as exc:
+                self._terminate_proc()
+                raise RuntimeError(f"Failed initializing Chromium CDP capture: {exc}") from exc
 
     def _bind_primary_target(self, target_id: str) -> None:
         if not target_id or not self._ws:
@@ -2124,6 +2126,7 @@ class CaptureSessionManager:
         self._lock = threading.RLock()
         self._hidden_mode = False
         self._use_chromium_on_reveal = False
+        self._chromium_launching = False
         self._reveal_timer_id: int | None = None
         self._settle_timer_id: int | None = None
         self._chromium = ChromiumCaptureManager(bridge, on_unwrapped_url=self._on_unwrapped_url)
@@ -2161,7 +2164,79 @@ class CaptureSessionManager:
         return self._session
 
     def is_window_open(self) -> bool:
-        return (self._window is not None and self._window.is_visible()) or self._chromium.is_running()
+        with self._lock:
+            launching = self._chromium_launching
+        return (self._window is not None and self._window.is_visible()) or self._chromium.is_running() or launching
+
+    def _open_webkit_window(
+        self,
+        url: str,
+        *,
+        effective_hidden: bool,
+        effective_unwrap: bool,
+        chromium_spec: dict[str, Any] | None,
+    ) -> None:
+        if WebKit is None or Gtk is None:
+            return
+        session = self._ensure_session()
+        if self._window is None:
+            self._window = AetherCaptureWindow(
+                self.parent_window,
+                session,
+                on_close=self._on_window_closed,
+                on_load_finished=self._on_capture_load_finished,
+                on_unwrapped_url=self._on_unwrapped_url,
+            )
+        self._window.load_url(url, unwrap_mode=effective_unwrap)
+        if effective_hidden and GLib is not None:
+            self._hidden_mode = True
+            self._use_chromium_on_reveal = chromium_spec is not None
+            self._reveal_timer_id = GLib.timeout_add(5000, self._reveal_hidden_window)
+        else:
+            self._hidden_mode = False
+            self._use_chromium_on_reveal = False
+            self._window.present()
+
+    def _launch_chromium_async(
+        self,
+        url: str,
+        chromium_spec: dict[str, Any],
+        *,
+        save_dir: str,
+        grabbed_id: str,
+        replace_download_id: str,
+        unwrap_mode: bool,
+    ) -> None:
+        with self._lock:
+            self._chromium_launching = True
+
+        def _worker() -> None:
+            try:
+                self._chromium.open_url(
+                    url,
+                    chromium_spec,
+                    save_dir=save_dir,
+                    grabbed_id=grabbed_id,
+                    replace_download_id=replace_download_id,
+                    unwrap_mode=unwrap_mode,
+                )
+            except Exception:
+                # Graceful fallback to in-app WebKitGTK if system Chromium fails to launch
+                if GLib is not None:
+                    GLib.idle_add(
+                        lambda: self._open_webkit_window(
+                            url,
+                            effective_hidden=False,
+                            effective_unwrap=unwrap_mode,
+                            chromium_spec=None,
+                        )
+                        or False
+                    )
+            finally:
+                with self._lock:
+                    self._chromium_launching = False
+
+        threading.Thread(target=_worker, name="aether-cdp-launch", daemon=True).start()
 
     def _active_chromium_spec(self) -> dict[str, Any] | None:
         pref = getattr(self.bridge.settings, "capture_browser", "auto")
@@ -2203,42 +2278,24 @@ class CaptureSessionManager:
                 except Exception:
                     pass
                 self._window = None
-            try:
-                self._chromium.open_url(
-                    url,
-                    chromium_spec,
-                    save_dir=eff_save_dir,
-                    grabbed_id=grabbed_id,
-                    replace_download_id=replace_download_id,
-                    unwrap_mode=effective_unwrap,
-                )
-                self._hidden_mode = False
-                self._use_chromium_on_reveal = False
-                return
-            except Exception:
-                # Graceful fallback to in-app WebKitGTK if system Chromium fails to launch
-                pass
-
-        if WebKit is None or Gtk is None:
-            return
-        session = self._ensure_session()
-        if self._window is None:
-            self._window = AetherCaptureWindow(
-                self.parent_window,
-                session,
-                on_close=self._on_window_closed,
-                on_load_finished=self._on_capture_load_finished,
-                on_unwrapped_url=self._on_unwrapped_url,
-            )
-        self._window.load_url(url, unwrap_mode=effective_unwrap)
-        if effective_hidden and GLib is not None:
-            self._hidden_mode = True
-            self._use_chromium_on_reveal = chromium_spec is not None
-            self._reveal_timer_id = GLib.timeout_add(5000, self._reveal_hidden_window)
-        else:
             self._hidden_mode = False
             self._use_chromium_on_reveal = False
-            self._window.present()
+            self._launch_chromium_async(
+                url,
+                chromium_spec,
+                save_dir=eff_save_dir,
+                grabbed_id=grabbed_id,
+                replace_download_id=replace_download_id,
+                unwrap_mode=effective_unwrap,
+            )
+            return
+
+        self._open_webkit_window(
+            url,
+            effective_hidden=effective_hidden,
+            effective_unwrap=effective_unwrap,
+            chromium_spec=chromium_spec,
+        )
 
     def _on_unwrapped_url(self, final_url: str) -> None:
         self._cancel_hidden_timers()
@@ -2308,17 +2365,15 @@ class CaptureSessionManager:
                     except Exception:
                         pass
                     self._window = None
-                try:
-                    self._chromium.open_url(
-                        url,
-                        chromium_spec,
-                        save_dir=self._context.get("save_dir", ""),
-                        grabbed_id=self._context.get("grabbed_id", ""),
-                        replace_download_id=self._context.get("replace_download_id", ""),
-                    )
-                    return False
-                except Exception:
-                    pass
+                self._launch_chromium_async(
+                    url,
+                    chromium_spec,
+                    save_dir=self._context.get("save_dir", ""),
+                    grabbed_id=self._context.get("grabbed_id", ""),
+                    replace_download_id=self._context.get("replace_download_id", ""),
+                    unwrap_mode=False,
+                )
+                return False
         if self._window is not None:
             self._window.present()
         return False
@@ -2380,10 +2435,29 @@ class CaptureSessionManager:
 
     def clear_session_data(self, on_done: Any = None) -> None:
         clear_capture_cookies()
-        self._chromium.clear_session_data()
+        state_lock = threading.Lock()
+        pending = [2 if WebKit is not None else 1]
+
+        def _finish_one() -> None:
+            done_all = False
+            with state_lock:
+                pending[0] -= 1
+                done_all = pending[0] <= 0
+            if done_all and on_done:
+                if GLib is not None:
+                    GLib.idle_add(lambda: on_done() or False)
+                else:
+                    on_done()
+
+        def _clear_chromium() -> None:
+            try:
+                self._chromium.clear_session_data()
+            except Exception:
+                pass
+            _finish_one()
+
+        threading.Thread(target=_clear_chromium, name="aether-cdp-clear", daemon=True).start()
         if WebKit is None:
-            if on_done:
-                on_done()
             return
         session = self._ensure_session()
         wdm = session.get_website_data_manager()
@@ -2393,8 +2467,7 @@ class CaptureSessionManager:
                 _wdm.clear_finish(res)
             except Exception:
                 pass
-            if on_done:
-                on_done()
+            _finish_one()
 
         wdm.clear(WebKit.WebsiteDataTypes.ALL, 0, None, _finished)
 

@@ -1006,6 +1006,7 @@ class Aria2RpcManager:
                 f"--max-overall-upload-limit={ul_str}",
                 f"--seed-ratio={ratio_str}",
                 "--bt-stop-timeout=0",
+                f"--stop-with-process={os.getpid()}",
             ]
             if enable_dht:
                 dht_path = _dht_file_path()

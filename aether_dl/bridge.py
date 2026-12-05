@@ -68,6 +68,7 @@ class Bridge:
         self._grab_lock = threading.RLock()
         self._grabbed: list[GrabbedItem] = []
         self._analyzing_count = 0
+        self._shutting_down = False
         self._analyzer_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="aether-grab")
 
         self.downloader.set_callbacks(
@@ -92,6 +93,8 @@ class Bridge:
 
     def emit_event(self, event_name: str, payload: Any) -> None:
         """Send an asynchronous event to the frontend on the GTK main thread."""
+        if getattr(self, "_shutting_down", False):
+            return
         serialized = json.dumps(payload, ensure_ascii=False)
         js = (
             f"window.AetherBridge && window.AetherBridge.onEvent("
@@ -100,13 +103,21 @@ class Bridge:
         GLib.idle_add(self.window.eval_js, js)
 
     def _reply(self, req_id: str | None, ok: bool, data: Any = None, error: str | None = None) -> None:
-        if not req_id:
+        if not req_id or getattr(self, "_shutting_down", False):
             return
         js = (
             f"window.AetherBridge && window.AetherBridge.onResponse("
             f"{json.dumps(req_id)}, {json.dumps(ok)}, {json.dumps(data)}, {json.dumps(error)});"
         )
         GLib.idle_add(self.window.eval_js, js)
+
+    def shutdown(self) -> None:
+        """Stop accepting new UI events and shut down background link analysis workers."""
+        self._shutting_down = True
+        try:
+            self._analyzer_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
 
     def handle_message(self, raw_json: str) -> None:
         """Parse and execute a JSON message sent from JS."""
@@ -135,13 +146,23 @@ class Bridge:
 
         if action == "import_link_file":
             self.window.pick_text_file(
-                lambda content, fname: self._handle_imported_file(req_id, content, fname)
+                lambda content, fname: threading.Thread(
+                    target=self._handle_imported_file,
+                    args=(req_id, content, fname),
+                    name="aether-import",
+                    daemon=True,
+                ).start()
             )
             return
 
         if action == "paste_and_grab":
             self.window.read_clipboard_text(
-                lambda text: self._handle_paste_and_grab(req_id, text)
+                lambda text: threading.Thread(
+                    target=self._handle_paste_and_grab,
+                    args=(req_id, text),
+                    name="aether-paste-grab",
+                    daemon=True,
+                ).start()
             )
             return
 
@@ -395,14 +416,21 @@ class Bridge:
             return {"id": did, "sha256": digest}
 
         if action == "download_redownload":
+            from .host_resolvers import is_file_host
+
             did = str(payload.get("id") or "")
             snap = self.downloader.get_snapshot()["downloads"]
             src = next((d for d in snap if d["id"] == did), None)
             if not src:
                 raise ValueError("Download item not found")
+            resolved_url = (
+                src["url"]
+                if (src["engine"] == "http" and is_file_host(src["url"]))
+                else (src.get("resolved_url") or src["url"])
+            )
             new_dl = DownloadItem(
                 url=src["url"],
-                resolved_url=src.get("resolved_url") or src["url"],
+                resolved_url=resolved_url,
                 filename=src["filename"],
                 package_name=src["package_name"],
                 save_dir=src["save_dir"] or self.settings.download_dir,
@@ -414,6 +442,12 @@ class Bridge:
                 total_bytes=int(src.get("total_bytes") or 0),
                 supports_range=bool(src.get("supports_range", False)),
                 auto_extract=self.settings.auto_extract,
+                bitrate_kbps=int(src.get("bitrate_kbps") or 0),
+                is_live=bool(src.get("is_live", False)),
+                live_from_start=bool(src.get("live_from_start", False)),
+                container=str(src.get("container") or "auto"),
+                codec=str(src.get("codec") or "auto"),
+                ydl_format_spec=str(src.get("ydl_format_spec") or ""),
                 host_key=str(src.get("host_key") or ""),
                 status="queued",
             )
@@ -463,6 +497,8 @@ class Bridge:
             new_settings = AppSettings.from_dict(merged)
             theme_changed = new_settings.theme != self.settings.theme
             self.settings = new_settings
+            if hasattr(self.window, "settings"):
+                self.window.settings = new_settings
             self.db.save_settings(new_settings)
             self.downloader.update_settings(new_settings)
             if theme_changed:
@@ -614,18 +650,17 @@ class Bridge:
         cookies_file = self.settings.cookies_file
         debrid_provider = self.settings.debrid_provider
         debrid_api_key = self.settings.debrid_api_key
-        needs_browser_cookies = any(
-            not (
-                u.lower().startswith(("magnet:", "ftp://", "ftps://", "data:"))
-                or (urlparse(u).hostname or "").lower() in ("mega.nz", "mega.co.nz")
-                or (urlparse(u).hostname or "").lower().endswith((".mega.nz", ".mega.co.nz"))
+        cookie_check_lock = threading.Lock()
+        cookie_checked = [False]
+
+        def _url_needs_cookies(u: str) -> bool:
+            low = u.lower()
+            host = (urlparse(u).hostname or "").lower()
+            return not (
+                low.startswith(("magnet:", "ftp://", "ftps://", "data:"))
+                or host in ("mega.nz", "mega.co.nz")
+                or host.endswith((".mega.nz", ".mega.co.nz"))
             )
-            for u in urls
-        )
-        if cookies_browser != "none" and needs_browser_cookies:
-            ck = prepare_cookies(cookies_browser, cookies_file)
-            if not ck.ok:
-                self.emit_event("toast", {"type": "warning", "title": "Cookies unavailable", "message": ck.message + " Continuing without cookies."})
 
         with self._grab_lock:
             self._analyzing_count += len(urls)
@@ -634,6 +669,23 @@ class Bridge:
         def analyze_one(target_url: str) -> None:
             direct_enqueue: list[DownloadItem] = []
             try:
+                if cookies_browser != "none" and _url_needs_cookies(target_url):
+                    should_check_cookies = False
+                    with cookie_check_lock:
+                        if not cookie_checked[0]:
+                            cookie_checked[0] = True
+                            should_check_cookies = True
+                    if should_check_cookies:
+                        ck = prepare_cookies(cookies_browser, cookies_file)
+                        if not ck.ok:
+                            self.emit_event(
+                                "toast",
+                                {
+                                    "type": "warning",
+                                    "title": "Cookies unavailable",
+                                    "message": ck.message + " Continuing without cookies.",
+                                },
+                            )
                 found = analyze_url(
                     target_url,
                     deep_page_scan=deep_scan,
@@ -666,7 +718,8 @@ class Bridge:
                                 self._grabbed.insert(0, item)
                                 existing_urls.add(item.url)
                 if (
-                    len(urls) == 1
+                    not getattr(self, "_shutting_down", False)
+                    and len(urls) == 1
                     and len(error_items) == 1
                     and error_items[0].can_open_browser
                     and (instant or self.settings.auto_open_capture)
@@ -684,17 +737,18 @@ class Bridge:
             finally:
                 with self._grab_lock:
                     self._analyzing_count = max(0, self._analyzing_count - 1)
-                if direct_enqueue:
-                    self.downloader.enqueue_items(direct_enqueue)
-                    self.emit_event(
-                        "toast",
-                        {
-                            "type": "success",
-                            "title": "Download Started",
-                            "message": f"Queued {len(direct_enqueue)} transfer{'s' if len(direct_enqueue) > 1 else ''}.",
-                        },
-                    )
-                self._emit_grabber()
+                if not getattr(self, "_shutting_down", False):
+                    if direct_enqueue:
+                        self.downloader.enqueue_items(direct_enqueue)
+                        self.emit_event(
+                            "toast",
+                            {
+                                "type": "success",
+                                "title": "Download Started",
+                                "message": f"Queued {len(direct_enqueue)} transfer{'s' if len(direct_enqueue) > 1 else ''}.",
+                            },
+                        )
+                    self._emit_grabber()
 
         for u in urls:
             self._analyzer_pool.submit(analyze_one, u)

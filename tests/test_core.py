@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.8")
+        self.assertEqual(APP_VERSION, "1.2.9")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.8")
+                self.assertEqual(init_data["app"]["version"], "1.2.9")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -3253,6 +3253,215 @@ class AetherCoreTests(unittest.TestCase):
                 db.close()
                 srv.shutdown()
                 srv.server_close()
+
+    def test_v129_nonblocking_clipboard_capture_and_bugfixes(self) -> None:
+        import http.server
+        import inspect
+        import threading
+        from unittest.mock import MagicMock, patch
+        from aether_dl.cookies import CookieResult
+        from aether_dl.models import GrabbedItem
+        from aether_dl.torrent_engine import Aria2RpcManager
+        from aether_dl.web_capture import CaptureSessionManager
+
+        # 1. grab_links_from_text NEVER blocks caller even when prepare_cookies() takes 0.4s, and emits 1 warning toast per batch
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "clip.db")
+            win = MagicMock()
+            win.settings = AppSettings(download_dir=tmp, notifications=False, cookies_browser="chrome")
+            cfg = win.settings
+            dm = DownloadManager(db, cfg)
+            br = Bridge(win, db, dm, cfg)
+            toast_ev = threading.Event()
+            toasts: list[tuple[str, dict]] = []
+
+            def _capture_toast(name: str, payload: dict) -> None:
+                if name == "toast" and payload.get("title") == "Cookies unavailable":
+                    toasts.append((name, payload))
+                    toast_ev.set()
+
+            br.emit_event = _capture_toast  # type: ignore[method-assign]
+
+            def _slow_prepare(*_a, **_kw) -> CookieResult:
+                time.sleep(0.4)
+                return CookieResult(False, message="Keyring locked", source="chrome")
+
+            g1 = GrabbedItem(url="https://example.com/a.bin", filename="a.bin", engine="http", status="ready")
+            g2 = GrabbedItem(url="https://example.com/b.bin", filename="b.bin", engine="http", status="ready")
+            try:
+                with (
+                    patch("aether_dl.bridge.prepare_cookies", side_effect=_slow_prepare) as ck_mock,
+                    patch("aether_dl.bridge.analyze_url", side_effect=[[g1], [g2]]),
+                ):
+                    t0 = time.monotonic()
+                    cnt = br.grab_links_from_text(
+                        "https://example.com/a.bin\nhttps://example.com/b.bin",
+                        source="clipboard",
+                    )
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(cnt, 2)
+                    self.assertLess(elapsed, 0.15)
+                    self.assertTrue(toast_ev.wait(timeout=2.0))
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and br._analyzing_count > 0:
+                        time.sleep(0.02)
+                    self.assertEqual(ck_mock.call_count, 1)
+                    self.assertEqual(len(toasts), 1)
+            finally:
+                br.shutdown()
+                dm.shutdown()
+                db.close()
+
+        # 2. update_settings keeps window.settings in sync & download_redownload preserves media options + resets single-use URL
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "settings_redl.db")
+            win = MagicMock()
+            win.settings = AppSettings(download_dir=tmp, notifications=False)
+            cfg = win.settings
+            dm = DownloadManager(db, cfg)
+            br = Bridge(win, db, dm, cfg)
+            try:
+                br._execute_action("update_settings", {"auto_start_direct": True, "max_concurrent": 5})
+                self.assertTrue(win.settings.auto_start_direct)
+                self.assertEqual(win.settings.max_concurrent, 5)
+
+                yt_item = DownloadItem(
+                    url="https://youtube.com/watch?v=dQw4w9WgXcQ",
+                    resolved_url="https://youtube.com/watch?v=dQw4w9WgXcQ",
+                    filename="video.mkv",
+                    save_dir=tmp,
+                    engine="ytdlp",
+                    format_id="1080p",
+                    quality_label="1080p HD • VP9",
+                    category="video",
+                    bitrate_kbps=320,
+                    container="mkv",
+                    codec="vp9",
+                    ydl_format_spec="bv[height<=1080]+ba/b",
+                    status="completed",
+                )
+                rg_item = DownloadItem(
+                    url="https://rapidgator.net/file/12345/demo.zip",
+                    resolved_url="https://pr1.rapidgator.net/download/stale_once_token",
+                    filename="demo.zip",
+                    save_dir=tmp,
+                    engine="http",
+                    status="failed",
+                )
+                with dm._lock:
+                    dm._items[yt_item.id] = yt_item
+                    dm._items[rg_item.id] = rg_item
+
+                with patch.object(dm, "enqueue_items", side_effect=lambda items: None) as enq:
+                    res_yt = br._execute_action("download_redownload", {"id": yt_item.id})
+                    res_rg = br._execute_action("download_redownload", {"id": rg_item.id})
+                    self.assertTrue(res_yt["id"])
+                    self.assertTrue(res_rg["id"])
+                    re_yt = enq.call_args_list[0][0][0][0]
+                    re_rg = enq.call_args_list[1][0][0][0]
+                    self.assertEqual(re_yt.container, "mkv")
+                    self.assertEqual(re_yt.codec, "vp9")
+                    self.assertEqual(re_yt.bitrate_kbps, 320)
+                    self.assertEqual(re_yt.ydl_format_spec, "bv[height<=1080]+ba/b")
+                    self.assertEqual(re_rg.resolved_url, "https://rapidgator.net/file/12345/demo.zip")
+            finally:
+                br.shutdown()
+                dm.shutdown()
+                db.close()
+
+        # 3. CaptureSessionManager.open_url() launches Chromium off-thread and reports is_window_open() immediately
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "cap_async.db")
+            dm = DownloadManager(db, AppSettings(download_dir=tmp, notifications=False))
+            bridge = MagicMock()
+            bridge.settings = AppSettings(download_dir=tmp, notifications=False, capture_browser="chrome")
+            mgr = CaptureSessionManager(MagicMock(), bridge)
+            started = threading.Event()
+            release = threading.Event()
+            finished = threading.Event()
+
+            def _slow_chrom_open(*_a, **_kw) -> None:
+                started.set()
+                release.wait(timeout=2.0)
+                finished.set()
+
+            try:
+                fake_spec = {"id": "chrome", "short_name": "Chrome", "available": True, "command": ["google-chrome"]}
+                with (
+                    patch.object(mgr, "_active_chromium_spec", return_value=fake_spec),
+                    patch.object(mgr._chromium, "open_url", side_effect=_slow_chrom_open),
+                ):
+                    t0 = time.monotonic()
+                    mgr.open_url("https://rapidgator.net/file/123/test.zip", save_dir=tmp)
+                    self.assertLess(time.monotonic() - t0, 0.15)
+                    self.assertTrue(mgr.is_window_open())
+                    self.assertTrue(started.wait(timeout=1.5))
+                    release.set()
+                    self.assertTrue(finished.wait(timeout=1.5))
+                    deadline = time.monotonic() + 1.0
+                    while time.monotonic() < deadline and mgr._chromium_launching:
+                        time.sleep(0.01)
+                    self.assertFalse(mgr._chromium_launching)
+            finally:
+                dm.shutdown()
+                db.close()
+
+        # 4. Single-stream HTTP Content-Disposition rename updates .aetherpart filename (no orphaned capture_download.aetherpart)
+        payload = b"CLEAN_PART_RENAME_" * 1024
+
+        class _CdRenameServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", 'attachment; filename="RenamedFinal.bin"')
+                self.send_header("Accept-Ranges", "none")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CdRenameServer)
+        s_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "part_rename.db")
+            dm = DownloadManager(db, AppSettings(download_dir=tmp, notifications=False, auto_extract=False))
+            try:
+                it = DownloadItem(
+                    url="https://rapidgator.net/file/777/initial_guess",
+                    resolved_url=f"http://127.0.0.1:{s_port}/dl/once",
+                    filename="initial_guess",
+                    save_dir=tmp,
+                    engine="http",
+                    quality_label="Captured",
+                    host_key="rapidgator",
+                    supports_range=False,
+                    auto_extract=False,
+                    extra_headers={"User-Agent": "TestUA"},
+                )
+                dm.enqueue_items([it])
+                deadline = time.monotonic() + 5.0
+                row = None
+                while time.monotonic() < deadline:
+                    row = dm.get_snapshot()["downloads"][0]
+                    if row["status"] in ("completed", "failed"):
+                        break
+                    time.sleep(0.05)
+                assert row is not None
+                self.assertEqual(row["status"], "completed", row.get("error"))
+                self.assertEqual(row["filename"], "RenamedFinal.bin")
+                self.assertTrue((Path(tmp) / "RenamedFinal.bin").exists())
+                self.assertFalse((Path(tmp) / "initial_guess.aetherpart").exists())
+                self.assertFalse((Path(tmp) / "RenamedFinal.bin.aetherpart").exists())
+            finally:
+                dm.shutdown()
+                db.close()
+                srv.shutdown()
+                srv.server_close()
+
+        # 5. Aria2RpcManager sets --stop-with-process so aria2c never leaks on parent crash
+        self.assertIn("--stop-with-process=", inspect.getsource(Aria2RpcManager.ensure_running))
 
 
 if __name__ == "__main__":

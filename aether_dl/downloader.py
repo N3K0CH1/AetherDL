@@ -36,7 +36,7 @@ from .net_utils import (
 )
 from .platform_utils import detect_js_runtimes, find_7z, find_unrar, has_ffmpeg
 from .quotas import QuotaTracker, host_key_from_url
-from .torrent_engine import create_torrent_backend, has_torrent_engine
+from .torrent_engine import create_torrent_backend, has_torrent_engine, resolve_torrent_engine_id
 
 try:
     import yt_dlp
@@ -303,7 +303,7 @@ class DownloadManager:
 
         self._limiter = TokenBucketLimiter(settings.speed_limit_kbps)
         self.quotas = QuotaTracker(db)
-        self.torrent_rpc = create_torrent_backend()
+        self.torrent_rpc = create_torrent_backend(settings.torrent_engine)
         self._single_conn_hosts: set[str] = set()
         self._speed_history: list[float] = [0.0] * 60
         self._peak_speed_bps: float = 0.0
@@ -323,10 +323,33 @@ class DownloadManager:
         self._on_update = on_update
         self._on_notify = on_notify
 
+    def _has_active_torrents(self) -> bool:
+        with self._lock:
+            return any(
+                it.engine == "torrent" and it.status in ("downloading", "seeding")
+                for it in self._items.values()
+            )
+
+    def _sync_torrent_backend(self) -> None:
+        """Switch BitTorrent backend cleanly when user preference changes and no torrent is active."""
+        with self._lock:
+            preferred = self.settings.torrent_engine
+            if self._has_active_torrents():
+                return
+        desired = resolve_torrent_engine_id(preferred)
+        current_id = getattr(self.torrent_rpc, "engine_id", "")
+        if desired not in ("", "none") and desired != current_id:
+            try:
+                self.torrent_rpc.shutdown()
+            except Exception:
+                pass
+            self.torrent_rpc = create_torrent_backend(preferred)
+
     def update_settings(self, settings: AppSettings) -> None:
         with self._lock:
             self.settings = settings
             self._limiter.set_limit_kbps(settings.speed_limit_kbps)
+        self._sync_torrent_backend()
         self.torrent_rpc.update_global_limits(
             settings.speed_limit_kbps,
             settings.torrent_upload_limit_kbps,
@@ -1133,8 +1156,10 @@ class DownloadManager:
     ) -> Path:
         if not has_torrent_engine():
             raise RuntimeError(
-                "BitTorrent requires python-libtorrent or aria2c. Install one (e.g. pip install libtorrent, or sudo pacman -S aria2 / sudo dnf install aria2 / sudo apt install aria2)."
+                "No BitTorrent engine found. Install libtorrent-rasterbar (python3-libtorrent), "
+                "qbittorrent-nox, transmission-daemon, rtorrent (libtorrent-rakshasa), or aria2."
             )
+        self._sync_torrent_backend()
 
         with self._lock:
             item = self._items[download_id]

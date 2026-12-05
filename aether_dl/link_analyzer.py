@@ -20,7 +20,7 @@ from .host_resolvers import resolve_file_host
 from .mega_engine import resolve_mega_url
 from .models import GrabbedItem
 from .quotas import host_key_from_url
-from .torrent_engine import analyze_torrent_source, has_aria2c, has_libtorrent
+from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .net_utils import (
     ALL_DOWNLOAD_EXTS,
     ARCHIVE_EXTS,
@@ -1379,7 +1379,7 @@ def analyze_url(
     ]
 
 
-def get_engine_status() -> list[dict[str, Any]]:
+def get_engine_status(preferred_torrent_engine: str = "auto") -> list[dict[str, Any]]:
     """Return installed engines and CLI tools for Help -> Supported Engines."""
     runtimes = detect_js_runtimes()
     deno_info = runtimes.get("deno")
@@ -1410,36 +1410,38 @@ def get_engine_status() -> list[dict[str, Any]]:
         }
     )
 
-    lt_ok = has_libtorrent()
-    aria_ok = has_aria2c()
-    if lt_ok:
-        try:
-            import libtorrent as _lt  # type: ignore[import-untyped]
-            lt_ver = f"v{getattr(_lt, '__version__', 'installed')} (uTP + UPnP + DHT)"
-        except Exception:
-            lt_ver = "Installed (uTP + UPnP + DHT)"
+    bt_info = detect_torrent_engines(preferred_torrent_engine)
+    bt_engines = bt_info["engines"]
+    active_id = bt_info["active_engine"]
+    active_bt = next((e for e in bt_engines if e["id"] == active_id), None)
+    avail_bts = [e for e in bt_engines if e["available"]]
+    sys_libs = bt_info.get("system_libs") or {}
+
+    if active_bt:
+        extra_cnt = max(0, len(avail_bts) - 1)
+        extra_suffix = f" (+ {extra_cnt} more available)" if extra_cnt else ""
+        bt_role = active_bt.get("note") or "Magnet links & .torrent downloads with DHT, PEX & seed control"
         engines.append(
             {
-                "name": "BitTorrent Engine (libtorrent)",
+                "name": f"BitTorrent Engine ({active_bt['short_name']})",
                 "available": True,
-                "version": lt_ver,
-                "role": "Magnet links & .torrent downloads with uTP, UPnP, DHT, PEX & seed control",
+                "version": f"{active_bt['version']}{extra_suffix}",
+                "role": bt_role,
             }
         )
     else:
-        aria_ver = "Missing (install aria2 or python-libtorrent)"
-        if aria_ok:
-            try:
-                aria_out = subprocess.check_output(["aria2c", "--version"], text=True, stderr=subprocess.STDOUT, timeout=2)
-                aria_ver = (aria_out.splitlines()[0] if aria_out else "installed").replace("aria2 version ", "")
-            except Exception:
-                aria_ver = "Installed"
+        missing_notes: list[str] = []
+        if sys_libs.get("rasterbar_so"):
+            missing_notes.append("libtorrent-rasterbar C++ lib found without python3-libtorrent")
+        if sys_libs.get("rakshasa_so"):
+            missing_notes.append("libtorrent-rakshasa C++ lib found without rtorrent")
+        ver_msg = "; ".join(missing_notes) if missing_notes else "Missing (install libtorrent, qbittorrent-nox, transmission, rtorrent, or aria2)"
         engines.append(
             {
-                "name": "BitTorrent Engine (aria2c)",
-                "available": aria_ok,
-                "version": aria_ver,
-                "role": "Magnet links & .torrent downloads with DHT, PEX & seed ratio control",
+                "name": "BitTorrent Engine (None Installed)",
+                "available": False,
+                "version": ver_msg,
+                "role": "Magnet links & .torrent downloads (supports libtorrent-rasterbar, qBittorrent, Transmission, rTorrent/rakshasa, aria2c)",
             }
         )
 

@@ -1,6 +1,6 @@
 # AetherDL
 
-**Version 1.2.0** • Developer: **N3K0CH1**
+**Version 1.2.1** • Developer: **N3K0CH1**
 
 A modern Linux desktop download manager inspired by JDownloader, featuring a **Liquid Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
 
@@ -11,7 +11,7 @@ A modern Linux desktop download manager inspired by JDownloader, featuring a **L
   - **`yt-dlp` + `ffmpeg` + `deno` Integration** for 1,000+ video/audio platforms, playlists, livestreams (live or finished, with optional DVR "From Start"), dynamic Container/Resolution/Codec/Bitrate selection, and MP3/FLAC extraction.
   - **Deep Webpage Link Scraper** (BeautifulSoup4) for release pages, directory listings, and embedded media.
   - **Native MEGA (`mega.nz` / `mega.co.nz`) Engine**: Client-side API resolution for files & folders with seekable AES-128-CTR decryption, `.aetherpart` Range resume, and HTTP `509` / `X-MEGA-Time-Left` quota awareness.
-  - **BitTorrent (`magnet:` & `.torrent`)**: Loopback-only `aria2c` JSON-RPC daemon with DHT/PEX/LPD discovery, live seeders/peers & share ratio telemetry, upload speed limit, target seed ratio, max seed time, peer limit, listen port, protocol encryption, sequential download option, and Stop Seeding controls.
+  - **BitTorrent (`magnet:` & `.torrent`)**: Multi-backend engine auto-detecting **libtorrent-rasterbar**, **qBittorrent (`qbittorrent-nox`)**, **Transmission (`transmission-daemon`)**, **rTorrent (`libtorrent-rakshasa`)**, and **aria2c** (plus a manual Backend Picker in Settings) with DHT/PEX/LPD discovery, live seeders/peers & share ratio telemetry, upload speed limit, target seed ratio, max seed time, peer limit, listen port, protocol encryption, sequential download option, and Stop Seeding controls.
   - **Transparent Host Quotas & Reset Timers**: Dedicated **Host Quotas** tab (with live active-cooldown badge) tracking rolling-window local device byte usage across **16+ rate-limited file hosts** (`MEGA`, `Pixeldrain`, `1Fichier`, `Google Drive`, `GoFile`, `Krakenfiles`, `Buzzheavier`, `MediaFire`, `Yandex Disk`, `pCloud`, `Workupload`, `Send.cm`, `DataNodes`, `SwissTransfer`, `Dropbox`, `Box`) with exact server-reported cooldown countdowns, counter resets, and optional Auto-Resume After Quota Reset.
 - **LinkGrabber Workflow**: Paste URLs or `magnet:` links, drop `.txt`/`.torrent` files anywhere, pass URLs via CLI (`aether-dl <url>`), or let the **Wayland-aware Clipboard Monitor** auto-capture copied links.
 - **Instant Download Mode**: Use **Download Now** (`Ctrl+Shift+Enter`) or enable **Auto-Start Direct Links** in Settings to skip staging for single direct files.
@@ -25,12 +25,12 @@ A modern Linux desktop download manager inspired by JDownloader, featuring a **L
 
 ## Installing on Any Linux Distro (Shareable Release)
 
-Share either `dist/AetherDL-1.2.0-linux-installer.run` or `dist/AetherDL-1.2.0-linux.tar.gz`:
+Share either `dist/AetherDL-1.2.1-linux-installer.run` or `dist/AetherDL-1.2.1-linux.tar.gz`:
 
 ### Option A — Single-File Installer (Recommended)
 ```bash
-chmod +x AetherDL-1.2.0-linux-installer.run
-./AetherDL-1.2.0-linux-installer.run
+chmod +x AetherDL-1.2.1-linux-installer.run
+./AetherDL-1.2.1-linux-installer.run
 ```
 - Installs cleanly under `~/.local/share/aether-dl/app` without `sudo`.
 - Checks GTK4 + WebKitGTK 6.0 bindings (and prints the exact install command for your distro — Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS — if something is missing).
@@ -39,8 +39,8 @@ chmod +x AetherDL-1.2.0-linux-installer.run
 
 ### Option B — Portable Archive
 ```bash
-tar -xzf AetherDL-1.2.0-linux.tar.gz
-cd AetherDL-1.2.0-linux
+tar -xzf AetherDL-1.2.1-linux.tar.gz
+cd AetherDL-1.2.1-linux
 ./install.sh
 ```
 

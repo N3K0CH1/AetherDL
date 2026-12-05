@@ -360,14 +360,14 @@ html[data-theme="light"] .settings-card::before {
 .brand-prism-mini {
   width: 28px;
   height: 28px;
-  border-radius: 9px;
+  border-radius: 8px;
   display: grid;
   place-items: center;
-  background: linear-gradient(145deg, rgba(56, 189, 248, 0.2), rgba(129, 140, 248, 0.22));
-  border: 1px solid var(--glass-border-strong);
-  box-shadow: 0 0 calc(16px * var(--glow-strength)) rgba(56, 189, 248, 0.34);
+  overflow: hidden;
+  filter: drop-shadow(0 0 calc(10px * var(--glow-strength)) rgba(56, 189, 248, 0.32));
 }
 .brand-prism-mini svg { width: 20px; height: 20px; }
+.brand-logo-img { width: 24px; height: 24px; border-radius: 6px; object-fit: contain; display: block; }
 
 .brand-name-mini {
   font-size: 14px;
@@ -2087,6 +2087,15 @@ html[data-density="compact"] .dl-card {
   border-radius: 18px;
   background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(129, 140, 248, 0.14), rgba(244, 114, 182, 0.12));
   border: 1px solid var(--glass-border-strong);
+}
+
+.about-logo-img {
+  width: 58px;
+  height: 58px;
+  border-radius: 14px;
+  flex-shrink: 0;
+  object-fit: contain;
+  filter: drop-shadow(0 6px 18px rgba(56, 189, 248, 0.35));
 }
 
 .dev-showcase {

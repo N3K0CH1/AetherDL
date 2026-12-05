@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.0")
+        self.assertEqual(APP_VERSION, "1.2.1")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -584,7 +584,7 @@ class AetherCoreTests(unittest.TestCase):
         self.assertTrue(names.get("Multi-Chunk HTTP/HTTPS + 30+ Host Resolvers"))
         self.assertTrue(names.get("MEGA Native AES-CTR Engine"))
         self.assertTrue(
-            "BitTorrent Engine (libtorrent)" in names or "BitTorrent Engine (aria2c)" in names
+            any(k.startswith("BitTorrent Engine") for k in names)
         )
         self.assertTrue(names.get("yt-dlp Universal Media Extractor"))
         self.assertTrue(names.get("JavaScript Runtime (YouTube EJS)"))
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.0")
+                self.assertEqual(init_data["app"]["version"], "1.2.1")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -2015,6 +2015,235 @@ class AetherCoreTests(unittest.TestCase):
         self.assertFalse(should_use_hidden_first("https://buzzheavier.com/o8o4gv15b8qd", "Blocked by Cloudflare anti-bot challenge"))
         self.assertFalse(should_use_hidden_first("https://ouo.io/abc123", ""))
         self.assertTrue(should_use_hidden_first("https://plain-js-host.example/dl/file", "Could not locate download link"))
+
+    def test_v121_detect_torrent_engines_priority_and_selection(self) -> None:
+        from unittest.mock import patch
+        from aether_dl.torrent_engine import detect_torrent_engines
+
+        with (
+            patch("aether_dl.torrent_engine.has_libtorrent", return_value=True),
+            patch("aether_dl.torrent_engine._import_libtorrent", return_value=None),
+            patch("aether_dl.torrent_engine.has_qbittorrent", return_value=True),
+            patch("aether_dl.torrent_engine.has_transmission", return_value=True),
+            patch("aether_dl.torrent_engine.has_rtorrent", return_value=True),
+            patch("aether_dl.torrent_engine.has_aria2c", return_value=True),
+            patch("aether_dl.torrent_engine._probe_binary_version", return_value="1.0.0"),
+            patch("aether_dl.torrent_engine.detect_system_libtorrent_libs", return_value={"rasterbar_so": True, "rakshasa_so": True}),
+        ):
+            info_auto = detect_torrent_engines("auto")
+            self.assertEqual(
+                [e["id"] for e in info_auto["engines"]],
+                ["libtorrent", "qbittorrent", "transmission", "rtorrent", "aria2c"],
+            )
+            self.assertEqual(info_auto["best_engine"], "libtorrent")
+            self.assertEqual(info_auto["active_engine"], "libtorrent")
+
+            info_rt = detect_torrent_engines("rtorrent")
+            self.assertEqual(info_rt["best_engine"], "libtorrent")
+            self.assertEqual(info_rt["active_engine"], "rtorrent")
+
+        with (
+            patch("aether_dl.torrent_engine.has_libtorrent", return_value=False),
+            patch("aether_dl.torrent_engine.has_qbittorrent", return_value=False),
+            patch("aether_dl.torrent_engine.has_transmission", return_value=True),
+            patch("aether_dl.torrent_engine.has_rtorrent", return_value=True),
+            patch("aether_dl.torrent_engine.has_aria2c", return_value=True),
+            patch("aether_dl.torrent_engine._probe_binary_version", return_value="4.0"),
+            patch("aether_dl.torrent_engine.detect_system_libtorrent_libs", return_value={"rasterbar_so": False, "rakshasa_so": True}),
+        ):
+            # Best falls through to transmission; choosing unavailable libtorrent falls back to best
+            info_tr = detect_torrent_engines("auto")
+            self.assertEqual(info_tr["best_engine"], "transmission")
+            self.assertEqual(info_tr["active_engine"], "transmission")
+
+            info_fallback = detect_torrent_engines("libtorrent")
+            self.assertEqual(info_fallback["best_engine"], "transmission")
+            self.assertEqual(info_fallback["active_engine"], "transmission")
+
+            info_aria = detect_torrent_engines("aria2c")
+            self.assertEqual(info_aria["active_engine"], "aria2c")
+
+    def test_v121_torrent_engine_setting_persists_and_switches_backend(self) -> None:
+        from unittest.mock import patch
+        from aether_dl.torrent_engine import (
+            Aria2RpcManager,
+            LibtorrentSessionManager,
+            QBittorrentRpcManager,
+            RtorrentSessionManager,
+            TransmissionRpcManager,
+            create_torrent_backend,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "bt_settings.db")
+            try:
+                cfg = AppSettings(download_dir=tmp, torrent_engine="rtorrent")
+                db.save_settings(cfg)
+                loaded = db.load_settings()
+                self.assertEqual(loaded.torrent_engine, "rtorrent")
+
+                invalid = AppSettings.from_dict({"torrent_engine": "nonexistent_client"})
+                self.assertEqual(invalid.torrent_engine, "auto")
+            finally:
+                db.close()
+
+        with (
+            patch("aether_dl.torrent_engine.has_libtorrent", return_value=True),
+            patch("aether_dl.torrent_engine.has_qbittorrent", return_value=True),
+            patch("aether_dl.torrent_engine.has_transmission", return_value=True),
+            patch("aether_dl.torrent_engine.has_rtorrent", return_value=True),
+            patch("aether_dl.torrent_engine.has_aria2c", return_value=True),
+            patch("aether_dl.torrent_engine._import_libtorrent", return_value=None),
+            patch("aether_dl.torrent_engine._probe_binary_version", return_value="1.0"),
+            patch("aether_dl.torrent_engine.detect_system_libtorrent_libs", return_value={"rasterbar_so": False, "rakshasa_so": False}),
+        ):
+            self.assertIsInstance(create_torrent_backend("auto"), LibtorrentSessionManager)
+            self.assertIsInstance(create_torrent_backend("qbittorrent"), QBittorrentRpcManager)
+            self.assertIsInstance(create_torrent_backend("transmission"), TransmissionRpcManager)
+            self.assertIsInstance(create_torrent_backend("rtorrent"), RtorrentSessionManager)
+            self.assertIsInstance(create_torrent_backend("aria2c"), Aria2RpcManager)
+
+    def test_v121_transmission_rpc_409_handshake_and_status(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from aether_dl.torrent_engine import TransmissionRpcManager
+
+        mgr = TransmissionRpcManager()
+        mgr._rpc_url = "http://127.0.0.1:9091/transmission/rpc"
+
+        r_409 = MagicMock(status_code=409, headers={"X-Transmission-Session-Id": "sess-xyz-123"})
+        r_add = MagicMock(status_code=200)
+        r_add.json.return_value = {
+            "result": "success",
+            "arguments": {"torrent-added": {"hashString": "abcdef1234567890abcdef1234567890abcdef12"}},
+        }
+        r_get = MagicMock(status_code=200)
+        r_get.json.return_value = {
+            "result": "success",
+            "arguments": {
+                "torrents": [
+                    {
+                        "hashString": "abcdef1234567890abcdef1234567890abcdef12",
+                        "name": "Debian.iso",
+                        "status": 4,
+                        "totalSize": 10000,
+                        "sizeWhenDone": 10000,
+                        "leftUntilDone": 2500,
+                        "uploadedEver": 1200,
+                        "rateDownload": 500000,
+                        "rateUpload": 50000,
+                        "peersConnected": 14,
+                        "peersSendingToUs": 5,
+                        "error": 0,
+                        "errorString": "",
+                        "isFinished": False,
+                    }
+                ]
+            },
+        }
+        with patch("httpx.Client") as client_cls:
+            post_mock = client_cls.return_value.__enter__.return_value.post
+            post_mock.side_effect = [r_409, r_add, r_get]
+            gid = mgr.add_magnet("magnet:?xt=urn:btih:ABCDEF1234567890ABCDEF1234567890ABCDEF12", "/tmp")
+            self.assertEqual(gid, "abcdef1234567890abcdef1234567890abcdef12")
+            self.assertEqual(mgr._session_id, "sess-xyz-123")
+
+            st = mgr.tell_status(gid)
+            self.assertEqual(st["status"], "active")
+            self.assertEqual(st["totalLength"], "10000")
+            self.assertEqual(st["completedLength"], "7500")
+            self.assertEqual(st["numSeeders"], "5")
+            self.assertEqual(st["bittorrent"]["info"]["name"], "Debian.iso")
+
+    def test_v121_rtorrent_scgi_framing_and_status(self) -> None:
+        import xmlrpc.client
+        from unittest.mock import patch
+        from aether_dl.torrent_engine import RtorrentSessionManager
+
+        pkt = RtorrentSessionManager._encode_scgi_xmlrpc("system.client_version", ())
+        colon = pkt.index(b":")
+        hdr_len = int(pkt[:colon])
+        hdr_bytes = pkt[colon + 1 : colon + 1 + hdr_len]
+        self.assertEqual(pkt[colon + 1 + hdr_len : colon + 2 + hdr_len], b",")
+        self.assertIn(b"SCGI\x001\x00", hdr_bytes)
+        self.assertIn(b"CONTENT_LENGTH\x00", hdr_bytes)
+        body = pkt[colon + 2 + hdr_len :]
+        self.assertIn(b"<methodName>system.client_version</methodName>", body)
+
+        xml_resp = xmlrpc.client.dumps(("0.10.0",), methodresponse=True).encode("utf-8")
+        scgi_raw = b"Status: 200 OK\r\nContent-Type: text/xml\r\n\r\n" + xml_resp
+        self.assertEqual(RtorrentSessionManager._parse_scgi_response(scgi_raw), "0.10.0")
+
+        rt = RtorrentSessionManager()
+        multicall_active = [
+            ["Ubuntu.iso"],
+            [20480],
+            [10240],
+            [512],
+            [1024],
+            [128],
+            [7],
+            [3],
+            [1],
+            [0],
+            [""],
+        ]
+        with patch.object(rt, "_scgi_call", return_value=multicall_active):
+            st = rt.tell_status("abcdef" * 6 + "abcd")
+            self.assertEqual(st["status"], "active")
+            self.assertEqual(st["totalLength"], "20480")
+            self.assertEqual(st["completedLength"], "10240")
+            self.assertEqual(st["numSeeders"], "3")
+            self.assertEqual(st["bittorrent"]["info"]["name"], "Ubuntu.iso")
+
+        with patch.object(rt, "_scgi_call", side_effect=xmlrpc.client.Fault(-501, "Could not find info-hash.")):
+            self.assertEqual(rt.tell_status("0" * 40), {"status": "removed"})
+
+    def test_v121_qbittorrent_status_and_pause_fallback(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from aether_dl.torrent_engine import QBittorrentRpcManager
+
+        qb = QBittorrentRpcManager()
+        qb._base_url = "http://127.0.0.1:8089"
+
+        r_info = MagicMock(status_code=200)
+        r_info.json.return_value = [
+            {
+                "hash": "0123456789abcdef0123456789abcdef01234567",
+                "name": "Fedora.iso",
+                "state": "downloading",
+                "total_size": 4096,
+                "completed": 2048,
+                "uploaded": 256,
+                "dlspeed": 9000,
+                "upspeed": 300,
+                "num_leechs": 4,
+                "num_seeds": 6,
+            }
+        ]
+        r_404 = MagicMock(status_code=404)
+        r_ok = MagicMock(status_code=200)
+        with patch("httpx.Client") as client_cls:
+            inst = client_cls.return_value.__enter__.return_value
+            inst.get.return_value = r_info
+            inst.post.side_effect = [r_404, r_ok]
+
+            st = qb.tell_status("0123456789abcdef0123456789abcdef01234567")
+            self.assertEqual(st["status"], "active")
+            self.assertEqual(st["completedLength"], "2048")
+            self.assertEqual(st["connections"], "10")
+
+            qb.pause("0123456789abcdef0123456789abcdef01234567")
+            self.assertEqual(inst.post.call_count, 2)
+            self.assertTrue(inst.post.call_args_list[0][0][0].endswith("/api/v2/torrents/stop"))
+            self.assertTrue(inst.post.call_args_list[1][0][0].endswith("/api/v2/torrents/pause"))
+
+    def test_v121_about_modal_uses_actual_app_logo(self) -> None:
+        app_js = (Path(__file__).resolve().parents[1] / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        about_idx = app_js.index("function openAboutModal()")
+        about_block = app_js[about_idx : about_idx + 1200]
+        self.assertIn("assets/icons/128.png", about_block)
+        self.assertNotIn("M24 4L41 14v20L24 44", about_block)
+        self.assertNotIn("<strong>BitTorrent (aria2c)</strong>", about_block)
 
 
 if __name__ == "__main__":

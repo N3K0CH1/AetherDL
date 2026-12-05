@@ -27,7 +27,7 @@ from .link_analyzer import (
 )
 from .models import AppSettings, DownloadItem, GrabbedItem
 from .platform_utils import open_path
-from .torrent_engine import analyze_torrent_source
+from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .updater import check_package_updates, get_installed_versions, update_packages
 
 if TYPE_CHECKING:
@@ -265,7 +265,8 @@ class Bridge:
                 "settings": self.settings.to_dict(),
                 "grabbed": grabbed,
                 "analyzing_count": analyzing,
-                "engines": get_engine_status(),
+                "engines": get_engine_status(self.settings.torrent_engine),
+                "torrent_engines": detect_torrent_engines(self.settings.torrent_engine),
                 "installed_packages": get_installed_versions(),
                 "maximized": bool(getattr(self.window, "is_maximized", lambda: False)()),
                 **self._get_disk_usage(),
@@ -464,8 +465,15 @@ class Bridge:
             self.downloader.update_settings(new_settings)
             if theme_changed:
                 GLib.idle_add(self.window.set_theme_bg, new_settings.theme)
+            bt_info = detect_torrent_engines(new_settings.torrent_engine)
+            engines_info = get_engine_status(new_settings.torrent_engine)
             self.emit_event("settings_updated", {**new_settings.to_dict(), **self._get_disk_usage()})
-            return {"settings": new_settings.to_dict(), **self._get_disk_usage()}
+            return {
+                "settings": new_settings.to_dict(),
+                "engines": engines_info,
+                "torrent_engines": bt_info,
+                **self._get_disk_usage(),
+            }
 
         if action == "cookies_test":
             res = prepare_cookies(
@@ -518,7 +526,10 @@ class Bridge:
             return {"ok": True}
 
         if action == "get_engines":
-            return {"engines": get_engine_status()}
+            return {
+                "engines": get_engine_status(self.settings.torrent_engine),
+                "torrent_engines": detect_torrent_engines(self.settings.torrent_engine),
+            }
 
         if action == "get_installed_packages":
             return {"installed_packages": get_installed_versions()}

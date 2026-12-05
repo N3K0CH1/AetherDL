@@ -36,17 +36,7 @@
         <div class="menubar-left" data-drag-region="true">
           <div class="menu-brand" data-drag-region="true" title="AetherDL — Universal Download Manager">
             <div class="brand-prism-mini">
-              <svg viewBox="0 0 32 32" fill="none">
-                <defs>
-                  <linearGradient id="brandMiniGrad" x1="4" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="#38bdf8"/>
-                    <stop offset="50%" stop-color="#818cf8"/>
-                    <stop offset="100%" stop-color="#f472b6"/>
-                  </linearGradient>
-                </defs>
-                <path d="M16 3L27.5 9.6v12.8L16 29 4.5 22.4V9.6L16 3z" fill="url(#brandMiniGrad)" fill-opacity="0.28" stroke="url(#brandMiniGrad)" stroke-width="2"/>
-                <path d="M16 9v11m0 0-4.2-4.2M16 20l4.2-4.2" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
-              </svg>
+              <img src="../../assets/icons/64.png" alt="AetherDL" class="brand-logo-img" />
             </div>
             <span class="brand-name-mini">AetherDL</span>
           </div>
@@ -200,7 +190,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge">Version 1.2.0</span>
+                  <span class="version-badge">Version 1.2.1</span>
                 </div>
                 <button class="menu-action developer-credit-item" data-cmd="open-about">
                   <span>Developer</span>
@@ -694,13 +684,22 @@
                   </label>
                 </div>
 
-                <!-- BitTorrent (libtorrent / aria2c) -->
+                <!-- BitTorrent Engine -->
                 <div class="settings-card glass-surface">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8" stroke-linecap="round"/></svg></span>
-                    <span>BitTorrent (libtorrent / aria2c)</span>
+                    <span>BitTorrent Engine</span>
                     <span class="engine-mini-pill" id="torrent-engine-badge">Checking…</span>
                   </h3>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">BitTorrent Backend</div>
+                      <div class="switch-sub" id="torrent-engine-sub">Auto-selects the best installed engine on this machine</div>
+                    </div>
+                    <select id="set-torrent-engine" class="glass-select" data-custom-select="true">
+                      <option value="auto">Auto (Best Available)</option>
+                    </select>
+                  </div>
                   <div class="setting-row">
                     <div>
                       <div class="switch-title">Upload Speed Limit (KB/s)</div>
@@ -821,7 +820,7 @@
               <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
             </div>
             <div class="telemetry-right">
-              <span class="telemetry-ver">AetherDL • Version 1.2.0</span>
+              <span class="telemetry-ver">AetherDL • Version 1.2.1</span>
             </div>
           </footer>
         </main>

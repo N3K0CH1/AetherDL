@@ -11,6 +11,7 @@ from typing import Any
 
 
 VALID_COOKIES_BROWSERS = ("none", "file", "firefox", "librewolf", "waterfox", "chrome", "chromium", "brave", "edge", "vivaldi", "opera")
+VALID_TORRENT_ENGINES = ("auto", "libtorrent", "qbittorrent", "transmission", "rtorrent", "aria2c")
 
 
 def default_download_dir() -> str:
@@ -243,6 +244,7 @@ class AppSettings:
     debrid_provider: str = "none"  # none | realdebrid | alldebrid | torbox
     debrid_api_key: str = ""
     quota_auto_resume: bool = True
+    torrent_engine: str = "auto"  # auto | libtorrent | qbittorrent | transmission | rtorrent | aria2c
     torrent_upload_limit_kbps: int = 0
     torrent_seed_ratio: float = 0.0
     torrent_seed_time_mins: int = 0
@@ -262,6 +264,7 @@ class AppSettings:
         defaults = cls()
         cb = str(data.get("cookies_browser", defaults.cookies_browser)).lower()
         dp = str(data.get("debrid_provider", defaults.debrid_provider)).lower()
+        te = str(data.get("torrent_engine", defaults.torrent_engine)).lower()
         return cls(
             download_dir=str(data.get("download_dir") or defaults.download_dir),
             max_concurrent=max(1, min(10, int(data.get("max_concurrent", defaults.max_concurrent)))),
@@ -294,6 +297,7 @@ class AppSettings:
             debrid_provider=dp if dp in ("none", "realdebrid", "alldebrid", "torbox") else defaults.debrid_provider,
             debrid_api_key=str(data.get("debrid_api_key", defaults.debrid_api_key) or "").strip(),
             quota_auto_resume=bool(data.get("quota_auto_resume", defaults.quota_auto_resume)),
+            torrent_engine=te if te in VALID_TORRENT_ENGINES else defaults.torrent_engine,
             torrent_upload_limit_kbps=max(0, int(data.get("torrent_upload_limit_kbps", defaults.torrent_upload_limit_kbps))),
             torrent_seed_ratio=max(0.0, float(data.get("torrent_seed_ratio", defaults.torrent_seed_ratio) or 0.0)),
             torrent_seed_time_mins=max(0, int(data.get("torrent_seed_time_mins", defaults.torrent_seed_time_mins))),

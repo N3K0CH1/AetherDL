@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.2.0", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.2.1", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -59,6 +59,7 @@
       debrid_provider: "none",
       debrid_api_key: "",
       quota_auto_resume: true,
+      torrent_engine: "auto",
       torrent_upload_limit_kbps: 0,
       torrent_seed_ratio: 0.0,
       torrent_seed_time_mins: 0,
@@ -84,6 +85,7 @@
     diskTotalBytes: 0,
     speedHistory: new Array(60).fill(0),
     engines: [],
+    torrentEngines: null,
     installedPackages: {},
     updaterData: null,
     updaterChecking: false,
@@ -304,9 +306,9 @@
       portal.innerHTML = Array.from(selectEl.options)
         .filter((o) => o.value !== "" || selectEl.selectedIndex === 0)
         .map((o) => `
-          <button type="button" class="portal-opt ${o.value === selectEl.value ? "selected" : ""} ${o.disabled ? "disabled" : ""}" data-val="${esc(o.value)}" ${o.disabled ? 'disabled title="Not available for this video"' : ""}>
+          <button type="button" class="portal-opt ${o.value === selectEl.value ? "selected" : ""} ${o.disabled ? "disabled" : ""}" data-val="${esc(o.value)}" ${o.disabled ? `disabled title="${esc(o.title || "Not available")}"` : ""}>
             <span>${esc(o.textContent)}</span>
-            ${o.value === selectEl.value ? "<span>✓</span>" : o.disabled ? '<span class="opt-note">Unavailable</span>' : ""}
+            ${o.value === selectEl.value ? "<span>✓</span>" : o.disabled ? `<span class="opt-note">${esc((o.dataset && o.dataset.disabledLabel) || "Unavailable")}</span>` : ""}
           </button>`)
         .join("");
 
@@ -428,6 +430,86 @@
     renderTelemetry();
   }
 
+  function syncTorrentEngineUi() {
+    const sel = $("#set-torrent-engine");
+    const sub = $("#torrent-engine-sub");
+    const badge = $("#torrent-engine-badge");
+    const info = state.torrentEngines;
+    if (!info || !Array.isArray(info.engines)) {
+      if (badge) {
+        const btEng = (state.engines || []).find((e) => (e.name || "").includes("BitTorrent Engine"));
+        if (btEng) {
+          badge.textContent = btEng.available ? btEng.name.replace("BitTorrent Engine (", "").replace(")", "") + " ready" : "Engine missing";
+          badge.className = `engine-mini-pill ${btEng.available ? "ready" : "missing"}`;
+        }
+      }
+      return;
+    }
+
+    const list = info.engines;
+    const avail = list.filter((e) => e.available);
+    const unavail = list.filter((e) => !e.available);
+    const bestObj = list.find((e) => e.id === info.best_engine);
+    const activeObj = list.find((e) => e.id === info.active_engine);
+
+    if (sel) {
+      sel.innerHTML = "";
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "auto";
+      autoOpt.textContent = bestObj ? `Auto — ${bestObj.short_name}` : "Auto (No engine installed)";
+      sel.appendChild(autoOpt);
+
+      avail.forEach((eng) => {
+        const opt = document.createElement("option");
+        opt.value = eng.id;
+        opt.textContent = `${eng.name}${eng.recommended ? " (Best)" : ""}`;
+        opt.title = `${eng.version} — ${eng.note || ""}`;
+        sel.appendChild(opt);
+      });
+
+      unavail.forEach((eng) => {
+        const opt = document.createElement("option");
+        opt.value = eng.id;
+        opt.disabled = true;
+        opt.dataset.disabledLabel = "Not installed";
+        opt.textContent = eng.name;
+        opt.title = eng.note || eng.install_hint || "Not installed on this machine";
+        sel.appendChild(opt);
+      });
+
+      const wanted = state.settings.torrent_engine || "auto";
+      const canUseWanted = wanted === "auto" || avail.some((e) => e.id === wanted);
+      sel.value = canUseWanted ? wanted : "auto";
+      if (sel._syncCustomLabel) sel._syncCustomLabel();
+    }
+
+    if (badge) {
+      if (activeObj && activeObj.available) {
+        badge.textContent = `${activeObj.short_name} ready`;
+        badge.className = "engine-mini-pill ready";
+      } else {
+        badge.textContent = "Engine missing";
+        badge.className = "engine-mini-pill missing";
+      }
+    }
+
+    if (sub) {
+      const sysLibs = info.system_libs || {};
+      if (activeObj && activeObj.available) {
+        const countLabel = `${avail.length} engine${avail.length > 1 ? "s" : ""} installed`;
+        let extra = "";
+        if (sysLibs.rasterbar_so && activeObj.id !== "libtorrent" && !avail.some((e) => e.id === "libtorrent")) {
+          extra = " • libtorrent-rasterbar C++ lib detected (install python3-libtorrent to use directly)";
+        } else if (sysLibs.rakshasa_so && !avail.some((e) => e.id === "rtorrent")) {
+          extra = " • libtorrent-rakshasa C++ lib detected (install rtorrent to use)";
+        }
+        sub.textContent = `Active: ${activeObj.short_name} (${activeObj.version}) • ${countLabel}${extra}`;
+      } else {
+        sub.textContent = "No BitTorrent engine found — install libtorrent, qBittorrent, Transmission, rTorrent, or aria2";
+      }
+    }
+  }
+
   function syncSettingsForm() {
     $("#set-download-dir").value = state.settings.download_dir || "";
     $("#set-auto-extract").checked = !!state.settings.auto_extract;
@@ -462,16 +544,7 @@
       $("#set-debrid-api-key").value = state.settings.debrid_api_key || "";
     }
     syncDebridUi();
-
-    const ariaBadge = $("#torrent-engine-badge");
-    if (ariaBadge) {
-      const btEng = (state.engines || []).find((e) => (e.name || "").includes("BitTorrent Engine"));
-      if (btEng) {
-        const isLt = (btEng.name || "").includes("libtorrent");
-        ariaBadge.textContent = btEng.available ? (isLt ? "libtorrent ready" : "aria2c ready") : "Engine missing";
-        ariaBadge.className = `engine-mini-pill ${btEng.available ? "ready" : "missing"}`;
-      }
-    }
+    syncTorrentEngineUi();
 
     const summaryEl = $("#settings-pkg-summary");
     if (summaryEl && state.installedPackages && Object.keys(state.installedPackages).length) {
@@ -486,7 +559,16 @@
   function updateSetting(patch) {
     Object.assign(state.settings, patch);
     applyVisualSettings();
-    return callBackend("update_settings", patch).catch((e) => showToast("Settings Error", e.message, "error"));
+    return callBackend("update_settings", patch)
+      .then((res) => {
+        if (res && res.engines) state.engines = res.engines;
+        if (res && res.torrent_engines) {
+          state.torrentEngines = res.torrent_engines;
+          syncTorrentEngineUi();
+        }
+        return res;
+      })
+      .catch((e) => showToast("Settings Error", e.message, "error"));
   }
 
   // ---------------- Live Sparkline & Telemetry ----------------
@@ -1413,9 +1495,7 @@
     openModal(
       "About AetherDL",
       `<div class="about-hero">
-         <div class="logo-orb" style="width:56px;height:56px">
-           <svg viewBox="0 0 48 48" fill="none"><path d="M24 4L41 14v20L24 44 7 34V14L24 4z" fill="rgba(56,189,248,0.28)" stroke="#38bdf8" stroke-width="2.4"/><path d="M24 13v16m0 0-6-6m6 6 6-6" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-         </div>
+         <img src="../../assets/icons/128.png" alt="AetherDL" class="about-logo-img" />
          <div>
            <h2 style="font-size:20px;color:var(--text-primary)">${esc(state.app.name)} <span class="version-badge">Version ${esc(state.app.version)}</span></h2>
            <p style="margin-top:4px">${esc(state.app.tagline || "Universal Download Manager")}</p>
@@ -1425,7 +1505,7 @@
          <span style="font-weight:600;color:var(--text-primary)">Developer</span>
          <span class="dev-badge">${esc(state.app.developer || "N3K0CH1")}</span>
        </div>
-       <p>Powered by a multi-chunk HTTP/HTTPS &amp; FTP engine, native <strong>MEGA AES-CTR</strong> decryption, transparent host quota timers, <strong>BitTorrent (aria2c)</strong> magnet/.torrent transfers, 30+ file host resolvers (+ Debrid support), <strong>yt-dlp</strong> (1,000+ streaming platforms &amp; playlists), <strong>FFmpeg</strong> muxing, SHA-256 verification, and automatic archive extraction inside a native GTK4 + WebKitGTK 6.0 shell.</p>`
+       <p>Powered by a multi-chunk HTTP/HTTPS &amp; FTP engine, native <strong>MEGA AES-CTR</strong> decryption, transparent host quota timers, <strong>BitTorrent (libtorrent-rasterbar / Transmission / rTorrent / aria2c)</strong> magnet/.torrent transfers, 30+ file host resolvers (+ Debrid support), <strong>yt-dlp</strong> (1,000+ streaming platforms &amp; playlists), <strong>FFmpeg</strong> muxing, SHA-256 verification, and automatic archive extraction inside a native GTK4 + WebKitGTK 6.0 shell.</p>`
     );
   }
 
@@ -1453,6 +1533,10 @@
   function openEnginesModal() {
     callBackend("get_engines").then((res) => {
       state.engines = res.engines || [];
+      if (res.torrent_engines) {
+        state.torrentEngines = res.torrent_engines;
+        syncTorrentEngineUi();
+      }
       openModal(
         "Supported Sites & Engines",
         `${state.engines.map((e) => `
@@ -2270,6 +2354,9 @@
         }
       });
     }
+    if ($("#set-torrent-engine")) {
+      $("#set-torrent-engine").addEventListener("change", (e) => updateSetting({ torrent_engine: e.target.value }));
+    }
     if ($("#set-torrent-upload-limit")) {
       $("#set-torrent-upload-limit").addEventListener("change", (e) => updateSetting({ torrent_upload_limit_kbps: Math.max(0, Number(e.target.value)) }));
     }
@@ -2474,6 +2561,7 @@
         state.diskTotalBytes = data.disk_total_bytes || 0;
         state.speedHistory = data.speed_history || state.speedHistory;
         state.engines = data.engines || [];
+        state.torrentEngines = data.torrent_engines || null;
         state.installedPackages = data.installed_packages || {};
         if (data.quotas) state.quotas = data.quotas;
 

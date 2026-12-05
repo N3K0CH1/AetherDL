@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
+from .cookies import clear_capture_cookies, save_capture_cookies
 from .models import DownloadItem
 from .net_utils import (
     USER_AGENT,
@@ -46,6 +49,110 @@ def should_handoff_to_http(probe_info: dict[str, Any] | None) -> bool:
     if probe_info.get("is_html"):
         return False
     return bool(probe_info.get("supports_range") or int(probe_info.get("content_length") or 0) > 0)
+
+
+_SECOND_LEVEL_TLDS = {"co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "net.au", "co.nz", "co.jp", "com.br"}
+_ALLOWED_AUTH_CHALLENGE_SUFFIXES = (
+    "cloudflare.com",
+    "challenges.cloudflare.com",
+    "hcaptcha.com",
+    "recaptcha.net",
+    "google.com",
+    "gstatic.com",
+    "googleapis.com",
+    "googleusercontent.com",
+    "microsoftonline.com",
+    "live.com",
+)
+
+
+def _registrable_domain(hostname: str) -> str:
+    host = (hostname or "").strip().lower().rstrip(".")
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 2:
+        return host
+    tail2 = ".".join(parts[-2:])
+    if tail2 in _SECOND_LEVEL_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return tail2
+
+
+def is_allowed_capture_navigation(target_url: str, base_url: str) -> bool:
+    """Allow same-site redirects and human-verification/auth origins; block third-party ad popups."""
+    clean = (target_url or "").strip()
+    if not clean or clean.startswith("about:"):
+        return True
+    parsed = urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    if scheme in ("blob", "data"):
+        return True
+    if scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if any(host == dom or host.endswith(f".{dom}") for dom in _ALLOWED_AUTH_CHALLENGE_SUFFIXES):
+        return True
+    base_host = (urlparse(base_url or "").hostname or "").lower()
+    if not base_host:
+        return True
+    return _registrable_domain(host) == _registrable_domain(base_host)
+
+
+CONTENT_BLOCKER_RULES_JSON = json.dumps(
+    [
+        {"trigger": {"url-filter": ".*fundingchoicesmessages\\.google\\.com.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*quantcast\\.mgr\\.consensu\\.org.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*cdn\\.cookielaw\\.org.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*sdk\\.privacy-center\\.org.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*pagead2\\.googlesyndication\\.com.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*doubleclick\\.net.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*adnxs\\.com.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*popads\\.net.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*popcash\\.net.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*propellerads\\.com.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*exoclick\\.com.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*hilltopads\\.net.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*monetag\\.com.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*acscdn\\.com.*"}, "action": {"type": "block"}},
+        {"trigger": {"url-filter": ".*onclickalgo\\.com.*"}, "action": {"type": "block"}},
+    ]
+)
+
+CMP_HIDE_CSS = """
+.fc-consent-root,
+#qc-cmp2-container,
+.qc-cmp2-container,
+#onetrust-consent-sdk,
+#didomi-host,
+.osano-cm-window {
+    display: none !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+}
+html, body {
+    overflow: auto !important;
+}
+"""
+
+CMP_AUTO_REJECT_JS = """
+(() => {
+  const clickReject = () => {
+    const els = document.querySelectorAll('button, a, [role="button"]');
+    for (const el of els) {
+      const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+      if (txt === 'do not consent' || txt === 'reject all' || txt === 'decline all') {
+        try { el.click(); return true; } catch (_) {}
+      }
+    }
+    return false;
+  };
+  if (!clickReject()) {
+    setTimeout(clickReject, 400);
+    setTimeout(clickReject, 1200);
+  }
+})();
+"""
 
 
 def _session_dirs() -> tuple[str, str]:
@@ -107,24 +214,71 @@ class AetherCaptureWindow:
         banner.set_margin_top(8)
         banner.set_margin_bottom(8)
         banner_lbl = Gtk.Label(
-            label="Complete any Cloudflare / CAPTCHA verification and click the site's Download button — AetherDL will capture the transfer automatically."
+            label="Ad & popup blocker active • Complete any human check and click Download — AetherDL captures the file and reuses your session automatically."
         )
         banner_lbl.set_wrap(True)
         banner_lbl.set_xalign(0.0)
         banner_lbl.set_hexpand(True)
         banner.append(banner_lbl)
+        self.blocked_lbl = Gtk.Label(label="")
+        self.blocked_lbl.set_visible(False)
+        banner.append(self.blocked_lbl)
         root_box.append(banner)
 
         self.progress_bar = Gtk.ProgressBar()
         self.progress_bar.set_visible(False)
         root_box.append(self.progress_bar)
 
+        self._origin_url = ""
+        self._blocked_ads = 0
+
         settings = WebKit.Settings()
         settings.set_user_agent(USER_AGENT)
-        settings.set_javascript_can_open_windows_automatically(True)
+        settings.set_javascript_can_open_windows_automatically(False)
         settings.set_enable_developer_extras(False)
 
-        self.webview = WebKit.WebView(network_session=session, settings=settings)
+        ucm = WebKit.UserContentManager()
+        try:
+            ucm.add_style_sheet(
+                WebKit.UserStyleSheet(
+                    CMP_HIDE_CSS,
+                    WebKit.UserContentInjectedFrames.ALL_FRAMES,
+                    WebKit.UserStyleLevel.USER,
+                    None,
+                    None,
+                )
+            )
+            ucm.add_script(
+                WebKit.UserScript(
+                    CMP_AUTO_REJECT_JS,
+                    WebKit.UserContentInjectedFrames.ALL_FRAMES,
+                    WebKit.UserScriptInjectionTime.END,
+                    None,
+                    None,
+                )
+            )
+            filter_dir = Path(_session_dirs()[1]) / "filters"
+            filter_dir.mkdir(parents=True, exist_ok=True)
+            store = WebKit.UserContentFilterStore.new(str(filter_dir))
+            rules_bytes = GLib.Bytes.new(CONTENT_BLOCKER_RULES_JSON.encode("utf-8"))
+
+            def _on_filter_saved(st: Any, res: Any) -> None:
+                try:
+                    flt = st.save_finish(res)
+                    if flt is not None:
+                        ucm.add_filter(flt)
+                except Exception:
+                    pass
+
+            store.save("aether_adblock_v1", rules_bytes, None, _on_filter_saved)
+        except Exception:
+            pass
+
+        self.webview = WebKit.WebView(
+            network_session=session,
+            settings=settings,
+            user_content_manager=ucm,
+        )
         self.webview.set_vexpand(True)
         self.webview.set_hexpand(True)
         root_box.append(self.webview)
@@ -137,6 +291,7 @@ class AetherCaptureWindow:
         self.webview.connect("notify::uri", self._on_uri_changed)
         self.webview.connect("notify::estimated-load-progress", self._on_progress_changed)
         self.webview.connect("create", self._on_create_popup)
+        self.webview.connect("decide-policy", self._on_decide_policy)
 
     def _on_uri_changed(self, wv: Any, _pspec: Any) -> None:
         uri = wv.get_uri() or ""
@@ -153,16 +308,44 @@ class AetherCaptureWindow:
         else:
             self.progress_bar.set_visible(False)
 
+    def _note_blocked_ad(self) -> None:
+        self._blocked_ads += 1
+        n = self._blocked_ads
+        self.blocked_lbl.set_text(f"Blocked {n} ad popup" + ("" if n == 1 else "s"))
+        self.blocked_lbl.set_visible(True)
+
     def _on_create_popup(self, _wv: Any, nav_action: Any) -> Any:
-        # Keep window.open() / target="_blank" download triggers inside this capture view
+        # Allow same-site / verification popups inside this capture view; drop third-party ad popups
         try:
             req = nav_action.get_request()
             uri = req.get_uri() if req else ""
-            if uri:
+            if uri and is_allowed_capture_navigation(uri, self._origin_url or self.current_uri()):
                 self.webview.load_uri(uri)
+            elif uri:
+                self._note_blocked_ad()
         except Exception:
             pass
         return None
+
+    def _on_decide_policy(self, _wv: Any, decision: Any, decision_type: Any) -> bool:
+        try:
+            if decision_type == WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+                nav_action = decision.get_navigation_action()
+                nav_type = nav_action.get_navigation_type() if nav_action else None
+                req = nav_action.get_request() if nav_action else None
+                uri = req.get_uri() if req else ""
+                base = self._origin_url or self.current_uri()
+                if (
+                    uri
+                    and nav_type == WebKit.NavigationType.OTHER
+                    and not is_allowed_capture_navigation(uri, base)
+                ):
+                    decision.ignore()
+                    self._note_blocked_ad()
+                    return True
+        except Exception:
+            pass
+        return False
 
     def _handle_close_request(self, *_args: object) -> bool:
         self._on_close()
@@ -173,6 +356,9 @@ class AetherCaptureWindow:
         if clean and "://" not in clean:
             clean = "https://" + clean
         if clean:
+            self._origin_url = clean
+            self._blocked_ads = 0
+            self.blocked_lbl.set_visible(False)
             self.url_entry.set_text(clean)
             self.webview.load_uri(clean)
 
@@ -240,15 +426,57 @@ class CaptureSessionManager:
         self._window.load_url(url)
         self._window.present()
 
+    def _export_session_cookies(self, uri: str) -> None:
+        if WebKit is None or self._session is None or not uri:
+            return
+        try:
+            cookie_mgr = self._session.get_cookie_manager()
+
+            def _on_all_cookies(cm: Any, res: Any) -> None:
+                try:
+                    raw_cookies = cm.get_cookies_finish(res) or []
+                    exported: list[dict[str, Any]] = []
+                    for c in raw_cookies:
+                        exp_obj = c.get_expires() if hasattr(c, "get_expires") else None
+                        exp_ts = 0
+                        if exp_obj is not None and hasattr(exp_obj, "to_unix"):
+                            try:
+                                exp_ts = int(exp_obj.to_unix())
+                            except Exception:
+                                exp_ts = 0
+                        exported.append(
+                            {
+                                "domain": c.get_domain() if hasattr(c, "get_domain") else "",
+                                "path": c.get_path() if hasattr(c, "get_path") else "/",
+                                "name": c.get_name() if hasattr(c, "get_name") else "",
+                                "value": c.get_value() if hasattr(c, "get_value") else "",
+                                "secure": bool(c.get_secure()) if hasattr(c, "get_secure") else False,
+                                "http_only": bool(c.get_http_only()) if hasattr(c, "get_http_only") else False,
+                                "expires": exp_ts,
+                            }
+                        )
+                    if exported:
+                        save_capture_cookies(exported)
+                except Exception:
+                    pass
+
+            cookie_mgr.get_cookies(uri, None, _on_all_cookies)
+        except Exception:
+            pass
+
     def _on_window_closed(self) -> None:
+        if self._window is not None:
+            self._export_session_cookies(self._window.current_uri() or self._context.get("orig_url", ""))
         self._window = None
 
     def close_window(self) -> None:
         if self._window is not None:
+            self._export_session_cookies(self._window.current_uri() or self._context.get("orig_url", ""))
             self._window.close()
             self._window = None
 
     def clear_session_data(self, on_done: Any = None) -> None:
+        clear_capture_cookies()
         if WebKit is None:
             if on_done:
                 on_done()
@@ -331,14 +559,37 @@ class CaptureSessionManager:
             try:
                 cookies = cm.get_cookies_finish(res) or []
                 pairs = []
+                exported: list[dict[str, Any]] = []
                 for c in cookies:
                     cname = c.get_name() if hasattr(c, "get_name") else getattr(c, "name", "")
                     cval = c.get_value() if hasattr(c, "get_value") else getattr(c, "value", "")
                     if cname:
                         pairs.append(f"{cname}={cval}")
+                        exp_obj = c.get_expires() if hasattr(c, "get_expires") else None
+                        exp_ts = 0
+                        if exp_obj is not None and hasattr(exp_obj, "to_unix"):
+                            try:
+                                exp_ts = int(exp_obj.to_unix())
+                            except Exception:
+                                exp_ts = 0
+                        exported.append(
+                            {
+                                "domain": c.get_domain() if hasattr(c, "get_domain") else "",
+                                "path": c.get_path() if hasattr(c, "get_path") else "/",
+                                "name": cname,
+                                "value": cval,
+                                "secure": bool(c.get_secure()) if hasattr(c, "get_secure") else False,
+                                "http_only": bool(c.get_http_only()) if hasattr(c, "get_http_only") else False,
+                                "expires": exp_ts,
+                            }
+                        )
+                if exported:
+                    save_capture_cookies(exported)
                 cookie_hdr = "; ".join(pairs)
             except Exception:
                 cookie_hdr = ""
+            if cap_state.get("referer"):
+                self._export_session_cookies(cap_state["referer"])
 
             threading.Thread(
                 target=self._probe_and_route,

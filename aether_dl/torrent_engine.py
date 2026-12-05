@@ -33,6 +33,16 @@ DEFAULT_PUBLIC_TRACKERS: tuple[str, ...] = (
     "udp://tracker.tiny-vps.com:6969/announce",
     "http://tracker.opentrackr.org:1337/announce",
     "https://tracker.tamersunion.org:443/announce",
+    "http://tracker.bt4g.com:2095/announce",
+    "http://tracker.files.fm:6969/announce",
+    "https://tracker.gbitt.info:443/announce",
+    "https://tracker.lilithraws.org:443/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://tracker.moeking.me:6969/announce",
+    "udp://tracker.cyberia.is:6969/announce",
+    "udp://retracker01-msk-virt.corbina.net:80/announce",
+    "udp://tracker.tryhackx.org:6969/announce",
+    "udp://bt.ktrackers.com:6666/announce",
 )
 
 
@@ -153,6 +163,45 @@ def parse_magnet_url(url: str) -> dict[str, Any]:
     }
 
 
+def _normalize_infohash_hex(info_hash: str) -> str:
+    """Normalize a 40-char hex or 32-char base32 BT infohash into uppercase 40-char hex."""
+    clean = (info_hash or "").strip()
+    if len(clean) == 40 and all(c in "0123456789abcdefABCDEF" for c in clean):
+        return clean.upper()
+    if len(clean) == 32:
+        try:
+            decoded = base64.b32decode(clean.upper())
+            if len(decoded) == 20:
+                return decoded.hex().upper()
+        except Exception:
+            pass
+    return ""
+
+
+def fetch_magnet_torrent_bytes(info_hash: str, timeout: float = 3.0) -> bytes | None:
+    """Resolve verified .torrent metadata for a magnet infohash via public metadata cache."""
+    hex_hash = _normalize_infohash_hex(info_hash)
+    if not hex_hash:
+        return None
+    cache_url = f"https://itorrents.org/torrent/{hex_hash}.torrent"
+    try:
+        with httpx.Client(
+            follow_redirects=True,
+            timeout=httpx.Timeout(timeout, connect=min(2.5, timeout)),
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"},
+        ) as client:
+            resp = client.get(cache_url)
+            if resp.status_code != 200 or not resp.content:
+                return None
+            raw = resp.content
+            meta = parse_torrent_bytes(raw)
+            if str(meta.get("info_hash") or "").lower() != hex_hash.lower():
+                return None
+            return raw
+    except Exception:
+        return None
+
+
 def analyze_torrent_source(url_or_path: str, raw_bytes: bytes | None = None) -> list[GrabbedItem]:
     """Create a staged GrabbedItem for a magnet:? URI or local .torrent file."""
     missing_err = (
@@ -166,6 +215,20 @@ def analyze_torrent_source(url_or_path: str, raw_bytes: bytes | None = None) -> 
         sz = meta["size"]
         resolved = url_or_path
         cat = infer_category(fname) if "." in fname else "archive"
+        if meta.get("info_hash"):
+            cached_raw = fetch_magnet_torrent_bytes(meta["info_hash"])
+            if cached_raw:
+                try:
+                    t_meta = parse_torrent_bytes(cached_raw)
+                    if t_meta.get("name"):
+                        fname = t_meta["name"]
+                    if int(t_meta.get("total_size") or 0) > 0:
+                        sz = int(t_meta["total_size"])
+                    b64 = base64.b64encode(cached_raw).decode("ascii")
+                    resolved = f"torrent-b64://{b64}"
+                    cat = infer_category(fname) if len(t_meta.get("files") or []) == 1 else "archive"
+                except Exception:
+                    pass
     else:
         if raw_bytes is None:
             raw_bytes = Path(url_or_path).read_bytes()
@@ -272,6 +335,10 @@ class Aria2RpcManager:
                 f"--listen-port={port_range}",
                 f"--dht-listen-port={port_range}",
                 f"--bt-tracker={trackers_csv}",
+                "--bt-tracker-connect-timeout=10",
+                "--bt-tracker-timeout=10",
+                "--peer-id-prefix=-qB4650-",
+                "--peer-agent=qBittorrent/4.6.5",
                 "--bt-save-metadata=true",
                 "--bt-load-saved-metadata=true",
                 "--allow-overwrite=true",
@@ -339,7 +406,10 @@ class Aria2RpcManager:
         return str(self._call("aria2.addUri", [[magnet_url], opts]))
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
-        opts: dict[str, Any] = {"dir": save_dir}
+        opts: dict[str, Any] = {
+            "dir": save_dir,
+            "bt-tracker": ",".join(DEFAULT_PUBLIC_TRACKERS),
+        }
         if sequential:
             opts["bt-prioritize-piece"] = "head,tail"
         return str(self._call("aria2.addTorrent", [torrent_b64, [], opts]))

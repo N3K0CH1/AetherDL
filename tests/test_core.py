@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.1.4")
+        self.assertEqual(APP_VERSION, "1.1.5")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -674,7 +674,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.1.4")
+                self.assertEqual(init_data["app"]["version"], "1.1.5")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1253,6 +1253,358 @@ class AetherCoreTests(unittest.TestCase):
                     dm.shutdown()
             finally:
                 db.close()
+
+    def test_gdrive_and_filehost_reject_html_webpages(self) -> None:
+        import http.server
+        import threading
+        from unittest.mock import MagicMock, patch
+        from aether_dl.downloader import _HtmlResponseError
+        from aether_dl.host_resolvers import _resolve_gdrive, parse_gdrive_confirm_html
+
+        # 1. parse_gdrive_confirm_html supports relative form action and uc-download-link anchors
+        rel_form = (
+            '<form id="download-form" action="/download" method="get">'
+            '<input type="hidden" name="id" value="FID99">'
+            '<input type="hidden" name="confirm" value="t">'
+            "</form>"
+        )
+        self.assertEqual(
+            parse_gdrive_confirm_html(rel_form, "https://drive.usercontent.google.com/download?id=FID99"),
+            "https://drive.usercontent.google.com/download?id=FID99&confirm=t",
+        )
+        uc_anchor = '<a id="uc-download-link" href="/uc?export=download&confirm=t&id=FID99">Download anyway</a>'
+        self.assertEqual(
+            parse_gdrive_confirm_html(uc_anchor, "https://drive.google.com/uc?id=FID99"),
+            "https://drive.google.com/uc?export=download&confirm=t&id=FID99",
+        )
+
+        # 2. _resolve_gdrive rejects HTML quota and login pages instead of falling back to gdrive_<id>
+        def make_fake_stream(body: bytes, final_url: str, status: int = 200):
+            resp = MagicMock()
+            resp.status_code = status
+            resp.url = final_url
+            resp.headers = {"content-type": "text/html; charset=utf-8", "content-length": str(len(body))}
+            resp.read.return_value = body
+            cm = MagicMock()
+            cm.__enter__.return_value = resp
+            cm.__exit__.return_value = False
+            return cm
+
+        quota_html = b"<html><body>Too many users have viewed or downloaded this file recently.</body></html>"
+        with patch("httpx.Client") as client_cls:
+            client = client_cls.return_value.__enter__.return_value
+            client.stream.side_effect = [
+                make_fake_stream(quota_html, "https://drive.usercontent.google.com/download?id=ABC"),
+                make_fake_stream(quota_html, "https://drive.google.com/uc?export=download&id=ABC&confirm=t"),
+            ]
+            items = _resolve_gdrive("https://drive.google.com/file/d/ABC/view")
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].status, "error")
+            self.assertTrue(items[0].can_open_browser)
+            self.assertIn("quota", items[0].error.lower())
+
+        login_html = b"<html><title>Sign in</title><body>Sign in with your Google Account</body></html>"
+        with patch("httpx.Client") as client_cls:
+            client = client_cls.return_value.__enter__.return_value
+            client.stream.side_effect = [
+                make_fake_stream(login_html, "https://accounts.google.com/v3/signin/"),
+                make_fake_stream(login_html, "https://accounts.google.com/v3/signin/"),
+            ]
+            items = _resolve_gdrive("https://drive.google.com/file/d/XYZ/view")
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].status, "error")
+            self.assertTrue(items[0].can_open_browser)
+            self.assertIn("sign-in", items[0].error.lower())
+
+        # 3. _run_single_stream_http refuses text/html for filehost downloads when expect_file=True
+        class _HtmlHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b"<html><body>Webpage instead of binary</body></html>" * 40
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HtmlHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db = Database(Path(tmp) / "htmlguard.db")
+                try:
+                    cfg = AppSettings(download_dir=tmp, notifications=False)
+                    dm = DownloadManager(db, cfg)
+                    try:
+                        part = Path(tmp) / "gdrive_TEST.aetherpart"
+                        with self.assertRaises(_HtmlResponseError) as ctx:
+                            dm._run_single_stream_http(
+                                "dl_html_1",
+                                f"http://127.0.0.1:{srv.server_port}/view",
+                                {},
+                                part,
+                                False,
+                                threading.Event(),
+                                threading.Event(),
+                                lambda: False,
+                                host_key="gdrive",
+                                expect_file=True,
+                            )
+                        self.assertIn("webpage instead of the file", str(ctx.exception).lower())
+                        self.assertFalse(part.exists())
+                    finally:
+                        dm.shutdown()
+                finally:
+                    db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_all_file_hosters_coverage_and_html_rejection(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from aether_dl.debrid import DEBRID_ONLY_DOMAINS
+        from aether_dl.host_resolvers import FILE_HOST_DOMAINS, is_file_host, resolve_file_host
+
+        sample_urls: dict[str, str] = {
+            "mediafire.com": "https://www.mediafire.com/file/abc123/pack.zip/file",
+            "drive.google.com": "https://drive.google.com/file/d/1AbCDefGhIjkLmNoP/view",
+            "docs.google.com": "https://docs.google.com/uc?id=1AbCDefGhIjkLmNoP&export=download",
+            "drive.usercontent.google.com": "https://drive.usercontent.google.com/download?id=1AbCDefGhIjkLmNoP&export=download&confirm=t",
+            "gofile.io": "https://gofile.io/d/AbCdEf",
+            "pixeldrain.com": "https://pixeldrain.com/u/AbCdEf12",
+            "archive.org": "https://archive.org/details/sample-iso",
+            "krakenfiles.com": "https://krakenfiles.com/view/abc123/file.html",
+            "workupload.com": "https://workupload.com/file/uJCtS9mzvkJ",
+            "fuckingfast.co": "https://fuckingfast.co/xyz12345",
+            "1fichier.com": "https://1fichier.com/?abcdefghij",
+            "filebin.net": "https://filebin.net/bin12345/archive.zip",
+            "catbox.moe": "https://catbox.moe/abc123.zip",
+            "files.catbox.moe": "https://files.catbox.moe/abc123.zip",
+            "litterbox.catbox.moe": "https://litterbox.catbox.moe/abc123.zip",
+            "0x0.st": "https://0x0.st/abcd.bin",
+            "transfer.sh": "https://transfer.sh/abc/file.zip",
+            "sourceforge.net": "https://sourceforge.net/projects/demo/files/app.tar.gz/download",
+            "dropbox.com": "https://www.dropbox.com/scl/fi/abcdef12345/archive.7z?dl=0",
+            "github.com": "https://github.com/N3K0CH1/AetherDL/blob/main/README.md",
+            "gitlab.com": "https://gitlab.com/group/proj/-/blob/main/archive.zip",
+            "codeberg.org": "https://codeberg.org/user/repo/src/branch/main/file.zip",
+            "huggingface.co": "https://huggingface.co/org/model/blob/main/weights.bin",
+            "buzzheavier.com": "https://buzzheavier.com/o8o4gv15b8qd",
+            "bunkr.si": "https://bunkr.si/f/demo1234",
+            "bunkr.sk": "https://bunkr.sk/f/demo1234",
+            "bunkr.cr": "https://bunkr.cr/f/demo1234",
+            "bunkr.la": "https://bunkr.la/f/demo1234",
+            "bunkr.ph": "https://bunkr.ph/f/demo1234",
+            "bunkr.black": "https://bunkr.black/f/demo1234",
+            "bunkr.red": "https://bunkr.red/f/demo1234",
+            "cyberdrop.me": "https://cyberdrop.me/a/demo1234",
+            "cyberdrop.cr": "https://cyberdrop.cr/a/demo1234",
+            "onedrive.live.com": "https://onedrive.live.com/download?cid=123&resid=456",
+            "1drv.ms": "https://1drv.ms/u/s!DemoShareToken",
+            "mega.nz": "https://mega.nz/file/AbCdEfGh#1234567890abcdef123456",
+            "mega.co.nz": "https://mega.co.nz/#!AbCdEfGh!1234567890abcdef123456",
+            "disk.yandex.com": "https://disk.yandex.com/d/AbCdEfGh",
+            "disk.yandex.ru": "https://disk.yandex.ru/i/AbCdEfGh",
+            "yadi.sk": "https://yadi.sk/d/AbCdEfGh",
+            "pcloud.link": "https://u.pcloud.link/publink/show?code=XZdemo123",
+            "pcloud.com": "https://my.pcloud.com/publink/show?code=XZdemo123",
+            "swisstransfer.com": "https://www.swisstransfer.com/d/00000000-0000-0000-0000-000000000000",
+            "modrinth.com": "https://modrinth.com/mod/sodium",
+            "qiwi.gg": "https://qiwi.gg/file/abc123-demo",
+            "vikingfile.com": "https://vikingfile.com/f/demo12345",
+            "send.cm": "https://send.cm/abcdef123456",
+            "send.now": "https://send.now/abcdef123456",
+            "anondrop.net": "https://anondrop.net/123456789/file.zip",
+            "uguu.se": "https://uguu.se/abc123.bin",
+            "pomf2.lain.la": "https://pomf2.lain.la/f/abc123.bin",
+            "qu.ax": "https://qu.ax/abcd.bin",
+            "bashupload.com": "https://bashupload.com/abc/file.bin",
+            "temp.sh": "https://temp.sh/abc/file.bin",
+            "box.com": "https://app.box.com/s/abcdef123456789",
+            "cloud.mail.ru": "https://cloud.mail.ru/public/AbCd/EfGh1234",
+            "datanodes.to": "https://datanodes.to/abcdef123456",
+        }
+        for dom in DEBRID_ONLY_DOMAINS:
+            sample_urls.setdefault(dom, f"https://{dom}/file/demo123/archive.rar")
+
+        # 1. Assert 100% of FILE_HOST_DOMAINS are covered and matched by is_file_host()
+        missing = [d for d in FILE_HOST_DOMAINS if d not in sample_urls]
+        self.assertEqual(missing, [], f"Missing hoster coverage for: {missing}")
+
+        html_body = b"<html><title>Just a moment...</title><body>Verify you are human</body></html>"
+
+        def _fake_resp(final_url: str) -> MagicMock:
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.url = final_url
+            resp.headers = {"content-type": "text/html; charset=utf-8", "content-length": str(len(html_body))}
+            resp.content = html_body
+            resp.text = html_body.decode("utf-8")
+            resp.read.return_value = html_body
+            resp.json.side_effect = ValueError("not json")
+            return resp
+
+        def _fake_stream(method_or_url: str, maybe_url: str | None = None, **_kw: Any):
+            u = maybe_url or method_or_url
+            cm = MagicMock()
+            cm.__enter__.return_value = _fake_resp(str(u))
+            cm.__exit__.return_value = False
+            return cm
+
+        def _fake_probe(url: str, **_kw: Any) -> dict[str, Any]:
+            return {
+                "resolved_url": url,
+                "filename": "page.html",
+                "content_length": len(html_body),
+                "supports_range": False,
+                "content_type": "text/html; charset=utf-8",
+                "is_html": True,
+                "status_code": 200,
+            }
+
+        with (
+            patch("aether_dl.host_resolvers.probe_http", side_effect=_fake_probe),
+            patch("httpx.Client") as client_cls,
+        ):
+            client = client_cls.return_value.__enter__.return_value
+            client.get.side_effect = lambda u, **_kw: _fake_resp(str(u))
+            client.post.side_effect = lambda u, **_kw: _fake_resp(str(u))
+            client.head.side_effect = lambda u, **_kw: _fake_resp(str(u))
+            client.stream.side_effect = _fake_stream
+            client.cookies = {}
+
+            for dom in FILE_HOST_DOMAINS:
+                url = sample_urls[dom]
+                self.assertTrue(is_file_host(url), f"is_file_host returned False for {dom}: {url}")
+                if dom in ("mega.nz", "mega.co.nz"):
+                    continue
+                res = resolve_file_host(url) or []
+                ready_items = [it for it in res if it.status == "ready"]
+                self.assertEqual(
+                    ready_items,
+                    [],
+                    f"Hoster {dom} returned ready item instead of rejecting HTML page: {ready_items}",
+                )
+
+    def test_v115_capture_ad_guard_cookie_merge_and_magnet_cache(self) -> None:
+        import base64
+        import hashlib
+        import json
+        from unittest.mock import MagicMock, patch
+        from aether_dl.cookies import clear_capture_cookies, load_cookie_jar, save_capture_cookies
+        from aether_dl.torrent_engine import (
+            analyze_torrent_source,
+            fetch_magnet_torrent_bytes,
+            parse_torrent_bytes,
+        )
+        from aether_dl.web_capture import CONTENT_BLOCKER_RULES_JSON, is_allowed_capture_navigation
+
+        # 1. Popup/redirect blocker blocks third-party ad domains and allows same-site + auth
+        self.assertFalse(
+            is_allowed_capture_navigation(
+                "https://go-ef07.ucaydv87.shop/?1a94b06=ff10d0fc&data=abc",
+                "https://buzzheavier.com/o8o4gv15b8qd",
+            )
+        )
+        self.assertTrue(
+            is_allowed_capture_navigation(
+                "https://buzzheavier.com/o8o4gv15b8qd/download",
+                "https://buzzheavier.com/o8o4gv15b8qd",
+            )
+        )
+        self.assertTrue(
+            is_allowed_capture_navigation(
+                "https://challenges.cloudflare.com/turnstile/v0/api.js",
+                "https://workupload.com/file/uJCtS9mzvkJ",
+            )
+        )
+        self.assertTrue(
+            is_allowed_capture_navigation(
+                "https://accounts.google.com/v3/signin",
+                "https://drive.google.com/file/d/123/view",
+            )
+        )
+
+        # Content blocker rules parse as valid WebKit JSON rules and never block Cloudflare Turnstile
+        rules = json.loads(CONTENT_BLOCKER_RULES_JSON)
+        self.assertIsInstance(rules, list)
+        self.assertGreaterEqual(len(rules), 10)
+        filters = " ".join(r["trigger"]["url-filter"] for r in rules)
+        self.assertNotIn("cloudflare", filters)
+        self.assertIn("fundingchoicesmessages", filters)
+
+        # 2. Capture session cookies persist and merge even when source == "none"
+        with tempfile.TemporaryDirectory() as tmp_cache:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp_cache}):
+                clear_capture_cookies()
+                save_capture_cookies(
+                    [
+                        {
+                            "domain": ".workupload.com",
+                            "path": "/",
+                            "name": "cf_clearance",
+                            "value": "solved_token_123",
+                            "secure": True,
+                            "http_only": True,
+                            "expires": 1893456000,
+                        }
+                    ]
+                )
+                jar = load_cookie_jar("none")
+                self.assertIsNotNone(jar)
+                assert jar is not None
+                ck_map = {c.name: c for c in jar}
+                self.assertEqual(ck_map["cf_clearance"].value, "solved_token_123")
+                self.assertTrue(ck_map["cf_clearance"].has_nonstandard_attr("HttpOnly"))
+                clear_capture_cookies()
+                self.assertIsNone(load_cookie_jar("none"))
+
+        # 3. Verified magnet metadata resolution via SHA-1 info_hash check
+        def _benc(obj: object) -> bytes:
+            if isinstance(obj, int):
+                return f"i{obj}e".encode("ascii")
+            if isinstance(obj, bytes):
+                return f"{len(obj)}:".encode("ascii") + obj
+            if isinstance(obj, str):
+                b = obj.encode("utf-8")
+                return f"{len(b)}:".encode("ascii") + b
+            if isinstance(obj, dict):
+                items = sorted((k.encode("utf-8") if isinstance(k, str) else k, v) for k, v in obj.items())
+                return b"d" + b"".join(_benc(k) + _benc(v) for k, v in items) + b"e"
+            raise TypeError(type(obj))
+
+        info_dict = {
+            "name": "ArchLinux-2026.12.iso",
+            "piece length": 262144,
+            "pieces": b"\x01" * 20,
+            "length": 1_234_567_890,
+        }
+        valid_torrent = _benc({"announce": "udp://tracker.opentrackr.org:1337/announce", "info": info_dict})
+        real_hash = hashlib.sha1(_benc(info_dict)).hexdigest()
+        wrong_hash = "0" * 40
+
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.content = valid_torrent
+        with patch("httpx.Client") as client_cls:
+            client_cls.return_value.__enter__.return_value.get.return_value = fake_resp
+            self.assertEqual(fetch_magnet_torrent_bytes(real_hash), valid_torrent)
+            self.assertIsNone(fetch_magnet_torrent_bytes(wrong_hash))
+
+        with (
+            patch("aether_dl.torrent_engine.fetch_magnet_torrent_bytes", return_value=valid_torrent),
+            patch("aether_dl.torrent_engine.has_aria2c", return_value=True),
+        ):
+            staged = analyze_torrent_source(f"magnet:?xt=urn:btih:{real_hash}")
+            self.assertEqual(len(staged), 1)
+            self.assertEqual(staged[0].filename, "ArchLinux-2026.12.iso")
+            self.assertEqual(staged[0].size_bytes, 1_234_567_890)
+            self.assertTrue(staged[0].resolved_url.startswith("torrent-b64://"))
+            decoded = parse_torrent_bytes(base64.b64decode(staged[0].resolved_url[len("torrent-b64://"):]))
+            self.assertEqual(decoded["info_hash"].lower(), real_hash.lower())
 
 
 if __name__ == "__main__":

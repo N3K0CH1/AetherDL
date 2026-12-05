@@ -247,6 +247,12 @@ def _resolve_mediafire_file(url: str, client: httpx.Client, cookies: Any = None)
                 content_type=info["content_type"],
                 extra_headers=extra,
             )
+        return _make_error_item(
+            url,
+            "MediaFire",
+            "MediaFire returned a webpage instead of the file — click 'Verify in App' to download.",
+            can_open_browser=True,
+        )
     except Exception:
         pass
 
@@ -316,29 +322,50 @@ def _resolve_mediafire(url: str, cookies: Any = None) -> list[GrabbedItem]:
 # ---------------- Google Drive ----------------
 
 def parse_gdrive_confirm_html(html_text: str, page_url: str) -> str | None:
-    """Parse Google Drive's large-file virus-scan warning form to get the confirmed URL."""
+    """Parse Google Drive's large-file virus-scan warning form or confirmation link to get the confirmed URL."""
     soup = BeautifulSoup(html_text, "lxml")
     form = soup.find("form", {"id": "download-form"})
-    if not form:
-        return None
-    action = form.get("action") or page_url
-    params: dict[str, str] = {}
-    for inp in form.find_all("input"):
-        name = inp.get("name")
-        val = inp.get("value")
-        if name and val is not None:
-            params[str(name)] = str(val)
-    if not params:
-        return None
-    sep = "&" if "?" in str(action) else "?"
-    return f"{action}{sep}{urlencode(params)}"
+    if form:
+        action = urljoin(page_url, str(form.get("action") or page_url))
+        params: dict[str, str] = {}
+        for inp in form.find_all("input"):
+            name = inp.get("name")
+            val = inp.get("value")
+            if name and val is not None:
+                params[str(name)] = str(val)
+        if params:
+            sep = "&" if "?" in action else "?"
+            return f"{action}{sep}{urlencode(params)}"
+
+    link = soup.find("a", {"id": "uc-download-link"})
+    if not link:
+        for cand in soup.find_all("a", href=True):
+            href_str = str(cand["href"])
+            if "export=download" in href_str and "confirm=" in href_str:
+                link = cand
+                break
+    if link and link.get("href"):
+        return urljoin(page_url, str(link["href"]))
+    return None
 
 
-def _resolve_gdrive(url: str) -> list[GrabbedItem]:
+def _gdrive_item_from_info(url: str, info: dict[str, Any]) -> GrabbedItem:
+    return _make_direct_item(
+        url=url,
+        resolved_url=info["resolved_url"],
+        filename=info["filename"],
+        package_name="Google Drive",
+        size_bytes=int(info["content_length"] or 0),
+        supports_range=bool(info["supports_range"]),
+        content_type=info["content_type"],
+    )
+
+
+def _resolve_gdrive(url: str, cookies: Any = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     path = parsed.path
     if "/folders/" in path:
-        return [_make_error_item(url, "Google Drive", "Google Drive folder links require browser download or individual file URLs.")]
+        return [_make_error_item(url, "Google Drive", "Google Drive folder links require browser download or individual file URLs.", can_open_browser=True)]
 
     file_m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", path)
     qs = parse_qs(parsed.query)
@@ -347,51 +374,101 @@ def _resolve_gdrive(url: str) -> list[GrabbedItem]:
         return []
 
     direct = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+    uc_url = f"https://drive.google.com/uc?export=download&id={file_id}&confirm=t"
+    html_text = ""
+    last_url = direct
+    last_status = 200
+
     try:
-        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(15.0, connect=8.0), headers={"User-Agent": USER_AGENT}) as client:
+        with httpx.Client(
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+            cookies=cookies,
+        ) as client:
             with client.stream("GET", direct) as resp:
                 info = extract_probe_info(resp)
+                last_url = str(resp.url)
+                last_status = resp.status_code
                 if not info["is_html"] and resp.status_code < 400:
-                    return [
-                        _make_direct_item(
-                            url=url,
-                            resolved_url=info["resolved_url"],
-                            filename=info["filename"],
-                            package_name="Google Drive",
-                            size_bytes=int(info["content_length"] or 0),
-                            supports_range=bool(info["supports_range"]),
-                            content_type=info["content_type"],
-                        )
-                    ]
+                    return [_gdrive_item_from_info(url, info)]
                 html_text = resp.read().decode("utf-8", errors="ignore")
 
-            confirmed = parse_gdrive_confirm_html(html_text, direct)
+            confirmed = parse_gdrive_confirm_html(html_text, last_url)
             if confirmed:
-                c_info = probe_http(confirmed)
-                if not c_info["is_html"]:
-                    return [
-                        _make_direct_item(
-                            url=url,
-                            resolved_url=c_info["resolved_url"],
-                            filename=c_info["filename"],
-                            package_name="Google Drive",
-                            size_bytes=int(c_info["content_length"] or 0),
-                            supports_range=bool(c_info["supports_range"]),
-                            content_type=c_info["content_type"],
-                        )
-                    ]
-            gate = detect_captcha_or_challenge(html_text)
+                with client.stream("GET", confirmed) as c_resp:
+                    c_info = extract_probe_info(c_resp)
+                    last_url = str(c_resp.url)
+                    last_status = c_resp.status_code
+                    if not c_info["is_html"] and c_resp.status_code < 400:
+                        return [_gdrive_item_from_info(url, c_info)]
+                    html_text = c_resp.read().decode("utf-8", errors="ignore")
+
+            with client.stream("GET", uc_url) as uc_resp:
+                uc_info = extract_probe_info(uc_resp)
+                last_url = str(uc_resp.url)
+                last_status = uc_resp.status_code
+                if not uc_info["is_html"] and uc_resp.status_code < 400:
+                    return [_gdrive_item_from_info(url, uc_info)]
+                uc_html = uc_resp.read().decode("utf-8", errors="ignore")
+                if uc_html:
+                    html_text = uc_html
+
+            confirmed2 = parse_gdrive_confirm_html(html_text, last_url)
+            if confirmed2:
+                with client.stream("GET", confirmed2) as c2_resp:
+                    c2_info = extract_probe_info(c2_resp)
+                    last_url = str(c2_resp.url)
+                    last_status = c2_resp.status_code
+                    if not c2_info["is_html"] and c2_resp.status_code < 400:
+                        return [_gdrive_item_from_info(url, c2_info)]
+                    html_text = c2_resp.read().decode("utf-8", errors="ignore")
+
+            low_html = html_text.lower()
+            low_url = last_url.lower()
+            if any(m in low_html for m in ("too many users have viewed or downloaded", "download quota exceeded", "exceeded the number of")):
+                return [
+                    _make_error_item(
+                        url,
+                        "Google Drive",
+                        "Google Drive download quota exceeded for this file — try again later or click 'Verify in App' while signed in.",
+                        can_open_browser=True,
+                    )
+                ]
+            if (
+                last_status in (401, 403)
+                or "accounts.google.com" in low_url
+                or any(m in low_html for m in ("you need access", "request access", "sign in"))
+            ):
+                return [
+                    _make_error_item(
+                        url,
+                        "Google Drive",
+                        "Google Drive file requires sign-in or access permission — click 'Verify in App' to sign in and download.",
+                        can_open_browser=True,
+                    )
+                ]
+            if last_status == 404 or any(m in low_html for m in ("does not exist", "in the owner's trash", "sorry, the file you have requested")):
+                return [
+                    _make_error_item(
+                        url,
+                        "Google Drive",
+                        "Google Drive file not found or in trash.",
+                        can_open_browser=False,
+                    )
+                ]
+            gate = detect_captcha_or_challenge(html_text, last_status)
             if gate:
-                return [_make_error_item(url, "Google Drive", gate)]
+                return [_make_error_item(url, "Google Drive", gate, can_open_browser=True)]
     except Exception as exc:
-        return [_make_error_item(url, "Google Drive", f"Google Drive probe failed: {exc}")]
+        return [_make_error_item(url, "Google Drive", f"Google Drive probe failed: {exc}", can_open_browser=True)]
 
     return [
-        _make_direct_item(
-            url=url,
-            resolved_url=direct,
-            filename=f"gdrive_{file_id}",
-            package_name="Google Drive",
+        _make_error_item(
+            url,
+            "Google Drive",
+            "Google Drive returned a webpage instead of a downloadable file — click 'Verify in App' to download.",
+            can_open_browser=True,
         )
     ]
 
@@ -485,9 +562,20 @@ def _resolve_pixeldrain(url: str, cookies: Any = None) -> list[GrabbedItem]:
             direct = f"https://pixeldrain.com/api/file/{fid}?download"
             try:
                 r = client.get(f"https://pixeldrain.com/api/file/{fid}/info")
+                ctype = (r.headers.get("content-type") or "").lower()
+                if r.status_code in (401, 403, 429) or "html" in ctype:
+                    gate = detect_captcha_or_challenge(r.text, r.status_code)
+                    return [
+                        _make_error_item(
+                            url,
+                            "Pixeldrain",
+                            gate or f"Pixeldrain limit/gate active (HTTP {r.status_code}). Open in app to verify or wait for cooldown.",
+                            can_open_browser=True,
+                        )
+                    ]
                 info = _safe_json(r) or {}
-                if r.status_code in (403, 429) or str(info.get("value") or "") == "captcha_required":
-                    return [_make_error_item(url, "Pixeldrain", f"Pixeldrain limit/CAPTCHA active ({info.get('message') or f'HTTP {r.status_code}'}). Open in browser or wait for cooldown.", can_open_browser=True)]
+                if str(info.get("value") or "") == "captcha_required":
+                    return [_make_error_item(url, "Pixeldrain", f"Pixeldrain limit/CAPTCHA active ({info.get('message') or 'captcha required'}). Open in app or wait for cooldown.", can_open_browser=True)]
                 if info.get("success", True) and info.get("name"):
                     return [
                         _make_direct_item(
@@ -500,9 +588,22 @@ def _resolve_pixeldrain(url: str, cookies: Any = None) -> list[GrabbedItem]:
                             content_type=str(info.get("mime_type") or ""),
                         )
                     ]
-            except Exception:
-                pass
-            return [_make_direct_item(url=url, resolved_url=direct, filename=f"{fid}.bin", package_name="Pixeldrain", supports_range=True)]
+                pinfo = probe_http(direct, cookies=cookies)
+                if not pinfo["is_html"] and pinfo["status_code"] < 400:
+                    return [
+                        _make_direct_item(
+                            url=url,
+                            resolved_url=pinfo["resolved_url"],
+                            filename=pinfo["filename"] or f"{fid}.bin",
+                            package_name="Pixeldrain",
+                            size_bytes=int(pinfo["content_length"] or 0),
+                            supports_range=bool(pinfo["supports_range"]),
+                            content_type=pinfo["content_type"],
+                        )
+                    ]
+            except Exception as exc:
+                return [_make_error_item(url, "Pixeldrain", f"Pixeldrain error: {exc}", can_open_browser=True)]
+            return [_make_error_item(url, "Pixeldrain", "Pixeldrain returned a webpage or unavailable file — click 'Verify in App' to download.", can_open_browser=True)]
 
         list_m = re.match(r"^/l/([a-zA-Z0-9_-]+)", parsed.path)
         if list_m:
@@ -548,20 +649,21 @@ def _resolve_github(url: str) -> list[GrabbedItem]:
         raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{rest}"
         try:
             info = probe_http(raw_url)
-            return [
-                _make_direct_item(
-                    url=url,
-                    resolved_url=info["resolved_url"],
-                    filename=info["filename"],
-                    package_name=f"{owner}/{repo}",
-                    size_bytes=int(info["content_length"] or 0),
-                    supports_range=bool(info["supports_range"]),
-                    content_type=info["content_type"],
-                )
-            ]
+            if not info["is_html"] and info["status_code"] < 400:
+                return [
+                    _make_direct_item(
+                        url=url,
+                        resolved_url=info["resolved_url"],
+                        filename=info["filename"],
+                        package_name=f"{owner}/{repo}",
+                        size_bytes=int(info["content_length"] or 0),
+                        supports_range=bool(info["supports_range"]),
+                        content_type=info["content_type"],
+                    )
+                ]
         except Exception:
-            fname = filename_from_url(raw_url)
-            return [_make_direct_item(url=url, resolved_url=raw_url, filename=fname, package_name=f"{owner}/{repo}")]
+            pass
+        return [_make_error_item(url, f"{owner}/{repo}", "GitHub returned a webpage or error instead of raw file.", can_open_browser=True)]
 
     # GitHub Releases page -> GitHub REST API assets
     if len(parts) >= 3 and parts[2] == "releases":
@@ -704,9 +806,9 @@ def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
         return [_make_error_item(url, "Buzzheavier", f"Buzzheavier error: {exc}", can_open_browser=True)]
 
 
-def _resolve_generic_direct(url: str, pkg_label: str) -> list[GrabbedItem]:
+def _resolve_generic_direct(url: str, pkg_label: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
-        info = probe_http(url)
+        info = probe_http(url, cookies=cookies)
         if not info["is_html"] and info["status_code"] < 400:
             return [
                 _make_direct_item(
@@ -823,6 +925,8 @@ def _resolve_krakenfiles(url: str, cookies: Any = None) -> list[GrabbedItem]:
             extra = {"Referer": str(resp.url)}
             try:
                 info = probe_http(direct, extra_headers=extra, cookies=cookies)
+                if info["is_html"] or info["status_code"] >= 400:
+                    return [_make_error_item(url, "Krakenfiles", f"Krakenfiles CDN returned HTTP {info['status_code']} webpage — click 'Verify in App' to download.", can_open_browser=True)]
                 return [
                     _make_direct_item(
                         url=url,
@@ -835,16 +939,8 @@ def _resolve_krakenfiles(url: str, cookies: Any = None) -> list[GrabbedItem]:
                         extra_headers=extra,
                     )
                 ]
-            except Exception:
-                return [
-                    _make_direct_item(
-                        url=url,
-                        resolved_url=direct,
-                        filename=fname or filename_from_url(direct),
-                        package_name="Krakenfiles",
-                        extra_headers=extra,
-                    )
-                ]
+            except Exception as exc:
+                return [_make_error_item(url, "Krakenfiles", f"Krakenfiles probe failed: {exc}", can_open_browser=True)]
     except Exception as exc:
         return [_make_error_item(url, "Krakenfiles", f"Krakenfiles error: {exc}")]
 
@@ -896,6 +992,8 @@ def _resolve_workupload(url: str, cookies: Any = None) -> list[GrabbedItem]:
             if cookie_str:
                 extra["Cookie"] = cookie_str
             info = probe_http(direct, extra_headers=extra, cookies=cookies)
+            if info["is_html"] or info["status_code"] >= 400:
+                return [_make_error_item(url, "Workupload", "Workupload CDN returned a verification webpage — click 'Verify in App' to download.", can_open_browser=True)]
             return [
                 _make_direct_item(
                     url=url,
@@ -935,6 +1033,8 @@ def _resolve_fuckingfast(url: str) -> list[GrabbedItem]:
                 return [_make_error_item(url, "FuckingFast", "Could not locate FuckingFast direct link on page")]
             extra = {"Referer": str(r.url)}
             info = probe_http(direct, extra_headers=extra)
+            if info["is_html"] or info["status_code"] >= 400:
+                return [_make_error_item(url, "FuckingFast", "FuckingFast returned a webpage instead of file — click 'Verify in App' to download.", can_open_browser=True)]
             return [
                 _make_direct_item(
                     url=url,
@@ -995,6 +1095,8 @@ def _resolve_1fichier(url: str, cookies: Any = None) -> list[GrabbedItem]:
             if err or not direct:
                 return [_make_error_item(url, "1Fichier", err or "1Fichier extraction failed", can_open_browser=True)]
             info = probe_http(direct, extra_headers={"Referer": str(r.url)}, cookies=cookies)
+            if info["is_html"] or info["status_code"] >= 400:
+                return [_make_error_item(url, "1Fichier", "1Fichier returned a webpage instead of file — click 'Verify in App' to download.", can_open_browser=True)]
             return [
                 _make_direct_item(
                     url=url,
@@ -1054,23 +1156,20 @@ def _resolve_filebin(url: str) -> list[GrabbedItem]:
     return []
 
 
-def _resolve_gitlab_codeberg(url: str, host_label: str) -> list[GrabbedItem]:
+def _resolve_gitlab_codeberg(url: str, host_label: str, cookies: Any = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
+    direct = ""
     if "/-/blob/" in parsed.path:
         direct = url.replace("/-/blob/", "/-/raw/", 1)
-        return _resolve_generic_direct(direct, host_label) or [
-            _make_direct_item(url=url, resolved_url=direct, filename=filename_from_url(direct), package_name=host_label)
-        ]
-    if "/src/branch/" in parsed.path:
+    elif "/src/branch/" in parsed.path:
         direct = url.replace("/src/branch/", "/raw/branch/", 1)
-        return _resolve_generic_direct(direct, host_label) or [
-            _make_direct_item(url=url, resolved_url=direct, filename=filename_from_url(direct), package_name=host_label)
-        ]
-    if "/blob/" in parsed.path:
+    elif "/blob/" in parsed.path:
         direct = url.replace("/blob/", "/raw/", 1)
-        return _resolve_generic_direct(direct, host_label) or [
-            _make_direct_item(url=url, resolved_url=direct, filename=filename_from_url(direct), package_name=host_label)
-        ]
+    if direct:
+        res = _resolve_generic_direct(direct, host_label, cookies=cookies)
+        if res:
+            return res
+        return [_make_error_item(url, host_label, f"{host_label} returned a webpage or error instead of raw file.", can_open_browser=True)]
     return []
 
 
@@ -1366,9 +1465,9 @@ def parse_qiwigg_html(html_text: str, page_url: str) -> tuple[str | None, str]:
     return (m.group(0), fname) if m else (None, fname)
 
 
-def _resolve_qiwigg(url: str) -> list[GrabbedItem]:
+def _resolve_qiwigg(url: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
             r = client.get(url)
             gate = detect_captcha_or_challenge(r.text, r.status_code)
             if gate:
@@ -1376,7 +1475,9 @@ def _resolve_qiwigg(url: str) -> list[GrabbedItem]:
             direct, fname = parse_qiwigg_html(r.text, str(r.url))
             if not direct:
                 return [_make_error_item(url, "Qiwi.gg", "Could not extract Qiwi.gg direct download URL", can_open_browser=True)]
-            info = probe_http(direct, extra_headers={"Referer": str(r.url)})
+            info = probe_http(direct, extra_headers={"Referer": str(r.url)}, cookies=cookies)
+            if info["is_html"] or info["status_code"] >= 400:
+                return [_make_error_item(url, "Qiwi.gg", "Qiwi.gg returned a webpage instead of the file — click 'Verify in App' to download.", can_open_browser=True)]
             return [
                 _make_direct_item(
                     url=url,
@@ -1393,13 +1494,13 @@ def _resolve_qiwigg(url: str) -> list[GrabbedItem]:
         return [_make_error_item(url, "Qiwi.gg", f"Qiwi.gg error: {exc}", can_open_browser=True)]
 
 
-def _resolve_sendcm_or_datanodes(url: str, label: str) -> list[GrabbedItem]:
+def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     fid = next((p for p in parsed.path.split("/") if p and len(p) >= 6), "")
     if not fid:
         return []
     try:
-        with httpx.Client(follow_redirects=False, timeout=15.0, headers=_browser_headers(url)) as client:
+        with httpx.Client(follow_redirects=False, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
             r = client.get(url)
             gate = detect_captcha_or_challenge(r.text, r.status_code)
             if gate:
@@ -1416,7 +1517,9 @@ def _resolve_sendcm_or_datanodes(url: str, label: str) -> list[GrabbedItem]:
                 post_r = client.post(action, data=data, headers={"User-Agent": USER_AGENT, "Referer": url})
                 loc = post_r.headers.get("location")
                 if loc and loc.startswith(("http://", "https://")):
-                    info = probe_http(loc, extra_headers={"Referer": url})
+                    info = probe_http(loc, extra_headers={"Referer": url}, cookies=cookies)
+                    if info["is_html"] or info["status_code"] >= 400:
+                        return [_make_error_item(url, label, f"{label} returned a webpage instead of the file — click 'Verify in App' to download.", can_open_browser=True)]
                     return [
                         _make_direct_item(
                             url=url,
@@ -1434,9 +1537,9 @@ def _resolve_sendcm_or_datanodes(url: str, label: str) -> list[GrabbedItem]:
         return [_make_error_item(url, label, f"{label} error: {exc}", can_open_browser=True)]
 
 
-def _resolve_box_or_mailru_or_viking(url: str, host: str) -> list[GrabbedItem]:
+def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
             r = client.get(url)
             gate = detect_captcha_or_challenge(r.text, r.status_code)
             if gate:
@@ -1446,26 +1549,27 @@ def _resolve_box_or_mailru_or_viking(url: str, host: str) -> list[GrabbedItem]:
                 m_id = re.search(r"/public/([^?#]+)", url)
                 if m_disp and m_id:
                     direct = f"{m_disp.group(1).rstrip('/')}/{m_id.group(1)}"
-                    info = probe_http(direct)
-                    return [
-                        _make_direct_item(
-                            url=url,
-                            resolved_url=info["resolved_url"],
-                            filename=info["filename"],
-                            package_name="Mail.ru Cloud",
-                            size_bytes=int(info["content_length"] or 0),
-                            supports_range=bool(info["supports_range"]),
-                            content_type=info["content_type"],
-                        )
-                    ]
+                    info = probe_http(direct, cookies=cookies)
+                    if not info["is_html"] and info["status_code"] < 400:
+                        return [
+                            _make_direct_item(
+                                url=url,
+                                resolved_url=info["resolved_url"],
+                                filename=info["filename"],
+                                package_name="Mail.ru Cloud",
+                                size_bytes=int(info["content_length"] or 0),
+                                supports_range=bool(info["supports_range"]),
+                                content_type=info["content_type"],
+                            )
+                        ]
             if "box.com" in host:
                 m_fid = re.search(r'"typedID"\s*:\s*"f_(\d+)"', r.text)
                 m_sname = re.search(r"/s/([a-zA-Z0-9]+)", url)
                 if m_fid and m_sname:
                     parsed = urlparse(url)
                     direct = f"{parsed.scheme}://{parsed.netloc}/index.php?rm=box_download_shared_file&shared_name={m_sname.group(1)}&file_id=f_{m_fid.group(1)}"
-                    info = probe_http(direct)
-                    if not info["is_html"]:
+                    info = probe_http(direct, cookies=cookies)
+                    if not info["is_html"] and info["status_code"] < 400:
                         return [
                             _make_direct_item(
                                 url=url,
@@ -1482,8 +1586,8 @@ def _resolve_box_or_mailru_or_viking(url: str, host: str) -> list[GrabbedItem]:
                 el = soup.select_one(sel)
                 if el and el.get("href"):
                     direct = urljoin(str(r.url), str(el["href"]).strip())
-                    info = probe_http(direct, extra_headers={"Referer": str(r.url)})
-                    if not info["is_html"]:
+                    info = probe_http(direct, extra_headers={"Referer": str(r.url)}, cookies=cookies)
+                    if not info["is_html"] and info["status_code"] < 400:
                         return [
                             _make_direct_item(
                                 url=url,
@@ -1571,7 +1675,7 @@ def resolve_file_host(
     if host == "mediafire.com" or host.endswith(".mediafire.com"):
         res = _resolve_mediafire(url, cookies=cookies)
     elif host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
-        res = _resolve_gdrive(url)
+        res = _resolve_gdrive(url, cookies=cookies)
     elif host == "gofile.io" or host.endswith(".gofile.io"):
         res = _resolve_gofile(url, cookies=cookies)
     elif host in ("pixeldrain.com", "www.pixeldrain.com"):
@@ -1589,13 +1693,13 @@ def resolve_file_host(
     elif host == "filebin.net" or host.endswith(".filebin.net"):
         res = _resolve_filebin(url) or None
     elif host in ("catbox.moe", "files.catbox.moe", "litterbox.catbox.moe", "0x0.st", "transfer.sh", "uguu.se", "pomf2.lain.la", "qu.ax", "bashupload.com", "temp.sh"):
-        res = _resolve_generic_direct(url, host) or None
+        res = _resolve_generic_direct(url, host, cookies=cookies) or None
     elif host in ("github.com", "www.github.com"):
         res = _resolve_github(url) or None
     elif host == "gitlab.com" or host.endswith(".gitlab.com"):
-        res = _resolve_gitlab_codeberg(url, "GitLab") or None
+        res = _resolve_gitlab_codeberg(url, "GitLab", cookies=cookies) or None
     elif host == "codeberg.org":
-        res = _resolve_gitlab_codeberg(url, "Codeberg") or None
+        res = _resolve_gitlab_codeberg(url, "Codeberg", cookies=cookies) or None
     elif host == "sourceforge.net" or host.endswith(".sourceforge.net"):
         res = _resolve_sourceforge(url) or None
     elif host == "buzzheavier.com" or host.endswith(".buzzheavier.com"):
@@ -1607,20 +1711,30 @@ def resolve_file_host(
         qs = parse_qs(parsed.query, keep_blank_values=True)
         qs["dl"] = ["1"]
         direct = urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
-        res = _resolve_generic_direct(direct, "Dropbox") or [
-            _make_direct_item(url=url, resolved_url=direct, filename=filename_from_url(direct), package_name="Dropbox")
+        res = _resolve_generic_direct(direct, "Dropbox", cookies=cookies) or [
+            _make_error_item(
+                url,
+                "Dropbox",
+                "Dropbox returned a webpage instead of a downloadable file — click 'Verify in App' to download.",
+                can_open_browser=True,
+            )
         ]
     elif host == "huggingface.co" and "/blob/" in parsed.path:
         direct = url.replace("/blob/", "/resolve/", 1)
-        res = _resolve_generic_direct(direct, "HuggingFace") or [
-            _make_direct_item(url=url, resolved_url=direct, filename=filename_from_url(direct), package_name="HuggingFace")
+        res = _resolve_generic_direct(direct, "HuggingFace", cookies=cookies) or [
+            _make_error_item(
+                url,
+                "HuggingFace",
+                "HuggingFace returned a webpage instead of a downloadable file — click 'Verify in App' to download.",
+                can_open_browser=True,
+            )
         ]
     elif host in ("onedrive.live.com", "1drv.ms"):
         direct = url
         if host == "onedrive.live.com" and "download=1" not in parsed.query:
             sep = "&" if parsed.query else ""
             direct = urlunparse(parsed._replace(query=f"{parsed.query}{sep}download=1"))
-        res = _resolve_generic_direct(direct, "OneDrive") or None
+        res = _resolve_generic_direct(direct, "OneDrive", cookies=cookies) or None
     elif host in ("disk.yandex.com", "disk.yandex.ru", "yadi.sk"):
         res = _resolve_yandex_disk(url)
     elif "pcloud.link" in host or host == "my.pcloud.com":
@@ -1630,13 +1744,13 @@ def resolve_file_host(
     elif host in ("modrinth.com", "www.modrinth.com", "cdn.modrinth.com"):
         res = _resolve_modrinth(url) or None
     elif host == "qiwi.gg" or host.endswith(".qiwi.gg"):
-        res = _resolve_qiwigg(url)
+        res = _resolve_qiwigg(url, cookies=cookies)
     elif host in ("send.cm", "www.send.cm", "send.now", "www.send.now"):
-        res = _resolve_sendcm_or_datanodes(url, "Send.cm")
+        res = _resolve_sendcm_or_datanodes(url, "Send.cm", cookies=cookies)
     elif host in ("datanodes.to", "www.datanodes.to"):
-        res = _resolve_sendcm_or_datanodes(url, "DataNodes")
+        res = _resolve_sendcm_or_datanodes(url, "DataNodes", cookies=cookies)
     elif host in ("anondrop.net", "www.anondrop.net", "vikingfile.com", "www.vikingfile.com", "box.com", "app.box.com", "cloud.mail.ru"):
-        res = _resolve_box_or_mailru_or_viking(url, host)
+        res = _resolve_box_or_mailru_or_viking(url, host, cookies=cookies)
     elif re.search(r"/(?:index\.php/)?s/[A-Za-z0-9]{8,}", parsed.path):
         res = _resolve_nextcloud(url) or None
 

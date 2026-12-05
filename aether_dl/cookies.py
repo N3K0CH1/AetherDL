@@ -15,6 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 try:
     from yt_dlp.cookies import extract_cookies_from_browser
@@ -342,11 +343,100 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
         return {"cookiefile": res.path}
 
 
+def _capture_cookies_path() -> Path:
+    return _cache_dir() / "capture-cookies.txt"
+
+
+def save_capture_cookies(cookies: list[dict[str, Any]]) -> None:
+    """Persist cookies exported from AetherDL's in-app capture session in Netscape format."""
+    if not cookies:
+        return
+    path = _capture_cookies_path()
+    with _lock:
+        merged: dict[tuple[str, str, str], tuple[str, bool, str, bool, int, str, str]] = {}
+        if path.exists():
+            existing = _parse_netscape_cookie_jar(path)
+            if existing is not None:
+                for ck in existing:
+                    is_http_only = bool(ck.has_nonstandard_attr("HttpOnly"))
+                    merged[(ck.domain, ck.path or "/", ck.name)] = (
+                        ck.domain,
+                        bool(ck.domain_specified or ck.domain.startswith(".")),
+                        ck.path or "/",
+                        bool(ck.secure),
+                        int(ck.expires or 0),
+                        ck.name,
+                        str(ck.value or ""),
+                    ) if not is_http_only else (
+                        f"#HttpOnly_{ck.domain}",
+                        bool(ck.domain_specified or ck.domain.startswith(".")),
+                        ck.path or "/",
+                        bool(ck.secure),
+                        int(ck.expires or 0),
+                        ck.name,
+                        str(ck.value or ""),
+                    )
+        for item in cookies:
+            domain = str(item.get("domain") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not domain or not name:
+                continue
+            path_val = str(item.get("path") or "/") or "/"
+            val = str(item.get("value") or "").replace("\t", " ").replace("\r", "").replace("\n", "")
+            secure = bool(item.get("secure"))
+            http_only = bool(item.get("http_only"))
+            try:
+                expires = max(0, int(item.get("expires") or 0))
+            except (TypeError, ValueError):
+                expires = 0
+            dom_flag = domain.startswith(".")
+            dom_out = f"#HttpOnly_{domain}" if http_only else domain
+            merged[(domain, path_val, name)] = (dom_out, dom_flag, path_val, secure, expires, name, val)
+
+        lines = ["# Netscape HTTP Cookie File"]
+        for dom_out, dom_flag, path_val, secure, expires, name, val in merged.values():
+            lines.append(
+                "\t".join([
+                    dom_out,
+                    "TRUE" if dom_flag else "FALSE",
+                    path_val,
+                    "TRUE" if secure else "FALSE",
+                    str(expires),
+                    name,
+                    val,
+                ])
+            )
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+
+
+def clear_capture_cookies() -> None:
+    """Remove stored in-app capture cookies when clearing session data."""
+    with _lock:
+        try:
+            _capture_cookies_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def load_cookie_jar(source: str, custom_file: str = "") -> http.cookiejar.CookieJar | None:
-    """Load the prepared Netscape cookiefile into an httpx-compatible CookieJar, or None."""
-    if not source or source == "none":
-        return None
-    res = prepare(source, custom_file)
-    if not (res.ok and res.path):
-        return None
-    return _parse_netscape_cookie_jar(Path(res.path))
+    """Load browser/cookies.txt cookies merged with persisted in-app capture cookies."""
+    jar: http.cookiejar.CookieJar | None = None
+    if source and source != "none":
+        res = prepare(source, custom_file)
+        if res.ok and res.path:
+            jar = _parse_netscape_cookie_jar(Path(res.path))
+
+    cap_path = _capture_cookies_path()
+    if cap_path.exists():
+        cap_jar = _parse_netscape_cookie_jar(cap_path)
+        if cap_jar is not None:
+            if jar is None:
+                jar = cap_jar
+            else:
+                for ck in cap_jar:
+                    jar.set_cookie(ck)
+    return jar

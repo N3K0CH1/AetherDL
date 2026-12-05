@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.1.4", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.1.5", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -809,7 +809,7 @@
             </div>
           </div>
           <div class="grab-controls">
-            ${g.can_open_browser ? `<button class="glass-btn primary glow-cta compact-btn" data-grab-verify-app="${esc(g.id)}" data-url="${esc(g.url)}" type="button" title="Complete Cloudflare / CAPTCHA check inside AetherDL and capture the download automatically">Verify in App</button><button class="glass-btn subtle open-browser-btn" data-grab-open-browser="${esc(g.url)}" type="button" title="Open link in external system browser">Browser</button>` : ""}
+            ${g.can_open_browser ? `<button class="glass-btn primary glow-cta compact-btn" data-grab-verify-app="${esc(g.id)}" data-url="${esc(g.url)}" type="button" title="Complete human verification inside AetherDL with ad/popup blocking; solved cookies are reused automatically">Verify in App</button><button class="glass-btn subtle open-browser-btn" data-grab-open-browser="${esc(g.url)}" type="button" title="Open link in external system browser">Browser</button>` : ""}
             <button class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="Remove">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
             </button>

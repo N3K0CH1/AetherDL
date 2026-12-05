@@ -67,6 +67,10 @@ class _QuotaCooldownError(Exception):
         self.exact = exact
 
 
+class _HtmlResponseError(RuntimeError):
+    """Signals that a filehost transfer unexpectedly returned an HTML webpage instead of the file."""
+
+
 class TokenBucketLimiter:
     """Thread-safe shared bandwidth limiter across all active workers."""
 
@@ -1172,14 +1176,9 @@ class DownloadManager:
                 raise RuntimeError(f"aria2c RPC error: {exc}") from exc
 
             a_status = str(st.get("status") or "")
-            if a_status == "error":
-                raise RuntimeError(str(st.get("errorMessage") or "BitTorrent download error"))
-            if a_status == "removed":
-                raise _DownloadCancelled()
-
             # Once metadata arrives for a magnet link, aria2c may follow with a real content GID
             followed_by = st.get("followedBy") or []
-            if a_status == "complete" and followed_by:
+            if a_status in ("complete", "removed") and followed_by:
                 gid = str(followed_by[0])
                 with self._lock:
                     it = self._items.get(download_id)
@@ -1188,6 +1187,11 @@ class DownloadManager:
                         self.db.upsert_download(it)
                 time.sleep(0.25)
                 continue
+
+            if a_status == "error":
+                raise RuntimeError(str(st.get("errorMessage") or "BitTorrent download error"))
+            if a_status == "removed":
+                raise _DownloadCancelled()
 
             done = int(st.get("completedLength") or 0)
             total = int(st.get("totalLength") or 0)
@@ -1480,13 +1484,16 @@ class DownloadManager:
             and desired_chunks > 1
         )
 
+        expect_file = bool(is_file_host(orig_url) or host_key) and not target_path.name.lower().endswith(
+            (".html", ".htm", ".xhtml")
+        )
         if use_multi_chunk:
             self._run_multi_chunk_http(
                 download_id, url, extra_headers, part_path, total_bytes, desired_chunks, pause_ev, cancel_ev, should_stop, host_key=host_key, cookies=cookie_jar
             )
         else:
             self._run_single_stream_http(
-                download_id, url, extra_headers, part_path, supports_range, pause_ev, cancel_ev, should_stop, host_key=host_key, cookies=cookie_jar
+                download_id, url, extra_headers, part_path, supports_range, pause_ev, cancel_ev, should_stop, host_key=host_key, cookies=cookie_jar, expect_file=expect_file
             )
 
         if cancel_ev.is_set():
@@ -1552,6 +1559,7 @@ class DownloadManager:
         *,
         host_key: str = "",
         cookies: Any = None,
+        expect_file: bool = False,
     ) -> None:
         with self._lock:
             item = self._items[download_id]
@@ -1727,6 +1735,7 @@ class DownloadManager:
         *,
         host_key: str = "",
         cookies: Any = None,
+        expect_file: bool = False,
     ) -> None:
         part_path.parent.mkdir(parents=True, exist_ok=True)
         attempt = 0
@@ -1760,6 +1769,13 @@ class DownloadManager:
                             )
                         if resp.status_code >= 400:
                             raise RuntimeError(f"HTTP {resp.status_code} while downloading")
+                        if expect_file:
+                            ctype = (resp.headers.get("content-type") or "").lower()
+                            cdisp = (resp.headers.get("content-disposition") or "").lower()
+                            if "text/html" in ctype and "attachment" not in cdisp:
+                                raise _HtmlResponseError(
+                                    "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
+                                )
                         append_mode = resp.status_code == 206 and existing > 0
                         mode = "ab" if append_mode else "wb"
                         written = existing if append_mode else 0
@@ -1803,6 +1819,13 @@ class DownloadManager:
                                 self._emit_update()
                 break
             except _QuotaCooldownError:
+                raise
+            except _HtmlResponseError:
+                try:
+                    if part_path.exists() and part_path.stat().st_size == 0:
+                        part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 raise
             except Exception as exc:
                 attempt += 1

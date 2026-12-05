@@ -77,6 +77,12 @@ QUOTA_HOSTS: dict[str, dict[str, Any]] = {
         "soft_limit_bytes": 0,
         "note": "Human-verification gate / rate limits under high IP activity.",
     },
+    "rapidgator": {
+        "label": "Rapidgator",
+        "window_seconds": 7200,
+        "soft_limit_bytes": 0,
+        "note": "Free tier enforces cooldown timer, single connection, and one-time download links.",
+    },
     "sendcm": {
         "label": "Send.cm / Send.now",
         "window_seconds": 24 * 3600,
@@ -121,6 +127,7 @@ _HOST_DOMAIN_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
     (("disk.yandex.com", "disk.yandex.ru", "yadi.sk"), "yandex"),
     (("pcloud.link", "my.pcloud.com", "pcloud.com"), "pcloud"),
     (("workupload.com",), "workupload"),
+    (("rapidgator.net", "rg.to"), "rapidgator"),
     (("send.cm", "send.now"), "sendcm"),
     (("datanodes.to",), "datanodes"),
     (("swisstransfer.com",), "swisstransfer"),

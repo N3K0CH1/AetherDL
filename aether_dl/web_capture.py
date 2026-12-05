@@ -52,14 +52,30 @@ except Exception:  # pragma: no cover - headless fallback when GTK display/typel
 
 
 def should_handoff_to_http(probe_info: dict[str, Any] | None) -> bool:
-    """Decide whether a captured WebKit download can safely hand off to the 16-chunk HTTP engine."""
+    """Decide whether a captured download can safely hand off to the 16-chunk HTTP engine."""
     if not probe_info:
         return False
     if int(probe_info.get("status_code") or 500) >= 400:
         return False
     if probe_info.get("is_html"):
         return False
-    return bool(probe_info.get("supports_range") or int(probe_info.get("content_length") or 0) > 0)
+    return bool(probe_info.get("supports_range") or int(probe_info.get("status_code") or 0) == 206)
+
+
+def should_keep_browser_stream(orig_url: str, final_url: str) -> bool:
+    """Return True when a captured host uses single-use or strict-TLS URLs that must stay in the browser stream."""
+    from .downloader import DEBRID_CDN_HINTS, SINGLE_CONNECTION_HOSTS
+
+    low_final = (final_url or "").lower()
+    if any(hint in low_final for hint in DEBRID_CDN_HINTS):
+        return False
+    if is_debrid_only_host(orig_url) or is_debrid_only_host(final_url):
+        return True
+    for u in (orig_url, final_url):
+        host = (urlparse(u or "").hostname or "").lower()
+        if host and any(tok in host for tok in SINGLE_CONNECTION_HOSTS):
+            return True
+    return False
 
 
 _SECOND_LEVEL_TLDS = {"co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "net.au", "co.nz", "co.jp", "com.br"}
@@ -314,6 +330,19 @@ def _cookie_header_for_url(cookies: list[dict[str, Any]], url: str) -> str:
     return "; ".join(pairs)
 
 
+def _friendly_package_name(orig_url: str, final_url: str, host_key: str) -> str:
+    if host_key:
+        return host_key.capitalize()
+    for candidate in (orig_url, final_url):
+        host = (urlparse(candidate or "").hostname or "").lower()
+        if host:
+            reg = _registrable_domain(host)
+            label = reg.split(".", 1)[0]
+            if label:
+                return label.capitalize()
+    return "Browser Capture"
+
+
 def _make_capture_download_item(
     cap_state: dict[str, Any],
     *,
@@ -332,7 +361,7 @@ def _make_capture_download_item(
         url=orig_url,
         resolved_url=resolved_url,
         filename=filename,
-        package_name="Browser Capture" if not hkey else hkey.capitalize(),
+        package_name=_friendly_package_name(orig_url, resolved_url, hkey),
         save_dir=str(cap_state["save_dir"]),
         engine=engine,
         format_id="best",
@@ -1250,6 +1279,21 @@ class ChromiumCaptureManager:
             with self._lock:
                 self._primary_target_id = target_id
 
+    def _restore_and_focus_window(self, ws: Any, target_id: str, session_id: str) -> None:
+        if target_id:
+            try:
+                win_info = ws.call("Browser.getWindowForTarget", {"targetId": target_id}, timeout=1.5)
+                wid = win_info.get("windowId")
+                if wid is not None:
+                    ws.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}})
+            except Exception:
+                pass
+        if session_id:
+            try:
+                ws.send("Page.bringToFront", {}, session_id=session_id)
+            except Exception:
+                pass
+
     def _navigate_existing(self, url: str) -> bool:
         with self._lock:
             ws = self._ws
@@ -1263,10 +1307,7 @@ class ChromiumCaptureManager:
                 sid = self._primary_session_id
             if sid:
                 ws.call("Page.navigate", {"url": url}, timeout=4.0, session_id=sid)
-                try:
-                    ws.send("Page.bringToFront", {}, session_id=sid)
-                except Exception:
-                    pass
+                self._restore_and_focus_window(ws, tid, sid)
                 return True
             created = ws.call("Target.createTarget", {"url": url}, timeout=4.0)
             new_tid = str(created.get("targetId") or "")
@@ -1277,6 +1318,7 @@ class ChromiumCaptureManager:
                     pass
             if new_tid:
                 self._bind_primary_target(new_tid)
+                self._restore_and_focus_window(ws, new_tid, self._primary_session_id)
                 return True
         except Exception:
             return False
@@ -1301,13 +1343,17 @@ class ChromiumCaptureManager:
             turl = str(tinfo.get("url") or "")
             if not tid:
                 return
+            need_bind = False
             with self._lock:
                 if not self._primary_target_id:
-                    self._bind_primary_target(tid)
+                    self._primary_target_id = tid
+                    need_bind = True
                 is_primary = tid == self._primary_target_id
                 orig_url = self._context.get("orig_url", "")
                 unwrap = self._unwrap_mode
                 ws = self._ws
+            if need_bind:
+                threading.Thread(target=self._bind_primary_target, args=(tid,), daemon=True).start()
             if not is_primary:
                 if turl and not turl.startswith("about:"):
                     if is_known_ad_url(turl) or (not unwrap and not is_allowed_capture_navigation(turl, orig_url)):
@@ -1377,6 +1423,7 @@ class ChromiumCaptureManager:
                     "target_path": save_dir / fname,
                     "handoff_mode": "probing",
                     "finished_early": False,
+                    "promoted": False,
                     "early_file_path": None,
                     "cancelled": False,
                     "dl_item": None,
@@ -1429,6 +1476,8 @@ class ChromiumCaptureManager:
                 )
 
             if state_str == "completed":
+                should_promote = False
+                should_unlink = False
                 with self._lock:
                     st["finished_early"] = True
                     if file_path_str:
@@ -1437,25 +1486,25 @@ class ChromiumCaptureManager:
                     dl_item = st.get("dl_item")
                     part_path = st.get("early_file_path") or st["part_path"]
                     target_path = st["target_path"]
-                if mode == "http":
+                    if mode == "http":
+                        should_unlink = True
+                        self._live_downloads.pop(guid, None)
+                    elif mode == "browser" and dl_item is not None and not st.get("promoted"):
+                        st["promoted"] = True
+                        should_promote = True
+                if should_unlink:
                     if part_path and Path(part_path).exists():
                         try:
                             Path(part_path).unlink()
                         except OSError:
                             pass
-                    with self._lock:
-                        self._live_downloads.pop(guid, None)
-                elif mode == "browser" and dl_item is not None:
-                    self.bridge.downloader.finish_webkit_download(
-                        dl_item.id,
-                        Path(part_path),
-                        Path(target_path),
-                    )
-                    with self._lock:
-                        self._live_downloads.pop(guid, None)
-                        empty = not any(x.get("handoff_mode") == "browser" for x in self._live_downloads.values())
-                    if empty:
-                        self.close_window(force=False)
+                elif should_promote and dl_item is not None:
+                    threading.Thread(
+                        target=self._promote_completed_stream,
+                        args=(guid, dl_item.id, Path(part_path), Path(target_path)),
+                        name=f"aether-cdp-finish-{guid[:8]}",
+                        daemon=True,
+                    ).start()
             elif state_str == "canceled":
                 with self._lock:
                     st = self._live_downloads.pop(guid, {})
@@ -1529,6 +1578,20 @@ class ChromiumCaptureManager:
         except Exception:
             pass
 
+    def _promote_completed_stream(
+        self,
+        guid: str,
+        download_id: str,
+        part_path: Path,
+        target_path: Path,
+    ) -> None:
+        self.bridge.downloader.finish_webkit_download(download_id, part_path, target_path)
+        with self._lock:
+            self._live_downloads.pop(guid, None)
+            empty = not any(x.get("handoff_mode") == "browser" for x in self._live_downloads.values())
+        if empty:
+            self.close_window(force=False)
+
     def _handle_download_begin(self, cap_state: dict[str, Any]) -> None:
         final_url = cap_state["final_url"]
         exported = self._export_cookies()
@@ -1539,17 +1602,19 @@ class ChromiumCaptureManager:
         if cookie_hdr:
             extra_headers["Cookie"] = cookie_hdr
 
+        keep_browser = should_keep_browser_stream(cap_state["orig_url"], final_url)
         probe_info: dict[str, Any] | None = None
-        try:
-            probe_info = probe_http(final_url, extra_headers=extra_headers, user_agent=self._user_agent)
-        except Exception:
-            probe_info = None
+        if not keep_browser:
+            try:
+                probe_info = probe_http(final_url, extra_headers=extra_headers, user_agent=self._user_agent)
+            except Exception:
+                probe_info = None
 
         with self._lock:
             if cap_state["cancelled"]:
                 return
             finished_early = bool(cap_state["finished_early"])
-            if not finished_early and should_handoff_to_http(probe_info):
+            if not keep_browser and not finished_early and should_handoff_to_http(probe_info):
                 cap_state["handoff_mode"] = "http"
                 route_mode = "http"
             else:
@@ -1598,42 +1663,46 @@ class ChromiumCaptureManager:
             )
             return
 
-        # Keep streaming inside real Chromium session (strict TLS / single-use token / finished early)
+        # Keep streaming inside real Chromium session (strict TLS / single-use token / non-range / finished early)
+        with self._lock:
+            init_total = int(cap_state["total_bytes"])
+            init_done = int(cap_state["bytes_received"])
         dl_item = _make_capture_download_item(
             cap_state,
             engine="webkit",
             resolved_url=final_url,
             filename=cap_state["filename"],
-            size_bytes=cap_state["total_bytes"],
+            size_bytes=init_total,
             supports_range=False,
             extra_headers=extra_headers,
             quality_label=f"{self._browser_short_name} Stream",
             auto_extract=self.bridge.settings.auto_extract,
         )
-        cap_state["dl_item"] = dl_item
         registered = self.bridge.downloader.register_webkit_download(
             dl_item,
             lambda gid=cap_state["id"]: self._cancel_browser_download(gid),
         )
-        cap_state["target_path"] = Path(registered.save_dir) / registered.filename
+        with self._lock:
+            cap_state["dl_item"] = registered
+            cap_state["target_path"] = Path(registered.save_dir) / registered.filename
+            done_bytes = int(cap_state["bytes_received"])
+            tot_bytes = int(cap_state["total_bytes"])
+            promote_now = bool(cap_state["finished_early"] and not cap_state.get("promoted"))
+            if promote_now:
+                cap_state["promoted"] = True
+            part_now = Path(cap_state.get("early_file_path") or cap_state["part_path"])
+            target_now = Path(cap_state["target_path"])
+
+        if done_bytes > 0 or tot_bytes > 0:
+            self.bridge.downloader.update_webkit_progress(registered.id, done_bytes, tot_bytes, 0.0)
 
         self.bridge.on_capture_completed(
             cap_state["grabbed_id"],
             cap_state["replace_download_id"],
         )
 
-        with self._lock:
-            done_now = bool(cap_state["finished_early"])
-            part_now = Path(cap_state.get("early_file_path") or cap_state["part_path"])
-            target_now = Path(cap_state["target_path"])
-
-        if done_now:
-            self.bridge.downloader.finish_webkit_download(registered.id, part_now, target_now)
-            with self._lock:
-                self._live_downloads.pop(cap_state["id"], None)
-                empty = not any(x.get("handoff_mode") == "browser" for x in self._live_downloads.values())
-            if empty:
-                self.close_window(force=False)
+        if promote_now:
+            self._promote_completed_stream(cap_state["id"], registered.id, part_now, target_now)
         else:
             self._minimize_window()
             self.bridge.emit_event(
@@ -1942,7 +2011,7 @@ class CaptureSessionManager:
             self._export_session_cookies(self._window.current_uri() or self._context.get("orig_url", ""))
         self._window = None
 
-    def close_window(self) -> None:
+    def close_window(self, force: bool = False) -> None:
         self._cancel_hidden_timers()
         self._hidden_mode = False
         self._use_chromium_on_reveal = False
@@ -1950,7 +2019,7 @@ class CaptureSessionManager:
             self._export_session_cookies(self._window.current_uri() or self._context.get("orig_url", ""))
             self._window.close()
             self._window = None
-        self._chromium.close_window(force=False)
+        self._chromium.close_window(force=force)
 
     def clear_session_data(self, on_done: Any = None) -> None:
         clear_capture_cookies()
@@ -1994,6 +2063,7 @@ class CaptureSessionManager:
             "target_path": None,
             "handoff_mode": "probing",
             "finished_early": False,
+            "promoted": False,
             "cancelled": False,
             "bytes_received": 0,
             "speed_window": [],
@@ -2092,17 +2162,19 @@ class CaptureSessionManager:
         if cookie_header:
             extra_headers["Cookie"] = cookie_header
 
+        keep_browser = should_keep_browser_stream(cap_state["orig_url"], final_url)
         probe_info: dict[str, Any] | None = None
-        try:
-            probe_info = probe_http(final_url, extra_headers=extra_headers, user_agent=eff_ua)
-        except Exception:
-            probe_info = None
+        if not keep_browser:
+            try:
+                probe_info = probe_http(final_url, extra_headers=extra_headers, user_agent=eff_ua)
+            except Exception:
+                probe_info = None
 
         with self._lock:
             if cap_state["cancelled"]:
                 return
             finished_early = cap_state["finished_early"]
-            if not finished_early and should_handoff_to_http(probe_info):
+            if not keep_browser and not finished_early and should_handoff_to_http(probe_info):
                 cap_state["handoff_mode"] = "http"
                 route_mode = "http"
             else:
@@ -2152,7 +2224,7 @@ class CaptureSessionManager:
             GLib.idle_add(_do_http_handoff)
             return
 
-        # Keep live WebKit.Download streaming (CDN requires browser TLS/session or finished early)
+        # Keep live WebKit.Download streaming (CDN requires browser TLS/session, single-use, or finished early)
         dl_item = self._build_download_item(
             cap_state,
             engine="webkit",
@@ -2162,15 +2234,19 @@ class CaptureSessionManager:
             supports_range=False,
             extra_headers=extra_headers,
         )
-        cap_state["dl_item"] = dl_item
-        cap_state["target_path"] = Path(dl_item.save_dir) / dl_item.filename
 
         def _cancel_webkit() -> None:
             with self._lock:
                 cap_state["cancelled"] = True
             GLib.idle_add(cap_state["wk_dl"].cancel)
 
-        self.bridge.downloader.register_webkit_download(dl_item, _cancel_webkit)
+        registered = self.bridge.downloader.register_webkit_download(dl_item, _cancel_webkit)
+        with self._lock:
+            cap_state["dl_item"] = registered
+            cap_state["target_path"] = Path(registered.save_dir) / registered.filename
+            promote_now = bool(cap_state["finished_early"] and not cap_state.get("promoted"))
+            if promote_now:
+                cap_state["promoted"] = True
 
         def _finish_ui_switch() -> bool:
             self.close_window()
@@ -2178,9 +2254,9 @@ class CaptureSessionManager:
                 cap_state["grabbed_id"],
                 cap_state["replace_download_id"],
             )
-            if finished_early:
+            if promote_now:
                 self.bridge.downloader.finish_webkit_download(
-                    dl_item.id,
+                    registered.id,
                     cap_state["part_path"],
                     cap_state["target_path"],
                 )
@@ -2192,7 +2268,7 @@ class CaptureSessionManager:
                     {
                         "type": "info",
                         "title": "Captured (In-App Stream)",
-                        "message": f"Downloading {dl_item.filename} directly via WebKit session.",
+                        "message": f"Downloading {registered.filename} directly via WebKit session.",
                     },
                 )
             return False
@@ -2256,15 +2332,22 @@ class CaptureSessionManager:
                 self._live_downloads.pop(cap_state["id"], None)
             return
         if mode == "webkit":
-            dl_item: DownloadItem | None = cap_state.get("dl_item")
-            if dl_item is not None:
+            dl_item: DownloadItem | None = None
+            should_promote = False
+            with self._lock:
+                dl_item = cap_state.get("dl_item")
+                if dl_item is not None and not cap_state.get("promoted"):
+                    cap_state["promoted"] = True
+                    should_promote = True
+                part_path = cap_state["part_path"]
+                target_path = cap_state["target_path"]
+                self._live_downloads.pop(cap_state["id"], None)
+            if should_promote and dl_item is not None:
                 self.bridge.downloader.finish_webkit_download(
                     dl_item.id,
-                    cap_state["part_path"],
-                    cap_state["target_path"],
+                    part_path,
+                    target_path,
                 )
-            with self._lock:
-                self._live_downloads.pop(cap_state["id"], None)
 
     def _on_failed(self, cap_state: dict[str, Any], error: Any) -> None:
         with self._lock:

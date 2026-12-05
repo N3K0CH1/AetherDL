@@ -238,7 +238,7 @@ class AppSettings:
     auto_extract: bool = True
     deep_page_scan: bool = True
     auto_start_direct: bool = False
-    auto_open_capture: bool = True
+    auto_open_capture: bool = False
     capture_browser: str = "auto"  # auto | chrome | chromium | brave | vivaldi | edge | opera | webkit
     default_quality: str = "best"  # best | 2160p | 1080p | 720p | audio_mp3 | audio_flac
     cookies_browser: str = "none"  # none | file | firefox | chrome | chromium | brave | edge | ...

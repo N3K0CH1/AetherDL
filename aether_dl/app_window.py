@@ -441,8 +441,8 @@ class AetherWindow(Gtk.ApplicationWindow):
         self.capture_manager.clear_session_data(on_done=callback)
 
     def _on_close_request(self, *_args: object) -> bool:
-        self.capture_manager.close_window()
         self.downloader.shutdown()
+        self.capture_manager.close_window(force=True)
         self.db.close()
         return False
 

@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.5")
+        self.assertEqual(APP_VERSION, "1.2.6")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.5")
+                self.assertEqual(init_data["app"]["version"], "1.2.6")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -2810,6 +2810,184 @@ class AetherCoreTests(unittest.TestCase):
                 self.assertEqual(dm.get_snapshot()["downloads"][0]["status"], "completed")
             finally:
                 dm.shutdown()
+
+    def test_v125_single_use_browser_stream_handoff_and_audit_fixes(self) -> None:
+        import threading
+        from unittest.mock import MagicMock, patch
+        from aether_dl.bridge import Bridge
+        from aether_dl.downloader import _PermanentHttpError
+        from aether_dl.models import GrabbedItem
+        from aether_dl.quotas import host_key_from_url
+        from aether_dl.web_capture import (
+            ChromiumCaptureManager,
+            should_handoff_to_http,
+            should_keep_browser_stream,
+        )
+
+        # 1. Auto-open verification disabled by default & Rapidgator quota host recognized
+        self.assertFalse(AppSettings().auto_open_capture)
+        self.assertEqual(host_key_from_url("https://rapidgator.net/file/123/RJ01066593.zip"), "rapidgator")
+        self.assertEqual(host_key_from_url("https://rg.to/file/abc"), "rapidgator")
+
+        # 2. Single-use/strict-TLS hosts stay in browser stream; Debrid/resumable hosts hand off cleanly
+        self.assertTrue(
+            should_keep_browser_stream(
+                "https://rapidgator.net/file/123/RJ01066593.zip",
+                "https://pr123.rapidgator.net/download?key=abc",
+            )
+        )
+        self.assertFalse(
+            should_keep_browser_stream(
+                "https://rapidgator.net/file/123/RJ01066593.zip",
+                "https://123.download.real-debrid.com/d/XYZ/RJ01066593.zip",
+            )
+        )
+        self.assertFalse(
+            should_keep_browser_stream(
+                "https://github.com/user/repo/releases/download/v1.0/app.tar.gz",
+                "https://objects.githubusercontent.com/app.tar.gz",
+            )
+        )
+
+        # Non-resumable HTTP 200 downloads stay in browser stream instead of burning 1-time tokens
+        self.assertFalse(
+            should_handoff_to_http(
+                {"status_code": 200, "is_html": False, "supports_range": False, "content_length": 222_000_000}
+            )
+        )
+        self.assertTrue(
+            should_handoff_to_http(
+                {"status_code": 200, "is_html": False, "supports_range": True, "content_length": 222_000_000}
+            )
+        )
+
+        # 3. ChromiumCaptureManager on Rapidgator never calls probe_http or cancelDownload and promotes cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "rg.db")
+            try:
+                settings = AppSettings(download_dir=tmp, notifications=False, auto_extract=False)
+                dm = DownloadManager(db, settings)
+                bridge = MagicMock()
+                bridge.settings = settings
+                bridge.downloader = dm
+                cmgr = ChromiumCaptureManager(bridge)
+                fake_ws = MagicMock()
+                fake_ws._closed = False
+                fake_ws.call.return_value = {"cookies": []}
+                cmgr._ws = fake_ws
+
+                staged_rg = Path(tmp) / "g_rg"
+                cap_state = {
+                    "id": "g_rg",
+                    "orig_url": "https://rapidgator.net/file/123/RJ01066593.zip",
+                    "save_dir": Path(tmp),
+                    "grabbed_id": "gb_rg",
+                    "replace_download_id": "",
+                    "referer": "https://rapidgator.net/file/123/RJ01066593.zip",
+                    "final_url": "https://pr1.rapidgator.net/download/RJ01066593.zip?token=once",
+                    "filename": "RJ01066593.zip",
+                    "mime": "",
+                    "total_bytes": 11,
+                    "bytes_received": 0,
+                    "last_bytes": 0,
+                    "last_tick": time.monotonic(),
+                    "speed_window": [],
+                    "part_path": staged_rg,
+                    "target_path": Path(tmp) / "RJ01066593.zip",
+                    "handoff_mode": "probing",
+                    "finished_early": False,
+                    "promoted": False,
+                    "early_file_path": None,
+                    "cancelled": False,
+                    "dl_item": None,
+                }
+                cmgr._live_downloads["g_rg"] = cap_state
+                with patch("aether_dl.web_capture.probe_http") as probe_mock:
+                    cmgr._handle_download_begin(cap_state)
+                probe_mock.assert_not_called()
+                for c in fake_ws.call.call_args_list:
+                    self.assertNotEqual(c[0][0], "Browser.cancelDownload")
+                snap = dm.get_snapshot()["downloads"]
+                self.assertEqual(len(snap), 1)
+                self.assertEqual(snap[0]["package_name"], "Rapidgator")
+                self.assertEqual(snap[0]["engine"], "webkit")
+                self.assertEqual(snap[0]["status"], "downloading")
+
+                # Complete via CDP event without blocking _on_cdp_event thread
+                staged_rg.write_bytes(b"RG_PAYLOAD!")
+                cmgr._on_cdp_event(
+                    "Browser.downloadProgress",
+                    {"guid": "g_rg", "state": "completed", "receivedBytes": 11, "totalBytes": 11, "filePath": str(staged_rg)},
+                )
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    row = dm.get_snapshot()["downloads"][0]
+                    if row["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+                row = dm.get_snapshot()["downloads"][0]
+                self.assertEqual(row["status"], "completed")
+                self.assertEqual((Path(tmp) / "RJ01066593.zip").read_bytes(), b"RG_PAYLOAD!")
+
+                # Paused webkit stream is NOT blindly re-queued by start_all()
+                dm.pause_all()  # no-op on completed, so verify direct paused webkit item
+                paused_wk = DownloadItem(
+                    url="https://rapidgator.net/file/999",
+                    resolved_url="https://pr1.rapidgator.net/expired",
+                    filename="expired.zip",
+                    save_dir=tmp,
+                    engine="webkit",
+                    status="paused",
+                )
+                with dm._lock:
+                    dm._items[paused_wk.id] = paused_wk
+                dm.start_all()
+                self.assertEqual(dm._items[paused_wk.id].status, "paused")
+
+                # HTTP 404 fails immediately without sleeping/retrying 3 times
+                with patch.object(dm, "_sleep_interruptible") as sleep_mock:
+                    with self.assertRaises(_PermanentHttpError):
+                        dm._run_single_stream_http(
+                            paused_wk.id,
+                            f"http://127.0.0.1:{self.port}/does_not_exist_404.bin",
+                            {},
+                            Path(tmp) / "nope.part",
+                            False,
+                            threading.Event(),
+                            threading.Event(),
+                            lambda: False,
+                        )
+                    sleep_mock.assert_not_called()
+                dm.shutdown()
+            finally:
+                db.close()
+
+        # 4. Bridge grab_links_from_text with auto_open_capture=False does NOT auto-open capture popup
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "br.db")
+            win = MagicMock()
+            win.capture_manager.is_window_open.return_value = False
+            cfg = AppSettings(download_dir=tmp, notifications=False)
+            dm = DownloadManager(db, cfg)
+            br = Bridge(win, db, dm, cfg)
+            try:
+                gate_item = GrabbedItem(
+                    url="https://rapidgator.net/file/123",
+                    filename="RJ.zip",
+                    status="error",
+                    can_open_browser=True,
+                    error="Blocked by Cloudflare",
+                )
+                with (
+                    patch("aether_dl.bridge.analyze_url", return_value=[gate_item]),
+                    patch("aether_dl.bridge.GLib.idle_add", side_effect=lambda fn, *a: fn(*a)),
+                ):
+                    br.grab_links_from_text("https://rapidgator.net/file/123", source="manual", instant=False)
+                    time.sleep(0.15)
+                self.assertFalse(win.capture_manager.open_url.called)
+            finally:
+                dm.shutdown()
+                db.close()
 
 
 if __name__ == "__main__":

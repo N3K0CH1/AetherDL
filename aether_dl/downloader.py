@@ -108,6 +108,10 @@ class _HtmlResponseError(RuntimeError):
     """Signals that a filehost transfer unexpectedly returned an HTML webpage instead of the file."""
 
 
+class _PermanentHttpError(RuntimeError):
+    """Signals a permanent HTTP client error (e.g. 404/410/403) that should fail immediately without retrying."""
+
+
 class _DownshiftToSingleStream(Exception):
     """Signals that multi-chunk download hit strict server concurrency limits and should retry as 1 connection."""
 
@@ -603,7 +607,7 @@ class DownloadManager:
     def start_all(self) -> None:
         with self._lock:
             for item in self._items.values():
-                if item.status in ("paused", "failed"):
+                if item.status == "failed" or (item.status == "paused" and item.engine != "webkit"):
                     item.status = "queued"
                     item.error = ""
                     self.db.upsert_download(item)
@@ -923,7 +927,14 @@ class DownloadManager:
             elif engine == "ytdlp" and yt_dlp is not None:
                 final_path = self._download_ytdlp(download_id, pause_ev, cancel_ev)
             else:
-                final_path = self._download_http(download_id, pause_ev, cancel_ev)
+                try:
+                    final_path = self._download_http(download_id, pause_ev, cancel_ev)
+                except _PermanentHttpError as pexc:
+                    if engine == "webkit":
+                        raise RuntimeError(
+                            "Temporary browser download link expired — click 'Verify in App' to re-capture."
+                        ) from pexc
+                    raise
 
             if cancel_ev.is_set():
                 return
@@ -1510,7 +1521,9 @@ class DownloadManager:
             headers=headers,
             cookies=cookie_jar,
         ) as client:
-            if not item.chunks and (item.total_bytes == 0 or not item.supports_range):
+            pre_hk = item.host_key or host_key_from_url(orig_url) or host_key_from_url(url)
+            eff_chunks_pre = self._effective_chunks_for_item(orig_url, url, pre_hk, desired_chunks)
+            if not item.chunks and (item.total_bytes == 0 or (not item.supports_range and eff_chunks_pre > 1)):
                 try:
                     head = client.head(url)
                     if head.status_code in (403, 410) and is_file_host(orig_url) and url != orig_url:
@@ -1894,6 +1907,8 @@ class DownloadManager:
                                 f"Host quota / rate limit reached (HTTP {resp.status_code})",
                                 exact=has_hdr,
                             )
+                        if resp.status_code in (400, 401, 403, 404, 410, 451):
+                            raise _PermanentHttpError(f"HTTP {resp.status_code} while downloading")
                         if resp.status_code >= 400:
                             raise RuntimeError(f"HTTP {resp.status_code} while downloading")
                         if expect_file:
@@ -1945,7 +1960,7 @@ class DownloadManager:
                                             self.db.upsert_download(it)
                                 self._emit_update()
                 break
-            except _QuotaCooldownError:
+            except (_QuotaCooldownError, _PermanentHttpError):
                 raise
             except _HtmlResponseError:
                 try:

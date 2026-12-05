@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.2.5", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.2.6", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -51,7 +51,7 @@
       auto_extract: true,
       deep_page_scan: true,
       auto_start_direct: false,
-      auto_open_capture: true,
+      auto_open_capture: false,
       capture_browser: "auto",
       default_quality: "best",
       cookies_browser: "none",
@@ -204,6 +204,9 @@
       </button>`;
     }
     if (d.status === "paused") {
+      if (d.engine === "webkit") {
+        return `<button class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Re-verify &amp; capture inside AetherDL browser window">Verify in App</button>`;
+      }
       return `<button class="icon-btn" data-dl-act="resume" data-id="${esc(d.id)}" title="Resume">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
       </button>`;
@@ -577,7 +580,7 @@
     $("#set-clipboard-monitor").checked = !!state.settings.clipboard_monitor;
     $("#set-deep-scan").checked = !!state.settings.deep_page_scan;
     $("#set-auto-start-direct").checked = !!state.settings.auto_start_direct;
-    if ($("#set-auto-open-capture")) $("#set-auto-open-capture").checked = state.settings.auto_open_capture !== false;
+    if ($("#set-auto-open-capture")) $("#set-auto-open-capture").checked = !!state.settings.auto_open_capture;
     if ($("#set-capture-browser")) $("#set-capture-browser").value = state.settings.capture_browser || "auto";
     $("#set-default-quality").value = state.settings.default_quality || "best";
     $("#set-cookies-browser").value = state.settings.cookies_browser || "none";

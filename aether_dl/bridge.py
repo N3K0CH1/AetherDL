@@ -647,38 +647,40 @@ class Bridge:
                     if not item.save_dir:
                         item.save_dir = self.settings.download_dir
 
-                should_instant = instant or (
+                ready_items = [it for it in found if it.status != "error"]
+                error_items = [it for it in found if it.status == "error"]
+                should_instant = bool(instant and ready_items) or (
                     auto_direct
                     and len(found) == 1
-                    and found[0].engine == "http"
-                    and found[0].status != "error"
+                    and len(ready_items) == 1
+                    and ready_items[0].engine == "http"
                 )
                 if should_instant:
-                    direct_enqueue = [self._grabbed_to_download_item(item) for item in found]
-                else:
+                    direct_enqueue = [self._grabbed_to_download_item(item) for item in ready_items]
+                stage_items = error_items if should_instant else found
+                if stage_items:
                     with self._grab_lock:
                         existing_urls = {g.url for g in self._grabbed}
-                        for item in found:
+                        for item in stage_items:
                             if item.url not in existing_urls:
                                 self._grabbed.insert(0, item)
                                 existing_urls.add(item.url)
-                    if (
-                        len(urls) == 1
-                        and self.settings.auto_open_capture
-                        and len(found) == 1
-                        and found[0].status == "error"
-                        and found[0].can_open_browser
-                    ):
-                        gate_item = found[0]
-                        GLib.idle_add(
-                            lambda: self._auto_open_capture_if_idle(
-                                gate_item.url,
-                                gate_item.save_dir,
-                                gate_item.id,
-                                gate_item.error,
-                            )
-                            or False
+                if (
+                    len(urls) == 1
+                    and len(error_items) == 1
+                    and error_items[0].can_open_browser
+                    and (instant or self.settings.auto_open_capture)
+                ):
+                    gate_item = error_items[0]
+                    GLib.idle_add(
+                        lambda: self._auto_open_capture_if_idle(
+                            gate_item.url,
+                            gate_item.save_dir,
+                            gate_item.id,
+                            gate_item.error,
                         )
+                        or False
+                    )
             finally:
                 with self._grab_lock:
                     self._analyzing_count = max(0, self._analyzing_count - 1)

@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.1.3")
+        self.assertEqual(APP_VERSION, "1.1.4")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -674,7 +674,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.1.3")
+                self.assertEqual(init_data["app"]["version"], "1.1.4")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1083,6 +1083,174 @@ class AetherCoreTests(unittest.TestCase):
                     self.assertIn(wk2.id, cancelled_ids)
                 finally:
                     mgr.shutdown()
+            finally:
+                db.close()
+
+    def test_v114_cookie_jar_handles_8_columns_and_httponly(self) -> None:
+        import warnings
+        from aether_dl.cookies import _sanitize_netscape_file, load_cookie_jar
+
+        cookie_text = "\n".join([
+            "# Netscape HTTP Cookie File",
+            ".example.com\tTRUE\t/\tFALSE\t1893456000\tnormal_ck\tabc123",
+            "#HttpOnly_.example.org\tTRUE\t/\tTRUE\t0\tsess_ck\tsecret_val",
+            ".tabbed.org\tTRUE\t/\tFALSE\t1893456000\teight_col\tpart1\tpart2",
+            "mismatch.org\tTRUE\t/\tFALSE\t1893456000\tmis_ck\tval9",
+        ]) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ck_path = Path(tmp) / "cookies.txt"
+            ck_path.write_text(cookie_text, encoding="utf-8")
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                jar = load_cookie_jar("file", str(ck_path))
+                self.assertEqual(
+                    [w for w in caught if issubclass(w.category, UserWarning)],
+                    [],
+                )
+
+            self.assertIsNotNone(jar)
+            assert jar is not None
+            cookies = {c.name: c for c in jar}
+            self.assertEqual(set(cookies.keys()), {"normal_ck", "sess_ck", "eight_col", "mis_ck"})
+            self.assertEqual(cookies["eight_col"].value, "part1 part2")
+            self.assertTrue(cookies["sess_ck"].has_nonstandard_attr("HttpOnly"))
+            self.assertTrue(cookies["sess_ck"].discard)
+
+            # Verify _sanitize_netscape_file collapses extra tabs for yt-dlp compatibility
+            san_path = Path(tmp) / "sanitized.txt"
+            san_path.write_text(cookie_text, encoding="utf-8")
+            _sanitize_netscape_file(san_path)
+            san_line = next(l for l in san_path.read_text(encoding="utf-8").splitlines() if "eight_col" in l)
+            self.assertEqual(len(san_line.split("\t")), 7)
+
+    def test_v114_torrent_dht_trackers_b64_and_unpause(self) -> None:
+        import threading
+        from unittest.mock import MagicMock, patch
+        from aether_dl.torrent_engine import Aria2RpcManager, DEFAULT_DHT_ENTRY_POINT
+
+        # 1. Verify aria2c startup args include DHT bootstrap, DHT cache path, trackers & port range
+        mgr_rpc = Aria2RpcManager()
+        captured_cmd: list[str] = []
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+        def _fake_popen(cmd, **_kwargs):
+            captured_cmd.extend(cmd)
+            return _FakeProc()
+
+        with (
+            patch("shutil.which", return_value="/usr/bin/aria2c"),
+            patch("subprocess.Popen", side_effect=_fake_popen),
+            patch.object(mgr_rpc, "_call", return_value={"version": "1.37.0"}),
+        ):
+            mgr_rpc.ensure_running(listen_port=6881, enable_dht=True)
+            mgr_rpc._proc = None
+
+        self.assertIn(f"--dht-entry-point={DEFAULT_DHT_ENTRY_POINT}", captured_cmd)
+        self.assertTrue(any(a.startswith("--dht-file-path=") for a in captured_cmd))
+        self.assertTrue(any(a.startswith("--bt-tracker=udp://tracker.opentrackr.org") for a in captured_cmd))
+        self.assertIn("--bt-save-metadata=true", captured_cmd)
+        self.assertIn("--listen-port=6881-6891", captured_cmd)
+        self.assertIn("--dht-listen-port=6881-6891", captured_cmd)
+
+        # Verify add_magnet passes public trackers
+        with patch.object(mgr_rpc, "_call", return_value="gid_mag_1") as call_mock:
+            gid = mgr_rpc.add_magnet("magnet:?xt=urn:btih:1234", "/tmp")
+            self.assertEqual(gid, "gid_mag_1")
+            args = call_mock.call_args[0]
+            self.assertEqual(args[0], "aria2.addUri")
+            self.assertIn("bt-tracker", args[1][1])
+
+        # 2. Verify _download_torrent handles torrent-b64:// and unpauses paused GIDs
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "tor.db")
+            try:
+                cfg = AppSettings(download_dir=tmp, notifications=False, auto_extract=False)
+                dm = DownloadManager(db, cfg)
+                try:
+                    dm.torrent_rpc.ensure_running = MagicMock()
+                    dm.torrent_rpc.add_torrent_b64 = MagicMock(return_value="gid_b64")
+                    dm.torrent_rpc.add_magnet = MagicMock(return_value="gid_mag")
+                    dm.torrent_rpc.unpause = MagicMock()
+                    dm.torrent_rpc.remove = MagicMock()
+                    dm.torrent_rpc.tell_status = MagicMock(
+                        return_value={
+                            "status": "complete",
+                            "completedLength": "1024",
+                            "totalLength": "1024",
+                            "downloadSpeed": "0",
+                            "uploadSpeed": "0",
+                            "uploadLength": "0",
+                            "numSeeders": "2",
+                            "connections": "3",
+                            "bittorrent": {"info": {"name": "ubuntu.iso"}},
+                            "files": [{"path": str(Path(tmp) / "ubuntu.iso")}],
+                        }
+                    )
+
+                    item_b64 = DownloadItem(
+                        url="/tmp/ubuntu.torrent",
+                        resolved_url="torrent-b64://AQID",
+                        filename="ubuntu.torrent",
+                        package_name="BitTorrent",
+                        save_dir=tmp,
+                        engine="torrent",
+                    )
+                    with dm._lock:
+                        dm._items[item_b64.id] = item_b64
+                        db.upsert_download(item_b64)
+                    with patch("aether_dl.downloader.has_aria2c", return_value=True):
+                        out_path = dm._download_torrent(item_b64.id, threading.Event(), threading.Event())
+                        dm.torrent_rpc.add_torrent_b64.assert_called_once()
+                        self.assertEqual(dm.torrent_rpc.add_torrent_b64.call_args[0][0], "AQID")
+                        dm.torrent_rpc.add_magnet.assert_not_called()
+                        self.assertEqual(out_path.name, "ubuntu.iso")
+
+                        # Resuming paused GID calls unpause()
+                        dm.torrent_rpc.tell_status = MagicMock(
+                            side_effect=[
+                                {"status": "paused"},
+                                {
+                                    "status": "complete",
+                                    "completedLength": "512",
+                                    "totalLength": "512",
+                                    "downloadSpeed": "0",
+                                    "uploadSpeed": "0",
+                                    "uploadLength": "0",
+                                    "numSeeders": "1",
+                                    "connections": "1",
+                                    "bittorrent": {"info": {"name": "resumed.bin"}},
+                                    "files": [{"path": str(Path(tmp) / "resumed.bin")}],
+                                },
+                            ]
+                        )
+                        item_paused = DownloadItem(
+                            url="magnet:?xt=urn:btih:ABCDEF",
+                            resolved_url="magnet:?xt=urn:btih:ABCDEF",
+                            filename="torrent-ABCDEF",
+                            package_name="BitTorrent",
+                            save_dir=tmp,
+                            engine="torrent",
+                            torrent_gid="gid_paused_1",
+                        )
+                        with dm._lock:
+                            dm._items[item_paused.id] = item_paused
+                            db.upsert_download(item_paused)
+                        resumed_path = dm._download_torrent(item_paused.id, threading.Event(), threading.Event())
+                        dm.torrent_rpc.unpause.assert_called_once_with("gid_paused_1")
+                        self.assertEqual(resumed_path.name, "resumed.bin")
+                finally:
+                    dm.shutdown()
             finally:
                 db.close()
 

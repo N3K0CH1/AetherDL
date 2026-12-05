@@ -141,6 +141,110 @@ def _count_netscape(path: Path) -> int:
         return 0
 
 
+def _sanitize_netscape_file(path: Path) -> None:
+    """Ensure Netscape cookies.txt lines never contain >7 tab-separated fields (extra tabs in value)."""
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    cleaned: list[str] = []
+    changed = False
+    for line in raw_lines:
+        prefix = ""
+        body = line
+        if body.startswith("#HttpOnly_"):
+            prefix = "#HttpOnly_"
+            body = body[len("#HttpOnly_") :]
+        stripped = body.strip()
+        if not stripped or stripped.startswith(("#", "$")):
+            cleaned.append(line)
+            continue
+        parts = body.split("\t", 6)
+        if len(parts) == 7 and "\t" in parts[6]:
+            parts[6] = parts[6].replace("\t", " ")
+            cleaned.append(prefix + "\t".join(parts))
+            changed = True
+        else:
+            cleaned.append(line)
+    if changed:
+        try:
+            path.write_text("\n".join(cleaned) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _parse_netscape_cookie_jar(path: Path) -> http.cookiejar.CookieJar | None:
+    """Resilient Netscape cookies.txt parser that handles >7 columns, #HttpOnly_, and mismatched domain flags."""
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    jar = http.cookiejar.CookieJar()
+    loaded = 0
+    for raw_line in raw_text.splitlines():
+        line = raw_line.rstrip("\r\n")
+        rest: dict[str, str] = {}
+        if line.startswith("#HttpOnly_"):
+            rest["HttpOnly"] = ""
+            line = line[len("#HttpOnly_") :]
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "$")):
+            continue
+        parts = line.split("\t", 6)
+        if len(parts) < 6:
+            continue
+        if len(parts) == 6:
+            parts.append("")
+        domain, domain_specified_raw, path_val, secure_raw, expires_raw, name, value = parts
+        value = value.replace("\t", " ").replace("\r", "").replace("\n", "")
+        secure = secure_raw.strip().upper() == "TRUE"
+        domain_specified = domain_specified_raw.strip().upper() == "TRUE"
+        initial_dot = domain.startswith(".")
+        exp_clean = expires_raw.strip()
+        expires: int | None
+        discard = False
+        if not exp_clean or exp_clean == "0":
+            expires = None
+            discard = True
+        else:
+            try:
+                exp_int = int(float(exp_clean))
+                if exp_int <= 0:
+                    expires = None
+                    discard = True
+                else:
+                    expires = exp_int
+            except ValueError:
+                expires = None
+                discard = True
+        c_name: str = name
+        c_value: str | None = value
+        if c_name == "":
+            c_name = value
+            c_value = None
+        cookie = http.cookiejar.Cookie(
+            0,
+            c_name,
+            c_value,
+            None,
+            False,
+            domain,
+            domain_specified,
+            initial_dot,
+            path_val or "/",
+            False,
+            secure,
+            expires,
+            discard,
+            None,
+            None,
+            rest,
+        )
+        jar.set_cookie(cookie)
+        loaded += 1
+    return jar if loaded > 0 else None
+
+
 def _from_file(custom_file: str) -> CookieResult:
     src = Path(custom_file).expanduser() if custom_file else None
     if not src or not src.is_file():
@@ -150,6 +254,7 @@ def _from_file(custom_file: str) -> CookieResult:
         return CookieResult(False, message="That file contains no cookies. Export it in Netscape cookies.txt format.", source="file")
     dest = _cache_dir() / "cookies-file.txt"
     shutil.copyfile(src, dest)
+    _sanitize_netscape_file(dest)
     dest.chmod(0o600)
     return CookieResult(True, str(dest), count, f"Loaded {count} cookies from {src.name}", "cookies.txt")
 
@@ -171,6 +276,7 @@ def _from_browser(key: str) -> CookieResult:
             jar = extract_cookies_from_browser(ytdlp_name, str(root))
             dest = _cache_dir() / f"cookies-{key}.txt"
             jar.save(str(dest), ignore_discard=True, ignore_expires=True)
+            _sanitize_netscape_file(dest)
             dest.chmod(0o600)
             count = len(list(jar))
             if count == 0:
@@ -236,16 +342,11 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
         return {"cookiefile": res.path}
 
 
-def load_cookie_jar(source: str, custom_file: str = "") -> http.cookiejar.MozillaCookieJar | None:
+def load_cookie_jar(source: str, custom_file: str = "") -> http.cookiejar.CookieJar | None:
     """Load the prepared Netscape cookiefile into an httpx-compatible CookieJar, or None."""
     if not source or source == "none":
         return None
     res = prepare(source, custom_file)
     if not (res.ok and res.path):
         return None
-    jar = http.cookiejar.MozillaCookieJar(res.path)
-    try:
-        jar.load(ignore_discard=True, ignore_expires=True)
-        return jar
-    except Exception:
-        return None
+    return _parse_netscape_cookie_jar(Path(res.path))

@@ -542,6 +542,7 @@ class DownloadManager:
 
     def pause_all(self) -> None:
         wk_cancels: list[Callable[[], None]] = []
+        torrent_gids: list[str] = []
         with self._lock:
             for did, item in list(self._items.items()):
                 if did in self._pause_flags:
@@ -549,9 +550,12 @@ class DownloadManager:
                 wk_cb = self._webkit_cancels.pop(did, None)
                 if wk_cb:
                     wk_cancels.append(wk_cb)
-                if item.status in ("queued", "downloading"):
+                if item.torrent_gid:
+                    torrent_gids.append(item.torrent_gid)
+                if item.status in ("queued", "downloading", "seeding"):
                     item.status = "paused"
                     item.speed_bps = 0.0
+                    item.upload_bps = 0.0
                     item.eta_seconds = 0
                     self.db.upsert_download(item)
         for wk_cb in wk_cancels:
@@ -559,6 +563,8 @@ class DownloadManager:
                 wk_cb()
             except Exception:
                 pass
+        for tgid in torrent_gids:
+            self.torrent_rpc.pause(tgid)
         self._record_zero_if_idle()
         self._emit_update(force=True)
 
@@ -872,6 +878,7 @@ class DownloadManager:
                 if item and not cancel_ev.is_set():
                     item.status = "completed"
                     item.speed_bps = 0.0
+                    item.upload_bps = 0.0
                     item.eta_seconds = 0
                     item.completed_at = time.time()
                     if final_path and final_path.exists():
@@ -930,6 +937,7 @@ class DownloadManager:
                 if item and not cancel_ev.is_set():
                     item.status = "failed"
                     item.speed_bps = 0.0
+                    item.upload_bps = 0.0
                     item.eta_seconds = 0
                     item.error = str(exc)[:300]
                     self.db.upsert_download(item)
@@ -1106,15 +1114,32 @@ class DownloadManager:
         if gid:
             try:
                 st = self.torrent_rpc.tell_status(gid)
-                if st.get("status") in ("error", "removed"):
+                st_state = st.get("status")
+                if st_state in ("error", "removed"):
                     gid = ""
+                elif st_state == "complete" and st.get("followedBy"):
+                    gid = str(st["followedBy"][0])
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it:
+                            it.torrent_gid = gid
+                            self.db.upsert_download(it)
+                    st = self.torrent_rpc.tell_status(gid)
+                    st_state = st.get("status")
+                if gid and st_state == "paused":
+                    self.torrent_rpc.unpause(gid)
             except Exception:
                 gid = ""
 
         if not gid:
-            if resolved_url.startswith("torrent_b64:"):
+            b64_data = ""
+            if resolved_url.startswith("torrent-b64://"):
+                b64_data = resolved_url[len("torrent-b64://"):]
+            elif resolved_url.startswith("torrent_b64:"):
+                b64_data = resolved_url[len("torrent_b64:"):]
+            if b64_data:
                 gid = self.torrent_rpc.add_torrent_b64(
-                    resolved_url[len("torrent_b64:"):],
+                    b64_data,
                     str(save_dir),
                     sequential=self.settings.torrent_sequential,
                 )
@@ -1181,14 +1206,16 @@ class DownloadManager:
             elif not final_name:
                 files = st.get("files") or []
                 if files and files[0].get("path"):
-                    final_name = sanitize_filename(Path(str(files[0]["path"])).name)
+                    cand = Path(str(files[0]["path"])).name
+                    if cand and not cand.startswith("[METADATA]"):
+                        final_name = sanitize_filename(cand)
 
             now = time.monotonic()
             seeding_now = total > 0 and done >= total and a_status == "active"
             with self._lock:
                 it = self._items.get(download_id)
                 if it:
-                    if final_name and it.filename.startswith("magnet_") or (final_name and not it.filename.endswith(".torrent") and bt_name):
+                    if final_name and (it.filename.startswith(("torrent-", "magnet_")) or bt_name):
                         it.filename = final_name
                     it.downloaded_bytes = done
                     if total > 0:
@@ -1205,7 +1232,7 @@ class DownloadManager:
                         self.db.upsert_download(it)
             self._emit_update()
 
-            if seeding_now and self.settings.torrent_seed_ratio <= 0.0:
+            if seeding_now and self.settings.torrent_seed_ratio <= 0.0 and self.settings.torrent_seed_time_mins <= 0:
                 self.torrent_rpc.remove(gid)
                 with self._lock:
                     it = self._items.get(download_id)

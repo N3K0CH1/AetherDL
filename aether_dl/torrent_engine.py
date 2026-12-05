@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 import secrets
 import shutil
 import socket
@@ -20,8 +21,29 @@ from .models import GrabbedItem
 from .net_utils import infer_category, sanitize_filename
 
 
+DEFAULT_DHT_ENTRY_POINT = "dht.transmissionbt.com:6881"
+DEFAULT_PUBLIC_TRACKERS: tuple[str, ...] = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.tiny-vps.com:6969/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+    "https://tracker.tamersunion.org:443/announce",
+)
+
+
 def has_aria2c() -> bool:
     return shutil.which("aria2c") is not None
+
+
+def _dht_file_path() -> Path:
+    cache_dir = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "aether-dl"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir / "aria2-dht.dat"
 
 
 # ---------------- Pure-Python Bencode Parser ----------------
@@ -233,6 +255,8 @@ class Aria2RpcManager:
             dht_str = "true" if enable_dht else "false"
             peers_n = max(10, min(200, int(max_peers)))
             lport = max(1024, min(65535, int(listen_port)))
+            port_range = f"{lport}-{min(65535, lport + 10)}"
+            trackers_csv = ",".join(DEFAULT_PUBLIC_TRACKERS)
 
             cmd = [
                 aria2_bin,
@@ -245,8 +269,13 @@ class Aria2RpcManager:
                 f"--bt-enable-lpd={dht_str}",
                 f"--enable-peer-exchange={dht_str}",
                 f"--bt-max-peers={peers_n}",
-                f"--listen-port={lport}",
-                f"--dht-listen-port={lport}",
+                f"--listen-port={port_range}",
+                f"--dht-listen-port={port_range}",
+                f"--bt-tracker={trackers_csv}",
+                "--bt-save-metadata=true",
+                "--bt-load-saved-metadata=true",
+                "--allow-overwrite=true",
+                "--auto-file-renaming=false",
                 f"--bt-require-crypto={'true' if require_encryption else 'false'}",
                 f"--bt-min-crypto-level={'arc4' if require_encryption else 'plain'}",
                 "--follow-torrent=true",
@@ -256,6 +285,9 @@ class Aria2RpcManager:
                 f"--seed-ratio={ratio_str}",
                 "--bt-stop-timeout=0",
             ]
+            if enable_dht:
+                cmd.append(f"--dht-entry-point={DEFAULT_DHT_ENTRY_POINT}")
+                cmd.append(f"--dht-file-path={_dht_file_path()}")
             if sequential:
                 cmd.append("--bt-prioritize-piece=head,tail")
             if seed_time_mins > 0:
@@ -298,7 +330,10 @@ class Aria2RpcManager:
         return data.get("result")
 
     def add_magnet(self, magnet_url: str, save_dir: str, sequential: bool = False) -> str:
-        opts: dict[str, Any] = {"dir": save_dir}
+        opts: dict[str, Any] = {
+            "dir": save_dir,
+            "bt-tracker": ",".join(DEFAULT_PUBLIC_TRACKERS),
+        }
         if sequential:
             opts["bt-prioritize-piece"] = "head,tail"
         return str(self._call("aria2.addUri", [[magnet_url], opts]))
@@ -330,6 +365,12 @@ class Aria2RpcManager:
     def pause(self, gid: str) -> None:
         try:
             self._call("aria2.forcePause", [gid])
+        except Exception:
+            pass
+
+    def unpause(self, gid: str) -> None:
+        try:
+            self._call("aria2.unpause", [gid])
         except Exception:
             pass
 

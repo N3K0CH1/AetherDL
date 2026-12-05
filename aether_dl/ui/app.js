@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.1.3", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.1.4", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -606,7 +606,7 @@
       ? `<span class="chip status-quota-wait" data-quota-reset="${esc(d.quota_reset_at)}">Resets in ${esc(formatCountdown(quotaRem))}</span>`
       : "";
     const torrentMetaHtml = d.engine === "torrent" && (d.status === "downloading" || d.status === "seeding")
-      ? `<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
+      ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>Fetching metadata…</span>` : ""}<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
       : "";
 
     const chunkStrip = d.chunks && d.chunks.length > 1 && d.status !== "completed"
@@ -703,7 +703,7 @@
       ? `${formatBytes(d.downloaded_bytes)} / ${formatBytes(d.total_bytes)}`
       : formatBytes(d.downloaded_bytes);
     const torrentMetaHtml = d.engine === "torrent" && (d.status === "downloading" || d.status === "seeding")
-      ? `<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
+      ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>Fetching metadata…</span>` : ""}<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
       : "";
     const metaEl = card.querySelector('[data-role="meta-row"]');
     if (metaEl) {

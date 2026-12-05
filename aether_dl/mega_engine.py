@@ -142,7 +142,7 @@ def fetch_mega_file_download(file_id: str, raw_key: bytes, folder_id: str = "") 
     else:
         req_obj["p"] = file_id
 
-    with httpx.Client(timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+    with httpx.Client(timeout=httpx.Timeout(12.0, connect=6.0), headers={"User-Agent": USER_AGENT}) as client:
         resp = client.post(MEGA_API_URL, params=params, json=[req_obj])
         data = resp.json()
 
@@ -254,7 +254,7 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
     folder_id = parsed["id"]
     folder_key = raw_key[:16]
     try:
-        with httpx.Client(timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+        with httpx.Client(timeout=httpx.Timeout(12.0, connect=6.0), headers={"User-Agent": USER_AGENT}) as client:
             resp = client.post(
                 MEGA_API_URL,
                 params={"id": "1", "n": folder_id},

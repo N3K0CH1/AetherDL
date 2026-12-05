@@ -77,6 +77,7 @@ BROWSERS: dict[str, tuple[str, str, list[Path]]] = {
 
 VALID_SOURCES = ("none", "file", *BROWSERS.keys())
 CACHE_TTL_SECONDS = 120
+FAILED_CACHE_TTL_SECONDS = 60
 
 
 @dataclass
@@ -311,8 +312,12 @@ def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieRe
             mtime = 0.0
     with _lock:
         hit = _cache.get(key)
-        if hit and not force and hit[2].ok and (time.time() - hit[0]) < CACHE_TTL_SECONDS and hit[1] == mtime:
-            if hit[2].path and Path(hit[2].path).exists():
+        if hit and not force and hit[1] == mtime:
+            age = time.time() - hit[0]
+            if hit[2].ok and age < CACHE_TTL_SECONDS:
+                if hit[2].path and Path(hit[2].path).exists():
+                    return hit[2]
+            elif not hit[2].ok and age < FAILED_CACHE_TTL_SECONDS:
                 return hit[2]
         result = _from_file(custom_file) if source == "file" else _from_browser(source)
         _cache[key] = (time.time(), mtime, result)

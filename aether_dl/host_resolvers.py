@@ -1666,7 +1666,7 @@ def resolve_file_host(
             _make_error_item(
                 url,
                 host,
-                f"{host} enforces strict CAPTCHA / speed / premium gates. Configure a Debrid key in Settings or open in your browser.",
+                f"{host} requires interactive verification (CAPTCHA/timer) or Debrid. Click 'Verify in App' to download cleanly with ad-blocking, or configure a Debrid key in Settings.",
                 can_open_browser=True,
             )
         ]

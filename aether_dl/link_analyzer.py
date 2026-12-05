@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup
 
 from .cookies import load_cookie_jar, ydl_cookie_opts
 from .host_resolvers import resolve_file_host
+from .mega_engine import resolve_mega_url
 from .models import GrabbedItem
 from .quotas import host_key_from_url
 from .torrent_engine import analyze_torrent_source, has_aria2c
@@ -1044,6 +1045,10 @@ def analyze_url(
     parsed_orig = urlparse(url)
     if parsed_orig.scheme.lower() in ("ftp", "ftps"):
         return _analyze_ftp(url)
+
+    host_orig = (parsed_orig.hostname or "").lower()
+    if host_orig in ("mega.nz", "mega.co.nz") or host_orig.endswith((".mega.nz", ".mega.co.nz")):
+        return resolve_mega_url(url)
 
     cookie_jar = load_cookie_jar(cookies_browser, cookies_file)
 

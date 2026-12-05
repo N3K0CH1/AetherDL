@@ -18,8 +18,12 @@ DEBRID_ONLY_DOMAINS = (
     "rg.to",
     "nitroflare.com",
     "katfile.com",
+    "katfile.biz",
+    "katfile.cloud",
+    "katfile.online",
     "turbobit.net",
     "ddownload.com",
+    "ddl.to",
     "k2s.cc",
     "keep2share.cc",
     "hitfile.net",
@@ -36,6 +40,9 @@ DEBRID_ONLY_DOMAINS = (
     "drop.download",
     "usersdrive.com",
     "douploads.net",
+    "fileq.net",
+    "filedot.to",
+    "uploady.io",
 )
 
 

@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.1.5")
+        self.assertEqual(APP_VERSION, "1.1.6")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -674,7 +674,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.1.5")
+                self.assertEqual(init_data["app"]["version"], "1.1.6")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1605,6 +1605,70 @@ class AetherCoreTests(unittest.TestCase):
             self.assertTrue(staged[0].resolved_url.startswith("torrent-b64://"))
             decoded = parse_torrent_bytes(base64.b64decode(staged[0].resolved_url[len("torrent-b64://"):]))
             self.assertEqual(decoded["info_hash"].lower(), real_hash.lower())
+
+    def test_v116_mega_skips_cookies_negative_cache_and_new_hosts(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from aether_dl import cookies as ck_mod
+        from aether_dl.debrid import is_debrid_only_host
+        from aether_dl.host_resolvers import is_file_host, resolve_file_host
+        from aether_dl.link_analyzer import analyze_url
+        from aether_dl.models import GrabbedItem
+
+        # 1. MEGA URL analysis skips browser keyring cookie loading completely
+        mega_item = GrabbedItem(
+            url="https://mega.nz/file/AbCdEf#1234567890",
+            filename="pack.zip",
+            package_name="MEGA",
+            engine="mega",
+            status="ready",
+        )
+        with (
+            patch("aether_dl.link_analyzer.load_cookie_jar") as mock_load_ck,
+            patch("aether_dl.link_analyzer.resolve_mega_url", return_value=[mega_item]) as mock_mega,
+        ):
+            out = analyze_url("https://mega.nz/file/AbCdEf#1234567890", cookies_browser="chrome")
+            mock_mega.assert_called_once()
+            mock_load_ck.assert_not_called()
+            self.assertEqual(len(out), 1)
+            self.assertEqual(out[0].filename, "pack.zip")
+
+        # 2. Failed browser cookie extraction is negative-cached unless force=True
+        with ck_mod._lock:
+            ck_mod._cache.clear()
+        with patch.object(
+            ck_mod,
+            "_from_browser",
+            return_value=ck_mod.CookieResult(False, message="Keyring broken pipe", source="Google Chrome"),
+        ) as mock_fb:
+            res1 = ck_mod.prepare("chrome")
+            res2 = ck_mod.prepare("chrome")
+            self.assertFalse(res1.ok)
+            self.assertEqual(res2.message, "Keyring broken pipe")
+            self.assertEqual(mock_fb.call_count, 1)
+
+            res3 = ck_mod.prepare("chrome", force=True)
+            self.assertFalse(res3.ok)
+            self.assertEqual(mock_fb.call_count, 2)
+        with ck_mod._lock:
+            ck_mod._cache.clear()
+
+        # 3. All 6 reported filehosts map cleanly to in-app Verify & Debrid error items
+        reported_urls = [
+            "https://katfile.biz/jp14ewogtwd0",
+            "https://rapidgator.net/file/0a97ec04a7141b147e0b92122f0cc9b6/G-RJ01555449-OB.rar.html",
+            "https://dailyuploads.net/xzmnm3c5gkxr",
+            "https://usersdrive.com/utvmq35boa7q",
+            "https://fileq.net/13x2ajgtsjhe",
+            "https://ddownload.com/9n9lguax3md8",
+        ]
+        for u in reported_urls:
+            self.assertTrue(is_file_host(u), f"is_file_host should be True for {u}")
+            self.assertTrue(is_debrid_only_host(u), f"is_debrid_only_host should be True for {u}")
+            items = resolve_file_host(u) or []
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].status, "error")
+            self.assertTrue(items[0].can_open_browser)
+            self.assertIn("Verify in App", items[0].error)
 
 
 if __name__ == "__main__":

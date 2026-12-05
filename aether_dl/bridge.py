@@ -154,6 +154,11 @@ class Bridge:
             if not cap_url:
                 self._reply(req_id, False, error="No URL specified for capture browser")
                 return
+            from .web_capture import should_use_hidden_first
+
+            hidden_req = bool(payload.get("hidden_first", False))
+            err_hint = str(payload.get("error") or "")
+            use_hidden = hidden_req and should_use_hidden_first(cap_url, err_hint)
             if hasattr(self.window, "open_capture_window"):
                 GLib.idle_add(
                     lambda: self.window.open_capture_window(
@@ -161,7 +166,8 @@ class Bridge:
                         save_dir=str(payload.get("save_dir") or self.settings.download_dir),
                         grabbed_id=str(payload.get("grabbed_id") or ""),
                         replace_download_id=str(payload.get("download_id") or ""),
-                        hidden_first=bool(payload.get("hidden_first", False)),
+                        hidden_first=use_hidden,
+                        unwrap_mode=bool(payload.get("unwrap_mode", False)),
                     )
                     or False
                 )
@@ -653,6 +659,7 @@ class Bridge:
                                 gate_item.url,
                                 gate_item.save_dir,
                                 gate_item.id,
+                                gate_item.error,
                             )
                             or False
                         )
@@ -757,18 +764,22 @@ class Bridge:
                     if "live_from_start" in payload:
                         g.live_from_start = bool(payload["live_from_start"])
                     media_changed = False
+                    changed_field = ""
                     if "selected_container" in payload:
                         g.selected_container = str(payload["selected_container"] or "auto")
                         media_changed = True
+                        changed_field = "container"
                     if "selected_codec" in payload:
                         g.selected_codec = str(payload["selected_codec"] or "auto")
                         media_changed = True
+                        changed_field = "codec"
                     if "selected_format" in payload:
                         g.selected_format = str(payload["selected_format"] or "best")
                         media_changed = True
+                        changed_field = changed_field or "format"
                     if media_changed:
                         if g.media_streams:
-                            resolve_grabbed_media_selection(g)
+                            resolve_grabbed_media_selection(g, changed_field=changed_field)
                         elif "selected_format" in payload:
                             self._apply_grabbed_format(g, g.selected_format)
                     break
@@ -792,10 +803,33 @@ class Bridge:
         self._emit_grabber()
         return len(to_start)
 
-    def _auto_open_capture_if_idle(self, url: str, save_dir: str, grabbed_id: str) -> None:
+    def _auto_open_capture_if_idle(self, url: str, save_dir: str, grabbed_id: str, error_text: str = "") -> None:
+        from .web_capture import should_use_hidden_first
+
         cm = getattr(self.window, "capture_manager", None)
         if cm is not None and not cm.is_window_open():
-            cm.open_url(url, save_dir=save_dir, grabbed_id=grabbed_id, hidden_first=True)
+            cm.open_url(
+                url,
+                save_dir=save_dir,
+                grabbed_id=grabbed_id,
+                hidden_first=should_use_hidden_first(url, error_text),
+            )
+
+    def on_capture_unwrapped(self, grabbed_id: str, final_url: str) -> None:
+        """Replace an interactive ad-shortener card with the newly unwrapped destination URL."""
+        if grabbed_id:
+            with self._grab_lock:
+                self._grabbed = [g for g in self._grabbed if g.id != grabbed_id]
+            self._emit_grabber()
+        self.emit_event(
+            "toast",
+            {
+                "type": "success",
+                "title": "Redirect Unwrapped",
+                "message": "Found final destination link — analyzing now.",
+            },
+        )
+        self.grab_links_from_text(final_url, source="capture_unwrap")
 
     def on_capture_completed(self, grabbed_id: str = "", replace_download_id: str = "") -> None:
         """Clean up superseded error card / failed download after in-app capture succeeds."""

@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_VERSION="1.1.7"
+APP_VERSION="1.2.0"
 PKG_NAME="AetherDL-${APP_VERSION}-linux"
 DIST_DIR="$ROOT_DIR/dist"
 STAGE_ROOT="$(mktemp -d)"
@@ -175,6 +175,11 @@ for opt_bin in unrar unzip aria2c; do
     echo "  [Optional] $opt_bin not found"
   fi
 done
+if "$PYTHON_BIN" -c "import libtorrent" 2>/dev/null; then
+  echo "  [OK] libtorrent found"
+else
+  echo "  [Optional] libtorrent not found in system python (pip wheel attempted in venv on install)"
+fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   echo "==> Dependency check passed."
@@ -202,6 +207,7 @@ if [[ "$SKIP_PIP" -eq 0 ]]; then
     echo "ERROR: pip could not install ${PKGS[*]} (check your internet connection and retry)." >&2
     exit 1
   fi
+  "$APP_DIR/.venv/bin/pip" install --upgrade --only-binary=:all: libtorrent >/dev/null 2>&1 || true
 fi
 
 ln -sf "$APP_DIR/run.sh" "$BIN_DIR/aether-dl"
@@ -252,7 +258,7 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
 
 echo ""
-echo "AetherDL Version 1.1.7 installed successfully!"
+echo "AetherDL Version 1.2.0 installed successfully!"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "  Note: add $BIN_DIR to your PATH to run 'aether-dl' from a terminal." ;;

@@ -73,6 +73,9 @@ FILE_HOST_DOMAINS = (
     "modrinth.com",
     "qiwi.gg",
     "vikingfile.com",
+    "vik1ngf1le.online",
+    "vikingf1le.us.to",
+    "vikingfile.org",
     "send.cm",
     "send.now",
     "anondrop.net",
@@ -88,11 +91,17 @@ FILE_HOST_DOMAINS = (
 )
 
 
+def _is_viking_mirror(host: str) -> bool:
+    return bool(re.search(r"(?:^|\.)vik[i1]ngf[i1]le\.", host))
+
+
 def is_file_host(url: str) -> bool:
     """Return True when the URL belongs to a known dedicated file host or Nextcloud/OwnCloud share."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     if any(host == dom or host.endswith(f".{dom}") for dom in FILE_HOST_DOMAINS):
+        return True
+    if _is_viking_mirror(host):
         return True
     if re.search(r"/(?:index\.php/)?s/[A-Za-z0-9]{8,}", parsed.path):
         return True
@@ -1749,7 +1758,7 @@ def resolve_file_host(
         res = _resolve_sendcm_or_datanodes(url, "Send.cm", cookies=cookies)
     elif host in ("datanodes.to", "www.datanodes.to"):
         res = _resolve_sendcm_or_datanodes(url, "DataNodes", cookies=cookies)
-    elif host in ("anondrop.net", "www.anondrop.net", "vikingfile.com", "www.vikingfile.com", "box.com", "app.box.com", "cloud.mail.ru"):
+    elif host in ("anondrop.net", "www.anondrop.net", "box.com", "app.box.com", "cloud.mail.ru") or _is_viking_mirror(host):
         res = _resolve_box_or_mailru_or_viking(url, host, cookies=cookies)
     elif re.search(r"/(?:index\.php/)?s/[A-Za-z0-9]{8,}", parsed.path):
         res = _resolve_nextcloud(url) or None

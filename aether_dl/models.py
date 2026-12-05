@@ -227,7 +227,7 @@ class AppSettings:
 
     download_dir: str = field(default_factory=default_download_dir)
     max_concurrent: int = 3
-    chunks_per_download: int = 8
+    chunks_per_download: int = 3
     speed_limit_kbps: int = 0  # 0 = unlimited
     theme: str = "dark"  # dark | light
     glow_intensity: str = "vivid"  # none | subtle | vivid | ultra

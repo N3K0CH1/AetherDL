@@ -38,11 +38,11 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.1.7", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.2.0", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
-      chunks_per_download: 8,
+      chunks_per_download: 3,
       speed_limit_kbps: 0,
       theme: "dark",
       glow_intensity: "vivid",
@@ -465,10 +465,11 @@
 
     const ariaBadge = $("#torrent-engine-badge");
     if (ariaBadge) {
-      const ariaEng = (state.engines || []).find((e) => (e.name || "").includes("aria2c"));
-      if (ariaEng) {
-        ariaBadge.textContent = ariaEng.available ? "aria2c ready" : "aria2c missing";
-        ariaBadge.className = `engine-mini-pill ${ariaEng.available ? "ready" : "missing"}`;
+      const btEng = (state.engines || []).find((e) => (e.name || "").includes("BitTorrent Engine"));
+      if (btEng) {
+        const isLt = (btEng.name || "").includes("libtorrent");
+        ariaBadge.textContent = btEng.available ? (isLt ? "libtorrent ready" : "aria2c ready") : "Engine missing";
+        ariaBadge.className = `engine-mini-pill ${btEng.available ? "ready" : "missing"}`;
       }
     }
 

@@ -50,6 +50,18 @@ def has_aria2c() -> bool:
     return shutil.which("aria2c") is not None
 
 
+def has_libtorrent() -> bool:
+    try:
+        import libtorrent  # type: ignore[import-untyped] # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def has_torrent_engine() -> bool:
+    return has_libtorrent() or has_aria2c()
+
+
 def _dht_file_path() -> Path:
     cache_dir = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "aether-dl"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -156,11 +168,60 @@ def parse_magnet_url(url: str) -> dict[str, Any]:
             break
     xl_raw = (qs.get("xl") or ["0"])[0]
     size = int(xl_raw) if xl_raw.isdigit() else 0
+    trackers: list[str] = []
+    seen_tr: set[str] = set()
+    for raw_tr in qs.get("tr") or []:
+        clean_tr = unquote(raw_tr).strip()
+        if clean_tr and clean_tr not in seen_tr:
+            seen_tr.add(clean_tr)
+            trackers.append(clean_tr)
     return {
         "name": dn or (f"torrent-{info_hash[:10]}" if info_hash else "Magnet Download"),
         "info_hash": info_hash,
         "size": size,
+        "trackers": trackers,
     }
+
+
+def inject_trackers_into_torrent(raw: bytes, extra_trackers: list[str] | None = None) -> bytes:
+    """Merge extra + public trackers into a .torrent dict without altering its info hash bytes."""
+    root = bdecode(raw)
+    if not isinstance(root, dict) or b"info" not in root:
+        return raw
+    info = root[b"info"]
+    is_private = bool(isinstance(info, dict) and info.get(b"private") == 1)
+
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tr_str: str) -> None:
+        clean = tr_str.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            merged.append(clean)
+
+    ann = root.get(b"announce")
+    if isinstance(ann, bytes):
+        _add(ann.decode("utf-8", errors="ignore"))
+    ann_list = root.get(b"announce-list")
+    if isinstance(ann_list, list):
+        for tier in ann_list:
+            if isinstance(tier, list):
+                for item in tier:
+                    if isinstance(item, bytes):
+                        _add(item.decode("utf-8", errors="ignore"))
+
+    for t in extra_trackers or []:
+        _add(t)
+    if not is_private:
+        for t in DEFAULT_PUBLIC_TRACKERS:
+            _add(t)
+
+    if merged:
+        if not root.get(b"announce"):
+            root[b"announce"] = merged[0].encode("utf-8")
+        root[b"announce-list"] = [[t.encode("utf-8")] for t in merged]
+    return _bencode_raw(root)
 
 
 def _normalize_infohash_hex(info_hash: str) -> str:
@@ -205,8 +266,8 @@ def fetch_magnet_torrent_bytes(info_hash: str, timeout: float = 3.0) -> bytes | 
 def analyze_torrent_source(url_or_path: str, raw_bytes: bytes | None = None) -> list[GrabbedItem]:
     """Create a staged GrabbedItem for a magnet:? URI or local .torrent file."""
     missing_err = (
-        "BitTorrent requires aria2c. Install it: sudo dnf install aria2 / "
-        "sudo apt install aria2 / sudo pacman -S aria2"
+        "BitTorrent requires python-libtorrent or aria2c. Install one via pip/package manager "
+        "(e.g. sudo pacman -S aria2 / sudo dnf install aria2 / sudo apt install aria2)."
     )
     is_magnet = url_or_path.lower().startswith("magnet:")
     if is_magnet:
@@ -219,6 +280,7 @@ def analyze_torrent_source(url_or_path: str, raw_bytes: bytes | None = None) -> 
             cached_raw = fetch_magnet_torrent_bytes(meta["info_hash"])
             if cached_raw:
                 try:
+                    cached_raw = inject_trackers_into_torrent(cached_raw, meta.get("trackers") or [])
                     t_meta = parse_torrent_bytes(cached_raw)
                     if t_meta.get("name"):
                         fname = t_meta["name"]
@@ -239,7 +301,7 @@ def analyze_torrent_source(url_or_path: str, raw_bytes: bytes | None = None) -> 
         resolved = f"torrent-b64://{b64}"
         cat = infer_category(fname) if len(meta["files"]) == 1 else "archive"
 
-    if not has_aria2c():
+    if not has_torrent_engine():
         return [
             GrabbedItem(
                 url=url_or_path,
@@ -337,8 +399,6 @@ class Aria2RpcManager:
                 f"--bt-tracker={trackers_csv}",
                 "--bt-tracker-connect-timeout=10",
                 "--bt-tracker-timeout=10",
-                "--peer-id-prefix=-qB4650-",
-                "--peer-agent=qBittorrent/4.6.5",
                 "--bt-save-metadata=true",
                 "--bt-load-saved-metadata=true",
                 "--allow-overwrite=true",
@@ -495,3 +555,204 @@ class Aria2RpcManager:
                     except Exception:
                         pass
             self._proc = None
+
+
+class LibtorrentSessionManager:
+    """Native libtorrent BitTorrent session supporting uTP, UPnP/NAT-PMP, and multi-router DHT."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._ses: Any = None
+        self._handles: dict[str, Any] = {}
+        self._seq_counter = 0
+
+    def ensure_running(
+        self,
+        dl_limit_kbps: int = 0,
+        ul_limit_kbps: int = 0,
+        seed_ratio: float = 0.0,
+        seed_time_mins: int = 0,
+        max_peers: int = 55,
+        listen_port: int = 6881,
+        enable_dht: bool = True,
+        require_encryption: bool = False,
+        sequential: bool = False,
+    ) -> None:
+        import libtorrent as lt  # type: ignore[import-untyped]
+
+        with self._lock:
+            lport = max(1024, min(65535, int(listen_port)))
+            peers_n = max(10, min(200, int(max_peers)))
+            dl_bps = int(dl_limit_kbps) * 1024 if dl_limit_kbps > 0 else 0
+            ul_bps = int(ul_limit_kbps) * 1024 if ul_limit_kbps > 0 else 0
+            settings: dict[str, Any] = {
+                "listen_interfaces": f"0.0.0.0:{lport}",
+                "enable_dht": bool(enable_dht),
+                "enable_lsd": bool(enable_dht),
+                "enable_upnp": True,
+                "enable_natpmp": True,
+                "dht_bootstrap_nodes": "router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881",
+                "download_rate_limit": dl_bps,
+                "upload_rate_limit": ul_bps,
+                "connections_limit": peers_n,
+            }
+            if hasattr(lt, "enc_policy"):
+                pol = lt.enc_policy.forced if require_encryption else lt.enc_policy.enabled
+                settings["out_enc_policy"] = pol
+                settings["in_enc_policy"] = pol
+
+            if self._ses is None:
+                self._ses = lt.session(settings)
+            else:
+                self._ses.apply_settings(settings)
+
+    def add_magnet(self, magnet_url: str, save_dir: str, sequential: bool = False) -> str:
+        import libtorrent as lt  # type: ignore[import-untyped]
+
+        with self._lock:
+            if self._ses is None:
+                self.ensure_running()
+            params = lt.parse_magnet_uri(magnet_url)
+            params.save_path = save_dir
+            existing = set(getattr(params, "trackers", []) or [])
+            merged_tr = list(existing)
+            for tr in DEFAULT_PUBLIC_TRACKERS:
+                if tr not in existing:
+                    merged_tr.append(tr)
+            params.trackers = merged_tr
+            handle = self._ses.add_torrent(params)
+            if sequential and hasattr(handle, "set_sequential_download"):
+                handle.set_sequential_download(True)
+            self._seq_counter += 1
+            gid = f"lt_{self._seq_counter}_{secrets.token_hex(4)}"
+            self._handles[gid] = handle
+            return gid
+
+    def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
+        import libtorrent as lt  # type: ignore[import-untyped]
+
+        raw = base64.b64decode(torrent_b64)
+        raw = inject_trackers_into_torrent(raw)
+        with self._lock:
+            if self._ses is None:
+                self.ensure_running()
+            info_obj = lt.bdecode(raw)
+            ti = lt.torrent_info(info_obj)
+            handle = self._ses.add_torrent({"ti": ti, "save_path": save_dir})
+            if sequential and hasattr(handle, "set_sequential_download"):
+                handle.set_sequential_download(True)
+            self._seq_counter += 1
+            gid = f"lt_{self._seq_counter}_{secrets.token_hex(4)}"
+            self._handles[gid] = handle
+            return gid
+
+    def tell_status(self, gid: str) -> dict[str, Any]:
+        with self._lock:
+            handle = self._handles.get(gid)
+            if handle is None or not handle.is_valid():
+                return {"status": "removed"}
+            st = handle.status()
+            err = str(getattr(st, "error", "") or "")
+            if hasattr(st, "errc") and getattr(st.errc, "value", lambda: 0)():
+                err = st.errc.message()
+            if err:
+                return {"status": "error", "errorMessage": err}
+
+            total = int(getattr(st, "total_wanted", 0) or 0)
+            done = int(getattr(st, "total_wanted_done", 0) or 0)
+            ul_bytes = int(getattr(st, "total_payload_upload", 0) or 0)
+            dl_bps = int(getattr(st, "download_rate", 0) or 0)
+            ul_bps = int(getattr(st, "upload_rate", 0) or 0)
+            peers = int(getattr(st, "num_peers", 0) or 0)
+            seeders = int(getattr(st, "num_seeds", 0) or 0)
+            paused = bool(getattr(st, "paused", False))
+            is_finished = bool(getattr(st, "is_finished", False)) or (total > 0 and done >= total)
+            bt_name = str(getattr(st, "name", "") or "")
+            if not bt_name and handle.has_metadata():
+                try:
+                    bt_name = str(handle.torrent_file().name() or "")
+                except Exception:
+                    bt_name = ""
+
+            if paused and not is_finished:
+                a_status = "paused"
+            elif is_finished:
+                a_status = "active" if not paused else "complete"
+            else:
+                a_status = "active"
+
+            return {
+                "gid": gid,
+                "status": a_status,
+                "totalLength": str(total),
+                "completedLength": str(done),
+                "uploadLength": str(ul_bytes),
+                "downloadSpeed": str(dl_bps),
+                "uploadSpeed": str(ul_bps),
+                "connections": str(peers),
+                "numSeeders": str(seeders),
+                "errorMessage": "",
+                "followedBy": [],
+                "bittorrent": {"info": {"name": bt_name}} if bt_name else {},
+                "files": [{"path": bt_name}] if bt_name else [],
+            }
+
+    def pause(self, gid: str) -> None:
+        with self._lock:
+            handle = self._handles.get(gid)
+            if handle is not None and handle.is_valid():
+                try:
+                    import libtorrent as lt  # type: ignore[import-untyped]
+
+                    if hasattr(lt, "torrent_flags") and hasattr(handle, "unset_flags"):
+                        handle.unset_flags(lt.torrent_flags.auto_managed)
+                except Exception:
+                    pass
+                handle.pause()
+
+    def unpause(self, gid: str) -> None:
+        with self._lock:
+            handle = self._handles.get(gid)
+            if handle is not None and handle.is_valid():
+                handle.resume()
+
+    def remove(self, gid: str) -> None:
+        with self._lock:
+            handle = self._handles.pop(gid, None)
+            if handle is not None and self._ses is not None and handle.is_valid():
+                try:
+                    self._ses.remove_torrent(handle)
+                except Exception:
+                    pass
+
+    def update_global_limits(
+        self,
+        dl_limit_kbps: int,
+        ul_limit_kbps: int,
+        max_peers: int | None = None,
+    ) -> None:
+        with self._lock:
+            if self._ses is None:
+                return
+            patch: dict[str, Any] = {
+                "download_rate_limit": int(dl_limit_kbps) * 1024 if dl_limit_kbps > 0 else 0,
+                "upload_rate_limit": int(ul_limit_kbps) * 1024 if ul_limit_kbps > 0 else 0,
+            }
+            if max_peers is not None:
+                patch["connections_limit"] = max(10, min(200, int(max_peers)))
+            try:
+                self._ses.apply_settings(patch)
+            except Exception:
+                pass
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._handles.clear()
+            self._ses = None
+
+
+def create_torrent_backend() -> LibtorrentSessionManager | Aria2RpcManager:
+    """Return native libtorrent backend when installed, else loopback aria2c JSON-RPC."""
+    if has_libtorrent():
+        return LibtorrentSessionManager()
+    return Aria2RpcManager()

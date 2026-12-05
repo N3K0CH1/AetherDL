@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -12,6 +13,9 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from .cookies import clear_capture_cookies, save_capture_cookies
+from .debrid import is_debrid_only_host
+from .host_resolvers import is_file_host
+from .link_analyzer import is_ad_shortener_host, is_media_host
 from .models import DownloadItem
 from .net_utils import (
     USER_AGENT,
@@ -64,6 +68,61 @@ _ALLOWED_AUTH_CHALLENGE_SUFFIXES = (
     "microsoftonline.com",
     "live.com",
 )
+
+_KNOWN_AD_DOMAIN_SUFFIXES = (
+    "popads.net",
+    "popcash.net",
+    "propellerads.com",
+    "exoclick.com",
+    "hilltopads.net",
+    "monetag.com",
+    "acscdn.com",
+    "onclickalgo.com",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "adnxs.com",
+    "juicyads.com",
+    "trafficjunky.com",
+)
+
+
+def is_known_ad_url(url: str) -> bool:
+    """Return True when url points to a known popunder / ad-redirect host."""
+    host = (urlparse(url or "").hostname or "").lower()
+    if not host:
+        return False
+    if any(host == dom or host.endswith(f".{dom}") for dom in _KNOWN_AD_DOMAIN_SUFFIXES):
+        return True
+    if re.search(r"(?:^|\.)[a-z0-9]{7,}\.(?:shop|click|top|buzz)$", host):
+        return True
+    return False
+
+
+def should_use_hidden_first(url: str, error_text: str = "") -> bool:
+    """Return False when a URL requires visible rendering (Cloudflare/CAPTCHA/shorteners); True only for plain JS pages."""
+    if not url:
+        return False
+    if is_ad_shortener_host(url) or is_debrid_only_host(url):
+        return False
+    low_err = (error_text or "").lower()
+    vis_markers = (
+        "cloudflare",
+        "captcha",
+        "turnstile",
+        "human",
+        "anti-bot",
+        "sign-in",
+        "sign in",
+        "quota",
+        "redirect",
+        "verification",
+    )
+    if any(m in low_err for m in vis_markers):
+        return False
+    host = (urlparse(url).hostname or "").lower()
+    if any(h in host for h in ("workupload.com", "buzzheavier.com", "1fichier.com", "krakenfiles.com", "drive.google.com")):
+        return False
+    return True
 
 
 def _registrable_domain(hostname: str) -> str:
@@ -284,9 +343,12 @@ class AetherCaptureWindow:
         session: Any,
         on_close: Any,
         on_load_finished: Any = None,
+        on_unwrapped_url: Any = None,
     ) -> None:
         self._on_close = on_close
         self._on_load_finished = on_load_finished
+        self._on_unwrapped_url = on_unwrapped_url
+        self._unwrap_mode = False
         self.win = Gtk.Window(
             title="AetherDL — Verify & Capture Download",
             transient_for=parent,
@@ -322,13 +384,13 @@ class AetherCaptureWindow:
         banner.set_margin_end(12)
         banner.set_margin_top(8)
         banner.set_margin_bottom(8)
-        banner_lbl = Gtk.Label(
+        self.banner_lbl = Gtk.Label(
             label="Ad & popup blocker active • Complete any human check and click Download — AetherDL captures the file and reuses your session automatically."
         )
-        banner_lbl.set_wrap(True)
-        banner_lbl.set_xalign(0.0)
-        banner_lbl.set_hexpand(True)
-        banner.append(banner_lbl)
+        self.banner_lbl.set_wrap(True)
+        self.banner_lbl.set_xalign(0.0)
+        self.banner_lbl.set_hexpand(True)
+        banner.append(self.banner_lbl)
         self.blocked_lbl = Gtk.Label(label="")
         self.blocked_lbl.set_visible(False)
         banner.append(self.blocked_lbl)
@@ -351,7 +413,7 @@ class AetherCaptureWindow:
             ucm.add_style_sheet(
                 WebKit.UserStyleSheet(
                     CMP_HIDE_CSS,
-                    WebKit.UserContentInjectedFrames.ALL_FRAMES,
+                    WebKit.UserContentInjectedFrames.TOP_FRAME,
                     WebKit.UserStyleLevel.USER,
                     None,
                     None,
@@ -360,7 +422,7 @@ class AetherCaptureWindow:
             ucm.add_script(
                 WebKit.UserScript(
                     CMP_AUTO_REJECT_JS,
-                    WebKit.UserContentInjectedFrames.ALL_FRAMES,
+                    WebKit.UserContentInjectedFrames.TOP_FRAME,
                     WebKit.UserScriptInjectionTime.END,
                     None,
                     None,
@@ -409,6 +471,20 @@ class AetherCaptureWindow:
             self.url_entry.set_text(uri)
         self.btn_back.set_sensitive(bool(wv.can_go_back()))
         self.btn_fwd.set_sensitive(bool(wv.can_go_forward()))
+        if (
+            self._unwrap_mode
+            and uri
+            and not uri.startswith(("about:", "data:", "blob:"))
+            and not is_known_ad_url(uri)
+            and not is_ad_shortener_host(uri)
+            and (is_file_host(uri) or is_media_host(uri) or uri.lower().startswith("magnet:"))
+        ):
+            self._unwrap_mode = False
+            if self._on_unwrapped_url is not None:
+                try:
+                    self._on_unwrapped_url(uri)
+                except Exception:
+                    pass
 
     def _on_progress_changed(self, wv: Any, _pspec: Any) -> None:
         prog = float(wv.get_estimated_load_progress() or 0.0)
@@ -444,10 +520,27 @@ class AetherCaptureWindow:
                 nav_type = nav_action.get_navigation_type() if nav_action else None
                 req = nav_action.get_request() if nav_action else None
                 uri = req.get_uri() if req else ""
+                if uri and nav_type == WebKit.NavigationType.OTHER and is_known_ad_url(uri):
+                    decision.ignore()
+                    self._note_blocked_ad()
+                    return True
+            elif decision_type == WebKit.PolicyDecisionType.RESPONSE:
+                resp = decision.get_response()
+                uri = resp.get_uri() if resp else ""
+                mime = str(resp.get_mime_type() or "").lower() if resp else ""
+                hdrs = resp.get_http_headers() if resp else None
+                cdisp = ""
+                if hdrs is not None and hasattr(hdrs, "get_one"):
+                    cdisp = str(hdrs.get_one("Content-Disposition") or "").lower()
+                if "attachment" in cdisp or (not decision.is_mime_type_supported() and uri):
+                    decision.download()
+                    return True
                 base = self._origin_url or self.current_uri()
                 if (
-                    uri
-                    and nav_type == WebKit.NavigationType.OTHER
+                    decision.is_main_frame_main_resource()
+                    and "html" in mime
+                    and uri
+                    and not self._unwrap_mode
                     and not is_allowed_capture_navigation(uri, base)
                 ):
                     decision.ignore()
@@ -461,14 +554,23 @@ class AetherCaptureWindow:
         self._on_close()
         return False
 
-    def load_url(self, url: str) -> None:
+    def load_url(self, url: str, *, unwrap_mode: bool = False) -> None:
         clean = url.strip()
         if clean and "://" not in clean and not clean.startswith(("about:", "data:", "blob:")):
             clean = "https://" + clean
         if clean:
             self._origin_url = clean
+            self._unwrap_mode = bool(unwrap_mode)
             self._blocked_ads = 0
             self.blocked_lbl.set_visible(False)
+            if self._unwrap_mode:
+                self.banner_lbl.set_text(
+                    "Ad & popup blocker active • Click through the redirect page(s) — AetherDL will automatically capture the final download link."
+                )
+            else:
+                self.banner_lbl.set_text(
+                    "Ad & popup blocker active • Complete any human check and click Download — AetherDL captures the file and reuses your session automatically."
+                )
             self.url_entry.set_text(clean)
             self.webview.load_uri(clean)
 
@@ -558,11 +660,14 @@ class CaptureSessionManager:
         grabbed_id: str = "",
         replace_download_id: str = "",
         hidden_first: bool = False,
+        unwrap_mode: bool = False,
     ) -> None:
         if WebKit is None or Gtk is None:
             return
         session = self._ensure_session()
         self._cancel_hidden_timers()
+        effective_unwrap = bool(unwrap_mode or is_ad_shortener_host(url))
+        effective_hidden = bool(hidden_first and not effective_unwrap and should_use_hidden_first(url))
         self._context = {
             "orig_url": url,
             "save_dir": save_dir or self.bridge.settings.download_dir,
@@ -575,14 +680,22 @@ class CaptureSessionManager:
                 session,
                 on_close=self._on_window_closed,
                 on_load_finished=self._on_capture_load_finished,
+                on_unwrapped_url=self._on_unwrapped_url,
             )
-        self._window.load_url(url)
-        if hidden_first and GLib is not None:
+        self._window.load_url(url, unwrap_mode=effective_unwrap)
+        if effective_hidden and GLib is not None:
             self._hidden_mode = True
             self._reveal_timer_id = GLib.timeout_add(5000, self._reveal_hidden_window)
         else:
             self._hidden_mode = False
             self._window.present()
+
+    def _on_unwrapped_url(self, final_url: str) -> None:
+        self._cancel_hidden_timers()
+        self._hidden_mode = False
+        grabbed_id = self._context.get("grabbed_id", "")
+        self.close_window()
+        self.bridge.on_capture_unwrapped(grabbed_id, final_url)
 
     def _on_capture_load_finished(self) -> None:
         if not self._hidden_mode or self._window is None or GLib is None:

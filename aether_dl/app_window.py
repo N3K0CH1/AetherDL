@@ -426,6 +426,7 @@ class AetherWindow(Gtk.ApplicationWindow):
         grabbed_id: str = "",
         replace_download_id: str = "",
         hidden_first: bool = False,
+        unwrap_mode: bool = False,
     ) -> None:
         self.capture_manager.open_url(
             url,
@@ -433,6 +434,7 @@ class AetherWindow(Gtk.ApplicationWindow):
             grabbed_id=grabbed_id,
             replace_download_id=replace_download_id,
             hidden_first=hidden_first,
+            unwrap_mode=unwrap_mode,
         )
 
     def clear_capture_session(self, callback: Callable[[], None] | None = None) -> None:

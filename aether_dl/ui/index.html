@@ -200,7 +200,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge">Version 1.1.7</span>
+                  <span class="version-badge">Version 1.2.0</span>
                 </div>
                 <button class="menu-action developer-credit-item" data-cmd="open-about">
                   <span>Developer</span>
@@ -540,7 +540,7 @@
                   <div class="setting-row">
                     <div>
                       <div class="switch-title">Parallel Chunks per File</div>
-                      <div class="switch-sub">Segmented HTTP connections (<span id="val-chunks">8</span>)</div>
+                      <div class="switch-sub">Segmented HTTP connections (<span id="val-chunks">3</span> — 3 recommended; auto-downshifts on strict hosts)</div>
                     </div>
                     <input type="range" id="set-chunks" min="1" max="16" step="1" class="glass-range" />
                   </div>
@@ -694,11 +694,11 @@
                   </label>
                 </div>
 
-                <!-- BitTorrent (aria2c) -->
+                <!-- BitTorrent (libtorrent / aria2c) -->
                 <div class="settings-card glass-surface">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8" stroke-linecap="round"/></svg></span>
-                    <span>BitTorrent (aria2c)</span>
+                    <span>BitTorrent (libtorrent / aria2c)</span>
                     <span class="engine-mini-pill" id="torrent-engine-badge">Checking…</span>
                   </h3>
                   <div class="setting-row">
@@ -821,7 +821,7 @@
               <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
             </div>
             <div class="telemetry-right">
-              <span class="telemetry-ver">AetherDL • Version 1.1.7</span>
+              <span class="telemetry-ver">AetherDL • Version 1.2.0</span>
             </div>
           </footer>
         </main>

@@ -20,7 +20,7 @@ from .host_resolvers import resolve_file_host
 from .mega_engine import resolve_mega_url
 from .models import GrabbedItem
 from .quotas import host_key_from_url
-from .torrent_engine import analyze_torrent_source, has_aria2c
+from .torrent_engine import analyze_torrent_source, has_aria2c, has_libtorrent
 from .net_utils import (
     ALL_DOWNLOAD_EXTS,
     ARCHIVE_EXTS,
@@ -87,6 +87,165 @@ KNOWN_MEDIA_HOSTS = (
     "streamable.com",
     "bandcamp.com",
 )
+
+PLAIN_SHORTENER_DOMAINS = (
+    "bit.ly",
+    "tinyurl.com",
+    "t.co",
+    "is.gd",
+    "v.gd",
+    "rb.gy",
+    "cutt.ly",
+    "rebrand.ly",
+    "shorturl.at",
+    "ow.ly",
+    "buff.ly",
+    "tiny.cc",
+)
+
+AD_SHORTENER_DOMAINS = (
+    "adf.ly",
+    "ouo.io",
+    "ouo.press",
+    "linkvertise.com",
+    "exe.io",
+    "cuty.io",
+    "shrinkme.io",
+    "shorte.st",
+    "festyy.com",
+    "gestyy.com",
+    "work.ink",
+    "loot-link.com",
+    "lootdest.org",
+    "fc.lc",
+    "gplinks.co",
+    "clk.sh",
+    "droplink.co",
+    "ziplinker.net",
+    "v2links.com",
+)
+
+
+def is_ad_shortener_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == dom or host.endswith(f".{dom}") for dom in AD_SHORTENER_DOMAINS)
+
+
+def _is_plain_shortener_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == dom or host.endswith(f".{dom}") for dom in PLAIN_SHORTENER_DOMAINS)
+
+
+def _decode_adfly_ysmm(ysmm: str) -> str | None:
+    if not ysmm or len(ysmm) < 6:
+        return None
+    left = ysmm[0::2]
+    right = ysmm[1::2][::-1]
+    joined = list(left + right)
+    i = 0
+    while i < len(joined):
+        if joined[i].isdigit():
+            j = i + 1
+            while j < len(joined):
+                if joined[j].isdigit():
+                    s = int(joined[i]) ^ int(joined[j])
+                    if s < 10:
+                        joined[i] = str(s)
+                    i = j
+                    break
+                j += 1
+        i += 1
+    try:
+        raw = base64.b64decode("".join(joined)).decode("utf-8", errors="ignore")
+        if len(raw) > 20:
+            candidate = raw[16:-16]
+            if candidate.startswith(("http://", "https://")):
+                return candidate
+    except Exception:
+        pass
+    return None
+
+
+def _extract_static_query_redirect(url: str) -> str | None:
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    for key in ("url", "u", "r", "target", "dest", "redirect", "to"):
+        vals = qs.get(key) or []
+        for raw_v in vals:
+            val = unquote(raw_v).strip()
+            if val.startswith(("http://", "https://")):
+                return val
+            if val.startswith(("aHR0cHM6", "aHR0cDov")):
+                padded = val + "=" * ((4 - len(val) % 4) % 4)
+                try:
+                    decoded = base64.b64decode(padded).decode("utf-8", errors="ignore").strip()
+                    if decoded.startswith(("http://", "https://")):
+                        return decoded
+                except Exception:
+                    pass
+    return None
+
+
+def unwrap_redirect_chain(url: str, cookies: Any = None, max_hops: int = 8) -> tuple[str, bool]:
+    """Resolve chained shorteners/redirectors statically; return (final_url, needs_interactive_capture)."""
+    current = url
+    visited: set[str] = set()
+    for _ in range(max_hops):
+        if current in visited:
+            break
+        visited.add(current)
+
+        q_next = _extract_static_query_redirect(current)
+        if q_next and q_next != current and not is_ad_shortener_host(current):
+            current = q_next
+            continue
+
+        is_ad = is_ad_shortener_host(current)
+        is_plain = _is_plain_shortener_host(current)
+        if not (is_ad or is_plain):
+            break
+
+        try:
+            with httpx.Client(
+                follow_redirects=False,
+                timeout=httpx.Timeout(10.0, connect=5.0),
+                headers={"User-Agent": USER_AGENT},
+                cookies=cookies,
+            ) as client:
+                r = client.get(current)
+                loc = r.headers.get("location")
+                if 300 <= r.status_code < 400 and loc:
+                    nxt = urljoin(current, loc.strip())
+                    if nxt != current:
+                        current = nxt
+                        continue
+                body = r.text if "html" in (r.headers.get("content-type") or "").lower() else ""
+                if body:
+                    if is_ad:
+                        m_ysmm = re.search(r"""var\s+ysmm\s*=\s*['"]([^'"]+)['"]""", body)
+                        if m_ysmm:
+                            dec = _decode_adfly_ysmm(m_ysmm.group(1))
+                            if dec and dec != current:
+                                current = dec
+                                continue
+                    m_meta = re.search(
+                        r"""<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)""",
+                        body,
+                        re.IGNORECASE,
+                    )
+                    if m_meta and is_plain:
+                        nxt = urljoin(current, m_meta.group(1).strip())
+                        if nxt != current:
+                            current = nxt
+                            continue
+        except Exception:
+            pass
+
+        if is_ad:
+            return current, True
+        break
+
+    return current, is_ad_shortener_host(current)
 
 # Default fallback quality list (used when detailed streams aren't populated yet, e.g., flat playlists)
 MEDIA_QUALITY_FORMATS: list[dict[str, Any]] = [
@@ -498,7 +657,7 @@ def _pick_audio_for_container(audio_streams: list[dict[str, Any]], container: st
     return audio_streams[0]
 
 
-def resolve_grabbed_media_selection(item: GrabbedItem) -> None:
+def resolve_grabbed_media_selection(item: GrabbedItem, changed_field: str = "") -> None:
     """Recompute available containers, resolutions, codecs, size, bitrate, and format spec for a GrabbedItem."""
     if item.engine != "ytdlp":
         return
@@ -530,6 +689,23 @@ def resolve_grabbed_media_selection(item: GrabbedItem) -> None:
     valid_c_ids = {c["id"] for c in avail_containers}
     if avail_containers and item.selected_container not in valid_c_ids:
         item.selected_container = avail_containers[0]["id"]
+
+    # Bidirectional sync: when user changes Codec (e.g. VP9) first, align Container if needed
+    if (
+        changed_field == "codec"
+        and item.selected_codec not in ("", "auto")
+        and media_streams
+        and item.selected_format not in ("audio_mp3", "audio_flac")
+    ):
+        all_r = _match_tier_streams(media_streams, item.selected_format) or _match_tier_streams(media_streams, "best")
+        matching_exts = [
+            e for e in present_exts if any(s["ext"] == e and s["vcodec"] == item.selected_codec for s in all_r)
+        ]
+        if matching_exts:
+            if item.selected_container == "auto" and len(matching_exts) == 1:
+                item.selected_container = matching_exts[0]
+            elif item.selected_container != "auto" and item.selected_container not in matching_exts:
+                item.selected_container = matching_exts[0]
 
     pool_c = (
         media_streams
@@ -678,6 +854,14 @@ def resolve_grabbed_media_selection(item: GrabbedItem) -> None:
     else:
         out_ext = ".mp4"
     item.filename = str(Path(item.filename).with_suffix(out_ext))
+
+    # Show exact resolved container on Auto when applicable (e.g. Auto (WebM))
+    if item.selected_container == "auto" and item.available_containers:
+        resolved_lbl = "WebM" if out_ext == ".webm" else out_ext.lstrip(".").upper()
+        item.available_containers = [
+            {**c, "label": f"Auto ({resolved_lbl})"} if c["id"] == "auto" else c
+            for c in item.available_containers
+        ]
 
     # Build exact yt-dlp format selector matching user's choice, with safe fallback
     v_id = win_v["format_id"]
@@ -1052,6 +1236,25 @@ def analyze_url(
 
     cookie_jar = load_cookie_jar(cookies_browser, cookies_file)
 
+    unwrapped_url, is_ad_gate = unwrap_redirect_chain(url, cookies=cookie_jar)
+    if is_ad_gate:
+        return [
+            GrabbedItem(
+                url=unwrapped_url,
+                resolved_url=unwrapped_url,
+                filename=filename_from_url(unwrapped_url) or "redirect_link",
+                package_name="Link Redirector",
+                size_bytes=0,
+                engine="http",
+                category="other",
+                selected=False,
+                status="error",
+                can_open_browser=True,
+                error="Interactive ad-redirect link — click 'Verify in App' to follow the chain until the final download URL is captured automatically.",
+            )
+        ]
+    url = unwrapped_url
+
     # 1. Dedicated file host resolvers (MEGA, MediaFire, Google Drive, GoFile, Pixeldrain, Yandex, pCloud, Debrid, etc.)
     host_items = resolve_file_host(
         url,
@@ -1136,8 +1339,29 @@ def analyze_url(
         if scraped:
             return scraped
 
-    # 7. Resilient fallback so valid direct/unknown links aren't dropped
+    # 7. Reject unextracted HTML webpages instead of saving webpage source; allow real non-HTML fallback links
     fallback_name = probe["filename"] if probe else filename_from_url(effective_url)
+    if (
+        probe is not None
+        and probe.get("is_html")
+        and not unquote(urlparse(effective_url).path).lower().endswith((".html", ".htm", ".xhtml"))
+    ):
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=probe["resolved_url"],
+                filename=fallback_name,
+                package_name=host_pkg,
+                size_bytes=0,
+                engine="http",
+                category=infer_category(fallback_name),
+                selected=False,
+                status="error",
+                can_open_browser=True,
+                error="Page is an HTML webpage with no direct download link detected — click 'Verify in App' to trigger and capture the download.",
+            )
+        ]
+
     return [
         GrabbedItem(
             url=url,
@@ -1186,22 +1410,38 @@ def get_engine_status() -> list[dict[str, Any]]:
         }
     )
 
+    lt_ok = has_libtorrent()
     aria_ok = has_aria2c()
-    aria_ver = "Missing (install aria2)"
-    if aria_ok:
+    if lt_ok:
         try:
-            aria_out = subprocess.check_output(["aria2c", "--version"], text=True, stderr=subprocess.STDOUT, timeout=2)
-            aria_ver = (aria_out.splitlines()[0] if aria_out else "installed").replace("aria2 version ", "")
+            import libtorrent as _lt  # type: ignore[import-untyped]
+            lt_ver = f"v{getattr(_lt, '__version__', 'installed')} (uTP + UPnP + DHT)"
         except Exception:
-            aria_ver = "Installed"
-    engines.append(
-        {
-            "name": "BitTorrent Engine (aria2c)",
-            "available": aria_ok,
-            "version": aria_ver,
-            "role": "Magnet links & .torrent downloads with DHT, PEX & seed ratio control",
-        }
-    )
+            lt_ver = "Installed (uTP + UPnP + DHT)"
+        engines.append(
+            {
+                "name": "BitTorrent Engine (libtorrent)",
+                "available": True,
+                "version": lt_ver,
+                "role": "Magnet links & .torrent downloads with uTP, UPnP, DHT, PEX & seed control",
+            }
+        )
+    else:
+        aria_ver = "Missing (install aria2 or python-libtorrent)"
+        if aria_ok:
+            try:
+                aria_out = subprocess.check_output(["aria2c", "--version"], text=True, stderr=subprocess.STDOUT, timeout=2)
+                aria_ver = (aria_out.splitlines()[0] if aria_out else "installed").replace("aria2 version ", "")
+            except Exception:
+                aria_ver = "Installed"
+        engines.append(
+            {
+                "name": "BitTorrent Engine (aria2c)",
+                "available": aria_ok,
+                "version": aria_ver,
+                "role": "Magnet links & .torrent downloads with DHT, PEX & seed ratio control",
+            }
+        )
 
     if yt_dlp is not None:
         yt_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "installed")

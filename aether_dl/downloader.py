@@ -36,7 +36,7 @@ from .net_utils import (
 )
 from .platform_utils import detect_js_runtimes, find_7z, find_unrar, has_ffmpeg
 from .quotas import QuotaTracker, host_key_from_url
-from .torrent_engine import Aria2RpcManager, has_aria2c
+from .torrent_engine import create_torrent_backend, has_torrent_engine
 
 try:
     import yt_dlp
@@ -47,6 +47,43 @@ except ImportError:  # pragma: no cover
 ARCHIVE_SUFFIXES = (".zip", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".7z", ".rar")
 CHUNK_THRESHOLD_BYTES = 1024 * 1024  # 1 MiB
 MAX_CHUNK_RETRIES = 3
+
+SINGLE_CONNECTION_HOSTS: frozenset[str] = frozenset({
+    "dailyuploads",
+    "usersdrive",
+    "katfile",
+    "rapidgator",
+    "ddownload",
+    "ddl.to",
+    "fileq",
+    "1fichier",
+    "workupload",
+    "turbobit",
+    "nitroflare",
+    "k2s",
+    "keep2share",
+    "hitfile",
+    "fikper",
+    "vikingfile",
+    "vik1ngf1le",
+    "send.cm",
+    "send.now",
+    "datanodes",
+    "uploadgig",
+    "filefactory",
+    "alfafile",
+    "megaup",
+    "hexupload",
+    "mexashare",
+    "rapidrar",
+    "clicknupload",
+    "drop.download",
+    "douploads",
+    "filedot",
+    "uploady",
+})
+
+DEBRID_CDN_HINTS: tuple[str, ...] = ("real-debrid", "alldebrid", "torbox")
 
 
 class _DownloadPaused(Exception):
@@ -69,6 +106,10 @@ class _QuotaCooldownError(Exception):
 
 class _HtmlResponseError(RuntimeError):
     """Signals that a filehost transfer unexpectedly returned an HTML webpage instead of the file."""
+
+
+class _DownshiftToSingleStream(Exception):
+    """Signals that multi-chunk download hit strict server concurrency limits and should retry as 1 connection."""
 
 
 class TokenBucketLimiter:
@@ -262,7 +303,8 @@ class DownloadManager:
 
         self._limiter = TokenBucketLimiter(settings.speed_limit_kbps)
         self.quotas = QuotaTracker(db)
-        self.torrent_rpc = Aria2RpcManager()
+        self.torrent_rpc = create_torrent_backend()
+        self._single_conn_hosts: set[str] = set()
         self._speed_history: list[float] = [0.0] * 60
         self._peak_speed_bps: float = 0.0
         self._stop_manager = threading.Event()
@@ -1089,9 +1131,9 @@ class DownloadManager:
         pause_ev: threading.Event,
         cancel_ev: threading.Event,
     ) -> Path:
-        if not has_aria2c():
+        if not has_torrent_engine():
             raise RuntimeError(
-                "BitTorrent requires aria2c. Install it on Linux (e.g. sudo pacman -S aria2, sudo dnf install aria2, or sudo apt install aria2)."
+                "BitTorrent requires python-libtorrent or aria2c. Install one (e.g. pip install libtorrent, or sudo pacman -S aria2 / sudo dnf install aria2 / sudo apt install aria2)."
             )
 
         with self._lock:
@@ -1478,19 +1520,36 @@ class DownloadManager:
             supports_range = item.supports_range
             host_key = item.host_key or host_key_from_url(orig_url) or host_key_from_url(url)
 
+        eff_chunks = self._effective_chunks_for_item(orig_url, url, host_key, desired_chunks)
         use_multi_chunk = (
             supports_range
             and total_bytes >= CHUNK_THRESHOLD_BYTES
-            and desired_chunks > 1
+            and eff_chunks > 1
         )
 
         expect_file = bool(is_file_host(orig_url) or host_key) and not target_path.name.lower().endswith(
             (".html", ".htm", ".xhtml")
         )
         if use_multi_chunk:
-            self._run_multi_chunk_http(
-                download_id, url, extra_headers, part_path, total_bytes, desired_chunks, pause_ev, cancel_ev, should_stop, host_key=host_key, cookies=cookie_jar
-            )
+            try:
+                self._run_multi_chunk_http(
+                    download_id, url, extra_headers, part_path, total_bytes, eff_chunks, pause_ev, cancel_ev, should_stop, host_key=host_key, cookies=cookie_jar
+                )
+            except _DownshiftToSingleStream:
+                with self._lock:
+                    it = self._items.get(download_id)
+                    if it:
+                        it.chunks = []
+                        it.downloaded_bytes = 0
+                        it.supports_range = False
+                        self.db.upsert_download(it)
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._run_single_stream_http(
+                    download_id, url, extra_headers, part_path, False, pause_ev, cancel_ev, should_stop, host_key=host_key, cookies=cookie_jar, expect_file=expect_file
+                )
         else:
             self._run_single_stream_http(
                 download_id, url, extra_headers, part_path, supports_range, pause_ev, cancel_ev, should_stop, host_key=host_key, cookies=cookie_jar, expect_file=expect_file
@@ -1537,6 +1596,31 @@ class DownloadManager:
                 unique = _unique_target_path(save_dir, cd_name)
                 item.filename = unique.name
             self.db.upsert_download(item)
+
+    def _effective_chunks_for_item(
+        self,
+        orig_url: str,
+        resolved_url: str,
+        host_key: str,
+        desired_chunks: int,
+    ) -> int:
+        if desired_chunks <= 1:
+            return 1
+        low_res = (resolved_url or "").lower()
+        if any(hint in low_res for hint in DEBRID_CDN_HINTS):
+            return desired_chunks
+        hk = (host_key or "").lower()
+        if hk and (hk in SINGLE_CONNECTION_HOSTS or hk in self._single_conn_hosts):
+            return 1
+        for u in (orig_url, resolved_url):
+            dom = (urlparse(u or "").hostname or "").lower()
+            if not dom:
+                continue
+            if dom in self._single_conn_hosts:
+                return 1
+            if any(h in dom for h in SINGLE_CONNECTION_HOSTS):
+                return 1
+        return desired_chunks
 
     def _sleep_interruptible(self, seconds: float, should_stop: Callable[[], bool]) -> None:
         end = time.monotonic() + seconds
@@ -1587,6 +1671,7 @@ class DownloadManager:
             speed_window: list[tuple[float, int]] = []
             last_persist = [time.monotonic()]
             worker_errors: list[Exception] = []
+            downshift_ev = threading.Event()
             ref_hdr = origin_referer(url)
 
             def download_chunk(chunk_idx: int) -> None:
@@ -1595,7 +1680,7 @@ class DownloadManager:
                 attempt = 0
                 while True:
                     pos = c["current"]
-                    if pos > end or should_stop():
+                    if pos > end or should_stop() or downshift_ev.is_set():
                         return
                     headers = self._http_headers(url, extra_headers)
                     headers["Range"] = f"bytes={pos}-{end}"
@@ -1606,7 +1691,7 @@ class DownloadManager:
                             cookies=cookies,
                         ) as client:
                             with client.stream("GET", url, headers=headers) as resp:
-                                if resp.status_code in (429, 509):
+                                if resp.status_code in (429, 509) and num_chunks <= 1:
                                     hdrs = dict(resp.headers)
                                     wait_s = parse_mega_time_left(hdrs)
                                     has_hdr = bool(hdrs.get("retry-after") or hdrs.get("x-mega-time-left"))
@@ -1616,11 +1701,17 @@ class DownloadManager:
                                         f"Host quota / rate limit reached (HTTP {resp.status_code})",
                                         exact=has_hdr,
                                     )
+                                if resp.status_code in (503, 429, 403, 502) and num_chunks > 1:
+                                    downshift_ev.set()
+                                    return
+                                if resp.status_code == 200 and pos > 0 and num_chunks > 1:
+                                    downshift_ev.set()
+                                    return
                                 if resp.status_code not in (200, 206):
                                     raise RuntimeError(f"HTTP {resp.status_code} on chunk {chunk_idx}")
                                 skip_bytes = pos if resp.status_code == 200 else 0
                                 for data in resp.iter_bytes(chunk_size=65536):
-                                    if should_stop():
+                                    if should_stop() or downshift_ev.is_set():
                                         return
                                     if skip_bytes > 0:
                                         if len(data) <= skip_bytes:
@@ -1636,7 +1727,7 @@ class DownloadManager:
                                         break
 
                                     self._limiter.consume(len(data), should_stop)
-                                    if should_stop():
+                                    if should_stop() or downshift_ev.is_set():
                                         return
 
                                     os.pwrite(fd, data, pos)
@@ -1657,14 +1748,14 @@ class DownloadManager:
                         raise
                     except Exception as exc:
                         attempt += 1
-                        if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                        if should_stop() or downshift_ev.is_set() or attempt > MAX_CHUNK_RETRIES:
                             raise exc
                         self._sleep_interruptible(float(attempt), should_stop)
 
             last_recorded = [initial_done]
 
             def monitor_progress() -> None:
-                while not should_stop():
+                while not (should_stop() or downshift_ev.is_set()):
                     with chunk_lock:
                         now = time.monotonic()
                         cutoff = now - 2.0
@@ -1707,6 +1798,14 @@ class DownloadManager:
                         pause_ev.set()
 
             monitor.join(timeout=1.0)
+            if downshift_ev.is_set() and not cancel_ev.is_set() and not pause_ev.is_set():
+                with self._lock:
+                    if host_key:
+                        self._single_conn_hosts.add(host_key.lower())
+                    host_dom = (urlparse(url).hostname or "").lower()
+                    if host_dom:
+                        self._single_conn_hosts.add(host_dom)
+                raise _DownshiftToSingleStream()
             final_done = sum(c["current"] - c["start"] for c in chunks)
             if host_key and final_done > last_recorded[0]:
                 self.quotas.record_transfer(host_key, final_done - last_recorded[0])

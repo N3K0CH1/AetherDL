@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.1.7")
+        self.assertEqual(APP_VERSION, "1.2.0")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -583,7 +583,9 @@ class AetherCoreTests(unittest.TestCase):
         names = {e["name"]: e["available"] for e in engines}
         self.assertTrue(names.get("Multi-Chunk HTTP/HTTPS + 30+ Host Resolvers"))
         self.assertTrue(names.get("MEGA Native AES-CTR Engine"))
-        self.assertIn("BitTorrent Engine (aria2c)", names)
+        self.assertTrue(
+            "BitTorrent Engine (libtorrent)" in names or "BitTorrent Engine (aria2c)" in names
+        )
         self.assertTrue(names.get("yt-dlp Universal Media Extractor"))
         self.assertTrue(names.get("JavaScript Runtime (YouTube EJS)"))
         self.assertTrue(names.get("FFmpeg Muxer & Transcoder"))
@@ -674,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.1.7")
+                self.assertEqual(init_data["app"]["version"], "1.2.0")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1209,7 +1211,7 @@ class AetherCoreTests(unittest.TestCase):
                     with dm._lock:
                         dm._items[item_b64.id] = item_b64
                         db.upsert_download(item_b64)
-                    with patch("aether_dl.downloader.has_aria2c", return_value=True):
+                    with patch("aether_dl.downloader.has_torrent_engine", return_value=True):
                         out_path = dm._download_torrent(item_b64.id, threading.Event(), threading.Event())
                         dm.torrent_rpc.add_torrent_b64.assert_called_once()
                         self.assertEqual(dm.torrent_rpc.add_torrent_b64.call_args[0][0], "AQID")
@@ -1415,6 +1417,9 @@ class AetherCoreTests(unittest.TestCase):
             "modrinth.com": "https://modrinth.com/mod/sodium",
             "qiwi.gg": "https://qiwi.gg/file/abc123-demo",
             "vikingfile.com": "https://vikingfile.com/f/demo12345",
+            "vik1ngf1le.online": "https://vik1ngf1le.online/f/J4SG3NSvoy",
+            "vikingf1le.us.to": "https://vikingf1le.us.to/f/demo12345",
+            "vikingfile.org": "https://vikingfile.org/f/demo12345",
             "send.cm": "https://send.cm/abcdef123456",
             "send.now": "https://send.now/abcdef123456",
             "anondrop.net": "https://anondrop.net/123456789/file.zip",
@@ -1720,6 +1725,296 @@ class AetherCoreTests(unittest.TestCase):
         fake_win.present.assert_called_once()
         self.assertFalse(mgr._hidden_mode)
         mgr._cancel_hidden_timers()
+
+    def test_v120_chunk_downshift_host_caps_and_default_3(self) -> None:
+        import http.server
+        import threading
+        from aether_dl.downloader import SINGLE_CONNECTION_HOSTS
+
+        self.assertEqual(AppSettings().chunks_per_download, 3)
+        self.assertIn("dailyuploads", SINGLE_CONNECTION_HOSTS)
+        self.assertIn("usersdrive", SINGLE_CONNECTION_HOSTS)
+
+        payload = os.urandom(1_500_000)
+
+        class _StrictSingleConnHandler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range") or ""
+                if rng and not rng.startswith("bytes=0-"):
+                    # Strict free host rejects parallel chunks with HTTP 503
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                if rng.startswith("bytes=0-") and not rng.endswith("-"):
+                    # Single-stream request without upper bound works fine
+                    self.send_response(206)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Content-Range", f"bytes 0-{len(payload)-1}/{len(payload)}")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if rng.startswith("bytes=0-"):
+                    # Chunk 0 of multi-chunk fails 503 too or gets cancelled on downshift
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StrictSingleConnHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db = Database(Path(tmp) / "downshift.db")
+                try:
+                    cfg = AppSettings(download_dir=tmp, chunks_per_download=3, notifications=False, auto_extract=False)
+                    dm = DownloadManager(db, cfg)
+                    try:
+                        # Host cap forces 1 chunk on single-connection free hosts, keeps 6 on Debrid CDN
+                        self.assertEqual(dm._effective_chunks_for_item("https://dailyuploads.net/abc", "https://s1.dailyuploads.net/file.rar", "dailyuploads", 6), 1)
+                        self.assertEqual(dm._effective_chunks_for_item("https://usersdrive.com/xyz", "https://usersdrive.com/d/file.rar", "usersdrive", 6), 1)
+                        self.assertEqual(dm._effective_chunks_for_item("https://dailyuploads.net/abc", "https://1-2.download.real-debrid.com/d/file.rar", "dailyuploads", 6), 6)
+
+                        # Unknown host returning HTTP 503 on chunk >0 dynamically downshifts to 1 stream & completes
+                        item = DownloadItem(
+                            url=f"http://127.0.0.1:{srv.server_port}/strict_file.rar",
+                            filename="strict_file.rar",
+                            package_name="StrictHost",
+                            save_dir=tmp,
+                            total_bytes=len(payload),
+                            supports_range=True,
+                            auto_extract=False,
+                        )
+                        dm.enqueue_items([item])
+                        deadline = time.monotonic() + 8.0
+                        snap_row = {}
+                        while time.monotonic() < deadline:
+                            snap_row = next(d for d in dm.get_snapshot()["downloads"] if d["id"] == item.id)
+                            if snap_row["status"] in ("completed", "failed"):
+                                break
+                            time.sleep(0.05)
+
+                        self.assertEqual(snap_row.get("status"), "completed", f"Unexpected status: {snap_row}")
+                        out_file = Path(tmp) / "strict_file.rar"
+                        self.assertTrue(out_file.exists())
+                        self.assertEqual(out_file.read_bytes(), payload)
+                        self.assertIn("127.0.0.1", dm._single_conn_hosts)
+                    finally:
+                        dm.shutdown()
+                finally:
+                    db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_v120_youtube_bidirectional_codec_container_picker(self) -> None:
+        from aether_dl.link_analyzer import resolve_grabbed_media_selection
+        from aether_dl.models import GrabbedItem
+
+        g = GrabbedItem(
+            url="https://www.youtube.com/watch?v=demo123",
+            filename="Demo Video.mp4",
+            package_name="YouTube",
+            engine="ytdlp",
+            duration=120,
+            media_streams=[
+                {"format_id": "399", "ext": "mp4", "height": 1080, "fps": 60, "vcodec": "av1", "vcodec_label": "AV1", "tbr_kbps": 1800, "filesize": 25_000_000, "estimated": False, "has_audio": False, "direct": 1},
+                {"format_id": "248", "ext": "webm", "height": 1080, "fps": 30, "vcodec": "vp9", "vcodec_label": "VP9", "tbr_kbps": 1500, "filesize": 20_000_000, "estimated": False, "has_audio": False, "direct": 1},
+                {"format_id": "398", "ext": "webm", "height": 1080, "fps": 60, "vcodec": "av1", "vcodec_label": "AV1", "tbr_kbps": 1600, "filesize": 21_000_000, "estimated": False, "has_audio": False, "direct": 1},
+            ],
+            audio_streams=[
+                {"format_id": "140", "ext": "m4a", "acodec": "mp4a", "abr_kbps": 128, "filesize": 2_000_000, "estimated": False},
+                {"format_id": "251", "ext": "webm", "acodec": "opus", "abr_kbps": 160, "filesize": 2_400_000, "estimated": False},
+            ],
+            selected_container="auto",
+            selected_format="1080p",
+            selected_codec="auto",
+        )
+        resolve_grabbed_media_selection(g)
+        auto_opt = next(c for c in g.available_containers if c["id"] == "auto")
+        self.assertTrue(auto_opt["label"].startswith("Auto ("))
+
+        # Picking VP9 when container is Auto switches Container -> WebM automatically while keeping MP4 selectable
+        g.selected_codec = "vp9"
+        resolve_grabbed_media_selection(g, changed_field="codec")
+        self.assertEqual(g.selected_container, "webm")
+        self.assertEqual(g.selected_codec, "vp9")
+        self.assertEqual(Path(g.filename).suffix, ".webm")
+        self.assertIn("mp4", {c["id"] for c in g.available_containers})
+
+        # Switching Container -> MP4 pivots Codec to AV1 (the only codec in MP4)
+        g.selected_container = "mp4"
+        resolve_grabbed_media_selection(g, changed_field="container")
+        self.assertEqual(g.selected_codec, "av1")
+        self.assertEqual(Path(g.filename).suffix, ".mp4")
+
+    def test_v120_torrent_tracker_injection_and_aria2_identity(self) -> None:
+        import sys
+        import types
+        from unittest.mock import MagicMock, patch
+        from aether_dl.torrent_engine import (
+            DEFAULT_PUBLIC_TRACKERS,
+            Aria2RpcManager,
+            create_torrent_backend,
+            inject_trackers_into_torrent,
+            parse_magnet_url,
+            parse_torrent_bytes,
+        )
+
+        # 1. Magnet URI tracker extraction
+        tr_url = "https%3A%2F%2Ftracker.example.org%2Fannounce"
+        mag = parse_magnet_url(f"magnet:?xt=urn:btih:ABCDEF0123456789ABCDEF0123456789ABCDEF01&dn=Demo&tr={tr_url}")
+        self.assertEqual(mag["trackers"], ["https://tracker.example.org/announce"])
+
+        # 2. inject_trackers_into_torrent preserves info_hash & injects trackers cleanly on public vs private torrents
+        def _benc(obj: object) -> bytes:
+            if isinstance(obj, int):
+                return f"i{obj}e".encode("ascii")
+            if isinstance(obj, bytes):
+                return f"{len(obj)}:".encode("ascii") + obj
+            if isinstance(obj, str):
+                b = obj.encode("utf-8")
+                return f"{len(b)}:".encode("ascii") + b
+            if isinstance(obj, list):
+                return b"l" + b"".join(_benc(x) for x in obj) + b"e"
+            if isinstance(obj, dict):
+                items = sorted((k.encode("utf-8") if isinstance(k, str) else k, v) for k, v in obj.items())
+                return b"d" + b"".join(_benc(k) + _benc(v) for k, v in items) + b"e"
+            raise TypeError(type(obj))
+
+        pub_raw = _benc({"info": {"name": "topaz.bin", "piece length": 65536, "pieces": b"\x02" * 20, "length": 1024}})
+        pub_orig_hash = parse_torrent_bytes(pub_raw)["info_hash"]
+        pub_injected = inject_trackers_into_torrent(pub_raw, ["udp://custom.tracker:80/announce"])
+        self.assertEqual(parse_torrent_bytes(pub_injected)["info_hash"], pub_orig_hash)
+        self.assertIn(b"udp://custom.tracker:80/announce", pub_injected)
+        self.assertIn(DEFAULT_PUBLIC_TRACKERS[0].encode("utf-8"), pub_injected)
+
+        priv_raw = _benc({"info": {"name": "priv.bin", "piece length": 65536, "pieces": b"\x03" * 20, "length": 1024, "private": 1}})
+        priv_injected = inject_trackers_into_torrent(priv_raw, ["https://priv.tracker/ann"])
+        self.assertIn(b"https://priv.tracker/ann", priv_injected)
+        self.assertNotIn(DEFAULT_PUBLIC_TRACKERS[0].encode("utf-8"), priv_injected)
+
+        # 3. aria2c must NOT spoof qBittorrent peer-id
+        rpc = Aria2RpcManager()
+        cmd_args: list[str] = []
+
+        class _Proc:
+            def poll(self):
+                return None
+
+        with (
+            patch("shutil.which", return_value="/usr/bin/aria2c"),
+            patch("subprocess.Popen", side_effect=lambda c, **_: (cmd_args.extend(c), _Proc())[1]),
+            patch.object(rpc, "_call", return_value={"version": "1.37.0"}),
+        ):
+            rpc.ensure_running()
+            rpc._proc = None
+        self.assertFalse(any("--peer-id-prefix" in a or "--peer-agent" in a for a in cmd_args))
+
+        # 4. LibtorrentSessionManager works when libtorrent module is present
+        fake_lt = types.ModuleType("libtorrent")
+        fake_handle = MagicMock()
+        fake_handle.is_valid.return_value = True
+        fake_handle.has_metadata.return_value = True
+        fake_handle.status.return_value = MagicMock(
+            error="",
+            errc=MagicMock(value=MagicMock(return_value=0)),
+            total_wanted=2048,
+            total_wanted_done=1024,
+            total_payload_upload=128,
+            download_rate=4096,
+            upload_rate=512,
+            num_peers=8,
+            num_seeds=3,
+            paused=False,
+            is_finished=False,
+            name="Topaz Gigapixel Pro 1.5.1",
+        )
+        fake_ses = MagicMock()
+        fake_ses.add_torrent.return_value = fake_handle
+        fake_lt.session = MagicMock(return_value=fake_ses)  # type: ignore[attr-defined]
+        fake_lt.parse_magnet_uri = MagicMock(return_value=MagicMock(trackers=[]))  # type: ignore[attr-defined]
+        with patch.dict(sys.modules, {"libtorrent": fake_lt}):
+            backend = create_torrent_backend()
+            backend.ensure_running()
+            gid = backend.add_magnet("magnet:?xt=urn:btih:1234", "/tmp")
+            st = backend.tell_status(gid)
+            self.assertEqual(st["status"], "active")
+            self.assertEqual(st["totalLength"], "2048")
+            self.assertEqual(st["numSeeders"], "3")
+            backend.pause(gid)
+            fake_handle.pause.assert_called_once()
+            backend.shutdown()
+
+    def test_v120_viking_mirrors_shortener_unwrap_and_ad_url_guard(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from aether_dl.host_resolvers import is_file_host
+        from aether_dl.link_analyzer import analyze_url, is_ad_shortener_host, unwrap_redirect_chain
+        from aether_dl.web_capture import is_known_ad_url, should_use_hidden_first
+
+        # 1. VikingFile mirror recognition
+        self.assertTrue(is_file_host("https://vik1ngf1le.online/J4SG3NSvoy"))
+        self.assertTrue(is_ad_shortener_host("https://ouo.io/abc123"))
+
+        # 2. Tier-1 static unwrap (302 bit.ly -> base64 ?url=...) and Tier-2 ad gate detection
+        r_302 = MagicMock()
+        r_302.status_code = 302
+        r_302.headers = {"location": "https://redirect.example/go?url=aHR0cHM6Ly9tZWRpYWZpcmUuY29tL2ZpbGUveHl6L3BhY2suemlwL2ZpbGU"}
+        r_302.text = ""
+        with patch("httpx.Client") as c_cls:
+            c_cls.return_value.__enter__.return_value.get.return_value = r_302
+            final_u, needs_ui = unwrap_redirect_chain("https://bit.ly/3test")
+            self.assertEqual(final_u, "https://mediafire.com/file/xyz/pack.zip/file")
+            self.assertFalse(needs_ui)
+
+        r_ouo = MagicMock()
+        r_ouo.status_code = 200
+        r_ouo.headers = {"content-type": "text/html"}
+        r_ouo.text = "<html><body>Click I am human</body></html>"
+        with patch("httpx.Client") as c_cls:
+            c_cls.return_value.__enter__.return_value.get.return_value = r_ouo
+            final_ad, needs_ad = unwrap_redirect_chain("https://ouo.io/abc123")
+            self.assertEqual(final_ad, "https://ouo.io/abc123")
+            self.assertTrue(needs_ad)
+
+        # 3. analyze_url rejects unrecognized HTML webpage at Step 7 instead of staging ready item
+        with (
+            patch("aether_dl.link_analyzer.probe_http", return_value={
+                "resolved_url": "https://unknown-mirror.example/file/abc",
+                "filename": "abc",
+                "content_length": 650000,
+                "supports_range": False,
+                "content_type": "text/html; charset=utf-8",
+                "is_html": True,
+                "is_attachment": False,
+                "status_code": 200,
+            }),
+            patch("aether_dl.link_analyzer._analyze_with_ytdlp", return_value=[]),
+            patch("aether_dl.link_analyzer._scrape_download_links", return_value=[]),
+        ):
+            items = analyze_url("https://unknown-mirror.example/file/abc")
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].status, "error")
+            self.assertTrue(items[0].can_open_browser)
+
+        # 4. Ad URL filter vs real CDN, and Cloudflare opens visibly (never hidden_first)
+        self.assertTrue(is_known_ad_url("https://go-ef07.ucaydv87.shop/?1a94b06=ff10d0fc"))
+        self.assertFalse(is_known_ad_url("https://cdn-eu1.b-cdn.net/files/archive.rar"))
+        self.assertFalse(should_use_hidden_first("https://buzzheavier.com/o8o4gv15b8qd", "Blocked by Cloudflare anti-bot challenge"))
+        self.assertFalse(should_use_hidden_first("https://ouo.io/abc123", ""))
+        self.assertTrue(should_use_hidden_first("https://plain-js-host.example/dl/file", "Could not locate download link"))
 
 
 if __name__ == "__main__":

@@ -1089,6 +1089,15 @@ html[data-downloading="true"] .aurora-orb {
   background: rgba(56, 189, 248, 0.16);
 }
 
+.portal-opt:disabled,
+.portal-opt.disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+  filter: grayscale(1);
+}
+.portal-opt:disabled:hover { background: transparent; }
+.opt-note { font-size: 10.5px; font-weight: 600; color: var(--text-muted); }
+
 .portal-opt.selected {
   color: var(--accent-cyan);
   font-weight: 680;

@@ -462,6 +462,17 @@ def _apply_size_estimates(item: GrabbedItem, info: dict[str, Any], default_quali
     if not sizes:
         return
     item.size_by_format = sizes
+    heights = [int(f["height"]) for f in (info.get("formats") or []) if f.get("height") and f.get("vcodec") not in (None, "none")]
+    if heights:
+        max_h = max(heights)
+        # Small tolerance: ultra-wide / cropped uploads report e.g. 1072 for "1080p"
+        floors = {"2160p": 2000, "1080p": 1000, "720p": 680}
+        item.formats = [
+            {**f, "available": max_h >= floors.get(f["id"], 0)} for f in item.formats
+        ]
+        if not next((f for f in item.formats if f["id"] == default_quality), {"available": True})["available"]:
+            default_quality = "best"
+            item.selected_format = "best"
     item.size_estimated = estimated or not (info.get("filesize") or info.get("filesize_approx"))
     item.size_bytes = sizes.get(default_quality, item.size_bytes)
 

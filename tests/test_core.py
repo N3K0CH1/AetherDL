@@ -202,7 +202,15 @@ class AetherCoreTests(unittest.TestCase):
         self.assertEqual(sizes["audio_mp3"], 4_000_000)
         self.assertGreater(sizes["2160p"], sizes["1080p"])
 
+        from aether_dl.link_analyzer import MEDIA_QUALITY_FORMATS, _apply_size_estimates
         from aether_dl.models import GrabbedItem
+
+        low = {"duration": 60, "formats": [{"vcodec": "vp9", "acodec": "none", "height": 360, "filesize": 5_000_000}]}
+        lg = GrabbedItem(url="u", filename="a.mp4", engine="ytdlp", formats=list(MEDIA_QUALITY_FORMATS), selected_format="1080p")
+        _apply_size_estimates(lg, low, "1080p")
+        avail = {f["id"]: f["available"] for f in lg.formats}
+        self.assertEqual(avail, {"best": True, "2160p": False, "1080p": False, "720p": False, "audio_mp3": True, "audio_flac": True})
+        self.assertEqual(lg.selected_format, "best")
 
         class _W:
             def eval_js(self, _j): return False

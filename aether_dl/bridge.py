@@ -510,6 +510,9 @@ class Bridge:
         return len(urls)
 
     def _apply_grabbed_format(self, g: GrabbedItem, fmt: str) -> None:
+        unavailable = {f["id"] for f in g.formats if f.get("available") is False}
+        if fmt in unavailable:
+            fmt = "best"
         g.selected_format = fmt
         if g.size_by_format.get(fmt):
             g.size_bytes = g.size_by_format[fmt]

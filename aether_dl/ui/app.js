@@ -233,9 +233,9 @@
       portal.innerHTML = Array.from(selectEl.options)
         .filter((o) => o.value !== "" || selectEl.selectedIndex === 0)
         .map((o) => `
-          <button type="button" class="portal-opt ${o.value === selectEl.value ? "selected" : ""}" data-val="${esc(o.value)}">
+          <button type="button" class="portal-opt ${o.value === selectEl.value ? "selected" : ""} ${o.disabled ? "disabled" : ""}" data-val="${esc(o.value)}" ${o.disabled ? 'disabled title="Not available for this video"' : ""}>
             <span>${esc(o.textContent)}</span>
-            ${o.value === selectEl.value ? "<span>✓</span>" : ""}
+            ${o.value === selectEl.value ? "<span>✓</span>" : o.disabled ? '<span class="opt-note">Unavailable</span>' : ""}
           </button>`)
         .join("");
 
@@ -646,7 +646,7 @@
     const thumbHtml = g.thumbnail ? `<img src="${esc(g.thumbnail)}" alt="" />` : categoryIcon(g.category);
     const formatSelect = g.formats && g.formats.length > 1
       ? `<select class="glass-select" data-custom-select="true" data-grab-fmt="${esc(g.id)}">
-          ${g.formats.map((f) => `<option value="${esc(f.id)}" ${f.id === g.selected_format ? "selected" : ""}>${esc(f.label)}</option>`).join("")}
+          ${g.formats.map((f) => `<option value="${esc(f.id)}" ${f.id === g.selected_format ? "selected" : ""} ${f.available === false ? "disabled" : ""}>${esc(f.label)}</option>`).join("")}
          </select>`
       : `<span class="chip">${esc(g.engine === "ytdlp" ? "Media" : g.engine.toUpperCase())}</span>`;
 

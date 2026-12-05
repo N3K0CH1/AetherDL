@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.0.0", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.1.0", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -137,6 +137,13 @@
   function formatDate(ts) {
     if (!ts) return "";
     return new Date(ts * 1000).toLocaleString();
+  }
+
+  function renderThumb(item) {
+    if (item && item.thumbnail) {
+      return `<img src="${esc(item.thumbnail)}" referrerpolicy="no-referrer" alt="" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='grid'" /><span class="thumb-fallback" style="display:none">${categoryIcon(item.category)}</span>`;
+    }
+    return categoryIcon(item ? item.category : "other");
   }
 
   function categoryIcon(cat) {
@@ -506,9 +513,7 @@
     const sizeStr = d.total_bytes > 0
       ? `${formatBytes(d.downloaded_bytes)} / ${formatBytes(d.total_bytes)}`
       : formatBytes(d.downloaded_bytes);
-    const thumbHtml = d.thumbnail
-      ? `<img src="${esc(d.thumbnail)}" alt="" />`
-      : categoryIcon(d.category);
+    const thumbHtml = renderThumb(d);
 
     const chunkStrip = d.chunks && d.chunks.length > 1 && d.status !== "completed"
       ? `<div class="chunk-strip" style="grid-template-columns: repeat(${d.chunks.length}, 1fr)">
@@ -698,7 +703,7 @@
         </div>`;
     }
 
-    const thumbHtml = g.thumbnail ? `<img src="${esc(g.thumbnail)}" alt="" />` : categoryIcon(g.category);
+    const thumbHtml = renderThumb(g);
     const isAudioMode = g.selected_format && g.selected_format.startsWith("audio_");
 
     const containerSelect = (!isAudioMode && g.available_containers && g.available_containers.length > 0)
@@ -845,7 +850,7 @@
 
     container.innerHTML = completed.map((d) => `
       <div class="grab-card glass-card" data-category="${esc(d.category)}">
-        <div class="cat-thumb">${d.thumbnail ? `<img src="${esc(d.thumbnail)}" alt="" />` : categoryIcon(d.category)}</div>
+        <div class="cat-thumb">${renderThumb(d)}</div>
         <div class="grab-fields">
           <div class="dl-filename">${esc(d.filename)}</div>
           <div class="dl-meta-row">

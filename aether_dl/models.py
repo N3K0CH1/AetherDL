@@ -212,7 +212,7 @@ class AppSettings:
     chunks_per_download: int = 8
     speed_limit_kbps: int = 0  # 0 = unlimited
     theme: str = "dark"  # dark | light
-    glow_intensity: str = "vivid"  # subtle | vivid | ultra
+    glow_intensity: str = "vivid"  # none | subtle | vivid | ultra
     card_density: str = "comfortable"  # comfortable | compact
     clipboard_monitor: bool = True
     auto_extract: bool = True
@@ -239,7 +239,7 @@ class AppSettings:
             theme=data.get("theme") if data.get("theme") in ("dark", "light") else defaults.theme,
             glow_intensity=(
                 data.get("glow_intensity")
-                if data.get("glow_intensity") in ("subtle", "vivid", "ultra")
+                if data.get("glow_intensity") in ("none", "subtle", "vivid", "ultra")
                 else defaults.glow_intensity
             ),
             card_density=(

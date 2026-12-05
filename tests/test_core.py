@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.0.0")
+        self.assertEqual(APP_VERSION, "1.1.0")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -354,13 +354,84 @@ class AetherCoreTests(unittest.TestCase):
     def test_file_host_html_and_api_parsers(self) -> None:
         from aether_dl.host_resolvers import (
             is_file_host,
+            parse_1fichier_html,
+            parse_archive_org_metadata,
+            parse_filebin_response,
+            parse_fuckingfast_html,
             parse_gdrive_confirm_html,
             parse_gofile_response,
+            parse_krakenfiles_html,
             parse_mediafire_html,
+            resolve_file_host,
         )
+        from aether_dl.link_analyzer import _pick_thumbnail
 
         self.assertTrue(is_file_host("https://www.mediafire.com/file/xyz/archive.zip/file"))
         self.assertTrue(is_file_host("https://gofile.io/d/AbCdEf"))
+        self.assertTrue(is_file_host("https://archive.org/details/sample-iso"))
+        self.assertTrue(is_file_host("https://krakenfiles.com/view/abc123/file.html"))
+        self.assertTrue(is_file_host("https://fuckingfast.co/xyz123"))
+
+        # Thumbnail picker prefers fast JPEG/PNG over WEBP and synthesizes YouTube fallback
+        self.assertEqual(
+            _pick_thumbnail({
+                "thumbnail": "https://i.ytimg.com/vi_webp/abc/maxresdefault.webp",
+                "thumbnails": [
+                    {"url": "https://i.ytimg.com/vi/abc/hqdefault.jpg", "width": 480},
+                    {"url": "https://i.ytimg.com/vi_webp/abc/maxresdefault.webp", "width": 1280},
+                ],
+            }),
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+        )
+        self.assertEqual(
+            _pick_thumbnail({"id": "dQw4w9WgXcQ", "ie_key": "Youtube"}),
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+        )
+
+        # Archive.org metadata parser
+        ao_items = parse_archive_org_metadata(
+            "my-item",
+            {
+                "metadata": {"title": "My Archive"},
+                "files": [
+                    {"name": "my-item_meta.xml", "format": "Metadata", "size": "500"},
+                    {"name": "firmware.bin", "format": "Binary", "size": "1048576"},
+                ],
+            },
+            "https://archive.org/details/my-item",
+        )
+        self.assertEqual(len(ao_items), 1)
+        self.assertEqual(ao_items[0].filename, "firmware.bin")
+        self.assertEqual(ao_items[0].size_bytes, 1048576)
+
+        # Krakenfiles form parser
+        act, tok, kname = parse_krakenfiles_html(
+            '<title>pack.7z</title><form id="dl-form" action="/download/k123"><input name="token" value="tok99"/></form>',
+            "https://krakenfiles.com/view/k123/file.html",
+        )
+        self.assertEqual(act, "https://krakenfiles.com/download/k123")
+        self.assertEqual(tok, "tok99")
+        self.assertEqual(kname, "pack.7z")
+
+        # FuckingFast JS extractor
+        self.assertEqual(
+            parse_fuckingfast_html('<script>window.open("https://fuckingfast.co/dl/tok123")</script>'),
+            "https://fuckingfast.co/dl/tok123",
+        )
+
+        # 1Fichier cooldown & direct button parser
+        d_1f, err_1f = parse_1fichier_html('<a class="ok btn-general" href="https://a.1fichier.com/c123">Download</a>', "https://1fichier.com/?x")
+        self.assertEqual(d_1f, "https://a.1fichier.com/c123")
+        self.assertIsNone(err_1f)
+
+        # Filebin JSON parser
+        fb_items = parse_filebin_response({"files": [{"filename": "notes.pdf", "bytes": 4200, "content-type": "application/pdf"}]}, "bin99")
+        self.assertEqual(fb_items[0].resolved_url, "https://filebin.net/bin99/notes.pdf")
+
+        # MEGA honest client-side encryption error
+        mega_res = resolve_file_host("https://mega.nz/file/abc#key")
+        self.assertIsNotNone(mega_res)
+        self.assertEqual(mega_res[0].status, "error")
 
         scrambled = base64.b64encode(b"https://download123.mediafire.com/tok/archive.7z").decode("ascii")
         mf_html_scrambled = f'<a id="downloadButton" data-scrambled-url="{scrambled}" href="#">Download</a>'
@@ -458,6 +529,7 @@ class AetherCoreTests(unittest.TestCase):
             settings = AppSettings(
                 download_dir=tmp,
                 theme="light",
+                glow_intensity="none",
                 chunks_per_download=6,
                 auto_start_direct=True,
             )
@@ -476,6 +548,7 @@ class AetherCoreTests(unittest.TestCase):
             db2 = Database(db_path)
             loaded_settings = db2.load_settings()
             self.assertEqual(loaded_settings.theme, "light")
+            self.assertEqual(loaded_settings.glow_intensity, "none")
             self.assertEqual(loaded_settings.chunks_per_download, 6)
             self.assertTrue(loaded_settings.auto_start_direct)
             items = db2.get_all_downloads()
@@ -599,7 +672,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.0.0")
+                self.assertEqual(init_data["app"]["version"], "1.1.0")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 

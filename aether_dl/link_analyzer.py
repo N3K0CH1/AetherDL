@@ -769,6 +769,38 @@ def _apply_size_estimates(item: GrabbedItem, info: dict[str, Any], default_quali
     item.size_bytes = sizes.get(default_quality, item.size_bytes)
 
 
+def _pick_thumbnail(info: dict[str, Any]) -> str:
+    """Choose a widely compatible, fast-loading thumbnail URL (.jpg/.png preferred over .webp)."""
+    thumbs = [t for t in (info.get("thumbnails") or []) if isinstance(t, dict) and t.get("url")]
+
+    def score_thumb(t: dict[str, Any]) -> tuple[int, int, int]:
+        u = str(t.get("url") or "").lower()
+        is_raster = 1 if (".jpg" in u or ".jpeg" in u or ".png" in u) and ".webp" not in u else 0
+        w = int(t.get("width") or 0)
+        ideal_range = 1 if 320 <= w <= 1280 else 0
+        # Closer to 640px width is quick & crisp inside a 42x42px card thumbnail
+        return (is_raster, ideal_range, w if w <= 1280 else 1280 - (w // 100))
+
+    if thumbs:
+        best = max(thumbs, key=score_thumb)
+        u = str(best.get("url") or "")
+        if u:
+            return u
+
+    raw_thumb = str(info.get("thumbnail") or "")
+    if raw_thumb:
+        if "i.ytimg.com/vi_webp/" in raw_thumb and raw_thumb.endswith(".webp"):
+            vid_id = raw_thumb.split("/vi_webp/", 1)[1].split("/", 1)[0]
+            return f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
+        return raw_thumb
+
+    vid = str(info.get("id") or "")
+    ie = str(info.get("ie_key") or info.get("extractor_key") or "").lower()
+    if vid and "youtube" in ie and re.match(r"^[a-zA-Z0-9_-]{11}$", vid):
+        return f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+    return ""
+
+
 def _ydl_extract(url: str, cookie_opts: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
     logger = _SilentYdlLogger()
     ydl_opts: dict[str, Any] = {
@@ -849,9 +881,7 @@ def _analyze_with_ytdlp(
             ext = "mp3" if default_quality == "audio_mp3" else ("flac" if default_quality == "audio_flac" else (entry.get("ext") or "mp4"))
             fname = title if title.lower().endswith(f".{ext}") else f"{title}.{ext}"
             category = "audio" if default_quality.startswith("audio_") else "video"
-            thumb = entry.get("thumbnail") or ""
-            if not thumb and entry.get("thumbnails"):
-                thumb = entry["thumbnails"][-1].get("url", "")
+            thumb = _pick_thumbnail(entry)
             g_item = GrabbedItem(
                 url=entry_url,
                 resolved_url=entry_url,
@@ -884,9 +914,7 @@ def _analyze_with_ytdlp(
     fname = title if title.lower().endswith(f".{ext}") else f"{title}.{ext}"
     size_bytes = 0 if is_live else int(info.get("filesize") or info.get("filesize_approx") or 0)
     category = "audio" if (default_quality.startswith("audio_") or info.get("vcodec") == "none") else "video"
-    thumb = info.get("thumbnail") or ""
-    if not thumb and info.get("thumbnails"):
-        thumb = info["thumbnails"][-1].get("url", "")
+    thumb = _pick_thumbnail(info)
     uploader = str(info.get("uploader") or info.get("channel") or urlparse(url).netloc)
     single = GrabbedItem(
         url=url,
@@ -942,6 +970,8 @@ def _scrape_download_links(url: str) -> list[GrabbedItem]:
 
     for tag, attr in (
         ("a", "href"),
+        ("a", "data-download-url"),
+        ("button", "data-download-url"),
         ("video", "src"),
         ("audio", "src"),
         ("source", "src"),
@@ -956,9 +986,20 @@ def _scrape_download_links(url: str) -> list[GrabbedItem]:
             abs_url = normalize_share_url(urljoin(base_url, raw_ref))
             if abs_url in seen:
                 continue
-            if is_direct_extension(abs_url):
+            has_dl_attr = tag == "a" and el.has_attr("download")
+            if is_direct_extension(abs_url) or has_dl_attr or attr == "data-download-url":
                 seen.add(abs_url)
                 found_urls.append(abs_url)
+
+    # Check <meta http-equiv="refresh" content="0;url=..."> direct binary redirects
+    for meta in soup.find_all("meta", attrs={"http-equiv": re.compile(r"^refresh$", re.I)}):
+        content = str(meta.get("content") or "")
+        m = re.search(r"url\s*=\s*['\"]?([^'\";\s]+)", content, re.I)
+        if m:
+            abs_u = normalize_share_url(urljoin(base_url, m.group(1)))
+            if abs_u not in seen and is_direct_extension(abs_u):
+                seen.add(abs_u)
+                found_urls.append(abs_u)
 
     items: list[GrabbedItem] = []
     for link in found_urls[:100]:
@@ -1102,7 +1143,7 @@ def get_engine_status() -> list[dict[str, Any]]:
         {
             "name": "Multi-Chunk HTTP/HTTPS + Host Resolvers",
             "available": True,
-            "version": f"httpx {httpx.__version__} (16 chunks + MediaFire/GDrive/GoFile/Pixeldrain/GitHub)",
+            "version": f"httpx {httpx.__version__} (16 chunks + 15+ file hosts: MediaFire, GDrive, GoFile, Pixeldrain, Archive.org, Krakenfiles, GitHub)",
             "role": "Segmented downloads, Range resume, FTP/FTPS, Base64 & file hosting sites",
         }
     ]

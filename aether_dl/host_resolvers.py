@@ -1,4 +1,4 @@
-"""Dedicated file-hosting resolvers for MediaFire, Google Drive, GoFile, Pixeldrain, SourceForge, GitHub Releases, Dropbox, HuggingFace, Buzzheavier, and OneDrive."""
+"""Dedicated file-hosting resolvers for MediaFire, Google Drive, GoFile, Pixeldrain, Archive.org, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin/Catbox/0x0.st, GitHub/GitLab/Codeberg, SourceForge, Buzzheavier, Bunkr/CyberDrop, Dropbox, HuggingFace, OneDrive, and honest Mega.nz detection."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import base64
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -29,13 +29,36 @@ FILE_HOST_DOMAINS = (
     "drive.usercontent.google.com",
     "gofile.io",
     "pixeldrain.com",
+    "archive.org",
+    "krakenfiles.com",
+    "workupload.com",
+    "fuckingfast.co",
+    "1fichier.com",
+    "filebin.net",
+    "catbox.moe",
+    "litterbox.catbox.moe",
+    "0x0.st",
+    "transfer.sh",
     "sourceforge.net",
     "dropbox.com",
     "github.com",
+    "gitlab.com",
+    "codeberg.org",
     "huggingface.co",
     "buzzheavier.com",
+    "bunkr.si",
+    "bunkr.sk",
+    "bunkr.cr",
+    "bunkr.la",
+    "bunkr.ph",
+    "bunkr.black",
+    "bunkr.red",
+    "cyberdrop.me",
+    "cyberdrop.cr",
     "onedrive.live.com",
     "1drv.ms",
+    "mega.nz",
+    "mega.co.nz",
 )
 
 
@@ -569,11 +592,381 @@ def _resolve_generic_direct(url: str, pkg_label: str) -> list[GrabbedItem]:
     return []
 
 
+# ---------------- Archive.org ----------------
+
+def parse_archive_org_metadata(identifier: str, data: dict[str, Any], page_url: str) -> list[GrabbedItem]:
+    """Extract downloadable files from an archive.org /metadata/{id} JSON payload."""
+    files = data.get("files") or []
+    meta = data.get("metadata") or {}
+    pkg = sanitize_filename(str(meta.get("title") or identifier), identifier)
+    skip_formats = {"Metadata", "Item Tile", "Archive BitTorrent", "MARC Binary", "MARC Source", "JSON"}
+    items: list[GrabbedItem] = []
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        name = str(f.get("name") or "")
+        fmt = str(f.get("format") or "")
+        if not name or name.endswith(("_meta.xml", "_files.xml", "_meta.sqlite", "_archive.torrent")) or fmt in skip_formats:
+            continue
+        if f.get("private") in (True, "true", "1"):
+            continue
+        dl_url = f"https://archive.org/download/{identifier}/{quote(name, safe='/')}"
+        fname = sanitize_filename(Path(name).name)
+        size = int(f.get("size") or 0) if str(f.get("size") or "").isdigit() else 0
+        items.append(
+            _make_direct_item(
+                url=dl_url,
+                resolved_url=dl_url,
+                filename=fname,
+                package_name=pkg,
+                size_bytes=size,
+                supports_range=True,
+            )
+        )
+        if len(items) >= 80:
+            break
+    return items
+
+
+def _resolve_archive_org(url: str) -> list[GrabbedItem]:
+    parsed = urlparse(url)
+    m = re.match(r"^/details/([^/?#]+)", parsed.path)
+    if not m:
+        return []
+    identifier = m.group(1)
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+            r = client.get(f"https://archive.org/metadata/{identifier}")
+            if r.status_code == 200:
+                items = parse_archive_org_metadata(identifier, r.json(), url)
+                if items:
+                    return items
+    except Exception as exc:
+        return [_make_error_item(url, "Archive.org", f"Archive.org metadata error: {exc}")]
+    return []
+
+
+# ---------------- Krakenfiles ----------------
+
+def parse_krakenfiles_html(html_text: str, page_url: str) -> tuple[str | None, str | None, str]:
+    """Parse Krakenfiles download form (action_url, token, filename)."""
+    soup = BeautifulSoup(html_text, "lxml")
+    form = soup.find("form", {"id": "dl-form"})
+    if not form:
+        return None, None, ""
+    action = str(form.get("action") or "").strip()
+    token_el = form.find("input", {"name": "token"})
+    token = str(token_el.get("value") or "").strip() if token_el else ""
+    h5 = soup.select_one("h5.coin-name, .file-name, title")
+    fname = sanitize_filename(h5.get_text(strip=True) if h5 else "") if h5 else ""
+    if action:
+        action = urljoin(page_url, action)
+    return (action or None), (token or None), fname
+
+
+def _resolve_krakenfiles(url: str) -> list[GrabbedItem]:
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+            resp = client.get(url)
+            gate = detect_captcha_or_challenge(resp.text, resp.status_code)
+            if gate:
+                return [_make_error_item(url, "Krakenfiles", gate)]
+            action, token, fname = parse_krakenfiles_html(resp.text, str(resp.url))
+            if not action or not token:
+                return [_make_error_item(url, "Krakenfiles", "Could not find Krakenfiles download token")]
+            post_r = client.post(
+                action,
+                data={"token": token},
+                headers={"User-Agent": USER_AGENT, "Referer": str(resp.url), "X-Requested-With": "XMLHttpRequest"},
+            )
+            data = post_r.json()
+            direct = str(data.get("url") or "").strip()
+            if not direct:
+                return [_make_error_item(url, "Krakenfiles", f"Krakenfiles returned: {data.get('status', 'no url')}")]
+            extra = {"Referer": str(resp.url)}
+            try:
+                info = probe_http(direct, extra_headers=extra)
+                return [
+                    _make_direct_item(
+                        url=url,
+                        resolved_url=info["resolved_url"],
+                        filename=info["filename"] or fname or "krakenfiles_download",
+                        package_name="Krakenfiles",
+                        size_bytes=int(info["content_length"] or 0),
+                        supports_range=bool(info["supports_range"]),
+                        content_type=info["content_type"],
+                        extra_headers=extra,
+                    )
+                ]
+            except Exception:
+                return [
+                    _make_direct_item(
+                        url=url,
+                        resolved_url=direct,
+                        filename=fname or filename_from_url(direct),
+                        package_name="Krakenfiles",
+                        extra_headers=extra,
+                    )
+                ]
+    except Exception as exc:
+        return [_make_error_item(url, "Krakenfiles", f"Krakenfiles error: {exc}")]
+
+
+# ---------------- Workupload ----------------
+
+def _resolve_workupload(url: str) -> list[GrabbedItem]:
+    m = re.match(r"^/(?:file|start)/([a-zA-Z0-9]+)", urlparse(url).path)
+    if not m:
+        return []
+    fid = m.group(1)
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+            start_r = client.get(f"https://workupload.com/start/{fid}")
+            gate = detect_captcha_or_challenge(start_r.text, start_r.status_code)
+            if gate:
+                return [_make_error_item(url, "Workupload", gate)]
+            api_r = client.get(
+                f"https://workupload.com/api/file/getDownloadServer/{fid}",
+                headers={"Referer": str(start_r.url), "X-Requested-With": "XMLHttpRequest"},
+            )
+            payload = api_r.json()
+            direct = str(((payload.get("data") or {}).get("url")) or "").strip()
+            if not direct:
+                return [_make_error_item(url, "Workupload", "Workupload did not return a download server URL")]
+            cookie_str = "; ".join(f"{k}={v}" for k, v in client.cookies.items())
+            extra = {"Referer": str(start_r.url)}
+            if cookie_str:
+                extra["Cookie"] = cookie_str
+            info = probe_http(direct, extra_headers=extra)
+            return [
+                _make_direct_item(
+                    url=url,
+                    resolved_url=info["resolved_url"],
+                    filename=info["filename"],
+                    package_name="Workupload",
+                    size_bytes=int(info["content_length"] or 0),
+                    supports_range=bool(info["supports_range"]),
+                    content_type=info["content_type"],
+                    extra_headers=extra,
+                )
+            ]
+    except Exception as exc:
+        return [_make_error_item(url, "Workupload", f"Workupload error: {exc}")]
+
+
+# ---------------- FuckingFast ----------------
+
+def parse_fuckingfast_html(html_text: str) -> str | None:
+    """Extract the direct download URL embedded in FuckingFast's page JS."""
+    m = re.search(r"""window\.open\(\s*["'](https?://fuckingfast\.co/dl/[^"']+)["']""", html_text)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"""["'](https?://fuckingfast\.co/dl/[^"'\s<>]+)["']""", html_text)
+    return m2.group(1) if m2 else None
+
+
+def _resolve_fuckingfast(url: str) -> list[GrabbedItem]:
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+            r = client.get(url)
+            gate = detect_captcha_or_challenge(r.text, r.status_code)
+            if gate:
+                return [_make_error_item(url, "FuckingFast", gate)]
+            direct = parse_fuckingfast_html(r.text)
+            if not direct:
+                return [_make_error_item(url, "FuckingFast", "Could not locate FuckingFast direct link on page")]
+            extra = {"Referer": str(r.url)}
+            info = probe_http(direct, extra_headers=extra)
+            return [
+                _make_direct_item(
+                    url=url,
+                    resolved_url=info["resolved_url"],
+                    filename=info["filename"],
+                    package_name="FuckingFast",
+                    size_bytes=int(info["content_length"] or 0),
+                    supports_range=bool(info["supports_range"]),
+                    content_type=info["content_type"],
+                    extra_headers=extra,
+                )
+            ]
+    except Exception as exc:
+        return [_make_error_item(url, "FuckingFast", f"FuckingFast error: {exc}")]
+
+
+# ---------------- 1Fichier ----------------
+
+def parse_1fichier_html(html_text: str, page_url: str) -> tuple[str | None, str | None]:
+    """Parse 1Fichier page; returns (direct_url, error_message)."""
+    gate = detect_captcha_or_challenge(html_text)
+    if gate:
+        return None, gate
+    soup = BeautifulSoup(html_text, "lxml")
+    ok_btn = soup.select_one("a.ok.btn-general, a[href*='1fichier.com/c']")
+    if ok_btn and ok_btn.get("href"):
+        return str(ok_btn["href"]).strip(), None
+    if "you must wait" in html_text.lower() or "please wait" in html_text.lower():
+        return None, "1Fichier free download cooldown timer is active — retry later or wait in your browser."
+    adz = soup.find("input", {"name": "adz"})
+    if adz:
+        return None, "1Fichier requires clicking through its browser download page."
+    return None, "Could not locate direct 1Fichier download link."
+
+
+def _resolve_1fichier(url: str) -> list[GrabbedItem]:
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+            r = client.get(url)
+            ctype = (r.headers.get("content-type") or "").lower()
+            if "html" not in ctype and r.status_code < 400:
+                info = extract_probe_info(r)
+                return [
+                    _make_direct_item(
+                        url=url,
+                        resolved_url=info["resolved_url"],
+                        filename=info["filename"],
+                        package_name="1Fichier",
+                        size_bytes=int(info["content_length"] or 0),
+                        supports_range=bool(info["supports_range"]),
+                        content_type=info["content_type"],
+                    )
+                ]
+            direct, err = parse_1fichier_html(r.text, str(r.url))
+            if err or not direct:
+                return [_make_error_item(url, "1Fichier", err or "1Fichier extraction failed")]
+            info = probe_http(direct, extra_headers={"Referer": str(r.url)})
+            return [
+                _make_direct_item(
+                    url=url,
+                    resolved_url=info["resolved_url"],
+                    filename=info["filename"],
+                    package_name="1Fichier",
+                    size_bytes=int(info["content_length"] or 0),
+                    supports_range=bool(info["supports_range"]),
+                    content_type=info["content_type"],
+                    extra_headers={"Referer": str(r.url)},
+                )
+            ]
+    except Exception as exc:
+        return [_make_error_item(url, "1Fichier", f"1Fichier error: {exc}")]
+
+
+# ---------------- Filebin, GitLab, Codeberg, Bunkr/CyberDrop, Mega ----------------
+
+def parse_filebin_response(data: dict[str, Any], bin_id: str) -> list[GrabbedItem]:
+    """Parse a Filebin JSON bin payload into direct GrabbedItems."""
+    files = data.get("files") or []
+    items: list[GrabbedItem] = []
+    for f in files:
+        fname = sanitize_filename(str(f.get("filename") or "file"))
+        dl_url = f"https://filebin.net/{bin_id}/{quote(fname)}"
+        items.append(
+            _make_direct_item(
+                url=dl_url,
+                resolved_url=dl_url,
+                filename=fname,
+                package_name=f"Filebin ({bin_id})",
+                size_bytes=int(f.get("bytes") or 0),
+                supports_range=True,
+                content_type=str(f.get("content-type") or ""),
+            )
+        )
+    return items
+
+
+def _resolve_filebin(url: str) -> list[GrabbedItem]:
+    parts = [p for p in urlparse(url).path.split("/") if p]
+    if not parts:
+        return []
+    if len(parts) >= 2:
+        return _resolve_generic_direct(url, "Filebin")
+    bin_id = parts[0]
+    try:
+        with httpx.Client(follow_redirects=True, timeout=12.0, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}) as client:
+            r = client.get(f"https://filebin.net/{bin_id}")
+            if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
+                items = parse_filebin_response(r.json(), bin_id)
+                if items:
+                    return items
+    except Exception:
+        pass
+    return []
+
+
+def _resolve_gitlab_codeberg(url: str, host_label: str) -> list[GrabbedItem]:
+    parsed = urlparse(url)
+    if "/-/blob/" in parsed.path:
+        direct = url.replace("/-/blob/", "/-/raw/", 1)
+        return _resolve_generic_direct(direct, host_label) or [
+            _make_direct_item(url=url, resolved_url=direct, filename=filename_from_url(direct), package_name=host_label)
+        ]
+    if "/src/branch/" in parsed.path:
+        direct = url.replace("/src/branch/", "/raw/branch/", 1)
+        return _resolve_generic_direct(direct, host_label) or [
+            _make_direct_item(url=url, resolved_url=direct, filename=filename_from_url(direct), package_name=host_label)
+        ]
+    if "/blob/" in parsed.path:
+        direct = url.replace("/blob/", "/raw/", 1)
+        return _resolve_generic_direct(direct, host_label) or [
+            _make_direct_item(url=url, resolved_url=direct, filename=filename_from_url(direct), package_name=host_label)
+        ]
+    return []
+
+
+def _resolve_bunkr_cyberdrop(url: str, host_label: str) -> list[GrabbedItem]:
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+            r = client.get(url)
+            gate = detect_captcha_or_challenge(r.text, r.status_code)
+            if gate:
+                return [_make_error_item(url, host_label, gate)]
+            soup = BeautifulSoup(r.text, "lxml")
+            media_links: list[str] = []
+            seen: set[str] = set()
+            for sel, attr in (
+                ("a#download-btn", "href"),
+                ("a.ic-download-01", "href"),
+                ("video source", "src"),
+                ("img.max-h-full", "src"),
+                ("a[href*='/f/']", "href"),
+            ):
+                for el in soup.select(sel):
+                    ref = str(el.get(attr) or "").strip()
+                    if not ref or ref.startswith("#"):
+                        continue
+                    abs_u = urljoin(str(r.url), ref)
+                    if abs_u not in seen and abs_u.startswith(("http://", "https://")):
+                        seen.add(abs_u)
+                        media_links.append(abs_u)
+            if media_links:
+                return [
+                    _make_direct_item(
+                        url=link,
+                        resolved_url=link,
+                        filename=filename_from_url(link),
+                        package_name=host_label,
+                        supports_range=True,
+                        extra_headers={"Referer": str(r.url)},
+                    )
+                    for link in media_links[:50]
+                ]
+    except Exception:
+        pass
+    return []
+
+
 def resolve_file_host(url: str) -> list[GrabbedItem] | None:
     """Resolve a known file-hosting URL into direct GrabbedItem(s), or None if not matched."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
 
+    if host in ("mega.nz", "mega.co.nz") or host.endswith(".mega.nz"):
+        return [
+            _make_error_item(
+                url,
+                "MEGA",
+                "MEGA encrypts files client-side with a fragment key (#...). Use megacmd/megatools or download in your browser.",
+            )
+        ]
     if host == "mediafire.com" or host.endswith(".mediafire.com"):
         return _resolve_mediafire(url)
     if host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
@@ -582,15 +975,36 @@ def resolve_file_host(url: str) -> list[GrabbedItem] | None:
         return _resolve_gofile(url)
     if host in ("pixeldrain.com", "www.pixeldrain.com"):
         return _resolve_pixeldrain(url)
+    if host == "archive.org" or host.endswith(".archive.org"):
+        return _resolve_archive_org(url) or None
+    if host == "krakenfiles.com" or host.endswith(".krakenfiles.com"):
+        return _resolve_krakenfiles(url)
+    if host == "workupload.com" or host.endswith(".workupload.com"):
+        return _resolve_workupload(url)
+    if host == "fuckingfast.co" or host.endswith(".fuckingfast.co"):
+        return _resolve_fuckingfast(url)
+    if host == "1fichier.com" or host.endswith(".1fichier.com"):
+        return _resolve_1fichier(url)
+    if host == "filebin.net" or host.endswith(".filebin.net"):
+        return _resolve_filebin(url) or None
+    if host in ("catbox.moe", "files.catbox.moe", "litterbox.catbox.moe", "0x0.st", "transfer.sh"):
+        return _resolve_generic_direct(url, host) or None
     if host in ("github.com", "www.github.com"):
         res = _resolve_github(url)
         return res or None
+    if host == "gitlab.com" or host.endswith(".gitlab.com"):
+        return _resolve_gitlab_codeberg(url, "GitLab") or None
+    if host == "codeberg.org":
+        return _resolve_gitlab_codeberg(url, "Codeberg") or None
     if host == "sourceforge.net" or host.endswith(".sourceforge.net"):
         res = _resolve_sourceforge(url)
         return res or None
     if host == "buzzheavier.com" or host.endswith(".buzzheavier.com"):
         res = _resolve_buzzheavier(url)
         return res or None
+    if "bunkr" in host or "cyberdrop" in host:
+        label = "Bunkr" if "bunkr" in host else "CyberDrop"
+        return _resolve_bunkr_cyberdrop(url, label) or None
     if host.endswith("dropbox.com") and ("/s/" in parsed.path or "/scl/fi/" in parsed.path):
         qs = parse_qs(parsed.query, keep_blank_values=True)
         qs["dl"] = ["1"]

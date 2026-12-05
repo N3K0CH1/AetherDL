@@ -106,9 +106,17 @@ html[data-theme="light"] {
 }
 
 /* Glow Intensity Modes */
+html[data-glow="none"]   { --glow-strength: 0; }
 html[data-glow="subtle"] { --glow-strength: 0.45; }
 html[data-glow="vivid"]  { --glow-strength: 1; }
 html[data-glow="ultra"]  { --glow-strength: 1.6; }
+
+html[data-glow="none"] .aurora-orb { opacity: 0; }
+html[data-glow="none"] .cat-dot,
+html[data-glow="none"] .progress-fill::after { box-shadow: none; }
+html[data-glow="none"] .speed-sparkline { filter: none; }
+html[data-glow="none"] .dl-card.status-downloading,
+html[data-glow="none"] .dl-card.status-extracting { animation: none; }
 
 * {
   box-sizing: border-box;
@@ -438,7 +446,7 @@ html[data-downloading="true"] .aurora-orb {
   position: absolute;
   top: calc(100% + 8px);
   left: 0;
-  min-width: 254px;
+  min-width: 278px;
   padding: 7px;
   border-radius: 16px;
   background: var(--dropdown-bg);
@@ -474,6 +482,7 @@ html[data-downloading="true"] .aurora-orb {
   font-family: inherit;
   font-size: 13px;
   cursor: pointer;
+  white-space: nowrap;
   text-align: left;
   transition: background 0.14s ease, color 0.14s ease;
 }
@@ -1281,6 +1290,11 @@ html[data-theme="light"] .glass-select option {
 }
 
 /* ---------------- DOWNLOAD & PACKAGE CARDS ---------------- */
+.dl-card,
+.grab-card {
+  --cat-color: var(--accent-cyan);
+}
+
 .dl-card {
   border-radius: var(--radius-lg);
   padding: 14px 16px;
@@ -1288,7 +1302,6 @@ html[data-theme="light"] .glass-select option {
   flex-direction: column;
   gap: 10px;
   cursor: pointer;
-  --cat-color: var(--accent-cyan);
 }
 
 html[data-density="compact"] .dl-card {
@@ -1296,12 +1309,12 @@ html[data-density="compact"] .dl-card {
   gap: 7px;
 }
 
-.dl-card[data-category="video"]    { --cat-color: var(--accent-pink); }
-.dl-card[data-category="audio"]    { --cat-color: var(--accent-emerald); }
-.dl-card[data-category="archive"]  { --cat-color: var(--accent-indigo); }
-.dl-card[data-category="software"] { --cat-color: var(--accent-cyan); }
-.dl-card[data-category="document"] { --cat-color: var(--accent-amber); }
-.dl-card[data-category="failed"]   { --cat-color: var(--accent-rose); }
+.dl-card[data-category="video"],    .grab-card[data-category="video"]    { --cat-color: var(--accent-pink); }
+.dl-card[data-category="audio"],    .grab-card[data-category="audio"]    { --cat-color: var(--accent-emerald); }
+.dl-card[data-category="archive"],  .grab-card[data-category="archive"]  { --cat-color: var(--accent-indigo); }
+.dl-card[data-category="software"], .grab-card[data-category="software"] { --cat-color: var(--accent-cyan); }
+.dl-card[data-category="document"], .grab-card[data-category="document"] { --cat-color: var(--accent-amber); }
+.dl-card[data-category="failed"],   .grab-card[data-category="failed"]   { --cat-color: var(--accent-rose); }
 
 .dl-card.status-downloading,
 .dl-card.status-extracting {
@@ -1358,6 +1371,11 @@ html[data-density="compact"] .dl-card {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+.cat-thumb .thumb-fallback {
+  width: 100%;
+  height: 100%;
+  place-items: center;
 }
 .cat-thumb svg { width: 22px; height: 22px; }
 

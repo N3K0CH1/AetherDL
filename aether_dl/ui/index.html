@@ -161,6 +161,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-label">Glow Intensity</div>
                 <div class="menu-speed-grid">
+                  <button class="menu-pill" data-glow-opt="none">None</button>
                   <button class="menu-pill" data-glow-opt="subtle">Subtle</button>
                   <button class="menu-pill" data-glow-opt="vivid">Vivid</button>
                   <button class="menu-pill" data-glow-opt="ultra">Ultra</button>
@@ -193,7 +194,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge">Version 1.0.0</span>
+                  <span class="version-badge">Version 1.1.0</span>
                 </div>
                 <button class="menu-action developer-credit-item" data-cmd="open-about">
                   <span>Developer</span>
@@ -610,6 +611,7 @@
                       <div class="switch-sub">Adjust ambient neon halo &amp; progress aura</div>
                     </div>
                     <select id="set-glow-intensity" class="glass-select" data-custom-select="true">
+                      <option value="none">None (No Glow)</option>
                       <option value="subtle">Subtle</option>
                       <option value="vivid">Vivid</option>
                       <option value="ultra">Ultra Neon</option>
@@ -640,7 +642,7 @@
                   <div class="setting-row">
                     <div>
                       <div class="switch-title">Included Python Engines</div>
-                      <div class="switch-sub" id="settings-pkg-summary">yt-dlp, httpx, beautifulsoup4, lxml</div>
+                      <div class="switch-sub" id="settings-pkg-summary">yt-dlp, yt-dlp-ejs, deno, httpx, beautifulsoup4, lxml</div>
                     </div>
                     <button class="glass-btn primary glow-cta" id="btn-open-updater" type="button">Check for Updates</button>
                   </div>
@@ -659,7 +661,7 @@
               <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
             </div>
             <div class="telemetry-right">
-              <span class="telemetry-ver">AetherDL • Version 1.0.0</span>
+              <span class="telemetry-ver">AetherDL • Version 1.1.0</span>
             </div>
           </footer>
         </main>

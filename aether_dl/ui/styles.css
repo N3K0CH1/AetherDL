@@ -2269,13 +2269,7 @@ html[data-density="compact"] .dl-card {
   flex-shrink: 0;
 }
 
-/* ---------------- v1.1.1 Host Quotas, Torrents & Debrid ---------------- */
-.telemetry-link.quota-pill.alert {
-  color: #fbbf24;
-  background: rgba(245, 158, 11, 0.14);
-  border: 1px solid rgba(245, 158, 11, 0.38);
-}
-
+/* ---------------- Host Quotas, Torrents & Debrid ---------------- */
 .chip.status-quota-wait {
   color: #fbbf24;
   background: rgba(245, 158, 11, 0.16);

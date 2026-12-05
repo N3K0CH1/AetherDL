@@ -518,23 +518,6 @@
     $("#telemetry-slots").textContent = `Slots: ${state.activeCount} / ${state.settings.max_concurrent}`;
     const kbps = Number(state.settings.speed_limit_kbps || 0);
     $("#telemetry-speed-btn").textContent = kbps > 0 ? `Limit: ${formatSpeed(kbps * 1024)}` : "Limit: Unlimited";
-    const qBtn = $("#telemetry-quotas-btn");
-    if (qBtn) {
-      const nowSec = Date.now() / 1000;
-      const hosts = (state.quotas && state.quotas.hosts) || [];
-      const activeCools = hosts
-        .map((h) => Math.max(0, Math.round((h.reset_at || 0) - nowSec)))
-        .filter((s) => s > 0);
-      if (activeCools.length) {
-        const soonest = Math.min(...activeCools);
-        qBtn.textContent = `Quotas: Reset in ${formatCountdown(soonest)}`;
-        qBtn.classList.add("alert");
-      } else {
-        const usedTotal = hosts.reduce((acc, h) => acc + Number(h.used_bytes || 0), 0);
-        qBtn.textContent = usedTotal > 0 ? `Quotas: ${formatBytes(usedTotal)} used` : "Quotas: Clear";
-        qBtn.classList.remove("alert");
-      }
-    }
   }
 
   // ---------------- Navigation & Badges ----------------
@@ -1829,8 +1812,6 @@
       switchView("settings");
       $("#set-speed-limit").focus();
     });
-    const tQuotasBtn = $("#telemetry-quotas-btn");
-    if (tQuotasBtn) tQuotasBtn.addEventListener("click", () => openQuotasModal());
 
     // Omnibar
     const omnibar = $("#omnibar-input");

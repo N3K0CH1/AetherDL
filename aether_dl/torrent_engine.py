@@ -14,6 +14,7 @@ import secrets
 import shutil
 import site
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,12 @@ from .models import GrabbedItem
 from .net_utils import infer_category, sanitize_filename
 
 
-DEFAULT_DHT_ENTRY_POINT = "dht.transmissionbt.com:6881"
+DEFAULT_DHT_ENTRY_POINT = "dht.libtorrent.org:25401"
+DHT_BOOTSTRAP_ROUTERS: tuple[tuple[str, int], ...] = (
+    ("dht.libtorrent.org", 25401),
+    ("router.bittorrent.com", 6881),
+    ("dht.transmissionbt.com", 6881),
+)
 DEFAULT_PUBLIC_TRACKERS: tuple[str, ...] = (
     "udp://tracker.opentrackr.org:1337/announce",
     "http://tracker.opentrackr.org:1337/announce",
@@ -425,14 +431,39 @@ def resolve_torrent_engine_id(preferred: str = "auto") -> str:
     return str(detect_torrent_engines(preferred).get("active_engine") or "none")
 
 
-def _dht_file_path() -> Path:
+def _cache_dir() -> Path:
     cache_dir = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "aether-dl"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    return cache_dir / "aria2-dht.dat"
+    return cache_dir
+
+
+def _dht_file_path() -> Path:
+    return _cache_dir() / "aria2-dht.dat"
 
 
 def _lt_dht_state_path() -> Path:
-    return _dht_file_path().parent / "libtorrent-dht.dat"
+    return _cache_dir() / "libtorrent-dht.dat"
+
+
+def _tr_dht_cache_path() -> Path:
+    return _cache_dir() / "transmission-dht.dat"
+
+
+def _should_trigger_stall_reannounce(
+    meta_times: dict[str, tuple[float, float]],
+    gid: str,
+    peers: int,
+    dl_bps: int,
+) -> bool:
+    """Return True if an active stalled torrent at 0 peers should reannounce (>=15s old, >=20s cooldown)."""
+    if peers > 0 or dl_bps > 0:
+        return False
+    now = time.monotonic()
+    added_at, last_reann = meta_times.get(gid, (now, now))
+    if (now - added_at) >= 15.0 and (now - last_reann) >= 20.0:
+        meta_times[gid] = (added_at, now)
+        return True
+    return False
 
 
 # ---------------- Pure-Python Bencode Parser ----------------
@@ -489,6 +520,123 @@ def _bencode_raw(val: Any) -> bytes:
         )
         return b"d" + b"".join(_bencode_raw(k) + _bencode_raw(v) for k, v in items) + b"e"
     raise TypeError(f"Unsupported bencode type: {type(val)}")
+
+
+def _bootstrap_dht_nodes(timeout: float = 1.8) -> tuple[bytes, list[tuple[bytes, bytes, int]]]:
+    """Query Mainline DHT bootstrap routers with BEP-5 find_node and return (local_id, nodes)."""
+    local_id = os.urandom(20)
+    target = os.urandom(20)
+    pkt = _bencode_raw(
+        {
+            b"t": b"fn",
+            b"y": b"q",
+            b"q": b"find_node",
+            b"a": {b"id": local_id, b"target": target},
+        }
+    )
+    nodes: dict[bytes, tuple[bytes, bytes, int]] = {}
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.4)
+        for host, port in DHT_BOOTSTRAP_ROUTERS:
+            try:
+                ip = socket.gethostbyname(host)
+                sock.sendto(pkt, (ip, port))
+            except Exception:
+                continue
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        while time.monotonic() < deadline and len(nodes) < 24:
+            try:
+                data, _ = sock.recvfrom(4096)
+                msg = bdecode(data)
+                if not isinstance(msg, dict):
+                    continue
+                resp = msg.get(b"r")
+                raw_nodes = resp.get(b"nodes") if isinstance(resp, dict) else b""
+                if not isinstance(raw_nodes, bytes):
+                    continue
+                for i in range(0, len(raw_nodes) - 25, 26):
+                    nid = raw_nodes[i : i + 20]
+                    ip_b = raw_nodes[i + 20 : i + 24]
+                    pt = struct.unpack("!H", raw_nodes[i + 24 : i + 26])[0]
+                    if pt > 0 and nid not in nodes:
+                        nodes[nid] = (nid, ip_b, pt)
+                        if len(nodes) >= 24:
+                            break
+            except socket.timeout:
+                if nodes:
+                    break
+            except Exception:
+                continue
+    except Exception:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    return local_id, list(nodes.values())
+
+
+def _write_aria2_dht_dat(path: Path, local_id: bytes, nodes: list[tuple[bytes, bytes, int]]) -> None:
+    """Serialize aria2c v3 IPv4 DHT routing table atomically."""
+    header = (
+        b"\xa1\xa2\x02\x00\x00\x00\x00\x03"
+        + struct.pack("!Q", int(time.time()))
+        + b"\x00" * 8
+        + local_id[:20].ljust(20, b"\x00")
+        + b"\x00" * 4
+        + struct.pack("!I", len(nodes))
+        + b"\x00" * 4
+    )
+    recs: list[bytes] = []
+    for nid, ip_b, port in nodes:
+        recs.append(
+            b"\x06"
+            + b"\x00" * 7
+            + ip_b[:4].ljust(4, b"\x00")
+            + struct.pack("!H", int(port) & 0xFFFF)
+            + b"\x00" * 18
+            + nid[:20].ljust(20, b"\x00")
+            + b"\x00" * 4
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".dat.tmp")
+    tmp_path.write_bytes(header + b"".join(recs))
+    os.replace(tmp_path, path)
+
+
+def _ensure_aria2_dht_bootstrapped(
+    dht_path: Path,
+    max_age_secs: float = 43200.0,
+    timeout: float = 1.8,
+) -> bool:
+    """Seed aria2c's routing table when missing/stale so DHT works immediately from a cold start."""
+    try:
+        if dht_path.exists():
+            st = dht_path.stat()
+            if st.st_size >= 256 and (time.time() - st.st_mtime) < max_age_secs:
+                return True
+    except Exception:
+        pass
+    local_id, nodes = _bootstrap_dht_nodes(timeout=timeout)
+    if nodes:
+        try:
+            _write_aria2_dht_dat(dht_path, local_id, nodes)
+            return True
+        except Exception:
+            pass
+    try:
+        need_fallback = (not dht_path.exists()) or (dht_path.stat().st_size < 256)
+        fallback = Path.home() / ".cache" / "aria2" / "dht.dat"
+        if need_fallback and fallback.exists() and fallback.stat().st_size >= 256:
+            shutil.copy2(fallback, dht_path)
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def parse_torrent_bytes(raw: bytes) -> dict[str, Any]:
@@ -583,23 +731,23 @@ def inject_trackers_into_torrent(raw: bytes, extra_trackers: list[str] | None = 
             seen.add(clean)
             merged.append(clean)
 
-    # Order: explicit magnet &tr= -> first 5 original trackers -> live public trackers -> remaining cached trackers.
-    # Promoting DEFAULT_PUBLIC_TRACKERS prevents 80+ dead cached tiers from starving live announces.
+    # Public torrents: explicit magnet &tr= -> top 6 live DEFAULT_PUBLIC_TRACKERS -> original trackers -> remaining live trackers.
+    # Promoting Tier-0 live trackers fixes sequential-tier clients (aria2c, Transmission, rTorrent) stalling on 80+ dead cached trackers.
     for t in extra_trackers or []:
         _add(t)
     if is_private:
         for t in orig_trackers:
             _add(t)
     else:
-        for t in orig_trackers[:5]:
+        for t in DEFAULT_PUBLIC_TRACKERS[:6]:
             _add(t)
-        for t in DEFAULT_PUBLIC_TRACKERS:
+        for t in orig_trackers:
             _add(t)
-        for t in orig_trackers[5:]:
+        for t in DEFAULT_PUBLIC_TRACKERS[6:]:
             _add(t)
 
     if merged:
-        if not root.get(b"announce"):
+        if not is_private or not root.get(b"announce"):
             root[b"announce"] = merged[0].encode("utf-8")
         root[b"announce-list"] = [[t.encode("utf-8")] for t in merged]
     return _bencode_raw(root)
@@ -836,12 +984,16 @@ class Aria2RpcManager:
                 f"--enable-dht={dht_str}",
                 f"--bt-enable-lpd={dht_str}",
                 f"--enable-peer-exchange={dht_str}",
-                f"--bt-max-peers={peers_n}",
+                f"--bt-max-peers={min(200, max(peers_n, 100))}",
                 f"--listen-port={port_range}",
                 f"--dht-listen-port={port_range}",
                 f"--bt-tracker={trackers_csv}",
-                "--bt-tracker-connect-timeout=10",
-                "--bt-tracker-timeout=10",
+                "--bt-tracker-connect-timeout=4",
+                "--bt-tracker-timeout=5",
+                "--connect-timeout=4",
+                "--timeout=15",
+                "--bt-request-peer-speed-limit=1M",
+                "--max-concurrent-downloads=16",
                 "--bt-save-metadata=true",
                 "--bt-load-saved-metadata=true",
                 "--allow-overwrite=true",
@@ -856,8 +1008,11 @@ class Aria2RpcManager:
                 "--bt-stop-timeout=0",
             ]
             if enable_dht:
+                dht_path = _dht_file_path()
+                _ensure_aria2_dht_bootstrapped(dht_path)
                 cmd.append(f"--dht-entry-point={DEFAULT_DHT_ENTRY_POINT}")
-                cmd.append(f"--dht-file-path={_dht_file_path()}")
+                cmd.append(f"--dht-file-path={dht_path}")
+                cmd.append("--dht-message-timeout=2")
             if sequential:
                 cmd.append("--bt-prioritize-piece=head,tail")
             if seed_time_mins > 0:
@@ -911,15 +1066,21 @@ class Aria2RpcManager:
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
         b64_payload = torrent_b64
+        is_private = False
+        injected_ok = False
         try:
-            injected = inject_trackers_into_torrent(base64.b64decode(torrent_b64))
+            raw = base64.b64decode(torrent_b64)
+            root = bdecode(raw)
+            if isinstance(root, dict) and isinstance(root.get(b"info"), dict):
+                is_private = bool(root[b"info"].get(b"private") == 1)
+            injected = inject_trackers_into_torrent(raw)
             b64_payload = base64.b64encode(injected).decode("ascii")
+            injected_ok = True
         except Exception:
             b64_payload = torrent_b64
-        opts: dict[str, Any] = {
-            "dir": save_dir,
-            "bt-tracker": ",".join(DEFAULT_PUBLIC_TRACKERS),
-        }
+        opts: dict[str, Any] = {"dir": save_dir}
+        if not is_private and not injected_ok:
+            opts["bt-tracker"] = ",".join(DEFAULT_PUBLIC_TRACKERS)
         if sequential:
             opts["bt-prioritize-piece"] = "head,tail"
         return str(self._call("aria2.addTorrent", [b64_payload, [], opts]))
@@ -1199,18 +1360,14 @@ class LibtorrentSessionManager:
                 except Exception:
                     bt_name = ""
 
-            if not paused and not is_finished and peers == 0 and dl_bps == 0:
-                now = time.monotonic()
-                added_at, last_reann = self._meta_times.get(gid, (now, now))
-                if (now - added_at) >= 15.0 and (now - last_reann) >= 20.0:
-                    self._meta_times[gid] = (added_at, now)
-                    try:
-                        if hasattr(handle, "force_reannounce"):
-                            handle.force_reannounce()
-                        if self._enable_dht and hasattr(handle, "force_dht_announce"):
-                            handle.force_dht_announce()
-                    except Exception:
-                        pass
+            if not paused and not is_finished and _should_trigger_stall_reannounce(self._meta_times, gid, peers, dl_bps):
+                try:
+                    if hasattr(handle, "force_reannounce"):
+                        handle.force_reannounce()
+                    if self._enable_dht and hasattr(handle, "force_dht_announce"):
+                        handle.force_dht_announce()
+                except Exception:
+                    pass
 
             if paused and not is_finished:
                 a_status = "paused"
@@ -1328,6 +1485,8 @@ class TransmissionRpcManager:
         self._rpc_url = ""
         self._session_id = ""
         self._tmp_dir: str = ""
+        self._meta_times: dict[str, tuple[float, float]] = {}
+        self._enable_dht = True
 
     def ensure_running(
         self,
@@ -1342,6 +1501,7 @@ class TransmissionRpcManager:
         sequential: bool = False,
     ) -> None:
         with self._lock:
+            self._enable_dht = bool(enable_dht)
             if self._proc is None or self._proc.poll() is not None:
                 tr_bin = _find_binary("transmission-daemon")
                 if not tr_bin:
@@ -1352,6 +1512,13 @@ class TransmissionRpcManager:
                 if self._tmp_dir:
                     shutil.rmtree(self._tmp_dir, ignore_errors=True)
                 self._tmp_dir = tempfile.mkdtemp(prefix="aether-tr-")
+                if enable_dht:
+                    dht_cache = _tr_dht_cache_path()
+                    if dht_cache.exists():
+                        try:
+                            shutil.copy2(dht_cache, Path(self._tmp_dir) / "dht.dat")
+                        except OSError:
+                            pass
                 lport = max(1024, min(65535, int(listen_port)))
                 peers_n = max(10, min(200, int(max_peers)))
                 cmd = [
@@ -1402,10 +1569,14 @@ class TransmissionRpcManager:
                         "speed-limit-down": dl_val,
                         "speed-limit-up-enabled": ul_val > 0,
                         "speed-limit-up": ul_val,
+                        "peer-limit-global": max(200, peers_n * 4),
                         "peer-limit-per-torrent": peers_n,
                         "dht-enabled": bool(enable_dht),
                         "pex-enabled": bool(enable_dht),
                         "lpd-enabled": bool(enable_dht),
+                        "utp-enabled": True,
+                        "download-queue-enabled": False,
+                        "seed-queue-enabled": False,
                         "port-forwarding-enabled": True,
                     },
                 )
@@ -1437,6 +1608,8 @@ class TransmissionRpcManager:
         gid = str(t_obj.get("hashString") or "")
         if not gid:
             raise RuntimeError("Transmission did not return a torrent hash for magnet link")
+        now = time.monotonic()
+        self._meta_times[gid] = (now, now)
         return gid
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
@@ -1447,6 +1620,8 @@ class TransmissionRpcManager:
         gid = str(t_obj.get("hashString") or "")
         if not gid:
             raise RuntimeError("Transmission did not return a torrent hash for .torrent file")
+        now = time.monotonic()
+        self._meta_times[gid] = (now, now)
         return gid
 
     def tell_status(self, gid: str) -> dict[str, Any]:
@@ -1490,15 +1665,23 @@ class TransmissionRpcManager:
         else:
             a_status = "active"
 
+        peers_conn = int(t.get("peersConnected") or 0)
+        dl_bps = int(t.get("rateDownload") or 0)
+        if a_status == "active" and not is_finished and _should_trigger_stall_reannounce(self._meta_times, gid, peers_conn, dl_bps):
+            try:
+                self._rpc_call("torrent-reannounce", {"ids": [gid]})
+            except Exception:
+                pass
+
         return _normalized_bt_status(
             gid=str(t.get("hashString") or gid),
             status=a_status,
             total_bytes=total,
             completed_bytes=completed,
             upload_bytes=int(t.get("uploadedEver") or 0),
-            dl_bps=int(t.get("rateDownload") or 0),
+            dl_bps=dl_bps,
             ul_bps=int(t.get("rateUpload") or 0),
-            connections=int(t.get("peersConnected") or 0),
+            connections=peers_conn,
             seeders=int(t.get("peersSendingToUs") or 0),
             name=str(t.get("name") or ""),
         )
@@ -1516,6 +1699,7 @@ class TransmissionRpcManager:
             pass
 
     def remove(self, gid: str) -> None:
+        self._meta_times.pop(gid, None)
         try:
             self._rpc_call("torrent-remove", {"ids": [gid], "delete-local-data": False})
         except Exception:
@@ -1547,6 +1731,7 @@ class TransmissionRpcManager:
 
     def shutdown(self) -> None:
         with self._lock:
+            self._meta_times.clear()
             proc = self._proc
             if proc is not None:
                 try:
@@ -1559,6 +1744,12 @@ class TransmissionRpcManager:
                         pass
                 self._proc = None
             if self._tmp_dir:
+                dht_src = Path(self._tmp_dir) / "dht.dat"
+                if self._enable_dht and dht_src.exists():
+                    try:
+                        shutil.copy2(dht_src, _tr_dht_cache_path())
+                    except OSError:
+                        pass
                 shutil.rmtree(self._tmp_dir, ignore_errors=True)
                 self._tmp_dir = ""
 
@@ -1574,6 +1765,7 @@ class QBittorrentRpcManager:
         self._port = 0
         self._base_url = ""
         self._tmp_dir = ""
+        self._meta_times: dict[str, tuple[float, float]] = {}
 
     def ensure_running(
         self,
@@ -1613,8 +1805,12 @@ class QBittorrentRpcManager:
                     f"Session\\LSDEnabled={'true' if enable_dht else 'false'}\n"
                     f"Session\\Encryption={1 if require_encryption else 0}\n"
                     f"Session\\MaxConnectionsPerTorrent={peers_n}\n"
+                    f"Session\\MaxConnections={max(200, peers_n * 4)}\n"
                     f"Session\\GlobalDLSpeedLimit={max(0, int(dl_limit_kbps))}\n"
                     f"Session\\GlobalUPSpeedLimit={max(0, int(ul_limit_kbps))}\n"
+                    "Session\\uTPEnabled=true\n"
+                    "Session\\UPnPEnabled=true\n"
+                    "Session\\QueueingSystemEnabled=false\n"
                     "Session\\AnnounceToAllTiers=true\n"
                     "Session\\AnnounceToAllTrackers=true\n"
                     "Session\\DisableAutoTMMByDefault=true\n\n"
@@ -1657,6 +1853,26 @@ class QBittorrentRpcManager:
                 if not ready:
                     raise RuntimeError("Timed out waiting for qbittorrent-nox WebUI")
 
+                try:
+                    startup_prefs = {
+                        "queueing_enabled": False,
+                        "announce_to_all_tiers": True,
+                        "announce_to_all_trackers": True,
+                        "max_connec": max(200, peers_n * 4),
+                        "max_connec_per_torrent": peers_n,
+                        "dht": bool(enable_dht),
+                        "pex": bool(enable_dht),
+                        "lsd": bool(enable_dht),
+                        "upnp": True,
+                    }
+                    with httpx.Client(timeout=4.0) as client:
+                        client.post(
+                            f"{self._base_url}/api/v2/app/setPreferences",
+                            data={"json": json.dumps(startup_prefs)},
+                        )
+                except Exception:
+                    pass
+
             self.update_global_limits(dl_limit_kbps, ul_limit_kbps, max_peers=max_peers)
 
     def add_magnet(self, magnet_url: str, save_dir: str, sequential: bool = False) -> str:
@@ -1670,6 +1886,8 @@ class QBittorrentRpcManager:
         with httpx.Client(timeout=8.0) as client:
             r = client.post(f"{self._base_url}/api/v2/torrents/add", data=data)
             r.raise_for_status()
+        now = time.monotonic()
+        self._meta_times[info_hash] = (now, now)
         return info_hash
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
@@ -1683,6 +1901,8 @@ class QBittorrentRpcManager:
         with httpx.Client(timeout=8.0) as client:
             r = client.post(f"{self._base_url}/api/v2/torrents/add", data=data, files=files)
             r.raise_for_status()
+        now = time.monotonic()
+        self._meta_times[info_hash] = (now, now)
         return info_hash
 
     def tell_status(self, gid: str) -> dict[str, Any]:
@@ -1709,15 +1929,25 @@ class QBittorrentRpcManager:
             if qstate in ("uploading", "stalledUP", "forcedUP", "queuedUP", "checkingUP") and total > 0:
                 completed = total
 
+        peers_conn = int(t.get("num_leechs") or 0) + int(t.get("num_seeds") or 0)
+        dl_bps = int(t.get("dlspeed") or 0)
+        is_finished = total > 0 and completed >= total
+        if a_status == "active" and not is_finished and _should_trigger_stall_reannounce(self._meta_times, gid.lower(), peers_conn, dl_bps):
+            try:
+                with httpx.Client(timeout=4.0) as client:
+                    client.post(f"{self._base_url}/api/v2/torrents/reannounce", data={"hashes": gid.lower()})
+            except Exception:
+                pass
+
         return _normalized_bt_status(
             gid=str(t.get("hash") or gid).lower(),
             status=a_status,
             total_bytes=total,
             completed_bytes=completed,
             upload_bytes=int(t.get("uploaded") or 0),
-            dl_bps=int(t.get("dlspeed") or 0),
+            dl_bps=dl_bps,
             ul_bps=int(t.get("upspeed") or 0),
-            connections=int(t.get("num_leechs") or 0) + int(t.get("num_seeds") or 0),
+            connections=peers_conn,
             seeders=int(t.get("num_seeds") or 0),
             name=str(t.get("name") or ""),
         )
@@ -1741,6 +1971,7 @@ class QBittorrentRpcManager:
             pass
 
     def remove(self, gid: str) -> None:
+        self._meta_times.pop(gid.lower(), None)
         try:
             with httpx.Client(timeout=5.0) as client:
                 client.post(
@@ -1776,6 +2007,7 @@ class QBittorrentRpcManager:
 
     def shutdown(self) -> None:
         with self._lock:
+            self._meta_times.clear()
             proc = self._proc
             if proc is not None:
                 try:
@@ -1809,6 +2041,7 @@ class RtorrentSessionManager:
         self._pty_master: int | None = None
         self._tmp_dir = ""
         self._sock_path = ""
+        self._meta_times: dict[str, tuple[float, float]] = {}
 
     @staticmethod
     def _encode_scgi_xmlrpc(method: str, params: tuple[Any, ...]) -> bytes:
@@ -1879,19 +2112,34 @@ class RtorrentSessionManager:
                     if require_encryption
                     else "allow_incoming,try_outgoing,enable_retry"
                 )
+                dht_bootstrap_rc = ""
+                if enable_dht:
+                    dht_bootstrap_rc = (
+                        f"dht.port.set = {lport}\n"
+                        'schedule2 = aether_dht_1, 1, 0, "dht.add_node=router.bittorrent.com:6881"\n'
+                        'schedule2 = aether_dht_2, 2, 0, "dht.add_node=dht.transmissionbt.com:6881"\n'
+                        'schedule2 = aether_dht_3, 3, 0, "dht.add_node=router.utorrent.com:6881"\n'
+                        'schedule2 = aether_dht_4, 4, 0, "dht.add_node=dht.libtorrent.org:25401"\n'
+                    )
                 rc_text = (
                     f"network.scgi.open_local = {self._sock_path}\n"
                     f"session.path.set = {sess_dir}\n"
                     f"directory.default.set = {dl_dir}\n"
                     f"network.port_range.set = {lport}-{lport}\n"
                     "network.port_random.set = no\n"
+                    "network.max_open_sockets.set = 512\n"
                     f"dht.mode.set = {'auto' if enable_dht else 'disable'}\n"
                     f"protocol.pex.set = {'yes' if enable_dht else 'no'}\n"
                     f"protocol.encryption.set = {enc_line}\n"
+                    "trackers.use_udp.set = yes\n"
+                    "trackers.numwant.set = 100\n"
+                    "throttle.max_downloads.global.set = 0\n"
+                    "throttle.max_uploads.global.set = 0\n"
                     f"throttle.max_peers.normal.set = {peers_n}\n"
                     f"throttle.global_down.max_rate.set_kb = {dl_kb}\n"
                     f"throttle.global_up.max_rate.set_kb = {ul_kb}\n"
                     "system.umask.set = 0022\n"
+                    f"{dht_bootstrap_rc}"
                 )
                 rc_path.write_text(rc_text, encoding="utf-8")
 
@@ -1931,6 +2179,8 @@ class RtorrentSessionManager:
         enriched = _enrich_magnet_trackers(magnet_url)
         safe_dir = save_dir.replace("\\", "\\\\").replace('"', '\\"')
         self._scgi_call("load.start", "", enriched, f'd.directory.set="{safe_dir}"')
+        now = time.monotonic()
+        self._meta_times[info_hash] = (now, now)
         return info_hash
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
@@ -1938,6 +2188,8 @@ class RtorrentSessionManager:
         info_hash = str(parse_torrent_bytes(raw)["info_hash"]).upper()
         safe_dir = save_dir.replace("\\", "\\\\").replace('"', '\\"')
         self._scgi_call("load.raw_start", "", xmlrpc.client.Binary(raw), f'd.directory.set="{safe_dir}"')
+        now = time.monotonic()
+        self._meta_times[info_hash] = (now, now)
         return info_hash
 
     def tell_status(self, gid: str) -> dict[str, Any]:
@@ -1991,6 +2243,12 @@ class RtorrentSessionManager:
         if msg and state == 0 and complete == 0 and "tracker" not in msg.lower():
             return {"status": "error", "errorMessage": msg}
 
+        if a_status == "active" and complete == 0 and _should_trigger_stall_reannounce(self._meta_times, h, peers, dl_bps):
+            try:
+                self._scgi_call("d.tracker_announce", h)
+            except Exception:
+                pass
+
         return _normalized_bt_status(
             gid=h,
             status=a_status,
@@ -2018,6 +2276,7 @@ class RtorrentSessionManager:
 
     def remove(self, gid: str) -> None:
         h = gid.upper()
+        self._meta_times.pop(h, None)
         try:
             self._scgi_call("d.stop", h)
         except Exception:
@@ -2046,6 +2305,7 @@ class RtorrentSessionManager:
 
     def shutdown(self) -> None:
         with self._lock:
+            self._meta_times.clear()
             proc = self._proc
             if proc is not None:
                 try:

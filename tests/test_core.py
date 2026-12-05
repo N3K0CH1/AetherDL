@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.3")
+        self.assertEqual(APP_VERSION, "1.2.4")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.3")
+                self.assertEqual(init_data["app"]["version"], "1.2.4")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1153,6 +1153,7 @@ class AetherCoreTests(unittest.TestCase):
         with (
             patch("shutil.which", return_value="/usr/bin/aria2c"),
             patch("subprocess.Popen", side_effect=_fake_popen),
+            patch("aether_dl.torrent_engine._ensure_aria2_dht_bootstrapped", return_value=True),
             patch.object(mgr_rpc, "_call", return_value={"version": "1.37.0"}),
         ):
             mgr_rpc.ensure_running(listen_port=6881, enable_dht=True)
@@ -2444,6 +2445,161 @@ class AetherCoreTests(unittest.TestCase):
             fake_handle.force_reannounce.assert_called_once()
             fake_handle.force_dht_announce.assert_called_once()
             mgr.shutdown()
+
+    def test_v124_all_engines_fast_tier0_and_stall_reannounce(self) -> None:
+        import base64
+        from unittest.mock import MagicMock, patch
+        from aether_dl.torrent_engine import (
+            Aria2RpcManager,
+            DEFAULT_PUBLIC_TRACKERS,
+            QBittorrentRpcManager,
+            RtorrentSessionManager,
+            TransmissionRpcManager,
+            _bencode_raw,
+            bdecode,
+            inject_trackers_into_torrent,
+            parse_torrent_bytes,
+        )
+
+        # 1. Public .torrent with dead Tier-0 promotes DEFAULT_PUBLIC_TRACKERS[0] to b"announce" & tier 0 while keeping SHA-1 hash
+        pub_raw = _bencode_raw(
+            {
+                b"announce": b"udp://dead.tier0.invalid:6969/announce",
+                b"announce-list": [[b"udp://dead.tier0.invalid:6969/announce"], [b"udp://dead2.invalid:6969/announce"]],
+                b"info": {b"name": b"Topaz.rar", b"piece length": 65536, b"pieces": b"\x07" * 20, b"length": 4096},
+            }
+        )
+        orig_hash = parse_torrent_bytes(pub_raw)["info_hash"]
+        pub_inj = inject_trackers_into_torrent(pub_raw)
+        self.assertEqual(parse_torrent_bytes(pub_inj)["info_hash"], orig_hash)
+        pub_root = bdecode(pub_inj)
+        self.assertEqual(pub_root[b"announce"].decode("utf-8"), DEFAULT_PUBLIC_TRACKERS[0])
+        self.assertEqual(pub_root[b"announce-list"][0][0].decode("utf-8"), DEFAULT_PUBLIC_TRACKERS[0])
+
+        # Private .torrent keeps original announce & never injects public trackers
+        priv_raw = _bencode_raw(
+            {
+                b"announce": b"https://private.tracker.local/ann",
+                b"announce-list": [[b"https://private.tracker.local/ann"]],
+                b"info": {b"name": b"Priv.iso", b"piece length": 65536, b"pieces": b"\x08" * 20, b"length": 4096, b"private": 1},
+            }
+        )
+        priv_inj = inject_trackers_into_torrent(priv_raw)
+        priv_root = bdecode(priv_inj)
+        self.assertEqual(priv_root[b"announce"], b"https://private.tracker.local/ann")
+        self.assertNotIn(DEFAULT_PUBLIC_TRACKERS[0].encode("utf-8"), priv_inj)
+
+        # 2. Aria2RpcManager startup flags & private .torrent bt-tracker guard
+        aria = Aria2RpcManager()
+        aria_cmd: list[str] = []
+
+        class _Proc:
+            def poll(self):
+                return None
+
+        with (
+            patch("shutil.which", return_value="/usr/bin/aria2c"),
+            patch("subprocess.Popen", side_effect=lambda c, **_: (aria_cmd.extend(c), _Proc())[1]),
+            patch("aether_dl.torrent_engine._ensure_aria2_dht_bootstrapped", return_value=True),
+            patch.object(aria, "_call", return_value={"version": "1.37.0"}),
+        ):
+            aria.ensure_running()
+            aria._proc = None
+        for flag in ("--connect-timeout=4", "--bt-tracker-connect-timeout=4", "--dht-message-timeout=2", "--bt-request-peer-speed-limit=1M", "--max-concurrent-downloads=16"):
+            self.assertIn(flag, aria_cmd)
+        self.assertNotIn("--bt-tracker-interval=30", aria_cmd)
+
+        # Verify binary v3 aria2-dht.dat writer produces 56B header + 56B/node
+        import socket as _sock
+        import struct as _st
+        from aether_dl.torrent_engine import _write_aria2_dht_dat
+        with tempfile.TemporaryDirectory() as dht_tmp:
+            dht_out = Path(dht_tmp) / "aria2-dht.dat"
+            n_list = [
+                (b"\x11" * 20, _sock.inet_aton("1.2.3.4"), 6881),
+                (b"\x22" * 20, _sock.inet_aton("5.6.7.8"), 25401),
+            ]
+            _write_aria2_dht_dat(dht_out, b"\xaa" * 20, n_list)
+            raw_dat = dht_out.read_bytes()
+            self.assertEqual(len(raw_dat), 56 + 56 * len(n_list))
+            self.assertEqual(raw_dat[:8], b"\xa1\xa2\x02\x00\x00\x00\x00\x03")
+            self.assertEqual(_st.unpack("!I", raw_dat[48:52])[0], len(n_list))
+            self.assertEqual(raw_dat[56 + 8 : 56 + 14], _sock.inet_aton("1.2.3.4") + _st.pack("!H", 6881))
+            self.assertEqual(raw_dat[56 + 32 : 56 + 52], b"\x11" * 20)
+
+        with patch.object(aria, "_call", return_value="gid_priv") as call_mock:
+            aria.add_torrent_b64(base64.b64encode(priv_raw).decode("ascii"), "/tmp")
+            self.assertNotIn("bt-tracker", call_mock.call_args[0][1][2])
+
+        # 3. Transmission, qBittorrent & rTorrent all trigger stall reannounce past 15s at 0 peers
+        gid_hex = "a" * 40
+        tr = TransmissionRpcManager()
+        tr._meta_times[gid_hex] = (0.0, 0.0)
+        stalled_tr_resp = {
+            "torrents": [
+                {
+                    "hashString": gid_hex,
+                    "name": "Topaz",
+                    "status": 4,
+                    "totalSize": 1000,
+                    "sizeWhenDone": 1000,
+                    "leftUntilDone": 1000,
+                    "uploadedEver": 0,
+                    "rateDownload": 0,
+                    "rateUpload": 0,
+                    "peersConnected": 0,
+                    "peersSendingToUs": 0,
+                    "error": 0,
+                    "isFinished": False,
+                }
+            ]
+        }
+        with (
+            patch("aether_dl.torrent_engine.time.monotonic", return_value=25.0),
+            patch.object(tr, "_rpc_call", side_effect=[stalled_tr_resp, {}]) as tr_rpc,
+        ):
+            tr.tell_status(gid_hex)
+            self.assertEqual(tr_rpc.call_count, 2)
+            self.assertEqual(tr_rpc.call_args_list[1][0][0], "torrent-reannounce")
+
+        qb = QBittorrentRpcManager()
+        qb._base_url = "http://127.0.0.1:8089"
+        qb._meta_times[gid_hex] = (0.0, 0.0)
+        r_qb_info = MagicMock(status_code=200)
+        r_qb_info.json.return_value = [
+            {
+                "hash": gid_hex,
+                "name": "Topaz",
+                "state": "stalledDL",
+                "total_size": 1000,
+                "completed": 0,
+                "uploaded": 0,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "num_leechs": 0,
+                "num_seeds": 0,
+            }
+        ]
+        with (
+            patch("aether_dl.torrent_engine.time.monotonic", return_value=25.0),
+            patch("httpx.Client") as qb_client,
+        ):
+            qb_inst = qb_client.return_value.__enter__.return_value
+            qb_inst.get.return_value = r_qb_info
+            qb.tell_status(gid_hex)
+            qb_inst.post.assert_called_once()
+            self.assertTrue(qb_inst.post.call_args[0][0].endswith("/api/v2/torrents/reannounce"))
+
+        rt = RtorrentSessionManager()
+        rt._meta_times[gid_hex.upper()] = (0.0, 0.0)
+        multicall_stalled = [["Topaz"], [1000], [0], [0], [0], [0], [0], [0], [1], [0], [""]]
+        with (
+            patch("aether_dl.torrent_engine.time.monotonic", return_value=25.0),
+            patch.object(rt, "_scgi_call", side_effect=[multicall_stalled, 0]) as rt_scgi,
+        ):
+            rt.tell_status(gid_hex)
+            self.assertEqual(rt_scgi.call_count, 2)
+            self.assertEqual(rt_scgi.call_args_list[1][0][0], "d.tracker_announce")
 
 
 if __name__ == "__main__":

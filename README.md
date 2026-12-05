@@ -1,6 +1,6 @@
 # AetherDL
 
-**Version 1.2.3** • Developer: **N3K0CH1**
+**Version 1.2.4** • Developer: **N3K0CH1**
 
 A modern Linux desktop download manager inspired by JDownloader, featuring a **Liquid Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
 
@@ -25,12 +25,12 @@ A modern Linux desktop download manager inspired by JDownloader, featuring a **L
 
 ## Installing on Any Linux Distro (Shareable Release)
 
-Share either `dist/AetherDL-1.2.3-linux-installer.run` or `dist/AetherDL-1.2.3-linux.tar.gz`:
+Share either `dist/AetherDL-1.2.4-linux-installer.run` or `dist/AetherDL-1.2.4-linux.tar.gz`:
 
 ### Option A — Single-File Installer (Recommended)
 ```bash
-chmod +x AetherDL-1.2.3-linux-installer.run
-./AetherDL-1.2.3-linux-installer.run
+chmod +x AetherDL-1.2.4-linux-installer.run
+./AetherDL-1.2.4-linux-installer.run
 ```
 - Installs cleanly under `~/.local/share/aether-dl/app` without `sudo`.
 - Checks GTK4 + WebKitGTK 6.0 bindings (and prints the exact install command for your distro — Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS — if something is missing).
@@ -39,8 +39,8 @@ chmod +x AetherDL-1.2.3-linux-installer.run
 
 ### Option B — Portable Archive
 ```bash
-tar -xzf AetherDL-1.2.3-linux.tar.gz
-cd AetherDL-1.2.3-linux
+tar -xzf AetherDL-1.2.4-linux.tar.gz
+cd AetherDL-1.2.4-linux
 ./install.sh
 ```
 

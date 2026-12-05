@@ -717,7 +717,10 @@ class DownloadManager:
             if part_path.exists():
                 if final_target.exists() and part_path.resolve() != final_target.resolve():
                     final_target = _unique_target_path(final_target.parent, final_target.name)
-                os.replace(part_path, final_target)
+                try:
+                    os.replace(part_path, final_target)
+                except OSError:
+                    shutil.move(str(part_path), str(final_target))
                 actual_size = final_target.stat().st_size
             elif final_target.exists():
                 actual_size = final_target.stat().st_size

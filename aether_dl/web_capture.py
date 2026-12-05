@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import shutil
+import socket
+import struct
+import subprocess
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
+
+import httpx
 
 from .cookies import clear_capture_cookies, save_capture_cookies
 from .debrid import is_debrid_only_host
@@ -120,9 +127,224 @@ def should_use_hidden_first(url: str, error_text: str = "") -> bool:
     if any(m in low_err for m in vis_markers):
         return False
     host = (urlparse(url).hostname or "").lower()
-    if any(h in host for h in ("workupload.com", "buzzheavier.com", "1fichier.com", "krakenfiles.com", "drive.google.com")):
+    if any(
+        h in host
+        for h in (
+            "workupload.com",
+            "buzzheavier.com",
+            "1fichier.com",
+            "krakenfiles.com",
+            "drive.google.com",
+            "rapidgator.net",
+            "rg.to",
+            "nitroflare.com",
+            "turbobit.net",
+            "katfile.com",
+            "ddownload.com",
+            "mexashare.com",
+        )
+    ):
         return False
     return True
+
+
+CAPTURE_BROWSER_PRIORITY: tuple[str, ...] = (
+    "chrome",
+    "chromium",
+    "brave",
+    "vivaldi",
+    "edge",
+    "opera",
+    "webkit",
+)
+VALID_CAPTURE_BROWSERS: tuple[str, ...] = ("auto", *CAPTURE_BROWSER_PRIORITY)
+
+_CAPTURE_BROWSER_DEFS: tuple[tuple[str, str, str, tuple[str, ...], tuple[str, ...]], ...] = (
+    ("chrome", "Google Chrome", "Chrome", ("google-chrome-stable", "google-chrome"), ("com.google.Chrome",)),
+    ("chromium", "Chromium", "Chromium", ("chromium", "chromium-browser"), ("org.chromium.Chromium", "io.github.ungoogled_software.ungoogled_chromium")),
+    ("brave", "Brave Browser", "Brave", ("brave-browser", "brave"), ("com.brave.Browser",)),
+    ("vivaldi", "Vivaldi", "Vivaldi", ("vivaldi-stable", "vivaldi"), ("com.vivaldi.Vivaldi",)),
+    ("edge", "Microsoft Edge", "Edge", ("microsoft-edge-stable", "microsoft-edge"), ("com.microsoft.Edge",)),
+    ("opera", "Opera", "Opera", ("opera",), ("com.opera.Opera",)),
+)
+
+
+def _find_browser_binary(names: tuple[str, ...]) -> str | None:
+    for name in names:
+        hit = shutil.which(name)
+        if hit and os.access(hit, os.X_OK):
+            return hit
+    extra_dirs = (
+        "/usr/bin",
+        "/usr/local/bin",
+        "/snap/bin",
+        "/opt/google/chrome",
+        "/opt/brave.com/brave",
+        "/opt/vivaldi",
+        "/opt/microsoft/msedge",
+    )
+    for d in extra_dirs:
+        for name in names:
+            cand = Path(d) / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return None
+
+
+def _find_flatpak_app(app_ids: tuple[str, ...]) -> str | None:
+    if not shutil.which("flatpak"):
+        return None
+    roots = (
+        Path("/var/lib/flatpak/app"),
+        Path.home() / ".local" / "share" / "flatpak" / "app",
+    )
+    for app_id in app_ids:
+        for root in roots:
+            if (root / app_id / "current").exists():
+                return app_id
+    return None
+
+
+def detect_capture_browsers(preferred: str = "auto") -> dict[str, Any]:
+    """Detect available real Chromium browsers (native/Flatpak) and built-in WebKitGTK."""
+    pref = (preferred or "auto").strip().lower()
+    if pref not in VALID_CAPTURE_BROWSERS:
+        pref = "auto"
+
+    specs: list[dict[str, Any]] = []
+    for bid, full_name, short_name, bins, fp_ids in _CAPTURE_BROWSER_DEFS:
+        bin_path = _find_browser_binary(bins)
+        fp_id = _find_flatpak_app(fp_ids) if not bin_path else None
+        if bin_path:
+            specs.append(
+                {
+                    "id": bid,
+                    "name": full_name,
+                    "short_name": short_name,
+                    "kind": "native",
+                    "available": True,
+                    "command": [bin_path],
+                    "flatpak_id": "",
+                    "note": f"System {short_name} ({bin_path}) • Full Cloudflare Turnstile support",
+                }
+            )
+        elif fp_id:
+            specs.append(
+                {
+                    "id": bid,
+                    "name": f"{full_name} (Flatpak)",
+                    "short_name": short_name,
+                    "kind": "flatpak",
+                    "available": True,
+                    "command": ["flatpak", "run", fp_id],
+                    "flatpak_id": fp_id,
+                    "note": f"Flatpak {short_name} ({fp_id}) • Full Cloudflare Turnstile support",
+                }
+            )
+        else:
+            specs.append(
+                {
+                    "id": bid,
+                    "name": full_name,
+                    "short_name": short_name,
+                    "kind": "none",
+                    "available": False,
+                    "command": [],
+                    "flatpak_id": "",
+                    "note": f"{full_name} not installed on this system",
+                }
+            )
+
+    webkit_avail = bool(WebKit is not None and Gtk is not None)
+    specs.append(
+        {
+            "id": "webkit",
+            "name": "Built-in WebKitGTK 6.0",
+            "short_name": "WebKitGTK",
+            "kind": "builtin" if webkit_avail else "none",
+            "available": webkit_avail,
+            "command": [],
+            "flatpak_id": "",
+            "note": "In-app WebKitGTK window (may fail strict Cloudflare Turnstile checks)",
+        }
+    )
+
+    best_browser = next((s["id"] for s in specs if s["available"]), "webkit")
+    avail_ids = {s["id"] for s in specs if s["available"]}
+    active_browser = pref if (pref != "auto" and pref in avail_ids) else best_browser
+
+    for s in specs:
+        s["recommended"] = s["id"] == best_browser
+        s["active"] = s["id"] == active_browser
+
+    return {
+        "browsers": specs,
+        "best_browser": best_browser,
+        "active_browser": active_browser,
+        "preferred": pref,
+    }
+
+
+def _cookie_header_for_url(cookies: list[dict[str, Any]], url: str) -> str:
+    """Build an RFC-matching Cookie request header for url from exported browser cookies."""
+    parsed = urlparse(url or "")
+    req_host = (parsed.hostname or "").lower()
+    req_path = parsed.path or "/"
+    is_https = (parsed.scheme or "").lower() == "https"
+    now = time.time()
+    pairs: list[str] = []
+    seen_names: set[str] = set()
+    for c in cookies:
+        name = str(c.get("name") or "")
+        if not name or name in seen_names:
+            continue
+        domain = str(c.get("domain") or "").lower().lstrip(".")
+        if domain and req_host != domain and not req_host.endswith(f".{domain}"):
+            continue
+        cpath = str(c.get("path") or "/")
+        if cpath and not req_path.startswith(cpath):
+            continue
+        if bool(c.get("secure")) and not is_https:
+            continue
+        exp = float(c.get("expires") or 0)
+        if exp > 0 and exp < now:
+            continue
+        seen_names.add(name)
+        pairs.append(f"{name}={c.get('value') or ''}")
+    return "; ".join(pairs)
+
+
+def _make_capture_download_item(
+    cap_state: dict[str, Any],
+    *,
+    engine: str,
+    resolved_url: str,
+    filename: str,
+    size_bytes: int,
+    supports_range: bool,
+    extra_headers: dict[str, str],
+    quality_label: str,
+    auto_extract: bool,
+) -> DownloadItem:
+    orig_url = cap_state["orig_url"] or resolved_url
+    hkey = host_key_from_url(orig_url) or host_key_from_url(resolved_url)
+    return DownloadItem(
+        url=orig_url,
+        resolved_url=resolved_url,
+        filename=filename,
+        package_name="Browser Capture" if not hkey else hkey.capitalize(),
+        save_dir=str(cap_state["save_dir"]),
+        engine=engine,
+        format_id="best",
+        quality_label=quality_label,
+        category=infer_category(filename, cap_state.get("mime", "")),
+        total_bytes=int(size_bytes),
+        supports_range=supports_range,
+        auto_extract=auto_extract,
+        host_key=hkey,
+        extra_headers=extra_headers,
+        status="queued" if engine == "http" else "downloading",
+    )
 
 
 def _registrable_domain(hostname: str) -> str:
@@ -196,7 +418,11 @@ html, body {
 
 CMP_AUTO_REJECT_JS = """
 (() => {
+  const hasHumanGate = () => !!document.querySelector(
+    'iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"],iframe[src*="hcaptcha"],iframe[src*="recaptcha"],.cf-turnstile,.h-captcha,.g-recaptcha,#cf-challenge-running'
+  );
   const clickReject = () => {
+    if (hasHumanGate()) return true;
     const els = document.querySelectorAll('button, a, [role="button"]');
     for (const el of els) {
       const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
@@ -377,6 +603,10 @@ class AetherCaptureWindow:
         self.url_entry.set_placeholder_text("Enter URL to verify or capture downloads…")
         header.set_title_widget(self.url_entry)
 
+        self.btn_open_ext = Gtk.Button.new_from_icon_name("web-browser-symbolic")
+        self.btn_open_ext.set_tooltip_text("Open current page in your default desktop browser")
+        header.pack_end(self.btn_open_ext)
+
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
         banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -404,7 +634,8 @@ class AetherCaptureWindow:
         self._blocked_ads = 0
 
         settings = WebKit.Settings()
-        settings.set_user_agent(USER_AGENT)
+        # Keep WebKitGTK's authentic native UA so Cloudflare Turnstile does not detect a Chrome UA on WebKit
+        self._effective_user_agent = str(settings.get_user_agent() or USER_AGENT)
         settings.set_javascript_can_open_windows_automatically(False)
         settings.set_enable_developer_extras(False)
 
@@ -458,6 +689,7 @@ class AetherCaptureWindow:
         self.btn_back.connect("clicked", lambda *_: self.webview.go_back())
         self.btn_fwd.connect("clicked", lambda *_: self.webview.go_forward())
         self.btn_reload.connect("clicked", lambda *_: self.webview.reload())
+        self.btn_open_ext.connect("clicked", lambda *_: self._open_in_external_browser())
         self.url_entry.connect("activate", lambda entry: self.load_url(entry.get_text()))
         self.webview.connect("notify::uri", self._on_uri_changed)
         self.webview.connect("notify::estimated-load-progress", self._on_progress_changed)
@@ -606,11 +838,851 @@ class AetherCaptureWindow:
     def current_uri(self) -> str:
         return str(self.webview.get_uri() or self.url_entry.get_text() or "")
 
+    def effective_user_agent(self) -> str:
+        return self._effective_user_agent or USER_AGENT
+
+    def _open_in_external_browser(self) -> None:
+        uri = self.current_uri()
+        if not uri or not uri.lower().startswith(("http://", "https://")):
+            return
+        opener = shutil.which("xdg-open") or shutil.which("gio")
+        if not opener:
+            return
+        cmd = [opener, "open", uri] if Path(opener).name == "gio" else [opener, uri]
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except Exception:
+            pass
+
     def close(self) -> None:
         try:
             self.win.close()
         except Exception:
             pass
+
+
+class _CdpWebSocket:
+    """Minimal stdlib RFC 6455 WebSocket client for Chrome DevTools Protocol."""
+
+    def __init__(self, ws_url: str, on_event: Any = None, on_disconnect: Any = None, timeout: float = 5.0) -> None:
+        parsed = urlparse(ws_url)
+        if not parsed.hostname or not parsed.port:
+            raise ValueError(f"Invalid CDP WebSocket URL: {ws_url}")
+        self._sock = socket.create_connection((parsed.hostname, parsed.port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{parsed.port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self._sock.sendall(handshake)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("CDP WebSocket handshake closed early")
+            buf += chunk
+        hdr, rest = buf.split(b"\r\n\r\n", 1)
+        status_line = hdr.split(b"\r\n", 1)[0]
+        if b" 101 " not in status_line:
+            raise ConnectionError(f"Unexpected CDP handshake response: {status_line.decode('utf-8', 'ignore')}")
+        self._buf = rest
+        self._sock.settimeout(None)
+        self._on_event = on_event
+        self._on_disconnect = on_disconnect
+        self._write_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending: dict[int, tuple[threading.Event, dict[str, Any]]] = {}
+        self._next_id = 0
+        self._closed = False
+        self._reader = threading.Thread(target=self._read_loop, name="aether-cdp-ws", daemon=True)
+        self._reader.start()
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise EOFError("CDP WebSocket closed")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        n = len(payload)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack("!Q", n))
+        with self._write_lock:
+            self._sock.sendall(bytes(hdr) + mask + masked)
+
+    def send(self, method: str, params: dict[str, Any] | None = None, session_id: str | None = None) -> int:
+        with self._pending_lock:
+            self._next_id += 1
+            cid = self._next_id
+        msg: dict[str, Any] = {"id": cid, "method": method, "params": params or {}}
+        if session_id:
+            msg["sessionId"] = session_id
+        self._send_frame(0x1, json.dumps(msg).encode("utf-8"))
+        return cid
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 4.0,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        ev = threading.Event()
+        holder: dict[str, Any] = {}
+        with self._pending_lock:
+            self._next_id += 1
+            cid = self._next_id
+            self._pending[cid] = (ev, holder)
+        msg: dict[str, Any] = {"id": cid, "method": method, "params": params or {}}
+        if session_id:
+            msg["sessionId"] = session_id
+        try:
+            self._send_frame(0x1, json.dumps(msg).encode("utf-8"))
+        except Exception:
+            with self._pending_lock:
+                self._pending.pop(cid, None)
+            raise
+        if not ev.wait(timeout=timeout):
+            with self._pending_lock:
+                self._pending.pop(cid, None)
+            raise TimeoutError(f"CDP call timed out: {method}")
+        if "error" in holder:
+            raise RuntimeError(str(holder["error"]))
+        return dict(holder.get("result") or {})
+
+    def _read_loop(self) -> None:
+        fragments: list[bytes] = []
+        try:
+            while not self._closed:
+                b1, b2 = self._read_exact(2)
+                fin = bool(b1 & 0x80)
+                op = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                plen = b2 & 0x7F
+                if plen == 126:
+                    plen = struct.unpack("!H", self._read_exact(2))[0]
+                elif plen == 127:
+                    plen = struct.unpack("!Q", self._read_exact(8))[0]
+                mkey = self._read_exact(4) if masked else b""
+                payload = self._read_exact(plen)
+                if masked:
+                    payload = bytes(b ^ mkey[i % 4] for i, b in enumerate(payload))
+                if op == 0x8:
+                    break
+                if op == 0x9:
+                    try:
+                        self._send_frame(0xA, payload)
+                    except Exception:
+                        break
+                    continue
+                if op == 0xA:
+                    continue
+                if op in (0x1, 0x0):
+                    fragments.append(payload)
+                    if not fin:
+                        continue
+                    raw_text = b"".join(fragments).decode("utf-8", errors="replace")
+                    fragments.clear()
+                    try:
+                        data = json.loads(raw_text)
+                    except Exception:
+                        continue
+                    if "id" in data:
+                        cid = int(data["id"])
+                        with self._pending_lock:
+                            entry = self._pending.pop(cid, None)
+                        if entry is not None:
+                            ev, holder = entry
+                            if "error" in data:
+                                holder["error"] = data["error"]
+                            else:
+                                holder["result"] = data.get("result") or {}
+                            ev.set()
+                    elif "method" in data and self._on_event is not None:
+                        try:
+                            self._on_event(str(data["method"]), data.get("params") or {})
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        finally:
+            self._closed = True
+            with self._pending_lock:
+                for _cid, (ev, holder) in list(self._pending.items()):
+                    holder["error"] = {"message": "CDP socket disconnected"}
+                    ev.set()
+                self._pending.clear()
+            if self._on_disconnect is not None:
+                try:
+                    self._on_disconnect()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+def _chromium_capture_root() -> Path:
+    root = data_home() / "aether-dl" / "chromium-capture"
+    prof = root / "profile"
+    stage = root / "staging"
+    for d in (root, prof, stage):
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            d.chmod(0o700)
+        except OSError:
+            pass
+    return root
+
+
+def _free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class ChromiumCaptureManager:
+    """Persistent real Chromium --app capture browser with Chrome DevTools download interception."""
+
+    def __init__(self, bridge: "Bridge", on_unwrapped_url: Any = None, extra_args: list[str] | None = None) -> None:
+        self.bridge = bridge
+        self._on_unwrapped_url = on_unwrapped_url
+        self._extra_args = list(extra_args or [])
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen[Any] | None = None
+        self._ws: _CdpWebSocket | None = None
+        self._cdp_port = 0
+        self._user_agent = USER_AGENT
+        self._browser_short_name = "Chrome"
+        self._primary_target_id = ""
+        self._primary_session_id = ""
+        self._current_url = ""
+        self._unwrap_mode = False
+        self._context: dict[str, str] = {}
+        self._live_downloads: dict[str, dict[str, Any]] = {}
+        self._staging_dir = _chromium_capture_root() / "staging"
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return (
+                self._proc is not None
+                and self._proc.poll() is None
+                and self._ws is not None
+                and not self._ws._closed
+            )
+
+    def _terminate_proc(self) -> None:
+        with self._lock:
+            ws = self._ws
+            proc = self._proc
+            self._ws = None
+            self._proc = None
+            self._primary_target_id = ""
+            self._primary_session_id = ""
+        if ws is not None:
+            ws.close()
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def open_url(
+        self,
+        url: str,
+        browser_spec: dict[str, Any],
+        *,
+        save_dir: str = "",
+        grabbed_id: str = "",
+        replace_download_id: str = "",
+        unwrap_mode: bool = False,
+    ) -> None:
+        clean = url.strip()
+        if clean and "://" not in clean and not clean.startswith(("about:", "data:", "blob:")):
+            clean = "https://" + clean
+        if not clean:
+            raise ValueError("Empty URL")
+
+        root = _chromium_capture_root()
+        profile_dir = root / "profile"
+        staging_dir = root / "staging"
+        with self._lock:
+            self._staging_dir = staging_dir
+            self._browser_short_name = str(browser_spec.get("short_name") or "Chrome")
+            self._context = {
+                "orig_url": clean,
+                "save_dir": save_dir or self.bridge.settings.download_dir,
+                "grabbed_id": grabbed_id,
+                "replace_download_id": replace_download_id,
+            }
+            self._unwrap_mode = bool(unwrap_mode)
+            self._current_url = clean
+
+        if self.is_running():
+            if self._navigate_existing(clean):
+                return
+            self._terminate_proc()
+
+        cdp_port = _free_local_port()
+        chrome_args = [
+            f"--user-data-dir={profile_dir}",
+            f"--remote-debugging-port={cdp_port}",
+            "--remote-debugging-address=127.0.0.1",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--window-size=1040,760",
+            *self._extra_args,
+            f"--app={clean}",
+        ]
+        if browser_spec.get("kind") == "flatpak":
+            fp_id = str(browser_spec.get("flatpak_id") or "")
+            cmd = ["flatpak", "run", f"--filesystem={root}", fp_id, *chrome_args]
+        else:
+            base_cmd = list(browser_spec.get("command") or [])
+            if not base_cmd:
+                raise RuntimeError("Missing browser executable")
+            cmd = [*base_cmd, *chrome_args]
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        ver_info: dict[str, Any] | None = None
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                r = httpx.get(f"http://127.0.0.1:{cdp_port}/json/version", timeout=0.5)
+                if r.status_code == 200:
+                    ver_info = r.json()
+                    break
+            except Exception:
+                time.sleep(0.2)
+
+        if not ver_info or not ver_info.get("webSocketDebuggerUrl"):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            raise RuntimeError("Timed out connecting to Chromium DevTools Protocol")
+
+        try:
+            ws = _CdpWebSocket(
+                str(ver_info["webSocketDebuggerUrl"]),
+                on_event=self._on_cdp_event,
+                on_disconnect=self._on_ws_disconnect,
+                timeout=5.0,
+            )
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            raise
+
+        with self._lock:
+            self._proc = proc
+            self._ws = ws
+            self._cdp_port = cdp_port
+            self._user_agent = str(ver_info.get("User-Agent") or USER_AGENT)
+
+        try:
+            ws.call(
+                "Browser.setDownloadBehavior",
+                {"behavior": "allowAndName", "downloadPath": str(staging_dir), "eventsEnabled": True},
+                timeout=4.0,
+            )
+            ws.call("Target.setDiscoverTargets", {"discover": True}, timeout=4.0)
+            t_res = ws.call("Target.getTargets", {}, timeout=3.0)
+            for t in t_res.get("targetInfos") or []:
+                if t.get("type") == "page":
+                    self._bind_primary_target(str(t.get("targetId") or ""))
+                    break
+        except Exception as exc:
+            self._terminate_proc()
+            raise RuntimeError(f"Failed initializing Chromium CDP capture: {exc}") from exc
+
+    def _bind_primary_target(self, target_id: str) -> None:
+        if not target_id or not self._ws:
+            return
+        try:
+            att = self._ws.call("Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=3.0)
+            sid = str(att.get("sessionId") or "")
+            with self._lock:
+                self._primary_target_id = target_id
+                self._primary_session_id = sid
+        except Exception:
+            with self._lock:
+                self._primary_target_id = target_id
+
+    def _navigate_existing(self, url: str) -> bool:
+        with self._lock:
+            ws = self._ws
+            sid = self._primary_session_id
+            tid = self._primary_target_id
+        if ws is None or ws._closed:
+            return False
+        try:
+            if not sid and tid:
+                self._bind_primary_target(tid)
+                sid = self._primary_session_id
+            if sid:
+                ws.call("Page.navigate", {"url": url}, timeout=4.0, session_id=sid)
+                try:
+                    ws.send("Page.bringToFront", {}, session_id=sid)
+                except Exception:
+                    pass
+                return True
+            created = ws.call("Target.createTarget", {"url": url}, timeout=4.0)
+            new_tid = str(created.get("targetId") or "")
+            if tid and new_tid and tid != new_tid:
+                try:
+                    ws.send("Target.closeTarget", {"targetId": tid})
+                except Exception:
+                    pass
+            if new_tid:
+                self._bind_primary_target(new_tid)
+                return True
+        except Exception:
+            return False
+        return False
+
+    def _on_ws_disconnect(self) -> None:
+        with self._lock:
+            stale = [(gid, st) for gid, st in self._live_downloads.items() if st.get("handoff_mode") != "http"]
+            self._live_downloads.clear()
+        self._terminate_proc()
+        for _gid, st in stale:
+            dl_item = st.get("dl_item")
+            if st.get("handoff_mode") == "browser" and dl_item is not None and not st.get("cancelled"):
+                self.bridge.downloader.fail_webkit_download(dl_item.id, "Capture browser window closed before download finished")
+
+    def _on_cdp_event(self, method: str, params: dict[str, Any]) -> None:
+        if method in ("Target.targetCreated", "Target.targetInfoChanged"):
+            tinfo = params.get("targetInfo") or {}
+            if tinfo.get("type") != "page":
+                return
+            tid = str(tinfo.get("targetId") or "")
+            turl = str(tinfo.get("url") or "")
+            if not tid:
+                return
+            with self._lock:
+                if not self._primary_target_id:
+                    self._bind_primary_target(tid)
+                is_primary = tid == self._primary_target_id
+                orig_url = self._context.get("orig_url", "")
+                unwrap = self._unwrap_mode
+                ws = self._ws
+            if not is_primary:
+                if turl and not turl.startswith("about:"):
+                    if is_known_ad_url(turl) or (not unwrap and not is_allowed_capture_navigation(turl, orig_url)):
+                        if ws is not None:
+                            try:
+                                ws.send("Target.closeTarget", {"targetId": tid})
+                            except Exception:
+                                pass
+                return
+            if turl:
+                with self._lock:
+                    self._current_url = turl
+                if (
+                    unwrap
+                    and not turl.startswith(("about:", "data:", "blob:"))
+                    and not is_known_ad_url(turl)
+                    and not is_ad_shortener_host(turl)
+                    and (is_file_host(turl) or is_media_host(turl) or turl.lower().startswith("magnet:"))
+                ):
+                    with self._lock:
+                        self._unwrap_mode = False
+                        grabbed_id = self._context.get("grabbed_id", "")
+                    threading.Thread(
+                        target=self._handle_unwrap,
+                        args=(grabbed_id, turl),
+                        daemon=True,
+                    ).start()
+            return
+
+        if method == "Target.targetDestroyed":
+            tid = str(params.get("targetId") or "")
+            with self._lock:
+                is_primary = tid and tid == self._primary_target_id
+                has_active_stream = any(st.get("handoff_mode") == "browser" for st in self._live_downloads.values())
+            if is_primary and not has_active_stream:
+                threading.Thread(target=self.close_window, kwargs={"force": False}, daemon=True).start()
+            return
+
+        if method == "Browser.downloadWillBegin":
+            guid = str(params.get("guid") or "")
+            dl_url = str(params.get("url") or "")
+            sugg = str(params.get("suggestedFilename") or "")
+            if not guid or not dl_url:
+                return
+            with self._lock:
+                ctx = dict(self._context or {})
+                save_dir = Path(ctx.get("save_dir") or self.bridge.settings.download_dir)
+                orig_url = ctx.get("orig_url", "") or dl_url
+                referer = self._current_url or orig_url
+                fname = sanitize_filename(sugg or filename_from_url(dl_url), "capture_download")
+                cap_state: dict[str, Any] = {
+                    "id": guid,
+                    "orig_url": orig_url,
+                    "save_dir": save_dir,
+                    "grabbed_id": ctx.get("grabbed_id", ""),
+                    "replace_download_id": ctx.get("replace_download_id", ""),
+                    "referer": referer,
+                    "final_url": dl_url,
+                    "filename": fname,
+                    "mime": "",
+                    "total_bytes": 0,
+                    "bytes_received": 0,
+                    "last_bytes": 0,
+                    "last_tick": time.monotonic(),
+                    "speed_window": [],
+                    "part_path": self._staging_dir / guid,
+                    "target_path": save_dir / fname,
+                    "handoff_mode": "probing",
+                    "finished_early": False,
+                    "early_file_path": None,
+                    "cancelled": False,
+                    "dl_item": None,
+                }
+                self._live_downloads[guid] = cap_state
+            threading.Thread(
+                target=self._handle_download_begin,
+                args=(cap_state,),
+                name=f"aether-cdp-dl-{guid[:8]}",
+                daemon=True,
+            ).start()
+            return
+
+        if method == "Browser.downloadProgress":
+            guid = str(params.get("guid") or "")
+            if not guid:
+                return
+            with self._lock:
+                st = self._live_downloads.get(guid)
+                if not st:
+                    return
+                state_str = str(params.get("state") or "")
+                received = int(params.get("receivedBytes") or 0)
+                total = int(params.get("totalBytes") or 0)
+                file_path_str = str(params.get("filePath") or "")
+                now = time.monotonic()
+                delta = max(0, received - int(st["last_bytes"]))
+                st["last_bytes"] = received
+                st["bytes_received"] = received
+                if total > 0:
+                    st["total_bytes"] = total
+                if file_path_str:
+                    st["part_path"] = Path(file_path_str)
+                win: list[tuple[float, int]] = st["speed_window"]
+                win.append((now, delta))
+                cutoff = now - 2.0
+                while win and win[0][0] < cutoff:
+                    win.pop(0)
+                bps = sum(b for _, b in win) / 2.0
+                mode = st["handoff_mode"]
+                dl_item: DownloadItem | None = st.get("dl_item")
+                cancelled = st["cancelled"]
+
+            if mode == "browser" and dl_item is not None and not cancelled:
+                self.bridge.downloader.update_webkit_progress(
+                    dl_item.id,
+                    received,
+                    total,
+                    bps,
+                )
+
+            if state_str == "completed":
+                with self._lock:
+                    st["finished_early"] = True
+                    if file_path_str:
+                        st["early_file_path"] = Path(file_path_str)
+                    mode = st["handoff_mode"]
+                    dl_item = st.get("dl_item")
+                    part_path = st.get("early_file_path") or st["part_path"]
+                    target_path = st["target_path"]
+                if mode == "http":
+                    if part_path and Path(part_path).exists():
+                        try:
+                            Path(part_path).unlink()
+                        except OSError:
+                            pass
+                    with self._lock:
+                        self._live_downloads.pop(guid, None)
+                elif mode == "browser" and dl_item is not None:
+                    self.bridge.downloader.finish_webkit_download(
+                        dl_item.id,
+                        Path(part_path),
+                        Path(target_path),
+                    )
+                    with self._lock:
+                        self._live_downloads.pop(guid, None)
+                        empty = not any(x.get("handoff_mode") == "browser" for x in self._live_downloads.values())
+                    if empty:
+                        self.close_window(force=False)
+            elif state_str == "canceled":
+                with self._lock:
+                    st = self._live_downloads.pop(guid, {})
+                part_path = st.get("part_path")
+                if part_path and Path(part_path).exists():
+                    try:
+                        Path(part_path).unlink()
+                    except OSError:
+                        pass
+                dl_item = st.get("dl_item")
+                if st.get("handoff_mode") == "browser" and not st.get("cancelled") and dl_item is not None:
+                    self.bridge.downloader.fail_webkit_download(dl_item.id, "Browser download cancelled")
+
+    def _handle_unwrap(self, grabbed_id: str, final_url: str) -> None:
+        self._export_cookies()
+        self.close_window(force=True)
+        if self._on_unwrapped_url is not None:
+            try:
+                self._on_unwrapped_url(final_url)
+                return
+            except Exception:
+                pass
+        self.bridge.on_capture_unwrapped(grabbed_id, final_url)
+
+    def _export_cookies(self) -> list[dict[str, Any]]:
+        with self._lock:
+            ws = self._ws
+        if ws is None or ws._closed:
+            return []
+        try:
+            res = ws.call("Storage.getCookies", {}, timeout=3.0)
+            raw_cookies = res.get("cookies") or []
+        except Exception:
+            return []
+        exported: list[dict[str, Any]] = []
+        for c in raw_cookies:
+            name = str(c.get("name") or "")
+            if not name:
+                continue
+            exp_raw = float(c.get("expires") or 0)
+            exp_ts = int(exp_raw) if exp_raw > 0 else 0
+            exported.append(
+                {
+                    "domain": str(c.get("domain") or ""),
+                    "path": str(c.get("path") or "/"),
+                    "name": name,
+                    "value": str(c.get("value") or ""),
+                    "secure": bool(c.get("secure")),
+                    "http_only": bool(c.get("httpOnly")),
+                    "expires": exp_ts,
+                }
+            )
+        if exported:
+            try:
+                save_capture_cookies(exported)
+            except Exception:
+                pass
+        return exported
+
+    def _minimize_window(self) -> None:
+        with self._lock:
+            ws = self._ws
+            tid = self._primary_target_id
+        if ws is None or ws._closed or not tid:
+            return
+        try:
+            win_info = ws.call("Browser.getWindowForTarget", {"targetId": tid}, timeout=2.0)
+            wid = win_info.get("windowId")
+            if wid is not None:
+                ws.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "minimized"}})
+        except Exception:
+            pass
+
+    def _handle_download_begin(self, cap_state: dict[str, Any]) -> None:
+        final_url = cap_state["final_url"]
+        exported = self._export_cookies()
+        cookie_hdr = _cookie_header_for_url(exported, final_url)
+        extra_headers: dict[str, str] = {"User-Agent": self._user_agent}
+        if cap_state["referer"]:
+            extra_headers["Referer"] = cap_state["referer"]
+        if cookie_hdr:
+            extra_headers["Cookie"] = cookie_hdr
+
+        probe_info: dict[str, Any] | None = None
+        try:
+            probe_info = probe_http(final_url, extra_headers=extra_headers, user_agent=self._user_agent)
+        except Exception:
+            probe_info = None
+
+        with self._lock:
+            if cap_state["cancelled"]:
+                return
+            finished_early = bool(cap_state["finished_early"])
+            if not finished_early and should_handoff_to_http(probe_info):
+                cap_state["handoff_mode"] = "http"
+                route_mode = "http"
+            else:
+                cap_state["handoff_mode"] = "browser"
+                route_mode = "browser"
+
+        if route_mode == "http" and probe_info is not None:
+            dl_item = _make_capture_download_item(
+                cap_state,
+                engine="http",
+                resolved_url=str(probe_info.get("resolved_url") or final_url),
+                filename=sanitize_filename(str(probe_info.get("filename") or cap_state["filename"])),
+                size_bytes=max(int(probe_info.get("content_length") or 0), cap_state["total_bytes"]),
+                supports_range=bool(probe_info.get("supports_range")),
+                extra_headers=extra_headers,
+                quality_label="Captured",
+                auto_extract=self.bridge.settings.auto_extract,
+            )
+            with self._lock:
+                ws = self._ws
+                self._live_downloads.pop(cap_state["id"], None)
+            if ws is not None and not ws._closed:
+                try:
+                    ws.call("Browser.cancelDownload", {"guid": cap_state["id"]}, timeout=2.0)
+                except Exception:
+                    pass
+            pp: Path | None = cap_state.get("part_path")
+            if pp and Path(pp).exists():
+                try:
+                    Path(pp).unlink()
+                except OSError:
+                    pass
+            self.close_window(force=False)
+            self.bridge.on_capture_completed(
+                cap_state["grabbed_id"],
+                cap_state["replace_download_id"],
+            )
+            self.bridge.downloader.enqueue_items([dl_item])
+            self.bridge.emit_event(
+                "toast",
+                {
+                    "type": "success",
+                    "title": "Captured & Downloading",
+                    "message": f"{dl_item.filename} handed off to 16-chunk engine.",
+                },
+            )
+            return
+
+        # Keep streaming inside real Chromium session (strict TLS / single-use token / finished early)
+        dl_item = _make_capture_download_item(
+            cap_state,
+            engine="webkit",
+            resolved_url=final_url,
+            filename=cap_state["filename"],
+            size_bytes=cap_state["total_bytes"],
+            supports_range=False,
+            extra_headers=extra_headers,
+            quality_label=f"{self._browser_short_name} Stream",
+            auto_extract=self.bridge.settings.auto_extract,
+        )
+        cap_state["dl_item"] = dl_item
+        registered = self.bridge.downloader.register_webkit_download(
+            dl_item,
+            lambda gid=cap_state["id"]: self._cancel_browser_download(gid),
+        )
+        cap_state["target_path"] = Path(registered.save_dir) / registered.filename
+
+        self.bridge.on_capture_completed(
+            cap_state["grabbed_id"],
+            cap_state["replace_download_id"],
+        )
+
+        with self._lock:
+            done_now = bool(cap_state["finished_early"])
+            part_now = Path(cap_state.get("early_file_path") or cap_state["part_path"])
+            target_now = Path(cap_state["target_path"])
+
+        if done_now:
+            self.bridge.downloader.finish_webkit_download(registered.id, part_now, target_now)
+            with self._lock:
+                self._live_downloads.pop(cap_state["id"], None)
+                empty = not any(x.get("handoff_mode") == "browser" for x in self._live_downloads.values())
+            if empty:
+                self.close_window(force=False)
+        else:
+            self._minimize_window()
+            self.bridge.emit_event(
+                "toast",
+                {
+                    "type": "info",
+                    "title": f"Captured ({self._browser_short_name} Stream)",
+                    "message": f"Downloading {registered.filename} via {self._browser_short_name} session.",
+                },
+            )
+
+    def _cancel_browser_download(self, guid: str) -> None:
+        with self._lock:
+            st = self._live_downloads.get(guid)
+            if st:
+                st["cancelled"] = True
+            ws = self._ws
+        if ws is not None and not ws._closed:
+            try:
+                ws.send("Browser.cancelDownload", {"guid": guid})
+            except Exception:
+                pass
+
+    def close_window(self, force: bool = True) -> None:
+        with self._lock:
+            has_active = any(st.get("handoff_mode") == "browser" for st in self._live_downloads.values())
+            if not force and has_active:
+                return
+            ws = self._ws
+        self._export_cookies()
+        if ws is not None and not ws._closed:
+            try:
+                ws.call("Browser.close", {}, timeout=1.5)
+            except Exception:
+                pass
+        self._terminate_proc()
+
+    def clear_session_data(self) -> None:
+        self.close_window(force=True)
+        root = _chromium_capture_root()
+        for sub in ("profile", "staging"):
+            target = root / sub
+            if target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+            target.mkdir(parents=True, exist_ok=True)
+            try:
+                target.chmod(0o700)
+            except OSError:
+                pass
 
 
 class CaptureSessionManager:
@@ -625,8 +1697,10 @@ class CaptureSessionManager:
         self._live_downloads: dict[str, dict[str, Any]] = {}
         self._lock = threading.RLock()
         self._hidden_mode = False
+        self._use_chromium_on_reveal = False
         self._reveal_timer_id: int | None = None
         self._settle_timer_id: int | None = None
+        self._chromium = ChromiumCaptureManager(bridge, on_unwrapped_url=self._on_unwrapped_url)
 
     def _cancel_hidden_timers(self) -> None:
         if GLib is None:
@@ -646,11 +1720,33 @@ class CaptureSessionManager:
         if self._session is None:
             data_dir, cache_dir = _session_dirs()
             self._session = WebKit.NetworkSession.new(data_dir, cache_dir)
+            try:
+                if hasattr(self._session, "set_itp_enabled"):
+                    self._session.set_itp_enabled(False)
+            except Exception:
+                pass
+            try:
+                cm = self._session.get_cookie_manager()
+                if cm is not None and hasattr(WebKit, "CookieAcceptPolicy"):
+                    cm.set_accept_policy(WebKit.CookieAcceptPolicy.ALWAYS)
+            except Exception:
+                pass
             self._session.connect("download-started", self._on_download_started)
         return self._session
 
     def is_window_open(self) -> bool:
-        return self._window is not None and self._window.is_visible()
+        return (self._window is not None and self._window.is_visible()) or self._chromium.is_running()
+
+    def _active_chromium_spec(self) -> dict[str, Any] | None:
+        pref = getattr(self.bridge.settings, "capture_browser", "auto")
+        info = detect_capture_browsers(pref)
+        active_id = str(info.get("active_browser") or "webkit")
+        if active_id == "webkit":
+            return None
+        for b in info.get("browsers") or []:
+            if b.get("id") == active_id and b.get("available"):
+                return b
+        return None
 
     def open_url(
         self,
@@ -662,18 +1758,44 @@ class CaptureSessionManager:
         hidden_first: bool = False,
         unwrap_mode: bool = False,
     ) -> None:
-        if WebKit is None or Gtk is None:
-            return
-        session = self._ensure_session()
         self._cancel_hidden_timers()
         effective_unwrap = bool(unwrap_mode or is_ad_shortener_host(url))
         effective_hidden = bool(hidden_first and not effective_unwrap and should_use_hidden_first(url))
+        chromium_spec = self._active_chromium_spec()
+        eff_save_dir = save_dir or self.bridge.settings.download_dir
         self._context = {
             "orig_url": url,
-            "save_dir": save_dir or self.bridge.settings.download_dir,
+            "save_dir": eff_save_dir,
             "grabbed_id": grabbed_id,
             "replace_download_id": replace_download_id,
         }
+
+        if not effective_hidden and chromium_spec is not None:
+            if self._window is not None:
+                try:
+                    self._window.close()
+                except Exception:
+                    pass
+                self._window = None
+            try:
+                self._chromium.open_url(
+                    url,
+                    chromium_spec,
+                    save_dir=eff_save_dir,
+                    grabbed_id=grabbed_id,
+                    replace_download_id=replace_download_id,
+                    unwrap_mode=effective_unwrap,
+                )
+                self._hidden_mode = False
+                self._use_chromium_on_reveal = False
+                return
+            except Exception:
+                # Graceful fallback to in-app WebKitGTK if system Chromium fails to launch
+                pass
+
+        if WebKit is None or Gtk is None:
+            return
+        session = self._ensure_session()
         if self._window is None:
             self._window = AetherCaptureWindow(
                 self.parent_window,
@@ -685,9 +1807,11 @@ class CaptureSessionManager:
         self._window.load_url(url, unwrap_mode=effective_unwrap)
         if effective_hidden and GLib is not None:
             self._hidden_mode = True
+            self._use_chromium_on_reveal = chromium_spec is not None
             self._reveal_timer_id = GLib.timeout_add(5000, self._reveal_hidden_window)
         else:
             self._hidden_mode = False
+            self._use_chromium_on_reveal = False
             self._window.present()
 
     def _on_unwrapped_url(self, final_url: str) -> None:
@@ -743,6 +1867,32 @@ class CaptureSessionManager:
     def _reveal_hidden_window(self) -> bool:
         self._cancel_hidden_timers()
         self._hidden_mode = False
+        use_chrom = self._use_chromium_on_reveal
+        self._use_chromium_on_reveal = False
+        if use_chrom:
+            chromium_spec = self._active_chromium_spec()
+            url = (
+                (self._window.current_uri() if self._window is not None else "")
+                or self._context.get("orig_url", "")
+            )
+            if chromium_spec is not None and url:
+                if self._window is not None:
+                    try:
+                        self._window.close()
+                    except Exception:
+                        pass
+                    self._window = None
+                try:
+                    self._chromium.open_url(
+                        url,
+                        chromium_spec,
+                        save_dir=self._context.get("save_dir", ""),
+                        grabbed_id=self._context.get("grabbed_id", ""),
+                        replace_download_id=self._context.get("replace_download_id", ""),
+                    )
+                    return False
+                except Exception:
+                    pass
         if self._window is not None:
             self._window.present()
         return False
@@ -795,13 +1945,16 @@ class CaptureSessionManager:
     def close_window(self) -> None:
         self._cancel_hidden_timers()
         self._hidden_mode = False
+        self._use_chromium_on_reveal = False
         if self._window is not None:
             self._export_session_cookies(self._window.current_uri() or self._context.get("orig_url", ""))
             self._window.close()
             self._window = None
+        self._chromium.close_window(force=False)
 
     def clear_session_data(self, on_done: Any = None) -> None:
         clear_capture_cookies()
+        self._chromium.clear_session_data()
         if WebKit is None:
             if on_done:
                 on_done()
@@ -878,6 +2031,8 @@ class CaptureSessionManager:
         wk_dl.set_allow_overwrite(True)
         wk_dl.set_destination(str(part_path))
 
+        wk_ua = self._window.effective_user_agent() if self._window is not None else USER_AGENT
+
         # Fetch WebKit cookies asynchronously, then decide fast HTTP handoff vs live WebKit stream
         cookie_mgr = self._ensure_session().get_cookie_manager()
 
@@ -920,7 +2075,7 @@ class CaptureSessionManager:
 
             threading.Thread(
                 target=self._probe_and_route,
-                args=(cap_state, cookie_hdr),
+                args=(cap_state, cookie_hdr, wk_ua),
                 name=f"aether-cap-probe-{cap_state['id']}",
                 daemon=True,
             ).start()
@@ -928,9 +2083,10 @@ class CaptureSessionManager:
         cookie_mgr.get_cookies(final_url, None, _on_cookies)
         return True
 
-    def _probe_and_route(self, cap_state: dict[str, Any], cookie_header: str) -> None:
+    def _probe_and_route(self, cap_state: dict[str, Any], cookie_header: str, user_agent: str = USER_AGENT) -> None:
         final_url = cap_state["final_url"]
-        extra_headers: dict[str, str] = {"User-Agent": USER_AGENT}
+        eff_ua = user_agent or USER_AGENT
+        extra_headers: dict[str, str] = {"User-Agent": eff_ua}
         if cap_state["referer"]:
             extra_headers["Referer"] = cap_state["referer"]
         if cookie_header:
@@ -938,7 +2094,7 @@ class CaptureSessionManager:
 
         probe_info: dict[str, Any] | None = None
         try:
-            probe_info = probe_http(final_url, extra_headers=extra_headers, user_agent=USER_AGENT)
+            probe_info = probe_http(final_url, extra_headers=extra_headers, user_agent=eff_ua)
         except Exception:
             probe_info = None
 
@@ -1054,24 +2210,16 @@ class CaptureSessionManager:
         supports_range: bool,
         extra_headers: dict[str, str],
     ) -> DownloadItem:
-        orig_url = cap_state["orig_url"] or resolved_url
-        hkey = host_key_from_url(orig_url) or host_key_from_url(resolved_url)
-        return DownloadItem(
-            url=orig_url,
+        return _make_capture_download_item(
+            cap_state,
+            engine=engine,
             resolved_url=resolved_url,
             filename=filename,
-            package_name="Browser Capture" if not hkey else hkey.capitalize(),
-            save_dir=str(cap_state["save_dir"]),
-            engine=engine,
-            format_id="best",
-            quality_label="Captured" if engine == "http" else "WebKit Stream",
-            category=infer_category(filename, cap_state.get("mime", "")),
-            total_bytes=int(size_bytes),
+            size_bytes=size_bytes,
             supports_range=supports_range,
-            auto_extract=self.bridge.settings.auto_extract,
-            host_key=hkey,
             extra_headers=extra_headers,
-            status="queued" if engine == "http" else "downloading",
+            quality_label="Captured" if engine == "http" else "WebKit Stream",
+            auto_extract=self.bridge.settings.auto_extract,
         )
 
     def _on_received_data(self, cap_state: dict[str, Any], data_length: int) -> None:

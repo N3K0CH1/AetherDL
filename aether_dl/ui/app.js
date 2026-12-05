@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.2.4", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.2.5", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -52,6 +52,7 @@
       deep_page_scan: true,
       auto_start_direct: false,
       auto_open_capture: true,
+      capture_browser: "auto",
       default_quality: "best",
       cookies_browser: "none",
       show_speed_graph: true,
@@ -86,6 +87,7 @@
     speedHistory: new Array(60).fill(0),
     engines: [],
     torrentEngines: null,
+    captureBrowsers: null,
     installedPackages: {},
     updaterData: null,
     updaterChecking: false,
@@ -510,6 +512,60 @@
     }
   }
 
+  function syncCaptureBrowserUi() {
+    const info = state.captureBrowsers;
+    const sel = $("#set-capture-browser");
+    const sub = $("#capture-browser-sub");
+    if (!info || !Array.isArray(info.browsers)) {
+      if (sel && sel._syncCustomLabel) sel._syncCustomLabel();
+      return;
+    }
+    const browsers = info.browsers;
+    const avail = browsers.filter((b) => b.available);
+    const unavail = browsers.filter((b) => !b.available);
+    const bestObj = browsers.find((b) => b.id === info.best_browser);
+    const activeObj = browsers.find((b) => b.id === info.active_browser);
+
+    if (sel) {
+      sel.innerHTML = "";
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "auto";
+      autoOpt.textContent = bestObj ? `Auto — ${bestObj.short_name}` : "Auto (Best Available)";
+      sel.appendChild(autoOpt);
+
+      avail.forEach((br) => {
+        const opt = document.createElement("option");
+        opt.value = br.id;
+        opt.textContent = `${br.name}${br.recommended && br.id !== "webkit" ? " (Best)" : ""}`;
+        opt.title = br.note || "";
+        sel.appendChild(opt);
+      });
+
+      unavail.forEach((br) => {
+        const opt = document.createElement("option");
+        opt.value = br.id;
+        opt.disabled = true;
+        opt.dataset.disabledLabel = "Not installed";
+        opt.textContent = br.name;
+        opt.title = br.note || "Not installed";
+        sel.appendChild(opt);
+      });
+
+      const wanted = state.settings.capture_browser || "auto";
+      const canUse = wanted === "auto" || avail.some((b) => b.id === wanted);
+      sel.value = canUse ? wanted : "auto";
+      if (sel._syncCustomLabel) sel._syncCustomLabel();
+    }
+
+    if (sub && activeObj) {
+      if (activeObj.id !== "webkit") {
+        sub.textContent = `Active: ${activeObj.name} • Full Cloudflare Turnstile compatibility`;
+      } else {
+        sub.textContent = "Active: Built-in WebKitGTK • Install Chrome, Chromium, or Brave for strictest Cloudflare sites";
+      }
+    }
+  }
+
   function syncSettingsForm() {
     $("#set-download-dir").value = state.settings.download_dir || "";
     $("#set-auto-extract").checked = !!state.settings.auto_extract;
@@ -522,6 +578,7 @@
     $("#set-deep-scan").checked = !!state.settings.deep_page_scan;
     $("#set-auto-start-direct").checked = !!state.settings.auto_start_direct;
     if ($("#set-auto-open-capture")) $("#set-auto-open-capture").checked = state.settings.auto_open_capture !== false;
+    if ($("#set-capture-browser")) $("#set-capture-browser").value = state.settings.capture_browser || "auto";
     $("#set-default-quality").value = state.settings.default_quality || "best";
     $("#set-cookies-browser").value = state.settings.cookies_browser || "none";
     $("#set-cookies-file").value = state.settings.cookies_file || "";
@@ -545,6 +602,7 @@
     }
     syncDebridUi();
     syncTorrentEngineUi();
+    syncCaptureBrowserUi();
 
     const summaryEl = $("#settings-pkg-summary");
     if (summaryEl && state.installedPackages && Object.keys(state.installedPackages).length) {
@@ -565,6 +623,10 @@
         if (res && res.torrent_engines) {
           state.torrentEngines = res.torrent_engines;
           syncTorrentEngineUi();
+        }
+        if (res && res.capture_browsers) {
+          state.captureBrowsers = res.capture_browsers;
+          syncCaptureBrowserUi();
         }
         return res;
       })
@@ -1414,10 +1476,15 @@
   }
 
   function openCapturePromptModal() {
+    const capInfo = state.captureBrowsers;
+    const activeBr = capInfo && Array.isArray(capInfo.browsers)
+      ? capInfo.browsers.find((b) => b.id === capInfo.active_browser)
+      : null;
+    const activeLabel = activeBr ? activeBr.name : "Verification Browser";
     openModal(
-      "Built-in Browser Capture",
-      `<p>Open any filehost, Cloudflare-protected page, or member download link in AetherDL's built-in capture window. Once you complete any check and click Download, AetherDL intercepts the transfer automatically:</p>
-       <input type="text" id="capture-url-input" class="glass-input" placeholder="https://workupload.com/file/..." style="width:100%" />
+      "Browser Verification & Capture",
+      `<p>Open any filehost, Cloudflare Turnstile page, or member download link using <strong>${esc(activeLabel)}</strong>. Complete any human check and click Download — AetherDL intercepts the transfer automatically:</p>
+       <input type="text" id="capture-url-input" class="glass-input" placeholder="https://rapidgator.net/file/..." style="width:100%" />
        <div style="display:flex;justify-content:flex-end;gap:8px">
          <button class="glass-btn subtle" id="btn-cap-cancel" type="button">Cancel</button>
          <button class="glass-btn primary glow-cta" id="btn-cap-open" type="button">Open Capture Window</button>
@@ -2273,6 +2340,9 @@
     if ($("#set-auto-open-capture")) {
       $("#set-auto-open-capture").addEventListener("change", (e) => updateSetting({ auto_open_capture: e.target.checked }));
     }
+    if ($("#set-capture-browser")) {
+      $("#set-capture-browser").addEventListener("change", (e) => updateSetting({ capture_browser: e.target.value }));
+    }
     if ($("#btn-clear-capture-session")) {
       $("#btn-clear-capture-session").addEventListener("click", () => {
         callBackend("capture_clear_session")
@@ -2562,6 +2632,7 @@
         state.speedHistory = data.speed_history || state.speedHistory;
         state.engines = data.engines || [];
         state.torrentEngines = data.torrent_engines || null;
+        state.captureBrowsers = data.capture_browsers || null;
         state.installedPackages = data.installed_packages || {};
         if (data.quotas) state.quotas = data.quotas;
 

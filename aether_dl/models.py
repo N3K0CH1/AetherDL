@@ -12,6 +12,7 @@ from typing import Any
 
 VALID_COOKIES_BROWSERS = ("none", "file", "firefox", "librewolf", "waterfox", "chrome", "chromium", "brave", "edge", "vivaldi", "opera")
 VALID_TORRENT_ENGINES = ("auto", "libtorrent", "qbittorrent", "transmission", "rtorrent", "aria2c")
+VALID_CAPTURE_BROWSERS = ("auto", "chrome", "chromium", "brave", "vivaldi", "edge", "opera", "webkit")
 
 
 def default_download_dir() -> str:
@@ -238,6 +239,7 @@ class AppSettings:
     deep_page_scan: bool = True
     auto_start_direct: bool = False
     auto_open_capture: bool = True
+    capture_browser: str = "auto"  # auto | chrome | chromium | brave | vivaldi | edge | opera | webkit
     default_quality: str = "best"  # best | 2160p | 1080p | 720p | audio_mp3 | audio_flac
     cookies_browser: str = "none"  # none | file | firefox | chrome | chromium | brave | edge | ...
     cookies_file: str = ""  # path to a Netscape cookies.txt (used when cookies_browser == "file")
@@ -263,6 +265,7 @@ class AppSettings:
     def from_dict(cls, data: dict[str, Any]) -> "AppSettings":
         defaults = cls()
         cb = str(data.get("cookies_browser", defaults.cookies_browser)).lower()
+        cb_cap = str(data.get("capture_browser", defaults.capture_browser)).lower()
         dp = str(data.get("debrid_provider", defaults.debrid_provider)).lower()
         te = str(data.get("torrent_engine", defaults.torrent_engine)).lower()
         return cls(
@@ -286,6 +289,7 @@ class AppSettings:
             deep_page_scan=bool(data.get("deep_page_scan", defaults.deep_page_scan)),
             auto_start_direct=bool(data.get("auto_start_direct", defaults.auto_start_direct)),
             auto_open_capture=bool(data.get("auto_open_capture", defaults.auto_open_capture)),
+            capture_browser=cb_cap if cb_cap in VALID_CAPTURE_BROWSERS else defaults.capture_browser,
             default_quality=(
                 data.get("default_quality")
                 if data.get("default_quality")

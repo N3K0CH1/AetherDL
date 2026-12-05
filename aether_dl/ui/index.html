@@ -190,7 +190,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge">Version 1.2.4</span>
+                  <span class="version-badge">Version 1.2.5</span>
                 </div>
                 <button class="menu-action developer-credit-item" data-cmd="open-about">
                   <span>Developer</span>
@@ -586,8 +586,18 @@
                   </label>
                   <div class="setting-row">
                     <div>
+                      <div class="switch-title">Verification Browser</div>
+                      <div class="switch-sub" id="capture-browser-sub">Auto-selecting best available verification browser…</div>
+                    </div>
+                    <select id="set-capture-browser" class="glass-select" data-custom-select="true">
+                      <option value="auto">Auto (Best Available)</option>
+                      <option value="webkit">Built-in WebKitGTK 6.0</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div>
                       <div class="switch-title">In-App Capture Session</div>
-                      <div class="switch-sub">Persistent Cloudflare &amp; host verification cookies inside AetherDL</div>
+                      <div class="switch-sub">Persistent Cloudflare &amp; host verification cookies (Chromium &amp; WebKit capture)</div>
                     </div>
                     <button class="glass-btn subtle" id="btn-clear-capture-session" type="button">Clear Session</button>
                   </div>
@@ -820,7 +830,7 @@
               <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
             </div>
             <div class="telemetry-right">
-              <span class="telemetry-ver">AetherDL • Version 1.2.4</span>
+              <span class="telemetry-ver">AetherDL • Version 1.2.5</span>
             </div>
           </footer>
         </main>

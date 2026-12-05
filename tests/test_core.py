@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.4")
+        self.assertEqual(APP_VERSION, "1.2.5")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.4")
+                self.assertEqual(init_data["app"]["version"], "1.2.5")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1090,6 +1090,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_v114_cookie_jar_handles_8_columns_and_httponly(self) -> None:
         import warnings
+        from unittest.mock import patch
         from aether_dl.cookies import _sanitize_netscape_file, load_cookie_jar
 
         cookie_text = "\n".join([
@@ -1104,7 +1105,10 @@ class AetherCoreTests(unittest.TestCase):
             ck_path = Path(tmp) / "cookies.txt"
             ck_path.write_text(cookie_text, encoding="utf-8")
 
-            with warnings.catch_warnings(record=True) as caught:
+            with (
+                patch("aether_dl.cookies._capture_cookies_path", return_value=Path(tmp) / "no_capture.txt"),
+                warnings.catch_warnings(record=True) as caught,
+            ):
                 warnings.simplefilter("always")
                 jar = load_cookie_jar("file", str(ck_path))
                 self.assertEqual(
@@ -2600,6 +2604,212 @@ class AetherCoreTests(unittest.TestCase):
             rt.tell_status(gid_hex)
             self.assertEqual(rt_scgi.call_count, 2)
             self.assertEqual(rt_scgi.call_args_list[1][0][0], "d.tracker_announce")
+
+    def test_v125_capture_browser_detection_webkit_fixes_and_cdp_handoff(self) -> None:
+        import base64
+        import hashlib
+        import inspect
+        import json
+        import socket
+        import struct
+        from unittest.mock import MagicMock, patch
+        from aether_dl.web_capture import (
+            CMP_AUTO_REJECT_JS,
+            AetherCaptureWindow,
+            ChromiumCaptureManager,
+            _CdpWebSocket,
+            _cookie_header_for_url,
+            detect_capture_browsers,
+            should_use_hidden_first,
+        )
+
+        # 1. Settings persistence & validation for capture_browser
+        self.assertEqual(AppSettings().capture_browser, "auto")
+        self.assertEqual(AppSettings.from_dict({"capture_browser": "chrome"}).capture_browser, "chrome")
+        self.assertEqual(AppSettings.from_dict({"capture_browser": "bogus"}).capture_browser, "auto")
+
+        # 2. detect_capture_browsers priority: native Brave + Flatpak Chrome -> prefers Chrome under auto, honors explicit webkit
+        with (
+            patch(
+                "aether_dl.web_capture._find_browser_binary",
+                side_effect=lambda names: "/usr/bin/brave-browser" if "brave-browser" in names else None,
+            ),
+            patch(
+                "aether_dl.web_capture._find_flatpak_app",
+                side_effect=lambda ids: "com.google.Chrome" if "com.google.Chrome" in ids else None,
+            ),
+        ):
+            info_auto = detect_capture_browsers("auto")
+            self.assertEqual(info_auto["best_browser"], "chrome")
+            self.assertEqual(info_auto["active_browser"], "chrome")
+            by_id = {b["id"]: b for b in info_auto["browsers"]}
+            self.assertEqual(by_id["chrome"]["kind"], "flatpak")
+            self.assertEqual(by_id["chrome"]["command"], ["flatpak", "run", "com.google.Chrome"])
+            self.assertEqual(by_id["brave"]["kind"], "native")
+            self.assertFalse(by_id["edge"]["available"])
+
+            info_wk = detect_capture_browsers("webkit")
+            self.assertEqual(info_wk["active_browser"], "webkit")
+
+        # Falls back cleanly to webkit when no Chromium browser is installed
+        with (
+            patch("aether_dl.web_capture._find_browser_binary", return_value=None),
+            patch("aether_dl.web_capture._find_flatpak_app", return_value=None),
+        ):
+            info_none = detect_capture_browsers("chrome")
+            self.assertEqual(info_none["best_browser"], "webkit")
+            self.assertEqual(info_none["active_browser"], "webkit")
+
+        # 3. WebKitGTK hardening checks: no Chrome UA spoofing, Turnstile-aware CMP script, strict host visible-first
+        init_src = inspect.getsource(AetherCaptureWindow.__init__)
+        self.assertNotIn("set_user_agent(", init_src)
+        self.assertIn("challenges.cloudflare.com", CMP_AUTO_REJECT_JS)
+        self.assertIn("cf-turnstile", CMP_AUTO_REJECT_JS)
+        self.assertFalse(should_use_hidden_first("https://rapidgator.net/file/12345/archive.rar"))
+
+        # 4. Cookie matcher filters domain/path/secure/expiry accurately
+        cookies = [
+            {"domain": ".rapidgator.net", "path": "/", "name": "cf_clearance", "value": "tok1", "secure": True, "expires": time.time() + 3600},
+            {"domain": ".rapidgator.net", "path": "/admin", "name": "wrong_path", "value": "x", "secure": False, "expires": 0},
+            {"domain": ".other.com", "path": "/", "name": "other", "value": "y", "secure": False, "expires": 0},
+            {"domain": ".rapidgator.net", "path": "/", "name": "expired", "value": "z", "secure": False, "expires": 1000},
+        ]
+        hdr = _cookie_header_for_url(cookies, "https://dl.rapidgator.net/download/file.bin")
+        self.assertEqual(hdr, "cf_clearance=tok1")
+        self.assertEqual(_cookie_header_for_url(cookies, "http://dl.rapidgator.net/download/file.bin"), "")
+
+        # 5. Pure-Python _CdpWebSocket frame encoding, ping/pong, call() & event dispatch over local socket
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        ws_port = srv_sock.getsockname()[1]
+        events_seen: list[tuple[str, dict]] = []
+
+        def _server_ws_send(conn, opcode: int, data: bytes) -> None:
+            hdr = bytearray([0x80 | opcode])
+            n = len(data)
+            if n < 126:
+                hdr.append(n)
+            else:
+                hdr.append(126)
+                hdr.extend(struct.pack("!H", n))
+            conn.sendall(bytes(hdr) + data)
+
+        def _server_ws_recv(conn):
+            def exact(n):
+                b = b""
+                while len(b) < n:
+                    c = conn.recv(n - len(b))
+                    if not c:
+                        return b
+                    b += c
+                return b
+            b1, b2 = exact(2)
+            plen = b2 & 0x7F
+            if plen == 126:
+                plen = struct.unpack("!H", exact(2))[0]
+            mask = exact(4)
+            pl = bytes(b ^ mask[i % 4] for i, b in enumerate(exact(plen)))
+            return (b1 & 0x0F), pl
+
+        def _ws_srv_thread():
+            conn, _ = srv_sock.accept()
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += conn.recv(4096)
+            key = ""
+            for line in buf.decode().splitlines():
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+            _op, req_pl = _server_ws_recv(conn)
+            req_obj = json.loads(req_pl.decode())
+            # Send ping, expect pong, then push event and reply
+            _server_ws_send(conn, 0x9, b"hi")
+            pop, ppl = _server_ws_recv(conn)
+            assert pop == 0xA and ppl == b"hi"
+            _server_ws_send(conn, 0x1, json.dumps({"method": "Browser.testEvent", "params": {"ok": 1}}).encode())
+            _server_ws_send(conn, 0x1, json.dumps({"id": req_obj["id"], "result": {"pong": True}}).encode())
+            time.sleep(0.05)
+            conn.close()
+            srv_sock.close()
+
+        t_ws = threading.Thread(target=_ws_srv_thread, daemon=True)
+        t_ws.start()
+        ws = _CdpWebSocket(
+            f"ws://127.0.0.1:{ws_port}/devtools/browser/test",
+            on_event=lambda m, p: events_seen.append((m, p)),
+            timeout=3.0,
+        )
+        res = ws.call("Browser.getVersion", {}, timeout=3.0)
+        ws.close()
+        t_ws.join(timeout=2.0)
+        self.assertEqual(res, {"pong": True})
+        self.assertEqual(events_seen, [("Browser.testEvent", {"ok": 1})])
+
+        # 6. ChromiumCaptureManager HTTP handoff + browser-stream completion + EXDEV fallback
+        dummy_bridge = MagicMock()
+        dummy_bridge.settings.auto_extract = False
+        cmgr = ChromiumCaptureManager(dummy_bridge)
+        fake_ws = MagicMock()
+        fake_ws._closed = False
+        fake_ws.call.return_value = {"cookies": [{"domain": "example.com", "path": "/", "name": "sid", "value": "abc", "secure": False, "expires": 0}]}
+        cmgr._ws = fake_ws
+
+        with tempfile.TemporaryDirectory() as stg_tmp:
+            dummy_bridge.settings.download_dir = stg_tmp
+            staged_http = Path(stg_tmp) / "g_http"
+            staged_http.write_bytes(b"tmp")
+            cmgr._live_downloads["g_http"] = {
+                "id": "g_http",
+                "orig_url": "https://example.com/page",
+                "save_dir": Path(stg_tmp),
+                "grabbed_id": "gb1",
+                "replace_download_id": "",
+                "referer": "https://example.com/page",
+                "final_url": "https://example.com/app.zip",
+                "filename": "app.zip",
+                "mime": "",
+                "total_bytes": 1000,
+                "bytes_received": 0,
+                "last_bytes": 0,
+                "last_tick": time.monotonic(),
+                "speed_window": [],
+                "part_path": staged_http,
+                "target_path": Path(stg_tmp) / "app.zip",
+                "handoff_mode": "probing",
+                "finished_early": False,
+                "early_file_path": None,
+                "cancelled": False,
+                "dl_item": None,
+            }
+            with patch(
+                "aether_dl.web_capture.probe_http",
+                return_value={"status_code": 200, "is_html": False, "supports_range": True, "content_length": 1000, "resolved_url": "https://example.com/app.zip", "filename": "app.zip"},
+            ):
+                cmgr._handle_download_begin(cmgr._live_downloads["g_http"])
+            dummy_bridge.downloader.enqueue_items.assert_called_once()
+            enq = dummy_bridge.downloader.enqueue_items.call_args[0][0][0]
+            self.assertEqual(enq.engine, "http")
+            self.assertEqual(enq.extra_headers.get("Cookie"), "sid=abc")
+            fake_ws.call.assert_any_call("Browser.cancelDownload", {"guid": "g_http"}, timeout=2.0)
+
+        # Verify DownloadManager.finish_webkit_download falls back to shutil.move when os.replace raises EXDEV
+        with tempfile.TemporaryDirectory() as mv_tmp:
+            p_src = Path(mv_tmp) / "src.part"
+            p_dst = Path(mv_tmp) / "final.bin"
+            p_src.write_bytes(b"PAYLOAD123")
+            dm = DownloadManager(Database(Path(mv_tmp) / "t.db"), AppSettings(download_dir=mv_tmp))
+            try:
+                it = DownloadItem(url="https://x/f", resolved_url="https://x/f", filename="final.bin", save_dir=mv_tmp, engine="webkit", status="downloading")
+                reg = dm.register_webkit_download(it, lambda: None)
+                with patch("os.replace", side_effect=OSError(18, "Invalid cross-device link")):
+                    dm.finish_webkit_download(reg.id, p_src, p_dst)
+                self.assertEqual(p_dst.read_bytes(), b"PAYLOAD123")
+                self.assertEqual(dm.get_snapshot()["downloads"][0]["status"], "completed")
+            finally:
+                dm.shutdown()
 
 
 if __name__ == "__main__":

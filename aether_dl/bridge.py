@@ -29,6 +29,7 @@ from .models import AppSettings, DownloadItem, GrabbedItem
 from .platform_utils import open_path
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .updater import check_package_updates, get_installed_versions, update_packages
+from .web_capture import detect_capture_browsers
 
 if TYPE_CHECKING:
     from .app_window import AetherWindow
@@ -267,6 +268,7 @@ class Bridge:
                 "analyzing_count": analyzing,
                 "engines": get_engine_status(self.settings.torrent_engine),
                 "torrent_engines": detect_torrent_engines(self.settings.torrent_engine),
+                "capture_browsers": detect_capture_browsers(self.settings.capture_browser),
                 "installed_packages": get_installed_versions(),
                 "maximized": bool(getattr(self.window, "is_maximized", lambda: False)()),
                 **self._get_disk_usage(),
@@ -466,12 +468,14 @@ class Bridge:
             if theme_changed:
                 GLib.idle_add(self.window.set_theme_bg, new_settings.theme)
             bt_info = detect_torrent_engines(new_settings.torrent_engine)
+            cap_info = detect_capture_browsers(new_settings.capture_browser)
             engines_info = get_engine_status(new_settings.torrent_engine)
             self.emit_event("settings_updated", {**new_settings.to_dict(), **self._get_disk_usage()})
             return {
                 "settings": new_settings.to_dict(),
                 "engines": engines_info,
                 "torrent_engines": bt_info,
+                "capture_browsers": cap_info,
                 **self._get_disk_usage(),
             }
 
@@ -529,6 +533,7 @@ class Bridge:
             return {
                 "engines": get_engine_status(self.settings.torrent_engine),
                 "torrent_engines": detect_torrent_engines(self.settings.torrent_engine),
+                "capture_browsers": detect_capture_browsers(self.settings.capture_browser),
             }
 
         if action == "get_installed_packages":

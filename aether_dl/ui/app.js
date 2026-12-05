@@ -198,6 +198,25 @@
     }
   }
 
+  function syncCookiesUi() {
+    const src = state.settings.cookies_browser || "none";
+    $("#cookies-file-row").classList.toggle("hidden", src !== "file");
+    $("#cookies-test-row").classList.toggle("hidden", src === "none");
+  }
+
+  function setCookiesStatus(text, kind) {
+    const el = $("#cookies-status");
+    el.textContent = text;
+    el.style.color = kind === "ok" ? "var(--accent-emerald)" : kind === "bad" ? "var(--accent-rose)" : "";
+  }
+
+  function testCookies() {
+    setCookiesStatus("Reading cookies…", "");
+    callBackend("cookies_test", { source: state.settings.cookies_browser, file: state.settings.cookies_file || "" })
+      .then((res) => setCookiesStatus(res.message, res.ok ? "ok" : "bad"))
+      .catch((err) => setCookiesStatus(err.message, "bad"));
+  }
+
   function enhanceSelect(selectEl) {
     if (!selectEl || selectEl.dataset.enhanced === "1") return;
     selectEl.dataset.enhanced = "1";
@@ -369,6 +388,8 @@
     $("#set-auto-start-direct").checked = !!state.settings.auto_start_direct;
     $("#set-default-quality").value = state.settings.default_quality || "best";
     $("#set-cookies-browser").value = state.settings.cookies_browser || "none";
+    $("#set-cookies-file").value = state.settings.cookies_file || "";
+    syncCookiesUi();
     $("#set-glow-intensity").value = state.settings.glow_intensity || "vivid";
     $("#set-notifications").checked = !!state.settings.notifications;
     $("#set-show-graph").checked = !!state.settings.show_speed_graph;
@@ -385,7 +406,7 @@
   function updateSetting(patch) {
     Object.assign(state.settings, patch);
     applyVisualSettings();
-    callBackend("update_settings", patch).catch((e) => showToast("Settings Error", e.message, "error"));
+    return callBackend("update_settings", patch).catch((e) => showToast("Settings Error", e.message, "error"));
   }
 
   // ---------------- Live Sparkline & Telemetry ----------------
@@ -1763,7 +1784,23 @@
     $("#set-deep-scan").addEventListener("change", (e) => updateSetting({ deep_page_scan: e.target.checked }));
     $("#set-auto-start-direct").addEventListener("change", (e) => updateSetting({ auto_start_direct: e.target.checked }));
     $("#set-default-quality").addEventListener("change", (e) => updateSetting({ default_quality: e.target.value }));
-    $("#set-cookies-browser").addEventListener("change", (e) => updateSetting({ cookies_browser: e.target.value }));
+    $("#set-cookies-browser").addEventListener("change", (e) => {
+      setCookiesStatus("Not tested yet", "");
+      Promise.resolve(updateSetting({ cookies_browser: e.target.value })).then(() => {
+        syncCookiesUi();
+        const v = e.target.value;
+        if (v !== "none" && (v !== "file" || state.settings.cookies_file)) testCookies();
+      });
+    });
+    $("#btn-browse-cookies").addEventListener("click", () => {
+      callBackend("pick_cookies_file", {}).then((res) => {
+        if (res && res.path) {
+          $("#set-cookies-file").value = res.path;
+          Promise.resolve(updateSetting({ cookies_file: res.path })).then(testCookies);
+        }
+      });
+    });
+    $("#btn-test-cookies").addEventListener("click", testCookies);
     $("#set-glow-intensity").addEventListener("change", (e) => updateSetting({ glow_intensity: e.target.value }));
     $("#set-notifications").addEventListener("change", (e) => updateSetting({ notifications: e.target.checked }));
     $("#set-show-graph").addEventListener("change", (e) => updateSetting({ show_speed_graph: e.target.checked }));

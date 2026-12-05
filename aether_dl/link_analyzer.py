@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunp
 import httpx
 from bs4 import BeautifulSoup
 
+from .cookies import ydl_cookie_opts
 from .models import GrabbedItem
 
 try:
@@ -481,6 +482,7 @@ def _analyze_with_ytdlp(
     url: str,
     default_quality: str = "best",
     cookies_browser: str = "none",
+    cookies_file: str = "",
 ) -> list[GrabbedItem]:
     """Use yt-dlp to extract single video/audio or playlist entries."""
     if yt_dlp is None:
@@ -494,8 +496,7 @@ def _analyze_with_ytdlp(
         "ignoreerrors": True,
         "socket_timeout": 15,
     }
-    if cookies_browser and cookies_browser != "none":
-        ydl_opts["cookiesfrombrowser"] = (cookies_browser,)
+    ydl_opts.update(ydl_cookie_opts(cookies_browser, cookies_file))
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -668,6 +669,7 @@ def analyze_url(
     deep_page_scan: bool = True,
     default_quality: str = "best",
     cookies_browser: str = "none",
+    cookies_file: str = "",
 ) -> list[GrabbedItem]:
     """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, Cloud Share, Media, Webpage) into GrabbedItems."""
     if url.lower().startswith("data:"):
@@ -685,7 +687,8 @@ def analyze_url(
     path_lower = unquote(parsed.path).lower()
     if path_lower.endswith((".m3u8", ".mpd")):
         media_items = _analyze_with_ytdlp(
-            effective_url, default_quality=default_quality, cookies_browser=cookies_browser
+            effective_url, default_quality=default_quality, cookies_browser=cookies_browser,
+            cookies_file=cookies_file,
         )
         if media_items:
             return media_items
@@ -724,7 +727,8 @@ def analyze_url(
 
     # Phase B: yt-dlp universal media extractor (1000+ sites)
     media_items = _analyze_with_ytdlp(
-        url, default_quality=default_quality, cookies_browser=cookies_browser
+        url, default_quality=default_quality, cookies_browser=cookies_browser,
+            cookies_file=cookies_file,
     )
     if media_items:
         return media_items

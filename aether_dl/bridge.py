@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from gi.repository import GLib
 
 from . import APP_NAME, APP_VERSION, DEVELOPER, TAGLINE
+from .cookies import installed_browsers, prepare as prepare_cookies
 from .database import Database
 from .downloader import DownloadManager
 from .link_analyzer import analyze_url, extract_urls, get_engine_status
@@ -110,6 +111,10 @@ class Bridge:
                 initial,
                 lambda path: self._reply(req_id, True, {"path": path}),
             )
+            return
+
+        if action == "pick_cookies_file":
+            self.window.pick_cookies_file(lambda path: self._reply(req_id, True, {"path": path}))
             return
 
         if action == "import_link_file":
@@ -388,6 +393,17 @@ class Bridge:
             self.emit_event("settings_updated", {**new_settings.to_dict(), **self._get_disk_usage()})
             return {"settings": new_settings.to_dict(), **self._get_disk_usage()}
 
+        if action == "cookies_test":
+            res = prepare_cookies(
+                str(payload.get("source") or self.settings.cookies_browser),
+                str(payload.get("file") if payload.get("file") is not None else self.settings.cookies_file),
+                force=True,
+            )
+            return {"ok": res.ok, "count": res.count, "message": res.message}
+
+        if action == "cookies_browsers":
+            return {"browsers": installed_browsers()}
+
         if action == "get_engines":
             return {"engines": get_engine_status()}
 
@@ -450,6 +466,11 @@ class Bridge:
         def_quality = self.settings.default_quality
         auto_direct = self.settings.auto_start_direct
         cookies_browser = self.settings.cookies_browser
+        cookies_file = self.settings.cookies_file
+        if cookies_browser != "none":
+            ck = prepare_cookies(cookies_browser, cookies_file)
+            if not ck.ok:
+                self.emit_event("toast", {"type": "warning", "title": "Cookies unavailable", "message": ck.message + " Continuing without cookies."})
 
         with self._grab_lock:
             self._analyzing_count += len(urls)
@@ -463,6 +484,7 @@ class Bridge:
                     deep_page_scan=deep_scan,
                     default_quality=def_quality,
                     cookies_browser=cookies_browser,
+                    cookies_file=cookies_file,
                 )
                 for item in found:
                     if not item.save_dir:

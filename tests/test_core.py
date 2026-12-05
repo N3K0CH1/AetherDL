@@ -232,6 +232,43 @@ class AetherCoreTests(unittest.TestCase):
                 mgr.shutdown()
                 db.close()
 
+    def test_cookies_txt_and_flatpak_profile_detection(self) -> None:
+        from aether_dl import cookies as ck
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["XDG_CACHE_HOME"] = tmp
+            good = Path(tmp) / "cookies.txt"
+            good.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tSID\tabc\n"
+                "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2000000000\tHSID\tdef\n",
+                encoding="utf-8",
+            )
+            res = ck.prepare("file", str(good), force=True)
+            self.assertTrue(res.ok)
+            self.assertEqual(res.count, 2)
+            self.assertNotEqual(res.path, str(good))  # private copy, original untouched
+            self.assertEqual(ck.ydl_cookie_opts("file", str(good)), {"cookiefile": res.path})
+
+            empty = Path(tmp) / "empty.txt"
+            empty.write_text("# nothing\n", encoding="utf-8")
+            self.assertFalse(ck.prepare("file", str(empty), force=True).ok)
+            self.assertFalse(ck.prepare("file", str(Path(tmp) / "missing.txt"), force=True).ok)
+            self.assertEqual(ck.ydl_cookie_opts("file", str(empty)), {})
+            self.assertEqual(ck.ydl_cookie_opts("none"), {})
+
+            # Flatpak profile root is detected via its cookie database
+            fake = Path(tmp) / "flat" / "Default"
+            fake.mkdir(parents=True)
+            (fake / "Cookies").write_bytes(b"x")
+            orig = ck.BROWSERS["chrome"]
+            ck.BROWSERS["chrome"] = (orig[0], orig[1], [Path(tmp) / "flat"])
+            try:
+                self.assertEqual(ck.detect_profiles("chrome"), [Path(tmp) / "flat"])
+            finally:
+                ck.BROWSERS["chrome"] = orig
+            os.environ.pop("XDG_CACHE_HOME", None)
+
     def test_data_uri_download_sha256_and_priority(self) -> None:
         raw_bytes = b"AetherDL Universal Data URI Payload!"
         b64_data = base64.b64encode(raw_bytes).decode("ascii")

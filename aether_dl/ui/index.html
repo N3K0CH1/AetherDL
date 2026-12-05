@@ -557,12 +557,31 @@
                     </div>
                     <select id="set-cookies-browser" class="glass-select" data-custom-select="true">
                       <option value="none">None (Public)</option>
+                      <option value="file">cookies.txt file…</option>
                       <option value="firefox">Firefox</option>
-                      <option value="chrome">Chrome</option>
+                      <option value="librewolf">LibreWolf</option>
+                      <option value="waterfox">Waterfox</option>
+                      <option value="chrome">Google Chrome</option>
                       <option value="chromium">Chromium</option>
                       <option value="brave">Brave</option>
-                      <option value="edge">Edge</option>
+                      <option value="edge">Microsoft Edge</option>
+                      <option value="vivaldi">Vivaldi</option>
+                      <option value="opera">Opera</option>
                     </select>
+                  </div>
+                  <div class="setting-row column hidden" id="cookies-file-row">
+                    <label>cookies.txt (Netscape format)</label>
+                    <div class="input-with-btn">
+                      <input type="text" id="set-cookies-file" class="glass-input" placeholder="No file selected" readonly />
+                      <button class="glass-btn subtle" id="btn-browse-cookies" type="button">Browse…</button>
+                    </div>
+                  </div>
+                  <div class="setting-row hidden" id="cookies-test-row">
+                    <div>
+                      <div class="switch-title">Cookie Status</div>
+                      <div class="switch-sub" id="cookies-status">Not tested yet</div>
+                    </div>
+                    <button class="glass-btn subtle" id="btn-test-cookies" type="button">Test Cookies</button>
                   </div>
                 </div>
 

@@ -1,0 +1,215 @@
+"""Browser / cookies.txt session handling for yt-dlp.
+
+Resolves native, Flatpak and Snap browser profile folders, extracts the cookies once,
+and hands yt-dlp a private Netscape ``cookiefile`` copy (so the original is never modified
+and the keyring/decryption is not hit on every request).
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+try:
+    from yt_dlp.cookies import extract_cookies_from_browser
+except ImportError:  # pragma: no cover
+    extract_cookies_from_browser = None  # type: ignore[assignment]
+
+_HOME = Path.home()
+_VAR = _HOME / ".var" / "app"
+_SNAP = _HOME / "snap"
+
+# key -> (yt-dlp browser name, label, candidate profile roots)
+BROWSERS: dict[str, tuple[str, str, list[Path]]] = {
+    "firefox": ("firefox", "Firefox", [
+        Path(os.environ.get("XDG_CONFIG_HOME") or (_HOME / ".config")) / "mozilla" / "firefox",  # Firefox 147+
+        _VAR / "org.mozilla.firefox" / "config" / "mozilla" / "firefox",
+        _HOME / ".mozilla" / "firefox",
+        _VAR / "org.mozilla.firefox" / ".mozilla" / "firefox",
+        _SNAP / "firefox" / "common" / ".mozilla" / "firefox",
+    ]),
+    "librewolf": ("firefox", "LibreWolf", [
+        _HOME / ".config" / "librewolf" / "librewolf",
+        _VAR / "io.gitlab.librewolf-community" / "config" / "librewolf" / "librewolf",
+        _HOME / ".librewolf",
+        _VAR / "io.gitlab.librewolf-community" / ".librewolf",
+    ]),
+    "waterfox": ("firefox", "Waterfox", [
+        _HOME / ".waterfox",
+        _VAR / "net.waterfox.waterfox" / ".waterfox",
+    ]),
+    "chrome": ("chrome", "Google Chrome", [
+        _HOME / ".config" / "google-chrome",
+        _VAR / "com.google.Chrome" / "config" / "google-chrome",
+        _VAR / "com.google.ChromeDev" / "config" / "google-chrome-unstable",
+    ]),
+    "chromium": ("chromium", "Chromium", [
+        _HOME / ".config" / "chromium",
+        _VAR / "org.chromium.Chromium" / "config" / "chromium",
+        _VAR / "io.github.ungoogled_software.ungoogled_chromium" / "config" / "chromium",
+        _SNAP / "chromium" / "common" / "chromium",
+    ]),
+    "brave": ("brave", "Brave", [
+        _HOME / ".config" / "BraveSoftware" / "Brave-Browser",
+        _VAR / "com.brave.Browser" / "config" / "BraveSoftware" / "Brave-Browser",
+    ]),
+    "edge": ("edge", "Microsoft Edge", [
+        _HOME / ".config" / "microsoft-edge",
+        _VAR / "com.microsoft.Edge" / "config" / "microsoft-edge",
+    ]),
+    "vivaldi": ("vivaldi", "Vivaldi", [
+        _HOME / ".config" / "vivaldi",
+        _VAR / "com.vivaldi.Vivaldi" / "config" / "vivaldi",
+    ]),
+    "opera": ("opera", "Opera", [
+        _HOME / ".config" / "opera",
+        _VAR / "com.opera.Opera" / "config" / "opera",
+    ]),
+}
+
+VALID_SOURCES = ("none", "file", *BROWSERS.keys())
+CACHE_TTL_SECONDS = 120
+
+
+@dataclass
+class CookieResult:
+    ok: bool
+    path: str | None = None
+    count: int = 0
+    message: str = ""
+    source: str = ""
+
+
+_lock = threading.Lock()
+_cache: dict[tuple[str, str], tuple[float, float, CookieResult]] = {}
+
+
+def _cache_dir() -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (_HOME / ".cache")) / "aether-dl"
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        base.chmod(0o700)
+    except OSError:
+        pass
+    return base
+
+
+def _cookie_db_mtime(root: Path) -> float:
+    newest = 0.0
+    try:
+        for name in ("Cookies", "cookies.sqlite"):
+            for p in root.rglob(name):
+                newest = max(newest, p.stat().st_mtime)
+    except OSError:
+        pass
+    return newest
+
+
+def detect_profiles(key: str) -> list[Path]:
+    """Existing profile roots for a browser, most recently used first."""
+    entry = BROWSERS.get(key)
+    if not entry:
+        return []
+    found = [(root, _cookie_db_mtime(root)) for root in entry[2] if root.is_dir()]
+    found = [f for f in found if f[1] > 0]
+    found.sort(key=lambda f: f[1], reverse=True)
+    return [f[0] for f in found]
+
+
+def installed_browsers() -> list[dict[str, str]]:
+    return [
+        {"id": key, "label": label, "profile": str(profiles[0])}
+        for key, (_n, label, _r) in BROWSERS.items()
+        if (profiles := detect_profiles(key))
+    ]
+
+
+def _count_netscape(path: Path) -> int:
+    try:
+        return sum(
+            1 for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if line.strip() and (not line.startswith("#") or line.startswith("#HttpOnly_"))
+        )
+    except OSError:
+        return 0
+
+
+def _from_file(custom_file: str) -> CookieResult:
+    src = Path(custom_file).expanduser() if custom_file else None
+    if not src or not src.is_file():
+        return CookieResult(False, message="cookies.txt not found. Pick a valid Netscape-format cookies file.", source="file")
+    count = _count_netscape(src)
+    if count == 0:
+        return CookieResult(False, message="That file contains no cookies. Export it in Netscape cookies.txt format.", source="file")
+    dest = _cache_dir() / "cookies-file.txt"
+    shutil.copyfile(src, dest)
+    dest.chmod(0o600)
+    return CookieResult(True, str(dest), count, f"Loaded {count} cookies from {src.name}", "cookies.txt")
+
+
+def _from_browser(key: str) -> CookieResult:
+    if extract_cookies_from_browser is None:
+        return CookieResult(False, message="yt-dlp is not installed.", source=key)
+    ytdlp_name, label, _roots = BROWSERS[key]
+    profiles = detect_profiles(key)
+    if not profiles:
+        return CookieResult(
+            False,
+            message=f"No {label} profile with cookies found. Open {label} and sign in once, or use a cookies.txt file instead.",
+            source=label,
+        )
+    last_err = ""
+    for root in profiles:
+        try:
+            jar = extract_cookies_from_browser(ytdlp_name, str(root))
+            dest = _cache_dir() / f"cookies-{key}.txt"
+            jar.save(str(dest), ignore_discard=True, ignore_expires=True)
+            dest.chmod(0o600)
+            count = len(list(jar))
+            if count == 0:
+                last_err = "profile contains no cookies"
+                continue
+            return CookieResult(True, str(dest), count, f"Loaded {count} cookies from {label}", label)
+        except Exception as exc:  # noqa: BLE001 - surface any decryption/DB error to the user
+            last_err = str(exc) or type(exc).__name__
+    hint = ""
+    if "keyring" in last_err.lower() or "decrypt" in last_err.lower() or "secret" in last_err.lower():
+        hint = " The browser's cookie encryption key couldn't be read (unlock your keyring/KWallet), or use a cookies.txt file."
+    elif "locked" in last_err.lower():
+        hint = " Close the browser and try again."
+    return CookieResult(False, message=f"Couldn't read {label} cookies: {last_err}.{hint}", source=label)
+
+
+def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieResult:
+    """Return a ready-to-use cookie file for the chosen source (cached briefly)."""
+    if source in ("", "none"):
+        return CookieResult(True, None, 0, "Cookies disabled", "none")
+    if source != "file" and source not in BROWSERS:
+        return CookieResult(False, message=f"Unknown cookie source: {source}", source=source)
+
+    sig = custom_file if source == "file" else ""
+    key = (source, sig)
+    mtime = 0.0
+    if source == "file" and custom_file:
+        try:
+            mtime = Path(custom_file).expanduser().stat().st_mtime
+        except OSError:
+            mtime = 0.0
+    with _lock:
+        hit = _cache.get(key)
+        if hit and not force and hit[2].ok and (time.time() - hit[0]) < CACHE_TTL_SECONDS and hit[1] == mtime:
+            if hit[2].path and Path(hit[2].path).exists():
+                return hit[2]
+        result = _from_file(custom_file) if source == "file" else _from_browser(source)
+        _cache[key] = (time.time(), mtime, result)
+        return result
+
+
+def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
+    """yt-dlp options for the chosen source; empty when unavailable (never raises)."""
+    res = prepare(source, custom_file)
+    return {"cookiefile": res.path} if res.ok and res.path else {}

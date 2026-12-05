@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 
-VALID_COOKIES_BROWSERS = ("none", "firefox", "chrome", "chromium", "brave", "edge")
+VALID_COOKIES_BROWSERS = ("none", "file", "firefox", "librewolf", "waterfox", "chrome", "chromium", "brave", "edge", "vivaldi", "opera")
 
 
 def default_download_dir() -> str:
@@ -175,7 +175,8 @@ class AppSettings:
     deep_page_scan: bool = True
     auto_start_direct: bool = False
     default_quality: str = "best"  # best | 2160p | 1080p | 720p | audio_mp3 | audio_flac
-    cookies_browser: str = "none"  # none | firefox | chrome | chromium | brave | edge
+    cookies_browser: str = "none"  # none | file | firefox | chrome | chromium | brave | edge | ...
+    cookies_file: str = ""  # path to a Netscape cookies.txt (used when cookies_browser == "file")
     show_speed_graph: bool = True
     notifications: bool = True
 
@@ -213,6 +214,7 @@ class AppSettings:
                 else defaults.default_quality
             ),
             cookies_browser=cb if cb in VALID_COOKIES_BROWSERS else defaults.cookies_browser,
+            cookies_file=str(data.get("cookies_file", defaults.cookies_file) or ""),
             show_speed_graph=bool(data.get("show_speed_graph", defaults.show_speed_graph)),
             notifications=bool(data.get("notifications", defaults.notifications)),
         )

@@ -337,6 +337,29 @@ class AetherWindow(Gtk.ApplicationWindow):
 
         dialog.open(self, None, on_done)
 
+    def pick_cookies_file(self, callback: Callable[[str | None], None]) -> None:
+        dialog = Gtk.FileDialog(title="Select cookies.txt")
+        filt = Gtk.FileFilter()
+        filt.set_name("Cookies (cookies.txt)")
+        filt.add_pattern("*.txt")
+        filt.add_pattern("*.cookies")
+        any_filt = Gtk.FileFilter()
+        any_filt.set_name("All files")
+        any_filt.add_pattern("*")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(filt)
+        filters.append(any_filt)
+        dialog.set_filters(filters)
+
+        def on_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gfile = dlg.open_finish(res)
+                callback(gfile.get_path() if gfile else None)
+            except Exception:
+                callback(None)
+
+        dialog.open(self, None, on_done)
+
     def send_notification(self, title: str, body: str) -> None:
         if not self._notif_ready:
             return

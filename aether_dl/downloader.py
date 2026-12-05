@@ -19,6 +19,7 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 
+from .cookies import ydl_cookie_opts
 from .database import Database
 from .link_analyzer import (
     USER_AGENT,
@@ -1113,6 +1114,7 @@ class DownloadManager:
             fmt_choice = item.format_id
             stem = Path(sanitize_filename(item.filename, "media")).stem
             cookies_browser = self.settings.cookies_browser
+            cookies_file = self.settings.cookies_file
 
         format_map = {
             "best": "bestvideo+bestaudio/best",
@@ -1194,8 +1196,7 @@ class DownloadManager:
             "fragment_retries": 5,
             "continuedl": True,
         }
-        if cookies_browser and cookies_browser != "none":
-            ydl_opts["cookiesfrombrowser"] = (cookies_browser,)
+        ydl_opts.update(ydl_cookie_opts(cookies_browser, cookies_file))
         if self.settings.speed_limit_kbps > 0:
             ydl_opts["ratelimit"] = self.settings.speed_limit_kbps * 1024
 

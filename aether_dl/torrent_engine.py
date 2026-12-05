@@ -12,6 +12,7 @@ import pty
 import re
 import secrets
 import shutil
+import site
 import socket
 import subprocess
 import sys
@@ -67,64 +68,173 @@ _VERSION_CACHE_LOCK = threading.Lock()
 _BINARY_VERSION_CACHE: dict[tuple[str, str], str] = {}
 
 
+def _search_prefixes() -> list[str]:
+    """Return deduplicated existing filesystem prefixes for distro, Homebrew, Nix, Guix & user installs."""
+    home = str(Path.home())
+    raw_candidates: list[str] = []
+    hb_env = os.environ.get("HOMEBREW_PREFIX", "").strip()
+    if hb_env:
+        raw_candidates.append(hb_env)
+    raw_candidates.extend(
+        [
+            "/home/linuxbrew/.linuxbrew",
+            f"{home}/.linuxbrew",
+            "/opt/homebrew",
+            sys.prefix,
+            sys.base_prefix,
+            "/usr",
+            "/usr/local",
+            f"{home}/.local",
+        ]
+    )
+    nix_profiles = os.environ.get("NIX_PROFILES", "").strip()
+    if nix_profiles:
+        raw_candidates.extend(nix_profiles.split())
+    raw_candidates.extend(
+        [
+            "/run/current-system/sw",
+            f"{home}/.nix-profile",
+            "/nix/var/nix/profiles/default",
+            f"{home}/.guix-profile",
+            "/run/current-system/profile",
+        ]
+    )
+
+    prefixes: list[str] = []
+    seen: set[str] = set()
+    for p in raw_candidates:
+        if not p:
+            continue
+        norm = os.path.normpath(p)
+        if norm not in seen and os.path.isdir(norm):
+            seen.add(norm)
+            prefixes.append(norm)
+    return prefixes
+
+
+def _find_binary(name: str) -> str | None:
+    """Locate an executable on PATH or inside Homebrew, Nix, Guix, ~/.local, Snap, or Flatpak prefixes."""
+    found = shutil.which(name)
+    if found:
+        return found
+    extra_bins = [f"{p}/bin/{name}" for p in _search_prefixes()]
+    extra_bins.extend(
+        [
+            f"/snap/bin/{name}",
+            f"/var/lib/flatpak/exports/bin/{name}",
+            f"/usr/local/sbin/{name}",
+            f"/usr/sbin/{name}",
+        ]
+    )
+    for cand in extra_bins:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def _import_libtorrent() -> Any | None:
-    """Import python-libtorrent (libtorrent-rasterbar), checking distro site-packages if inside a venv."""
+    """Import python-libtorrent (libtorrent-rasterbar) across distro, Homebrew, Nix & user paths."""
     try:
         import libtorrent  # type: ignore[import-untyped]
 
         return libtorrent
-    except ImportError:
+    except (ImportError, OSError):
         pass
 
     ver = f"{sys.version_info.major}.{sys.version_info.minor}"
     abi_tag = f"cpython-{sys.version_info.major}{sys.version_info.minor}"
-    candidates = [
-        f"/usr/lib/python{ver}/site-packages",
-        f"/usr/lib64/python{ver}/site-packages",
-        f"/usr/local/lib/python{ver}/site-packages",
-        f"/usr/local/lib/python{ver}/dist-packages",
-        "/usr/lib/python3/dist-packages",
-    ]
-    for path_str in candidates:
-        if path_str in sys.path or not os.path.isdir(path_str):
+
+    raw_dirs: list[str] = []
+    py_path = os.environ.get("PYTHONPATH", "").strip()
+    if py_path:
+        raw_dirs.extend(p for p in py_path.split(os.pathsep) if p)
+    try:
+        usr_site = site.getusersitepackages()
+        if isinstance(usr_site, str) and usr_site:
+            raw_dirs.append(usr_site)
+    except Exception:
+        pass
+    try:
+        sys_sites = site.getsitepackages()
+        if isinstance(sys_sites, list):
+            raw_dirs.extend(s for s in sys_sites if isinstance(s, str) and s)
+    except Exception:
+        pass
+
+    for prefix in _search_prefixes():
+        raw_dirs.extend(
+            [
+                f"{prefix}/lib/python{ver}/site-packages",
+                f"{prefix}/lib64/python{ver}/site-packages",
+                f"{prefix}/lib/python{ver}/dist-packages",
+                f"{prefix}/lib64/python{ver}/dist-packages",
+                f"{prefix}/lib/python3/dist-packages",
+                f"{prefix}/lib64/python3/dist-packages",
+                f"{prefix}/opt/libtorrent-rasterbar/lib/python{ver}/site-packages",
+            ]
+        )
+        raw_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu/python{ver}/site-packages"))
+        raw_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu/python{ver}/dist-packages"))
+        raw_dirs.extend(glob.glob(f"{prefix}/Cellar/libtorrent-rasterbar/*/lib/python{ver}/site-packages"))
+
+    seen: set[str] = set()
+    for path_str in raw_dirs:
+        norm = os.path.normpath(path_str)
+        if norm in seen or norm in sys.path or not os.path.isdir(norm):
             continue
-        has_pkg = os.path.isfile(os.path.join(path_str, "libtorrent", "__init__.py"))
+        seen.add(norm)
+        has_pkg = os.path.isfile(os.path.join(norm, "libtorrent", "__init__.py"))
         has_so = any(
-            (abi_tag in fname or ".abi3.so" in fname)
-            for fname in glob.glob(os.path.join(path_str, "libtorrent*.so"))
+            (
+                abi_tag in os.path.basename(fname)
+                or ".abi3.so" in os.path.basename(fname)
+                or os.path.basename(fname) == "libtorrent.so"
+            )
+            for fname in glob.glob(os.path.join(norm, "libtorrent*.so"))
         )
         if has_pkg or has_so:
-            sys.path.append(path_str)
+            sys.path.append(norm)
             try:
                 import libtorrent  # type: ignore[import-untyped]
 
                 return libtorrent
-            except ImportError:
+            except (ImportError, OSError):
                 pass
     return None
 
 
 def detect_system_libtorrent_libs() -> dict[str, bool]:
-    """Detect C++ shared libraries for libtorrent-rasterbar and libtorrent-rakshasa."""
+    """Detect C++ shared libraries for libtorrent-rasterbar and libtorrent-rakshasa across prefixes."""
     rasterbar_so = bool(ctypes.util.find_library("torrent-rasterbar"))
     rakshasa_so = False
-    lib_dirs = (
-        "/usr/lib",
-        "/usr/lib64",
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/usr/local/lib",
-        "/usr/local/lib64",
-    )
+
+    lib_dirs: list[str] = []
+    ld_env = os.environ.get("LD_LIBRARY_PATH", "").strip()
+    if ld_env:
+        lib_dirs.extend(p for p in ld_env.split(os.pathsep) if p)
+    for prefix in _search_prefixes():
+        lib_dirs.extend(
+            [
+                f"{prefix}/lib",
+                f"{prefix}/lib64",
+                f"{prefix}/opt/libtorrent-rasterbar/lib",
+            ]
+        )
+        lib_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu"))
+
+    seen: set[str] = set()
     for ldir in lib_dirs:
-        if not os.path.isdir(ldir):
+        norm = os.path.normpath(ldir)
+        if norm in seen or not os.path.isdir(norm):
             continue
-        if not rasterbar_so and glob.glob(os.path.join(ldir, "libtorrent-rasterbar.so*")):
+        seen.add(norm)
+        if not rasterbar_so and glob.glob(os.path.join(norm, "libtorrent-rasterbar.so*")):
             rasterbar_so = True
-        if not rakshasa_so and glob.glob(os.path.join(ldir, "libtorrent.so*")):
+        if not rakshasa_so and glob.glob(os.path.join(norm, "libtorrent.so*")):
             rakshasa_so = True
         if rasterbar_so and rakshasa_so:
             break
+
     if not rakshasa_so:
         found_lt = ctypes.util.find_library("torrent")
         if found_lt and "rasterbar" not in found_lt.lower():
@@ -133,7 +243,7 @@ def detect_system_libtorrent_libs() -> dict[str, bool]:
 
 
 def has_aria2c() -> bool:
-    return shutil.which("aria2c") is not None
+    return _find_binary("aria2c") is not None
 
 
 def has_libtorrent() -> bool:
@@ -141,15 +251,15 @@ def has_libtorrent() -> bool:
 
 
 def has_qbittorrent() -> bool:
-    return shutil.which("qbittorrent-nox") is not None
+    return _find_binary("qbittorrent-nox") is not None
 
 
 def has_transmission() -> bool:
-    return shutil.which("transmission-daemon") is not None
+    return _find_binary("transmission-daemon") is not None
 
 
 def has_rtorrent() -> bool:
-    return shutil.which("rtorrent") is not None
+    return _find_binary("rtorrent") is not None
 
 
 def has_torrent_engine() -> bool:
@@ -165,7 +275,7 @@ def has_torrent_engine() -> bool:
 def _probe_binary_version(cmd: list[str], fallback: str = "Installed") -> str:
     """Run a fast CLI version probe once and cache its parsed version string."""
     exe = cmd[0]
-    path = shutil.which(exe)
+    path = _find_binary(exe)
     if not path:
         return "Not installed"
     cache_key = (path, " ".join(cmd[1:]))
@@ -218,8 +328,9 @@ def detect_torrent_engines(preferred: str = "auto") -> dict[str, Any]:
     aria_avail = has_aria2c()
     aria_ver = _probe_binary_version(["aria2c", "--version"]) if aria_avail else "Not installed"
 
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
     lt_note = (
-        "C++ libtorrent-rasterbar library found; install python3-libtorrent / pip install libtorrent to enable Python bindings"
+        f"C++ libtorrent-rasterbar detected (no matching Python {py_ver} bindings — install python3-libtorrent or pip install libtorrent)"
         if (not lt_avail and sys_libs["rasterbar_so"])
         else "In-process libtorrent-rasterbar Python bindings (uTP, UPnP/NAT-PMP, DHT, PEX)"
     )
@@ -663,7 +774,7 @@ class Aria2RpcManager:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return
-            aria2_bin = shutil.which("aria2c")
+            aria2_bin = _find_binary("aria2c")
             if not aria2_bin:
                 raise RuntimeError(
                     "aria2c is not installed. Install aria2 with your package manager to download torrents."
@@ -904,14 +1015,25 @@ class LibtorrentSessionManager:
                 "connections_limit": peers_n,
             }
             if hasattr(lt, "enc_policy"):
-                pol = lt.enc_policy.forced if require_encryption else lt.enc_policy.enabled
-                settings["out_enc_policy"] = pol
-                settings["in_enc_policy"] = pol
+                pol = (
+                    getattr(lt.enc_policy, "pe_forced", getattr(lt.enc_policy, "forced", 0))
+                    if require_encryption
+                    else getattr(lt.enc_policy, "pe_enabled", getattr(lt.enc_policy, "enabled", 1))
+                )
+                settings["out_enc_policy"] = int(pol)
+                settings["in_enc_policy"] = int(pol)
 
             if self._ses is None:
                 self._ses = lt.session(settings)
             else:
                 self._ses.apply_settings(settings)
+
+    @staticmethod
+    def _enable_sequential(handle: Any, lt: Any) -> None:
+        if hasattr(handle, "set_flags") and hasattr(lt, "torrent_flags") and hasattr(lt.torrent_flags, "sequential_download"):
+            handle.set_flags(lt.torrent_flags.sequential_download)
+        elif hasattr(handle, "set_sequential_download"):
+            handle.set_sequential_download(True)
 
     def add_magnet(self, magnet_url: str, save_dir: str, sequential: bool = False) -> str:
         lt = self._require_lt()
@@ -921,6 +1043,8 @@ class LibtorrentSessionManager:
                 self.ensure_running()
             params = lt.parse_magnet_uri(magnet_url)
             params.save_path = save_dir
+            if hasattr(lt, "torrent_flags") and hasattr(params, "flags") and hasattr(lt.torrent_flags, "paused"):
+                params.flags &= ~lt.torrent_flags.paused
             existing = set(getattr(params, "trackers", []) or [])
             merged_tr = list(existing)
             for tr in DEFAULT_PUBLIC_TRACKERS:
@@ -928,8 +1052,8 @@ class LibtorrentSessionManager:
                     merged_tr.append(tr)
             params.trackers = merged_tr
             handle = self._ses.add_torrent(params)
-            if sequential and hasattr(handle, "set_sequential_download"):
-                handle.set_sequential_download(True)
+            if sequential:
+                self._enable_sequential(handle, lt)
             self._seq_counter += 1
             gid = f"lt_{self._seq_counter}_{secrets.token_hex(4)}"
             self._handles[gid] = handle
@@ -945,9 +1069,17 @@ class LibtorrentSessionManager:
                 self.ensure_running()
             info_obj = lt.bdecode(raw)
             ti = lt.torrent_info(info_obj)
-            handle = self._ses.add_torrent({"ti": ti, "save_path": save_dir})
-            if sequential and hasattr(handle, "set_sequential_download"):
-                handle.set_sequential_download(True)
+            if hasattr(lt, "add_torrent_params"):
+                atp = lt.add_torrent_params()
+                atp.ti = ti
+                atp.save_path = save_dir
+                if hasattr(lt, "torrent_flags") and hasattr(atp, "flags") and hasattr(lt.torrent_flags, "paused"):
+                    atp.flags &= ~lt.torrent_flags.paused
+                handle = self._ses.add_torrent(atp)
+            else:
+                handle = self._ses.add_torrent({"ti": ti, "save_path": save_dir})
+            if sequential:
+                self._enable_sequential(handle, lt)
             self._seq_counter += 1
             gid = f"lt_{self._seq_counter}_{secrets.token_hex(4)}"
             self._handles[gid] = handle
@@ -972,10 +1104,19 @@ class LibtorrentSessionManager:
             ul_bps = int(getattr(st, "upload_rate", 0) or 0)
             peers = int(getattr(st, "num_peers", 0) or 0)
             seeders = int(getattr(st, "num_seeds", 0) or 0)
-            paused = bool(getattr(st, "paused", False))
+            lt = _import_libtorrent()
+            if hasattr(st, "paused"):
+                paused = bool(st.paused)
+            elif hasattr(st, "flags") and lt is not None and hasattr(lt, "torrent_flags"):
+                paused = bool(st.flags & lt.torrent_flags.paused)
+            else:
+                paused = False
             is_finished = bool(getattr(st, "is_finished", False)) or (total > 0 and done >= total)
             bt_name = str(getattr(st, "name", "") or "")
-            if not bt_name and handle.has_metadata():
+            has_meta = bool(getattr(st, "has_metadata", False)) or (
+                hasattr(handle, "has_metadata") and bool(handle.has_metadata())
+            )
+            if not bt_name and has_meta:
                 try:
                     bt_name = str(handle.torrent_file().name() or "")
                 except Exception:
@@ -1082,7 +1223,7 @@ class TransmissionRpcManager:
     ) -> None:
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
-                tr_bin = shutil.which("transmission-daemon")
+                tr_bin = _find_binary("transmission-daemon")
                 if not tr_bin:
                     raise RuntimeError("transmission-daemon is not installed.")
                 self._port = _free_port()
@@ -1328,7 +1469,7 @@ class QBittorrentRpcManager:
     ) -> None:
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
-                qb_bin = shutil.which("qbittorrent-nox")
+                qb_bin = _find_binary("qbittorrent-nox")
                 if not qb_bin:
                     raise RuntimeError("qbittorrent-nox is not installed.")
                 self._port = _free_port()
@@ -1594,7 +1735,7 @@ class RtorrentSessionManager:
     ) -> None:
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
-                rt_bin = shutil.which("rtorrent")
+                rt_bin = _find_binary("rtorrent")
                 if not rt_bin:
                     raise RuntimeError("rtorrent (libtorrent-rakshasa) is not installed.")
                 if self._tmp_dir:

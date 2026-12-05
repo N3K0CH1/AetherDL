@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.1")
+        self.assertEqual(APP_VERSION, "1.2.2")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.1")
+                self.assertEqual(init_data["app"]["version"], "1.2.2")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -2244,6 +2244,119 @@ class AetherCoreTests(unittest.TestCase):
         self.assertIn("assets/icons/128.png", about_block)
         self.assertNotIn("M24 4L41 14v20L24 44", about_block)
         self.assertNotIn("<strong>BitTorrent (aria2c)</strong>", about_block)
+
+    def test_v122_universal_prefix_and_binary_discovery(self) -> None:
+        from unittest.mock import patch
+        from aether_dl.torrent_engine import _find_binary, _search_prefixes, detect_system_libtorrent_libs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brew_dir = Path(tmp) / "brew"
+            nix_dir = Path(tmp) / "nix"
+            for d in (brew_dir / "bin", brew_dir / "lib", nix_dir / "lib" / "x86_64-linux-gnu"):
+                d.mkdir(parents=True, exist_ok=True)
+            fake_rt = brew_dir / "bin" / "rtorrent"
+            fake_rt.write_text("#!/bin/sh\necho rtorrent 0.10.0\n", encoding="utf-8")
+            fake_rt.chmod(0o755)
+            (brew_dir / "lib" / "libtorrent-rasterbar.so.2.1").write_text("", encoding="utf-8")
+            (nix_dir / "lib" / "x86_64-linux-gnu" / "libtorrent.so.24").write_text("", encoding="utf-8")
+
+            with patch.dict(os.environ, {"HOMEBREW_PREFIX": str(brew_dir), "NIX_PROFILES": str(nix_dir)}):
+                prefixes = _search_prefixes()
+                self.assertIn(str(brew_dir), prefixes)
+                self.assertIn(str(nix_dir), prefixes)
+
+                with patch("shutil.which", return_value=None):
+                    self.assertEqual(_find_binary("rtorrent"), str(fake_rt))
+
+                with (
+                    patch("aether_dl.torrent_engine._search_prefixes", return_value=[str(brew_dir), str(nix_dir)]),
+                    patch("ctypes.util.find_library", return_value=None),
+                ):
+                    libs = detect_system_libtorrent_libs()
+                    self.assertTrue(libs["rasterbar_so"])
+                    self.assertTrue(libs["rakshasa_so"])
+
+    def test_v122_libtorrent_v2_session_api_compat(self) -> None:
+        import base64
+        import sys
+        import types
+        from unittest.mock import MagicMock, patch
+        from aether_dl.torrent_engine import LibtorrentSessionManager, _bencode_raw
+
+        fake_lt2 = types.ModuleType("libtorrent")
+
+        class _EncPolicy:
+            pe_disabled = 2
+            pe_enabled = 1
+            pe_forced = 0
+
+        class _TorrentFlags:
+            paused = 1 << 5
+            auto_managed = 1 << 6
+            sequential_download = 1 << 11
+
+        class _ATP:
+            def __init__(self):
+                self.ti = None
+                self.save_path = ""
+                self.flags = _TorrentFlags.paused | _TorrentFlags.auto_managed
+
+        # Note: intentionally NO `paused` or `has_metadata` methods like libtorrent 2.1+
+        fake_st = types.SimpleNamespace(
+            error="",
+            total_wanted=4096,
+            total_wanted_done=2048,
+            total_payload_upload=128,
+            download_rate=8192,
+            upload_rate=256,
+            num_peers=6,
+            num_seeds=2,
+            flags=_TorrentFlags.auto_managed,
+            is_finished=False,
+            has_metadata=True,
+            name="Ubuntu.iso",
+        )
+        fake_handle = types.SimpleNamespace(
+            is_valid=lambda: True,
+            status=lambda: fake_st,
+            set_flags=MagicMock(),
+            unset_flags=MagicMock(),
+            pause=MagicMock(),
+            resume=MagicMock(),
+        )
+        fake_ses = MagicMock()
+        fake_ses.add_torrent.return_value = fake_handle
+
+        fake_lt2.enc_policy = _EncPolicy  # type: ignore[attr-defined]
+        fake_lt2.torrent_flags = _TorrentFlags  # type: ignore[attr-defined]
+        fake_lt2.add_torrent_params = _ATP  # type: ignore[attr-defined]
+        fake_lt2.session = MagicMock(return_value=fake_ses)  # type: ignore[attr-defined]
+        fake_lt2.bdecode = MagicMock(return_value=b"decoded")  # type: ignore[attr-defined]
+        fake_lt2.torrent_info = MagicMock(return_value="ti_obj")  # type: ignore[attr-defined]
+
+        raw = _bencode_raw(
+            {
+                b"announce": b"http://127.0.0.1:9/ann",
+                b"info": {b"name": b"Ubuntu.iso", b"piece length": 16384, b"pieces": b"0" * 20, b"length": 4096},
+            }
+        )
+        with patch.dict(sys.modules, {"libtorrent": fake_lt2}):
+            mgr = LibtorrentSessionManager()
+            mgr.ensure_running(require_encryption=False)
+            ses_settings = fake_lt2.session.call_args[0][0]
+            self.assertEqual(ses_settings["out_enc_policy"], _EncPolicy.pe_enabled)
+
+            gid = mgr.add_torrent_b64(base64.b64encode(raw).decode("ascii"), "/tmp", sequential=True)
+            added_atp = fake_ses.add_torrent.call_args[0][0]
+            self.assertIsInstance(added_atp, _ATP)
+            self.assertFalse(added_atp.flags & _TorrentFlags.paused)
+            fake_handle.set_flags.assert_called_once_with(_TorrentFlags.sequential_download)
+
+            st = mgr.tell_status(gid)
+            self.assertEqual(st["status"], "active")
+            self.assertEqual(st["totalLength"], "4096")
+            self.assertEqual(st["bittorrent"]["info"]["name"], "Ubuntu.iso")
+            mgr.shutdown()
 
 
 if __name__ == "__main__":

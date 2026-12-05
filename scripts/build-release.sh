@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_VERSION="1.2.1"
+APP_VERSION="1.2.2"
 PKG_NAME="AetherDL-${APP_VERSION}-linux"
 DIST_DIR="$ROOT_DIR/dist"
 STAGE_ROOT="$(mktemp -d)"
@@ -168,14 +168,35 @@ if command -v 7z >/dev/null 2>&1 || command -v 7zz >/dev/null 2>&1 || command -v
 else
   echo "  [Optional] 7-Zip not found (.7z/.rar auto-extract limited)"
 fi
-for opt_bin in unrar unzip aria2c; do
-  if command -v "$opt_bin" >/dev/null 2>&1; then
+for opt_bin in unrar unzip aria2c qbittorrent-nox transmission-daemon rtorrent; do
+  if command -v "$opt_bin" >/dev/null 2>&1 || [[ -x "/home/linuxbrew/.linuxbrew/bin/$opt_bin" ]] || [[ -x "$HOME/.nix-profile/bin/$opt_bin" ]]; then
     echo "  [OK] $opt_bin found"
   else
     echo "  [Optional] $opt_bin not found"
   fi
 done
-if "$PYTHON_BIN" -c "import libtorrent" 2>/dev/null; then
+if "$PYTHON_BIN" -c '
+import glob, os, sys
+try:
+    import libtorrent
+    sys.exit(0)
+except ImportError:
+    pass
+v = f"{sys.version_info.major}.{sys.version_info.minor}"
+prefixes = [os.environ.get("HOMEBREW_PREFIX", ""), "/home/linuxbrew/.linuxbrew", os.path.expanduser("~/.linuxbrew"), "/usr", "/usr/local", os.path.expanduser("~/.nix-profile"), "/run/current-system/sw"]
+for p in prefixes:
+    if not p:
+        continue
+    for sp in (f"{p}/lib/python{v}/site-packages", f"{p}/lib64/python{v}/site-packages", f"{p}/lib/python{v}/dist-packages", f"{p}/lib/python3/dist-packages"):
+        if os.path.isdir(sp) and (os.path.isfile(f"{sp}/libtorrent/__init__.py") or glob.glob(f"{sp}/libtorrent*.so")):
+            sys.path.append(sp)
+            try:
+                import libtorrent
+                sys.exit(0)
+            except Exception:
+                pass
+sys.exit(1)
+' 2>/dev/null; then
   echo "  [OK] libtorrent found"
 else
   echo "  [Optional] libtorrent not found in system python (pip wheel attempted in venv on install)"
@@ -258,7 +279,7 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
 
 echo ""
-echo "AetherDL Version 1.2.1 installed successfully!"
+echo "AetherDL Version 1.2.2 installed successfully!"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "  Note: add $BIN_DIR to your PATH to run 'aether-dl' from a terminal." ;;

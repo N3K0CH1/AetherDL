@@ -166,6 +166,7 @@ def probe_http(
     url: str,
     extra_headers: dict[str, str] | None = None,
     user_agent: str | None = None,
+    cookies: Any = None,
 ) -> dict[str, Any]:
     """Perform fast HEAD (with Range GET & Referer fallback) probe to inspect headers."""
     base_headers: dict[str, str] = {"User-Agent": user_agent or USER_AGENT}
@@ -176,6 +177,7 @@ def probe_http(
         follow_redirects=True,
         timeout=httpx.Timeout(12.0, connect=8.0),
         headers=base_headers,
+        cookies=cookies,
     ) as client:
         resp: httpx.Response | None = None
         try:
@@ -200,8 +202,19 @@ def detect_captcha_or_challenge(html_text: str, status_code: int = 200) -> str |
     """Detect interactive anti-bot or CAPTCHA gates so we can report them honestly."""
     lower = html_text.lower()
     if status_code in (403, 429, 503):
-        if "cf-turnstile" in lower or "challenge-platform" in lower or "just a moment..." in lower:
+        if "cf-turnstile" in lower or "challenge-platform" in lower or "just a moment..." in lower or "<title>just a moment" in lower:
             return "Blocked by Cloudflare anti-bot challenge — open the link in your browser to download."
+    if any(
+        marker in lower
+        for marker in (
+            "are you a human",
+            "human verification",
+            "verify you are human",
+            "bot verification",
+            "please verify that you are human",
+        )
+    ):
+        return "Blocked by anti-bot verification ('Are you a human?') — open in your browser or refresh browser cookies after solving."
     if "cf-turnstile" in lower or "g-recaptcha" in lower or "h-captcha" in lower:
         if "downloadbutton" not in lower:
             return "Requires CAPTCHA verification in a web browser."

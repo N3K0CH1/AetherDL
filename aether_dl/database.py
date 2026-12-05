@@ -364,6 +364,11 @@ class Database:
             self._conn.execute("DELETE FROM host_cooldowns WHERE host = ?;", (host,))
             self._conn.commit()
 
+    def reset_host_quota_bytes(self, host: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM quota_events WHERE host = ?;", (host,))
+            self._conn.commit()
+
     def get_all_host_cooldowns(self) -> dict[str, dict[str, object]]:
         now = time.time()
         with self._lock:

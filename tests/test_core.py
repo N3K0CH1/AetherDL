@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.1.1")
+        self.assertEqual(APP_VERSION, "1.1.2")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -674,7 +674,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.1.1")
+                self.assertEqual(init_data["app"]["version"], "1.1.2")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -952,6 +952,77 @@ class AetherCoreTests(unittest.TestCase):
             parse_nextcloud_html('<div id="nextcloud"></div>', "https://cloud.example.org/s/Tok123456"),
             "https://cloud.example.org/s/Tok123456/download",
         )
+
+    def test_v112_buzzheavier_workupload_quotas_throughput_and_torrent_settings(self) -> None:
+        from aether_dl.host_resolvers import parse_buzzheavier_hx_get
+        from aether_dl.net_utils import detect_captcha_or_challenge
+        from aether_dl.quotas import QUOTA_HOSTS, QuotaTracker, host_key_from_url
+        from aether_dl.updater import MANAGED_PACKAGE_NAMES
+
+        # 1. Buzzheavier signed hx-get extraction & Workupload human-verification gate detection
+        hx_path, title_name = parse_buzzheavier_hx_get(
+            "<title>[Demo] Archive_v2.rar</title>"
+            '<a hx-get="/o8o4gv15b8qd/download?t=MTc5Nj.sig123&amp;alt=true">Download</a>'
+        )
+        self.assertEqual(hx_path, "/o8o4gv15b8qd/download?t=MTc5Nj.sig123&alt=true")
+        self.assertEqual(title_name, "[Demo] Archive_v2.rar")
+        gate_msg = detect_captcha_or_challenge("<html><head><title>workupload - Are you a human?</title></head></html>")
+        self.assertIsNotNone(gate_msg)
+        self.assertIn("human", gate_msg.lower())
+
+        # 2. Expanded QUOTA_HOSTS, sorting cooldowns first, and reset_usage
+        self.assertIn("buzzheavier", QUOTA_HOSTS)
+        self.assertIn("workupload", QUOTA_HOSTS)
+        self.assertIn("dropbox", QUOTA_HOSTS)
+        self.assertIn("yandex", QUOTA_HOSTS)
+        self.assertEqual(host_key_from_url("https://buzzheavier.com/o8o4gv15b8qd"), "buzzheavier")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "v112.db")
+            try:
+                qt = QuotaTracker(db)
+                qt.record_transfer("buzzheavier", 2048)
+                qt.set_cooldown("workupload", 600, "Are you a human? gate", exact=True)
+                snap = qt.get_snapshot()
+                self.assertEqual(snap["hosts"][0]["host"], "workupload")
+                self.assertGreater(snap["hosts"][0]["remaining_seconds"], 500)
+                qt.reset_usage("buzzheavier")
+                buzz_row = next(h for h in qt.get_snapshot()["hosts"] if h["host"] == "buzzheavier")
+                self.assertEqual(buzz_row["used_bytes"], 0)
+
+                # 3. Throughput _record_zero_if_idle drains non-zero tail cleanly when idle
+                cfg = AppSettings(
+                    download_dir=tmp,
+                    notifications=False,
+                    torrent_seed_time_mins=45,
+                    torrent_max_peers=90,
+                    torrent_listen_port=51413,
+                    torrent_enable_dht=False,
+                    torrent_require_encryption=True,
+                    torrent_sequential=True,
+                )
+                db.save_settings(cfg)
+                loaded_cfg = db.load_settings()
+                self.assertEqual(loaded_cfg.torrent_seed_time_mins, 45)
+                self.assertEqual(loaded_cfg.torrent_max_peers, 90)
+                self.assertEqual(loaded_cfg.torrent_listen_port, 51413)
+                self.assertFalse(loaded_cfg.torrent_enable_dht)
+                self.assertTrue(loaded_cfg.torrent_require_encryption)
+                self.assertTrue(loaded_cfg.torrent_sequential)
+
+                mgr = DownloadManager(db, loaded_cfg)
+                try:
+                    mgr._speed_history.append(10_500_000.0)
+                    mgr._record_zero_if_idle()
+                    self.assertEqual(mgr._speed_history[-1], 0.0)
+                finally:
+                    mgr.shutdown()
+            finally:
+                db.close()
+
+        # 4. Updater includes certifi and httpcore
+        self.assertIn("certifi", MANAGED_PACKAGE_NAMES)
+        self.assertIn("httpcore", MANAGED_PACKAGE_NAMES)
 
 
 if __name__ == "__main__":

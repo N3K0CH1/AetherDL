@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html as html_lib
 import json
 import re
 from pathlib import Path
@@ -180,6 +181,14 @@ def _browser_headers(referer: str = "") -> dict[str, str]:
     return hdrs
 
 
+def _safe_json(resp: httpx.Response) -> Any | None:
+    """Parse JSON response safely, returning None instead of crashing on HTML challenge pages."""
+    try:
+        return resp.json()
+    except Exception:
+        return None
+
+
 # ---------------- MediaFire ----------------
 
 def parse_mediafire_html(html_text: str, page_url: str) -> str | None:
@@ -212,21 +221,21 @@ def parse_mediafire_html(html_text: str, page_url: str) -> str | None:
     return None
 
 
-def _resolve_mediafire_file(url: str, client: httpx.Client) -> GrabbedItem:
+def _resolve_mediafire_file(url: str, client: httpx.Client, cookies: Any = None) -> GrabbedItem:
     resp = client.get(url, headers=_browser_headers("https://www.mediafire.com/"))
     gate = detect_captcha_or_challenge(resp.text, resp.status_code)
     if gate:
-        return _make_error_item(url, "MediaFire", gate)
+        return _make_error_item(url, "MediaFire", gate, can_open_browser=True)
     if resp.status_code >= 400:
         return _make_error_item(url, "MediaFire", f"MediaFire returned HTTP {resp.status_code}")
 
     direct = parse_mediafire_html(resp.text, str(resp.url))
     if not direct:
-        return _make_error_item(url, "MediaFire", "Could not locate MediaFire download button on page")
+        return _make_error_item(url, "MediaFire", "Could not locate MediaFire download button on page", can_open_browser=True)
 
     extra = {"Referer": "https://www.mediafire.com/"}
     try:
-        info = probe_http(direct, extra_headers=extra)
+        info = probe_http(direct, extra_headers=extra, cookies=cookies)
         if not info["is_html"] and info["status_code"] < 400:
             return _make_direct_item(
                 url=url,
@@ -251,11 +260,11 @@ def _resolve_mediafire_file(url: str, client: httpx.Client) -> GrabbedItem:
     )
 
 
-def _resolve_mediafire(url: str) -> list[GrabbedItem]:
+def _resolve_mediafire(url: str, cookies: Any = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     path = parsed.path
 
-    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(15.0, connect=8.0)) as client:
+    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(15.0, connect=8.0), cookies=cookies) as client:
         # Folder URL: /folder/{key}/...
         folder_m = re.match(r"^/folder/([a-zA-Z0-9]+)", path)
         if folder_m:
@@ -266,7 +275,8 @@ def _resolve_mediafire(url: str) -> list[GrabbedItem]:
             )
             try:
                 r = client.get(api_url, headers={"User-Agent": USER_AGENT})
-                data = r.json().get("response", {})
+                payload = _safe_json(r) or {}
+                data = payload.get("response", {}) if isinstance(payload, dict) else {}
                 files = (data.get("folder_content") or {}).get("files") or []
                 if files:
                     items: list[GrabbedItem] = []
@@ -279,7 +289,7 @@ def _resolve_mediafire(url: str) -> list[GrabbedItem]:
                         file_page = f"https://www.mediafire.com/file/{qkey}/{fname}/file"
                         # Resolve up to 10 items eagerly; remaining items refresh cleanly on download start
                         if len(items) < 10:
-                            resolved_item = _resolve_mediafire_file(file_page, client)
+                            resolved_item = _resolve_mediafire_file(file_page, client, cookies=cookies)
                             if resolved_item.size_bytes == 0 and fsize > 0:
                                 resolved_item.size_bytes = fsize
                             resolved_item.package_name = f"MediaFire ({folder_key})"
@@ -300,7 +310,7 @@ def _resolve_mediafire(url: str) -> list[GrabbedItem]:
             except Exception as exc:
                 return [_make_error_item(url, "MediaFire", f"MediaFire folder error: {exc}")]
 
-        return [_resolve_mediafire_file(url, client)]
+        return [_resolve_mediafire_file(url, client, cookies=cookies)]
 
 
 # ---------------- Google Drive ----------------
@@ -429,7 +439,7 @@ def parse_gofile_response(data: dict[str, Any], token: str, page_url: str) -> li
     return items
 
 
-def _resolve_gofile(url: str) -> list[GrabbedItem]:
+def _resolve_gofile(url: str, cookies: Any = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     m = re.match(r"^/d/([a-zA-Z0-9_-]+)", parsed.path)
     if not m:
@@ -437,37 +447,47 @@ def _resolve_gofile(url: str) -> list[GrabbedItem]:
     content_id = m.group(1)
 
     try:
-        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(15.0, connect=8.0), headers={"User-Agent": USER_AGENT}) as client:
+        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(15.0, connect=8.0), headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
             acc = client.post("https://api.gofile.io/accounts")
-            token = ((acc.json().get("data") or {}).get("token")) or ""
+            acc_json = _safe_json(acc)
+            if not isinstance(acc_json, dict):
+                gate = detect_captcha_or_challenge(acc.text, acc.status_code)
+                return [_make_error_item(url, "GoFile", gate or f"GoFile API returned HTTP {acc.status_code}", can_open_browser=True)]
+            token = ((acc_json.get("data") or {}).get("token")) or ""
             if not token:
-                return [_make_error_item(url, "GoFile", "Could not acquire GoFile guest token")]
+                return [_make_error_item(url, "GoFile", "Could not acquire GoFile guest token", can_open_browser=True)]
             wt = "4fd6sg89d7s6"
             res = client.get(
                 f"https://api.gofile.io/contents/{content_id}",
                 params={"wt": wt},
                 headers={"Authorization": f"Bearer {token}"},
             )
-            items = parse_gofile_response(res.json(), token, url)
+            res_json = _safe_json(res)
+            if not isinstance(res_json, dict):
+                return [_make_error_item(url, "GoFile", f"GoFile contents returned non-JSON HTTP {res.status_code}", can_open_browser=True)]
+            items = parse_gofile_response(res_json, token, url)
             if items:
                 return items
-            status = res.json().get("status", "unknown")
-            return [_make_error_item(url, "GoFile", f"GoFile returned status: {status}")]
+            status = res_json.get("status", "unknown")
+            return [_make_error_item(url, "GoFile", f"GoFile returned status: {status}", can_open_browser=True)]
     except Exception as exc:
         return [_make_error_item(url, "GoFile", f"GoFile error: {exc}")]
 
 
 # ---------------- Pixeldrain ----------------
 
-def _resolve_pixeldrain(url: str) -> list[GrabbedItem]:
+def _resolve_pixeldrain(url: str, cookies: Any = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
-    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(12.0, connect=8.0), headers={"User-Agent": USER_AGENT}) as client:
+    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(12.0, connect=8.0), headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
         file_m = re.match(r"^/u/([a-zA-Z0-9_-]+)", parsed.path)
         if file_m:
             fid = file_m.group(1)
             direct = f"https://pixeldrain.com/api/file/{fid}?download"
             try:
-                info = client.get(f"https://pixeldrain.com/api/file/{fid}/info").json()
+                r = client.get(f"https://pixeldrain.com/api/file/{fid}/info")
+                info = _safe_json(r) or {}
+                if r.status_code in (403, 429) or str(info.get("value") or "") == "captcha_required":
+                    return [_make_error_item(url, "Pixeldrain", f"Pixeldrain limit/CAPTCHA active ({info.get('message') or f'HTTP {r.status_code}'}). Open in browser or wait for cooldown.", can_open_browser=True)]
                 if info.get("success", True) and info.get("name"):
                     return [
                         _make_direct_item(
@@ -488,7 +508,10 @@ def _resolve_pixeldrain(url: str) -> list[GrabbedItem]:
         if list_m:
             lid = list_m.group(1)
             try:
-                data = client.get(f"https://pixeldrain.com/api/list/{lid}").json()
+                r = client.get(f"https://pixeldrain.com/api/list/{lid}")
+                data = _safe_json(r)
+                if not isinstance(data, dict):
+                    return [_make_error_item(url, "Pixeldrain", f"Pixeldrain returned non-JSON HTTP {r.status_code}", can_open_browser=True)]
                 title = sanitize_filename(data.get("title") or f"Pixeldrain ({lid})")
                 items = []
                 for f in data.get("files") or []:
@@ -551,7 +574,7 @@ def _resolve_github(url: str) -> list[GrabbedItem]:
             with httpx.Client(timeout=12.0, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}) as client:
                 r = client.get(api_url)
                 if r.status_code == 200:
-                    rel = r.json()
+                    rel = _safe_json(r) or {}
                     tag = rel.get("tag_name") or "release"
                     pkg = sanitize_filename(f"{repo} {tag}")
                     assets = rel.get("assets") or []
@@ -600,35 +623,85 @@ def _resolve_sourceforge(url: str) -> list[GrabbedItem]:
     return []
 
 
-def _resolve_buzzheavier(url: str) -> list[GrabbedItem]:
+def parse_buzzheavier_hx_get(html_text: str) -> tuple[str | None, str]:
+    """Extract signed HTMX download path and page title filename from Buzzheavier HTML."""
+    m = re.search(r"""hx-get=["']([^"']*/download(?:\?[^"']+)?)["']""", html_text)
+    hx_path = html_lib.unescape(m.group(1)) if m else None
+    t_match = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.IGNORECASE | re.DOTALL)
+    title_name = sanitize_filename(html_lib.unescape(t_match.group(1).strip())) if t_match else ""
+    return hx_path, title_name
+
+
+def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     fid = parsed.path.strip("/").split("/")[0]
     if not fid:
         return []
-    dl_endpoint = f"https://buzzheavier.com/{fid}/download"
+    origin = f"{parsed.scheme or 'https'}://{parsed.netloc}"
+    page_url = f"{origin}/{fid}"
     try:
-        with httpx.Client(follow_redirects=False, timeout=12.0, headers={"User-Agent": USER_AGENT, "Referer": url, "HX-Request": "true"}) as client:
-            r = client.get(dl_endpoint)
-            direct = r.headers.get("hx-redirect") or r.headers.get("location")
-            if direct:
-                if direct.startswith("/"):
-                    direct = f"https://buzzheavier.com{direct}"
-                info = probe_http(direct, extra_headers={"Referer": url})
+        with httpx.Client(
+            follow_redirects=True,
+            timeout=15.0,
+            headers=_browser_headers("https://buzzheavier.com/"),
+            cookies=cookies,
+        ) as client:
+            page_r = client.get(url)
+            gate = detect_captcha_or_challenge(page_r.text, page_r.status_code)
+            if gate:
+                return [_make_error_item(url, "Buzzheavier", gate, can_open_browser=True)]
+            hx_path, fallback_name = parse_buzzheavier_hx_get(page_r.text)
+            dl_endpoint = urljoin(origin, hx_path) if hx_path else f"{origin}/{fid}/download"
+
+            dl_r = client.get(
+                dl_endpoint,
+                follow_redirects=False,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Referer": str(page_r.url),
+                    "HX-Request": "true",
+                    "HX-Current-URL": str(page_r.url),
+                },
+            )
+            direct = dl_r.headers.get("hx-redirect") or dl_r.headers.get("location")
+            if not direct:
+                return [_make_error_item(url, "Buzzheavier", "Buzzheavier did not return a CDN download redirect.", can_open_browser=True)]
+            if direct.startswith("/"):
+                direct = urljoin(origin, direct)
+            if direct.rstrip("/") == page_url.rstrip("/") or direct.rstrip("/") == url.rstrip("/"):
                 return [
-                    _make_direct_item(
-                        url=url,
-                        resolved_url=info["resolved_url"],
-                        filename=info["filename"],
-                        package_name="Buzzheavier",
-                        size_bytes=int(info["content_length"] or 0),
-                        supports_range=bool(info["supports_range"]),
-                        content_type=info["content_type"],
-                        extra_headers={"Referer": url},
+                    _make_error_item(
+                        url,
+                        "Buzzheavier",
+                        "Buzzheavier rejected the signed download request (token expired or browser verification needed).",
+                        can_open_browser=True,
                     )
                 ]
-    except Exception:
-        pass
-    return []
+            extra = {"Referer": str(page_r.url)}
+            info = probe_http(direct, extra_headers=extra, cookies=cookies)
+            if info["is_html"] or info["status_code"] >= 400:
+                return [
+                    _make_error_item(
+                        url,
+                        "Buzzheavier",
+                        f"Buzzheavier CDN returned HTTP {info['status_code']} (link gated or expired).",
+                        can_open_browser=True,
+                    )
+                ]
+            return [
+                _make_direct_item(
+                    url=url,
+                    resolved_url=info["resolved_url"],
+                    filename=info["filename"] or fallback_name or f"{fid}.bin",
+                    package_name="Buzzheavier",
+                    size_bytes=int(info["content_length"] or 0),
+                    supports_range=bool(info["supports_range"]),
+                    content_type=info["content_type"],
+                    extra_headers=extra,
+                )
+            ]
+    except Exception as exc:
+        return [_make_error_item(url, "Buzzheavier", f"Buzzheavier error: {exc}", can_open_browser=True)]
 
 
 def _resolve_generic_direct(url: str, pkg_label: str) -> list[GrabbedItem]:
@@ -697,9 +770,11 @@ def _resolve_archive_org(url: str) -> list[GrabbedItem]:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
             r = client.get(f"https://archive.org/metadata/{identifier}")
             if r.status_code == 200:
-                items = parse_archive_org_metadata(identifier, r.json(), url)
-                if items:
-                    return items
+                payload = _safe_json(r)
+                if isinstance(payload, dict):
+                    items = parse_archive_org_metadata(identifier, payload, url)
+                    if items:
+                        return items
     except Exception as exc:
         return [_make_error_item(url, "Archive.org", f"Archive.org metadata error: {exc}")]
     return []
@@ -723,28 +798,31 @@ def parse_krakenfiles_html(html_text: str, page_url: str) -> tuple[str | None, s
     return (action or None), (token or None), fname
 
 
-def _resolve_krakenfiles(url: str) -> list[GrabbedItem]:
+def _resolve_krakenfiles(url: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
             resp = client.get(url)
             gate = detect_captcha_or_challenge(resp.text, resp.status_code)
             if gate:
-                return [_make_error_item(url, "Krakenfiles", gate)]
+                return [_make_error_item(url, "Krakenfiles", gate, can_open_browser=True)]
             action, token, fname = parse_krakenfiles_html(resp.text, str(resp.url))
             if not action or not token:
-                return [_make_error_item(url, "Krakenfiles", "Could not find Krakenfiles download token")]
+                return [_make_error_item(url, "Krakenfiles", "Could not find Krakenfiles download token", can_open_browser=True)]
             post_r = client.post(
                 action,
                 data={"token": token},
                 headers={"User-Agent": USER_AGENT, "Referer": str(resp.url), "X-Requested-With": "XMLHttpRequest"},
             )
-            data = post_r.json()
+            data = _safe_json(post_r)
+            if not isinstance(data, dict):
+                gate2 = detect_captcha_or_challenge(post_r.text, post_r.status_code)
+                return [_make_error_item(url, "Krakenfiles", gate2 or f"Krakenfiles returned non-JSON HTTP {post_r.status_code}", can_open_browser=True)]
             direct = str(data.get("url") or "").strip()
             if not direct:
-                return [_make_error_item(url, "Krakenfiles", f"Krakenfiles returned: {data.get('status', 'no url')}")]
+                return [_make_error_item(url, "Krakenfiles", f"Krakenfiles returned: {data.get('status', 'no url')}", can_open_browser=True)]
             extra = {"Referer": str(resp.url)}
             try:
-                info = probe_http(direct, extra_headers=extra)
+                info = probe_http(direct, extra_headers=extra, cookies=cookies)
                 return [
                     _make_direct_item(
                         url=url,
@@ -773,30 +851,51 @@ def _resolve_krakenfiles(url: str) -> list[GrabbedItem]:
 
 # ---------------- Workupload ----------------
 
-def _resolve_workupload(url: str) -> list[GrabbedItem]:
+def _resolve_workupload(url: str, cookies: Any = None) -> list[GrabbedItem]:
     m = re.match(r"^/(?:file|start)/([a-zA-Z0-9]+)", urlparse(url).path)
     if not m:
         return []
     fid = m.group(1)
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
-            start_r = client.get(f"https://workupload.com/start/{fid}")
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers("https://workupload.com/"), cookies=cookies) as client:
+            file_r = client.get(f"https://workupload.com/file/{fid}")
+            gate0 = detect_captcha_or_challenge(file_r.text, file_r.status_code)
+            if gate0:
+                return [_make_error_item(url, "Workupload", gate0, can_open_browser=True)]
+
+            start_r = client.get(
+                f"https://workupload.com/start/{fid}",
+                headers={"Referer": f"https://workupload.com/file/{fid}"},
+            )
             gate = detect_captcha_or_challenge(start_r.text, start_r.status_code)
             if gate:
-                return [_make_error_item(url, "Workupload", gate)]
+                return [_make_error_item(url, "Workupload", gate, can_open_browser=True)]
+
             api_r = client.get(
                 f"https://workupload.com/api/file/getDownloadServer/{fid}",
                 headers={"Referer": str(start_r.url), "X-Requested-With": "XMLHttpRequest"},
             )
-            payload = api_r.json()
+            gate2 = detect_captcha_or_challenge(api_r.text, api_r.status_code)
+            if gate2:
+                return [_make_error_item(url, "Workupload", gate2, can_open_browser=True)]
+            payload = _safe_json(api_r)
+            if not isinstance(payload, dict):
+                return [
+                    _make_error_item(
+                        url,
+                        "Workupload",
+                        "Workupload returned a human-verification / HTML challenge instead of a download server JSON.",
+                        can_open_browser=True,
+                    )
+                ]
             direct = str(((payload.get("data") or {}).get("url")) or "").strip()
             if not direct:
-                return [_make_error_item(url, "Workupload", "Workupload did not return a download server URL")]
+                return [_make_error_item(url, "Workupload", "Workupload did not return a download server URL", can_open_browser=True)]
             cookie_str = "; ".join(f"{k}={v}" for k, v in client.cookies.items())
             extra = {"Referer": str(start_r.url)}
             if cookie_str:
                 extra["Cookie"] = cookie_str
-            info = probe_http(direct, extra_headers=extra)
+            info = probe_http(direct, extra_headers=extra, cookies=cookies)
             return [
                 _make_direct_item(
                     url=url,
@@ -810,7 +909,7 @@ def _resolve_workupload(url: str) -> list[GrabbedItem]:
                 )
             ]
     except Exception as exc:
-        return [_make_error_item(url, "Workupload", f"Workupload error: {exc}")]
+        return [_make_error_item(url, "Workupload", f"Workupload error: {exc}", can_open_browser=True)]
 
 
 # ---------------- FuckingFast ----------------
@@ -864,6 +963,9 @@ def parse_1fichier_html(html_text: str, page_url: str) -> tuple[str | None, str 
     if ok_btn and ok_btn.get("href"):
         return str(ok_btn["href"]).strip(), None
     if "you must wait" in html_text.lower() or "please wait" in html_text.lower():
+        wm = re.search(r"wait\s+(?:at\s+least\s+)?(\d+)\s*(minute|second)s?", html_text, re.IGNORECASE)
+        if wm:
+            return None, f"1Fichier free download cooldown active (wait {wm.group(1)} {wm.group(2).lower()}(s)) — retry later or use your browser."
         return None, "1Fichier free download cooldown timer is active — retry later or wait in your browser."
     adz = soup.find("input", {"name": "adz"})
     if adz:
@@ -871,9 +973,9 @@ def parse_1fichier_html(html_text: str, page_url: str) -> tuple[str | None, str 
     return None, "Could not locate direct 1Fichier download link."
 
 
-def _resolve_1fichier(url: str) -> list[GrabbedItem]:
+def _resolve_1fichier(url: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
             r = client.get(url)
             ctype = (r.headers.get("content-type") or "").lower()
             if "html" not in ctype and r.status_code < 400:
@@ -891,8 +993,8 @@ def _resolve_1fichier(url: str) -> list[GrabbedItem]:
                 ]
             direct, err = parse_1fichier_html(r.text, str(r.url))
             if err or not direct:
-                return [_make_error_item(url, "1Fichier", err or "1Fichier extraction failed")]
-            info = probe_http(direct, extra_headers={"Referer": str(r.url)})
+                return [_make_error_item(url, "1Fichier", err or "1Fichier extraction failed", can_open_browser=True)]
+            info = probe_http(direct, extra_headers={"Referer": str(r.url)}, cookies=cookies)
             return [
                 _make_direct_item(
                     url=url,
@@ -943,7 +1045,8 @@ def _resolve_filebin(url: str) -> list[GrabbedItem]:
         with httpx.Client(follow_redirects=True, timeout=12.0, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}) as client:
             r = client.get(f"https://filebin.net/{bin_id}")
             if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
-                items = parse_filebin_response(r.json(), bin_id)
+                payload = _safe_json(r)
+                items = parse_filebin_response(payload, bin_id) if isinstance(payload, dict) else []
                 if items:
                     return items
     except Exception:
@@ -1076,9 +1179,12 @@ def _resolve_yandex_disk(url: str) -> list[GrabbedItem]:
             meta_r = client.get(api, params={"public_key": url, "limit": 100})
             if meta_r.status_code != 200:
                 return [_make_error_item(url, "Yandex Disk", f"Yandex Disk returned HTTP {meta_r.status_code}")]
-            data = meta_r.json()
+            data = _safe_json(meta_r)
+            if not isinstance(data, dict):
+                return [_make_error_item(url, "Yandex Disk", "Yandex Disk returned non-JSON response")]
             dl_r = client.get(f"{api}/download", params={"public_key": url})
-            dl_href = str(dl_r.json().get("href") or "") if dl_r.status_code == 200 else ""
+            dl_json = _safe_json(dl_r) or {}
+            dl_href = str(dl_json.get("href") or "") if (dl_r.status_code == 200 and isinstance(dl_json, dict)) else ""
             items = parse_yandex_disk_resource(data, dl_href, url)
             if items:
                 return items
@@ -1134,7 +1240,10 @@ def _resolve_pcloud(url: str) -> list[GrabbedItem]:
             if not code:
                 return [_make_error_item(url, "pCloud", "Could not find pCloud share code")]
             api_r = client.get(f"https://{api_host}/getpublinkdownload", params={"code": code})
-            items = parse_pcloud_json(api_r.json(), url, fallback_name=fallback_name)
+            p_json = _safe_json(api_r)
+            if not isinstance(p_json, dict):
+                return [_make_error_item(url, "pCloud", f"pCloud API returned HTTP {api_r.status_code}")]
+            items = parse_pcloud_json(p_json, url, fallback_name=fallback_name)
             if items and items[0].status == "ready":
                 try:
                     info = probe_http(items[0].resolved_url)
@@ -1188,7 +1297,10 @@ def _resolve_swisstransfer(url: str) -> list[GrabbedItem]:
             r = client.get(f"https://www.swisstransfer.com/api/links/{uuid}")
             if r.status_code != 200:
                 return [_make_error_item(url, "SwissTransfer", f"SwissTransfer API HTTP {r.status_code}")]
-            items = parse_swisstransfer_json(r.json(), uuid, url)
+            s_json = _safe_json(r)
+            if not isinstance(s_json, dict):
+                return [_make_error_item(url, "SwissTransfer", "SwissTransfer returned non-JSON payload")]
+            items = parse_swisstransfer_json(s_json, uuid, url)
             if items:
                 return items
     except Exception as exc:
@@ -1230,7 +1342,8 @@ def _resolve_modrinth(url: str) -> list[GrabbedItem]:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
             r = client.get(f"https://api.modrinth.com/v2/project/{quote(slug)}/version")
             if r.status_code == 200:
-                items = parse_modrinth_versions(r.json(), slug, url)
+                vers = _safe_json(r)
+                items = parse_modrinth_versions(vers, slug, url) if isinstance(vers, list) else []
                 if items:
                     return items
     except Exception as exc:
@@ -1430,6 +1543,7 @@ def resolve_file_host(
     *,
     debrid_provider: str = "none",
     debrid_api_key: str = "",
+    cookies: Any = None,
 ) -> list[GrabbedItem] | None:
     """Resolve a known file-hosting URL into direct GrabbedItem(s), or None if not matched."""
     parsed = urlparse(url)
@@ -1455,23 +1569,23 @@ def resolve_file_host(
 
     res: list[GrabbedItem] | None = None
     if host == "mediafire.com" or host.endswith(".mediafire.com"):
-        res = _resolve_mediafire(url)
+        res = _resolve_mediafire(url, cookies=cookies)
     elif host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
         res = _resolve_gdrive(url)
     elif host == "gofile.io" or host.endswith(".gofile.io"):
-        res = _resolve_gofile(url)
+        res = _resolve_gofile(url, cookies=cookies)
     elif host in ("pixeldrain.com", "www.pixeldrain.com"):
-        res = _resolve_pixeldrain(url)
+        res = _resolve_pixeldrain(url, cookies=cookies)
     elif host == "archive.org" or host.endswith(".archive.org"):
         res = _resolve_archive_org(url) or None
     elif host == "krakenfiles.com" or host.endswith(".krakenfiles.com"):
-        res = _resolve_krakenfiles(url)
+        res = _resolve_krakenfiles(url, cookies=cookies)
     elif host == "workupload.com" or host.endswith(".workupload.com"):
-        res = _resolve_workupload(url)
+        res = _resolve_workupload(url, cookies=cookies)
     elif host == "fuckingfast.co" or host.endswith(".fuckingfast.co"):
         res = _resolve_fuckingfast(url)
     elif host == "1fichier.com" or host.endswith(".1fichier.com"):
-        res = _resolve_1fichier(url)
+        res = _resolve_1fichier(url, cookies=cookies)
     elif host == "filebin.net" or host.endswith(".filebin.net"):
         res = _resolve_filebin(url) or None
     elif host in ("catbox.moe", "files.catbox.moe", "litterbox.catbox.moe", "0x0.st", "transfer.sh", "uguu.se", "pomf2.lain.la", "qu.ax", "bashupload.com", "temp.sh"):
@@ -1485,7 +1599,7 @@ def resolve_file_host(
     elif host == "sourceforge.net" or host.endswith(".sourceforge.net"):
         res = _resolve_sourceforge(url) or None
     elif host == "buzzheavier.com" or host.endswith(".buzzheavier.com"):
-        res = _resolve_buzzheavier(url) or None
+        res = _resolve_buzzheavier(url, cookies=cookies) or None
     elif "bunkr" in host or "cyberdrop" in host:
         label = "Bunkr" if "bunkr" in host else "CyberDrop"
         res = _resolve_bunkr_cyberdrop(url, label) or None

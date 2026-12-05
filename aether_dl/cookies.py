@@ -7,6 +7,7 @@ and the keyring/decryption is not hit on every request).
 
 from __future__ import annotations
 
+import http.cookiejar
 import os
 import shutil
 import threading
@@ -233,3 +234,18 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
         return {"cookiefile": str(copy_path)}
     except OSError:
         return {"cookiefile": res.path}
+
+
+def load_cookie_jar(source: str, custom_file: str = "") -> http.cookiejar.MozillaCookieJar | None:
+    """Load the prepared Netscape cookiefile into an httpx-compatible CookieJar, or None."""
+    if not source or source == "none":
+        return None
+    res = prepare(source, custom_file)
+    if not (res.ok and res.path):
+        return None
+    jar = http.cookiejar.MozillaCookieJar(res.path)
+    try:
+        jar.load(ignore_discard=True, ignore_expires=True)
+        return jar
+    except Exception:
+        return None

@@ -8,47 +8,135 @@ from urllib.parse import urlparse
 
 from .database import Database
 
-# Catalog of known quota-limited free file hosts.
-# soft_limit_bytes is informational only (0 = timer/per-file limit rather than byte cap).
+# Catalog of file hosts that enforce download caps, rate limits, or cooldowns.
+# soft_limit_bytes is informational only (0 = cooldown/rate-limit host rather than byte cap).
 QUOTA_HOSTS: dict[str, dict[str, Any]] = {
     "mega": {
         "label": "MEGA",
         "window_seconds": 6 * 3600,
-        "soft_limit_bytes": 5 * 1024 * 1024 * 1024,  # ~5 GiB rolling ~6h IP window
+        "soft_limit_bytes": 5 * 1024 * 1024 * 1024,
         "note": "Free IP window (~5 GB / ~6h). Exact reset timer arrives when limit trips (HTTP 509).",
     },
     "pixeldrain": {
         "label": "Pixeldrain",
         "window_seconds": 24 * 3600,
-        "soft_limit_bytes": 6 * 1024 * 1024 * 1024,  # ~6 GiB rolling 24h free IP cap
-        "note": "Rolling 24h IP cap (~6 GB free before throttling / HTTP 429).",
+        "soft_limit_bytes": 6 * 1024 * 1024 * 1024,
+        "note": "Rolling 24h IP cap (~6 GB free before speed throttling / HTTP 429).",
     },
     "1fichier": {
         "label": "1Fichier",
         "window_seconds": 3600,
         "soft_limit_bytes": 0,
-        "note": "Cooldown wait timer between free downloads on the same IP.",
+        "note": "Cooldown timer between free downloads on the same IP.",
     },
     "gdrive": {
         "label": "Google Drive",
         "window_seconds": 24 * 3600,
         "soft_limit_bytes": 0,
-        "note": "Shared files have a 24h global download cap when heavily mirrored.",
+        "note": "24h global download cap on heavily mirrored shared files.",
+    },
+    "gofile": {
+        "label": "GoFile",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 0,
+        "note": "Concurrent/burst rate limiting during peak server load (HTTP 429).",
+    },
+    "krakenfiles": {
+        "label": "Krakenfiles",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 0,
+        "note": "Free IP download rate & token cooldown gating.",
+    },
+    "buzzheavier": {
+        "label": "Buzzheavier",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 0,
+        "note": "Short-lived download tokens & burst IP rate limits.",
+    },
+    "mediafire": {
+        "label": "MediaFire",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 0,
+        "note": "Rate limiting / CAPTCHA challenge on rapid automated bursts.",
+    },
+    "yandex": {
+        "label": "Yandex Disk",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 0,
+        "note": "Public link daily download traffic limit when heavily shared.",
+    },
+    "pcloud": {
+        "label": "pCloud",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 0,
+        "note": "Owner public-link monthly/daily bandwidth ceiling.",
+    },
+    "workupload": {
+        "label": "Workupload",
+        "window_seconds": 3600,
+        "soft_limit_bytes": 0,
+        "note": "Human-verification gate / rate limits under high IP activity.",
+    },
+    "sendcm": {
+        "label": "Send.cm / Send.now",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 0,
+        "note": "Free download cooldown timers and IP concurrency caps.",
+    },
+    "datanodes": {
+        "label": "DataNodes",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 0,
+        "note": "Free download timer & daily host rate limits.",
+    },
+    "swisstransfer": {
+        "label": "SwissTransfer",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 0,
+        "note": "Per-link download count and burst limits.",
+    },
+    "dropbox": {
+        "label": "Dropbox",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 20 * 1024 * 1024 * 1024,
+        "note": "20 GB/day basic shared-link bandwidth cap before temporary ban (HTTP 429).",
+    },
+    "box": {
+        "label": "Box",
+        "window_seconds": 24 * 3600,
+        "soft_limit_bytes": 10 * 1024 * 1024 * 1024,
+        "note": "Shared link daily bandwidth limit on free accounts.",
     },
 }
+
+_HOST_DOMAIN_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("mega.nz", "mega.co.nz"), "mega"),
+    (("pixeldrain.com",), "pixeldrain"),
+    (("1fichier.com",), "1fichier"),
+    (("drive.google.com", "docs.google.com", "drive.usercontent.google.com"), "gdrive"),
+    (("gofile.io",), "gofile"),
+    (("krakenfiles.com",), "krakenfiles"),
+    (("buzzheavier.com",), "buzzheavier"),
+    (("mediafire.com",), "mediafire"),
+    (("disk.yandex.com", "disk.yandex.ru", "yadi.sk"), "yandex"),
+    (("pcloud.link", "my.pcloud.com", "pcloud.com"), "pcloud"),
+    (("workupload.com",), "workupload"),
+    (("send.cm", "send.now"), "sendcm"),
+    (("datanodes.to",), "datanodes"),
+    (("swisstransfer.com",), "swisstransfer"),
+    (("dropbox.com", "dropboxusercontent.com"), "dropbox"),
+    (("box.com", "boxcloud.com"), "box"),
+)
 
 
 def host_key_from_url(url: str) -> str:
     """Map a URL to its canonical quota host key, or '' if unmetered."""
     host = (urlparse(url).hostname or "").lower()
-    if host in ("mega.nz", "mega.co.nz") or host.endswith(".mega.nz") or host.endswith(".mega.co.nz"):
-        return "mega"
-    if host == "pixeldrain.com" or host.endswith(".pixeldrain.com"):
-        return "pixeldrain"
-    if host == "1fichier.com" or host.endswith(".1fichier.com"):
-        return "1fichier"
-    if host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
-        return "gdrive"
+    if not host:
+        return ""
+    for domains, key in _HOST_DOMAIN_MAP:
+        if any(host == dom or host.endswith(f".{dom}") for dom in domains):
+            return key
     return ""
 
 
@@ -79,15 +167,33 @@ class QuotaTracker:
         if host_key:
             self.db.clear_host_cooldown(host_key)
 
+    def reset_usage(self, host_key: str) -> None:
+        if host_key:
+            self.db.reset_host_quota_bytes(host_key)
+
     def get_snapshot(self) -> dict[str, Any]:
         """Return transparent per-host quota usage (this device) and exact reset countdowns."""
         now = time.time()
         cooldowns = self.db.get_all_host_cooldowns()
+        all_keys: list[str] = list(QUOTA_HOSTS.keys())
+        for ck in cooldowns:
+            if ck not in QUOTA_HOSTS:
+                all_keys.append(ck)
+
         hosts_out: list[dict[str, Any]] = []
         active_cooldowns = 0
         next_reset_at = 0.0
 
-        for hkey, meta in QUOTA_HOSTS.items():
+        for hkey in all_keys:
+            meta = QUOTA_HOSTS.get(
+                hkey,
+                {
+                    "label": hkey.capitalize(),
+                    "window_seconds": 24 * 3600,
+                    "soft_limit_bytes": 0,
+                    "note": "Server-reported rate limit / cooldown timer.",
+                },
+            )
             used = self.db.get_rolling_quota_bytes(hkey, int(meta["window_seconds"]))
             cd = cooldowns.get(hkey)
             reset_at = float(cd["reset_at"]) if cd else 0.0
@@ -118,6 +224,14 @@ class QuotaTracker:
                     "usage_scope": "Est. this device",
                 }
             )
+
+        hosts_out.sort(
+            key=lambda h: (
+                0 if h["remaining_seconds"] > 0 else (1 if h["used_bytes"] > 0 else 2),
+                -int(h["used_bytes"]),
+                str(h["label"]).lower(),
+            )
+        )
 
         return {
             "hosts": hosts_out,

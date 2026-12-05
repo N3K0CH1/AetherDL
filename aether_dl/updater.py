@@ -43,6 +43,14 @@ MANAGED_PACKAGES: list[dict[str, str]] = [
         "name": "cryptography",
         "role": "MEGA AES-CTR Streaming Decryption",
     },
+    {
+        "name": "certifi",
+        "role": "TLS Root Certificates for Secure HTTPS",
+    },
+    {
+        "name": "httpcore",
+        "role": "Low-Level HTTP/1.1 & Connection Transport",
+    },
 ]
 
 MANAGED_PACKAGE_NAMES = {pkg["name"] for pkg in MANAGED_PACKAGES}

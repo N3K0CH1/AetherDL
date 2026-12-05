@@ -1,6 +1,6 @@
 # AetherDL
 
-**Version 1.1.1** • Developer: **N3K0CH1**
+**Version 1.1.2** • Developer: **N3K0CH1**
 
 A modern Linux desktop download manager inspired by JDownloader, featuring a **Liquid Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
 
@@ -11,26 +11,26 @@ A modern Linux desktop download manager inspired by JDownloader, featuring a **L
   - **`yt-dlp` + `ffmpeg` + `deno` Integration** for 1,000+ video/audio platforms, playlists, livestreams (live or finished, with optional DVR "From Start"), dynamic Container/Resolution/Codec/Bitrate selection, and MP3/FLAC extraction.
   - **Deep Webpage Link Scraper** (BeautifulSoup4) for release pages, directory listings, and embedded media.
   - **Native MEGA (`mega.nz` / `mega.co.nz`) Engine**: Client-side API resolution for files & folders with seekable AES-128-CTR decryption, `.aetherpart` Range resume, and HTTP `509` / `X-MEGA-Time-Left` quota awareness.
-  - **BitTorrent (`magnet:` & `.torrent`)**: Loopback-only `aria2c` JSON-RPC daemon with DHT/PEX, live seeders/peers & share ratio telemetry, upload speed limit, target seed ratio, and Stop Seeding controls.
-  - **Transparent Host Quotas & Reset Timers**: Rolling-window local device byte ledger in SQLite + exact server-reported cooldown countdowns (`MEGA`, `Pixeldrain`, `1Fichier`, `Google Drive`) with live footer indicator and optional Auto-Resume After Quota Reset.
+  - **BitTorrent (`magnet:` & `.torrent`)**: Loopback-only `aria2c` JSON-RPC daemon with DHT/PEX/LPD discovery, live seeders/peers & share ratio telemetry, upload speed limit, target seed ratio, max seed time, peer limit, listen port, protocol encryption, sequential download option, and Stop Seeding controls.
+  - **Transparent Host Quotas & Reset Timers**: Dedicated **Host Quotas** tab + telemetry indicator tracking rolling-window local device byte usage across **16+ rate-limited file hosts** (`MEGA`, `Pixeldrain`, `1Fichier`, `Google Drive`, `GoFile`, `Krakenfiles`, `Buzzheavier`, `MediaFire`, `Yandex Disk`, `pCloud`, `Workupload`, `Send.cm`, `DataNodes`, `SwissTransfer`, `Dropbox`, `Box`) with exact server-reported cooldown countdowns, counter resets, and optional Auto-Resume After Quota Reset.
 - **LinkGrabber Workflow**: Paste URLs or `magnet:` links, drop `.txt`/`.torrent` files anywhere, pass URLs via CLI (`aether-dl <url>`), or let the **Wayland-aware Clipboard Monitor** auto-capture copied links.
 - **Instant Download Mode**: Use **Download Now** (`Ctrl+Shift+Enter`) or enable **Auto-Start Direct Links** in Settings to skip staging for single direct files.
 - **File Hosting, Debrid & Obfuscated Links**: 30+ hosters including **MEGA**, MediaFire (files & folders), Google Drive, GoFile, Pixeldrain, Archive.org, **Yandex Disk**, **pCloud**, **SwissTransfer**, **Modrinth**, **Qiwi.gg**, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin, Catbox/Litterbox/0x0.st/Uguu/Pomf/AnonDrop, GitHub/GitLab/Codeberg, SourceForge, Buzzheavier, Bunkr/CyberDrop, HuggingFace, Dropbox, OneDrive, Box, Mail.ru Cloud, VikingFile, Send.cm, DataNodes, and Nextcloud/OwnCloud shares — plus optional **Real-Debrid / AllDebrid / TorBox** multi-hoster unrestriction and one-click **Open in Browser** for CAPTCHA gates. FTP/FTPS, `data:` URIs, `hxxps://` and Base64-encoded URLs are understood.
 - **Batch Patterns** (`Ctrl+B`, Tools menu): expand `file[01-10].zip` into many links.
 - **Organisation**: category filters (Video, Audio, Archives, Software, Documents), collapsible LinkGrabber packages, right-click context menus, move-to-top / force-start.
 - **Integrity & Access**: SHA-256 verifier in the Transfer Inspector; browser cookies (native/Flatpak/Snap + custom `cookies.txt`) with integrated Deno EJS solver.
-- **Built-in Updater** (Tools → Package & Engine Updater): shows installed vs. latest version of yt-dlp, yt-dlp-ejs, deno, httpx, beautifulsoup4, lxml with one-click update.
+- **Built-in Updater** (Tools → Package & Engine Updater): shows installed vs. latest version of `yt-dlp`, `yt-dlp-ejs`, `deno`, `cryptography`, `certifi`, `httpcore`, `httpx`, `beautifulsoup4`, and `lxml` with one-click update.
 - **Auto-Extract Archives**: Automatically unpacks `.zip`, `.tar.gz`, `.tar.xz`, `.7z`, and `.rar` files.
-- **Liquid Glass UI**: Frosted translucent glass surfaces, interactive specular light sheen, category-colored breathing glows (with **None**, Subtle, Vivid, and Ultra Neon modes), live speed sparkline, disk telemetry footer, and Dark/Light themes.
+- **Liquid Glass UI**: Frosted translucent glass surfaces, background ambient aurora glow, adaptive glow modes (**None**, Subtle, Vivid, and Ultra Neon; cursor highlight cleanly disabled on **None** and **Light Pearl**), live speed sparkline, disk telemetry footer, and Dark/Light themes.
 
 ## Installing on Any Linux Distro (Shareable Release)
 
-Share either `dist/AetherDL-1.1.1-linux-installer.run` or `dist/AetherDL-1.1.1-linux.tar.gz`:
+Share either `dist/AetherDL-1.1.2-linux-installer.run` or `dist/AetherDL-1.1.2-linux.tar.gz`:
 
 ### Option A — Single-File Installer (Recommended)
 ```bash
-chmod +x AetherDL-1.1.1-linux-installer.run
-./AetherDL-1.1.1-linux-installer.run
+chmod +x AetherDL-1.1.2-linux-installer.run
+./AetherDL-1.1.2-linux-installer.run
 ```
 - Installs cleanly under `~/.local/share/aether-dl/app` without `sudo`.
 - Checks GTK4 + WebKitGTK 6.0 bindings (and prints the exact install command for your distro — Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS — if something is missing).
@@ -39,8 +39,8 @@ chmod +x AetherDL-1.1.1-linux-installer.run
 
 ### Option B — Portable Archive
 ```bash
-tar -xzf AetherDL-1.1.1-linux.tar.gz
-cd AetherDL-1.1.1-linux
+tar -xzf AetherDL-1.1.2-linux.tar.gz
+cd AetherDL-1.1.2-linux
 ./install.sh
 ```
 

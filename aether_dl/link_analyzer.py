@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunp
 import httpx
 from bs4 import BeautifulSoup
 
-from .cookies import ydl_cookie_opts
+from .cookies import load_cookie_jar, ydl_cookie_opts
 from .host_resolvers import resolve_file_host
 from .models import GrabbedItem
 from .quotas import host_key_from_url
@@ -1045,11 +1045,14 @@ def analyze_url(
     if parsed_orig.scheme.lower() in ("ftp", "ftps"):
         return _analyze_ftp(url)
 
+    cookie_jar = load_cookie_jar(cookies_browser, cookies_file)
+
     # 1. Dedicated file host resolvers (MEGA, MediaFire, Google Drive, GoFile, Pixeldrain, Yandex, pCloud, Debrid, etc.)
     host_items = resolve_file_host(
         url,
         debrid_provider=debrid_provider,
         debrid_api_key=debrid_api_key,
+        cookies=cookie_jar,
     )
     if host_items:
         return host_items
@@ -1081,7 +1084,7 @@ def analyze_url(
 
     probe: dict[str, Any] | None = None
     try:
-        probe = probe_http(effective_url)
+        probe = probe_http(effective_url, cookies=cookie_jar)
     except Exception:
         probe = None
 

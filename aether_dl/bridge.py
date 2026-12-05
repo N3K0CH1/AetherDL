@@ -453,6 +453,16 @@ class Bridge:
                 )
             return self.downloader.quotas.get_snapshot()
 
+        if action == "quotas_reset_usage":
+            host_key = str(payload.get("host_key") or "").strip().lower()
+            if host_key:
+                self.downloader.quotas.reset_usage(host_key)
+                self.emit_event(
+                    "downloads_updated",
+                    {**self.downloader.get_snapshot(), **self._get_disk_usage()},
+                )
+            return self.downloader.quotas.get_snapshot()
+
         if action == "debrid_test":
             provider = str(payload.get("provider") or self.settings.debrid_provider)
             api_key = str(payload.get("api_key") if payload.get("api_key") is not None else self.settings.debrid_api_key)

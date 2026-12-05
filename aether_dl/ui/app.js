@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.1.1", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.1.2", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -59,11 +59,19 @@
       debrid_api_key: "",
       quota_auto_resume: true,
       torrent_upload_limit_kbps: 0,
-      torrent_seed_ratio: 1.0,
+      torrent_seed_ratio: 0.0,
+      torrent_seed_time_mins: 0,
+      torrent_max_peers: 55,
+      torrent_listen_port: 6881,
+      torrent_enable_dht: true,
+      torrent_require_encryption: false,
+      torrent_sequential: false,
     },
     downloads: [],
     grabbed: [],
     quotas: { hosts: [], active_cooldowns: 0, next_reset_seconds: 0 },
+    quotaFilter: "all",
+    searchQuotas: "",
     quotasModalOpen: false,
     collapsedPackages: new Set(),
     analyzingCount: 0,
@@ -435,8 +443,15 @@
     $("#set-notifications").checked = !!state.settings.notifications;
     $("#set-show-graph").checked = !!state.settings.show_speed_graph;
     if ($("#set-quota-auto-resume")) $("#set-quota-auto-resume").checked = state.settings.quota_auto_resume !== false;
+    if ($("#quotas-tab-auto-resume")) $("#quotas-tab-auto-resume").checked = state.settings.quota_auto_resume !== false;
     if ($("#set-torrent-upload-limit")) $("#set-torrent-upload-limit").value = Number(state.settings.torrent_upload_limit_kbps || 0);
-    if ($("#set-torrent-seed-ratio")) $("#set-torrent-seed-ratio").value = String(state.settings.torrent_seed_ratio ?? 1.0);
+    if ($("#set-torrent-seed-ratio")) $("#set-torrent-seed-ratio").value = String(state.settings.torrent_seed_ratio ?? 0);
+    if ($("#set-torrent-seed-time")) $("#set-torrent-seed-time").value = Number(state.settings.torrent_seed_time_mins || 0);
+    if ($("#set-torrent-max-peers")) $("#set-torrent-max-peers").value = Number(state.settings.torrent_max_peers ?? 55);
+    if ($("#set-torrent-listen-port")) $("#set-torrent-listen-port").value = Number(state.settings.torrent_listen_port ?? 6881);
+    if ($("#set-torrent-enable-dht")) $("#set-torrent-enable-dht").checked = state.settings.torrent_enable_dht !== false;
+    if ($("#set-torrent-require-encryption")) $("#set-torrent-require-encryption").checked = !!state.settings.torrent_require_encryption;
+    if ($("#set-torrent-sequential")) $("#set-torrent-sequential").checked = !!state.settings.torrent_sequential;
     if ($("#set-debrid-provider")) $("#set-debrid-provider").value = state.settings.debrid_provider || "none";
     if ($("#set-debrid-api-key") && document.activeElement !== $("#set-debrid-api-key")) {
       $("#set-debrid-api-key").value = state.settings.debrid_api_key || "";
@@ -527,6 +542,17 @@
     state.activeView = viewName;
     $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === viewName));
     $$(".view-pane").forEach((v) => v.classList.toggle("active", v.id === `view-${viewName}`));
+    if (viewName === "quotas") {
+      renderQuotasView();
+      callBackend("quotas_get")
+        .then((snap) => {
+          if (snap) state.quotas = snap;
+          renderTelemetry();
+          updateBadges();
+          renderQuotasView();
+        })
+        .catch(() => {});
+    }
   }
 
   function updateBadges() {
@@ -535,6 +561,14 @@
     $("#badge-grabber").textContent = state.grabbed.length;
     $("#badge-history").textContent = completed;
     $("#grabber-selected-count").textContent = state.grabbed.filter((g) => g.selected).length;
+
+    const nowSec = Date.now() / 1000;
+    const activeCooldowns = ((state.quotas && state.quotas.hosts) || []).filter((h) => h.reset_at > nowSec).length;
+    const qBadge = $("#badge-quotas");
+    if (qBadge) {
+      qBadge.textContent = activeCooldowns;
+      qBadge.classList.toggle("hidden", activeCooldowns === 0);
+    }
 
     // Update sidebar category counts
     const counts = { all: state.downloads.length, video: 0, audio: 0, archive: 0, software: 0, document: 0 };
@@ -1247,16 +1281,65 @@
     });
   }
 
+  function renderQuotasView() {
+    const container = $("#quotas-list");
+    if (!container) return;
+    const nowSec = Date.now() / 1000;
+    const q = state.searchQuotas.trim().toLowerCase();
+    const hosts = ((state.quotas && state.quotas.hosts) || []).filter((h) => {
+      const isCooling = h.reset_at > nowSec;
+      if (state.quotaFilter === "cooldown" && !isCooling) return false;
+      if (state.quotaFilter === "used" && Number(h.used_bytes || 0) <= 0 && !isCooling) return false;
+      if (q && !String(h.label || "").toLowerCase().includes(q) && !String(h.host || "").toLowerCase().includes(q) && !String(h.note || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (!hosts.length) {
+      container.innerHTML = `
+        <div class="empty-state glass-surface" style="grid-column:1 / -1">
+          <h3>No Matching File Hosts</h3>
+          <p>Adjust your Host Quotas filter or search query to inspect rolling device usage and cooldown timers.</p>
+        </div>`;
+      return;
+    }
+
+    container.innerHTML = hosts.map((h) => {
+      const rem = h.reset_at > nowSec ? Math.round(h.reset_at - nowSec) : 0;
+      const limitBytes = Number(h.soft_limit_bytes || 0);
+      const winHours = Math.max(1, Math.round(Number(h.window_seconds || 3600) / 3600));
+      const pct = limitBytes > 0 ? Math.min(100, (h.used_bytes / limitBytes) * 100) : (rem > 0 ? 100 : (h.used_bytes > 0 ? 18 : 0));
+      const usedLabel = limitBytes > 0
+        ? `${formatBytes(h.used_bytes)} / ~${formatBytes(limitBytes)} (${winHours}h)`
+        : `${formatBytes(h.used_bytes)} transferred (${winHours}h window)`;
+      const statusBadge = rem > 0
+        ? `<span class="chip status-quota-wait" data-quota-reset="${esc(h.reset_at)}">Resets in ${esc(formatCountdown(rem))}</span>`
+        : `<span class="chip status-completed">Ready</span>`;
+      return `
+        <div class="quota-tab-card glass-card">
+          <div class="quota-host-head">
+            <div>
+              <div class="quota-host-title">${esc(h.label)}</div>
+              <div class="quota-host-sub">${esc(usedLabel)} • <em>${esc(h.usage_scope || "Est. this device")}</em></div>
+            </div>
+            ${statusBadge}
+          </div>
+          <div class="quota-bar-track">
+            <div class="quota-bar-fill ${rem > 0 ? "cooldown" : ""}" style="width:${pct.toFixed(1)}%"></div>
+          </div>
+          <div class="quota-host-note">${esc(h.reason || h.note || "")}</div>
+          <div class="quota-tab-actions">
+            <span style="font-size:11px;color:var(--text-muted)">${h.used_bytes > 0 ? `Tracked: ${esc(formatBytes(h.used_bytes))}` : "No local transfers recorded"}</span>
+            <div style="display:flex;gap:6px">
+              ${h.used_bytes > 0 ? `<button class="glass-btn subtle compact-btn" type="button" data-reset-quota-usage="${esc(h.host)}">Reset Counter</button>` : ""}
+              ${rem > 0 ? `<button class="glass-btn subtle compact-btn" type="button" data-clear-quota="${esc(h.host)}">Clear Cooldown</button>` : ""}
+            </div>
+          </div>
+        </div>`;
+    }).join("");
+  }
+
   function openQuotasModal() {
-    state.quotasModalOpen = true;
-    renderQuotasModal();
-    callBackend("quotas_get")
-      .then((snap) => {
-        if (snap) state.quotas = snap;
-        renderTelemetry();
-        if (state.quotasModalOpen) renderQuotasModal();
-      })
-      .catch(() => {});
+    switchView("quotas");
   }
 
   function openBatchGeneratorModal() {
@@ -1512,6 +1595,7 @@
       renderDownloads();
       renderHistory();
       renderInspector(false);
+      if (state.activeView === "quotas") renderQuotasView();
       if (state.quotasModalOpen) renderQuotasModal();
     } else if (name === "grabber_updated") {
       state.grabbed = payload.grabbed || [];
@@ -2093,11 +2177,79 @@
     if ($("#set-quota-auto-resume")) {
       $("#set-quota-auto-resume").addEventListener("change", (e) => updateSetting({ quota_auto_resume: e.target.checked }));
     }
+    if ($("#quotas-tab-auto-resume")) {
+      $("#quotas-tab-auto-resume").addEventListener("change", (e) => updateSetting({ quota_auto_resume: e.target.checked }));
+    }
+    $$(".quota-filter-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $$(".quota-filter-pill").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        state.quotaFilter = btn.dataset.qfilter || "all";
+        renderQuotasView();
+      });
+    });
+    if ($("#search-quotas")) {
+      $("#search-quotas").addEventListener("input", (e) => {
+        state.searchQuotas = e.target.value;
+        renderQuotasView();
+      });
+    }
+    if ($("#btn-quotas-refresh")) {
+      $("#btn-quotas-refresh").addEventListener("click", () => {
+        callBackend("quotas_get").then((snap) => {
+          if (snap) state.quotas = snap;
+          renderTelemetry();
+          updateBadges();
+          renderQuotasView();
+        });
+      });
+    }
+    if ($("#quotas-list")) {
+      $("#quotas-list").addEventListener("click", (e) => {
+        const clr = e.target.closest("[data-clear-quota]");
+        if (clr) {
+          callBackend("quotas_clear_cooldown", { host_key: clr.dataset.clearQuota }).then((snap) => {
+            if (snap) state.quotas = snap;
+            renderTelemetry();
+            updateBadges();
+            renderQuotasView();
+          });
+          return;
+        }
+        const rst = e.target.closest("[data-reset-quota-usage]");
+        if (rst) {
+          callBackend("quotas_reset_usage", { host_key: rst.dataset.resetQuotaUsage }).then((snap) => {
+            if (snap) state.quotas = snap;
+            renderTelemetry();
+            updateBadges();
+            renderQuotasView();
+          });
+        }
+      });
+    }
     if ($("#set-torrent-upload-limit")) {
       $("#set-torrent-upload-limit").addEventListener("change", (e) => updateSetting({ torrent_upload_limit_kbps: Math.max(0, Number(e.target.value)) }));
     }
     if ($("#set-torrent-seed-ratio")) {
       $("#set-torrent-seed-ratio").addEventListener("change", (e) => updateSetting({ torrent_seed_ratio: Math.max(0, Number(e.target.value)) }));
+    }
+    if ($("#set-torrent-seed-time")) {
+      $("#set-torrent-seed-time").addEventListener("change", (e) => updateSetting({ torrent_seed_time_mins: Math.max(0, Number(e.target.value)) }));
+    }
+    if ($("#set-torrent-max-peers")) {
+      $("#set-torrent-max-peers").addEventListener("change", (e) => updateSetting({ torrent_max_peers: Math.max(10, Math.min(200, Number(e.target.value || 55))) }));
+    }
+    if ($("#set-torrent-listen-port")) {
+      $("#set-torrent-listen-port").addEventListener("change", (e) => updateSetting({ torrent_listen_port: Math.max(1024, Math.min(65535, Number(e.target.value || 6881))) }));
+    }
+    if ($("#set-torrent-enable-dht")) {
+      $("#set-torrent-enable-dht").addEventListener("change", (e) => updateSetting({ torrent_enable_dht: e.target.checked }));
+    }
+    if ($("#set-torrent-require-encryption")) {
+      $("#set-torrent-require-encryption").addEventListener("change", (e) => updateSetting({ torrent_require_encryption: e.target.checked }));
+    }
+    if ($("#set-torrent-sequential")) {
+      $("#set-torrent-sequential").addEventListener("change", (e) => updateSetting({ torrent_sequential: e.target.checked }));
     }
     if ($("#set-debrid-provider")) {
       $("#set-debrid-provider").addEventListener("change", (e) => {
@@ -2147,8 +2299,9 @@
       if (e.target.id === "modal-backdrop") closeModal();
     });
 
-    // Interactive Liquid Glass Specular Sheen tracking
+    // Interactive Liquid Glass Specular Sheen tracking (disabled on None glow or Light theme)
     document.addEventListener("pointermove", (e) => {
+      if (state.settings.glow_intensity === "none" || state.settings.theme === "light") return;
       const target = e.target.closest(".glass-card, .omnibar-shell, .settings-card");
       if (!target) return;
       const rect = target.getBoundingClientRect();
@@ -2208,6 +2361,7 @@
         el.textContent = rem > 0 ? `Resets in ${formatCountdown(rem)}` : "Ready";
       });
       renderTelemetry();
+      updateBadges();
     }, 1000);
 
     // Global Keyboard Shortcuts
@@ -2287,6 +2441,7 @@
         renderDownloads();
         renderGrabber(true);
         renderHistory();
+        renderQuotasView();
       })
       .catch((err) => {
         showToast("Initialization Error", err.message, "error");

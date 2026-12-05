@@ -19,7 +19,7 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 
-from .cookies import ydl_cookie_opts
+from .cookies import load_cookie_jar, ydl_cookie_opts
 from .database import Database
 from .host_resolvers import is_file_host, resolve_file_host
 from .link_analyzer import (
@@ -282,7 +282,19 @@ class DownloadManager:
         self.torrent_rpc.update_global_limits(
             settings.speed_limit_kbps,
             settings.torrent_upload_limit_kbps,
+            max_peers=settings.torrent_max_peers,
         )
+
+    def _record_zero_if_idle(self) -> None:
+        """Append an immediate 0.0 throughput sample when all active transfers stop."""
+        with self._lock:
+            total_speed = sum(
+                i.speed_bps for i in self._items.values() if i.status == "downloading"
+            )
+            if total_speed <= 0.0 and self._speed_history and self._speed_history[-1] > 0.0:
+                self._speed_history.append(0.0)
+                if len(self._speed_history) > 60:
+                    self._speed_history.pop(0)
 
     def get_snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -408,6 +420,7 @@ class DownloadManager:
                 self.db.upsert_download(item)
         if torrent_gid:
             self.torrent_rpc.pause(torrent_gid)
+        self._record_zero_if_idle()
         self._emit_update(force=True)
 
     def stop_seeding(self, download_id: str) -> None:
@@ -429,6 +442,7 @@ class DownloadManager:
             self.db.upsert_download(item)
         if torrent_gid:
             self.torrent_rpc.remove(torrent_gid)
+        self._record_zero_if_idle()
         self._emit_update(force=True)
 
     def resume(self, download_id: str) -> None:
@@ -496,6 +510,7 @@ class DownloadManager:
                     target_path.unlink()
             except OSError:
                 pass
+        self._record_zero_if_idle()
         self._emit_update(force=True)
 
     def start_all(self) -> None:
@@ -517,6 +532,7 @@ class DownloadManager:
                     item.speed_bps = 0.0
                     item.eta_seconds = 0
                     self.db.upsert_download(item)
+        self._record_zero_if_idle()
         self._emit_update(force=True)
 
     def clear_completed(self) -> None:
@@ -602,10 +618,12 @@ class DownloadManager:
                         i.status in ("downloading", "extracting", "seeding")
                         for i in self._items.values()
                     )
+                    graph_draining = any(v > 0.0 for v in self._speed_history)
                 else:
                     has_active = False
+                    graph_draining = False
 
-            if started_any or has_active:
+            if started_any or has_active or graph_draining:
                 self._emit_update(force=started_any)
             time.sleep(0.25)
 
@@ -718,6 +736,8 @@ class DownloadManager:
             self._emit_update(force=True)
 
         except _DownloadCancelled:
+            self._record_zero_if_idle()
+            self._emit_update(force=True)
             return
 
         except Exception as exc:
@@ -731,7 +751,10 @@ class DownloadManager:
                     self.db.upsert_download(item)
                     if self._on_notify and self.settings.notifications:
                         self._on_notify("Download Failed", f"{item.filename}: {item.error}")
+            self._record_zero_if_idle()
             self._emit_update(force=True)
+        finally:
+            self._record_zero_if_idle()
 
     def _download_data_uri(
         self,
@@ -887,6 +910,12 @@ class DownloadManager:
             dl_limit_kbps=self.settings.speed_limit_kbps,
             ul_limit_kbps=self.settings.torrent_upload_limit_kbps,
             seed_ratio=self.settings.torrent_seed_ratio,
+            seed_time_mins=self.settings.torrent_seed_time_mins,
+            max_peers=self.settings.torrent_max_peers,
+            listen_port=self.settings.torrent_listen_port,
+            enable_dht=self.settings.torrent_enable_dht,
+            require_encryption=self.settings.torrent_require_encryption,
+            sequential=self.settings.torrent_sequential,
         )
 
         # Resume existing gid or enqueue magnet / torrent base64 into aria2c
@@ -900,10 +929,18 @@ class DownloadManager:
 
         if not gid:
             if resolved_url.startswith("torrent_b64:"):
-                gid = self.torrent_rpc.add_torrent_b64(resolved_url[len("torrent_b64:"):], str(save_dir))
+                gid = self.torrent_rpc.add_torrent_b64(
+                    resolved_url[len("torrent_b64:"):],
+                    str(save_dir),
+                    sequential=self.settings.torrent_sequential,
+                )
             else:
                 magnet = orig_url if orig_url.lower().startswith("magnet:") else resolved_url
-                gid = self.torrent_rpc.add_magnet(magnet, str(save_dir))
+                gid = self.torrent_rpc.add_magnet(
+                    magnet,
+                    str(save_dir),
+                    sequential=self.settings.torrent_sequential,
+                )
             with self._lock:
                 it = self._items.get(download_id)
                 if it:
@@ -1146,6 +1183,8 @@ class DownloadManager:
         def should_stop() -> bool:
             return pause_ev.is_set() or cancel_ev.is_set() or self._stop_manager.is_set()
 
+        cookie_jar = load_cookie_jar(self.settings.cookies_browser, self.settings.cookies_file)
+
         # Refresh host-specific direct URL & headers when an unresolved/stale host URL is queued
         if not resuming and is_file_host(orig_url) and (url == orig_url or not extra_headers):
             try:
@@ -1153,6 +1192,7 @@ class DownloadManager:
                     orig_url,
                     debrid_provider=self.settings.debrid_provider,
                     debrid_api_key=self.settings.debrid_api_key,
+                    cookies=cookie_jar,
                 )
                 if resolved_list:
                     first = resolved_list[0]
@@ -1183,10 +1223,28 @@ class DownloadManager:
             follow_redirects=True,
             timeout=httpx.Timeout(20.0, connect=10.0),
             headers=headers,
+            cookies=cookie_jar,
         ) as client:
             if not item.chunks and (item.total_bytes == 0 or not item.supports_range):
                 try:
                     head = client.head(url)
+                    if head.status_code in (403, 410) and is_file_host(orig_url) and url != orig_url:
+                        refreshed = resolve_file_host(
+                            orig_url,
+                            debrid_provider=self.settings.debrid_provider,
+                            debrid_api_key=self.settings.debrid_api_key,
+                            cookies=cookie_jar,
+                        )
+                        if refreshed and refreshed[0].status == "ready" and refreshed[0].resolved_url:
+                            url = refreshed[0].resolved_url
+                            extra_headers = dict(refreshed[0].extra_headers or {})
+                            with self._lock:
+                                it = self._items.get(download_id)
+                                if it:
+                                    it.resolved_url = url
+                                    it.extra_headers = extra_headers
+                                    self.db.upsert_download(it)
+                            head = client.head(url, headers=self._http_headers(url, extra_headers))
                     if head.status_code in (403, 405, 501):
                         with client.stream("GET", url, headers={"Range": "bytes=0-0"}) as r:
                             self._apply_http_headers(download_id, r, save_dir, resuming)
@@ -1213,11 +1271,11 @@ class DownloadManager:
 
         if use_multi_chunk:
             self._run_multi_chunk_http(
-                download_id, url, extra_headers, part_path, total_bytes, desired_chunks, pause_ev, cancel_ev, should_stop, host_key=host_key
+                download_id, url, extra_headers, part_path, total_bytes, desired_chunks, pause_ev, cancel_ev, should_stop, host_key=host_key, cookies=cookie_jar
             )
         else:
             self._run_single_stream_http(
-                download_id, url, extra_headers, part_path, supports_range, pause_ev, cancel_ev, should_stop, host_key=host_key
+                download_id, url, extra_headers, part_path, supports_range, pause_ev, cancel_ev, should_stop, host_key=host_key, cookies=cookie_jar
             )
 
         if cancel_ev.is_set():
@@ -1282,6 +1340,7 @@ class DownloadManager:
         should_stop: Callable[[], bool],
         *,
         host_key: str = "",
+        cookies: Any = None,
     ) -> None:
         with self._lock:
             item = self._items[download_id]
@@ -1325,6 +1384,7 @@ class DownloadManager:
                         with httpx.Client(
                             follow_redirects=True,
                             timeout=httpx.Timeout(30.0, connect=10.0),
+                            cookies=cookies,
                         ) as client:
                             with client.stream("GET", url, headers=headers) as resp:
                                 if resp.status_code in (429, 509):
@@ -1455,6 +1515,7 @@ class DownloadManager:
         should_stop: Callable[[], bool],
         *,
         host_key: str = "",
+        cookies: Any = None,
     ) -> None:
         part_path.parent.mkdir(parents=True, exist_ok=True)
         attempt = 0
@@ -1473,6 +1534,7 @@ class DownloadManager:
                 with httpx.Client(
                     follow_redirects=True,
                     timeout=httpx.Timeout(30.0, connect=10.0),
+                    cookies=cookies,
                 ) as client:
                     with client.stream("GET", url, headers=req_headers) as resp:
                         if resp.status_code in (429, 509):

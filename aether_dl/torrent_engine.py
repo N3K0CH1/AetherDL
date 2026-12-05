@@ -205,7 +205,18 @@ class Aria2RpcManager:
         self._secret = secrets.token_hex(16)
         self._rpc_url = ""
 
-    def ensure_running(self, dl_limit_kbps: int = 0, ul_limit_kbps: int = 0, seed_ratio: float = 0.0) -> None:
+    def ensure_running(
+        self,
+        dl_limit_kbps: int = 0,
+        ul_limit_kbps: int = 0,
+        seed_ratio: float = 0.0,
+        seed_time_mins: int = 0,
+        max_peers: int = 55,
+        listen_port: int = 6881,
+        enable_dht: bool = True,
+        require_encryption: bool = False,
+        sequential: bool = False,
+    ) -> None:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return
@@ -219,6 +230,9 @@ class Aria2RpcManager:
             ul_str = f"{int(ul_limit_kbps)}K" if ul_limit_kbps > 0 else "0"
             dl_str = f"{int(dl_limit_kbps)}K" if dl_limit_kbps > 0 else "0"
             ratio_str = f"{max(0.0, seed_ratio):.2f}" if seed_ratio >= 0 else "0.0"
+            dht_str = "true" if enable_dht else "false"
+            peers_n = max(10, min(200, int(max_peers)))
+            lport = max(1024, min(65535, int(listen_port)))
 
             cmd = [
                 aria2_bin,
@@ -227,9 +241,14 @@ class Aria2RpcManager:
                 "--rpc-listen-all=false",
                 f"--rpc-secret={self._secret}",
                 "--quiet=true",
-                "--enable-dht=true",
-                "--bt-enable-lpd=true",
-                "--enable-peer-exchange=true",
+                f"--enable-dht={dht_str}",
+                f"--bt-enable-lpd={dht_str}",
+                f"--enable-peer-exchange={dht_str}",
+                f"--bt-max-peers={peers_n}",
+                f"--listen-port={lport}",
+                f"--dht-listen-port={lport}",
+                f"--bt-require-crypto={'true' if require_encryption else 'false'}",
+                f"--bt-min-crypto-level={'arc4' if require_encryption else 'plain'}",
                 "--follow-torrent=true",
                 "--continue=true",
                 f"--max-overall-download-limit={dl_str}",
@@ -237,9 +256,11 @@ class Aria2RpcManager:
                 f"--seed-ratio={ratio_str}",
                 "--bt-stop-timeout=0",
             ]
-            if seed_ratio < 0:
-                cmd.append("--seed-time=999999")
-            elif seed_ratio == 0.0:
+            if sequential:
+                cmd.append("--bt-prioritize-piece=head,tail")
+            if seed_time_mins > 0:
+                cmd.append(f"--seed-time={int(seed_time_mins)}")
+            elif seed_ratio <= 0.0:
                 cmd.append("--seed-time=0")
 
             self._proc = subprocess.Popen(
@@ -276,11 +297,17 @@ class Aria2RpcManager:
             raise RuntimeError(str(data["error"].get("message") or data["error"]))
         return data.get("result")
 
-    def add_magnet(self, magnet_url: str, save_dir: str) -> str:
-        return str(self._call("aria2.addUri", [[magnet_url], {"dir": save_dir}]))
+    def add_magnet(self, magnet_url: str, save_dir: str, sequential: bool = False) -> str:
+        opts: dict[str, Any] = {"dir": save_dir}
+        if sequential:
+            opts["bt-prioritize-piece"] = "head,tail"
+        return str(self._call("aria2.addUri", [[magnet_url], opts]))
 
-    def add_torrent_b64(self, torrent_b64: str, save_dir: str) -> str:
-        return str(self._call("aria2.addTorrent", [torrent_b64, [], {"dir": save_dir}]))
+    def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
+        opts: dict[str, Any] = {"dir": save_dir}
+        if sequential:
+            opts["bt-prioritize-piece"] = "head,tail"
+        return str(self._call("aria2.addTorrent", [torrent_b64, [], opts]))
 
     def tell_status(self, gid: str) -> dict[str, Any]:
         keys = [
@@ -316,17 +343,25 @@ class Aria2RpcManager:
         except Exception:
             pass
 
-    def update_global_limits(self, dl_limit_kbps: int, ul_limit_kbps: int) -> None:
+    def update_global_limits(
+        self,
+        dl_limit_kbps: int,
+        ul_limit_kbps: int,
+        max_peers: int | None = None,
+    ) -> None:
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
                 return
         dl_str = f"{int(dl_limit_kbps)}K" if dl_limit_kbps > 0 else "0"
         ul_str = f"{int(ul_limit_kbps)}K" if ul_limit_kbps > 0 else "0"
+        opts: dict[str, str] = {
+            "max-overall-download-limit": dl_str,
+            "max-overall-upload-limit": ul_str,
+        }
+        if max_peers is not None:
+            opts["bt-max-peers"] = str(max(10, min(200, int(max_peers))))
         try:
-            self._call(
-                "aria2.changeGlobalOption",
-                [{"max-overall-download-limit": dl_str, "max-overall-upload-limit": ul_str}],
-            )
+            self._call("aria2.changeGlobalOption", [opts])
         except Exception:
             pass
 

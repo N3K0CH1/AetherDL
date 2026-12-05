@@ -244,6 +244,12 @@ class AppSettings:
     quota_auto_resume: bool = True
     torrent_upload_limit_kbps: int = 0
     torrent_seed_ratio: float = 0.0
+    torrent_seed_time_mins: int = 0
+    torrent_max_peers: int = 55
+    torrent_listen_port: int = 6881
+    torrent_enable_dht: bool = True
+    torrent_require_encryption: bool = False
+    torrent_sequential: bool = False
     show_speed_graph: bool = True
     notifications: bool = True
 
@@ -287,7 +293,13 @@ class AppSettings:
             debrid_api_key=str(data.get("debrid_api_key", defaults.debrid_api_key) or "").strip(),
             quota_auto_resume=bool(data.get("quota_auto_resume", defaults.quota_auto_resume)),
             torrent_upload_limit_kbps=max(0, int(data.get("torrent_upload_limit_kbps", defaults.torrent_upload_limit_kbps))),
-            torrent_seed_ratio=float(data.get("torrent_seed_ratio", defaults.torrent_seed_ratio) or 0.0),
+            torrent_seed_ratio=max(0.0, float(data.get("torrent_seed_ratio", defaults.torrent_seed_ratio) or 0.0)),
+            torrent_seed_time_mins=max(0, int(data.get("torrent_seed_time_mins", defaults.torrent_seed_time_mins))),
+            torrent_max_peers=max(10, min(200, int(data.get("torrent_max_peers", defaults.torrent_max_peers)))),
+            torrent_listen_port=max(1024, min(65535, int(data.get("torrent_listen_port", defaults.torrent_listen_port)))),
+            torrent_enable_dht=bool(data.get("torrent_enable_dht", defaults.torrent_enable_dht)),
+            torrent_require_encryption=bool(data.get("torrent_require_encryption", defaults.torrent_require_encryption)),
+            torrent_sequential=bool(data.get("torrent_sequential", defaults.torrent_sequential)),
             show_speed_graph=bool(data.get("show_speed_graph", defaults.show_speed_graph)),
             notifications=bool(data.get("notifications", defaults.notifications)),
         )

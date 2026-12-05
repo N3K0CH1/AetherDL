@@ -197,7 +197,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge">Version 1.1.1</span>
+                  <span class="version-badge">Version 1.1.2</span>
                 </div>
                 <button class="menu-action developer-credit-item" data-cmd="open-about">
                   <span>Developer</span>
@@ -273,6 +273,17 @@
               </span>
               <span class="nav-label">Completed</span>
               <span class="nav-badge" id="badge-history">0</span>
+            </button>
+
+            <button class="nav-btn" data-view="quotas">
+              <span class="nav-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 2a10 10 0 1 0 10 10H12V2Z" stroke-linejoin="round"/>
+                  <path d="M21.2 8.2A10 10 0 0 0 15.8 2.8" stroke-linecap="round"/>
+                </svg>
+              </span>
+              <span class="nav-label">Host Quotas</span>
+              <span class="nav-badge quota-warn hidden" id="badge-quotas">0</span>
             </button>
 
             <button class="nav-btn" data-view="settings">
@@ -461,6 +472,29 @@
             <div class="cards-scroll" id="history-list"></div>
           </section>
 
+          <!-- View: Host Quotas -->
+          <section class="view-pane" id="view-quotas">
+            <div class="view-toolbar">
+              <div class="filter-pills glass-surface">
+                <button class="filter-pill quota-filter-pill active" data-qfilter="all">All Hosts</button>
+                <button class="filter-pill quota-filter-pill" data-qfilter="cooldown">Cooling Down</button>
+                <button class="filter-pill quota-filter-pill" data-qfilter="used">With Usage</button>
+              </div>
+              <div class="toolbar-right">
+                <input type="search" id="search-quotas" class="glass-input compact" placeholder="Filter filehosts…" />
+                <label class="quota-inline-switch" title="Automatically resume quota-paused downloads once timer expires">
+                  <input type="checkbox" id="quotas-tab-auto-resume" class="glass-switch" />
+                  <span>Auto-Resume</span>
+                </label>
+                <button class="glass-btn subtle" id="btn-quotas-refresh" type="button">Refresh</button>
+              </div>
+            </div>
+            <div class="cards-scroll">
+              <div class="quotas-grid" id="quotas-list"></div>
+              <div class="quota-disclaimer" style="margin-top:12px">Local usage bars track bytes downloaded by this device inside each host's rolling window. Exact cooldown timers come directly from server rate-limit headers (such as MEGA HTTP 509 or HTTP 429 Retry-After).</div>
+            </div>
+          </section>
+
           <!-- View: Settings -->
           <section class="view-pane" id="view-settings">
             <div class="settings-scroll">
@@ -621,7 +655,7 @@
                       <div class="switch-sub">Adjust ambient neon halo &amp; progress aura</div>
                     </div>
                     <select id="set-glow-intensity" class="glass-select" data-custom-select="true">
-                      <option value="none">None (No Glow)</option>
+                      <option value="none">None</option>
                       <option value="subtle">Subtle</option>
                       <option value="vivid">Vivid</option>
                       <option value="ultra">Ultra Neon</option>
@@ -670,6 +704,48 @@
                       <option value="5">5.0</option>
                     </select>
                   </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Max Seed Time (minutes)</div>
+                      <div class="switch-sub">0 = Follow Target Seed Ratio only</div>
+                    </div>
+                    <input type="number" id="set-torrent-seed-time" min="0" step="15" class="glass-input narrow" />
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Max Peers per Torrent</div>
+                      <div class="switch-sub">Active swarm connections (10–200)</div>
+                    </div>
+                    <input type="number" id="set-torrent-max-peers" min="10" max="200" step="5" class="glass-input narrow" />
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">BitTorrent Listen Port</div>
+                      <div class="switch-sub">Incoming TCP/DHT port (1024–65535)</div>
+                    </div>
+                    <input type="number" id="set-torrent-listen-port" min="1024" max="65535" step="1" class="glass-input narrow" />
+                  </div>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Enable DHT, LPD &amp; Peer Exchange</div>
+                      <div class="switch-sub">Trackerless peer discovery for magnet links &amp; public swarms</div>
+                    </div>
+                    <input type="checkbox" id="set-torrent-enable-dht" class="glass-switch" />
+                  </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Require Protocol Encryption</div>
+                      <div class="switch-sub">Encrypt BitTorrent peer handshakes and streams (RC4)</div>
+                    </div>
+                    <input type="checkbox" id="set-torrent-require-encryption" class="glass-switch" />
+                  </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Sequential Piece Download</div>
+                      <div class="switch-sub">Prioritize head &amp; tail pieces first for previewable media torrents</div>
+                    </div>
+                    <input type="checkbox" id="set-torrent-sequential" class="glass-switch" />
+                  </label>
                 </div>
 
                 <!-- Debrid & Multi-Hoster -->
@@ -730,7 +806,7 @@
               <button class="telemetry-link quota-pill" id="telemetry-quotas-btn" title="View File Host Quotas & Reset Timers" type="button">Quotas: Clear</button>
             </div>
             <div class="telemetry-right">
-              <span class="telemetry-ver">AetherDL • Version 1.1.1</span>
+              <span class="telemetry-ver">AetherDL • Version 1.1.2</span>
             </div>
           </footer>
         </main>

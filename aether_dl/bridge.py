@@ -10,6 +10,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from gi.repository import GLib
 
@@ -160,6 +161,7 @@ class Bridge:
                         save_dir=str(payload.get("save_dir") or self.settings.download_dir),
                         grabbed_id=str(payload.get("grabbed_id") or ""),
                         replace_download_id=str(payload.get("download_id") or ""),
+                        hidden_first=bool(payload.get("hidden_first", False)),
                     )
                     or False
                 )
@@ -590,7 +592,15 @@ class Bridge:
         cookies_file = self.settings.cookies_file
         debrid_provider = self.settings.debrid_provider
         debrid_api_key = self.settings.debrid_api_key
-        if cookies_browser != "none":
+        needs_browser_cookies = any(
+            not (
+                u.lower().startswith(("magnet:", "ftp://", "ftps://", "data:"))
+                or (urlparse(u).hostname or "").lower() in ("mega.nz", "mega.co.nz")
+                or (urlparse(u).hostname or "").lower().endswith((".mega.nz", ".mega.co.nz"))
+            )
+            for u in urls
+        )
+        if cookies_browser != "none" and needs_browser_cookies:
             ck = prepare_cookies(cookies_browser, cookies_file)
             if not ck.ok:
                 self.emit_event("toast", {"type": "warning", "title": "Cookies unavailable", "message": ck.message + " Continuing without cookies."})
@@ -785,7 +795,7 @@ class Bridge:
     def _auto_open_capture_if_idle(self, url: str, save_dir: str, grabbed_id: str) -> None:
         cm = getattr(self.window, "capture_manager", None)
         if cm is not None and not cm.is_window_open():
-            cm.open_url(url, save_dir=save_dir, grabbed_id=grabbed_id)
+            cm.open_url(url, save_dir=save_dir, grabbed_id=grabbed_id, hidden_first=True)
 
     def on_capture_completed(self, grabbed_id: str = "", replace_download_id: str = "") -> None:
         """Clean up superseded error card / failed download after in-app capture succeeds."""

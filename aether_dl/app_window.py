@@ -425,12 +425,14 @@ class AetherWindow(Gtk.ApplicationWindow):
         save_dir: str = "",
         grabbed_id: str = "",
         replace_download_id: str = "",
+        hidden_first: bool = False,
     ) -> None:
         self.capture_manager.open_url(
             url,
             save_dir=save_dir or self.settings.download_dir,
             grabbed_id=grabbed_id,
             replace_download_id=replace_download_id,
+            hidden_first=hidden_first,
         )
 
     def clear_capture_session(self, callback: Callable[[], None] | None = None) -> None:

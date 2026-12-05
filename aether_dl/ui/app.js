@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.1.6", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.1.7", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -1927,7 +1927,7 @@
         else if (act === "resume") callBackend("download_resume", { id });
         else if (act === "retry") callBackend("download_retry", { id });
         else if (act === "verify-app" && item) {
-          callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir });
+          callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, hidden_first: true });
         }
         else if (act === "remove") {
           if (state.inspectedId === id) state.inspectedId = null;
@@ -1979,7 +1979,7 @@
         } else if (item.status === "failed") {
           menuItems.push({ idx: idx++, label: "Retry Transfer", run: () => callBackend("download_retry", { id: item.id }) });
           if (item.engine === "http" || item.engine === "webkit") {
-            menuItems.push({ idx: idx++, label: "Verify & Capture in App", run: () => callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir }) });
+            menuItems.push({ idx: idx++, label: "Verify & Capture in App", run: () => callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, hidden_first: true }) });
           }
         }
         if (["queued", "paused"].includes(item.status)) {
@@ -2139,6 +2139,7 @@
           url: verifyAppBtn.dataset.url || (gItem && gItem.url) || "",
           grabbed_id: gid,
           save_dir: (gItem && gItem.save_dir) || state.settings.download_dir,
+          hidden_first: true,
         }).catch((err) => showToast("Capture Error", err.message, "error"));
         return;
       }

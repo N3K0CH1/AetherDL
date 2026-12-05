@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.1.6")
+        self.assertEqual(APP_VERSION, "1.1.7")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -674,7 +674,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.1.6")
+                self.assertEqual(init_data["app"]["version"], "1.1.7")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1669,6 +1669,57 @@ class AetherCoreTests(unittest.TestCase):
             self.assertEqual(items[0].status, "error")
             self.assertTrue(items[0].can_open_browser)
             self.assertIn("Verify in App", items[0].error)
+
+    def test_v117_hidden_first_probe_classifier_and_js(self) -> None:
+        from unittest.mock import MagicMock
+        from aether_dl.web_capture import (
+            HIDDEN_PROBE_JS,
+            CaptureSessionManager,
+            classify_hidden_probe_action,
+        )
+
+        # 1. Pure classifier mapping
+        self.assertEqual(
+            classify_hidden_probe_action('{"state":"human_gate","reason":"human_verification"}'),
+            "reveal",
+        )
+        self.assertEqual(
+            classify_hidden_probe_action('{"state":"clicked","reason":"auto_clicked_download"}'),
+            "wait_download",
+        )
+        self.assertEqual(
+            classify_hidden_probe_action('{"state":"already_clicked"}'),
+            "wait_download",
+        )
+        self.assertEqual(classify_hidden_probe_action('{"state":"no_button"}'), "retry_or_reveal")
+        self.assertEqual(classify_hidden_probe_action("invalid-json"), "retry_or_reveal")
+
+        # 2. HIDDEN_PROBE_JS checks human gates before any button click
+        gate_idx = HIDDEN_PROBE_JS.find("cf-turnstile")
+        click_idx = HIDDEN_PROBE_JS.find("el.click()")
+        self.assertNotEqual(gate_idx, -1)
+        self.assertNotEqual(click_idx, -1)
+        self.assertLess(gate_idx, click_idx)
+        for token in ("h-captcha", "g-recaptcha", "are you a human"):
+            self.assertIn(token, HIDDEN_PROBE_JS)
+
+        # 3. CaptureSessionManager hidden-first state transitions
+        dummy_bridge = MagicMock()
+        mgr = CaptureSessionManager(MagicMock(), dummy_bridge)
+        fake_win = MagicMock()
+        mgr._window = fake_win
+        mgr._hidden_mode = True
+
+        # Auto-clicked download keeps window hidden while awaiting download-started
+        mgr._handle_hidden_probe_result('{"state":"clicked"}')
+        fake_win.present.assert_not_called()
+        self.assertTrue(mgr._hidden_mode)
+
+        # Human gate immediately reveals the already-loaded window
+        mgr._handle_hidden_probe_result('{"state":"human_gate"}')
+        fake_win.present.assert_called_once()
+        self.assertFalse(mgr._hidden_mode)
+        mgr._cancel_hidden_timers()
 
 
 if __name__ == "__main__":

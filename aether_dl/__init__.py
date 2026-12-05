@@ -2,6 +2,6 @@
 
 APP_NAME = "AetherDL"
 APP_ID = "dev.n3k0ch1.AetherDL"
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.1.7"
 DEVELOPER = "N3K0CH1"
 TAGLINE = "Universal Download Manager"

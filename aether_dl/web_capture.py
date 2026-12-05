@@ -154,6 +154,113 @@ CMP_AUTO_REJECT_JS = """
 })();
 """
 
+HIDDEN_PROBE_JS = """
+(() => {
+  const gateSelector = [
+    'iframe[src*="challenges.cloudflare.com"]',
+    'iframe[src*="turnstile"]',
+    'iframe[src*="hcaptcha"]',
+    'iframe[src*="recaptcha"]',
+    '.cf-turnstile',
+    '.h-captcha',
+    '.g-recaptcha',
+    '#cf-challenge-running',
+    'input[type="password"]'
+  ].join(',');
+  if (document.querySelector(gateSelector)) {
+    return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+  }
+  const txt = ((document.title || '') + '\\n' + (document.body ? (document.body.innerText || '') : '').slice(0, 8000)).toLowerCase();
+  const gatePhrases = [
+    'verify you are human',
+    'are you a human',
+    'checking your browser',
+    'just a moment',
+    'complete the captcha',
+    'too many users have viewed',
+    'download quota exceeded',
+    'sign in with google',
+    'you need access'
+  ];
+  for (const phrase of gatePhrases) {
+    if (txt.includes(phrase)) {
+      return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+    }
+  }
+  if (window.__aetherAutoClicked) {
+    return JSON.stringify({ state: 'already_clicked', reason: 'waiting_for_download' });
+  }
+  const isVisible = (el) => {
+    if (!el || el.hasAttribute('hidden')) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const style = window.getComputedStyle(cur);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || '1') === 0) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+  const sameSite = (el) => {
+    if (!el || el.tagName !== 'A') return true;
+    const href = (el.getAttribute('href') || '').trim();
+    if (!href || href.startsWith('#') || href.startsWith('javascript:')) return true;
+    try {
+      const u = new URL(href, window.location.href);
+      const a = (u.hostname || '').toLowerCase();
+      const b = (window.location.hostname || '').toLowerCase();
+      if (!a || !b || a === b) return true;
+      const tailA = a.split('.').slice(-2).join('.');
+      const tailB = b.split('.').slice(-2).join('.');
+      return tailA === tailB;
+    } catch (_) {
+      return false;
+    }
+  };
+  const prioritySelectors = [
+    'a[hx-get*="/download"], button[hx-get*="/download"]',
+    'a#download-btn, a#downloadButton, button#download-btn, button#downloadButton, a.download-btn, a[download], a#uc-download-link',
+    'form#download-form button[type="submit"], form#download-form input[type="submit"]'
+  ];
+  for (const sel of prioritySelectors) {
+    const nodes = document.querySelectorAll(sel);
+    for (const el of nodes) {
+      if (isVisible(el) && sameSite(el)) {
+        window.__aetherAutoClicked = true;
+        el.click();
+        return JSON.stringify({ state: 'clicked', reason: 'auto_clicked_download' });
+      }
+    }
+  }
+  const labels = new Set(['download', 'download now', 'download file', 'direct download', 'download anyway']);
+  const candidates = document.querySelectorAll('a, button, input[type="button"], input[type="submit"]');
+  for (const el of candidates) {
+    const rawLabel = (el.tagName === 'INPUT' ? (el.value || '') : (el.innerText || el.textContent || '')).trim().toLowerCase();
+    if (labels.has(rawLabel) && isVisible(el) && sameSite(el)) {
+      window.__aetherAutoClicked = true;
+      el.click();
+      return JSON.stringify({ state: 'clicked', reason: 'auto_clicked_download' });
+    }
+  }
+  return JSON.stringify({ state: 'no_button', reason: 'no_download_button' });
+})();
+"""
+
+
+def classify_hidden_probe_action(raw_json: str) -> str:
+    """Map hidden DOM probe result JSON into 'reveal', 'wait_download', or 'retry_or_reveal'."""
+    try:
+        data = json.loads(raw_json) if raw_json else {}
+    except Exception:
+        return "retry_or_reveal"
+    state = str(data.get("state") or "")
+    if state == "human_gate":
+        return "reveal"
+    if state in ("clicked", "already_clicked"):
+        return "wait_download"
+    return "retry_or_reveal"
+
 
 def _session_dirs() -> tuple[str, str]:
     data_dir = data_home() / "aether-dl" / "web-session"
@@ -176,8 +283,10 @@ class AetherCaptureWindow:
         parent: Any,
         session: Any,
         on_close: Any,
+        on_load_finished: Any = None,
     ) -> None:
         self._on_close = on_close
+        self._on_load_finished = on_load_finished
         self.win = Gtk.Window(
             title="AetherDL — Verify & Capture Download",
             transient_for=parent,
@@ -292,6 +401,7 @@ class AetherCaptureWindow:
         self.webview.connect("notify::estimated-load-progress", self._on_progress_changed)
         self.webview.connect("create", self._on_create_popup)
         self.webview.connect("decide-policy", self._on_decide_policy)
+        self.webview.connect("load-changed", self._on_load_changed)
 
     def _on_uri_changed(self, wv: Any, _pspec: Any) -> None:
         uri = wv.get_uri() or ""
@@ -353,7 +463,7 @@ class AetherCaptureWindow:
 
     def load_url(self, url: str) -> None:
         clean = url.strip()
-        if clean and "://" not in clean:
+        if clean and "://" not in clean and not clean.startswith(("about:", "data:", "blob:")):
             clean = "https://" + clean
         if clean:
             self._origin_url = clean
@@ -361,6 +471,29 @@ class AetherCaptureWindow:
             self.blocked_lbl.set_visible(False)
             self.url_entry.set_text(clean)
             self.webview.load_uri(clean)
+
+    def _on_load_changed(self, _wv: Any, load_event: Any) -> None:
+        if load_event == WebKit.LoadEvent.FINISHED and self._on_load_finished is not None:
+            try:
+                self._on_load_finished()
+            except Exception:
+                pass
+
+    def run_hidden_probe(self, on_result: Any) -> None:
+        def _done(wv: Any, res: Any) -> None:
+            raw = ""
+            try:
+                val = wv.evaluate_javascript_finish(res)
+                if val is not None:
+                    raw = str(val.to_string() or "")
+            except Exception:
+                raw = ""
+            on_result(raw)
+
+        try:
+            self.webview.evaluate_javascript(HIDDEN_PROBE_JS, -1, None, None, None, _done)
+        except Exception:
+            on_result("")
 
     def present(self) -> None:
         self.win.present()
@@ -389,6 +522,23 @@ class CaptureSessionManager:
         self._context: dict[str, str] = {}
         self._live_downloads: dict[str, dict[str, Any]] = {}
         self._lock = threading.RLock()
+        self._hidden_mode = False
+        self._reveal_timer_id: int | None = None
+        self._settle_timer_id: int | None = None
+
+    def _cancel_hidden_timers(self) -> None:
+        if GLib is None:
+            self._reveal_timer_id = None
+            self._settle_timer_id = None
+            return
+        for attr in ("_reveal_timer_id", "_settle_timer_id"):
+            tid = getattr(self, attr, None)
+            if tid is not None:
+                try:
+                    GLib.source_remove(tid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
     def _ensure_session(self) -> Any:
         if self._session is None:
@@ -407,10 +557,12 @@ class CaptureSessionManager:
         save_dir: str = "",
         grabbed_id: str = "",
         replace_download_id: str = "",
+        hidden_first: bool = False,
     ) -> None:
         if WebKit is None or Gtk is None:
             return
         session = self._ensure_session()
+        self._cancel_hidden_timers()
         self._context = {
             "orig_url": url,
             "save_dir": save_dir or self.bridge.settings.download_dir,
@@ -422,9 +574,65 @@ class CaptureSessionManager:
                 self.parent_window,
                 session,
                 on_close=self._on_window_closed,
+                on_load_finished=self._on_capture_load_finished,
             )
         self._window.load_url(url)
-        self._window.present()
+        if hidden_first and GLib is not None:
+            self._hidden_mode = True
+            self._reveal_timer_id = GLib.timeout_add(5000, self._reveal_hidden_window)
+        else:
+            self._hidden_mode = False
+            self._window.present()
+
+    def _on_capture_load_finished(self) -> None:
+        if not self._hidden_mode or self._window is None or GLib is None:
+            return
+        if self._settle_timer_id is not None:
+            try:
+                GLib.source_remove(self._settle_timer_id)
+            except Exception:
+                pass
+        self._settle_timer_id = GLib.timeout_add(450, self._run_hidden_probe_once)
+
+    def _run_hidden_probe_once(self) -> bool:
+        self._settle_timer_id = None
+        if not self._hidden_mode or self._window is None:
+            return False
+        self._window.run_hidden_probe(self._handle_hidden_probe_result)
+        return False
+
+    def _handle_hidden_probe_result(self, raw_json: str) -> None:
+        if not self._hidden_mode:
+            return
+        action = classify_hidden_probe_action(raw_json)
+        if action == "reveal":
+            self._reveal_hidden_window()
+            return
+        if action == "wait_download":
+            if GLib is not None:
+                if self._reveal_timer_id is not None:
+                    try:
+                        GLib.source_remove(self._reveal_timer_id)
+                    except Exception:
+                        pass
+                self._reveal_timer_id = GLib.timeout_add(3500, self._reveal_hidden_window)
+            return
+        if GLib is not None:
+            if self._reveal_timer_id is not None:
+                try:
+                    GLib.source_remove(self._reveal_timer_id)
+                except Exception:
+                    pass
+            self._reveal_timer_id = GLib.timeout_add(1500, self._reveal_hidden_window)
+        else:
+            self._reveal_hidden_window()
+
+    def _reveal_hidden_window(self) -> bool:
+        self._cancel_hidden_timers()
+        self._hidden_mode = False
+        if self._window is not None:
+            self._window.present()
+        return False
 
     def _export_session_cookies(self, uri: str) -> None:
         if WebKit is None or self._session is None or not uri:
@@ -465,11 +673,15 @@ class CaptureSessionManager:
             pass
 
     def _on_window_closed(self) -> None:
+        self._cancel_hidden_timers()
+        self._hidden_mode = False
         if self._window is not None:
             self._export_session_cookies(self._window.current_uri() or self._context.get("orig_url", ""))
         self._window = None
 
     def close_window(self) -> None:
+        self._cancel_hidden_timers()
+        self._hidden_mode = False
         if self._window is not None:
             self._export_session_cookies(self._window.current_uri() or self._context.get("orig_url", ""))
             self._window.close()
@@ -495,6 +707,8 @@ class CaptureSessionManager:
         wdm.clear(WebKit.WebsiteDataTypes.ALL, 0, None, _finished)
 
     def _on_download_started(self, _session: Any, wk_dl: Any) -> None:
+        self._cancel_hidden_timers()
+        self._hidden_mode = False
         ctx = dict(self._context or {})
         cap_id = uuid.uuid4().hex[:10]
         referer = self._window.current_uri() if self._window is not None else ctx.get("orig_url", "")

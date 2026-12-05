@@ -1,5 +1,5 @@
-# PyGObject (GTK4, WebKitGTK 6.0, libnotify) must come from your distro packages.
-yt-dlp>=2026.11.0
+# PyGObject (GTK4, WebKitGTK 6.0) must come from your distro packages.
+yt-dlp
 httpx
 beautifulsoup4
 lxml

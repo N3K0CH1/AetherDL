@@ -12,7 +12,9 @@ from .models import AppSettings, DownloadItem
 
 def default_db_path() -> Path:
     """Return the XDG-compliant SQLite path for AetherDL."""
-    base = Path.home() / ".local" / "share" / "aether-dl"
+    from .platform_utils import data_home
+
+    base = data_home() / "aether-dl"
     base.mkdir(parents=True, exist_ok=True)
     return base / "aether.db"
 

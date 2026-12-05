@@ -21,6 +21,7 @@ import httpx
 
 from .cookies import ydl_cookie_opts
 from .database import Database
+from .platform_utils import find_7z, find_unrar, has_ffmpeg
 from .link_analyzer import (
     USER_AGENT,
     normalize_share_url,
@@ -168,9 +169,10 @@ def extract_archive(archive_path: Path) -> Path | None:
         _safe_extract_tar(archive_path, dest_dir)
         return dest_dir
 
-    if lower.endswith(".7z") and shutil.which("7z"):
+    sevenz = find_7z()
+    if lower.endswith(".7z") and sevenz:
         subprocess.run(
-            ["7z", "x", "-y", f"-o{dest_dir}", str(archive_path)],
+            [sevenz, "x", "-y", f"-o{dest_dir}", str(archive_path)],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -178,17 +180,18 @@ def extract_archive(archive_path: Path) -> Path | None:
         return dest_dir
 
     if lower.endswith(".rar"):
-        if shutil.which("unrar"):
+        unrar = find_unrar()
+        if unrar:
             subprocess.run(
-                ["unrar", "x", "-o+", str(archive_path), str(dest_dir) + os.sep],
+                [unrar, "x", "-o+", str(archive_path), str(dest_dir) + os.sep],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
             return dest_dir
-        if shutil.which("7z"):
+        if sevenz:
             subprocess.run(
-                ["7z", "x", "-y", f"-o{dest_dir}", str(archive_path)],
+                [sevenz, "x", "-y", f"-o{dest_dir}", str(archive_path)],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -1124,7 +1127,15 @@ class DownloadManager:
             "audio_mp3": "bestaudio/best",
             "audio_flac": "bestaudio/best",
         }
-        ydl_format = format_map.get(fmt_choice, "bestvideo+bestaudio/best")
+        if not has_ffmpeg():
+            # Without ffmpeg yt-dlp cannot merge or transcode: use single-file formats.
+            if fmt_choice in ("audio_mp3", "audio_flac"):
+                raise RuntimeError("ffmpeg is required for audio conversion. Install ffmpeg and retry.")
+            caps = {"2160p": 2160, "1080p": 1080, "720p": 720}
+            cap = caps.get(fmt_choice)
+            format_map = {k: (f"best[height<={cap}]/best" if cap else "best") for k in format_map}
+            format_map["best"] = "best"
+        ydl_format = format_map.get(fmt_choice, "bestvideo+bestaudio/best" if has_ffmpeg() else "best")
         postprocessors: list[dict[str, Any]] = []
         if fmt_choice == "audio_mp3":
             postprocessors.append(

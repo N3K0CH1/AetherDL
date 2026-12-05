@@ -30,7 +30,7 @@ chmod +x AetherDL-1.0.0-linux-installer.run
 ./AetherDL-1.0.0-linux-installer.run
 ```
 - Installs cleanly under `~/.local/share/aether-dl/app` without `sudo`.
-- Checks GTK4 + WebKitGTK 6.0 bindings (and prints distro-specific install commands for Fedora/Bazzite, Ubuntu/Debian, Arch, or openSUSE if missing).
+- Checks GTK4 + WebKitGTK 6.0 bindings (and prints the exact install command for your distro — Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS — if something is missing).
 - Creates `~/.local/bin/aether-dl` and adds **AetherDL** to your Linux app menu.
 - Uninstall anytime with `~/.local/share/aether-dl/uninstall.sh`.
 
@@ -48,7 +48,11 @@ cd AetherDL-1.0.0-linux
 
 ## Desktop Environments
 
-Built on plain GTK4 + WebKitGTK 6.0, so it runs on **GNOME**, **KDE Plasma**, and other Wayland/X11 desktops. The window is frameless with its own minimize/maximize/close buttons, native edge resizing and drag-to-move, and the app icon is matched via the `dev.n3k0ch1.AetherDL` app id. On GNOME, the Fedora/Ubuntu/Arch dependency commands in the installer apply as-is.
+Built on plain GTK4 + WebKitGTK 6.0, so it runs on **GNOME**, **KDE Plasma**, and other Wayland/X11 desktops. The window is frameless with its own minimize/maximize/close buttons, native edge resizing and drag-to-move, and the app icon is matched via the `dev.n3k0ch1.AetherDL` app id. 
+
+### Requirements & tested distros
+
+Python 3.9+, PyGObject, GTK 4 and WebKitGTK 6.0 (from your distro). Optional: `ffmpeg` (HD merging, MP3/FLAC), 7-Zip / `unrar` (.7z/.rar), libnotify. Without ffmpeg the app falls back to single-file formats. Install and launch were verified in clean containers on **Ubuntu 24.04, Debian 12 (older GTK 4.8), Fedora and Arch**; file dialogs, notifications, folder opening, Downloads path and archive tools adapt to what the system provides (XDG paths, Flatpak/Snap browsers for cookies, `7z`/`7zz`/`7za`).
 
 ## Running from Source
 

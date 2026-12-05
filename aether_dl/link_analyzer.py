@@ -16,6 +16,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .cookies import ydl_cookie_opts
+from .platform_utils import find_7z, find_unrar
 from .models import GrabbedItem
 
 try:
@@ -795,7 +796,7 @@ def get_engine_status() -> list[dict[str, Any]]:
         ("unrar", "UnRAR Extractor", "Auto-extracting .rar archives"),
         ("unzip", "Info-ZIP Extractor", "Fast .zip archive fallback"),
     ):
-        path = shutil.which(binary)
+        path = (find_7z() if binary == "7z" else find_unrar() if binary == "unrar" else shutil.which(binary))
         version = "Missing"
         if path:
             version = "Installed"

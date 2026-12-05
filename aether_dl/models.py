@@ -14,10 +14,12 @@ VALID_COOKIES_BROWSERS = ("none", "file", "firefox", "librewolf", "waterfox", "c
 
 
 def default_download_dir() -> str:
-    """Return the user's Downloads directory or home fallback."""
-    xdg_dl = Path.home() / "Downloads"
-    if xdg_dl.exists() or os.access(Path.home(), os.W_OK):
-        return str(xdg_dl)
+    """Return the user's (possibly localized) Downloads directory or the home fallback."""
+    from .platform_utils import xdg_download_dir
+
+    dl = xdg_download_dir()
+    if dl.exists() or os.access(dl.parent, os.W_OK):
+        return str(dl)
     return str(Path.home())
 
 

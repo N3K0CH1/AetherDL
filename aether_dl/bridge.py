@@ -18,6 +18,7 @@ from .database import Database
 from .downloader import DownloadManager
 from .link_analyzer import analyze_url, extract_urls, get_engine_status
 from .models import AppSettings, DownloadItem, GrabbedItem
+from .platform_utils import open_path
 from .updater import check_package_updates, get_installed_versions, update_packages
 
 if TYPE_CHECKING:
@@ -367,7 +368,8 @@ class Bridge:
         if action == "open_file":
             path = Path(str(payload.get("path") or ""))
             if path.exists():
-                subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if not open_path(path):
+                    raise RuntimeError("No application found to open this file")
                 return {"ok": True}
             raise FileNotFoundError(f"File not found: {path}")
 
@@ -377,7 +379,8 @@ class Bridge:
             target = path if path.is_dir() else path.parent
             if not target.exists():
                 target.mkdir(parents=True, exist_ok=True)
-            subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not open_path(target):
+                raise RuntimeError("No file manager found to open this folder")
             return {"ok": True}
 
         if action == "update_settings":

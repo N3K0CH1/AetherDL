@@ -11,9 +11,14 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("WebKit", "6.0")
-gi.require_version("Notify", "0.7")
 
-from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Notify, WebKit
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, WebKit
+
+try:  # libnotify is optional: fall back to GNotification when its typelib is missing
+    gi.require_version("Notify", "0.7")
+    from gi.repository import Notify
+except (ValueError, ImportError):
+    Notify = None  # type: ignore[assignment]
 
 from . import APP_ID, APP_NAME
 from .bridge import Bridge
@@ -44,10 +49,11 @@ class AetherWindow(Gtk.ApplicationWindow):
         self.downloader = DownloadManager(self.db, self.settings)
         self.bridge = Bridge(self, self.db, self.downloader, self.settings)
 
+        self._native_dialog = None
         self._last_clip_hash = ""
         self._own_copied_hash = ""
         self._clip_seeded = False
-        self._notif_ready = Notify.init(APP_NAME)
+        self._notif_ready = bool(Notify and Notify.init(APP_NAME))
 
         # Configure WebKitGTK 6.0 UserContentManager & WebView
         ucm = WebKit.UserContentManager()
@@ -102,7 +108,7 @@ class AetherWindow(Gtk.ApplicationWindow):
         Gtk.Window.set_default_icon_name(APP_ID)
 
         css = Gtk.CssProvider()
-        css.load_from_string(
+        css_text = (
             """
             window.aether-frameless,
             window.aether-frameless.background,
@@ -125,6 +131,10 @@ class AetherWindow(Gtk.ApplicationWindow):
             }
             """
         )
+        if hasattr(css, "load_from_string"):  # GTK 4.12+
+            css.load_from_string(css_text)
+        else:
+            css.load_from_data(css_text.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
             display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -294,81 +304,107 @@ class AetherWindow(Gtk.ApplicationWindow):
         val = GObject.Value(str, text)
         self._clipboard.set_content(Gdk.ContentProvider.new_for_value(val))
 
-    def pick_folder(self, initial_dir: str, callback: Callable[[str | None], None]) -> None:
-        dialog = Gtk.FileDialog(title="Select Download Folder")
+    def _file_dialog(
+        self,
+        title: str,
+        mode: str,
+        callback: Callable[[str | None], None],
+        patterns: list[tuple[str, list[str]]] | None = None,
+        initial_dir: str = "",
+    ) -> None:
+        """Open a file/folder chooser (GTK 4.10+ FileDialog, FileChooserNative on older GTK)."""
+        if hasattr(Gtk, "FileDialog"):
+            dialog = Gtk.FileDialog(title=title)
+            if initial_dir and Path(initial_dir).exists():
+                dialog.set_initial_folder(Gio.File.new_for_path(initial_dir))
+            if patterns:
+                filters = Gio.ListStore.new(Gtk.FileFilter)
+                for name, pats in patterns:
+                    flt = Gtk.FileFilter()
+                    flt.set_name(name)
+                    for pat in pats:
+                        flt.add_pattern(pat)
+                    filters.append(flt)
+                dialog.set_filters(filters)
+
+            def on_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gfile = dlg.select_folder_finish(res) if mode == "folder" else dlg.open_finish(res)
+                    callback(gfile.get_path() if gfile else None)
+                except Exception:
+                    callback(None)
+
+            if mode == "folder":
+                dialog.select_folder(self, None, on_done)
+            else:
+                dialog.open(self, None, on_done)
+            return
+
+        action = Gtk.FileChooserAction.SELECT_FOLDER if mode == "folder" else Gtk.FileChooserAction.OPEN
+        native = Gtk.FileChooserNative.new(title, self, action, "_Select", "_Cancel")
         if initial_dir and Path(initial_dir).exists():
-            dialog.set_initial_folder(Gio.File.new_for_path(initial_dir))
+            native.set_current_folder(Gio.File.new_for_path(initial_dir))
+        for name, pats in patterns or []:
+            flt = Gtk.FileFilter()
+            flt.set_name(name)
+            for pat in pats:
+                flt.add_pattern(pat)
+            native.add_filter(flt)
 
-        def on_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
-            try:
-                folder = dlg.select_folder_finish(res)
-                callback(folder.get_path() if folder else None)
-            except Exception:
-                callback(None)
+        def on_response(dlg: Gtk.FileChooserNative, response: int) -> None:
+            path = None
+            if response == Gtk.ResponseType.ACCEPT:
+                gfile = dlg.get_file()
+                path = gfile.get_path() if gfile else None
+            self._native_dialog = None
+            callback(path)
 
-        dialog.select_folder(self, None, on_done)
+        self._native_dialog = native  # keep a reference alive
+        native.connect("response", on_response)
+        native.show()
+
+    def pick_folder(self, initial_dir: str, callback: Callable[[str | None], None]) -> None:
+        self._file_dialog("Select Download Folder", "folder", callback, initial_dir=initial_dir)
 
     def pick_text_file(self, callback: Callable[[str | None, str | None], None]) -> None:
-        dialog = Gtk.FileDialog(title="Import Link List (.txt)")
-        filt = Gtk.FileFilter()
-        filt.set_name("Text & Link Files")
-        filt.add_pattern("*.txt")
-        filt.add_pattern("*.urls")
-        filt.add_pattern("*.list")
-        filters = Gio.ListStore.new(Gtk.FileFilter)
-        filters.append(filt)
-        dialog.set_filters(filters)
-
-        def on_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+        def on_path(path: str | None) -> None:
+            if not path:
+                callback(None, None)
+                return
             try:
-                gfile = dlg.open_finish(res)
-                if not gfile:
-                    callback(None, None)
-                    return
-                path = gfile.get_path()
-                if not path:
-                    callback(None, None)
-                    return
                 p = Path(path)
-                content = p.read_text(encoding="utf-8", errors="replace")
-                callback(content, p.name)
+                callback(p.read_text(encoding="utf-8", errors="replace"), p.name)
             except Exception:
                 callback(None, None)
 
-        dialog.open(self, None, on_done)
+        self._file_dialog(
+            "Import Link List (.txt)",
+            "open",
+            on_path,
+            [("Text & Link Files", ["*.txt", "*.urls", "*.list"]), ("All files", ["*"])],
+        )
 
     def pick_cookies_file(self, callback: Callable[[str | None], None]) -> None:
-        dialog = Gtk.FileDialog(title="Select cookies.txt")
-        filt = Gtk.FileFilter()
-        filt.set_name("Cookies (cookies.txt)")
-        filt.add_pattern("*.txt")
-        filt.add_pattern("*.cookies")
-        any_filt = Gtk.FileFilter()
-        any_filt.set_name("All files")
-        any_filt.add_pattern("*")
-        filters = Gio.ListStore.new(Gtk.FileFilter)
-        filters.append(filt)
-        filters.append(any_filt)
-        dialog.set_filters(filters)
-
-        def on_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
-            try:
-                gfile = dlg.open_finish(res)
-                callback(gfile.get_path() if gfile else None)
-            except Exception:
-                callback(None)
-
-        dialog.open(self, None, on_done)
+        self._file_dialog(
+            "Select cookies.txt",
+            "open",
+            callback,
+            [("Cookies (cookies.txt)", ["*.txt", "*.cookies"]), ("All files", ["*"])],
+        )
 
     def send_notification(self, title: str, body: str) -> None:
-        if not self._notif_ready:
-            return
-
         def _show() -> bool:
             try:
-                n = Notify.Notification.new(title, body, APP_ID)
-                n.set_hint("desktop-entry", GLib.Variant.new_string(APP_ID))
-                n.show()
+                if self._notif_ready and Notify is not None:
+                    n = Notify.Notification.new(title, body, APP_ID)
+                    n.set_hint("desktop-entry", GLib.Variant.new_string(APP_ID))
+                    n.show()
+                else:
+                    app = self.get_application()
+                    if app is not None:
+                        note = Gio.Notification.new(title)
+                        note.set_body(body)
+                        app.send_notification(None, note)
             except Exception:
                 pass
             return False

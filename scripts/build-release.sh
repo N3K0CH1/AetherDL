@@ -71,40 +71,108 @@ if [[ "$DO_UNINSTALL" -eq 1 ]]; then
 fi
 
 echo "==> Checking Linux runtime dependencies for AetherDL..."
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "ERROR: python3 is required." >&2
+
+# --- Detect distro family for tailored install hints ---
+DISTRO_ID=""; DISTRO_LIKE=""
+if [[ -r /etc/os-release ]]; then
+  # shellcheck disable=SC1091
+  DISTRO_ID="$(. /etc/os-release; echo "${ID:-}")"
+  DISTRO_LIKE="$(. /etc/os-release; echo "${ID_LIKE:-}")"
+fi
+distro_family() {
+  local all=" $DISTRO_ID $DISTRO_LIKE "
+  case "$all" in
+    *" debian "*|*" ubuntu "*) echo debian ;;
+    *" fedora "*|*" rhel "*|*" centos "*) echo fedora ;;
+    *" arch "*|*" manjaro "*|*" endeavouros "*) echo arch ;;
+    *" suse "*|*" opensuse "*) echo suse ;;
+    *" alpine "*) echo alpine ;;
+    *" void "*) echo void ;;
+    *" gentoo "*) echo gentoo ;;
+    *" nixos "*) echo nixos ;;
+    *) echo unknown ;;
+  esac
+}
+print_install_hint() {
+  echo ""
+  case "$(distro_family)" in
+    debian) echo "  sudo apt install python3 python3-venv python3-pip python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0 gir1.2-notify-0.7 ffmpeg" ;;
+    fedora) echo "  sudo dnf install python3 python3-pip python3-gobject gtk4 webkitgtk6.0 libnotify ffmpeg-free" ;;
+    arch)   echo "  sudo pacman -S python python-pip python-gobject gtk4 webkitgtk-6.0 libnotify ffmpeg" ;;
+    suse)   echo "  sudo zypper install python3 python3-pip python3-gobject python3-gobject-Gdk typelib-1_0-Gtk-4_0 typelib-1_0-WebKit-6_0 typelib-1_0-Notify-0_7 ffmpeg" ;;
+    alpine) echo "  sudo apk add python3 py3-pip py3-gobject3 gtk4.0 webkit2gtk-6.0 libnotify ffmpeg" ;;
+    void)   echo "  sudo xbps-install python3 python3-pip python3-gobject gtk4 webkit2gtk6 libnotify ffmpeg" ;;
+    nixos)  echo "  Use a nix shell with: python3 python3Packages.pygobject3 gtk4 webkitgtk_6_0 libnotify gobject-introspection" ;;
+    *)      echo "  Install: Python 3.9+, PyGObject, GTK 4, WebKitGTK 6.0 (typelibs), libnotify (optional), ffmpeg (optional)" ;;
+  esac
+  echo ""
+}
+
+PYTHON_BIN=""
+for cand in python3 python3.14 python3.13 python3.12 python3.11 python3.10 python3.9 python; do
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+    PYTHON_BIN="$(command -v "$cand")"
+    break
+  fi
+done
+if [[ -z "$PYTHON_BIN" ]]; then
+  echo "ERROR: Python 3.9 or newer is required." >&2
+  print_install_hint >&2
   exit 1
 fi
+echo "  [OK] Python: $("$PYTHON_BIN" --version 2>&1)"
 
 MISSING_GI=0
-python3 - <<'PYCHECK' || MISSING_GI=1
+"$PYTHON_BIN" - <<'PYCHECK' || MISSING_GI=1
 import sys
-import gi
-for mod, ver in [("Gtk", "4.0"), ("Gdk", "4.0"), ("WebKit", "6.0"), ("Notify", "0.7")]:
+try:
+    import gi
+except ImportError:
+    print("Missing PyGObject (python3-gi / python3-gobject).", file=sys.stderr)
+    sys.exit(1)
+for mod, ver in [("Gtk", "4.0"), ("Gdk", "4.0"), ("WebKit", "6.0")]:
     try:
         gi.require_version(mod, ver)
         __import__(f"gi.repository.{mod}", fromlist=[mod])
     except Exception as exc:
         print(f"Missing GI binding {mod}-{ver}: {exc}", file=sys.stderr)
         sys.exit(1)
+try:
+    gi.require_version("Notify", "0.7")
+    from gi.repository import Notify  # noqa: F401
+except Exception:
+    print("  [Optional] libnotify typelib not found (falling back to built-in notifications).")
 PYCHECK
 
 if [[ "$MISSING_GI" -ne 0 ]]; then
   echo ""
   echo "Missing GTK4 / WebKitGTK 6.0 Python bindings."
-  echo "Install them with your distro package manager:"
-  echo "  Fedora / Bazzite:  sudo dnf install python3-gobject gtk4 webkitgtk6.0 libnotify"
-  echo "  Ubuntu / Debian:   sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0 gir1.2-notify-0.7"
-  echo "  Arch Linux:        sudo pacman -S python-gobject gtk4 webkitgtk-6.0 libnotify"
-  echo "  openSUSE:          sudo zypper install python3-gobject gtk4 libwebkitgtk-6_0-4 libnotify4"
+  echo "Install them with your distro package manager, e.g.:"
+  print_install_hint
   exit 1
 fi
 
-for opt_bin in ffmpeg 7z unrar unzip; do
+if ! "$PYTHON_BIN" -c "import venv, ensurepip" 2>/dev/null; then
+  echo "ERROR: Python's venv/ensurepip module is missing." >&2
+  print_install_hint >&2
+  exit 1
+fi
+
+if command -v ffmpeg >/dev/null 2>&1; then
+  echo "  [OK] ffmpeg found"
+else
+  echo "  [Optional] ffmpeg not found (HD video merging and MP3/FLAC conversion need it)"
+fi
+if command -v 7z >/dev/null 2>&1 || command -v 7zz >/dev/null 2>&1 || command -v 7za >/dev/null 2>&1; then
+  echo "  [OK] 7-Zip found"
+else
+  echo "  [Optional] 7-Zip not found (.7z/.rar auto-extract limited)"
+fi
+for opt_bin in unrar unzip; do
   if command -v "$opt_bin" >/dev/null 2>&1; then
     echo "  [OK] $opt_bin found"
   else
-    echo "  [Optional] $opt_bin not found (some media muxing or archive formats may be limited)"
+    echo "  [Optional] $opt_bin not found"
   fi
 done
 
@@ -121,7 +189,7 @@ cp -R "$SRC_DIR/aether_dl" "$SRC_DIR/assets" "$SRC_DIR/requirements.txt" "$SRC_D
 chmod +x "$APP_DIR/run.sh"
 
 echo "==> Setting up Python virtual environment..."
-python3 -m venv --system-site-packages "$APP_DIR/.venv"
+"$PYTHON_BIN" -m venv --system-site-packages "$APP_DIR/.venv"
 
 if [[ "$SKIP_PIP" -eq 0 ]]; then
   echo "==> Installing Python packages (yt-dlp, httpx, beautifulsoup4, lxml)..."
@@ -129,7 +197,10 @@ if [[ "$SKIP_PIP" -eq 0 ]]; then
   "$APP_DIR/.venv/bin/python" -c "import httpx" 2>/dev/null || PKGS+=("httpx")
   "$APP_DIR/.venv/bin/python" -c "import bs4" 2>/dev/null || PKGS+=("beautifulsoup4")
   "$APP_DIR/.venv/bin/python" -c "import lxml" 2>/dev/null || PKGS+=("lxml")
-  "$APP_DIR/.venv/bin/pip" install --upgrade "${PKGS[@]}"
+  if ! "$APP_DIR/.venv/bin/pip" install --upgrade "${PKGS[@]}"; then
+    echo "ERROR: pip could not install ${PKGS[*]} (check your internet connection and retry)." >&2
+    exit 1
+  fi
 fi
 
 ln -sf "$APP_DIR/run.sh" "$BIN_DIR/aether-dl"
@@ -181,6 +252,10 @@ command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || tru
 
 echo ""
 echo "AetherDL Version 1.0.0 installed successfully!"
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *) echo "  Note: add $BIN_DIR to your PATH to run 'aether-dl' from a terminal." ;;
+esac
 echo "  Launch from your App Menu: AetherDL"
 echo "  Or run from terminal:      $BIN_DIR/aether-dl"
 echo "  Uninstall anytime:         $APP_HOME/uninstall.sh"

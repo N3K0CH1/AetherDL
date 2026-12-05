@@ -127,6 +127,8 @@ class GrabbedItem:
     error: str = ""
     supports_range: bool = False
     save_dir: str = ""
+    size_by_format: dict[str, int] = field(default_factory=dict)
+    size_estimated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -152,6 +154,8 @@ class GrabbedItem:
             error=str(data.get("error", "")),
             supports_range=bool(data.get("supports_range", False)),
             save_dir=str(data.get("save_dir", "")),
+            size_by_format={str(k): int(v) for k, v in (data.get("size_by_format") or {}).items()},
+            size_estimated=bool(data.get("size_estimated", False)),
         )
 
 

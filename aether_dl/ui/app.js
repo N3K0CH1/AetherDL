@@ -659,7 +659,7 @@
           <div class="dl-meta-row">
             <span>${esc(g.package_name)}</span>
             <span>•</span>
-            <span class="dl-meta-mono">${g.size_bytes > 0 ? esc(formatBytes(g.size_bytes)) : "Size auto"}</span>
+            <span class="dl-meta-mono">${g.size_bytes > 0 ? esc((g.size_estimated ? "~" : "") + formatBytes(g.size_bytes)) : "Size auto"}</span>
             ${g.duration > 0 ? `<span>•</span><span>${esc(formatEta(g.duration))}</span>` : ""}
             <span>•</span>
             <span title="${esc(g.url)}">${esc(g.url.slice(0, 54))}${g.url.length > 54 ? "…" : ""}</span>
@@ -716,7 +716,7 @@
               <svg class="pkg-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6" stroke-linecap="round"/></svg>
               <input type="checkbox" class="grab-checkbox" data-pkg-check="${esc(pkgName)}" ${allChecked ? "checked" : ""} />
               <span class="pkg-title">${esc(pkgName)}</span>
-              <span class="chip">${items.length} files${totalBytes > 0 ? ` • ${esc(formatBytes(totalBytes))}` : ""}</span>
+              <span class="chip">${items.length} files${totalBytes > 0 ? ` • ${items.some((i) => i.size_estimated) ? "~" : ""}${esc(formatBytes(totalBytes))}` : ""}</span>
               <button class="icon-btn" data-pkg-dir="${esc(pkgName)}" title="Set folder for entire package">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
               </button>

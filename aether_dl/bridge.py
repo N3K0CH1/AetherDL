@@ -511,6 +511,8 @@ class Bridge:
 
     def _apply_grabbed_format(self, g: GrabbedItem, fmt: str) -> None:
         g.selected_format = fmt
+        if g.size_by_format.get(fmt):
+            g.size_bytes = g.size_by_format[fmt]
         if fmt == "audio_mp3":
             g.category = "audio"
             g.filename = str(Path(g.filename).with_suffix(".mp3"))

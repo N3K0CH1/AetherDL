@@ -24,6 +24,7 @@ from aether_dl.link_analyzer import (
     extract_urls,
     get_engine_status,
     normalize_share_url,
+    estimate_media_sizes,
 )
 from aether_dl.models import AppSettings, DownloadItem
 from aether_dl.updater import (
@@ -183,6 +184,45 @@ class AetherCoreTests(unittest.TestCase):
         self.assertIn("https://files.example.net/img2.png", urls)
         self.assertIn("https://mirror.example.org/secret.iso", urls)
         self.assertIn("data:text/plain;base64,SGVsbG8gQWV0aGVyREw=", urls)
+
+    def test_quality_changes_update_size(self) -> None:
+        info = {
+            "duration": 100,
+            "formats": [
+                {"vcodec": "none", "acodec": "opus", "abr": 128, "filesize": 1_000_000},
+                {"vcodec": "avc1", "acodec": "none", "height": 720, "filesize": 20_000_000},
+                {"vcodec": "avc1", "acodec": "none", "height": 1080, "filesize": 50_000_000},
+                {"vcodec": "avc1", "acodec": "none", "height": 2160, "tbr": 16000},
+            ],
+        }
+        sizes, _est = estimate_media_sizes(info, 100)
+        self.assertEqual(sizes["720p"], 21_000_000)
+        self.assertEqual(sizes["1080p"], 51_000_000)
+        self.assertEqual(sizes["2160p"], 200_000_000 + 1_000_000)
+        self.assertEqual(sizes["audio_mp3"], 4_000_000)
+        self.assertGreater(sizes["2160p"], sizes["1080p"])
+
+        from aether_dl.models import GrabbedItem
+
+        class _W:
+            def eval_js(self, _j): return False
+            def send_notification(self, *_a): return None
+            def set_theme_bg(self, _t): return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "q.db")
+            st = AppSettings(download_dir=tmp, notifications=False)
+            mgr = DownloadManager(db, st)
+            try:
+                br = Bridge(_W(), db, mgr, st)  # type: ignore[arg-type]
+                g = GrabbedItem(url="https://y/x", filename="v.mp4", engine="ytdlp", size_bytes=sizes["1080p"], size_by_format=sizes)
+                br._apply_grabbed_format(g, "720p")
+                self.assertEqual(g.size_bytes, 21_000_000)
+                br._apply_grabbed_format(g, "audio_mp3")
+                self.assertEqual(g.size_bytes, 4_000_000)
+            finally:
+                mgr.shutdown()
+                db.close()
 
     def test_data_uri_download_sha256_and_priority(self) -> None:
         raw_bytes = b"AetherDL Universal Data URI Payload!"

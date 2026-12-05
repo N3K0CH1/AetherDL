@@ -408,6 +408,64 @@ class _SilentYdlLogger:
         return
 
 
+_HEIGHT_CAPS: dict[str, int | None] = {"best": None, "2160p": 2160, "1080p": 1080, "720p": 720}
+# Typical combined video bitrates (kbit/s) used only when real format data is unavailable
+_TYPICAL_VIDEO_KBPS: dict[str, int] = {"best": 5000, "2160p": 16000, "1080p": 5000, "720p": 2500}
+
+
+def estimate_media_sizes(info: dict[str, Any], duration: int) -> tuple[dict[str, int], bool]:
+    """Estimate download size for every quality preset. Returns (sizes, is_estimate)."""
+    formats = info.get("formats") or []
+
+    def fsize(f: dict[str, Any]) -> int:
+        exact = f.get("filesize") or f.get("filesize_approx")
+        if exact:
+            return int(exact)
+        tbr = f.get("tbr") or 0
+        if tbr and duration:
+            return int(float(tbr) * 1000 / 8 * duration)
+        return 0
+
+    videos = [f for f in formats if f.get("vcodec") not in (None, "none") and f.get("height")]
+    audios = [f for f in formats if f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none")]
+    best_audio = max(audios, key=lambda f: (f.get("abr") or f.get("tbr") or 0), default=None)
+    audio_size = fsize(best_audio) if best_audio else 0
+
+    sizes: dict[str, int] = {}
+    exact_all = True
+    if videos:
+        for fid, cap in _HEIGHT_CAPS.items():
+            pool = [f for f in videos if cap is None or int(f["height"]) <= cap]
+            if not pool:
+                pool = [min(videos, key=lambda f: int(f["height"]))]
+            pick = max(pool, key=lambda f: (int(f["height"]), f.get("tbr") or 0))
+            size = fsize(pick)
+            if size and pick.get("acodec") in (None, "none"):
+                size += audio_size
+            if size:
+                sizes[fid] = size
+            else:
+                exact_all = False
+    if duration:
+        sizes["audio_mp3"] = int(duration * 320_000 / 8)
+        sizes["audio_flac"] = int(audio_size * 6) if audio_size else int(duration * 800_000 / 8)
+        exact_all = False  # transcoded sizes are always approximate
+        for fid, kbps in _TYPICAL_VIDEO_KBPS.items():
+            if fid not in sizes:
+                sizes[fid] = int(duration * (kbps + 128) * 1000 / 8)
+    return sizes, not exact_all or not videos
+
+
+def _apply_size_estimates(item: GrabbedItem, info: dict[str, Any], default_quality: str) -> None:
+    duration = int(info.get("duration") or 0)
+    sizes, estimated = estimate_media_sizes(info, duration)
+    if not sizes:
+        return
+    item.size_by_format = sizes
+    item.size_estimated = estimated or not (info.get("filesize") or info.get("filesize_approx"))
+    item.size_bytes = sizes.get(default_quality, item.size_bytes)
+
+
 def _analyze_with_ytdlp(
     url: str,
     default_quality: str = "best",
@@ -473,6 +531,7 @@ def _analyze_with_ytdlp(
                     status="ready",
                 )
             )
+            _apply_size_estimates(items[-1], entry, default_quality)
         return items
 
     title = sanitize_filename(info.get("title") or "media", "media")
@@ -484,8 +543,7 @@ def _analyze_with_ytdlp(
     if not thumb and info.get("thumbnails"):
         thumb = info["thumbnails"][-1].get("url", "")
     uploader = str(info.get("uploader") or info.get("channel") or urlparse(url).netloc)
-    return [
-        GrabbedItem(
+    single = GrabbedItem(
             url=url,
             resolved_url=str(info.get("webpage_url") or url),
             filename=fname,
@@ -500,7 +558,8 @@ def _analyze_with_ytdlp(
             selected_format=default_quality,
             status="ready",
         )
-    ]
+    _apply_size_estimates(single, info, default_quality)
+    return [single]
 
 
 def _scrape_download_links(url: str) -> list[GrabbedItem]:

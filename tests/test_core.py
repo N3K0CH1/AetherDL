@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.3.2")
+        self.assertEqual(APP_VERSION, "1.3.3")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.3.2")
+                self.assertEqual(init_data["app"]["version"], "1.3.3")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -4407,6 +4407,9 @@ class AetherCoreTests(unittest.TestCase):
         styles_css = (repo_root / "aether_dl" / "ui" / "styles.css").read_text(encoding="utf-8")
         self.assertIn('[data-role="lock-chip-wrap"]:empty', styles_css)
         self.assertIn('<textarea id="set-archive-pw-input"', index_html)
+        self.assertIn(".settings-col", styles_css)
+        app_js = (repo_root / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function layoutSettingsMasonry(", app_js)
 
         # 1. set_archive_password enables auto_extract for in-progress downloads even when global auto_extract is False
         with tempfile.TemporaryDirectory() as tmp:

@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.3.2", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.3.3", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -892,17 +892,79 @@
     }
   }
 
+  let settingsCardsOrder = null;
+  let settingsCols = null;
+  let settingsLastTwoCol = null;
+  let settingsLastGroup = null;
+
+  function ensureSettingsMasonryCols() {
+    const grid = $("#view-settings .settings-grid");
+    if (!grid) return null;
+    if (!settingsCardsOrder) {
+      settingsCardsOrder = Array.from(grid.querySelectorAll(".settings-card[data-settings-group]"));
+    }
+    if (!settingsCols) {
+      const c0 = document.createElement("div");
+      c0.className = "settings-col";
+      c0.dataset.col = "0";
+      const c1 = document.createElement("div");
+      c1.className = "settings-col";
+      c1.dataset.col = "1";
+      grid.innerHTML = "";
+      grid.appendChild(c0);
+      grid.appendChild(c1);
+      settingsCols = [c0, c1];
+    }
+    return { grid, cols: settingsCols, cards: settingsCardsOrder };
+  }
+
+  function layoutSettingsMasonry(force = false) {
+    const ctx = ensureSettingsMasonryCols();
+    if (!ctx) return;
+    const { grid, cols, cards } = ctx;
+    const group = state.settingsGroup || "all";
+    const visibleCards = [];
+    const hiddenCards = [];
+    cards.forEach((card) => {
+      const match = group === "all" || card.dataset.settingsGroup === group;
+      card.classList.toggle("hidden-group", !match);
+      if (match) visibleCards.push(card);
+      else hiddenCards.push(card);
+    });
+
+    const gridW = grid.clientWidth || Math.max(0, window.innerWidth - 280);
+    const useTwoCols = visibleCards.length > 1 && gridW >= 740;
+    if (!force && settingsLastTwoCol === useTwoCols && settingsLastGroup === group) {
+      return;
+    }
+    settingsLastTwoCol = useTwoCols;
+    settingsLastGroup = group;
+
+    grid.classList.toggle("single-group", !useTwoCols);
+    if (!useTwoCols) {
+      cols[1].classList.add("hidden");
+      visibleCards.forEach((card) => cols[0].appendChild(card));
+      hiddenCards.forEach((card) => cols[0].appendChild(card));
+      return;
+    }
+
+    cols[1].classList.remove("hidden");
+    const heights = [0, 0];
+    visibleCards.forEach((card) => {
+      const h = card.offsetHeight || (card.querySelectorAll(".setting-row, .switch-row, .theme-picker-row").length * 56 + 76);
+      const targetIdx = heights[0] <= heights[1] ? 0 : 1;
+      cols[targetIdx].appendChild(card);
+      heights[targetIdx] += h + 14;
+    });
+    hiddenCards.forEach((card) => cols[1].appendChild(card));
+  }
+
   function setSettingsGroup(group) {
     state.settingsGroup = group || "all";
     $$("#view-settings .settings-filter-pill").forEach((p) => {
       p.classList.toggle("active", (p.dataset.sgroup || "all") === state.settingsGroup);
     });
-    const grid = $("#view-settings .settings-grid");
-    if (grid) grid.classList.toggle("single-group", state.settingsGroup !== "all");
-    $$("#view-settings .settings-card[data-settings-group]").forEach((card) => {
-      const match = state.settingsGroup === "all" || card.dataset.settingsGroup === state.settingsGroup;
-      card.classList.toggle("hidden-group", !match);
-    });
+    layoutSettingsMasonry(true);
   }
 
   // ---------------- Navigation & Badges ----------------
@@ -956,6 +1018,9 @@
     if (state.inspectedId && viewName !== "downloads" && viewName !== "history") {
       state.inspectedId = null;
       renderInspector(false);
+    }
+    if (viewName === "settings") {
+      window.requestAnimationFrame(() => layoutSettingsMasonry(true));
     }
     if (viewName === "quotas") {
       renderQuotasView();
@@ -2965,6 +3030,7 @@
     window.addEventListener("resize", () => {
       closeSelectPortal();
       closeContextMenu();
+      if (state.activeView === "settings") layoutSettingsMasonry(false);
     });
     document.addEventListener(
       "scroll",
@@ -3091,6 +3157,7 @@
     $$("#view-settings .settings-filter-pill").forEach((btn) => {
       btn.addEventListener("click", () => setSettingsGroup(btn.dataset.sgroup || "all"));
     });
+    setSettingsGroup(state.settingsGroup);
 
     // Omnibar
     const omnibar = $("#omnibar-input");

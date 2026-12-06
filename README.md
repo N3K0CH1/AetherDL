@@ -23,7 +23,7 @@
   <img src="docs/screenshots/hero-dark.png" alt="AetherDL Downloads and Transfer Inspector" width="100%" />
 </picture>
 
-<sub>Adapts automatically to your GitHub theme — shown in <strong>Dark Obsidian</strong> or <strong>Light Pearl</strong>. Built natively on GTK4 + WebKitGTK 6.0 by <strong>N3K0CH1</strong> (v1.3.2).</sub>
+<sub>Adapts automatically to your GitHub theme — shown in <strong>Dark Obsidian</strong> or <strong>Light Pearl</strong>. Built natively on GTK4 + WebKitGTK 6.0 by <strong>N3K0CH1</strong> (v1.3.3).</sub>
 
 </div>
 
@@ -38,7 +38,7 @@
 - **30+ File Hosters, 5 Debrid Providers & In-App Browser Capture** — Dedicated resolvers for 30+ popular hosters, optional multi-hoster unrestriction via **AllDebrid**, **Real-Debrid**, **Debrid-Link**, **Premiumize**, and **TorBox**, plus a built-in **Verify in App** capture browser (Chromium CDP or WebKitGTK 6.0) with ad/popup blocking and automatic handoff to the native multi-chunk engine.
 - **Transparent Host Quotas & Auto-Resume** — Dedicated **Host Quotas** view tracking rolling local byte usage across 16+ rate-limited hosts with exact server-reported cooldown countdowns and optional **Auto-Resume After Quota Reset**.
 - **Smart LinkGrabber Workflow** — Paste links, drop `.torrent` or `.txt` files anywhere, pass links/files via CLI (`aether-dl <url>`), expand numbered batch patterns (`archive.part[01-10].rar`), or enable **Clipboard Watch** (Wayland & X11 aware). Skip staging anytime with **Download Now** (`Ctrl+Shift+Enter`) or **Auto-Start Direct Links**.
-- **Integrity, Cookies & Archive Automation** — Built-in **SHA-256** checksum verifier in the Transfer Inspector, automatic extraction for `.zip`, `.tar.*`, `.7z`, `.rar`, and split archives (`.part1.rar`, `.7z.001`), native/Flatpak/Snap browser cookie import + custom `cookies.txt`, and a one-click **Package & Engine Updater**.
+- **Integrity, Archive Passwords & Automation** — Built-in **SHA-256** checksum verifier in the Transfer Inspector, zero-extra-request early encryption detection for password-protected `.zip` (including WinZip AES-256), `.rar` (RAR4/RAR5), and `.7z` archives with a saved **Archive Passwords** list and non-blocking password prompt modal, automatic extraction for `.zip`, `.tar.*`, `.7z`, `.rar`, and split archives (`.part1.rar`, `.7z.001`), native/Flatpak/Snap browser cookie import + custom `cookies.txt`, and a one-click **Package & Engine Updater**.
 - **Liquid Glass UI** — Frameless native window with translucent glass refraction, ambient aurora backdrop, **Dark Obsidian** & **Light Pearl** themes, 4 glow presets (**None**, Subtle, Vivid, Ultra Neon), **Comfortable / Compact** card density, live bandwidth sparkline, and `prefers-reduced-motion` support.
 
 ---
@@ -81,9 +81,9 @@ Grab the latest release from the [GitHub Releases](https://github.com/N3K0CH1/Ae
 ### Option A — Single-File Linux Installer (Recommended)
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.2/AetherDL-1.3.2-linux-installer.run
-chmod +x AetherDL-1.3.2-linux-installer.run
-./AetherDL-1.3.2-linux-installer.run
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.3/AetherDL-1.3.3-linux-installer.run
+chmod +x AetherDL-1.3.3-linux-installer.run
+./AetherDL-1.3.3-linux-installer.run
 ```
 
 - Installs cleanly into `~/.local/share/aether-dl/app` with an isolated Python `.venv` and atomic upgrade staging.
@@ -94,9 +94,9 @@ chmod +x AetherDL-1.3.2-linux-installer.run
 ### Option B — Portable Archive
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.2/AetherDL-1.3.2-linux.tar.gz
-tar -xzf AetherDL-1.3.2-linux.tar.gz
-cd AetherDL-1.3.2-linux
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.3/AetherDL-1.3.3-linux.tar.gz
+tar -xzf AetherDL-1.3.3-linux.tar.gz
+cd AetherDL-1.3.3-linux
 ./install.sh
 ```
 
@@ -104,8 +104,8 @@ cd AetherDL-1.3.2-linux
 <summary><strong>Verify Release Checksum (SHA-256)</strong></summary>
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.2/AetherDL-1.3.2-SHA256SUMS.txt
-sha256sum -c --ignore-missing AetherDL-1.3.2-SHA256SUMS.txt
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.3/AetherDL-1.3.3-SHA256SUMS.txt
+sha256sum -c --ignore-missing AetherDL-1.3.3-SHA256SUMS.txt
 ```
 
 </details>
@@ -199,7 +199,7 @@ AetherDL runs natively on **GNOME**, **KDE Plasma**, **Hyprland**, **Sway**, **C
 
 ## Testing & Contributing
 
-AetherDL ships with a 50-test automated regression suite covering the HTTP/multi-chunk engine, BitTorrent backends, MEGA crypto, SQLite persistence, Debrid & file-host resolvers, web capture, and frontend integrity:
+AetherDL ships with a 52-test automated regression suite covering the HTTP/multi-chunk engine, BitTorrent backends, MEGA crypto, password-protected archive detection/extraction, SQLite persistence, Debrid & file-host resolvers, web capture, and frontend integrity:
 
 ```bash
 .venv/bin/python -m compileall -q aether_dl tests
@@ -207,6 +207,11 @@ AetherDL ships with a 50-test automated regression suite covering the HTTP/multi
 ```
 
 Contributions, bug reports, and feature ideas are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+
+## Contributors
+
+- **[@N3K0CH1](https://github.com/N3K0CH1)** — Creator & Maintainer
+- **[@flychscake](https://github.com/flychscake)** — Early archive encryption detection, Archive Passwords workflow & multi-chunk probing improvements
 
 ## License
 

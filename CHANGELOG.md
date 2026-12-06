@@ -2,6 +2,24 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.3.3] — 2026-12-06
+
+### New Features & Contributors
+- **Early Archive Encryption Detection & Archive Passwords** *(contributed by [@flychscake](https://github.com/flychscake) in [#2](https://github.com/N3K0CH1/AetherDL/pull/2))*:
+  - Zero-extra-request incoming stream header/tail inspection for password-protected **ZIP** (LFH + Central Directory), **RAR4**, **RAR5**, and **7z** (`7zAES`) archives across HTTP, FTP, and MEGA.
+  - Dedicated **Archive Passwords** card in Settings (supports single entry or multi-line paste, individual removal, clear all, and SQLite persistence).
+  - Clickable **`🔒 Password`** chip on download cards, Transfer Inspector encryption controls, persistent toasts with `×` dismiss, and a non-blocking password prompt modal with immediate extraction when submitted late.
+  - Full password-protected extraction including **WinZip AES-256 ZIP** via `7z` / `bsdtar`, non-blocking `start_new_session=True`, redacted subprocess errors, automatic `auto_extract` enable on in-progress modal submit, and cleanup of failed newly created extraction folders.
+
+### Engine & UI/UX Improvements
+- **Gap-Free Balanced Masonry Settings Layout:** Replaced CSS Grid row-height stretching in Settings with a responsive 2-column balanced masonry stack (`.settings-col`) so cards of differing heights pack tightly with uniform 14px vertical spacing and zero dead gaps.
+- **Immediate Chunk Strip & Safe Range Probing** *(cherry-picked from [@flychscake](https://github.com/flychscake)'s [#1](https://github.com/N3K0CH1/AetherDL/pull/1))*:
+  - Emits an immediate UI update (`_emit_update(force=True)`) as soon as multi-chunk segments are initialized so the chunk progress bar appears right away.
+  - Falls back to a safe `Range: bytes=0-0` probe when a normal (non-`Captured`, non-single-connection) `200 OK` `HEAD` omits `Accept-Ranges`, unlocking multi-chunk transfers on CDNs that omit the header.
+- Collapsed empty `[data-role="lock-chip-wrap"]:empty` spans on unencrypted download cards to eliminate extra flex spacing.
+
+---
+
 ## [1.3.2] — 2026-12-06
 
 ### Core Engine, Packaging & Persistence

@@ -144,13 +144,13 @@ class Database:
             self._conn.commit()
 
     def _recover_interrupted(self) -> None:
-        """Reset any previously active downloads to paused on startup."""
+        """Reset any previously active or seeding downloads to paused on startup."""
         with self._lock:
             self._conn.execute(
                 """
                 UPDATE downloads
-                SET status = 'paused', speed_bps = 0.0, eta_seconds = 0
-                WHERE status IN ('downloading', 'extracting');
+                SET status = 'paused', speed_bps = 0.0, upload_bps = 0.0, eta_seconds = 0
+                WHERE status IN ('downloading', 'extracting', 'seeding');
                 """
             )
             self._conn.commit()
@@ -342,6 +342,27 @@ class Database:
             ).fetchone()
         return int(row["total"] if row else 0)
 
+    def get_rolling_quota_totals(self, host_windows: dict[str, int]) -> dict[str, int]:
+        """Compute rolling transferred bytes across all hosts in a single SQLite read."""
+        if not host_windows:
+            return {}
+        now = time.time()
+        max_window = max(max(1, int(w)) for w in host_windows.values())
+        min_cutoff = now - max_window
+        totals: dict[str, int] = {h: 0 for h in host_windows}
+        cutoffs = {h: now - max(1, int(w)) for h, w in host_windows.items()}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT host, bytes, ts FROM quota_events WHERE ts >= ?;",
+                (min_cutoff,),
+            ).fetchall()
+        for r in rows:
+            h = str(r["host"])
+            c = cutoffs.get(h)
+            if c is not None and float(r["ts"]) >= c:
+                totals[h] += int(r["bytes"])
+        return totals
+
     def set_host_cooldown(self, host: str, reset_at: float, reason: str = "", exact: bool = True) -> None:
         if not host:
             return
@@ -372,9 +393,9 @@ class Database:
     def get_all_host_cooldowns(self) -> dict[str, dict[str, object]]:
         now = time.time()
         with self._lock:
-            # Clean up expired cooldowns automatically
-            self._conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?;", (now,))
-            self._conn.commit()
+            cur = self._conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?;", (now,))
+            if cur.rowcount:
+                self._conn.commit()
             rows = self._conn.execute("SELECT host, reset_at, reason, exact FROM host_cooldowns;").fetchall()
         return {
             str(r["host"]): {

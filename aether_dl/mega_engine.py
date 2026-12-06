@@ -252,6 +252,20 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
 
     # Public folder: list tree via API
     folder_id = parsed["id"]
+    if len(raw_key) < 16:
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=url,
+                filename=f"mega_{folder_id}",
+                package_name="MEGA",
+                engine="mega",
+                host_key="mega",
+                selected=False,
+                status="error",
+                error="Invalid MEGA folder key",
+            )
+        ]
     folder_key = raw_key[:16]
     try:
         with httpx.Client(timeout=httpx.Timeout(12.0, connect=6.0), headers={"User-Agent": USER_AGENT}) as client:
@@ -263,9 +277,13 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
             data = resp.json()
         if isinstance(data, int) and data < 0:
             raise RuntimeError(_api_error_message(data))
-        nodes = (data[0] if isinstance(data, list) and data else {}).get("f") or []
+        entry = data[0] if isinstance(data, list) and data else {}
+        if isinstance(entry, int) and entry < 0:
+            raise RuntimeError(_api_error_message(entry))
+        nodes = entry.get("f") if isinstance(entry, dict) else []
         if isinstance(nodes, int) and nodes < 0:
             raise RuntimeError(_api_error_message(nodes))
+        nodes = nodes or []
 
         # Find folder title from root folder node (t == 1)
         folder_name = f"MEGA ({folder_id})"
@@ -280,8 +298,12 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
             raw_k = str(node.get("k") or "")
             if not nid or ":" not in raw_k:
                 continue
-            enc_key_b64 = raw_k.split(":", 1)[1]
-            node_raw_key = _aes_ecb_decrypt(mega_b64decode(enc_key_b64), folder_key)
+            try:
+                first_k = raw_k.split("/", 1)[0]
+                enc_key_b64 = first_k.split(":", 1)[1]
+                node_raw_key = _aes_ecb_decrypt(mega_b64decode(enc_key_b64), folder_key)
+            except Exception:
+                continue
 
             if ntype == 1 and node.get("h") == folder_id or (ntype == 1 and folder_name == f"MEGA ({folder_id})"):
                 try:
@@ -375,12 +397,33 @@ def make_ctr_decryptor(aes_key: bytes, iv_nonce: bytes, offset: int = 0) -> tupl
     return dec, intra_skip
 
 
-def parse_mega_time_left(headers: Any) -> int:
-    """Parse X-MEGA-Time-Left cooldown header (seconds), falling back to 3600s."""
+def parse_retry_after_header(headers: Any) -> tuple[int, bool]:
+    """Parse X-MEGA-Time-Left or Retry-After (seconds or RFC 9110 HTTP-date).
+    Returns (wait_seconds, exact_parsed).
+    """
     raw = str(headers.get("x-mega-time-left") or headers.get("retry-after") or "").strip()
     if raw.isdigit():
-        return max(60, int(raw))
-    return 3600
+        return max(60, int(raw)), True
+    if raw:
+        try:
+            from datetime import datetime, timezone
+            from email.utils import parsedate_to_datetime
+
+            dt = parsedate_to_datetime(raw)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                delta = int(round((dt - datetime.now(timezone.utc)).total_seconds()))
+                return max(60, delta), True
+        except Exception:
+            pass
+    return 3600, False
+
+
+def parse_mega_time_left(headers: Any) -> int:
+    """Parse X-MEGA-Time-Left / Retry-After cooldown header (seconds), falling back to 3600s."""
+    wait_s, _ = parse_retry_after_header(headers)
+    return wait_s
 
 
 def stream_mega_file(
@@ -455,5 +498,10 @@ def stream_mega_file(
                         fp.write(tail)
                         written += len(tail)
                         on_chunk(written, total_size)
+
+            if not should_stop() and total_size > 0 and written < total_size:
+                raise RuntimeError(
+                    f"Incomplete MEGA stream ({written} / {total_size} bytes received)"
+                )
 
     return filename, total_size

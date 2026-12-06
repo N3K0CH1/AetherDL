@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import ftplib
+import itertools
 import mimetypes
 import re
 import shutil
@@ -61,7 +62,7 @@ URL_REGEX = re.compile(
     re.IGNORECASE,
 )
 B64_CANDIDATE_REGEX = re.compile(
-    r"\b(aHR0cHM6Ly[A-Za-z0-9+/=]{8,}|aHR0cDov[A-Za-z0-9+/=]{8,}|ZnRwOi8v[A-Za-z0-9+/=]{8,})\b"
+    r"(?<![A-Za-z0-9+/])(aHR0cHM6Ly[A-Za-z0-9+/=]{8,}|aHR0cDov[A-Za-z0-9+/=]{8,}|ZnRwOi8v[A-Za-z0-9+/=]{8,})(?![A-Za-z0-9+/=])"
 )
 RANGE_PATTERN_REGEX = re.compile(r"\[(\d{1,5})-(\d{1,5})\]")
 
@@ -399,7 +400,9 @@ def extract_urls(raw_text: str) -> list[str]:
     urls: list[str] = []
 
     for match in URL_REGEX.findall(enriched):
-        cleaned = match.rstrip(".,;:!?)\"'")
+        cleaned = match.rstrip(".,;:!?\"'")
+        while cleaned.endswith(")") and cleaned.count("(") < cleaned.count(")"):
+            cleaned = cleaned[:-1].rstrip(".,;:!?\"'")
         if cleaned.endswith("]") and cleaned.count("[") < cleaned.count("]"):
             cleaned = cleaned.rstrip("]")
 
@@ -800,7 +803,7 @@ def resolve_grabbed_media_selection(item: GrabbedItem, changed_field: str = "") 
         item.available_containers = []
         item.available_codecs = []
         ext_target = ".mp3" if item.selected_format == "audio_mp3" else ".flac"
-        item.filename = str(Path(item.filename).with_suffix(ext_target))
+        item.filename = replace_media_ext(item.filename, ext_target)
         best_a = audio_streams[0] if audio_streams else None
         if item.selected_format == "audio_mp3":
             item.bitrate_kbps = 320
@@ -906,7 +909,7 @@ def resolve_grabbed_media_selection(item: GrabbedItem, changed_field: str = "") 
         out_ext = ".webm"
     else:
         out_ext = ".mp4"
-    item.filename = str(Path(item.filename).with_suffix(out_ext))
+    item.filename = replace_media_ext(item.filename, out_ext)
 
     # Show exact resolved container on Auto when applicable (e.g. Auto (WebM))
     if item.selected_container == "auto" and item.available_containers:
@@ -1042,6 +1045,20 @@ def _pick_thumbnail(info: dict[str, Any]) -> str:
     return ""
 
 
+_MEDIA_EXTS = {
+    ".mp4", ".webm", ".mkv", ".ts", ".mp3", ".flac", ".m4a", ".opus", ".ogg", ".wav", ".mov", ".flv", ".avi",
+}
+
+
+def replace_media_ext(filename: str, ext: str) -> str:
+    """Safely swap only known media suffixes without mangling dotted titles like 'Python 3.12 Tutorial'."""
+    clean = sanitize_filename(filename, "media", unquote_name=False)
+    p = Path(clean)
+    if p.suffix.lower() in _MEDIA_EXTS:
+        return str(p.with_suffix(ext))
+    return f"{clean}{ext}"
+
+
 def _ydl_extract(url: str, cookie_opts: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
     logger = _SilentYdlLogger()
     ydl_opts: dict[str, Any] = {
@@ -1050,6 +1067,7 @@ def _ydl_extract(url: str, cookie_opts: dict[str, str]) -> tuple[dict[str, Any] 
         "logger": logger,
         "skip_download": True,
         "extract_flat": "in_playlist",
+        "playlistend": 150,
         "socket_timeout": 30,
         "js_runtimes": detect_js_runtimes(),
         "remote_components": ["ejs:github"],
@@ -1110,7 +1128,7 @@ def _analyze_with_ytdlp(
     if entries is not None:
         pkg_name = sanitize_filename(info.get("title") or "Media Playlist", "Media Playlist")
         items: list[GrabbedItem] = []
-        for entry in list(entries)[:150]:
+        for entry in itertools.islice(entries, 150):
             if not entry:
                 continue
             entry_url = entry.get("webpage_url") or entry.get("url") or ""
@@ -1178,7 +1196,7 @@ def _analyze_with_ytdlp(
     return [single]
 
 
-def _scrape_download_links(url: str) -> list[GrabbedItem]:
+def _scrape_download_links(url: str, cookies: Any = None) -> list[GrabbedItem]:
     """Scan a generic HTML page (directory listings, release pages, media tags) for files."""
     headers = {"User-Agent": USER_AGENT, "Referer": origin_referer(url)}
     try:
@@ -1186,6 +1204,7 @@ def _scrape_download_links(url: str) -> list[GrabbedItem]:
             follow_redirects=True,
             timeout=httpx.Timeout(12.0, connect=8.0),
             headers=headers,
+            cookies=cookies,
         ) as client:
             resp = client.get(url)
             if resp.status_code >= 400:
@@ -1337,6 +1356,11 @@ def _analyze_url_impl(
             )
         ]
     url = unwrapped_url
+    low_unwrapped = url.lower()
+    if low_unwrapped.startswith("magnet:"):
+        return analyze_torrent_source(url)
+    if low_unwrapped.startswith(("ftp://", "ftps://")):
+        return [_analyze_ftp_url(url)]
 
     # 1. Dedicated file host resolvers (MEGA, MediaFire, Google Drive, GoFile, Pixeldrain, Yandex, pCloud, Debrid, etc.)
     host_items = resolve_file_host(
@@ -1359,7 +1383,7 @@ def _analyze_url_impl(
 
     effective_url = normalize_share_url(url)
     parsed = urlparse(effective_url)
-    host_pkg = parsed_orig.netloc.split(":")[0] or "Direct Downloads"
+    host_pkg = parsed.netloc.split(":")[0] or parsed_orig.netloc.split(":")[0] or "Direct Downloads"
 
     # 3. Streaming manifests (.m3u8/.mpd)
     path_lower = unquote(parsed.path).lower()
@@ -1386,7 +1410,7 @@ def _analyze_url_impl(
             or (probe["content_type"] and not probe["is_html"])
             or is_direct_extension(probe["resolved_url"])
         )
-        if is_direct_file and not probe["is_html"]:
+        if is_direct_file and not probe["is_html"] and probe["status_code"] < 400:
             fname = probe["filename"]
             cat = infer_category(fname, probe["content_type"])
             return [
@@ -1418,12 +1442,34 @@ def _analyze_url_impl(
 
     # 6. Deep HTML page scraping for downloadable assets
     if deep_page_scan and (probe is None or probe["is_html"]):
-        scraped = _scrape_download_links(effective_url)
+        scraped = _scrape_download_links(effective_url, cookies=cookie_jar)
         if scraped:
             return scraped
 
-    # 7. Reject unextracted HTML webpages instead of saving webpage source; allow real non-HTML fallback links
+    # 7. Reject HTTP 4xx/5xx error responses and unextracted HTML webpages
     fallback_name = probe["filename"] if probe else filename_from_url(effective_url)
+    if probe is not None and probe.get("status_code", 200) >= 400:
+        code = int(probe["status_code"])
+        can_verify = code in (401, 403, 429, 503)
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=probe["resolved_url"],
+                filename=fallback_name,
+                package_name=host_pkg,
+                size_bytes=0,
+                engine="http",
+                category=infer_category(fallback_name),
+                selected=False,
+                status="error",
+                can_open_browser=can_verify,
+                error=(
+                    f"Server returned HTTP {code} — click 'Verify in App' to authenticate or complete verification."
+                    if can_verify
+                    else f"Server returned HTTP {code} (file unavailable)."
+                ),
+            )
+        ]
     if (
         probe is not None
         and probe.get("is_html")

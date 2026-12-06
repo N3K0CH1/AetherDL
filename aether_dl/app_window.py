@@ -54,8 +54,8 @@ class AetherWindow(Gtk.ApplicationWindow):
         self.capture_manager = CaptureSessionManager(self, self.bridge)
 
         self._native_dialog = None
+        self._is_maximized = False
         self._last_clip_hash = ""
-        self._own_copied_hash = ""
         self._clip_seeded = False
         self._clip_cancellable: Gio.Cancellable | None = None
         self._last_cursor_name = ""
@@ -210,6 +210,7 @@ class AetherWindow(Gtk.ApplicationWindow):
 
     def _on_maximized_changed(self, *_args: object) -> None:
         is_max = self.is_maximized()
+        self._is_maximized = bool(is_max)
         if is_max:
             self.add_css_class("maximized")
         else:
@@ -320,7 +321,7 @@ class AetherWindow(Gtk.ApplicationWindow):
             self._clip_seeded = True
             self._last_clip_hash = digest
             return
-        if digest == self._last_clip_hash or digest == self._own_copied_hash:
+        if digest == self._last_clip_hash:
             return
         self._last_clip_hash = digest
 
@@ -344,10 +345,17 @@ class AetherWindow(Gtk.ApplicationWindow):
 
         self._clipboard.read_text_async(None, on_done)
 
+    def seed_clipboard_monitor(self) -> bool:
+        """Seed the current clipboard hash when monitoring is enabled mid-session."""
+        if self._clipboard and not self._clip_seeded:
+            self._check_clipboard(self._clipboard)
+        return False
+
     def copy_to_clipboard(self, text: str) -> None:
         if not self._clipboard:
             return
-        self._own_copied_hash = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
+        self._last_clip_hash = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
+        self._clip_seeded = True
         val = GObject.Value(str, text)
         self._clipboard.set_content(Gdk.ContentProvider.new_for_value(val))
 
@@ -418,15 +426,7 @@ class AetherWindow(Gtk.ApplicationWindow):
             if not path:
                 callback(None, None)
                 return
-            try:
-                p = Path(path)
-                if p.suffix.lower() == ".torrent":
-                    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-                    callback(f"__TORRENT_B64__:{b64}", p.name)
-                else:
-                    callback(p.read_text(encoding="utf-8", errors="replace"), p.name)
-            except Exception:
-                callback(None, None)
+            callback(f"__FILE_PATH__:{path}", Path(path).name)
 
         self._file_dialog(
             "Import Link List or Torrent (.txt / .torrent)",

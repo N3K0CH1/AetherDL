@@ -58,6 +58,9 @@
                 <button class="menu-action" data-cmd="open-downloads-dir">
                   <span>Open Downloads Folder</span><kbd>Ctrl+O</kbd>
                 </button>
+                <button class="menu-action" data-cmd="open-settings">
+                  <span>Settings</span><kbd>Ctrl+,</kbd>
+                </button>
                 <div class="menu-sep"></div>
                 <button class="menu-action danger" data-cmd="quit">
                   <span>Quit AetherDL</span><kbd>Ctrl+Q</kbd>
@@ -129,7 +132,7 @@
                   <span>Built-in Browser Capture…</span>
                 </button>
                 <button class="menu-action" data-cmd="open-quotas">
-                  <span>Host Quotas &amp; Limits…</span>
+                  <span>Host Quotas &amp; Limits</span>
                 </button>
                 <button class="menu-action" data-cmd="open-batch-gen">
                   <span>Batch Link Pattern Generator…</span><kbd>Ctrl+B</kbd>
@@ -178,24 +181,18 @@
                 <button class="menu-action" data-cmd="open-shortcuts">
                   <span>Keyboard Shortcuts</span><kbd>?</kbd>
                 </button>
-                <button class="menu-action" data-cmd="open-engines">
-                  <span>Supported Sites &amp; Engines</span>
-                </button>
-                <button class="menu-action" data-cmd="open-updater">
-                  <span>Check for Package Updates…</span>
-                </button>
                 <button class="menu-action" data-cmd="open-about">
                   <span>About AetherDL</span>
                 </button>
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge">Version 1.3.0</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.3.1</span>
                 </div>
-                <button class="menu-action developer-credit-item" data-cmd="open-about">
+                <div class="menu-meta-row">
                   <span>Developer</span>
                   <span class="dev-badge">N3K0CH1</span>
-                </button>
+                </div>
               </div>
             </div>
           </nav>
@@ -233,96 +230,108 @@
       <div class="workspace">
         <!-- Floating Left Liquid Glass Sidebar -->
         <aside class="sidebar glass-surface">
-          <div class="sidebar-section-label">WORKSPACE</div>
-          <nav class="sidebar-nav">
-            <button class="nav-btn active" data-view="downloads">
-              <span class="nav-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M12 3v12m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
-                  <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round"/>
-                </svg>
-              </span>
-              <span class="nav-label">Downloads</span>
-              <span class="nav-badge" id="badge-downloads">0</span>
-            </button>
+          <div class="sidebar-scroll">
+            <div class="sidebar-section-label">WORKSPACE</div>
+            <nav class="sidebar-nav">
+              <button class="nav-btn active" data-view="downloads">
+                <span class="nav-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 3v12m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round"/>
+                  </svg>
+                </span>
+                <span class="nav-label">Downloads</span>
+                <span class="nav-badge" id="badge-downloads">0</span>
+              </button>
 
-            <button class="nav-btn" data-view="grabber">
-              <span class="nav-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke-linecap="round"/>
-                  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke-linecap="round"/>
-                </svg>
-              </span>
-              <span class="nav-label">LinkGrabber</span>
-              <span class="nav-badge accent" id="badge-grabber">0</span>
-            </button>
+              <button class="nav-btn" data-view="grabber">
+                <span class="nav-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke-linecap="round"/>
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke-linecap="round"/>
+                  </svg>
+                </span>
+                <span class="nav-label">LinkGrabber</span>
+                <span class="nav-badge accent" id="badge-grabber">0</span>
+              </button>
 
-            <button class="nav-btn" data-view="history">
-              <span class="nav-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <circle cx="12" cy="12" r="9"/>
-                  <path d="M12 7v5l3 2" stroke-linecap="round"/>
-                </svg>
-              </span>
-              <span class="nav-label">Completed</span>
-              <span class="nav-badge" id="badge-history">0</span>
-            </button>
+              <button class="nav-btn" data-view="history">
+                <span class="nav-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="9"/>
+                    <path d="M12 7v5l3 2" stroke-linecap="round"/>
+                  </svg>
+                </span>
+                <span class="nav-label">Completed</span>
+                <span class="nav-badge" id="badge-history">0</span>
+              </button>
 
-            <button class="nav-btn" data-view="quotas">
-              <span class="nav-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M12 2a10 10 0 1 0 10 10H12V2Z" stroke-linejoin="round"/>
-                  <path d="M21.2 8.2A10 10 0 0 0 15.8 2.8" stroke-linecap="round"/>
-                </svg>
-              </span>
-              <span class="nav-label">Host Quotas</span>
-              <span class="nav-badge quota-warn hidden" id="badge-quotas">0</span>
-            </button>
+              <button class="nav-btn" data-view="quotas">
+                <span class="nav-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 2a10 10 0 1 0 10 10H12V2Z" stroke-linejoin="round"/>
+                    <path d="M21.2 8.2A10 10 0 0 0 15.8 2.8" stroke-linecap="round"/>
+                  </svg>
+                </span>
+                <span class="nav-label">Host Quotas</span>
+                <span class="nav-badge quota-warn hidden" id="badge-quotas">0</span>
+              </button>
 
-            <button class="nav-btn" data-view="settings">
-              <span class="nav-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <circle cx="12" cy="12" r="3"/>
-                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-                </svg>
-              </span>
-              <span class="nav-label">Settings</span>
-            </button>
-          </nav>
+              <button class="nav-btn" data-view="settings">
+                <span class="nav-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="3"/>
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+                  </svg>
+                </span>
+                <span class="nav-label">Settings</span>
+              </button>
+            </nav>
 
-          <div class="sidebar-divider"></div>
-          <div class="sidebar-section-label">CATEGORIES</div>
-          <div class="category-nav" id="category-nav">
-            <button class="cat-filter-btn active" data-cat-filter="all">
-              <span class="cat-dot all"></span>
-              <span class="cat-label">All Types</span>
-              <span class="cat-count" id="cat-count-all">0</span>
-            </button>
-            <button class="cat-filter-btn" data-cat-filter="video">
-              <span class="cat-dot video"></span>
-              <span class="cat-label">Video</span>
-              <span class="cat-count" id="cat-count-video">0</span>
-            </button>
-            <button class="cat-filter-btn" data-cat-filter="audio">
-              <span class="cat-dot audio"></span>
-              <span class="cat-label">Audio</span>
-              <span class="cat-count" id="cat-count-audio">0</span>
-            </button>
-            <button class="cat-filter-btn" data-cat-filter="archive">
-              <span class="cat-dot archive"></span>
-              <span class="cat-label">Archives</span>
-              <span class="cat-count" id="cat-count-archive">0</span>
-            </button>
-            <button class="cat-filter-btn" data-cat-filter="software">
-              <span class="cat-dot software"></span>
-              <span class="cat-label">Software</span>
-              <span class="cat-count" id="cat-count-software">0</span>
-            </button>
-            <button class="cat-filter-btn" data-cat-filter="document">
-              <span class="cat-dot document"></span>
-              <span class="cat-label">Documents</span>
-              <span class="cat-count" id="cat-count-document">0</span>
-            </button>
+            <div class="sidebar-divider"></div>
+            <div class="sidebar-section-label">CATEGORIES</div>
+            <div class="category-nav" id="category-nav">
+              <button class="cat-filter-btn active span-2" data-cat-filter="all">
+                <span class="cat-dot all"></span>
+                <span class="cat-label">All Types</span>
+                <span class="cat-count" id="cat-count-all">0</span>
+              </button>
+              <button class="cat-filter-btn" data-cat-filter="video">
+                <span class="cat-dot video"></span>
+                <span class="cat-label">Video</span>
+                <span class="cat-count" id="cat-count-video">0</span>
+              </button>
+              <button class="cat-filter-btn" data-cat-filter="audio">
+                <span class="cat-dot audio"></span>
+                <span class="cat-label">Audio</span>
+                <span class="cat-count" id="cat-count-audio">0</span>
+              </button>
+              <button class="cat-filter-btn" data-cat-filter="archive">
+                <span class="cat-dot archive"></span>
+                <span class="cat-label">Archives</span>
+                <span class="cat-count" id="cat-count-archive">0</span>
+              </button>
+              <button class="cat-filter-btn" data-cat-filter="software">
+                <span class="cat-dot software"></span>
+                <span class="cat-label">Software</span>
+                <span class="cat-count" id="cat-count-software">0</span>
+              </button>
+              <button class="cat-filter-btn" data-cat-filter="document">
+                <span class="cat-dot document"></span>
+                <span class="cat-label">Docs</span>
+                <span class="cat-count" id="cat-count-document">0</span>
+              </button>
+              <button class="cat-filter-btn" data-cat-filter="image">
+                <span class="cat-dot image"></span>
+                <span class="cat-label">Images</span>
+                <span class="cat-count" id="cat-count-image">0</span>
+              </button>
+              <button class="cat-filter-btn span-2" data-cat-filter="other">
+                <span class="cat-dot other"></span>
+                <span class="cat-label">Other</span>
+                <span class="cat-count" id="cat-count-other">0</span>
+              </button>
+            </div>
           </div>
 
           <!-- Live Bandwidth Sparkline Widget -->
@@ -382,8 +391,8 @@
               spellcheck="false"
             ></textarea>
             <div class="omnibar-actions">
-              <button class="glass-btn subtle" id="btn-paste-grab" title="Paste from clipboard into LinkGrabber (Ctrl+Shift+V)">
-                Paste
+              <button class="glass-btn subtle" id="btn-paste-grab" title="Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)">
+                Paste &amp; Grab
               </button>
               <button class="glass-btn subtle" id="btn-grab-links" title="Inspect &amp; pick formats in LinkGrabber (Enter)">
                 Grab Links
@@ -443,11 +452,10 @@
                   <option value="audio_flac">All: FLAC Lossless</option>
                 </select>
                 <button class="glass-btn subtle hidden" id="btn-grabber-sort-fastest" title="Move Debrid &amp; fast uncapped mirrors to the top">Fastest First</button>
-                <button class="glass-btn subtle" id="btn-grabber-batch-dir" title="Set destination folder for all staged items">Folder for All…</button>
-                <button class="glass-btn subtle" id="btn-grabber-select-all">Select All</button>
-                <button class="glass-btn subtle" id="btn-grabber-deselect">None</button>
-                <button class="glass-btn subtle" id="btn-grabber-clear">Clear</button>
-                <button class="glass-btn primary glow-cta" id="btn-grabber-start">
+                <button class="glass-btn subtle hidden" id="btn-grabber-batch-dir" title="Set destination folder for all staged items">Folder for All…</button>
+                <button class="glass-btn subtle hidden" id="btn-grabber-toggle-sel">Select All</button>
+                <button class="glass-btn subtle hidden" id="btn-grabber-clear">Clear</button>
+                <button class="glass-btn primary glow-cta" id="btn-grabber-start" disabled>
                   <span>Start Selected (<span id="grabber-selected-count">0</span>)</span>
                 </button>
               </div>
@@ -538,7 +546,7 @@
                       <div class="switch-title">Max Concurrent Downloads</div>
                       <div class="switch-sub">Active queue slots (<span id="val-max-concurrent">3</span>)</div>
                     </div>
-                    <input type="range" id="set-max-concurrent" min="1" max="8" step="1" class="glass-range" />
+                    <input type="range" id="set-max-concurrent" min="1" max="10" step="1" class="glass-range" />
                   </div>
                   <div class="setting-row">
                     <div>
@@ -737,6 +745,16 @@
                       <option value="ultra">Ultra Neon</option>
                     </select>
                   </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title">Card Density</div>
+                      <div class="switch-sub">Choose spacious cards or dense queue rows</div>
+                    </div>
+                    <select id="set-card-density" class="glass-select" data-custom-select="true">
+                      <option value="comfortable">Comfortable</option>
+                      <option value="compact">Compact</option>
+                    </select>
+                  </div>
                   <label class="switch-row">
                     <div>
                       <div class="switch-title">Desktop Notifications</div>
@@ -863,7 +881,8 @@
               <button class="telemetry-link telemetry-debrid hidden" id="telemetry-debrid-btn" title="Debrid active — click to configure" type="button"></button>
             </div>
             <div class="telemetry-right">
-              <span class="telemetry-ver">AetherDL • Version 1.3.0</span>
+              <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.3.1</span>
             </div>
           </footer>
         </main>

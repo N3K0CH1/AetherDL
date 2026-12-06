@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
@@ -74,6 +75,12 @@ def is_newer_version(latest: str | None, current: str | None) -> bool:
     """Return True if latest represents a strictly newer version than current."""
     if not latest or not current:
         return False
+    try:
+        from packaging.version import Version
+
+        return Version(latest.strip()) > Version(current.strip())
+    except Exception:
+        pass
     lat_t = parse_version_tuple(latest)
     cur_t = parse_version_tuple(current)
     if not lat_t or not cur_t:
@@ -189,6 +196,9 @@ def check_package_updates(
     }
 
 
+_update_lock = threading.Lock()
+
+
 def update_packages(package_names: list[str]) -> dict[str, Any]:
     """Upgrade one or more whitelisted managed packages using pip inside sys.executable."""
     if not package_names:
@@ -202,35 +212,61 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
         if name not in valid_names:
             valid_names.append(name)
 
-    cmd = [sys.executable, "-m", "pip", "install", "--upgrade", *valid_names]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    combined_output = "\n".join(
-        line for line in [proc.stdout.strip(), proc.stderr.strip()] if line
-    )
-    tail = "\n".join(combined_output.splitlines()[-12:]) if combined_output else ""
-
-    if proc.returncode != 0:
+    if not _update_lock.acquire(blocking=False):
         check_res = check_package_updates()
         return {
             "ok": False,
             "updated_names": [],
             "restart_recommended": False,
-            "output_tail": tail,
-            "error": tail or f"pip exited with code {proc.returncode}",
+            "output_tail": "",
+            "error": "Another package update is already in progress",
             **check_res,
         }
 
-    check_res = check_package_updates()
-    return {
-        "ok": True,
-        "updated_names": valid_names,
-        "restart_recommended": True,
-        "output_tail": tail,
-        "error": "",
-        **check_res,
-    }
+    try:
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", *valid_names]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            check_res = check_package_updates()
+            return {
+                "ok": False,
+                "updated_names": [],
+                "restart_recommended": False,
+                "output_tail": "",
+                "error": f"Package update failed: {exc}",
+                **check_res,
+            }
+
+        combined_output = "\n".join(
+            line for line in [proc.stdout.strip(), proc.stderr.strip()] if line
+        )
+        tail = "\n".join(combined_output.splitlines()[-12:]) if combined_output else ""
+
+        if proc.returncode != 0:
+            check_res = check_package_updates()
+            return {
+                "ok": False,
+                "updated_names": [],
+                "restart_recommended": False,
+                "output_tail": tail,
+                "error": tail or f"pip exited with code {proc.returncode}",
+                **check_res,
+            }
+
+        check_res = check_package_updates()
+        return {
+            "ok": True,
+            "updated_names": valid_names,
+            "restart_recommended": True,
+            "output_tail": tail,
+            "error": "",
+            **check_res,
+        }
+    finally:
+        _update_lock.release()

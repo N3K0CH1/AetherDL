@@ -268,15 +268,42 @@ class AppSettings:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppSettings":
         defaults = cls()
-        cb = str(data.get("cookies_browser", defaults.cookies_browser)).lower()
-        cb_cap = str(data.get("capture_browser", defaults.capture_browser)).lower()
-        dp = str(data.get("debrid_provider", defaults.debrid_provider)).lower()
-        te = str(data.get("torrent_engine", defaults.torrent_engine)).lower()
+
+        def _safe_int(key: str, default: int, lo: int, hi: int | None = None) -> int:
+            raw = data.get(key, default)
+            if raw is None or raw == "":
+                val = default
+            else:
+                try:
+                    val = int(float(raw))
+                except (TypeError, ValueError):
+                    val = default
+            if val < lo:
+                val = lo
+            if hi is not None and val > hi:
+                val = hi
+            return val
+
+        def _safe_float(key: str, default: float, lo: float) -> float:
+            raw = data.get(key, default)
+            if raw is None or raw == "":
+                val = default
+            else:
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError):
+                    val = default
+            return max(lo, val)
+
+        cb = str(data.get("cookies_browser", defaults.cookies_browser) or defaults.cookies_browser).lower()
+        cb_cap = str(data.get("capture_browser", defaults.capture_browser) or defaults.capture_browser).lower()
+        dp = str(data.get("debrid_provider", defaults.debrid_provider) or defaults.debrid_provider).lower()
+        te = str(data.get("torrent_engine", defaults.torrent_engine) or defaults.torrent_engine).lower()
         return cls(
             download_dir=str(data.get("download_dir") or defaults.download_dir),
-            max_concurrent=max(1, min(10, int(data.get("max_concurrent", defaults.max_concurrent)))),
-            chunks_per_download=max(1, min(16, int(data.get("chunks_per_download", defaults.chunks_per_download)))),
-            speed_limit_kbps=max(0, int(data.get("speed_limit_kbps", defaults.speed_limit_kbps))),
+            max_concurrent=_safe_int("max_concurrent", defaults.max_concurrent, 1, 10),
+            chunks_per_download=_safe_int("chunks_per_download", defaults.chunks_per_download, 1, 16),
+            speed_limit_kbps=_safe_int("speed_limit_kbps", defaults.speed_limit_kbps, 0),
             theme=data.get("theme") if data.get("theme") in ("dark", "light") else defaults.theme,
             glow_intensity=(
                 data.get("glow_intensity")
@@ -307,11 +334,11 @@ class AppSettings:
             premium_multi_chunk=bool(data.get("premium_multi_chunk", defaults.premium_multi_chunk)),
             quota_auto_resume=bool(data.get("quota_auto_resume", defaults.quota_auto_resume)),
             torrent_engine=te if te in VALID_TORRENT_ENGINES else defaults.torrent_engine,
-            torrent_upload_limit_kbps=max(0, int(data.get("torrent_upload_limit_kbps", defaults.torrent_upload_limit_kbps))),
-            torrent_seed_ratio=max(0.0, float(data.get("torrent_seed_ratio", defaults.torrent_seed_ratio) or 0.0)),
-            torrent_seed_time_mins=max(0, int(data.get("torrent_seed_time_mins", defaults.torrent_seed_time_mins))),
-            torrent_max_peers=max(10, min(200, int(data.get("torrent_max_peers", defaults.torrent_max_peers)))),
-            torrent_listen_port=max(1024, min(65535, int(data.get("torrent_listen_port", defaults.torrent_listen_port)))),
+            torrent_upload_limit_kbps=_safe_int("torrent_upload_limit_kbps", defaults.torrent_upload_limit_kbps, 0),
+            torrent_seed_ratio=_safe_float("torrent_seed_ratio", defaults.torrent_seed_ratio, 0.0),
+            torrent_seed_time_mins=_safe_int("torrent_seed_time_mins", defaults.torrent_seed_time_mins, 0),
+            torrent_max_peers=_safe_int("torrent_max_peers", defaults.torrent_max_peers, 10, 200),
+            torrent_listen_port=_safe_int("torrent_listen_port", defaults.torrent_listen_port, 1024, 65535),
             torrent_enable_dht=bool(data.get("torrent_enable_dht", defaults.torrent_enable_dht)),
             torrent_require_encryption=bool(data.get("torrent_require_encryption", defaults.torrent_require_encryption)),
             torrent_sequential=bool(data.get("torrent_sequential", defaults.torrent_sequential)),

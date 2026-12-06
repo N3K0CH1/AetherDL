@@ -49,28 +49,63 @@ ALL_DOWNLOAD_EXTS = (
 )
 
 
-def sanitize_filename(name: str, fallback: str = "download") -> str:
+def _truncate_utf8_filename(name: str, max_bytes: int = 240) -> str:
+    """Truncate filename to <= max_bytes UTF-8 bytes while preserving extension (including .tar.*)."""
+    if len(name.encode("utf-8")) <= max_bytes:
+        return name
+    lower = name.lower()
+    suffix = ""
+    for comp in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
+        if lower.endswith(comp):
+            suffix = name[-len(comp):]
+            break
+    if not suffix:
+        p = Path(name)
+        if p.suffix and len(p.suffix.encode("utf-8")) <= 32:
+            suffix = p.suffix
+    stem = name[: len(name) - len(suffix)] if suffix else name
+    budget = max(1, max_bytes - len(suffix.encode("utf-8")))
+    encoded = stem.encode("utf-8")[:budget]
+    trimmed_stem = encoded.decode("utf-8", errors="ignore").rstrip(" .")
+    return (trimmed_stem or "file") + suffix
+
+
+def sanitize_filename(name: str, fallback: str = "download", *, unquote_name: bool = True) -> str:
     """Make a filename safe for Linux filesystems without dropping extensions."""
-    cleaned = unquote(name).strip().replace("\x00", "")
+    raw = unquote(name) if unquote_name else str(name)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", raw).strip()
     cleaned = cleaned.split("/")[-1].split("\\")[-1]
     cleaned = re.sub(r'[<>:"|?*]+', "_", cleaned)
     cleaned = cleaned.strip(" .")
-    return cleaned or fallback
+    if not cleaned:
+        return fallback
+    return _truncate_utf8_filename(cleaned, max_bytes=240)
 
 
 def parse_content_disposition(header_val: str | None) -> str | None:
-    """Extract filename from Content-Disposition (supports RFC 5987 filename*=)."""
+    """Extract filename from Content-Disposition (supports RFC 5987 filename*= & language tags)."""
     if not header_val:
         return None
-    rfc5987 = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)?''([^;]+)", header_val)
+    rfc5987 = re.search(r"filename\*\s*=\s*([^']*)'[^']*'([^;]+)", header_val, re.IGNORECASE)
     if rfc5987:
-        return sanitize_filename(unquote(rfc5987.group(1)))
-    quoted = re.search(r'filename\s*=\s*"([^"]+)"', header_val)
+        charset = (rfc5987.group(1) or "utf-8").strip() or "utf-8"
+        raw_val = rfc5987.group(2).strip().strip('"')
+        try:
+            decoded = unquote(raw_val, encoding=charset, errors="replace")
+        except LookupError:
+            decoded = unquote(raw_val)
+        cleaned = sanitize_filename(decoded, "", unquote_name=False)
+        if cleaned:
+            return cleaned
+    quoted = re.search(r'filename\s*=\s*"([^"]*)"', header_val, re.IGNORECASE)
     if quoted:
-        return sanitize_filename(quoted.group(1))
-    unquoted = re.search(r"filename\s*=\s*([^;\s]+)", header_val)
+        cleaned = sanitize_filename(quoted.group(1), "", unquote_name=False)
+        return cleaned or None
+    unquoted = re.search(r"filename\s*=\s*([^;]+)", header_val, re.IGNORECASE)
     if unquoted:
-        return sanitize_filename(unquoted.group(1))
+        raw_val = unquoted.group(1).strip().strip('"').strip("'")
+        cleaned = sanitize_filename(raw_val, "", unquote_name=False)
+        return cleaned or None
     return None
 
 
@@ -100,7 +135,7 @@ def infer_category(filename: str, content_type: str = "") -> str:
 def filename_from_url(url: str, content_type: str = "") -> str:
     """Derive a sensible filename from URL path and optional MIME type."""
     parsed = urlparse(url)
-    candidate = sanitize_filename(Path(unquote(parsed.path)).name, "")
+    candidate = sanitize_filename(Path(unquote(parsed.path)).name, "", unquote_name=False)
     if not candidate or candidate in ("download", "uc"):
         host = parsed.netloc.split(":")[0] or "download"
         ext = ""
@@ -140,7 +175,7 @@ def extract_probe_info(resp: httpx.Response) -> dict[str, Any]:
         total_part = content_range.rsplit("/", 1)[-1].strip()
         if total_part.isdigit():
             clen = int(total_part)
-    if clen == 0:
+    if clen == 0 and resp.status_code != 206 and not content_range:
         raw_len = resp.headers.get("content-length") or ""
         if raw_len.isdigit():
             clen = int(raw_len)
@@ -171,7 +206,14 @@ def probe_http(
     """Perform fast HEAD (with Range GET & Referer fallback) probe to inspect headers."""
     base_headers: dict[str, str] = {"User-Agent": user_agent or USER_AGENT}
     if extra_headers:
-        base_headers.update(extra_headers)
+        lower_existing = {k.lower(): k for k in base_headers}
+        for k, v in extra_headers.items():
+            prev_k = lower_existing.get(k.lower())
+            if prev_k and prev_k != k:
+                del base_headers[prev_k]
+            base_headers[k] = v
+            lower_existing[k.lower()] = k
+    has_referer = any(k.lower() == "referer" for k in base_headers)
 
     with httpx.Client(
         follow_redirects=True,
@@ -182,7 +224,7 @@ def probe_http(
         resp: httpx.Response | None = None
         try:
             resp = client.head(url)
-            if resp.status_code == 403 and "Referer" not in base_headers:
+            if resp.status_code == 403 and not has_referer:
                 resp = client.head(url, headers={"Referer": origin_referer(url)})
             if resp.status_code in (403, 405, 501):
                 resp = None
@@ -191,7 +233,7 @@ def probe_http(
 
         if resp is None:
             req_hdrs = {"Range": "bytes=0-0"}
-            if "Referer" not in base_headers:
+            if not has_referer:
                 req_hdrs["Referer"] = origin_referer(url)
             with client.stream("GET", url, headers=req_hdrs) as stream_resp:
                 return extract_probe_info(stream_resp)

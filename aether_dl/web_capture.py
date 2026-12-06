@@ -219,6 +219,10 @@ def is_preintercept_download_url(
         return False
 
     is_cdn_host = any(host == dom or host.endswith(f".{dom}") for dom in _PREINTERCEPT_CDN_HOSTS)
+    if host == "drive.usercontent.google.com":
+        has_gdrive_confirm = any(k in ("confirm", "uuid") and bool(v) for k, v in query_items)
+        if not has_gdrive_confirm:
+            is_cdn_host = False
     is_server_sub = (not host.startswith("www.")) and bool(_PREINTERCEPT_SERVER_SUBDOMAIN_RE.match(host))
     if path_low.startswith("/file/") and not (is_cdn_host or is_server_sub or has_attachment_query or has_bare_download_flag):
         return False
@@ -542,31 +546,41 @@ def detect_capture_browsers(preferred: str = "auto") -> dict[str, Any]:
 
 
 def _cookie_header_for_url(cookies: list[dict[str, Any]], url: str) -> str:
-    """Build an RFC-matching Cookie request header for url from exported browser cookies."""
+    """Build an RFC 6265-matching Cookie request header for url from exported browser cookies."""
     parsed = urlparse(url or "")
     req_host = (parsed.hostname or "").lower()
     req_path = parsed.path or "/"
     is_https = (parsed.scheme or "").lower() == "https"
     now = time.time()
-    pairs: list[str] = []
-    seen_names: set[str] = set()
+    matched: list[tuple[int, int, str, str]] = []
     for c in cookies:
         name = str(c.get("name") or "")
-        if not name or name in seen_names:
+        if not name:
             continue
         domain = str(c.get("domain") or "").lower().lstrip(".")
         if domain and req_host != domain and not req_host.endswith(f".{domain}"):
             continue
-        cpath = str(c.get("path") or "/")
-        if cpath and not req_path.startswith(cpath):
+        cpath = str(c.get("path") or "/") or "/"
+        if cpath != "/" and not (
+            req_path == cpath
+            or (cpath.endswith("/") and req_path.startswith(cpath))
+            or req_path.startswith(cpath + "/")
+        ):
             continue
         if bool(c.get("secure")) and not is_https:
             continue
         exp = float(c.get("expires") or 0)
         if exp > 0 and exp < now:
             continue
+        matched.append((len(cpath), len(domain), name, str(c.get("value") or "")))
+    matched.sort(key=lambda item: (-item[0], -item[1]))
+    pairs: list[str] = []
+    seen_names: set[str] = set()
+    for _plen, _dlen, name, val in matched:
+        if name in seen_names:
+            continue
         seen_names.add(name)
-        pairs.append(f"{name}={c.get('value') or ''}")
+        pairs.append(f"{name}={val}")
     return "; ".join(pairs)
 
 
@@ -627,8 +641,33 @@ def _registrable_domain(hostname: str) -> str:
     return tail2
 
 
+_HOST_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"rg.to", "rapidgator.net"}),
+    frozenset({"ddl.to", "ddownload.com"}),
+    frozenset({"k2s.cc", "keep2share.cc"}),
+    frozenset({"send.cm", "send.now"}),
+    frozenset({"yadi.sk", "yandex.com", "yandex.ru"}),
+    frozenset({"katfile.com", "katfile.cloud", "katfile.online", "katfile.biz", "katfile.cc"}),
+    frozenset({"vikingfile.com", "vik1ngf1le.online", "vikingf1le.us.to"}),
+    frozenset({"1drv.ms", "live.com", "sharepoint.com", "onedrive.com"}),
+    frozenset({"dropbox.com", "dropboxusercontent.com"}),
+    frozenset({"box.com", "boxcloud.com"}),
+)
+
+
+def _same_host_family(reg_a: str, reg_b: str) -> bool:
+    if reg_a == reg_b:
+        return True
+    for group in _HOST_ALIAS_GROUPS:
+        if reg_a in group and reg_b in group:
+            return True
+    if ("bunkr" in reg_a and "bunkr" in reg_b) or ("cyberdrop" in reg_a and "cyberdrop" in reg_b):
+        return True
+    return False
+
+
 def is_allowed_capture_navigation(target_url: str, base_url: str) -> bool:
-    """Allow same-site redirects and human-verification/auth origins; block third-party ad popups."""
+    """Allow same-site / host-alias redirects and human-verification/auth origins; block third-party ad popups."""
     clean = (target_url or "").strip()
     if not clean or clean.startswith("about:"):
         return True
@@ -646,7 +685,7 @@ def is_allowed_capture_navigation(target_url: str, base_url: str) -> bool:
     base_host = (urlparse(base_url or "").hostname or "").lower()
     if not base_host:
         return True
-    return _registrable_domain(host) == _registrable_domain(base_host)
+    return _same_host_family(_registrable_domain(host), _registrable_domain(base_host))
 
 
 CONTENT_BLOCKER_RULES_JSON = json.dumps(
@@ -839,10 +878,12 @@ class AetherCaptureWindow:
         on_close: Any,
         on_load_finished: Any = None,
         on_unwrapped_url: Any = None,
+        on_manual_navigate: Any = None,
     ) -> None:
         self._on_close = on_close
         self._on_load_finished = on_load_finished
         self._on_unwrapped_url = on_unwrapped_url
+        self._on_manual_navigate = on_manual_navigate
         self._unwrap_mode = False
         self.win = Gtk.Window(
             title="AetherDL — Verify & Capture Download",
@@ -959,12 +1000,24 @@ class AetherCaptureWindow:
         self.btn_fwd.connect("clicked", lambda *_: self.webview.go_forward())
         self.btn_reload.connect("clicked", lambda *_: self.webview.reload())
         self.btn_open_ext.connect("clicked", lambda *_: self._open_in_external_browser())
-        self.url_entry.connect("activate", lambda entry: self.load_url(entry.get_text()))
+        self.url_entry.connect("activate", self._on_manual_url_activate)
         self.webview.connect("notify::uri", self._on_uri_changed)
         self.webview.connect("notify::estimated-load-progress", self._on_progress_changed)
         self.webview.connect("create", self._on_create_popup)
         self.webview.connect("decide-policy", self._on_decide_policy)
         self.webview.connect("load-changed", self._on_load_changed)
+
+    def _on_manual_url_activate(self, entry: Any) -> None:
+        raw = str(entry.get_text() or "").strip()
+        if not raw:
+            return
+        clean = raw if ("://" in raw or raw.startswith(("about:", "data:", "blob:"))) else f"https://{raw}"
+        if self._on_manual_navigate is not None:
+            try:
+                self._on_manual_navigate(clean)
+            except Exception:
+                pass
+        self.load_url(clean)
 
     def _on_uri_changed(self, wv: Any, _pspec: Any) -> None:
         uri = wv.get_uri() or ""
@@ -1560,9 +1613,16 @@ class ChromiumCaptureManager:
                 self._bind_primary_target(tid)
                 sid = self._primary_session_id
             if sid:
-                ws.call("Page.navigate", {"url": url}, timeout=4.0, session_id=sid)
-                self._restore_and_focus_window(ws, tid, sid)
-                return True
+                try:
+                    ws.call("Page.navigate", {"url": url}, timeout=4.0, session_id=sid)
+                    self._restore_and_focus_window(ws, tid, sid)
+                    return True
+                except Exception:
+                    with self._lock:
+                        self._primary_session_id = ""
+                        self._primary_target_id = ""
+                    tid = ""
+                    sid = ""
             created = ws.call("Target.createTarget", {"url": url}, timeout=4.0)
             new_tid = str(created.get("targetId") or "")
             if tid and new_tid and tid != new_tid:
@@ -1581,6 +1641,11 @@ class ChromiumCaptureManager:
     def _on_ws_disconnect(self) -> None:
         with self._lock:
             stale = [(gid, st) for gid, st in self._live_downloads.items() if st.get("handoff_mode") != "http"]
+            for _gid, st in stale:
+                if not st.get("failed_early"):
+                    st["failed_early"] = "Capture browser window closed before download finished"
+                if st.get("handoff_mode") == "probing":
+                    st["cancelled"] = True
             self._live_downloads.clear()
         self._terminate_proc()
         for _gid, st in stale:
@@ -1644,6 +1709,7 @@ class ChromiumCaptureManager:
             req = params.get("request") or {}
             url = str(req.get("url") or "")
             http_method = str(req.get("method") or "GET")
+            frame_id = str(params.get("frameId") or "")
             redir_id = str(params.get("redirectedRequestId") or "")
             is_redirect = bool(redir_id)
             req_headers = dict(req.get("headers") or {}) if isinstance(req.get("headers"), dict) else {}
@@ -1653,6 +1719,8 @@ class ChromiumCaptureManager:
                 cur_url = self._current_url or orig_url
                 unwrap = self._unwrap_mode
                 claimed = self._preintercept_claimed
+                primary_tid = self._primary_target_id
+                is_subframe = bool(frame_id and primary_tid and frame_id != primary_tid)
                 prev_method, prev_url = self._recent_requests.get(redir_id, ("", "")) if redir_id else ("", "")
                 if len(self._recent_requests) >= 64:
                     self._recent_requests.pop(next(iter(self._recent_requests)))
@@ -1660,6 +1728,7 @@ class ChromiumCaptureManager:
                 intercept = (
                     not unwrap
                     and not claimed
+                    and not is_subframe
                     and is_preintercept_download_url(
                         url,
                         orig_url,
@@ -1695,7 +1764,10 @@ class ChromiumCaptureManager:
         if method == "Target.targetDestroyed":
             tid = str(params.get("targetId") or "")
             with self._lock:
-                is_primary = tid and tid == self._primary_target_id
+                is_primary = bool(tid and tid == self._primary_target_id)
+                if is_primary:
+                    self._primary_target_id = ""
+                    self._primary_session_id = ""
                 has_active_stream = any(st.get("handoff_mode") == "browser" for st in self._live_downloads.values())
             if is_primary and not has_active_stream:
                 threading.Thread(target=self.close_window, kwargs={"force": False}, daemon=True).start()
@@ -1817,6 +1889,8 @@ class ChromiumCaptureManager:
             elif state_str == "canceled":
                 with self._lock:
                     st = self._live_downloads.pop(guid, {})
+                    if st:
+                        st["failed_early"] = "Browser download cancelled"
                 part_path = st.get("part_path")
                 if part_path and Path(part_path).exists():
                     try:
@@ -2028,8 +2102,13 @@ class ChromiumCaptureManager:
 
         # Keep streaming inside real Chromium session (strict TLS / single-use token / non-range / finished early)
         with self._lock:
+            if cap_state.get("cancelled"):
+                return
             init_total = int(cap_state["total_bytes"])
             init_done = int(cap_state["bytes_received"])
+            early_fail = str(cap_state.get("failed_early") or "")
+        if early_fail:
+            return
         dl_item = _make_capture_download_item(
             cap_state,
             engine="webkit",
@@ -2050,11 +2129,16 @@ class ChromiumCaptureManager:
             cap_state["target_path"] = Path(registered.save_dir) / registered.filename
             done_bytes = int(cap_state["bytes_received"])
             tot_bytes = int(cap_state["total_bytes"])
-            promote_now = bool(cap_state["finished_early"] and not cap_state.get("promoted"))
+            failed_msg = str(cap_state.get("failed_early") or "")
+            promote_now = bool(not failed_msg and cap_state["finished_early"] and not cap_state.get("promoted"))
             if promote_now:
                 cap_state["promoted"] = True
             part_now = Path(cap_state.get("early_file_path") or cap_state["part_path"])
             target_now = Path(cap_state["target_path"])
+
+        if failed_msg:
+            self.bridge.downloader.fail_webkit_download(registered.id, failed_msg)
+            return
 
         if done_bytes > 0 or tot_bytes > 0:
             self.bridge.downloader.update_webkit_progress(registered.id, done_bytes, tot_bytes, 0.0)
@@ -2190,6 +2274,7 @@ class CaptureSessionManager:
                 on_close=self._on_window_closed,
                 on_load_finished=self._on_capture_load_finished,
                 on_unwrapped_url=self._on_unwrapped_url,
+                on_manual_navigate=self._on_manual_navigate,
             )
         self._window.load_url(url, unwrap_mode=effective_unwrap)
         if effective_hidden and GLib is not None:
@@ -2301,11 +2386,24 @@ class CaptureSessionManager:
             chromium_spec=chromium_spec,
         )
 
+    def _on_manual_navigate(self, url: str) -> None:
+        with self._lock:
+            self._context["orig_url"] = url
+            self._context["grabbed_id"] = ""
+            self._context["replace_download_id"] = ""
+
     def _on_unwrapped_url(self, final_url: str) -> None:
-        self._cancel_hidden_timers()
-        self._hidden_mode = False
-        grabbed_id = self._context.get("grabbed_id", "")
-        self.close_window()
+        with self._lock:
+            grabbed_id = self._context.get("grabbed_id", "")
+
+        def _close_ui() -> bool:
+            self.close_window()
+            return False
+
+        if GLib is not None:
+            GLib.idle_add(_close_ui)
+        else:
+            self.close_window()
         self.bridge.on_capture_unwrapped(grabbed_id, final_url)
 
     def _on_capture_load_finished(self) -> None:
@@ -2435,7 +2533,15 @@ class CaptureSessionManager:
             self._export_session_cookies(self._window.current_uri() or self._context.get("orig_url", ""))
             self._window.close()
             self._window = None
-        self._chromium.close_window(force=force)
+        if force:
+            self._chromium.close_window(force=True)
+        elif self._chromium.is_running():
+            threading.Thread(
+                target=self._chromium.close_window,
+                kwargs={"force": False},
+                name="aether-cdp-close",
+                daemon=True,
+            ).start()
 
     def clear_session_data(self, on_done: Any = None) -> None:
         clear_capture_cookies()
@@ -2674,13 +2780,21 @@ class CaptureSessionManager:
                 cap_state["cancelled"] = True
             GLib.idle_add(cap_state["wk_dl"].cancel)
 
+        with self._lock:
+            if cap_state.get("cancelled") or cap_state.get("failed_early"):
+                return
         registered = self.bridge.downloader.register_webkit_download(dl_item, _cancel_webkit)
         with self._lock:
             cap_state["dl_item"] = registered
             cap_state["target_path"] = Path(registered.save_dir) / registered.filename
-            promote_now = bool(cap_state["finished_early"] and not cap_state.get("promoted"))
+            early_err = str(cap_state.get("failed_early") or "")
+            promote_now = bool(not early_err and cap_state["finished_early"] and not cap_state.get("promoted"))
             if promote_now:
                 cap_state["promoted"] = True
+
+        if early_err:
+            self.bridge.downloader.fail_webkit_download(registered.id, early_err)
+            return
 
         def _finish_ui_switch() -> bool:
             self.close_window()
@@ -2787,6 +2901,7 @@ class CaptureSessionManager:
         with self._lock:
             mode = cap_state["handoff_mode"]
             cancelled = cap_state["cancelled"]
+            cap_state["failed_early"] = str(error)
             self._live_downloads.pop(cap_state["id"], None)
 
         pp: Path | None = cap_state.get("part_path")

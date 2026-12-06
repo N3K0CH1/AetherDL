@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -152,10 +153,51 @@ class QuotaTracker:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._cache_lock = threading.Lock()
+        self._cache_ts: float = 0.0
+        self._cached_cooldowns: dict[str, dict[str, Any]] = {}
+        self._cached_usage: dict[str, int] = {}
+
+    def _invalidate_cache(self) -> None:
+        with self._cache_lock:
+            self._cache_ts = 0.0
+
+    def _load_cached_state(self) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+        now_mono = time.monotonic()
+        with self._cache_lock:
+            if self._cache_ts > 0.0 and (now_mono - self._cache_ts) < 5.0:
+                return dict(self._cached_cooldowns), dict(self._cached_usage)
+        cooldowns = self.db.get_all_host_cooldowns()
+        all_keys: list[str] = list(QUOTA_HOSTS.keys())
+        for ck in cooldowns:
+            if ck not in QUOTA_HOSTS:
+                all_keys.append(ck)
+        windows = {
+            hkey: int(QUOTA_HOSTS.get(hkey, {}).get("window_seconds", 24 * 3600))
+            for hkey in all_keys
+        }
+        usage = self.db.get_rolling_quota_totals(windows)
+        with self._cache_lock:
+            self._cached_cooldowns = dict(cooldowns)
+            self._cached_usage = dict(usage)
+            self._cache_ts = time.monotonic()
+        return cooldowns, usage
+
+    def get_active_cooldown(self, host_key: str) -> float:
+        """Return reset_at timestamp if host_key is currently in cooldown, else 0.0."""
+        if not host_key:
+            return 0.0
+        cooldowns, _ = self._load_cached_state()
+        cd = cooldowns.get(host_key)
+        if not cd:
+            return 0.0
+        reset_at = float(cd.get("reset_at") or 0.0)
+        return reset_at if reset_at > time.time() else 0.0
 
     def record_transfer(self, host_key: str, byte_count: int) -> None:
         if host_key in QUOTA_HOSTS and byte_count > 0:
             self.db.record_quota_bytes(host_key, byte_count)
+            self._invalidate_cache()
 
     def set_cooldown(
         self,
@@ -168,20 +210,23 @@ class QuotaTracker:
         reset_at = time.time() + wait
         if host_key:
             self.db.set_host_cooldown(host_key, reset_at, reason, exact=exact)
+            self._invalidate_cache()
         return reset_at
 
     def clear_cooldown(self, host_key: str) -> None:
         if host_key:
             self.db.clear_host_cooldown(host_key)
+            self._invalidate_cache()
 
     def reset_usage(self, host_key: str) -> None:
         if host_key:
             self.db.reset_host_quota_bytes(host_key)
+            self._invalidate_cache()
 
     def get_snapshot(self) -> dict[str, Any]:
         """Return transparent per-host quota usage (this device) and exact reset countdowns."""
         now = time.time()
-        cooldowns = self.db.get_all_host_cooldowns()
+        cooldowns, usage_map = self._load_cached_state()
         all_keys: list[str] = list(QUOTA_HOSTS.keys())
         for ck in cooldowns:
             if ck not in QUOTA_HOSTS:
@@ -201,7 +246,7 @@ class QuotaTracker:
                     "note": "Server-reported rate limit / cooldown timer.",
                 },
             )
-            used = self.db.get_rolling_quota_bytes(hkey, int(meta["window_seconds"]))
+            used = int(usage_map.get(hkey, 0))
             cd = cooldowns.get(hkey)
             reset_at = float(cd["reset_at"]) if cd else 0.0
             remaining = max(0, int(round(reset_at - now))) if reset_at > now else 0

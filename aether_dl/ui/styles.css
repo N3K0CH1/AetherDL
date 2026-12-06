@@ -41,6 +41,8 @@ html[data-theme="dark"] {
   --glass-pill-bg: rgba(255, 255, 255, 0.075);
 
   --glass-border: rgba(255, 255, 255, 0.13);
+  --hairline-border: rgba(255, 255, 255, 0.12);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.2);
   --control-border: rgba(255, 255, 255, 0.16);
   --glass-border-strong: rgba(255, 255, 255, 0.28);
   --specular-top: rgba(255, 255, 255, 0.36);
@@ -67,8 +69,8 @@ html[data-theme="light"] {
   --bg-base: #e8f0fe;
   --window-rim: rgba(255, 255, 255, 0.94);
   --text-primary: #0f172a;
-  --text-secondary: rgba(15, 23, 42, 0.74);
-  --text-muted: rgba(30, 41, 59, 0.54);
+  --text-secondary: rgba(15, 23, 42, 0.78);
+  --text-muted: rgba(30, 41, 59, 0.68);
 
   --accent-cyan: #0284c7;
   --accent-indigo: #4f46e5;
@@ -85,6 +87,8 @@ html[data-theme="light"] {
   --glass-pill-bg: rgba(15, 23, 42, 0.06);
 
   --glass-border: rgba(255, 255, 255, 0.92);
+  --hairline-border: rgba(15, 23, 42, 0.12);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.24);
   --control-border: rgba(100, 116, 139, 0.28);
   --glass-border-strong: rgba(71, 85, 105, 0.42);
   --specular-top: rgba(255, 255, 255, 0.98);
@@ -384,18 +388,19 @@ html[data-theme="light"] .settings-card::before {
   gap: 6px;
   margin-left: 4px;
   padding-left: 10px;
-  border-left: 1px solid var(--glass-border);
+  border-left: 1px solid var(--hairline-border);
 }
 
 .win-btn {
   width: 30px;
   height: 30px;
   border-radius: 10px;
-  border: 1px solid var(--glass-border);
+  border: 1px solid var(--hairline-border);
   background: var(--glass-pill-bg);
   color: var(--text-secondary);
-  display: grid;
+  display: inline-grid;
   place-items: center;
+  flex-shrink: 0;
   cursor: pointer;
   box-shadow: inset 0 1px 0 var(--specular-top);
   transition: all 0.18s var(--ease-spring);
@@ -441,6 +446,7 @@ html[data-theme="light"] .settings-card::before {
   padding: 6px 11px;
   border-radius: var(--radius-sm);
   cursor: pointer;
+  white-space: nowrap;
   transition: all 0.16s ease;
 }
 
@@ -448,7 +454,7 @@ html[data-theme="light"] .settings-card::before {
 .menu-root.open .menu-trigger {
   color: var(--text-primary);
   background: var(--glass-pill-bg);
-  border-color: var(--glass-border);
+  border-color: var(--hairline-border);
 }
 
 .menu-dropdown {
@@ -512,7 +518,7 @@ html[data-theme="light"] .settings-card::before {
   background: var(--glass-pill-bg);
   padding: 2px 6px;
   border-radius: 6px;
-  border: 1px solid var(--glass-border);
+  border: 1px solid var(--hairline-border);
 }
 
 .menu-check {
@@ -525,7 +531,7 @@ html[data-theme="light"] .settings-card::before {
 .menu-sep {
   height: 1px;
   margin: 5px 6px;
-  background: var(--glass-border);
+  background: var(--hairline-border);
 }
 
 .menu-label {
@@ -547,7 +553,7 @@ html[data-theme="light"] .settings-card::before {
 .menu-pill {
   padding: 4px 10px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--glass-border);
+  border: 1px solid var(--hairline-border);
   background: var(--glass-pill-bg);
   color: var(--text-secondary);
   font-size: 11.5px;
@@ -647,6 +653,7 @@ html[data-theme="light"] .settings-card::before {
 
 /* ---------------- WORKSPACE & SIDEBAR ---------------- */
 .workspace {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -664,6 +671,22 @@ html[data-theme="light"] .settings-card::before {
   overflow: hidden;
 }
 
+.sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+}
+.sidebar-scroll::-webkit-scrollbar { width: 4px; }
+.sidebar-scroll::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 99px;
+}
+
 .sidebar-section-label {
   padding: 2px 10px;
   font-size: 10px;
@@ -675,7 +698,7 @@ html[data-theme="light"] .settings-card::before {
 .sidebar-divider {
   height: 1px;
   margin: 2px 8px;
-  background: var(--glass-border);
+  background: var(--hairline-border);
 }
 
 .sidebar-nav {
@@ -739,28 +762,33 @@ html[data-theme="light"] .settings-card::before {
   color: var(--accent-cyan);
 }
 
-/* Category Quick Filters */
+/* Category Quick Filters (Compact 2-Column Pill Grid) */
 .category-nav {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
 }
 
 .cat-filter-btn {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 6px;
   width: 100%;
-  padding: 6px 10px;
+  min-width: 0;
+  padding: 5px 8px;
   border-radius: 10px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 11.8px;
   font-weight: 520;
   cursor: pointer;
   transition: all 0.18s ease;
+}
+
+.cat-filter-btn.span-2 {
+  grid-column: span 2;
 }
 
 .cat-filter-btn:hover {
@@ -771,13 +799,13 @@ html[data-theme="light"] .settings-card::before {
 .cat-filter-btn.active {
   color: var(--text-primary);
   background: var(--glass-pill-bg);
-  border-color: var(--glass-border);
+  border-color: var(--hairline-border);
   font-weight: 640;
 }
 
 .cat-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
 }
@@ -787,12 +815,23 @@ html[data-theme="light"] .settings-card::before {
 .cat-dot.archive  { background: var(--accent-indigo); box-shadow: 0 0 8px rgba(129, 140, 248, 0.5); }
 .cat-dot.software { background: var(--accent-cyan); box-shadow: 0 0 8px rgba(56, 189, 248, 0.5); }
 .cat-dot.document { background: var(--accent-amber); box-shadow: 0 0 8px rgba(251, 191, 36, 0.5); }
+.cat-dot.image    { background: #a855f7; box-shadow: 0 0 8px rgba(168, 85, 247, 0.5); }
+.cat-dot.other    { background: var(--text-muted); }
 
-.cat-label { flex: 1; text-align: left; }
+.cat-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .cat-count {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .logo-orb {
@@ -982,6 +1021,11 @@ html[data-theme="light"] .settings-card::before {
   display: none;
 }
 
+.omnibar-shell.is-empty #btn-grab-links,
+.omnibar-shell.is-empty #btn-download-now {
+  opacity: 0.72;
+}
+
 /* ---------------- BUTTONS, INPUTS & BESPOKE GLASS SELECT ---------------- */
 .glass-btn {
   display: inline-flex;
@@ -1063,7 +1107,11 @@ html[data-theme="light"] .settings-card::before {
   cursor: pointer;
   user-select: none;
   text-align: left;
-  min-width: 164px;
+  min-width: 150px;
+  max-width: 230px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .custom-select-trigger.compact {
@@ -1180,13 +1228,21 @@ html[data-theme="light"] .glass-select option {
   width: 32px;
   height: 32px;
   border-radius: 10px;
-  border: 1px solid var(--glass-border);
+  border: 1px solid var(--hairline-border);
   background: var(--glass-pill-bg);
   color: var(--text-secondary);
-  display: grid;
+  display: inline-grid;
   place-items: center;
+  flex-shrink: 0;
   cursor: pointer;
   transition: all 0.18s var(--ease-spring);
+}
+
+[data-role="primary-btn"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .icon-btn:hover {
@@ -1329,7 +1385,7 @@ html[data-theme="light"] .glass-select option {
 }
 .cards-scroll::-webkit-scrollbar-thumb,
 .settings-scroll::-webkit-scrollbar-thumb {
-  background: var(--glass-border);
+  background: var(--scrollbar-thumb);
   border-radius: 99px;
 }
 
@@ -1459,7 +1515,7 @@ html[data-density="compact"] .dl-card {
   padding: 2px 8px;
   border-radius: var(--radius-pill);
   background: var(--glass-pill-bg);
-  border: 1px solid var(--glass-border);
+  border: 1px solid var(--hairline-border);
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -1508,8 +1564,22 @@ html[data-density="compact"] .dl-card {
 
 .dl-meta-mono {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11.5px;
   color: var(--text-secondary);
+}
+
+.dl-speed-active {
+  color: var(--accent-cyan);
+  font-weight: 650;
+}
+
+.dl-error-text {
+  color: var(--accent-rose);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .dl-actions {
@@ -1588,7 +1658,7 @@ html[data-theme="light"] .progress-track {
 }
 
 .dl-card.status-downloading .progress-track:not(.is-empty):not(.indeterminate):not(.connecting) .progress-fill::after,
-.insp-progress-track:not(.is-empty):not(.indeterminate) .progress-fill::after {
+.insp-progress-track.status-downloading:not(.is-empty):not(.indeterminate) .progress-fill::after {
   opacity: 0.92;
 }
 
@@ -1707,6 +1777,10 @@ html[data-theme="light"] .progress-track {
   font-weight: 700;
   color: var(--text-primary);
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pkg-items {
@@ -1719,7 +1793,8 @@ html[data-theme="light"] .progress-track {
 .grab-card {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
   padding: 12px 16px;
   border-radius: var(--radius-lg);
 }
@@ -1755,8 +1830,8 @@ html[data-theme="light"] .progress-track {
 }
 
 .grab-fields {
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 220px;
+  min-width: 180px;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -1801,8 +1876,11 @@ html[data-theme="light"] .progress-track {
 .grab-controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 
 .live-toggle-btn {
@@ -1863,6 +1941,10 @@ html[data-theme="light"] .progress-track {
   align-items: start;
   gap: 14px;
   padding-bottom: 18px;
+}
+
+.settings-grid.single-group {
+  max-width: 760px;
 }
 
 .settings-card.hidden-group {
@@ -2059,7 +2141,12 @@ html[data-theme="light"] .progress-track {
   justify-content: space-between;
   gap: 10px;
   padding-bottom: 12px;
-  border-bottom: 1px solid var(--glass-border);
+  border-bottom: 1px solid var(--hairline-border);
+}
+
+.inspector-head > div {
+  min-width: 0;
+  flex: 1;
 }
 
 .inspector-kicker {
@@ -2088,7 +2175,7 @@ html[data-theme="light"] .progress-track {
   padding: 12px;
   border-radius: 14px;
   background: var(--glass-pill-bg);
-  border: 1px solid var(--glass-border);
+  border: 1px solid var(--hairline-border);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2238,14 +2325,14 @@ html[data-theme="light"] .progress-track {
   padding: 10px 12px;
   border-radius: 12px;
   background: var(--glass-pill-bg);
-  border: 1px solid var(--glass-border);
+  border: 1px solid var(--hairline-border);
 }
 
 /* ---------------- TOAST NOTIFICATIONS ---------------- */
 .toast-stack {
   position: absolute;
   right: 18px;
-  bottom: 18px;
+  bottom: 56px;
   z-index: 160;
   display: flex;
   flex-direction: column;
@@ -2309,7 +2396,9 @@ html[data-theme="light"] .progress-track {
 
 .telemetry-item {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11.5px;
+  white-space: nowrap;
 }
 
 .telemetry-link {
@@ -2317,22 +2406,28 @@ html[data-theme="light"] .progress-track {
   border: none;
   color: var(--accent-cyan);
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   padding: 2px 6px;
   border-radius: 6px;
+  white-space: nowrap;
   transition: background 0.16s ease;
 }
 .telemetry-link:hover { background: var(--glass-pill-bg); }
 .telemetry-link.telemetry-debrid {
   color: var(--accent-indigo);
 }
+.telemetry-link.telemetry-quota {
+  color: var(--accent-amber);
+}
 
 .telemetry-ver {
   font-size: 11.5px;
   color: var(--text-muted);
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .btn-danger-outline {
@@ -2460,6 +2555,23 @@ html[data-theme="light"] .progress-track {
   height: 7px;
   margin-top: 2px;
   --cat-color: var(--accent-cyan);
+}
+.insp-progress-track.status-completed .progress-fill {
+  background-image: linear-gradient(90deg, var(--accent-emerald), var(--accent-cyan));
+  background-size: 100% 100%;
+}
+.insp-progress-track.status-paused .progress-fill {
+  background-image: linear-gradient(90deg, color-mix(in srgb, var(--accent-amber) 75%, transparent), var(--accent-amber));
+  background-size: 100% 100%;
+  box-shadow: none;
+}
+.insp-progress-track.status-failed .progress-fill {
+  background-image: linear-gradient(90deg, color-mix(in srgb, var(--accent-rose) 80%, transparent), var(--accent-rose));
+  background-size: 100% 100%;
+  box-shadow: none;
+}
+.insp-progress-track.status-seeding .progress-fill {
+  background-image: linear-gradient(90deg, var(--accent-cyan), var(--accent-emerald), var(--accent-cyan));
 }
 
 .engine-mini-pill {
@@ -2607,5 +2719,70 @@ html[data-theme="light"] .progress-track {
   padding: 4px 8px;
   border-radius: 10px;
   background: var(--glass-pill-bg);
-  border: 1px solid var(--glass-border);
+  border: 1px solid var(--hairline-border);
+}
+
+/* ---------------- LIGHT PEARL CONTRAST & ACCESSIBILITY POLISH ---------------- */
+html[data-theme="light"] .chip.status-paused,
+html[data-theme="light"] .chip.status-queued,
+html[data-theme="light"] .chip.status-quota-wait,
+html[data-theme="light"] .chip.status-throttled,
+html[data-theme="light"] .nav-badge.quota-warn,
+html[data-theme="light"] .telemetry-link.telemetry-quota {
+  color: #b45309;
+  border-color: rgba(180, 83, 9, 0.35);
+  background: rgba(245, 158, 11, 0.14);
+}
+html[data-theme="light"] .chip.status-completed,
+html[data-theme="light"] .chip.status-fast {
+  color: #047857;
+  border-color: rgba(4, 120, 87, 0.35);
+  background: rgba(16, 185, 129, 0.13);
+}
+html[data-theme="light"] .chip.status-failed {
+  color: #be123c;
+  border-color: rgba(190, 18, 60, 0.35);
+  background: rgba(225, 29, 72, 0.12);
+}
+
+.status-pill,
+.icon-pill-btn {
+  white-space: nowrap;
+}
+
+#top-speed-text,
+#widget-speed-val,
+.nav-badge,
+.pill-count,
+.chip.status-quota-wait {
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-btn:focus-visible,
+.cat-filter-btn:focus-visible,
+.filter-pill:focus-visible,
+.glass-btn:focus-visible,
+.icon-btn:focus-visible,
+.win-btn:focus-visible,
+.menu-trigger:focus-visible,
+.glass-switch:focus-visible,
+.grab-checkbox:focus-visible,
+.telemetry-link:focus-visible,
+.theme-preview-card:focus-visible {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 2px;
+}
+
+/* Responsive Floating Overlay Inspector below 1180px so narrow viewports never crush the main stage */
+@media (max-width: 1180px) {
+  .inspector-drawer:not(.hidden) {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    width: min(340px, 88%);
+    background: var(--dropdown-bg);
+    box-shadow: -16px 0 44px rgba(0, 0, 0, 0.42), inset 0 1px 0 var(--specular-top);
+  }
 }

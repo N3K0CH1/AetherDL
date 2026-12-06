@@ -301,7 +301,7 @@ def _resolve_mediafire(url: str, cookies: Any = None) -> list[GrabbedItem]:
                         fsize = int(f.get("size") or 0)
                         if not qkey:
                             continue
-                        file_page = f"https://www.mediafire.com/file/{qkey}/{fname}/file"
+                        file_page = f"https://www.mediafire.com/file/{qkey}/{quote(fname)}/file"
                         # Resolve up to 10 items eagerly; remaining items refresh cleanly on download start
                         if len(items) < 10:
                             resolved_item = _resolve_mediafire_file(file_page, client, cookies=cookies)
@@ -510,9 +510,11 @@ def parse_gofile_response(data: dict[str, Any], token: str, page_url: str) -> li
             continue
         fname = sanitize_filename(child.get("name") or filename_from_url(link))
         size = int(child.get("size") or 0)
+        child_id = str(child.get("id") or "")
+        item_url = f"{page_url}#{child_id}" if (len(entries) > 1 and child_id) else (link if len(entries) > 1 else page_url)
         items.append(
             _make_direct_item(
-                url=page_url,
+                url=item_url,
                 resolved_url=link,
                 filename=fname,
                 package_name=pkg_name,
@@ -996,7 +998,18 @@ def _resolve_workupload(url: str, cookies: Any = None) -> list[GrabbedItem]:
             direct = str(((payload.get("data") or {}).get("url")) or "").strip()
             if not direct:
                 return [_make_error_item(url, "Workupload", "Workupload did not return a download server URL", can_open_browser=True)]
-            cookie_str = "; ".join(f"{k}={v}" for k, v in client.cookies.items())
+            direct_host = (urlparse(direct).hostname or "").lower()
+            wu_pairs = [
+                f"{c.name}={c.value}"
+                for c in client.cookies.jar
+                if (dom := (c.domain or "").lstrip(".").lower())
+                and (
+                    dom == "workupload.com"
+                    or dom.endswith(".workupload.com")
+                    or (direct_host and (direct_host == dom or direct_host.endswith(f".{dom}")))
+                )
+            ]
+            cookie_str = "; ".join(wu_pairs)
             extra = {"Referer": str(start_r.url)}
             if cookie_str:
                 extra["Cookie"] = cookie_str
@@ -1030,9 +1043,9 @@ def parse_fuckingfast_html(html_text: str) -> str | None:
     return m2.group(1) if m2 else None
 
 
-def _resolve_fuckingfast(url: str) -> list[GrabbedItem]:
+def _resolve_fuckingfast(url: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
             r = client.get(url)
             gate = detect_captcha_or_challenge(r.text, r.status_code)
             if gate:
@@ -1041,7 +1054,7 @@ def _resolve_fuckingfast(url: str) -> list[GrabbedItem]:
             if not direct:
                 return [_make_error_item(url, "FuckingFast", "Could not locate FuckingFast direct link on page")]
             extra = {"Referer": str(r.url)}
-            info = probe_http(direct, extra_headers=extra)
+            info = probe_http(direct, extra_headers=extra, cookies=cookies)
             if info["is_html"] or info["status_code"] >= 400:
                 return [_make_error_item(url, "FuckingFast", "FuckingFast returned a webpage instead of file — click 'Verify in App' to download.", can_open_browser=True)]
             return [
@@ -1182,9 +1195,9 @@ def _resolve_gitlab_codeberg(url: str, host_label: str, cookies: Any = None) -> 
     return []
 
 
-def _resolve_bunkr_cyberdrop(url: str, host_label: str) -> list[GrabbedItem]:
+def _resolve_bunkr_cyberdrop(url: str, host_label: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
             r = client.get(url)
             gate = detect_captcha_or_challenge(r.text, r.status_code)
             if gate:
@@ -1339,9 +1352,10 @@ def _resolve_pcloud(url: str) -> list[GrabbedItem]:
             fallback_name = ""
             page_r = client.get(url)
             if page_r.status_code == 200:
-                m_code = re.search(r'"code"\s*:\s*"([A-Za-z0-9]+)"', page_r.text)
-                if m_code:
-                    code = m_code.group(1)
+                if not code:
+                    m_code = re.search(r'"code"\s*:\s*"([A-Za-z0-9]+)"', page_r.text)
+                    if m_code:
+                        code = m_code.group(1)
                 m_name = re.search(r'"name"\s*:\s*"([^"]+)"', page_r.text)
                 if m_name:
                     fallback_name = m_name.group(1)
@@ -1510,7 +1524,7 @@ def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> l
         return []
     try:
         with httpx.Client(follow_redirects=False, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
-            r = client.get(url)
+            r = client.get(url, follow_redirects=True)
             gate = detect_captcha_or_challenge(r.text, r.status_code)
             if gate:
                 return [_make_error_item(url, label, gate, can_open_browser=True)]
@@ -1522,11 +1536,14 @@ def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> l
                     name = inp.get("name")
                     if name:
                         data[str(name)] = str(inp.get("value") or "")
-                action = urljoin(url, str(form.get("action") or ""))
-                post_r = client.post(action, data=data, headers={"User-Agent": USER_AGENT, "Referer": url})
+                page_eff_url = str(r.url)
+                action = urljoin(page_eff_url, str(form.get("action") or ""))
+                post_r = client.post(action, data=data, headers={"User-Agent": USER_AGENT, "Referer": page_eff_url})
                 loc = post_r.headers.get("location")
+                if loc:
+                    loc = urljoin(page_eff_url, loc)
                 if loc and loc.startswith(("http://", "https://")):
-                    info = probe_http(loc, extra_headers={"Referer": url}, cookies=cookies)
+                    info = probe_http(loc, extra_headers={"Referer": page_eff_url}, cookies=cookies)
                     if info["is_html"] or info["status_code"] >= 400:
                         return [_make_error_item(url, label, f"{label} returned a webpage instead of the file — click 'Verify in App' to download.", can_open_browser=True)]
                     return [
@@ -1538,7 +1555,7 @@ def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> l
                             size_bytes=int(info["content_length"] or 0),
                             supports_range=bool(info["supports_range"]),
                             content_type=info["content_type"],
-                            extra_headers={"Referer": url},
+                            extra_headers={"Referer": page_eff_url},
                         )
                     ]
             return [_make_error_item(url, label, f"{label} requires completing a browser gate or Debrid unrestriction.", can_open_browser=True)]
@@ -1626,14 +1643,14 @@ def parse_nextcloud_html(html_text: str, page_url: str) -> str | None:
     return page_url
 
 
-def _resolve_nextcloud(url: str) -> list[GrabbedItem]:
+def _resolve_nextcloud(url: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=12.0, headers=_browser_headers(url)) as client:
+        with httpx.Client(follow_redirects=True, timeout=12.0, headers=_browser_headers(url), cookies=cookies) as client:
             r = client.get(url)
             direct = parse_nextcloud_html(r.text, str(r.url))
             if not direct:
                 return []
-            info = probe_http(direct)
+            info = probe_http(direct, cookies=cookies)
             if not info["is_html"] and info["status_code"] < 400:
                 return [
                     _make_direct_item(
@@ -1696,7 +1713,7 @@ def resolve_file_host(
     elif host == "workupload.com" or host.endswith(".workupload.com"):
         res = _resolve_workupload(url, cookies=cookies)
     elif host == "fuckingfast.co" or host.endswith(".fuckingfast.co"):
-        res = _resolve_fuckingfast(url)
+        res = _resolve_fuckingfast(url, cookies=cookies)
     elif host == "1fichier.com" or host.endswith(".1fichier.com"):
         res = _resolve_1fichier(url, cookies=cookies)
     elif host == "filebin.net" or host.endswith(".filebin.net"):
@@ -1715,7 +1732,7 @@ def resolve_file_host(
         res = _resolve_buzzheavier(url, cookies=cookies) or None
     elif "bunkr" in host or "cyberdrop" in host:
         label = "Bunkr" if "bunkr" in host else "CyberDrop"
-        res = _resolve_bunkr_cyberdrop(url, label) or None
+        res = _resolve_bunkr_cyberdrop(url, label, cookies=cookies) or None
     elif host.endswith("dropbox.com") and ("/s/" in parsed.path or "/scl/fi/" in parsed.path):
         qs = parse_qs(parsed.query, keep_blank_values=True)
         qs["dl"] = ["1"]
@@ -1746,7 +1763,7 @@ def resolve_file_host(
         res = _resolve_generic_direct(direct, "OneDrive", cookies=cookies) or None
     elif host in ("disk.yandex.com", "disk.yandex.ru", "yadi.sk"):
         res = _resolve_yandex_disk(url)
-    elif "pcloud.link" in host or host == "my.pcloud.com":
+    elif "pcloud.link" in host or host == "pcloud.com" or host.endswith(".pcloud.com"):
         res = _resolve_pcloud(url)
     elif host in ("swisstransfer.com", "www.swisstransfer.com"):
         res = _resolve_swisstransfer(url)
@@ -1761,7 +1778,7 @@ def resolve_file_host(
     elif host in ("anondrop.net", "www.anondrop.net", "box.com", "app.box.com", "cloud.mail.ru") or _is_viking_mirror(host):
         res = _resolve_box_or_mailru_or_viking(url, host, cookies=cookies)
     elif re.search(r"/(?:index\.php/)?s/[A-Za-z0-9]{8,}", parsed.path):
-        res = _resolve_nextcloud(url) or None
+        res = _resolve_nextcloud(url, cookies=cookies) or None
 
     # Optional Debrid fallback when a free host hits a CAPTCHA/cooldown gate
     if res and len(res) == 1 and res[0].status == "error" and debrid_provider and debrid_provider != "none" and debrid_api_key.strip():

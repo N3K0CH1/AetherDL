@@ -103,14 +103,38 @@ def _cache_dir() -> Path:
     return base
 
 
+def _atomic_write_private(dest: Path, text: str) -> None:
+    """Atomically write sensitive cookie data with 0600 permissions before rename."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(text)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _cookie_db_mtime(root: Path) -> float:
     newest = 0.0
-    try:
-        for name in ("Cookies", "cookies.sqlite"):
-            for p in root.rglob(name):
-                newest = max(newest, p.stat().st_mtime)
-    except OSError:
-        pass
+    for name in ("Cookies", "cookies.sqlite"):
+        candidates = [root / name]
+        try:
+            candidates.extend(root.glob(f"*/{name}"))
+            candidates.extend(root.glob(f"*/*/{name}"))
+        except OSError:
+            pass
+        for p in candidates:
+            try:
+                if p.is_file():
+                    newest = max(newest, p.stat().st_mtime)
+            except OSError:
+                continue
     return newest
 
 
@@ -170,7 +194,7 @@ def _sanitize_netscape_file(path: Path) -> None:
             cleaned.append(line)
     if changed:
         try:
-            path.write_text("\n".join(cleaned) + "\n", encoding="utf-8")
+            _atomic_write_private(path, "\n".join(cleaned) + "\n")
         except OSError:
             pass
 
@@ -255,9 +279,8 @@ def _from_file(custom_file: str) -> CookieResult:
     if count == 0:
         return CookieResult(False, message="That file contains no cookies. Export it in Netscape cookies.txt format.", source="file")
     dest = _cache_dir() / "cookies-file.txt"
-    shutil.copyfile(src, dest)
+    _atomic_write_private(dest, src.read_text(encoding="utf-8", errors="replace"))
     _sanitize_netscape_file(dest)
-    dest.chmod(0o600)
     return CookieResult(True, str(dest), count, f"Loaded {count} cookies from {src.name}", "cookies.txt")
 
 
@@ -277,9 +300,14 @@ def _from_browser(key: str) -> CookieResult:
         try:
             jar = extract_cookies_from_browser(ytdlp_name, str(root))
             dest = _cache_dir() / f"cookies-{key}.txt"
-            jar.save(str(dest), ignore_discard=True, ignore_expires=True)
-            _sanitize_netscape_file(dest)
-            dest.chmod(0o600)
+            tmp_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp"
+            jar.save(str(tmp_dest), ignore_discard=True, ignore_expires=True)
+            _sanitize_netscape_file(tmp_dest)
+            try:
+                tmp_dest.chmod(0o600)
+            except OSError:
+                pass
+            os.replace(tmp_dest, dest)
             count = len(list(jar))
             if count == 0:
                 last_err = "profile contains no cookies"
@@ -325,9 +353,12 @@ def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieRe
 
 
 def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
-    """yt-dlp options with an isolated per-call cookiefile copy so concurrent tasks don't clash."""
+    """yt-dlp options with an isolated per-call cookiefile copy (including in-app capture cookies)."""
     res = prepare(source, custom_file)
-    if not (res.ok and res.path):
+    cap_path = _capture_cookies_path()
+    has_primary = bool(res.ok and res.path and Path(res.path).exists())
+    has_cap = cap_path.exists() and cap_path.stat().st_size > 32 if cap_path.exists() else False
+    if not has_primary and not has_cap:
         return {}
     runs_dir = _cache_dir() / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -339,13 +370,21 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
                 old.unlink(missing_ok=True)
     except OSError:
         pass
-    copy_path = runs_dir / f"ck-{source}-{uuid.uuid4().hex[:10]}.txt"
+    copy_path = runs_dir / f"ck-{source or 'cap'}-{uuid.uuid4().hex[:10]}.txt"
     try:
-        shutil.copyfile(res.path, copy_path)
-        copy_path.chmod(0o600)
+        lines: list[str] = ["# Netscape HTTP Cookie File"]
+        if has_primary and res.path:
+            for ln in Path(res.path).read_text(encoding="utf-8", errors="replace").splitlines():
+                if ln.strip() and (not ln.startswith("#") or ln.startswith("#HttpOnly_")):
+                    lines.append(ln)
+        if has_cap:
+            for ln in cap_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if ln.strip() and (not ln.startswith("#") or ln.startswith("#HttpOnly_")):
+                    lines.append(ln)
+        _atomic_write_private(copy_path, "\n".join(lines) + "\n")
         return {"cookiefile": str(copy_path)}
     except OSError:
-        return {"cookiefile": res.path}
+        return {"cookiefile": res.path} if (has_primary and res.path) else {}
 
 
 def _capture_cookies_path() -> Path:
@@ -411,11 +450,7 @@ def save_capture_cookies(cookies: list[dict[str, Any]]) -> None:
                     val,
                 ])
             )
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
+        _atomic_write_private(path, "\n".join(lines) + "\n")
 
 
 def clear_capture_cookies() -> None:

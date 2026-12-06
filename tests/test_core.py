@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.3.0")
+        self.assertEqual(APP_VERSION, "1.3.1")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.3.0")
+                self.assertEqual(init_data["app"]["version"], "1.3.1")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1165,7 +1165,8 @@ class AetherCoreTests(unittest.TestCase):
 
         self.assertIn(f"--dht-entry-point={DEFAULT_DHT_ENTRY_POINT}", captured_cmd)
         self.assertTrue(any(a.startswith("--dht-file-path=") for a in captured_cmd))
-        self.assertTrue(any(a.startswith("--bt-tracker=udp://tracker.opentrackr.org") for a in captured_cmd))
+        # Public trackers must be injected per-download (add_magnet / public .torrent), never globally onto private torrents
+        self.assertFalse(any(a.startswith("--bt-tracker=") for a in captured_cmd))
         self.assertIn("--bt-save-metadata=true", captured_cmd)
         self.assertIn("--listen-port=6881-6891", captured_cmd)
         self.assertIn("--dht-listen-port=6881-6891", captured_cmd)
@@ -3765,6 +3766,179 @@ class AetherCoreTests(unittest.TestCase):
         self.assertIn('id="btn-retry-failed"', index_html)
         self.assertIn('data-sgroup="browser"', index_html)
         self.assertIn('id="telemetry-debrid-btn"', index_html)
+
+    def test_v131_deep_qc_engine_torrent_capture_and_ui(self):
+        """v1.3.1 deep QC pass: TokenBucket low-rate fix, safe AppSettings, filename/header parsing, zip-slip, DB seeding recovery, torrent bencode/magnet/qB/rTorrent, capture host aliases/cookies, URL extraction & frontend polish."""
+        import hashlib
+        import zipfile
+        from unittest.mock import patch
+        from aether_dl.downloader import TokenBucketLimiter, extract_archive
+        from aether_dl.mega_engine import parse_retry_after_header
+        from aether_dl.net_utils import parse_content_disposition, sanitize_filename
+        from aether_dl.link_analyzer import extract_urls, replace_media_ext
+        from aether_dl.torrent_engine import (
+            QBittorrentRpcManager,
+            RtorrentSessionManager,
+            parse_magnet_url,
+            parse_torrent_bytes,
+        )
+        from aether_dl.web_capture import _cookie_header_for_url, is_allowed_capture_navigation
+
+        # 1. TokenBucketLimiter must never deadlock when a single chunk > 1s rate cap (e.g., 64 KB at 32 KB/s)
+        limiter = TokenBucketLimiter(kbps=32)
+        with patch("aether_dl.downloader.time.sleep", return_value=None):
+            fake_clock = [100.0]
+            def _adv():
+                fake_clock[0] += 0.25
+                return fake_clock[0]
+            with patch("aether_dl.downloader.time.monotonic", side_effect=_adv):
+                limiter.consume(65536, lambda: False)
+
+        # 2. AppSettings.from_dict tolerates blank/None/invalid numeric UI inputs
+        s = AppSettings.from_dict({
+            "speed_limit_kbps": "",
+            "max_concurrent": None,
+            "torrent_seed_ratio": "not-a-number",
+            "torrent_listen_port": "",
+        })
+        self.assertEqual(s.speed_limit_kbps, 0)
+        self.assertEqual(s.max_concurrent, 3)
+        self.assertEqual(s.torrent_seed_ratio, 0.0)
+        self.assertEqual(s.torrent_listen_port, 6881)
+
+        # 3. UTF-8 byte-length cap preserving .tar.gz + RFC 5987 / spaces / empty Content-Disposition parsing
+        long_utf8 = ("あ" * 100) + ".tar.gz"
+        capped = sanitize_filename(long_utf8)
+        self.assertTrue(capped.endswith(".tar.gz"))
+        self.assertLessEqual(len(capped.encode("utf-8")), 240)
+        self.assertEqual(
+            parse_content_disposition("attachment; FILENAME*=UTF-8'en'hello%20world.zip"),
+            "hello world.zip",
+        )
+        self.assertEqual(
+            parse_content_disposition("attachment; filename=my cool file.mkv; size=123"),
+            "my cool file.mkv",
+        )
+        self.assertIsNone(parse_content_disposition('attachment; filename=""'))
+
+        # 4. RFC 9110 Retry-After HTTP-date parsing
+        secs, exact = parse_retry_after_header({"retry-after": "Wed, 21 Oct 2099 07:28:00 GMT"})
+        self.assertTrue(exact)
+        self.assertGreater(secs, 0)
+
+        # 5. Archive zip-slip ValueError must NOT fall through to unzip subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_zip = Path(tmp) / "evil.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.txt", "pwned")
+            with self.assertRaises(ValueError):
+                extract_archive(bad_zip)
+
+        # 6. Database._recover_interrupted resets 'seeding' rows & zeroes upload_bps
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "seed.db"
+            db = Database(db_path)
+            try:
+                it = DownloadItem(
+                    id="seed-1",
+                    url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                    filename="linux.iso",
+                    save_dir=tmp,
+                    status="seeding",
+                    engine="torrent",
+                    upload_bps=125000.0,
+                )
+                db.upsert_download(it)
+            finally:
+                db.close()
+            db2 = Database(db_path)
+            try:
+                rec = next((d for d in db2.get_all_downloads() if d.id == "seed-1"), None)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec.status, "paused")
+                self.assertEqual(rec.upload_bps, 0.0)
+            finally:
+                db2.close()
+
+        # 7. Torrent bencode verbatim infohash, magnet non-double-unquote, qB checkingUP, rTorrent d.is_meta
+        non_canon_info = b"d4:name4:test12:piece lengthi16384e6:pieces20:" + (b"\x00" * 20) + b"6:lengthi100ee"
+        non_canon_raw = b"d4:info" + non_canon_info + b"e"
+        parsed_t = parse_torrent_bytes(non_canon_raw)
+        self.assertEqual(parsed_t["info_hash"], hashlib.sha1(non_canon_info).hexdigest())
+
+        mag = parse_magnet_url(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+            "&tr=https%3A%2F%2Ftracker.example%2Fann%3Fkey%3Dabc%252Bdef"
+        )
+        self.assertEqual(mag["trackers"], ["https://tracker.example/ann?key=abc%2Bdef"])
+
+        from unittest.mock import MagicMock
+        qb = QBittorrentRpcManager()
+        qb._base_url = "http://127.0.0.1:8089"
+        r_chk = MagicMock(status_code=200)
+        r_chk.json.return_value = [
+            {
+                "hash": "a" * 40,
+                "name": "iso",
+                "state": "checkingUP",
+                "total_size": 1000,
+                "completed": 400,
+                "uploaded": 0,
+                "dlspeed": 0,
+                "upspeed": 0,
+                "num_seeds": 0,
+                "num_leechs": 0,
+                "ratio": 0.0,
+            }
+        ]
+        r_files = MagicMock(status_code=200)
+        r_files.json.return_value = []
+        with patch.object(qb, "ensure_running", return_value=True), patch("aether_dl.torrent_engine.httpx.Client") as c_cls:
+            c_cls.return_value.__enter__.return_value.get.side_effect = [r_chk, r_files]
+            st_qb = qb.tell_status("a" * 40)
+            self.assertEqual(st_qb["status"], "active")
+            self.assertEqual(st_qb["completedLength"], "400")
+
+        rt = RtorrentSessionManager()
+        with patch.object(rt, "_scgi_call", return_value=[
+            ["iso.meta"], [0], [0], [0], [0], [0], [0], [0], [1], [1], [""], [1],
+        ]):
+            st_rt = rt.tell_status("b" * 40)
+            self.assertEqual(st_rt["status"], "active")
+
+        # 8. Capture host aliases, RFC 6265 path boundary, balanced URL parens, safe media ext replacement
+        self.assertTrue(is_allowed_capture_navigation("https://rapidgator.net/file/123", "https://rg.to/file/123"))
+        self.assertTrue(is_allowed_capture_navigation("https://ddownload.com/abc", "https://ddl.to/abc"))
+        hdr = _cookie_header_for_url(
+            [
+                {"domain": "example.com", "path": "/dl", "name": "wrong", "value": "1"},
+                {"domain": "example.com", "path": "/dload", "name": "right", "value": "2"},
+            ],
+            "https://example.com/dload/file.bin",
+        )
+        self.assertEqual(hdr, "right=2")
+        self.assertEqual(
+            extract_urls("See https://en.wikipedia.org/wiki/Python_(programming_language) now."),
+            ["https://en.wikipedia.org/wiki/Python_(programming_language)"],
+        )
+        self.assertEqual(replace_media_ext("Python 3.12 Tutorial", ".mp3"), "Python 3.12 Tutorial.mp3")
+        self.assertEqual(replace_media_ext("clip.mp4", ".mkv"), "clip.mkv")
+
+        # 9. Frontend v1.3.1 regression checks
+        ui_dir = Path(__file__).resolve().parent.parent / "aether_dl" / "ui"
+        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
+        styles_css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
+
+        self.assertIn('id="btn-grabber-toggle-sel"', index_html)
+        self.assertIn('id="set-card-density"', index_html)
+        self.assertIn('id="telemetry-quota-btn"', index_html)
+        self.assertIn("error: item.error", app_js)
+        self.assertIn("e.stopPropagation();", app_js)
+        self.assertIn("function inspectDownload(", app_js)
+        self.assertIn("--hairline-border:", styles_css)
+        self.assertIn(".sidebar-scroll", styles_css)
+        self.assertIn("@media (max-width: 1180px)", styles_css)
 
 
 if __name__ == "__main__":

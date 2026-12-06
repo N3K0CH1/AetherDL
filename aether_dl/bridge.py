@@ -24,9 +24,11 @@ from .link_analyzer import (
     classify_host_speed,
     extract_urls,
     get_engine_status,
+    replace_media_ext,
     resolve_grabbed_media_selection,
 )
 from .models import AppSettings, DownloadItem, GrabbedItem
+from .net_utils import sanitize_filename
 from .platform_utils import open_path
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .updater import check_package_updates, get_installed_versions, update_packages
@@ -67,6 +69,7 @@ class Bridge:
         self.settings = settings
 
         self._grab_lock = threading.RLock()
+        self._settings_lock = threading.Lock()
         self._grabbed: list[GrabbedItem] = []
         self._analyzing_count = 0
         self._shutting_down = False
@@ -182,14 +185,26 @@ class Bridge:
 
             hidden_req = bool(payload.get("hidden_first", False))
             err_hint = str(payload.get("error") or "")
+            grabbed_id = str(payload.get("grabbed_id") or "")
+            replace_dl_id = str(payload.get("download_id") or "")
+            if not err_hint and grabbed_id:
+                with self._grab_lock:
+                    match_g = next((g for g in self._grabbed if g.id == grabbed_id), None)
+                    if match_g and match_g.error:
+                        err_hint = match_g.error
+            if not err_hint and replace_dl_id:
+                with self.downloader._lock:
+                    match_d = self.downloader._items.get(replace_dl_id)
+                    if match_d and match_d.error:
+                        err_hint = match_d.error
             use_hidden = hidden_req and should_use_hidden_first(cap_url, err_hint)
             if hasattr(self.window, "open_capture_window"):
                 GLib.idle_add(
                     lambda: self.window.open_capture_window(
                         cap_url,
                         save_dir=str(payload.get("save_dir") or self.settings.download_dir),
-                        grabbed_id=str(payload.get("grabbed_id") or ""),
-                        replace_download_id=str(payload.get("download_id") or ""),
+                        grabbed_id=grabbed_id,
+                        replace_download_id=replace_dl_id,
                         hidden_first=use_hidden,
                         unwrap_mode=bool(payload.get("unwrap_mode", False)),
                     )
@@ -250,6 +265,30 @@ class Bridge:
         if content is None:
             self._reply(req_id, True, {"count": 0, "cancelled": True})
             return
+        if content.startswith("__FILE_PATH__:"):
+            p = Path(content[len("__FILE_PATH__:"):])
+            try:
+                if not p.is_file():
+                    self._reply(req_id, False, error="Selected file could not be read.")
+                    return
+                size = p.stat().st_size
+                if p.suffix.lower() == ".torrent":
+                    if size > 10 * 1024 * 1024:
+                        self._reply(req_id, False, error="Torrent file exceeds 10 MB limit.")
+                        return
+                    count = self.grab_torrent_bytes(p.read_bytes(), p.name)
+                else:
+                    if size > 5 * 1024 * 1024:
+                        self._reply(req_id, False, error="Link file exceeds 5 MB limit.")
+                        return
+                    count = self.grab_links_from_text(
+                        p.read_text(encoding="utf-8", errors="replace"),
+                        source=f"file:{p.name}",
+                    )
+                self._reply(req_id, True, {"count": count, "cancelled": False})
+            except Exception as exc:
+                self._reply(req_id, False, error=f"Failed to read file: {exc}")
+            return
         if content.startswith("__TORRENT_B64__:"):
             b64_payload = content[len("__TORRENT_B64__:"):]
             raw = base64.b64decode(b64_payload)
@@ -302,7 +341,7 @@ class Bridge:
                 "torrent_engines": detect_torrent_engines(self.settings.torrent_engine),
                 "capture_browsers": detect_capture_browsers(self.settings.capture_browser),
                 "installed_packages": get_installed_versions(),
-                "maximized": bool(getattr(self.window, "is_maximized", lambda: False)()),
+                "maximized": bool(getattr(self.window, "_is_maximized", False)),
                 **self._get_disk_usage(),
                 **snap,
             }
@@ -366,7 +405,7 @@ class Bridge:
             selected = bool(payload.get("selected", True))
             with self._grab_lock:
                 for g in self._grabbed:
-                    if g.package_name == pkg:
+                    if g.package_name == pkg and g.status != "error":
                         g.selected = selected
             self._emit_grabber()
             return {"ok": True}
@@ -412,7 +451,8 @@ class Bridge:
             selected = bool(payload.get("selected", True))
             with self._grab_lock:
                 for g in self._grabbed:
-                    g.selected = selected
+                    if g.status != "error":
+                        g.selected = selected
             self._emit_grabber()
             return {"ok": True}
 
@@ -453,18 +493,17 @@ class Bridge:
             src = next((d for d in snap if d["id"] == did), None)
             if not src:
                 raise ValueError("Download item not found")
-            resolved_url = (
-                src["url"]
-                if (src["engine"] == "http" and is_file_host(src["url"]))
-                else (src.get("resolved_url") or src["url"])
-            )
+            is_fhost = src["engine"] in ("http", "webkit") and is_file_host(src["url"])
+            resolved_url = src["url"] if is_fhost else (src.get("resolved_url") or src["url"])
+            re_engine = "http" if (src["engine"] == "webkit" and is_fhost) else src["engine"]
+            re_headers = {} if is_fhost else dict(src.get("extra_headers") or {})
             new_dl = DownloadItem(
                 url=src["url"],
                 resolved_url=resolved_url,
                 filename=src["filename"],
                 package_name=src["package_name"],
                 save_dir=src["save_dir"] or self.settings.download_dir,
-                engine=src["engine"],
+                engine=re_engine,
                 format_id=src["format_id"],
                 quality_label=src["quality_label"],
                 category=src["category"],
@@ -478,6 +517,7 @@ class Bridge:
                 container=str(src.get("container") or "auto"),
                 codec=str(src.get("codec") or "auto"),
                 ydl_format_spec=str(src.get("ydl_format_spec") or ""),
+                extra_headers=re_headers,
                 host_key=str(src.get("host_key") or ""),
                 status="queued",
             )
@@ -526,17 +566,21 @@ class Bridge:
             return {"ok": True}
 
         if action == "update_settings":
-            merged = self.settings.to_dict()
-            merged.update(payload)
-            new_settings = AppSettings.from_dict(merged)
-            theme_changed = new_settings.theme != self.settings.theme
-            self.settings = new_settings
-            if hasattr(self.window, "settings"):
-                self.window.settings = new_settings
-            self.db.save_settings(new_settings)
-            self.downloader.update_settings(new_settings)
+            with self._settings_lock:
+                prev_clip_mon = bool(self.settings.clipboard_monitor)
+                merged = self.settings.to_dict()
+                merged.update(payload)
+                new_settings = AppSettings.from_dict(merged)
+                theme_changed = new_settings.theme != self.settings.theme
+                self.settings = new_settings
+                if hasattr(self.window, "settings"):
+                    self.window.settings = new_settings
+                self.db.save_settings(new_settings)
+                self.downloader.update_settings(new_settings)
             if theme_changed:
                 GLib.idle_add(self.window.set_theme_bg, new_settings.theme)
+            if not prev_clip_mon and new_settings.clipboard_monitor and hasattr(self.window, "seed_clipboard_monitor"):
+                GLib.idle_add(self.window.seed_clipboard_monitor)
             bt_info = detect_torrent_engines(new_settings.torrent_engine)
             cap_info = detect_capture_browsers(new_settings.capture_browser)
             engines_info = get_engine_status(new_settings.torrent_engine)
@@ -649,14 +693,18 @@ class Bridge:
         items = analyze_torrent_source(source_name, raw_bytes=raw_bytes)
         added = 0
         with self._grab_lock:
-            existing_urls = {g.url for g in self._grabbed}
+            existing_keys = {(g.url, g.resolved_url) for g in self._grabbed}
+            new_items: list[GrabbedItem] = []
             for item in items:
                 if not item.save_dir:
                     item.save_dir = self.settings.download_dir
-                if item.url not in existing_urls:
-                    self._grabbed.insert(0, item)
-                    existing_urls.add(item.url)
+                key = (item.url, item.resolved_url)
+                if key not in existing_keys:
+                    new_items.append(item)
+                    existing_keys.add(key)
                     added += 1
+            if new_items:
+                self._grabbed = new_items + self._grabbed
         self._emit_grabber()
         return added
 
@@ -746,11 +794,15 @@ class Bridge:
                 stage_items = error_items if should_instant else found
                 if stage_items:
                     with self._grab_lock:
-                        existing_urls = {g.url for g in self._grabbed}
+                        existing_keys = {(g.url, g.resolved_url) for g in self._grabbed}
+                        new_items: list[GrabbedItem] = []
                         for item in stage_items:
-                            if item.url not in existing_urls:
-                                self._grabbed.insert(0, item)
-                                existing_urls.add(item.url)
+                            key = (item.url, item.resolved_url)
+                            if key not in existing_keys:
+                                new_items.append(item)
+                                existing_keys.add(key)
+                        if new_items:
+                            self._grabbed = new_items + self._grabbed
                 if (
                     not getattr(self, "_shutting_down", False)
                     and len(urls) == 1
@@ -768,6 +820,21 @@ class Bridge:
                         )
                         or False
                     )
+            except Exception as exc:
+                err_item = GrabbedItem(
+                    url=target_url,
+                    resolved_url=target_url,
+                    filename=target_url.rsplit("/", 1)[-1][:80] or "link",
+                    package_name="Link Error",
+                    save_dir=self.settings.download_dir,
+                    engine="http",
+                    selected=False,
+                    status="error",
+                    can_open_browser=target_url.lower().startswith(("http://", "https://")),
+                    error=f"Analysis failed: {exc}"[:280],
+                )
+                with self._grab_lock:
+                    self._grabbed.insert(0, err_item)
             finally:
                 with self._grab_lock:
                     self._analyzing_count = max(0, self._analyzing_count - 1)
@@ -824,14 +891,14 @@ class Bridge:
             g.size_bytes = g.size_by_format[fmt]
         if fmt == "audio_mp3":
             g.category = "audio"
-            g.filename = str(Path(g.filename).with_suffix(".mp3"))
+            g.filename = replace_media_ext(g.filename, ".mp3")
         elif fmt == "audio_flac":
             g.category = "audio"
-            g.filename = str(Path(g.filename).with_suffix(".flac"))
+            g.filename = replace_media_ext(g.filename, ".flac")
         elif g.engine == "ytdlp":
             g.category = "video"
             if Path(g.filename).suffix.lower() in (".mp3", ".flac"):
-                g.filename = str(Path(g.filename).with_suffix(".mp4"))
+                g.filename = replace_media_ext(g.filename, ".mp4")
 
     def _grabbed_to_download_item(self, g: GrabbedItem) -> DownloadItem:
         q_label = QUALITY_LABELS.get(g.selected_format, "Original")
@@ -853,6 +920,11 @@ class Bridge:
                 g.selected_codec, g.selected_codec.upper()
             )
             q_label = f"{q_label} • {codec_lbl}"
+        eff_container = g.selected_container
+        if eff_container == "auto" and g.engine == "ytdlp":
+            ext_hint = Path(g.filename).suffix.lstrip(".").lower()
+            if ext_hint in ("mp4", "webm", "mkv"):
+                eff_container = ext_hint
         return DownloadItem(
             url=g.url,
             resolved_url=g.resolved_url or g.url,
@@ -871,7 +943,7 @@ class Bridge:
             bitrate_kbps=g.bitrate_kbps,
             is_live=g.is_live,
             live_from_start=g.live_from_start,
-            container=g.selected_container,
+            container=eff_container,
             codec=g.selected_codec,
             ydl_format_spec=g.resolved_format_spec,
             extra_headers=dict(g.extra_headers or {}),
@@ -885,7 +957,11 @@ class Bridge:
                     if "selected" in payload:
                         g.selected = bool(payload["selected"])
                     if "filename" in payload and str(payload["filename"]).strip():
-                        g.filename = str(payload["filename"]).strip()
+                        g.filename = sanitize_filename(
+                            str(payload["filename"]).strip(),
+                            g.filename,
+                            unquote_name=False,
+                        )
                     if "save_dir" in payload and str(payload["save_dir"]).strip():
                         g.save_dir = str(payload["save_dir"]).strip()
                     if "live_from_start" in payload:

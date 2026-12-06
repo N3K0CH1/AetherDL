@@ -26,7 +26,13 @@ from .link_analyzer import (
     _SilentYdlLogger,
     normalize_share_url,
 )
-from .mega_engine import MegaQuotaExceeded, parse_mega_time_left, resolve_mega_url, stream_mega_file
+from .mega_engine import (
+    MegaQuotaExceeded,
+    parse_mega_time_left,
+    parse_retry_after_header,
+    resolve_mega_url,
+    stream_mega_file,
+)
 from .models import AppSettings, DownloadItem
 from .net_utils import (
     USER_AGENT,
@@ -145,7 +151,8 @@ class TokenBucketLimiter:
     def consume(self, num_bytes: int, stop_check: Callable[[], bool]) -> None:
         if num_bytes <= 0:
             return
-        while True:
+        remaining = float(num_bytes)
+        while remaining > 0.0:
             with self._lock:
                 if self._rate_bps <= 0:
                     return
@@ -153,21 +160,38 @@ class TokenBucketLimiter:
                 elapsed = max(0.0, now - self._last)
                 self._last = now
                 self._tokens = min(float(self._rate_bps), self._tokens + elapsed * self._rate_bps)
-                if self._tokens >= num_bytes:
-                    self._tokens -= num_bytes
+                if self._tokens >= remaining:
+                    self._tokens -= remaining
                     return
-                needed = (num_bytes - self._tokens) / self._rate_bps
+                if self._tokens >= 1.0:
+                    remaining -= self._tokens
+                    self._tokens = 0.0
+                target_chunk = min(remaining, float(self._rate_bps))
+                needed = target_chunk / self._rate_bps
             if stop_check():
                 return
             time.sleep(min(0.15, max(0.01, needed)))
 
 
-def _unique_target_path(save_dir: Path, filename: str) -> Path:
+def _unique_target_path(
+    save_dir: Path,
+    filename: str,
+    reserved: set[str] | None = None,
+) -> Path:
     """Return a non-colliding file path in save_dir."""
     save_dir.mkdir(parents=True, exist_ok=True)
     safe_name = sanitize_filename(filename, "download")
+    res_low = reserved or set()
+
+    def _is_free(path: Path) -> bool:
+        return (
+            path.name.lower() not in res_low
+            and not path.exists()
+            and not Path(f"{path}.aetherpart").exists()
+        )
+
     candidate = save_dir / safe_name
-    if not candidate.exists() and not Path(f"{candidate}.aetherpart").exists():
+    if _is_free(candidate):
         return candidate
 
     lower = safe_name.lower()
@@ -186,7 +210,7 @@ def _unique_target_path(save_dir: Path, filename: str) -> Path:
     counter = 1
     while True:
         alt = save_dir / f"{stem} ({counter}){suffix}"
-        if not alt.exists() and not Path(f"{alt}.aetherpart").exists():
+        if _is_free(alt):
             return alt
         counter += 1
 
@@ -216,7 +240,17 @@ def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
             target = (dest_dir / member.name).resolve()
             if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
                 raise ValueError(f"Unsafe tar path: {member.name}")
-        tf.extractall(dest_dir)
+            if member.isdev() or member.isfifo():
+                raise ValueError(f"Unsafe tar special file: {member.name}")
+            if member.issym() or member.islnk():
+                link_base = target.parent if member.issym() else dest_dir
+                link_target = (link_base / member.linkname).resolve()
+                if not str(link_target).startswith(str(dest_resolved) + os.sep) and link_target != dest_resolved:
+                    raise ValueError(f"Unsafe tar link target: {member.name} -> {member.linkname}")
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(dest_dir, filter="data")
+        else:
+            tf.extractall(dest_dir)
 
 
 def extract_archive(archive_path: Path) -> Path | None:
@@ -231,13 +265,17 @@ def extract_archive(archive_path: Path) -> Path | None:
         try:
             _safe_extract_zip(archive_path, dest_dir)
             return dest_dir
+        except ValueError:
+            raise
         except Exception:
             if shutil.which("unzip"):
                 subprocess.run(
-                    ["unzip", "-o", str(archive_path), "-d", str(dest_dir)],
+                    ["unzip", "-o", "-P", "", str(archive_path), "-d", str(dest_dir)],
                     check=True,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
+                    timeout=300,
                 )
                 return dest_dir
             raise
@@ -249,29 +287,43 @@ def extract_archive(archive_path: Path) -> Path | None:
     sevenz = find_7z()
     if lower.endswith(".7z") and sevenz:
         subprocess.run(
-            [sevenz, "x", "-y", f"-o{dest_dir}", str(archive_path)],
+            [sevenz, "x", "-y", "-p", f"-o{dest_dir}", str(archive_path)],
             check=True,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            timeout=300,
         )
         return dest_dir
 
     if lower.endswith(".rar"):
         unrar = find_unrar()
         if unrar:
-            subprocess.run(
-                [unrar, "x", "-o+", str(archive_path), str(dest_dir) + os.sep],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            return dest_dir
+            try:
+                if Path(unrar).name == "unrar-free":
+                    rar_cmd = [unrar, "-x", "-f", str(archive_path), str(dest_dir)]
+                else:
+                    rar_cmd = [unrar, "x", "-o+", "-p-", str(archive_path), str(dest_dir) + os.sep]
+                subprocess.run(
+                    rar_cmd,
+                    check=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=300,
+                )
+                return dest_dir
+            except subprocess.CalledProcessError:
+                if not sevenz:
+                    raise
         if sevenz:
             subprocess.run(
-                [sevenz, "x", "-y", f"-o{dest_dir}", str(archive_path)],
+                [sevenz, "x", "-y", "-p", f"-o{dest_dir}", str(archive_path)],
                 check=True,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                timeout=300,
             )
             return dest_dir
 
@@ -313,8 +365,10 @@ class DownloadManager:
         self._active_threads: dict[str, threading.Thread] = {}
         self._pause_flags: dict[str, threading.Event] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
+        self._active_part_paths: dict[str, Path] = {}
         self._webkit_cancels: dict[str, Callable[[], None]] = {}
         self._webkit_last_persist: dict[str, float] = {}
+        self._backend_lock = threading.Lock()
 
         self._limiter = TokenBucketLimiter(settings.speed_limit_kbps)
         self.quotas = QuotaTracker(db)
@@ -338,27 +392,41 @@ class DownloadManager:
         self._on_update = on_update
         self._on_notify = on_notify
 
-    def _has_active_torrents(self) -> bool:
+    def _reserved_filenames(self, save_dir: Path, exclude_id: str) -> set[str]:
+        """Return lowercased filenames already owned by other items in save_dir."""
+        target_dir = str(save_dir.resolve()) if save_dir.exists() else str(save_dir)
+        reserved: set[str] = set()
+        with self._lock:
+            for did, it in self._items.items():
+                if did == exclude_id or not it.filename:
+                    continue
+                it_dir = str(Path(it.save_dir).resolve()) if Path(it.save_dir).exists() else str(it.save_dir)
+                if it_dir == target_dir:
+                    reserved.add(it.filename.lower())
+        return reserved
+
+    def _has_active_torrents(self, exclude_id: str | None = None) -> bool:
         with self._lock:
             return any(
-                it.engine == "torrent" and it.status in ("downloading", "seeding")
+                it.id != exclude_id and it.engine == "torrent" and it.status in ("downloading", "seeding")
                 for it in self._items.values()
             )
 
-    def _sync_torrent_backend(self) -> None:
-        """Switch BitTorrent backend cleanly when user preference changes and no torrent is active."""
-        with self._lock:
-            preferred = self.settings.torrent_engine
-            if self._has_active_torrents():
-                return
-        desired = resolve_torrent_engine_id(preferred)
-        current_id = getattr(self.torrent_rpc, "engine_id", "")
-        if desired not in ("", "none") and desired != current_id:
-            try:
-                self.torrent_rpc.shutdown()
-            except Exception:
-                pass
-            self.torrent_rpc = create_torrent_backend(preferred)
+    def _sync_torrent_backend(self, exclude_id: str | None = None) -> None:
+        """Switch BitTorrent backend cleanly when user preference changes and no other torrent is active."""
+        with self._backend_lock:
+            with self._lock:
+                preferred = self.settings.torrent_engine
+                if self._has_active_torrents(exclude_id=exclude_id):
+                    return
+            desired = resolve_torrent_engine_id(preferred)
+            current_id = getattr(self.torrent_rpc, "engine_id", "")
+            if desired not in ("", "none") and desired != current_id:
+                try:
+                    self.torrent_rpc.shutdown()
+                except Exception:
+                    pass
+                self.torrent_rpc = create_torrent_backend(preferred)
 
     def update_settings(self, settings: AppSettings) -> None:
         with self._lock:
@@ -457,6 +525,7 @@ class DownloadManager:
             self._cancel_flags[item.id] = cancel_ev
             item.status = "downloading"
             item.error = ""
+            item.quota_reset_at = 0.0
             self.db.upsert_download(item)
             worker = threading.Thread(
                 target=self._run_worker,
@@ -523,7 +592,7 @@ class DownloadManager:
         torrent_gid = ""
         with self._lock:
             item = self._items.get(download_id)
-            if not item:
+            if not item or item.status != "seeding":
                 return
             if download_id in self._cancel_flags:
                 self._cancel_flags[download_id].set()
@@ -558,7 +627,7 @@ class DownloadManager:
     def retry(self, download_id: str) -> None:
         with self._lock:
             item = self._items.get(download_id)
-            if not item:
+            if not item or item.status in ("downloading", "extracting", "seeding"):
                 return
             was_failed = item.status == "failed"
             item.status = "queued"
@@ -587,8 +656,14 @@ class DownloadManager:
                 self._pause_flags[download_id].set()
             wk_cancel = self._webkit_cancels.pop(download_id, None)
             torrent_gid = item.torrent_gid
-            target_path = Path(item.save_dir) / item.filename
-            part_path = Path(f"{target_path}.aetherpart")
+            safe_fn = (item.filename or "").strip()
+            save_root = Path(item.save_dir)
+            if safe_fn and safe_fn not in (".", ".."):
+                target_path = save_root / safe_fn
+                part_path = self._active_part_paths.pop(download_id, None) or Path(f"{target_path}.aetherpart")
+            else:
+                target_path = None
+                part_path = self._active_part_paths.pop(download_id, None)
             del self._items[download_id]
             self.db.delete_download(download_id)
 
@@ -606,10 +681,13 @@ class DownloadManager:
                 pass
         if delete_file and target_path and target_path.exists():
             try:
-                if target_path.is_dir():
-                    shutil.rmtree(target_path, ignore_errors=True)
-                else:
-                    target_path.unlink()
+                root_res = save_root.resolve()
+                tgt_res = target_path.resolve()
+                if tgt_res != root_res and tgt_res.is_relative_to(root_res):
+                    if target_path.is_dir():
+                        shutil.rmtree(target_path, ignore_errors=True)
+                    else:
+                        target_path.unlink()
             except OSError:
                 pass
         self._record_zero_if_idle()
@@ -841,8 +919,8 @@ class DownloadManager:
         self._emit_update(force=True)
 
     def shutdown(self) -> None:
-        self._stop_manager.set()
         self.pause_all()
+        self._stop_manager.set()
         if self._scheduler_thread.is_alive():
             self._scheduler_thread.join(timeout=1.5)
         with self._lock:
@@ -879,7 +957,13 @@ class DownloadManager:
                 slots = max(0, self.settings.max_concurrent - active_count)
                 if slots > 0:
                     queued = sorted(
-                        (i for i in self._items.values() if i.status == "queued"),
+                        (
+                            i
+                            for i in self._items.values()
+                            if i.status == "queued"
+                            and i.id not in self._active_threads
+                            and not (i.host_key and self.quotas.get_active_cooldown(i.host_key) > 0.0)
+                        ),
                         key=lambda x: (-x.priority, x.created_at),
                     )
                     for item in queued[:slots]:
@@ -939,8 +1023,6 @@ class DownloadManager:
                 return
             engine = item.engine
             raw_url = item.url
-            initial_save_dir = item.save_dir
-            initial_filename = item.filename
 
         # Auto-detect protocol if legacy row had engine='http'
         low_url = raw_url.lower()
@@ -974,7 +1056,7 @@ class DownloadManager:
 
             if cancel_ev.is_set():
                 return
-            if pause_ev.is_set():
+            if pause_ev.is_set() or self._stop_manager.is_set():
                 raise _DownloadPaused()
 
             # Optional archive auto-extraction
@@ -984,7 +1066,7 @@ class DownloadManager:
             if do_extract and final_path and final_path.name.lower().endswith(ARCHIVE_SUFFIXES):
                 with self._lock:
                     item = self._items.get(download_id)
-                    if item:
+                    if item and self._pause_flags.get(download_id) is pause_ev:
                         item.status = "extracting"
                         item.speed_bps = 0.0
                         item.eta_seconds = 0
@@ -994,7 +1076,7 @@ class DownloadManager:
 
             with self._lock:
                 item = self._items.get(download_id)
-                if item and not cancel_ev.is_set():
+                if item and not cancel_ev.is_set() and self._pause_flags.get(download_id) is pause_ev:
                     item.status = "completed"
                     item.speed_bps = 0.0
                     item.upload_bps = 0.0
@@ -1016,7 +1098,12 @@ class DownloadManager:
         except _DownloadPaused:
             with self._lock:
                 item = self._items.get(download_id)
-                if item and not cancel_ev.is_set():
+                if (
+                    item
+                    and not cancel_ev.is_set()
+                    and self._pause_flags.get(download_id) is pause_ev
+                    and item.status != "queued"
+                ):
                     item.status = "paused"
                     item.speed_bps = 0.0
                     item.upload_bps = 0.0
@@ -1033,7 +1120,7 @@ class DownloadManager:
             )
             with self._lock:
                 item = self._items.get(download_id)
-                if item and not cancel_ev.is_set():
+                if item and not cancel_ev.is_set() and self._pause_flags.get(download_id) is pause_ev:
                     item.status = "paused"
                     item.speed_bps = 0.0
                     item.upload_bps = 0.0
@@ -1048,13 +1135,12 @@ class DownloadManager:
         except _DownloadCancelled:
             with self._lock:
                 still_exists = download_id in self._items
-            if not still_exists and initial_save_dir and initial_filename:
-                stale_part = Path(initial_save_dir) / f"{initial_filename}.aetherpart"
-                if stale_part.exists():
-                    try:
-                        stale_part.unlink()
-                    except OSError:
-                        pass
+                tracked_part = self._active_part_paths.pop(download_id, None)
+            if not still_exists and tracked_part and tracked_part.exists():
+                try:
+                    tracked_part.unlink()
+                except OSError:
+                    pass
             self._record_zero_if_idle()
             self._emit_update(force=True)
             return
@@ -1062,7 +1148,7 @@ class DownloadManager:
         except Exception as exc:
             with self._lock:
                 item = self._items.get(download_id)
-                if item and not cancel_ev.is_set():
+                if item and not cancel_ev.is_set() and self._pause_flags.get(download_id) is pause_ev:
                     item.status = "failed"
                     item.speed_bps = 0.0
                     item.upload_bps = 0.0
@@ -1074,6 +1160,9 @@ class DownloadManager:
             self._record_zero_if_idle()
             self._emit_update(force=True)
         finally:
+            with self._lock:
+                if self._pause_flags.get(download_id) is pause_ev:
+                    self._active_part_paths.pop(download_id, None)
             self._record_zero_if_idle()
 
     def _download_data_uri(
@@ -1119,13 +1208,16 @@ class DownloadManager:
             save_dir = Path(item.save_dir)
             save_dir.mkdir(parents=True, exist_ok=True)
             part_candidate = save_dir / f"{item.filename}.aetherpart"
-            if part_candidate.exists():
+            reserved = self._reserved_filenames(save_dir, download_id)
+            can_resume = part_candidate.exists() and (item.downloaded_bytes > 0) and (item.filename.lower() not in reserved)
+            if can_resume:
                 target_path = save_dir / item.filename
             else:
-                target_path = _unique_target_path(save_dir, item.filename)
+                target_path = _unique_target_path(save_dir, item.filename, reserved=reserved)
                 item.filename = target_path.name
                 self.db.upsert_download(item)
             part_path = Path(f"{target_path}.aetherpart")
+            self._active_part_paths[download_id] = part_path
             if not item.host_key:
                 item.host_key = "mega"
 
@@ -1141,9 +1233,13 @@ class DownloadManager:
             if chosen.status == "error":
                 raise RuntimeError(chosen.error or "MEGA link error")
             resolved_url = chosen.resolved_url
+            if chosen.url:
+                orig_url = chosen.url
             with self._lock:
                 it = self._items.get(download_id)
                 if it:
+                    if chosen.url:
+                        it.url = chosen.url
                     it.resolved_url = resolved_url
                     if chosen.size_bytes > 0 and it.total_bytes == 0:
                         it.total_bytes = chosen.size_bytes
@@ -1201,7 +1297,7 @@ class DownloadManager:
 
         if cancel_ev.is_set():
             raise _DownloadCancelled()
-        if pause_ev.is_set():
+        if pause_ev.is_set() or self._stop_manager.is_set():
             raise _DownloadPaused()
         if part_path.exists():
             os.replace(part_path, target_path)
@@ -1218,7 +1314,7 @@ class DownloadManager:
                 "No BitTorrent engine found. Install libtorrent-rasterbar (python3-libtorrent), "
                 "qbittorrent-nox, transmission-daemon, rtorrent (libtorrent-rakshasa), or aria2."
             )
-        self._sync_torrent_backend()
+        self._sync_torrent_backend(exclude_id=download_id)
 
         with self._lock:
             item = self._items[download_id]
@@ -1287,6 +1383,7 @@ class DownloadManager:
                     self.db.upsert_download(it)
 
         last_persist = time.monotonic()
+        seeding_started_at: float | None = None
         final_name = ""
         while not self._stop_manager.is_set():
             if cancel_ev.is_set():
@@ -1299,7 +1396,8 @@ class DownloadManager:
             try:
                 st = self.torrent_rpc.tell_status(gid)
             except Exception as exc:
-                raise RuntimeError(f"aria2c RPC error: {exc}") from exc
+                eng_name = getattr(self.torrent_rpc, "engine_id", "torrent") or "torrent"
+                raise RuntimeError(f"{eng_name} RPC error: {exc}") from exc
 
             a_status = str(st.get("status") or "")
             # Once metadata arrives for a magnet link, aria2c may follow with a real content GID
@@ -1362,16 +1460,29 @@ class DownloadManager:
                         self.db.upsert_download(it)
             self._emit_update()
 
-            if seeding_now and self.settings.torrent_seed_ratio <= 0.0 and self.settings.torrent_seed_time_mins <= 0:
-                self.torrent_rpc.remove(gid)
-                with self._lock:
-                    it = self._items.get(download_id)
-                    if it:
-                        it.torrent_gid = ""
-                        self.db.upsert_download(it)
-                break
+            if seeding_now:
+                if seeding_started_at is None:
+                    seeding_started_at = now
+                target_ratio = float(self.settings.torrent_seed_ratio or 0.0)
+                target_mins = int(self.settings.torrent_seed_time_mins or 0)
+                seed_done = (
+                    (target_ratio <= 0.0 and target_mins <= 0)
+                    or (target_ratio > 0.0 and ratio >= target_ratio)
+                    or (target_mins > 0 and (now - seeding_started_at) >= target_mins * 60.0)
+                )
+                if seed_done:
+                    self.torrent_rpc.remove(gid)
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it:
+                            it.torrent_gid = ""
+                            self.db.upsert_download(it)
+                    break
+            else:
+                seeding_started_at = None
 
             if a_status == "complete":
+                self.torrent_rpc.remove(gid)
                 with self._lock:
                     it = self._items.get(download_id)
                     if it:
@@ -1381,7 +1492,7 @@ class DownloadManager:
 
             time.sleep(0.5)
 
-        if pause_ev.is_set():
+        if pause_ev.is_set() or self._stop_manager.is_set():
             self.torrent_rpc.pause(gid)
             raise _DownloadPaused()
         if cancel_ev.is_set():
@@ -1404,20 +1515,24 @@ class DownloadManager:
             save_dir = Path(item.save_dir)
             save_dir.mkdir(parents=True, exist_ok=True)
             part_candidate = save_dir / f"{item.filename}.aetherpart"
-            if part_candidate.exists():
+            reserved = self._reserved_filenames(save_dir, download_id)
+            can_resume = part_candidate.exists() and (item.downloaded_bytes > 0) and (item.filename.lower() not in reserved)
+            if can_resume:
                 target_path = save_dir / item.filename
             else:
-                target_path = _unique_target_path(save_dir, item.filename)
+                target_path = _unique_target_path(save_dir, item.filename, reserved=reserved)
                 item.filename = target_path.name
                 self.db.upsert_download(item)
             part_path = Path(f"{target_path}.aetherpart")
+            self._active_part_paths[download_id] = part_path
 
         def should_stop() -> bool:
             return pause_ev.is_set() or cancel_ev.is_set() or self._stop_manager.is_set()
 
         parsed = urlparse(url)
         host = parsed.hostname or ""
-        port = parsed.port or (990 if parsed.scheme.lower() == "ftps" else 21)
+        # ftplib.FTP_TLS uses Explicit FTPS (AUTH TLS on port 21)
+        port = parsed.port or 21
         remote_path = unquote(parsed.path)
         existing = part_path.stat().st_size if part_path.exists() else 0
 
@@ -1425,7 +1540,9 @@ class DownloadManager:
         ftp = ftp_cls()
         ftp.connect(host, port, timeout=20)
         try:
-            ftp.login(parsed.username or "anonymous", parsed.password or "anonymous@")
+            ftp_user = unquote(parsed.username) if parsed.username else "anonymous"
+            ftp_pass = unquote(parsed.password) if parsed.password else "anonymous@"
+            ftp.login(ftp_user, ftp_pass)
             if isinstance(ftp, ftplib.FTP_TLS):
                 ftp.prot_p()
             ftp.voidcmd("TYPE I")
@@ -1485,6 +1602,8 @@ class DownloadManager:
             raise _DownloadCancelled()
         if pause_ev.is_set() or self._stop_manager.is_set():
             raise _DownloadPaused()
+        if total_sz > 0 and written < total_sz:
+            raise RuntimeError(f"Incomplete FTP stream ({written} / {total_sz} bytes received)")
 
         with self._lock:
             latest = self._items.get(download_id)
@@ -1501,7 +1620,13 @@ class DownloadManager:
         if ref:
             headers["Referer"] = ref
         if extra:
-            headers.update(extra)
+            lower_map = {k.lower(): k for k in headers}
+            for k, v in extra.items():
+                prev = lower_map.get(k.lower())
+                if prev and prev != k:
+                    del headers[prev]
+                headers[k] = v
+                lower_map[k.lower()] = k
         return headers
 
     def _download_http(
@@ -1517,14 +1642,19 @@ class DownloadManager:
             extra_headers = dict(item.extra_headers or {})
             save_dir = Path(item.save_dir)
             save_dir.mkdir(parents=True, exist_ok=True)
-            resuming = bool(item.chunks) or Path(save_dir / f"{item.filename}.aetherpart").exists()
+            reserved = self._reserved_filenames(save_dir, download_id)
+            part_exists = Path(save_dir / f"{item.filename}.aetherpart").exists()
+            resuming = (bool(item.chunks) or (part_exists and item.downloaded_bytes > 0)) and (
+                item.filename.lower() not in reserved
+            )
             if resuming:
                 target_path = save_dir / item.filename
             else:
-                target_path = _unique_target_path(save_dir, item.filename)
+                target_path = _unique_target_path(save_dir, item.filename, reserved=reserved)
                 item.filename = target_path.name
                 self.db.upsert_download(item)
             part_path = Path(f"{target_path}.aetherpart")
+            self._active_part_paths[download_id] = part_path
             desired_chunks = self.settings.chunks_per_download
 
         def should_stop() -> bool:
@@ -1604,7 +1734,9 @@ class DownloadManager:
                                     self.db.upsert_download(it)
                             head = client.head(url, headers=self._http_headers(url, extra_headers))
                     if head.status_code in (403, 405, 501):
-                        with client.stream("GET", url, headers={"Range": "bytes=0-0"}) as r:
+                        range_hdrs = self._http_headers(url, extra_headers)
+                        range_hdrs["Range"] = "bytes=0-0"
+                        with client.stream("GET", url, headers=range_hdrs) as r:
                             self._apply_http_headers(download_id, r, save_dir, resuming)
                     else:
                         self._apply_http_headers(download_id, head, save_dir, resuming)
@@ -1641,7 +1773,18 @@ class DownloadManager:
         if use_multi_chunk:
             try:
                 self._run_multi_chunk_http(
-                    download_id, url, extra_headers, part_path, total_bytes, eff_chunks, pause_ev, cancel_ev, should_stop, host_key=host_key, cookies=cookie_jar
+                    download_id,
+                    url,
+                    extra_headers,
+                    part_path,
+                    total_bytes,
+                    eff_chunks,
+                    pause_ev,
+                    cancel_ev,
+                    should_stop,
+                    host_key=host_key,
+                    cookies=cookie_jar,
+                    expect_file=expect_file,
                 )
             except _DownshiftToSingleStream:
                 with self._lock:
@@ -1684,13 +1827,15 @@ class DownloadManager:
         save_dir: Path,
         resuming: bool,
     ) -> None:
+        if not (200 <= resp.status_code < 300):
+            return
         clen = 0
         content_range = resp.headers.get("content-range") or ""
         if "/" in content_range:
             part = content_range.rsplit("/", 1)[-1].strip()
             if part.isdigit():
                 clen = int(part)
-        if clen == 0:
+        if clen == 0 and resp.status_code != 206 and not content_range:
             raw_len = resp.headers.get("content-length") or ""
             if raw_len.isdigit():
                 clen = int(raw_len)
@@ -1707,8 +1852,10 @@ class DownloadManager:
             if supports_range:
                 item.supports_range = True
             if cd_name and not resuming:
-                unique = _unique_target_path(save_dir, cd_name)
+                reserved = self._reserved_filenames(save_dir, download_id)
+                unique = _unique_target_path(save_dir, cd_name, reserved=reserved)
                 item.filename = unique.name
+                self._active_part_paths[download_id] = Path(f"{unique}.aetherpart")
             self.db.upsert_download(item)
 
     def _effective_chunks_for_item(
@@ -1793,7 +1940,11 @@ class DownloadManager:
             last_persist = [time.monotonic()]
             worker_errors: list[Exception] = []
             downshift_ev = threading.Event()
-            ref_hdr = origin_referer(url)
+            abort_ev = threading.Event()
+            monitor_stop = threading.Event()
+
+            def chunk_stop() -> bool:
+                return should_stop() or downshift_ev.is_set() or abort_ev.is_set()
 
             def download_chunk(chunk_idx: int) -> None:
                 c = chunks[chunk_idx]
@@ -1801,7 +1952,7 @@ class DownloadManager:
                 attempt = 0
                 while True:
                     pos = c["current"]
-                    if pos > end or should_stop() or downshift_ev.is_set():
+                    if pos > end or chunk_stop():
                         return
                     headers = self._http_headers(url, extra_headers)
                     headers["Range"] = f"bytes={pos}-{end}"
@@ -1812,15 +1963,14 @@ class DownloadManager:
                             cookies=cookies,
                         ) as client:
                             with client.stream("GET", url, headers=headers) as resp:
-                                if resp.status_code in (429, 509) and num_chunks <= 1:
+                                if resp.status_code == 509:
                                     hdrs = dict(resp.headers)
-                                    wait_s = parse_mega_time_left(hdrs)
-                                    has_hdr = bool(hdrs.get("retry-after") or hdrs.get("x-mega-time-left"))
+                                    wait_s, exact_hdr = parse_retry_after_header(hdrs)
                                     raise _QuotaCooldownError(
                                         wait_s,
                                         host_key or "http",
                                         f"Host quota / rate limit reached (HTTP {resp.status_code})",
-                                        exact=has_hdr,
+                                        exact=exact_hdr,
                                     )
                                 if resp.status_code in (503, 429, 403, 502) and num_chunks > 1:
                                     downshift_ev.set()
@@ -1830,9 +1980,16 @@ class DownloadManager:
                                     return
                                 if resp.status_code not in (200, 206):
                                     raise RuntimeError(f"HTTP {resp.status_code} on chunk {chunk_idx}")
+                                if expect_file:
+                                    ctype = (resp.headers.get("content-type") or "").lower()
+                                    cdisp = (resp.headers.get("content-disposition") or "").lower()
+                                    if "text/html" in ctype and "attachment" not in cdisp:
+                                        raise _HtmlResponseError(
+                                            "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
+                                        )
                                 skip_bytes = pos if resp.status_code == 200 else 0
                                 for data in resp.iter_bytes(chunk_size=65536):
-                                    if should_stop() or downshift_ev.is_set():
+                                    if chunk_stop():
                                         return
                                     if skip_bytes > 0:
                                         if len(data) <= skip_bytes:
@@ -1847,8 +2004,8 @@ class DownloadManager:
                                     if not data:
                                         break
 
-                                    self._limiter.consume(len(data), should_stop)
-                                    if should_stop() or downshift_ev.is_set():
+                                    self._limiter.consume(len(data), chunk_stop)
+                                    if chunk_stop():
                                         return
 
                                     os.pwrite(fd, data, pos)
@@ -1864,19 +2021,23 @@ class DownloadManager:
 
                                     if pos > end:
                                         break
+                        if pos <= end and not chunk_stop():
+                            raise RuntimeError(
+                                f"Incomplete chunk {chunk_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)"
+                            )
                         return
-                    except _QuotaCooldownError:
+                    except (_QuotaCooldownError, _HtmlResponseError):
                         raise
                     except Exception as exc:
                         attempt += 1
-                        if should_stop() or downshift_ev.is_set() or attempt > MAX_CHUNK_RETRIES:
+                        if chunk_stop() or attempt > MAX_CHUNK_RETRIES:
                             raise exc
-                        self._sleep_interruptible(float(attempt), should_stop)
+                        self._sleep_interruptible(float(attempt), chunk_stop)
 
             last_recorded = [initial_done]
 
             def monitor_progress() -> None:
-                while not (should_stop() or downshift_ev.is_set()):
+                while not (monitor_stop.is_set() or should_stop() or downshift_ev.is_set()):
                     with chunk_lock:
                         now = time.monotonic()
                         cutoff = now - 2.0
@@ -1909,16 +2070,19 @@ class DownloadManager:
             monitor = threading.Thread(target=monitor_progress, daemon=True)
             monitor.start()
 
-            with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
-                futures = [pool.submit(download_chunk, i) for i in range(len(chunks))]
-                for f in futures:
-                    try:
-                        f.result()
-                    except Exception as exc:
-                        worker_errors.append(exc)
-                        pause_ev.set()
+            try:
+                with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+                    futures = [pool.submit(download_chunk, i) for i in range(len(chunks))]
+                    for f in futures:
+                        try:
+                            f.result()
+                        except Exception as exc:
+                            worker_errors.append(exc)
+                            abort_ev.set()
+            finally:
+                monitor_stop.set()
+                monitor.join(timeout=1.5)
 
-            monitor.join(timeout=1.0)
             if downshift_ev.is_set() and not cancel_ev.is_set() and not pause_ev.is_set():
                 with self._lock:
                     if host_key:
@@ -1939,6 +2103,10 @@ class DownloadManager:
 
             if worker_errors and not cancel_ev.is_set():
                 raise worker_errors[0]
+            if not should_stop() and final_done < total_bytes:
+                raise RuntimeError(
+                    f"Incomplete multi-chunk transfer ({final_done} / {total_bytes} bytes received)"
+                )
         finally:
             os.close(fd)
 
@@ -1953,7 +2121,7 @@ class DownloadManager:
         should_stop: Callable[[], bool],
         host_key: str,
         quota_buf: list[int],
-    ) -> None:
+    ) -> int:
         mode = "ab" if append_mode else "wb"
         written = written_start
         speed_window: list[tuple[float, int]] = []
@@ -1993,6 +2161,7 @@ class DownloadManager:
                             last_persist = now
                             self.db.upsert_download(it)
                 self._emit_update()
+        return written
 
     def _try_curl_cffi_stream(
         self,
@@ -2005,23 +2174,28 @@ class DownloadManager:
         host_key: str,
         expect_file: bool,
         quota_buf: list[int],
-    ) -> bool:
+    ) -> tuple[bool, Path]:
         try:
             from curl_cffi import requests as curl_requests  # type: ignore[import-not-found]
         except Exception:
-            return False
+            return False, part_path
         try:
             with curl_requests.Session(impersonate="chrome") as sess:
                 resp = sess.get(url, headers=req_headers, stream=True, timeout=30)
                 if resp.status_code >= 400:
-                    return False
+                    return False, part_path
                 if expect_file:
                     ctype = (resp.headers.get("content-type") or "").lower()
                     cdisp = (resp.headers.get("content-disposition") or "").lower()
                     if "text/html" in ctype and "attachment" not in cdisp:
-                        return False
+                        return False, part_path
                 append_mode = resp.status_code == 206 and existing > 0
                 written = existing if append_mode else 0
+                if "bytes" in (resp.headers.get("accept-ranges") or "").lower() or resp.status_code == 206:
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it and not it.supports_range:
+                            it.supports_range = True
                 raw_cd = resp.headers.get("content-disposition") or ""
                 if not append_mode and raw_cd:
                     cd_name = parse_content_disposition(raw_cd)
@@ -2029,13 +2203,15 @@ class DownloadManager:
                         with self._lock:
                             it = self._items.get(download_id)
                             if it and it.filename != cd_name:
-                                it.filename = _unique_target_path(part_path.parent, cd_name).name
+                                reserved = self._reserved_filenames(part_path.parent, download_id)
+                                it.filename = _unique_target_path(part_path.parent, cd_name, reserved=reserved).name
                                 part_path = Path(f"{part_path.parent / it.filename}.aetherpart")
+                                self._active_part_paths[download_id] = part_path
                                 self.db.upsert_download(it)
                 clen_raw = resp.headers.get("content-length") or ""
                 stream_len = int(clen_raw) if str(clen_raw).isdigit() else 0
                 expected_total = (written + stream_len) if (append_mode and stream_len > 0) else stream_len
-                self._consume_single_stream_chunks(
+                final_written = self._consume_single_stream_chunks(
                     download_id,
                     resp.iter_content(chunk_size=65536),
                     part_path,
@@ -2046,9 +2222,11 @@ class DownloadManager:
                     host_key,
                     quota_buf,
                 )
-                return True
+                if expected_total > 0 and not should_stop() and final_written < expected_total:
+                    return False, part_path
+                return True, part_path
         except Exception:
-            return False
+            return False, part_path
 
     def _run_single_stream_http(
         self,
@@ -2069,7 +2247,17 @@ class DownloadManager:
         attempt = 0
 
         while True:
+            with self._lock:
+                it_meta = self._items.get(download_id)
+                known_total = it_meta.total_bytes if it_meta else 0
+                if it_meta and it_meta.supports_range:
+                    supports_range = True
             existing = part_path.stat().st_size if (part_path.exists() and supports_range) else 0
+            if known_total > 0 and existing == known_total:
+                break
+            if known_total > 0 and existing > known_total:
+                existing = 0
+
             req_headers = self._http_headers(url, extra_headers)
             if existing > 0:
                 req_headers["Range"] = f"bytes={existing}-"
@@ -2083,18 +2271,19 @@ class DownloadManager:
                     cookies=cookies,
                 ) as client:
                     with client.stream("GET", url, headers=req_headers) as resp:
+                        if resp.status_code == 416 and existing > 0 and known_total > 0 and existing >= known_total:
+                            break
                         if resp.status_code in (429, 509):
                             hdrs = dict(resp.headers)
-                            wait_s = parse_mega_time_left(hdrs)
-                            has_hdr = bool(hdrs.get("retry-after") or hdrs.get("x-mega-time-left"))
+                            wait_s, exact_hdr = parse_retry_after_header(hdrs)
                             raise _QuotaCooldownError(
                                 wait_s,
                                 host_key or "http",
                                 f"Host quota / rate limit reached (HTTP {resp.status_code})",
-                                exact=has_hdr,
+                                exact=exact_hdr,
                             )
                         if resp.status_code == 403 and extra_headers.get("Cookie"):
-                            if self._try_curl_cffi_stream(
+                            cffi_ok, part_path = self._try_curl_cffi_stream(
                                 download_id,
                                 url,
                                 req_headers,
@@ -2104,7 +2293,8 @@ class DownloadManager:
                                 host_key,
                                 expect_file,
                                 quota_buf,
-                            ):
+                            )
+                            if cffi_ok:
                                 break
                         if resp.status_code in (400, 401, 403, 404, 410, 451):
                             raise _PermanentHttpError(f"HTTP {resp.status_code} while downloading")
@@ -2118,6 +2308,12 @@ class DownloadManager:
                                 raise _HtmlResponseError(
                                     "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
                                 )
+                        if "bytes" in (resp.headers.get("accept-ranges") or "").lower() or resp.status_code == 206:
+                            supports_range = True
+                            with self._lock:
+                                it_r = self._items.get(download_id)
+                                if it_r and not it_r.supports_range:
+                                    it_r.supports_range = True
                         append_mode = resp.status_code == 206 and existing > 0
                         written = existing if append_mode else 0
 
@@ -2127,15 +2323,17 @@ class DownloadManager:
                                 with self._lock:
                                     it = self._items.get(download_id)
                                     if it and it.filename != cd_name:
-                                        it.filename = _unique_target_path(part_path.parent, cd_name).name
+                                        reserved = self._reserved_filenames(part_path.parent, download_id)
+                                        it.filename = _unique_target_path(part_path.parent, cd_name, reserved=reserved).name
                                         part_path = Path(f"{part_path.parent / it.filename}.aetherpart")
+                                        self._active_part_paths[download_id] = part_path
                                         self.db.upsert_download(it)
 
                         clen_raw = resp.headers.get("content-length") or ""
                         stream_len = int(clen_raw) if clen_raw.isdigit() else 0
                         expected_total = (written + stream_len) if (append_mode and stream_len > 0) else stream_len
 
-                        self._consume_single_stream_chunks(
+                        final_written = self._consume_single_stream_chunks(
                             download_id,
                             resp.iter_bytes(chunk_size=65536),
                             part_path,
@@ -2146,6 +2344,10 @@ class DownloadManager:
                             host_key,
                             quota_buf,
                         )
+                        if expected_total > 0 and not should_stop() and final_written < expected_total:
+                            raise RuntimeError(
+                                f"Incomplete HTTP stream ({final_written} / {expected_total} bytes received)"
+                            )
                 break
             except (_QuotaCooldownError, _PermanentHttpError):
                 raise
@@ -2324,11 +2526,13 @@ class DownloadManager:
             raise
         except Exception as first_exc:
             # If live_from_start was unsupported by the broadcast, retry from current live edge
-            if is_live and ydl_opts.get("live_from_start"):
+            if is_live and ydl_opts.get("live_from_start") and not cancel_ev.is_set() and not pause_ev.is_set():
                 retry_live = {k: v for k, v in ydl_opts.items() if k != "live_from_start"}
                 try:
                     run_ydl(retry_live)
                     first_exc = None  # type: ignore[assignment]
+                except (_DownloadCancelled, _DownloadPaused):
+                    raise
                 except Exception as exc2:
                     first_exc = exc2
             if first_exc is not None:
@@ -2339,6 +2543,8 @@ class DownloadManager:
                     try:
                         run_ydl(no_ck_opts)
                         first_exc = None  # type: ignore[assignment]
+                    except (_DownloadCancelled, _DownloadPaused):
+                        raise
                     except Exception:
                         pass
             if first_exc is not None:

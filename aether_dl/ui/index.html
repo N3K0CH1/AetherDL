@@ -559,6 +559,24 @@
                   </label>
                 </div>
 
+                <!-- Archive Passwords -->
+                <div class="settings-card glass-surface" data-settings-group="general">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
+                    <span>Archive Passwords</span>
+                    <span class="pw-count-badge" id="archive-pw-count">0 saved</span>
+                  </h3>
+                  <div class="setting-row column">
+                    <div class="switch-sub">Tried automatically when auto-extracting password-protected .zip, .rar, and .7z archives.</div>
+                    <div class="input-with-btn">
+                      <input type="text" id="set-archive-pw-input" class="glass-input" placeholder="Add archive password…" autocomplete="off" />
+                      <button class="glass-btn subtle" id="btn-add-archive-pw" type="button">Add</button>
+                      <button class="glass-btn subtle hidden" id="btn-clear-archive-pw" type="button">Clear</button>
+                    </div>
+                  </div>
+                  <div class="archive-pw-list" id="archive-pw-list"></div>
+                </div>
+
                 <!-- Speed & Parallelism -->
                 <div class="settings-card glass-surface" data-settings-group="general">
                   <h3 class="settings-card-title">

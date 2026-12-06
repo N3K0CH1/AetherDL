@@ -80,6 +80,9 @@ class Bridge:
                 "downloads_updated", {**snap, **self._get_disk_usage()}
             ),
             on_notify=self.window.send_notification,
+            on_toast=lambda title, msg, kind="warning": self.emit_event(
+                "toast", {"type": kind, "title": title, "message": msg}
+            ),
         )
 
     def _get_disk_usage(self) -> dict[str, int]:

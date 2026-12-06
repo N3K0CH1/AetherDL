@@ -4124,6 +4124,220 @@ class AetherCoreTests(unittest.TestCase):
         self.assertIn("!e.altKey", app_js)
         self.assertIn("renderedHistorySig", app_js)
 
+    def test_archive_encryption_detection_and_password_list(self) -> None:
+        import struct
+        import zlib
+        from aether_dl.downloader import detect_archive_encryption
+
+        # 1. ZIP header + central directory detection
+        plain_zip_buf = bytearray()
+        with tempfile.TemporaryDirectory() as tmp:
+            p_plain = Path(tmp) / "plain.zip"
+            with zipfile.ZipFile(p_plain, "w") as zf:
+                zf.writestr("hello.txt", "world")
+            plain_zip_buf.extend(p_plain.read_bytes())
+        self.assertIs(detect_archive_encryption(bytes(plain_zip_buf)), False)
+
+        # Flip bit 0 on Local File Header -> detected from first 30 bytes alone
+        enc_lfh = bytearray(plain_zip_buf[:64])
+        enc_lfh[6] |= 0x01
+        self.assertIs(detect_archive_encryption(bytes(enc_lfh)), True)
+
+        # Unencrypted LFH + encrypted entry in Central Directory tail
+        enc_cd = bytearray(plain_zip_buf)
+        cd_idx = enc_cd.find(b"PK\x01\x02")
+        self.assertGreater(cd_idx, 0)
+        enc_cd[cd_idx + 8] |= 0x01
+        self.assertIs(
+            detect_archive_encryption(bytes(plain_zip_buf[:64]), tail_bytes=bytes(enc_cd), total_bytes=len(enc_cd)),
+            True,
+        )
+
+        # 2. RAR4 header-encrypted & file-encrypted & plain
+        rar4_magic = b"Rar!\x1a\x07\x00"
+        rar4_mhd_enc = rar4_magic + struct.pack("<HBHH", 0, 0x73, 0x0080, 13) + b"\x00" * 6
+        self.assertIs(detect_archive_encryption(rar4_mhd_enc), True)
+        rar4_fhd_enc = (
+            rar4_magic
+            + struct.pack("<HBHH", 0, 0x73, 0x0000, 13) + b"\x00" * 6
+            + struct.pack("<HBHH", 0, 0x74, 0x0004, 32) + b"\x00" * 25
+        )
+        self.assertIs(detect_archive_encryption(rar4_fhd_enc), True)
+        rar4_plain = (
+            rar4_magic
+            + struct.pack("<HBHH", 0, 0x73, 0x0000, 13) + b"\x00" * 6
+            + struct.pack("<HBHH", 0, 0x74, 0x0000, 32) + b"\x00" * 25
+        )
+        self.assertIs(detect_archive_encryption(rar4_plain), False)
+
+        # 3. RAR5 archive encryption header, file extra encryption record, and plain
+        rar5_magic = b"Rar!\x1a\x07\x01\x00"
+        rar5_enc_hdr = rar5_magic + b"\x00\x00\x00\x00" + bytes([3, 4, 0, 0])
+        self.assertIs(detect_archive_encryption(rar5_enc_hdr), True)
+        # Main header (type 1, size 2) + File header (type 2, flags 1=has_extra, extra_size=3, extra=[rec_size=2, rec_type=1, pad=0])
+        main_blk = b"\x00\x00\x00\x00" + bytes([2, 1, 0])
+        file_body = bytes([2, 1, 3, 0, 0, 2, 1, 0])  # type=2, flags=1, extra_size=3, 2 dummy bytes, extra: rec_size=2, rec_type=1, payload=0
+        rar5_file_enc = rar5_magic + main_blk + b"\x00\x00\x00\x00" + bytes([len(file_body)]) + file_body
+        self.assertIs(detect_archive_encryption(rar5_file_enc), True)
+        plain_body = bytes([2, 0, 0, 0])
+        rar5_plain = rar5_magic + main_blk + b"\x00\x00\x00\x00" + bytes([len(plain_body)]) + plain_body
+        self.assertIs(detect_archive_encryption(rar5_plain), False)
+
+        # 4. 7z header + tail with 7zAES coder vs plain LZMA2
+        nh_enc = b"\x17\x06\x07\x0b\x01\x00\x01\x24\x06\xf1\x07\x01\x02\x00\x00"
+        sz_head = b"7z\xbc\xaf\x27\x1c\x00\x04\x00\x00\x00\x00" + struct.pack("<QQI", 1000, len(nh_enc), 0)
+        sz_total = 32 + 1000 + len(nh_enc)
+        self.assertIs(detect_archive_encryption(sz_head, tail_bytes=b"\x00" * 100 + nh_enc, total_bytes=sz_total), True)
+        nh_plain = b"\x01\x04\x06\x07\x0b\x01\x00\x01\x01\x21\x00"
+        sz_head_p = b"7z\xbc\xaf\x27\x1c\x00\x04\x00\x00\x00\x00" + struct.pack("<QQI", 1000, len(nh_plain), 0)
+        self.assertIs(
+            detect_archive_encryption(sz_head_p, tail_bytes=b"\x00" * 100 + nh_plain, total_bytes=32 + 1000 + len(nh_plain)),
+            False,
+        )
+        self.assertIsNone(detect_archive_encryption(b"not an archive at all"))
+
+        # 5. Settings & DB persistence for archive_passwords and password_protected
+        cfg = AppSettings.from_dict({"archive_passwords": ["  pass1 ", "", "pass2", "pass1"]})
+        self.assertEqual(cfg.archive_passwords, ["pass1", "pass2"])
+
+        # Build a valid ZipCrypto-encrypted ZIP in pure Python (supported by stdlib zipfile.extractall)
+        def _make_encrypted_zip(filename: str, content: bytes, password: str) -> bytes:
+            k0, k1, k2 = 0x12345678, 0x23456789, 0x34567890
+            crctab = []
+            for n in range(256):
+                c = n
+                for _ in range(8):
+                    c = (0xEDB88320 ^ (c >> 1)) if (c & 1) else (c >> 1)
+                crctab.append(c)
+
+            def _upd(ch: int) -> None:
+                nonlocal k0, k1, k2
+                k0 = crctab[(k0 ^ ch) & 0xFF] ^ (k0 >> 8)
+                k1 = ((k1 + (k0 & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+                k2 = crctab[(k2 ^ (k1 >> 24)) & 0xFF] ^ (k2 >> 8)
+
+            for b in password.encode("utf-8"):
+                _upd(b)
+
+            crc = zlib.crc32(content) & 0xFFFFFFFF
+            enc_hdr_plain = bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, (crc >> 24) & 0xFF])
+            enc_out = bytearray()
+            for ch in enc_hdr_plain + content:
+                temp = (k2 | 2) & 0xFFFF
+                keystream = ((temp * (temp ^ 1)) >> 8) & 0xFF
+                enc_out.append(ch ^ keystream)
+                _upd(ch)
+
+            name_b = filename.encode("utf-8")
+            lfh = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50, 20, 0x0001, 0, 0, 0, crc, len(enc_out), len(content), len(name_b), 0
+            ) + name_b
+            cd_offset = len(lfh) + len(enc_out)
+            cd = struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014B50, 20, 20, 0x0001, 0, 0, 0, crc, len(enc_out), len(content), len(name_b), 0, 0, 0, 0, 0, 0
+            ) + name_b
+            eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(cd), cd_offset, 0)
+            return lfh + bytes(enc_out) + cd + eocd
+
+        secret_payload = b"Top Secret Archive Payload!"
+        enc_zip_bytes = _make_encrypted_zip("secret.txt", secret_payload, "s3cr3t!")
+
+        class _EncZipHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(enc_zip_bytes)))
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(enc_zip_bytes)))
+                self.end_headers()
+                self.wfile.write(enc_zip_bytes)
+
+        srv = _ThreadedHTTPServer(("127.0.0.1", 0), _EncZipHandler)
+        srv_port = srv.server_address[1]
+        srv_t = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # Without password -> raises clear password-protected error
+                zip_on_disk = Path(tmp) / "locked.zip"
+                zip_on_disk.write_bytes(enc_zip_bytes)
+                with self.assertRaises(RuntimeError) as ctx_err:
+                    extract_archive(zip_on_disk, passwords=[])
+                self.assertIn("password-protected", str(ctx_err.exception).lower())
+
+                # Full download + early detection right as bytes arrive + auto-extract using saved list
+                db = Database(Path(tmp) / "enc_dl.db")
+                settings = AppSettings(
+                    download_dir=tmp,
+                    auto_extract=True,
+                    archive_passwords=["wrong1", "s3cr3t!"],
+                    notifications=False,
+                )
+                db.save_settings(settings)
+                self.assertEqual(db.load_settings().archive_passwords, ["wrong1", "s3cr3t!"])
+
+                toasts: list[tuple[str, str, str]] = []
+                mgr = DownloadManager(db, settings, on_toast=lambda t, m, k: toasts.append((t, m, k)))
+                try:
+                    item = DownloadItem(
+                        url=f"http://127.0.0.1:{srv_port}/vault.zip",
+                        filename="vault.zip",
+                        save_dir=tmp,
+                        category="archive",
+                        auto_extract=True,
+                    )
+                    mgr.enqueue_items([item])
+                    deadline = time.monotonic() + 10.0
+                    final_snap = None
+                    while time.monotonic() < deadline:
+                        snap = mgr.get_snapshot()["downloads"][0]
+                        if snap["status"] == "completed":
+                            final_snap = snap
+                            break
+                        self.assertNotEqual(snap["status"], "failed", f"Download failed: {snap['error']}")
+                        time.sleep(0.05)
+                    self.assertIsNotNone(final_snap)
+                    self.assertTrue(final_snap["password_protected"])
+                    self.assertEqual(final_snap["error"], "")
+                    self.assertTrue(any("Password-Protected" in t[0] for t in toasts))
+                    extracted = Path(tmp) / "vault" / "secret.txt"
+                    self.assertTrue(extracted.exists())
+                    self.assertEqual(extracted.read_bytes(), secret_payload)
+                finally:
+                    mgr.shutdown()
+                    db.close()
+
+                # Verify password_protected persisted to SQLite
+                db2 = Database(Path(tmp) / "enc_dl.db")
+                try:
+                    reloaded = db2.get_all_downloads()
+                    self.assertEqual(len(reloaded), 1)
+                    self.assertTrue(reloaded[0].password_protected)
+                finally:
+                    db2.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        repo_root = Path(__file__).resolve().parent.parent
+        index_html = (repo_root / "aether_dl" / "ui" / "index.html").read_text(encoding="utf-8")
+        app_js = (repo_root / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        styles_css = (repo_root / "aether_dl" / "ui" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('id="set-archive-pw-input"', index_html)
+        self.assertIn('id="archive-pw-list"', index_html)
+        self.assertIn("archive_passwords", app_js)
+        self.assertIn("status-locked", app_js)
+        self.assertIn(".chip.status-locked", styles_css)
+
 
 if __name__ == "__main__":
     unittest.main()

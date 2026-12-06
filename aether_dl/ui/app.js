@@ -49,6 +49,7 @@
       card_density: "comfortable",
       clipboard_monitor: true,
       auto_extract: true,
+      archive_passwords: [],
       deep_page_scan: true,
       auto_start_direct: false,
       auto_open_capture: false,
@@ -677,9 +678,63 @@
     }
   }
 
+  function renderArchivePasswordsList() {
+    const listEl = $("#archive-pw-list");
+    const countEl = $("#archive-pw-count");
+    const clearBtn = $("#btn-clear-archive-pw");
+    if (!listEl) return;
+    const pwds = Array.isArray(state.settings.archive_passwords) ? state.settings.archive_passwords : [];
+    if (countEl) countEl.textContent = `${pwds.length} saved`;
+    if (clearBtn) clearBtn.classList.toggle("hidden", pwds.length === 0);
+    if (!pwds.length) {
+      listEl.innerHTML = `<div class="archive-pw-empty">No archive passwords saved yet.</div>`;
+      return;
+    }
+    listEl.innerHTML = pwds
+      .map(
+        (pw, idx) => `
+          <span class="archive-pw-chip">
+            <span class="archive-pw-text">${esc(pw)}</span>
+            <button type="button" class="archive-pw-rm" data-rm-pw-idx="${idx}" title="Remove password">×</button>
+          </span>`
+      )
+      .join("");
+    listEl.querySelectorAll("[data-rm-pw-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.rmPwIdx);
+        const cur = Array.isArray(state.settings.archive_passwords) ? state.settings.archive_passwords : [];
+        const next = cur.filter((_, i) => i !== idx);
+        updateSetting({ archive_passwords: next });
+      });
+    });
+  }
+
+  function addArchivePasswordsFromInput() {
+    const inp = $("#set-archive-pw-input");
+    if (!inp) return;
+    const raw = inp.value || "";
+    const parts = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (!parts.length) return;
+    const cur = Array.isArray(state.settings.archive_passwords) ? state.settings.archive_passwords.slice() : [];
+    const seen = new Set(cur);
+    let added = 0;
+    for (const p of parts) {
+      if (!seen.has(p)) {
+        seen.add(p);
+        cur.push(p);
+        added++;
+      }
+    }
+    inp.value = "";
+    if (added > 0) {
+      updateSetting({ archive_passwords: cur });
+    }
+  }
+
   function syncSettingsForm() {
     $("#set-download-dir").value = state.settings.download_dir || "";
     $("#set-auto-extract").checked = !!state.settings.auto_extract;
+    renderArchivePasswordsList();
     $("#set-max-concurrent").value = state.settings.max_concurrent;
     $("#val-max-concurrent").textContent = state.settings.max_concurrent;
     if ($("#pill-max-concurrent")) $("#pill-max-concurrent").textContent = state.settings.max_concurrent;
@@ -1187,6 +1242,7 @@
             <div class="dl-title-row">
               <span class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</span>
               <span data-role="live-chip-wrap">${d.is_live ? `<span class="chip status-live">● LIVE</span>` : ""}</span>
+              <span data-role="lock-chip-wrap">${d.password_protected ? `<span class="chip status-locked" title="Password-protected archive detected">🔒 Password</span>` : ""}</span>
               <span class="chip status-${esc(d.status)}" data-role="status-chip">${esc(statusLabel)}</span>
               <span data-role="quota-chip-wrap">${quotaChipHtml}</span>
             </div>
@@ -1237,6 +1293,17 @@
       card.dataset.live = nextLive;
       const liveWrap = card.querySelector('[data-role="live-chip-wrap"]');
       if (liveWrap) liveWrap.innerHTML = d.is_live ? `<span class="chip status-live">● LIVE</span>` : "";
+    }
+
+    const lockWrap = card.querySelector('[data-role="lock-chip-wrap"]');
+    if (lockWrap) {
+      const nextLock = d.password_protected ? "1" : "0";
+      if (lockWrap.dataset.prevLock !== nextLock) {
+        lockWrap.dataset.prevLock = nextLock;
+        lockWrap.innerHTML = d.password_protected
+          ? `<span class="chip status-locked" title="Password-protected archive detected">🔒 Password</span>`
+          : "";
+      }
     }
 
     const statusLabel = downloadStatusLabel(d, queueRanks);
@@ -1800,6 +1867,10 @@
         errBlock.classList.toggle("hidden", !item.error);
         errVal.textContent = item.error || "";
       }
+      const lockBlockEl = $("#insp-lock-block");
+      if (lockBlockEl) {
+        lockBlockEl.classList.toggle("hidden", !item.password_protected);
+      }
       if (mediaBlock && mediaVal) {
         mediaBlock.classList.toggle("hidden", !mediaProfileStr);
         mediaVal.textContent = mediaProfileStr;
@@ -1877,6 +1948,11 @@
            <div class="insp-value" id="insp-error-val" style="color:var(--accent-rose)">${esc(item.error || "")}</div>
          </div>`;
 
+    const lockBlock = `<div class="insp-block${item.password_protected ? "" : " hidden"}" id="insp-lock-block">
+           <div class="insp-label">Archive Encryption</div>
+           <div class="insp-value" style="color:var(--accent-amber)">🔒 Password-protected archive (uses Settings → Archive Passwords on extract)</div>
+         </div>`;
+
     const torrentBlock = item.engine === "torrent"
       ? `<div class="insp-block">
            <div class="insp-label">BitTorrent Swarm</div>
@@ -1891,6 +1967,7 @@
         <div class="insp-value" id="insp-status-val">${esc(item.status.toUpperCase())} • ${esc(engineLabel(item))} (${esc(item.quality_label)})</div>
       </div>
       ${errorBlock}
+      ${lockBlock}
       <div class="insp-block">
         <div class="insp-progress-head">
           <div class="insp-label">Transferred</div>
@@ -3426,6 +3503,20 @@
       });
     });
     $("#set-auto-extract").addEventListener("change", (e) => updateSetting({ auto_extract: e.target.checked }));
+    if ($("#btn-add-archive-pw")) {
+      $("#btn-add-archive-pw").addEventListener("click", addArchivePasswordsFromInput);
+    }
+    if ($("#set-archive-pw-input")) {
+      $("#set-archive-pw-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addArchivePasswordsFromInput();
+        }
+      });
+    }
+    if ($("#btn-clear-archive-pw")) {
+      $("#btn-clear-archive-pw").addEventListener("click", () => updateSetting({ archive_passwords: [] }));
+    }
     $("#set-max-concurrent").addEventListener("input", (e) => {
       $("#val-max-concurrent").textContent = e.target.value;
       if ($("#pill-max-concurrent")) $("#pill-max-concurrent").textContent = e.target.value;

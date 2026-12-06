@@ -2819,9 +2819,18 @@ html[data-theme="light"] .progress-track {
 .archive-pw-input {
   resize: none;
   min-height: 36px;
-  max-height: 76px;
+  max-height: 96px;
   line-height: 1.4;
   overflow-y: auto;
+}
+
+.input-with-btn:has(.archive-pw-input) {
+  align-items: flex-start;
+}
+
+.input-with-btn:has(.archive-pw-input) > .glass-btn {
+  flex-shrink: 0;
+  min-height: 36px;
 }
 
 .archive-pw-list {

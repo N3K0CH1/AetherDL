@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -208,8 +208,14 @@ def _export_client_cookies(client: httpx.Client, target_url: str, *extra_hosts: 
     jar = getattr(getattr(client, "cookies", None), "jar", None)
     if jar is None:
         return ""
-    target_host = (urlparse(target_url).hostname or "").lower()
+    parsed_target = urlparse(target_url)
+    target_host = (parsed_target.hostname or "").lower()
+    target_path = parsed_target.path or "/"
+    target_is_https = parsed_target.scheme.lower() == "https"
     allowed_hosts = {h.lower().lstrip(".") for h in (target_host, *extra_hosts) if h}
+    if not allowed_hosts:
+        return ""
+    now_ts = time.time()
     pairs: list[str] = []
     seen: set[str] = set()
     try:
@@ -218,8 +224,21 @@ def _export_client_cookies(client: httpx.Client, target_url: str, *extra_hosts: 
             if not cname or cname in seen:
                 continue
             dom = str(getattr(c, "domain", "") or "").lstrip(".").lower()
-            if dom and allowed_hosts and not any(h == dom or h.endswith(f".{dom}") for h in allowed_hosts):
+            if not dom:
                 continue
+            if not any(h == dom or h.endswith(f".{dom}") for h in allowed_hosts):
+                continue
+            exp = getattr(c, "expires", None)
+            if exp is not None and exp < now_ts:
+                continue
+            if getattr(c, "secure", False) and not target_is_https:
+                continue
+            cpath = str(getattr(c, "path", "/") or "/")
+            if target_host and (target_host == dom or target_host.endswith(f".{dom}")):
+                if cpath != "/" and not (
+                    target_path == cpath or target_path.startswith(cpath.rstrip("/") + "/")
+                ):
+                    continue
             seen.add(cname)
             pairs.append(f"{cname}={getattr(c, 'value', '')}")
     except Exception:
@@ -244,16 +263,17 @@ def _read_bounded_text(resp: httpx.Response, max_bytes: int = 4 * 1024 * 1024) -
         raw_enc = getattr(resp, "encoding", None)
         enc = raw_enc if isinstance(raw_enc, str) and raw_enc else "utf-8"
         return b"".join(chunks).decode(enc, errors="replace")
-    raw_text = getattr(resp, "text", None)
-    if isinstance(raw_text, str) and raw_text:
-        return raw_text
-    if not isinstance(resp, httpx.Response) and hasattr(resp, "read"):
-        try:
-            raw_b = resp.read()
-            if isinstance(raw_b, (bytes, bytearray)):
-                return bytes(raw_b[:max_bytes]).decode("utf-8", errors="replace")
-        except Exception:
-            pass
+    if not isinstance(resp, httpx.Response):
+        raw_text = getattr(resp, "text", None)
+        if isinstance(raw_text, str) and raw_text:
+            return raw_text
+        if hasattr(resp, "read"):
+            try:
+                raw_b = resp.read()
+                if isinstance(raw_b, (bytes, bytearray)):
+                    return bytes(raw_b[:max_bytes]).decode("utf-8", errors="replace")
+            except Exception:
+                pass
     return ""
 
 
@@ -293,9 +313,11 @@ def _fetch_html_or_direct(
             raw_enc = getattr(resp, "encoding", None)
             enc = raw_enc if isinstance(raw_enc, str) and raw_enc else "utf-8"
             text = b"".join(chunks).decode(enc, errors="replace")
-        else:
+        elif not isinstance(resp, httpx.Response):
             raw_text = getattr(resp, "text", "")
             text = raw_text if isinstance(raw_text, str) else ""
+        else:
+            text = ""
         return None, resp.status_code, str(resp.url), text
 
 
@@ -825,7 +847,7 @@ def _resolve_github(url: str) -> list[GrabbedItem]:
         if len(parts) >= 4 and parts[3] == "download":
             return _resolve_generic_direct(url, f"{owner}/{repo}")
         if len(parts) >= 5 and parts[3] == "tag":
-            tag_path = "/".join(parts[4:])
+            tag_path = unquote("/".join(parts[4:]))
             api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{quote(tag_path, safe='')}"
         elif len(parts) == 3 or (len(parts) == 4 and parts[3] == "latest"):
             api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
@@ -1215,7 +1237,7 @@ def _resolve_fuckingfast(url: str, cookies: Any = None) -> list[GrabbedItem]:
             if not direct:
                 return [_make_error_item(url, "FuckingFast", "Could not locate FuckingFast direct link on page", can_open_browser=True)]
             extra = {"Referer": eff_url}
-            ck = _export_client_cookies(client, direct, "buzzheavier.com")
+            ck = _export_client_cookies(client, direct, "fuckingfast.co")
             if ck:
                 extra["Cookie"] = ck
             info = probe_http(direct, extra_headers=extra, cookies=cookies)
@@ -1627,18 +1649,22 @@ def _resolve_modrinth(url: str) -> list[GrabbedItem]:
     if kind in ("user", "organization", "collection", "dashboard", "settings"):
         return []
     slug = parts[1]
-    specific_ver_id = parts[3] if (len(parts) >= 4 and parts[2].lower() == "version") else ""
+    specific_ver_id = unquote(parts[3]) if (len(parts) >= 4 and parts[2].lower() == "version") else ""
     try:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
             if specific_ver_id:
-                vr = client.get(f"https://api.modrinth.com/v2/version/{quote(specific_ver_id)}")
+                enc_ver = quote(specific_ver_id, safe="")
+                vr = client.get(f"https://api.modrinth.com/v2/version/{enc_ver}")
+                if vr.status_code != 200:
+                    vr = client.get(f"https://api.modrinth.com/v2/project/{quote(slug, safe='')}/version/{enc_ver}")
                 if vr.status_code == 200:
                     v_obj = _safe_json(vr)
                     if isinstance(v_obj, dict):
                         items = parse_modrinth_versions([v_obj], slug, url)
                         if items:
                             return items
-            r = client.get(f"https://api.modrinth.com/v2/project/{quote(slug)}/version")
+                return [_make_error_item(url, "Modrinth", f"Modrinth version '{specific_ver_id}' was not found.")]
+            r = client.get(f"https://api.modrinth.com/v2/project/{quote(slug, safe='')}/version")
             if r.status_code == 200:
                 vers = _safe_json(r)
                 items = parse_modrinth_versions(vers, slug, url) if isinstance(vers, list) else []

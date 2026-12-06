@@ -14,6 +14,7 @@ import os
 import pty
 import re
 import secrets
+import select
 import shutil
 import signal
 import site
@@ -167,74 +168,75 @@ def _import_libtorrent() -> Any | None:
     except (ImportError, OSError):
         pass
     with _LIBTORRENT_IMPORT_LOCK:
+        if "libtorrent" in sys.modules:
+            return sys.modules["libtorrent"]
         if _LIBTORRENT_IMPORT_FAILED:
             return None
 
-    ver = f"{sys.version_info.major}.{sys.version_info.minor}"
-    abi_tag = f"cpython-{sys.version_info.major}{sys.version_info.minor}"
+        ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+        abi_tag = f"cpython-{sys.version_info.major}{sys.version_info.minor}"
 
-    raw_dirs: list[str] = []
-    py_path = os.environ.get("PYTHONPATH", "").strip()
-    if py_path:
-        raw_dirs.extend(p for p in py_path.split(os.pathsep) if p)
-    try:
-        usr_site = site.getusersitepackages()
-        if isinstance(usr_site, str) and usr_site:
-            raw_dirs.append(usr_site)
-    except Exception:
-        pass
-    try:
-        sys_sites = site.getsitepackages()
-        if isinstance(sys_sites, list):
-            raw_dirs.extend(s for s in sys_sites if isinstance(s, str) and s)
-    except Exception:
-        pass
+        raw_dirs: list[str] = []
+        py_path = os.environ.get("PYTHONPATH", "").strip()
+        if py_path:
+            raw_dirs.extend(p for p in py_path.split(os.pathsep) if p)
+        try:
+            usr_site = site.getusersitepackages()
+            if isinstance(usr_site, str) and usr_site:
+                raw_dirs.append(usr_site)
+        except Exception:
+            pass
+        try:
+            sys_sites = site.getsitepackages()
+            if isinstance(sys_sites, list):
+                raw_dirs.extend(s for s in sys_sites if isinstance(s, str) and s)
+        except Exception:
+            pass
 
-    for prefix in _search_prefixes():
-        raw_dirs.extend(
-            [
-                f"{prefix}/lib/python{ver}/site-packages",
-                f"{prefix}/lib64/python{ver}/site-packages",
-                f"{prefix}/lib/python{ver}/dist-packages",
-                f"{prefix}/lib64/python{ver}/dist-packages",
-                f"{prefix}/lib/python3/dist-packages",
-                f"{prefix}/lib64/python3/dist-packages",
-                f"{prefix}/opt/libtorrent-rasterbar/lib/python{ver}/site-packages",
-            ]
-        )
-        raw_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu/python{ver}/site-packages"))
-        raw_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu/python{ver}/dist-packages"))
-        raw_dirs.extend(glob.glob(f"{prefix}/Cellar/libtorrent-rasterbar/*/lib/python{ver}/site-packages"))
-
-    seen: set[str] = set()
-    for path_str in raw_dirs:
-        norm = os.path.normpath(path_str)
-        if norm in seen or norm in sys.path or not os.path.isdir(norm):
-            continue
-        seen.add(norm)
-        has_pkg = os.path.isfile(os.path.join(norm, "libtorrent", "__init__.py"))
-        has_so = any(
-            (
-                abi_tag in os.path.basename(fname)
-                or ".abi3.so" in os.path.basename(fname)
-                or os.path.basename(fname) == "libtorrent.so"
+        for prefix in _search_prefixes():
+            raw_dirs.extend(
+                [
+                    f"{prefix}/lib/python{ver}/site-packages",
+                    f"{prefix}/lib64/python{ver}/site-packages",
+                    f"{prefix}/lib/python{ver}/dist-packages",
+                    f"{prefix}/lib64/python{ver}/dist-packages",
+                    f"{prefix}/lib/python3/dist-packages",
+                    f"{prefix}/lib64/python3/dist-packages",
+                    f"{prefix}/opt/libtorrent-rasterbar/lib/python{ver}/site-packages",
+                ]
             )
-            for fname in glob.glob(os.path.join(norm, "libtorrent*.so"))
-        )
-        if has_pkg or has_so:
-            sys.path.append(norm)
-            try:
-                import libtorrent  # type: ignore[import-untyped]
+            raw_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu/python{ver}/site-packages"))
+            raw_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu/python{ver}/dist-packages"))
+            raw_dirs.extend(glob.glob(f"{prefix}/Cellar/libtorrent-rasterbar/*/lib/python{ver}/site-packages"))
 
-                return libtorrent
-            except (ImportError, OSError):
+        seen: set[str] = set()
+        for path_str in raw_dirs:
+            norm = os.path.normpath(path_str)
+            if norm in seen or norm in sys.path or not os.path.isdir(norm):
+                continue
+            seen.add(norm)
+            has_pkg = os.path.isfile(os.path.join(norm, "libtorrent", "__init__.py"))
+            has_so = any(
+                (
+                    abi_tag in os.path.basename(fname)
+                    or ".abi3.so" in os.path.basename(fname)
+                    or os.path.basename(fname) == "libtorrent.so"
+                )
+                for fname in glob.glob(os.path.join(norm, "libtorrent*.so"))
+            )
+            if has_pkg or has_so:
+                sys.path.append(norm)
                 try:
-                    sys.path.remove(norm)
-                except ValueError:
-                    pass
-    with _LIBTORRENT_IMPORT_LOCK:
+                    import libtorrent  # type: ignore[import-untyped]
+
+                    return libtorrent
+                except (ImportError, OSError):
+                    try:
+                        sys.path.remove(norm)
+                    except ValueError:
+                        pass
         _LIBTORRENT_IMPORT_FAILED = True
-    return None
+        return None
 
 
 def detect_system_libtorrent_libs() -> dict[str, bool]:
@@ -514,20 +516,28 @@ def _should_trigger_stall_reannounce(
     peers: int,
     dl_bps: int,
 ) -> bool:
-    """Return True if an active stalled torrent at 0 peers should reannounce with exponential backoff."""
-    if peers > 0 or dl_bps > 0:
-        return False
+    """Return True if an active stalled torrent at 0 peers should reannounce with exponential backoff.
+
+    Tuple layout: (added_at, last_reann, attempts, stall_since). `entry[0]` (added_at) is preserved
+    immutably so qBittorrent/rTorrent add-grace checks remain accurate across peer recoveries.
+    """
     now = time.monotonic()
     entry = meta_times.get(gid)
+    if peers > 0 or dl_bps > 0:
+        # Peer connectivity recovered: preserve added_at (entry[0]) and reset stall timer & backoff attempts
+        if entry is not None:
+            meta_times[gid] = (float(entry[0]), 0.0, 0, now)
+        return False
     if entry is None:
-        meta_times[gid] = (now, 0.0, 0)
+        meta_times[gid] = (now, 0.0, 0, now)
         return False
     added_at = float(entry[0])
     last_reann = float(entry[1]) if len(entry) >= 2 else 0.0
     attempts = int(entry[2]) if len(entry) >= 3 else (1 if last_reann > 0.0 else 0)
-    cooldown = min(300.0, 20.0 * (2 ** min(attempts, 4)))
-    if (now - added_at) >= 15.0 and (last_reann <= 0.0 or (now - last_reann) >= cooldown):
-        meta_times[gid] = (added_at, now, attempts + 1)
+    stall_since = float(entry[3]) if len(entry) >= 4 else added_at
+    cooldown = min(300.0, 20.0 * (2 ** min(max(0, attempts - 1), 4)))
+    if (now - stall_since) >= 15.0 and (last_reann <= 0.0 or (now - last_reann) >= cooldown):
+        meta_times[gid] = (added_at, now, attempts + 1, stall_since)
         return True
     return False
 
@@ -1114,7 +1124,90 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-class Aria2RpcManager:
+class _RpcClientProxy:
+    """Thin wrapper over a shared httpx.Client that enforces per-call timeouts."""
+
+    __slots__ = ("_client", "_timeout")
+
+    def __init__(self, client: httpx.Client, timeout: float) -> None:
+        self._client = client
+        self._timeout = float(timeout)
+
+    def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.get(url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any) -> httpx.Response:
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.post(url, **kwargs)
+
+
+class _PooledHttpRpcMixin:
+    """Thread-safe shared httpx.Client pool with per-call timeouts and close-while-in-use protection."""
+
+    _lock: threading.RLock
+    _http_client: httpx.Client | None
+    _closed: bool
+    _rpc_in_flight: int
+    _deferred_close_clients: list[httpx.Client]
+
+    def _init_rpc_pool(self) -> None:
+        self._http_client = None
+        self._closed = False
+        self._rpc_in_flight = 0
+        self._deferred_close_clients = []
+
+    def _close_http_client_locked(self) -> None:
+        client = self._http_client
+        self._http_client = None
+        if client is None:
+            return
+        if self._rpc_in_flight <= 0:
+            try:
+                client.close()
+            except Exception:
+                pass
+        else:
+            self._deferred_close_clients.append(client)
+
+    @contextlib.contextmanager
+    def _rpc_client(self, timeout: float = 6.0) -> Any:
+        if not isinstance(httpx.Client, type):
+            with httpx.Client(timeout=timeout) as client:
+                yield client
+            return
+        with self._lock:
+            if self._closed:
+                use_ephemeral = True
+                client = None
+            else:
+                use_ephemeral = False
+                if self._http_client is None or self._http_client.is_closed:
+                    self._http_client = httpx.Client(timeout=6.0)
+                client = self._http_client
+                self._rpc_in_flight += 1
+        if use_ephemeral:
+            with httpx.Client(timeout=timeout) as ephemeral:
+                yield ephemeral
+            return
+        assert client is not None
+        try:
+            yield _RpcClientProxy(client, timeout)
+        finally:
+            to_close: list[httpx.Client] = []
+            with self._lock:
+                self._rpc_in_flight = max(0, self._rpc_in_flight - 1)
+                if self._rpc_in_flight == 0 and self._deferred_close_clients:
+                    to_close = list(self._deferred_close_clients)
+                    self._deferred_close_clients.clear()
+            for old_c in to_close:
+                try:
+                    old_c.close()
+                except Exception:
+                    pass
+
+
+class Aria2RpcManager(_PooledHttpRpcMixin):
     """Manages an isolated, loopback-only aria2c daemon for BitTorrent transfers."""
 
     engine_id = "aria2c"
@@ -1125,31 +1218,13 @@ class Aria2RpcManager:
         self._port = 0
         self._secret = secrets.token_hex(16)
         self._rpc_url = ""
-        self._http_client: httpx.Client | None = None
-        self._closed = False
+        self._init_rpc_pool()
         _register_daemon_atexit(self)
-
-    @contextlib.contextmanager
-    def _rpc_client(self, timeout: float = 6.0) -> Any:
-        if not isinstance(httpx.Client, type):
-            with httpx.Client(timeout=timeout) as client:
-                yield client
-            return
-        with self._lock:
-            if self._http_client is None or self._http_client.is_closed:
-                self._http_client = httpx.Client(timeout=timeout)
-            client = self._http_client
-        yield client
 
     def _cleanup_failed_start(self) -> None:
         proc = self._proc
         self._proc = None
-        if self._http_client is not None:
-            try:
-                self._http_client.close()
-            except Exception:
-                pass
-            self._http_client = None
+        self._close_http_client_locked()
         if proc is not None:
             if proc.poll() is None:
                 try:
@@ -1415,33 +1490,27 @@ class Aria2RpcManager:
         with self._lock:
             self._closed = True
             proc = self._proc
-            if proc is None:
-                return
-            if proc.poll() is None and self._rpc_url:
-                try:
-                    self._call("aria2.forceShutdown")
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
-            self._proc = None
-            if self._http_client is not None:
-                try:
-                    self._http_client.close()
-                except Exception:
-                    pass
-                self._http_client = None
+            if proc is not None:
+                if proc.poll() is None and self._rpc_url:
+                    try:
+                        self._call("aria2.forceShutdown")
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                self._proc = None
+            self._close_http_client_locked()
 
 
 class LibtorrentSessionManager:
@@ -1453,7 +1522,7 @@ class LibtorrentSessionManager:
         self._lock = threading.RLock()
         self._ses: Any = None
         self._handles: dict[str, Any] = {}
-        self._meta_times: dict[str, tuple[float, float]] = {}
+        self._meta_times: dict[str, tuple[Any, ...]] = {}
         self._max_peers = 55
         self._enable_dht = True
         self._seq_counter = 0
@@ -1802,7 +1871,7 @@ class LibtorrentSessionManager:
             self._ses = None
 
 
-class TransmissionRpcManager:
+class TransmissionRpcManager(_PooledHttpRpcMixin):
     """Manages an isolated, loopback-only transmission-daemon via HTTP JSON-RPC."""
 
     engine_id = "transmission"
@@ -1815,32 +1884,14 @@ class TransmissionRpcManager:
         self._session_id = ""
         self._tmp_dir: str = ""
         self._meta_times: dict[str, tuple[Any, ...]] = {}
-        self._http_client: httpx.Client | None = None
         self._enable_dht = True
-        self._closed = False
+        self._init_rpc_pool()
         _register_daemon_atexit(self)
-
-    @contextlib.contextmanager
-    def _rpc_client(self, timeout: float = 6.0) -> Any:
-        if not isinstance(httpx.Client, type):
-            with httpx.Client(timeout=timeout) as client:
-                yield client
-            return
-        with self._lock:
-            if self._http_client is None or self._http_client.is_closed:
-                self._http_client = httpx.Client(timeout=timeout)
-            client = self._http_client
-        yield client
 
     def _cleanup_failed_start(self) -> None:
         proc = self._proc
         self._proc = None
-        if self._http_client is not None:
-            try:
-                self._http_client.close()
-            except Exception:
-                pass
-            self._http_client = None
+        self._close_http_client_locked()
         if proc is not None:
             if proc.poll() is None:
                 try:
@@ -2153,12 +2204,7 @@ class TransmissionRpcManager:
                     except Exception:
                         pass
                 self._proc = None
-            if self._http_client is not None:
-                try:
-                    self._http_client.close()
-                except Exception:
-                    pass
-                self._http_client = None
+            self._close_http_client_locked()
             if self._tmp_dir:
                 dht_src = Path(self._tmp_dir) / "dht.dat"
                 if self._enable_dht and dht_src.exists():
@@ -2170,7 +2216,7 @@ class TransmissionRpcManager:
                 self._tmp_dir = ""
 
 
-class QBittorrentRpcManager:
+class QBittorrentRpcManager(_PooledHttpRpcMixin):
     """Manages an isolated, loopback-only qbittorrent-nox daemon (libtorrent-rasterbar)."""
 
     engine_id = "qbittorrent"
@@ -2182,31 +2228,13 @@ class QBittorrentRpcManager:
         self._base_url = ""
         self._tmp_dir = ""
         self._meta_times: dict[str, tuple[Any, ...]] = {}
-        self._http_client: httpx.Client | None = None
-        self._closed = False
+        self._init_rpc_pool()
         _register_daemon_atexit(self)
-
-    @contextlib.contextmanager
-    def _rpc_client(self, timeout: float = 6.0) -> Any:
-        if not isinstance(httpx.Client, type):
-            with httpx.Client(timeout=timeout) as client:
-                yield client
-            return
-        with self._lock:
-            if self._http_client is None or self._http_client.is_closed:
-                self._http_client = httpx.Client(timeout=timeout)
-            client = self._http_client
-        yield client
 
     def _cleanup_failed_start(self) -> None:
         proc = self._proc
         self._proc = None
-        if self._http_client is not None:
-            try:
-                self._http_client.close()
-            except Exception:
-                pass
-            self._http_client = None
+        self._close_http_client_locked()
         if proc is not None:
             if proc.poll() is None:
                 try:
@@ -2530,12 +2558,7 @@ class QBittorrentRpcManager:
                     except Exception:
                         pass
                 self._proc = None
-            if self._http_client is not None:
-                try:
-                    self._http_client.close()
-                except Exception:
-                    pass
-                self._http_client = None
+            self._close_http_client_locked()
             if self._tmp_dir:
                 shutil.rmtree(self._tmp_dir, ignore_errors=True)
                 self._tmp_dir = ""
@@ -2550,17 +2573,30 @@ class RtorrentSessionManager:
         self._lock = threading.RLock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._pty_master: int | None = None
+        self._pty_stop_ev: threading.Event | None = None
+        self._pty_thread: threading.Thread | None = None
         self._tmp_dir = ""
         self._sock_path = ""
         self._meta_times: dict[str, tuple[Any, ...]] = {}
         self._last_is_meta: dict[str, float] = {}
+        self._save_dirs: dict[str, str] = {}
         self._closed = False
         _register_daemon_atexit(self)
 
-    def _close_pty_master_locked(self) -> None:
+    def _stop_pty_drain_locked(self) -> None:
+        """Signal any active PTY drain thread to exit and close its master FD (single-owner FD lifetime)."""
+        stop_ev = self._pty_stop_ev
+        t = self._pty_thread
         fd = self._pty_master
+        self._pty_stop_ev = None
+        self._pty_thread = None
         self._pty_master = None
-        if fd is not None:
+        if stop_ev is not None:
+            stop_ev.set()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.0)
+        elif t is None and fd is not None:
+            # Drain thread was never started (e.g. Popen failed before spawn) — close FD directly
             try:
                 os.close(fd)
             except OSError:
@@ -2582,7 +2618,7 @@ class RtorrentSessionManager:
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
-        self._close_pty_master_locked()
+        self._stop_pty_drain_locked()
         if self._tmp_dir:
             shutil.rmtree(self._tmp_dir, ignore_errors=True)
             self._tmp_dir = ""
@@ -2691,7 +2727,7 @@ class RtorrentSessionManager:
                 )
                 rc_path.write_text(rc_text, encoding="utf-8")
 
-                self._close_pty_master_locked()
+                self._stop_pty_drain_locked()
 
                 master_fd, slave_fd = pty.openpty()
                 self._pty_master = master_fd
@@ -2704,16 +2740,27 @@ class RtorrentSessionManager:
                         start_new_session=True,
                     )
                 except Exception:
-                    self._close_pty_master_locked()
+                    self._stop_pty_drain_locked()
                     shutil.rmtree(self._tmp_dir, ignore_errors=True)
                     self._tmp_dir = ""
                     raise
                 finally:
                     os.close(slave_fd)
 
-                def _drain_pty(fd: int) -> None:
+                pty_stop_ev = threading.Event()
+                self._pty_stop_ev = pty_stop_ev
+
+                def _drain_pty(fd: int, stop_ev: threading.Event) -> None:
+                    poller = select.poll()
+                    poller.register(fd, select.POLLIN)
                     try:
-                        while True:
+                        while not stop_ev.is_set():
+                            try:
+                                events = poller.poll(200)
+                            except (OSError, ValueError):
+                                break
+                            if not events:
+                                continue
                             try:
                                 chunk = os.read(fd, 4096)
                                 if not chunk:
@@ -2721,19 +2768,19 @@ class RtorrentSessionManager:
                             except OSError:
                                 break
                     finally:
-                        with self._lock:
-                            if self._pty_master == fd:
-                                self._pty_master = None
-                                should_close = True
-                            else:
-                                should_close = False
-                        if should_close:
-                            try:
-                                os.close(fd)
-                            except OSError:
-                                pass
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
 
-                threading.Thread(target=_drain_pty, args=(master_fd,), name="aether-rt-pty", daemon=True).start()
+                pty_t = threading.Thread(
+                    target=_drain_pty,
+                    args=(master_fd, pty_stop_ev),
+                    name="aether-rt-pty",
+                    daemon=True,
+                )
+                self._pty_thread = pty_t
+                pty_t.start()
 
                 deadline = time.monotonic() + 6.0
                 ready = False
@@ -2763,6 +2810,7 @@ class RtorrentSessionManager:
         now = time.monotonic()
         with self._lock:
             self._meta_times[info_hash] = (now, 0.0)
+            self._save_dirs[info_hash] = str(save_dir)
         return info_hash
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
@@ -2773,6 +2821,7 @@ class RtorrentSessionManager:
         now = time.monotonic()
         with self._lock:
             self._meta_times[info_hash] = (now, 0.0)
+            self._save_dirs[info_hash] = str(save_dir)
         return info_hash
 
     def tell_status(self, gid: str) -> dict[str, Any]:
@@ -2877,7 +2926,7 @@ class RtorrentSessionManager:
         else:
             a_status = "active"
 
-        # Surface fatal disk/hash/storage errors while avoiding misclassifying paused torrents with transient notices
+        # Surface fatal disk/hash/storage errors while avoiding misclassifying paused/hashing torrents with transient notices
         msg_low = msg.lower()
         fatal_rt_tokens = (
             "no space",
@@ -2888,12 +2937,18 @@ class RtorrentSessionManager:
             "hash check",
             "storage error",
             "could not open",
+            "could not create",
             "failed to open",
             "bad file",
             "invalid argument",
             "no such file",
+            "file too large",
+            "quota exceeded",
+            "too many open files",
+            "cannot allocate",
+            "write failed",
         )
-        if msg and state == 0 and complete == 0 and any(tok in msg_low for tok in fatal_rt_tokens):
+        if msg and state == 0 and complete == 0 and hashing == 0 and any(tok in msg_low for tok in fatal_rt_tokens):
             return {"status": "error", "errorMessage": msg}
 
         with self._lock:
@@ -2933,7 +2988,11 @@ class RtorrentSessionManager:
         h = gid.upper()
         base_path_str = ""
         save_dir_str = ""
+        t_name_str = ""
         is_meta = 0
+        is_multi_file = 0
+        with self._lock:
+            recorded_save_dir = self._save_dirs.pop(h, "")
         if delete_files:
             try:
                 is_meta = int(self._scgi_call("d.is_meta", h) or 0)
@@ -2943,10 +3002,22 @@ class RtorrentSessionManager:
                 base_path_str = str(self._scgi_call("d.base_path", h) or "").strip()
             except Exception:
                 base_path_str = ""
-            try:
-                save_dir_str = str(self._scgi_call("d.directory", h) or "").strip()
-            except Exception:
-                save_dir_str = ""
+            if recorded_save_dir:
+                save_dir_str = recorded_save_dir
+            else:
+                try:
+                    save_dir_str = str(self._scgi_call("d.directory", h) or "").strip()
+                except Exception:
+                    save_dir_str = ""
+                try:
+                    is_multi_file = int(self._scgi_call("d.is_multi_file", h) or 0)
+                except Exception:
+                    is_multi_file = 0
+                if is_multi_file == 1:
+                    try:
+                        t_name_str = str(self._scgi_call("d.name", h) or "").strip()
+                    except Exception:
+                        t_name_str = ""
         with self._lock:
             self._meta_times.pop(h, None)
             self._last_is_meta.pop(h, None)
@@ -2963,6 +3034,22 @@ class RtorrentSessionManager:
             try:
                 root_res = Path(save_dir_str).resolve()
                 p_res = p.resolve()
+                # For resumed multi-file torrents where d.directory == d.base_path (<save_dir>/<name>),
+                # require d.name to be a safe single-component name matching p.name before promoting root_res.
+                clean_tname = t_name_str.split("/")[-1].split("\\")[-1].strip()
+                if (
+                    not recorded_save_dir
+                    and is_multi_file == 1
+                    and p_res == root_res
+                    and p.is_dir()
+                    and clean_tname
+                    and clean_tname not in (".", "..")
+                    and clean_tname == t_name_str
+                    and p.name == clean_tname
+                    and p_res != Path("/")
+                    and p_res != Path.home().resolve()
+                ):
+                    root_res = p_res.parent
                 # Never delete the parent save directory itself (e.g. during metadata resolution or empty base_path)
                 if p_res != root_res and p_res.is_relative_to(root_res):
                     if p.is_dir():
@@ -2995,6 +3082,7 @@ class RtorrentSessionManager:
             self._closed = True
             self._meta_times.clear()
             self._last_is_meta.clear()
+            self._save_dirs.clear()
             proc = self._proc
             if proc is not None:
                 if proc.poll() is None and self._sock_path and os.path.exists(self._sock_path):
@@ -3016,7 +3104,7 @@ class RtorrentSessionManager:
                     except Exception:
                         pass
                 self._proc = None
-            self._close_pty_master_locked()
+            self._stop_pty_drain_locked()
             if self._tmp_dir:
                 shutil.rmtree(self._tmp_dir, ignore_errors=True)
                 self._tmp_dir = ""

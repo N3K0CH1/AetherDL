@@ -651,6 +651,18 @@ def _fmt_size_and_est(f: dict[str, Any], duration: int) -> tuple[int, bool]:
     return 0, True
 
 
+def _infer_format_height(f: dict[str, Any]) -> int:
+    """Return video height from `height`, `resolution` (e.g. 1920x1080), or `format_note` (e.g. 1080p60)."""
+    h = int(f.get("height") or 0)
+    if h > 0:
+        return h
+    for hint_str in (str(f.get("resolution") or ""), str(f.get("format_note") or "")):
+        m_res = re.search(r"(?:\d+x(\d{3,4})\b|(?<!\d)(\d{3,4})p(?:\d{2,3})?\b)", hint_str, re.IGNORECASE)
+        if m_res:
+            return int(m_res.group(1) or m_res.group(2))
+    return 0
+
+
 def extract_media_catalog(info: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Normalize yt-dlp raw formats into deduplicated video and audio stream catalogs."""
     formats = info.get("formats") or []
@@ -659,8 +671,8 @@ def extract_media_catalog(info: dict[str, Any]) -> tuple[list[dict[str, Any]], l
 
     has_direct_video = any(
         "m3u8" not in str(f.get("protocol") or "").lower()
-        and f.get("vcodec") not in (None, "none", "images")
-        and f.get("height")
+        and f.get("vcodec") not in ("none", "images")
+        and _infer_format_height(f) > 0
         for f in formats
     )
 
@@ -675,7 +687,8 @@ def extract_media_catalog(info: dict[str, Any]) -> tuple[list[dict[str, Any]], l
         if ext == "mhtml" or vcodec_raw == "images":
             continue
         # Progressive combined formats on smaller extractors sometimes omit both vcodec and acodec (None)
-        if vcodec_raw is None and acodec_raw is None and (f.get("height") or ext in ("mp4", "mkv", "webm", "mov", "flv", "avi", "m4v", "ts")):
+        inferred_height = _infer_format_height(f)
+        if vcodec_raw is None and acodec_raw is None and inferred_height > 0:
             vcodec_raw = "avc1"
             acodec_raw = "mp4a"
         if vcodec_raw in (None, "none") and acodec_raw in (None, "none"):
@@ -683,8 +696,8 @@ def extract_media_catalog(info: dict[str, Any]) -> tuple[list[dict[str, Any]], l
 
         fid = str(f.get("format_id") or "")
         if not fid:
-            if vcodec_raw not in (None, "none") and f.get("height"):
-                fid = f"v{int(f['height'])}"
+            if vcodec_raw not in (None, "none") and inferred_height > 0:
+                fid = f"v{inferred_height}"
             elif acodec_raw not in (None, "none"):
                 fid = "audio"
             else:
@@ -697,8 +710,8 @@ def extract_media_catalog(info: dict[str, Any]) -> tuple[list[dict[str, Any]], l
             continue
         score_untested = 0 if (not is_live and "untested" in note.lower() and is_hls) else 1
 
-        if vcodec_raw not in (None, "none") and f.get("height"):
-            height = int(f["height"])
+        if vcodec_raw not in (None, "none") and inferred_height > 0:
+            height = inferred_height
             fps = int(round(float(f.get("fps") or 30)))
             vcodec_id, vcodec_label = _normalize_vcodec(str(vcodec_raw))
             tbr_kbps = int(round(float(f.get("vbr") or f.get("tbr") or 0)))
@@ -1323,11 +1336,13 @@ def _scrape_download_links(url: str, cookies: Any = None) -> list[GrabbedItem]:
                         tot += len(part)
                         if tot >= 4 * 1024 * 1024:
                             break
-                html_text = (
-                    b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
-                    if chunks
-                    else (resp.text if isinstance(getattr(resp, "text", ""), str) else "")
-                )
+                if chunks:
+                    html_text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+                elif not isinstance(resp, httpx.Response):
+                    raw_t = getattr(resp, "text", "")
+                    html_text = raw_t if isinstance(raw_t, str) else ""
+                else:
+                    html_text = ""
                 if detect_captcha_or_challenge(html_text, resp.status_code):
                     return []
                 base_url = str(resp.url)

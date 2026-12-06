@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, quote_plus, urlparse
 
 import httpx
 
@@ -67,7 +67,14 @@ def is_debrid_only_host(url: str) -> bool:
 def _redact_secret(text: str, secret: str) -> str:
     if not secret or not text:
         return text
-    return text.replace(secret, "[REDACTED]")
+    out = text.replace(secret, "[REDACTED]")
+    q1 = quote(secret, safe="")
+    if q1 and q1 != secret:
+        out = out.replace(q1, "[REDACTED]")
+    q2 = quote_plus(secret)
+    if q2 and q2 not in (secret, q1):
+        out = out.replace(q2, "[REDACTED]")
+    return out
 
 
 def _safe_json(resp: httpx.Response) -> dict[str, Any]:

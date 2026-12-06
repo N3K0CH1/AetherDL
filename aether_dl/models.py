@@ -233,8 +233,10 @@ class GrabbedItem:
 
     def to_dict(self, *, for_ui: bool = False) -> dict[str, Any]:
         d = asdict(self)
-        if for_ui and str(d.get("resolved_url") or "").startswith("torrent-b64://"):
-            d["resolved_url"] = ""
+        if for_ui:
+            if str(d.get("resolved_url") or "").startswith("torrent-b64://"):
+                d["resolved_url"] = ""
+            d["extra_headers"] = {}
         return d
 
     @classmethod

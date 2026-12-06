@@ -398,7 +398,8 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
                 old.unlink(missing_ok=True)
     except OSError:
         pass
-    copy_path = runs_dir / f"ck-{source or 'cap'}-{uuid.uuid4().hex[:10]}.txt"
+    run_prefix = "ck-cap" if has_cap else "ck-src"
+    copy_path = runs_dir / f"{run_prefix}-{source or 'none'}-{uuid.uuid4().hex[:10]}.txt"
     try:
         lines: list[str] = ["# Netscape HTTP Cookie File"]
         if has_primary and res.path:
@@ -498,7 +499,7 @@ def clear_capture_cookies() -> None:
         runs_dir = _cache_dir() / "runs"
         if runs_dir.is_dir():
             try:
-                for p in runs_dir.glob("ck-*.txt"):
+                for p in runs_dir.glob("ck-cap-*.txt"):
                     p.unlink(missing_ok=True)
             except OSError:
                 pass

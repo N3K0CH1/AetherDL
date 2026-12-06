@@ -289,6 +289,10 @@ def probe_http(
                                 merged["etag"] = range_info["etag"]
                             if range_info["last_modified"] and not merged["last_modified"]:
                                 merged["last_modified"] = range_info["last_modified"]
+                            if range_info.get("has_content_disposition"):
+                                merged["has_content_disposition"] = True
+                                if range_info["filename"]:
+                                    merged["filename"] = range_info["filename"]
                             if range_info["is_attachment"]:
                                 merged["is_attachment"] = True
                                 if range_info["filename"]:

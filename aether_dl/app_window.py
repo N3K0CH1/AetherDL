@@ -58,7 +58,9 @@ class AetherWindow(Gtk.ApplicationWindow):
         self._is_maximized = False
         self._is_fullscreen = False
         self._is_tiled = False
+        self._view_lock = threading.Lock()
         self._pending_view: str = ""
+        self._ui_initialized: bool = False
         self._last_clip_hash = ""
         self._clip_seeded = False
         self._clip_cancellable: Gio.Cancellable | None = None
@@ -143,7 +145,9 @@ class AetherWindow(Gtk.ApplicationWindow):
             window.aether-frameless.maximized,
             window.aether-frameless.fullscreen,
             window.aether-frameless.tiled,
-            window.aether-frameless.maximized > contents {
+            window.aether-frameless.maximized > contents,
+            window.aether-frameless.fullscreen > contents,
+            window.aether-frameless.tiled > contents {
                 border-radius: 0px;
             }
             """
@@ -245,6 +249,11 @@ class AetherWindow(Gtk.ApplicationWindow):
                 | Gdk.ToplevelState.LEFT_TILED
             )
             is_tiled = bool(st & tiled_mask)
+        changed = (
+            is_max != self._is_maximized
+            or is_fs != self._is_fullscreen
+            or is_tiled != self._is_tiled
+        )
         self._is_maximized = is_max
         self._is_fullscreen = is_fs
         self._is_tiled = is_tiled
@@ -253,10 +262,11 @@ class AetherWindow(Gtk.ApplicationWindow):
                 self.add_css_class(cls_name)
             else:
                 self.remove_css_class(cls_name)
-        self.bridge.emit_event(
-            "window_state_changed",
-            {"maximized": is_max, "fullscreen": is_fs, "tiled": is_tiled},
-        )
+        if changed:
+            self.bridge.emit_event(
+                "window_state_changed",
+                {"maximized": is_max, "fullscreen": is_fs, "tiled": is_tiled},
+            )
 
     def set_drag_region(self, x1: float, x2: float, y1: float, y2: float) -> bool:
         self._drag_rect = (float(x1), float(x2), float(y1), float(y2))
@@ -326,6 +336,11 @@ class AetherWindow(Gtk.ApplicationWindow):
 
     def _on_active_changed(self, *_args: object) -> None:
         if self.is_active() and self.bridge.settings.clipboard_monitor and self._clipboard:
+            try:
+                if hasattr(self._clipboard, "is_local") and self._clipboard.is_local():
+                    return
+            except Exception:
+                pass
             self._check_clipboard(self._clipboard)
 
     def _clipboard_has_text(self, clipboard: Gdk.Clipboard) -> bool:
@@ -608,7 +623,6 @@ class AetherApplication(Gtk.Application):
                     resolved_items.append(("text", arg))
 
             def _process_cli_args() -> None:
-                window._pending_view = "grabber"
                 collected: list[str] = []
                 got_torrent = False
                 for kind, val in resolved_items:
@@ -627,8 +641,27 @@ class AetherApplication(Gtk.Application):
                         except OSError:
                             pass
                     collected.append(val)
+                joined = "\n".join(collected)
+                got_links = False
+                if joined.strip():
+                    got_links = window.bridge.grab_links_from_text(joined, source="cli") > 0
+                if got_torrent or got_links:
+                    emit_nav = False
+                    vlock = getattr(window, "_view_lock", None)
+                    if vlock is not None:
+                        with vlock:
+                            if not getattr(window, "_ui_initialized", False):
+                                window._pending_view = "grabber"
+                            else:
+                                emit_nav = True
+                    else:
+                        if not getattr(window, "_ui_initialized", False):
+                            window._pending_view = "grabber"
+                        else:
+                            emit_nav = True
+                    if emit_nav:
+                        window.bridge.emit_event("navigate_view", {"view": "grabber"})
                 if got_torrent:
-                    window.bridge.emit_event("navigate_view", {"view": "grabber"})
                     window.bridge.emit_event(
                         "toast",
                         {
@@ -637,9 +670,6 @@ class AetherApplication(Gtk.Application):
                             "message": "Staged .torrent file in LinkGrabber.",
                         },
                     )
-                joined = "\n".join(collected)
-                if joined.strip():
-                    window.bridge.grab_links_from_text(joined, source="cli")
 
             threading.Thread(target=_process_cli_args, name="aether-cli-args", daemon=True).start()
         return 0

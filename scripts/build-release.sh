@@ -281,12 +281,21 @@ if os.path.isdir(bin_dir):
             continue
         try:
             data = open(p, "rb").read()
-            if data.startswith(b"#!") and old_root in data:
-                first_nl = data.find(b"\n")
-                head = data[:first_nl] if first_nl != -1 else data
-                rest = data[first_nl:] if first_nl != -1 else b""
-                if old_root in head:
-                    open(p, "wb").write(head.replace(old_root, new_root) + rest)
+            if not data.startswith(b"#!") or old_root not in data:
+                continue
+            lines = data.splitlines(keepends=True)
+            changed = False
+            if lines and old_root in lines[0]:
+                lines[0] = lines[0].replace(old_root, new_root)
+                changed = True
+            # Handle pip/distlib two-line POSIX sh wrappers used when paths have spaces or exceed 127 bytes:
+            #   #!/bin/sh
+            #   '''exec' '/path/with spaces/.venv/bin/python' "$0" "$@"
+            if len(lines) >= 2 and lines[0].startswith(b"#!/bin/sh") and b"exec" in lines[1] and old_root in lines[1]:
+                lines[1] = lines[1].replace(old_root, new_root)
+                changed = True
+            if changed:
+                open(p, "wb").write(b"".join(lines))
         except OSError:
             pass
 REWRITE_SHEBANGS

@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.4.0", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.4.1", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -936,6 +936,55 @@
   let settingsLastGroup = null;
   let settingsResizeObs = null;
   let settingsLayoutRaf = 0;
+  let settingsLayoutLockUntil = 0;
+  let settingsLastHeightsSig = "";
+  const pendingGrabNamePromises = new Map();
+
+  function _isMultipartPendingSibling(d) {
+    if (!d || !d.filename) return false;
+    const m = d.filename.match(/^(.+?)(?:\.part\d+\.rar|\.(?:7z|zip|rar)\.\d{3}|\.r\d{2})$/i);
+    const base = m ? m[1].toLowerCase() : (d.filename.toLowerCase().endsWith(".rar") ? d.filename.slice(0, -4).toLowerCase() : "");
+    if (!base) return false;
+    return (state.downloads || []).some((other) => {
+      if (!other || other.id === d.id || other.save_dir !== d.save_dir || !other.filename) return false;
+      if (other.status === "completed") return false;
+      const low = other.filename.toLowerCase();
+      return low.startsWith(base + ".part") || low.startsWith(base + ".r") || low.startsWith(base + ".");
+    });
+  }
+
+  function needsArchivePassword(d) {
+    if (!d || !d.password_protected) return false;
+    if (d.status === "completed" && !d.error && d.auto_extract && !_isMultipartPendingSibling(d)) return false;
+    return true;
+  }
+
+  function isTargetInsideSelection(e) {
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed || !String(sel || "").trim()) return false;
+    const target = e && e.target;
+    if (!target || !sel.containsNode || !sel.containsNode(target, true)) return false;
+    try {
+      if (sel.rangeCount > 0 && typeof sel.getRangeAt === "function") {
+        const range = sel.getRangeAt(0);
+        if (range && typeof range.getClientRects === "function") {
+          const rects = range.getClientRects();
+          if (rects && rects.length > 0 && typeof e.clientX === "number" && typeof e.clientY === "number") {
+            for (let i = 0; i < rects.length; i++) {
+              const r = rects[i];
+              if (e.clientX >= r.left - 2 && e.clientX <= r.right + 2 && e.clientY >= r.top - 2 && e.clientY <= r.bottom + 2) {
+                return true;
+              }
+            }
+            return false;
+          }
+        }
+      }
+    } catch (_) {
+      return true;
+    }
+    return true;
+  }
 
   function ensureSettingsMasonryCols() {
     const grid = $("#view-settings .settings-grid");
@@ -957,9 +1006,15 @@
       if (typeof ResizeObserver !== "undefined" && !settingsResizeObs) {
         settingsResizeObs = new ResizeObserver(() => {
           if (state.activeView !== "settings") return;
+          if (Date.now() < settingsLayoutLockUntil) return;
           if (settingsLayoutRaf) return;
           settingsLayoutRaf = window.requestAnimationFrame(() => {
             settingsLayoutRaf = 0;
+            const sig = (settingsCardsOrder || [])
+              .filter((c) => !c.classList.contains("hidden-group"))
+              .map((c) => Math.round((c.offsetHeight || 0) / 12))
+              .join(",");
+            if (sig === settingsLastHeightsSig) return;
             layoutSettingsMasonry(true);
           });
         });
@@ -980,12 +1035,34 @@
       }
     }
     if (same) return;
+    const prevActive = document.activeElement;
+    const activeMoved = !!(prevActive && desiredCards.some((c) => c === prevActive || (c.contains && c.contains(prevActive))));
+    let selStart = null;
+    let selEnd = null;
+    if (activeMoved && (prevActive.tagName === "INPUT" || prevActive.tagName === "TEXTAREA")) {
+      try {
+        selStart = prevActive.selectionStart;
+        selEnd = prevActive.selectionEnd;
+      } catch (_) {}
+    }
     desiredCards.forEach((card, idx) => {
       const curAt = col.children[idx];
       if (curAt !== card) {
         col.insertBefore(card, curAt || null);
       }
     });
+    if (activeMoved && prevActive && document.activeElement !== prevActive && typeof prevActive.focus === "function") {
+      try {
+        prevActive.focus({ preventScroll: true });
+      } catch (_) {
+        prevActive.focus();
+      }
+      if (selStart !== null && selEnd !== null && typeof prevActive.setSelectionRange === "function") {
+        try {
+          prevActive.setSelectionRange(selStart, selEnd);
+        } catch (_) {}
+      }
+    }
   }
 
   function layoutSettingsMasonry(force = false) {
@@ -1009,6 +1086,8 @@
     }
     settingsLastTwoCol = useTwoCols;
     settingsLastGroup = group;
+    settingsLayoutLockUntil = Date.now() + 140;
+    settingsLastHeightsSig = visibleCards.map((c) => Math.round((c.offsetHeight || 0) / 12)).join(",");
 
     grid.classList.toggle("single-group", !useTwoCols);
     if (!useTwoCols) {
@@ -1438,7 +1517,7 @@
             <div class="dl-title-row">
               <span class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</span>
               <span data-role="live-chip-wrap">${d.is_live ? `<span class="chip status-live">● LIVE</span>` : ""}</span>
-              <span data-role="lock-chip-wrap">${d.password_protected ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">🔒 Password</button>` : ""}</span>
+              <span data-role="lock-chip-wrap">${needsArchivePassword(d) ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">🔒 Password</button>` : ""}</span>
               <span class="chip status-${esc(d.status)}" data-role="status-chip">${esc(statusLabel)}</span>
               <span data-role="quota-chip-wrap">${quotaChipHtml}</span>
             </div>
@@ -1493,10 +1572,11 @@
 
     const lockWrap = card.querySelector('[data-role="lock-chip-wrap"]');
     if (lockWrap) {
-      const nextLock = d.password_protected ? "1" : "0";
+      const showLock = needsArchivePassword(d);
+      const nextLock = showLock ? "1" : "0";
       if (lockWrap.dataset.prevLock !== nextLock) {
         lockWrap.dataset.prevLock = nextLock;
-        lockWrap.innerHTML = d.password_protected
+        lockWrap.innerHTML = showLock
           ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">🔒 Password</button>`
           : "";
       }
@@ -1929,7 +2009,7 @@
     });
 
     const sig = `${allCompleted.length}|${state.filterCategory}|${q}|${histSort}|${state.inspectedId || ""}|` +
-      completed.map((d) => `${d.id}:${d.filename}:${d.total_bytes}:${d.completed_at}:${d.save_dir}:${d.password_protected ? 1 : 0}:${d.error || ""}`).join(",");
+      completed.map((d) => `${d.id}:${d.filename}:${d.total_bytes}:${d.completed_at}:${d.save_dir}:${needsArchivePassword(d) ? 1 : 0}:${d.error || ""}`).join(",");
     if (sig === state.renderedHistorySig) return;
     state.renderedHistorySig = sig;
 
@@ -1953,7 +2033,7 @@
         <div class="grab-fields">
           <div class="dl-title-row">
             <span class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</span>
-            ${d.password_protected ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password and extract">🔒 Password</button>` : ""}
+            ${needsArchivePassword(d) ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password and extract">🔒 Password</button>` : ""}
           </div>
           <div class="dl-meta-row">
             <span class="dl-meta-mono">${esc(formatBytes(d.total_bytes))}</span>
@@ -2078,7 +2158,7 @@
       }
       const lockBlockEl = $("#insp-lock-block");
       if (lockBlockEl) {
-        lockBlockEl.classList.toggle("hidden", !item.password_protected);
+        lockBlockEl.classList.toggle("hidden", !needsArchivePassword(item));
       }
       if (mediaBlock && mediaVal) {
         mediaBlock.classList.toggle("hidden", !mediaProfileStr);
@@ -2157,7 +2237,7 @@
            <div class="insp-value" id="insp-error-val" style="color:var(--accent-rose)">${esc(item.error || "")}</div>
          </div>`;
 
-    const lockBlock = `<div class="insp-block${item.password_protected ? "" : " hidden"}" id="insp-lock-block">
+    const lockBlock = `<div class="insp-block${needsArchivePassword(item) ? "" : " hidden"}" id="insp-lock-block">
            <div class="insp-label">Archive Encryption</div>
            <div class="insp-value" style="color:var(--accent-amber)">🔒 Password-protected archive</div>
            <div style="margin-top:6px">
@@ -2843,7 +2923,7 @@
               <div class="updater-actions">${statusRight}</div>
             </div>`;
         }).join("")
-      : `<div class="updater-row"><span style="color:var(--text-muted)">Fetching installed &amp; latest PyPI versions…</span></div>`;
+      : `<div class="updater-row"><span style="color:var(--text-muted)">${state.updaterChecking ? "Fetching installed &amp; latest PyPI versions…" : "No package status loaded yet. Click Check Again to retry."}</span></div>`;
 
     const prevModalScroll = state.updaterModalOpen ? ($("#modal-content").scrollTop || 0) : 0;
     openModal("Package & Engine Updater", `${toolbarHtml}${bannerHtml}${rowsHtml}`);
@@ -2865,10 +2945,12 @@
     callBackend("check_updates")
       .then((res) => {
         state.updaterChecking = false;
-        state.updaterData = res;
-        (res.packages || []).forEach((p) => {
-          if (p.current_version) state.installedPackages[p.name] = p.current_version;
-        });
+        if (res && Array.isArray(res.packages)) {
+          state.updaterData = res;
+          res.packages.forEach((p) => {
+            if (p.current_version) state.installedPackages[p.name] = p.current_version;
+          });
+        }
         syncSettingsForm();
         if (state.updaterModalOpen) renderUpdaterModal();
       })
@@ -2887,11 +2969,15 @@
     callBackend("update_packages", { names })
       .then((res) => {
         names.forEach((n) => state.updatingNames.delete(n));
-        state.updaterData = res;
-        if (res.ok) state.updaterRestartBanner = true;
-        (res.packages || []).forEach((p) => {
-          if (p.current_version) state.installedPackages[p.name] = p.current_version;
-        });
+        if (res && Array.isArray(res.packages)) {
+          state.updaterData = res;
+          res.packages.forEach((p) => {
+            if (p.current_version) state.installedPackages[p.name] = p.current_version;
+          });
+        }
+        if (res && res.ok && res.restart_recommended) {
+          state.updaterRestartBanner = true;
+        }
         syncSettingsForm();
         if (state.updaterModalOpen) renderUpdaterModal();
       })
@@ -2940,7 +3026,9 @@
       Object.assign(state.settings, cleanPayload);
       applyVisualSettings();
     } else if (name === "updates_checked") {
-      state.updaterData = payload;
+      if (payload && Array.isArray(payload.packages)) {
+        state.updaterData = payload;
+      }
     } else if (name === "window_state_changed") {
       applyWindowState(payload || {});
     } else if (name === "navigate_view" && payload && payload.view) {
@@ -2952,20 +3040,22 @@
       const hasPwds = !!payload.has_passwords;
       const isCont = !!payload.is_continuation;
       if (!isCont) {
-        const msg = hasPwds
-          ? `${fname} is encrypted — will try your saved Archive Passwords on extract.`
-          : `${fname} is encrypted and no Archive Passwords are saved yet.`;
-        showToast("Password-Protected Archive", msg, "warning", {
-          key: `pw:${did}`,
-          persistent: true,
-          dismissOnClick: true,
-          onClick: () => openArchivePasswordModal(did, payload),
-          hint: "Click to enter password →",
-        });
         const modalHidden = $("#modal-backdrop") && $("#modal-backdrop").classList.contains("hidden");
-        if (!hasPwds && modalHidden && !state.dismissedPasswordPackages.has(pkgKey)) {
+        const shouldAutoOpen = !hasPwds && modalHidden && !state.dismissedPasswordPackages.has(pkgKey);
+        if (shouldAutoOpen) {
           state.dismissedPasswordPackages.add(pkgKey);
           openArchivePasswordModal(did, payload);
+        } else {
+          const msg = hasPwds
+            ? `${fname} is encrypted — will try your saved Archive Passwords on extract.`
+            : `${fname} is encrypted and no Archive Passwords are saved yet.`;
+          showToast("Password-Protected Archive", msg, "warning", {
+            key: `pw:${did}`,
+            persistent: true,
+            dismissOnClick: true,
+            onClick: () => openArchivePasswordModal(did, payload),
+            hint: "Click to enter password →",
+          });
         }
       }
     } else if (name === "toast") {
@@ -3098,14 +3188,17 @@
         const focusedName = document.activeElement && document.activeElement.hasAttribute("data-grab-name")
           ? document.activeElement
           : null;
-        const flushPromise = focusedName
-          ? callBackend("grabber_update_item", { id: focusedName.dataset.grabName, filename: focusedName.value }).catch(() => {})
-          : Promise.resolve();
+        const flushJobs = Array.from(pendingGrabNamePromises.values());
+        if (focusedName) {
+          flushJobs.push(
+            callBackend("grabber_update_item", { id: focusedName.dataset.grabName, filename: focusedName.value }).catch(() => {})
+          );
+        }
         const isFiltered = !!state.searchGrabber.trim();
         const startPayload = isFiltered
           ? { ids: getVisibleGrabbedItems().filter((g) => g.status !== "error" && g.selected).map((g) => g.id) }
           : {};
-        flushPromise.then(() =>
+        Promise.all(flushJobs).then(() =>
           callBackend("grabber_start_selected", startPayload)
             .then((r) => {
               if (r && r.started > 0) switchView("downloads");
@@ -3417,6 +3510,7 @@
           }
         } else if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
           const prevTrig = activeSelectTrigger;
           closeSelectPortal();
           if (prevTrig) prevTrig.focus();
@@ -3459,7 +3553,9 @@
         const shouldSelect = e.currentTarget.dataset.mode !== "deselect";
         if (state.searchGrabber.trim()) {
           const visIds = getVisibleGrabbedItems().filter((g) => g.status !== "error").map((g) => g.id);
-          Promise.all(visIds.map((id) => callBackend("grabber_update_item", { id, selected: shouldSelect }))).catch(() => {});
+          if (visIds.length) {
+            callBackend("grabber_set_selected_batch", { ids: visIds, selected: shouldSelect }).catch(() => {});
+          }
         } else {
           callBackend("grabber_toggle_all", { selected: shouldSelect });
         }
@@ -3575,8 +3671,7 @@
         targetEl &&
         ((targetEl.tagName === "TEXTAREA") ||
           (targetEl.tagName === "INPUT" && !["checkbox", "radio", "range", "button", "submit", "color"].includes((targetEl.type || "").toLowerCase())));
-      const hasSelection = !!(window.getSelection && String(window.getSelection() || "").trim());
-      if (isTextInput || hasSelection) {
+      if (isTextInput || isTargetInsideSelection(e)) {
         closeContextMenu();
         return;
       }
@@ -3864,7 +3959,12 @@
         const gid = nameIn.dataset.grabName;
         const gItem = state.grabbed.find((x) => x.id === gid);
         if (gItem) gItem.filename = nameIn.value;
-        callBackend("grabber_update_item", { id: gid, filename: nameIn.value });
+        const p = callBackend("grabber_update_item", { id: gid, filename: nameIn.value })
+          .catch(() => {})
+          .finally(() => {
+            if (pendingGrabNamePromises.get(gid) === p) pendingGrabNamePromises.delete(gid);
+          });
+        pendingGrabNamePromises.set(gid, p);
       }
     });
     grabList.addEventListener("click", (e) => {
@@ -3877,6 +3977,7 @@
         else if (act === "clear-search") {
           state.searchGrabber = "";
           if ($("#search-grabber")) $("#search-grabber").value = "";
+          updateBadges();
           renderGrabber(true);
         }
         return;
@@ -3889,11 +3990,24 @@
           .filter((x) => (x.package_name || "Grabbed Links") === pkgName && x.status !== "error")
           .map((x) => x.id);
         if (pkgIds.length) {
-          callBackend("grabber_start_selected", { ids: pkgIds })
-            .then((r) => {
-              if (r && r.started > 0) switchView("downloads");
-            })
-            .catch((err) => showToast("Start Package Failed", err.message, "error"));
+          const pkgIdSet = new Set(pkgIds);
+          const flushJobs = [];
+          pendingGrabNamePromises.forEach((p, gid) => {
+            if (pkgIdSet.has(gid)) flushJobs.push(p);
+          });
+          const focusedName = document.activeElement && document.activeElement.hasAttribute("data-grab-name")
+            ? document.activeElement
+            : null;
+          if (focusedName && pkgIdSet.has(focusedName.dataset.grabName)) {
+            flushJobs.push(callBackend("grabber_update_item", { id: focusedName.dataset.grabName, filename: focusedName.value }).catch(() => {}));
+          }
+          Promise.all(flushJobs).then(() =>
+            callBackend("grabber_start_selected", { ids: pkgIds })
+              .then((r) => {
+                if (r && r.started > 0) switchView("downloads");
+              })
+              .catch((err) => showToast("Start Package Failed", err.message, "error"))
+          );
         }
         return;
       }
@@ -3962,13 +4076,17 @@
       const startOne = e.target.closest("[data-grab-start-one]");
       if (startOne) {
         const gid = startOne.dataset.grabStartOne;
+        const flushJobs = [];
+        if (pendingGrabNamePromises.has(gid)) {
+          flushJobs.push(pendingGrabNamePromises.get(gid));
+        }
         const focusedName = document.activeElement && document.activeElement.hasAttribute("data-grab-name")
           ? document.activeElement
           : null;
-        const flushP = focusedName && focusedName.dataset.grabName === gid
-          ? callBackend("grabber_update_item", { id: gid, filename: focusedName.value }).catch(() => {})
-          : Promise.resolve();
-        flushP.then(() =>
+        if (focusedName && focusedName.dataset.grabName === gid) {
+          flushJobs.push(callBackend("grabber_update_item", { id: gid, filename: focusedName.value }).catch(() => {}));
+        }
+        Promise.all(flushJobs).then(() =>
           callBackend("grabber_start_selected", { ids: [gid] })
             .then((r) => {
               if (r && r.started > 0) switchView("downloads");
@@ -4008,7 +4126,7 @@
       const pwArea = $("#set-archive-pw-input");
       pwArea.addEventListener("input", () => {
         pwArea.style.height = "auto";
-        pwArea.style.height = `${Math.min(120, Math.max(34, pwArea.scrollHeight))}px`;
+        pwArea.style.height = `${Math.min(96, Math.max(36, pwArea.scrollHeight))}px`;
       });
       pwArea.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
@@ -4600,4 +4718,22 @@
         showToast("Initialization Error", err.message, "error");
       });
   });
+
+  if (typeof window !== "undefined" && typeof window.__AETHER_TEST_HOOK__ === "function") {
+    window.__AETHER_TEST_HOOK__({
+      state,
+      needsArchivePassword,
+      isTargetInsideSelection,
+      handleBackendEvent,
+      renderUpdaterModal,
+      runUpdatePackages,
+      layoutSettingsMasonry,
+      _placeColumnCardsPreservingFocus,
+      renderHistory,
+      buildDownloadCardHtml,
+      patchDownloadCard,
+      updateBadges,
+      closeSelectPortal,
+    });
+  }
 })();

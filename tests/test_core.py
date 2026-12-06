@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.4.0")
+        self.assertEqual(APP_VERSION, "1.4.1")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.4.0")
+                self.assertEqual(init_data["app"]["version"], "1.4.1")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -5468,13 +5468,17 @@ class AetherCoreTests(unittest.TestCase):
         a2._cleanup_failed_start()
         self.assertFalse(a2._closed)
 
-        # Exponential stall reannounce backoff (compatible with 2-tuple & 3-tuple entries)
+        # Exponential stall reannounce backoff (15s initial -> 20s -> 40s -> 80s... and peer-recovery reset)
         mtimes: dict[str, tuple[Any, ...]] = {"g1": (0.0, 0.0)}
         with patch("aether_dl.torrent_engine.time.monotonic", return_value=20.0):
             self.assertTrue(te_mod._should_trigger_stall_reannounce(mtimes, "g1", 0, 0))
-        with patch("aether_dl.torrent_engine.time.monotonic", return_value=45.0):
-            self.assertFalse(te_mod._should_trigger_stall_reannounce(mtimes, "g1", 0, 0))  # needs 40s after 1st retry
-        with patch("aether_dl.torrent_engine.time.monotonic", return_value=61.0):
+        with patch("aether_dl.torrent_engine.time.monotonic", return_value=35.0):
+            self.assertFalse(te_mod._should_trigger_stall_reannounce(mtimes, "g1", 0, 0))  # needs 20s after 1st retry
+        with patch("aether_dl.torrent_engine.time.monotonic", return_value=41.0):
+            self.assertTrue(te_mod._should_trigger_stall_reannounce(mtimes, "g1", 0, 0))
+        with patch("aether_dl.torrent_engine.time.monotonic", return_value=70.0):
+            self.assertFalse(te_mod._should_trigger_stall_reannounce(mtimes, "g1", 0, 0))  # needs 40s after 2nd retry
+        with patch("aether_dl.torrent_engine.time.monotonic", return_value=82.0):
             self.assertTrue(te_mod._should_trigger_stall_reannounce(mtimes, "g1", 0, 0))
 
         # Private tracker alphanumeric passkey detection

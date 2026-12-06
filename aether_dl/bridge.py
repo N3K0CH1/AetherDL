@@ -342,6 +342,20 @@ class Bridge:
             with self._grab_lock:
                 grabbed = [g.to_dict(for_ui=True) for g in self._grabbed]
                 analyzing = self._analyzing_count
+            vlock = getattr(self.window, "_view_lock", None)
+            if vlock is not None:
+                with vlock:
+                    pending_view = str(getattr(self.window, "_pending_view", "") or "")
+                    if hasattr(self.window, "_ui_initialized"):
+                        self.window._ui_initialized = True
+                    if pending_view and hasattr(self.window, "_pending_view"):
+                        self.window._pending_view = ""
+            else:
+                pending_view = str(getattr(self.window, "_pending_view", "") or "")
+                if hasattr(self.window, "_ui_initialized"):
+                    self.window._ui_initialized = True
+                if pending_view and hasattr(self.window, "_pending_view"):
+                    self.window._pending_view = ""
             return {
                 "app": {
                     "name": APP_NAME,
@@ -359,7 +373,7 @@ class Bridge:
                 "maximized": bool(getattr(self.window, "_is_maximized", False)),
                 "fullscreen": bool(getattr(self.window, "_is_fullscreen", False)),
                 "tiled": bool(getattr(self.window, "_is_tiled", False)),
-                "initial_view": str(getattr(self.window, "_pending_view", "") or ""),
+                "initial_view": pending_view,
                 **self._get_disk_usage(),
                 **snap,
             }
@@ -431,6 +445,18 @@ class Bridge:
         if action == "grabber_update_item":
             item_id = str(payload.get("id") or "")
             self._update_grabbed_item(item_id, payload)
+            return {"ok": True}
+
+        if action == "grabber_set_selected_batch":
+            raw_ids = payload.get("ids")
+            selected = bool(payload.get("selected", True))
+            id_set = {str(x) for x in raw_ids} if isinstance(raw_ids, list) else set()
+            if id_set:
+                with self._grab_lock:
+                    for g in self._grabbed:
+                        if g.id in id_set and g.status != "error":
+                            g.selected = selected
+                self._emit_grabber()
             return {"ok": True}
 
         if action == "grabber_remove":
@@ -538,7 +564,7 @@ class Bridge:
                         d
                         for d in all_items
                         if d.engine == "torrent"
-                        and d.status in ("downloading", "seeding", "queued", "paused")
+                        and d.status in ("downloading", "seeding", "queued", "paused", "extracting")
                         and (
                             (src_ih and self.downloader._torrent_infohash_for_item(d) == src_ih)
                             or d.url == src["url"]
@@ -770,15 +796,22 @@ class Bridge:
                 single = payload.get("name")
                 names = [single] if single else []
             res = update_packages([str(n) for n in names])
-            self.emit_event("updates_checked", res)
+            if isinstance(res.get("packages"), list):
+                self.emit_event("updates_checked", res)
             if res.get("ok"):
                 updated_list = ", ".join(res.get("updated_names") or [])
+                restart_needed = bool(res.get("restart_recommended", True))
+                toast_msg = (
+                    f"Updated {updated_list}. Restart AetherDL to load new versions."
+                    if restart_needed
+                    else f"{updated_list} is already up to date (no restart needed)."
+                )
                 self.emit_event(
                     "toast",
                     {
                         "type": "success",
-                        "title": "Packages Updated",
-                        "message": f"Updated {updated_list}. Restart AetherDL to load new versions.",
+                        "title": "Packages Updated" if restart_needed else "Packages Up to Date",
+                        "message": toast_msg,
                     },
                 )
             else:
@@ -900,17 +933,22 @@ class Bridge:
                     and ready_items[0].engine == "http"
                 )
                 if should_instant:
-                    direct_enqueue = [self._grabbed_to_download_item(item) for item in ready_items]
                     ready_urls = {it.url for it in ready_items}
-                    if ready_urls:
-                        with self._grab_lock:
+                    with self._grab_lock:
+                        if self._grab_generation != grab_gen:
+                            return
+                        if ready_urls:
                             self._grabbed = [
                                 g for g in self._grabbed if not (g.status == "error" and g.url in ready_urls)
                             ]
+                    direct_enqueue = [self._grabbed_to_download_item(item) for item in ready_items]
                 stage_items = error_items if should_instant else found
                 gate_item: GrabbedItem | None = None
                 if stage_items:
                     with self._grab_lock:
+                        if self._grab_generation != grab_gen:
+                            direct_enqueue.clear()
+                            return
                         ready_stage_urls = {it.url for it in stage_items if it.status != "error"}
                         if ready_stage_urls:
                             self._grabbed = [
@@ -975,6 +1013,8 @@ class Bridge:
             finally:
                 with self._grab_lock:
                     self._analyzing_count = max(0, self._analyzing_count - 1)
+                    if self._grab_generation != grab_gen:
+                        direct_enqueue.clear()
                 if not getattr(self, "_shutting_down", False):
                     if direct_enqueue:
                         self.downloader.enqueue_items(direct_enqueue)

@@ -166,19 +166,21 @@ class Database:
             ).fetchall()
             for r in extracting_rows:
                 try:
-                    fpath = Path(str(r["save_dir"])) / str(r["filename"])
-                    if fpath.is_file():
-                        self._conn.execute(
-                            """
-                            UPDATE downloads
-                            SET status = 'completed', speed_bps = 0.0, upload_bps = 0.0, eta_seconds = 0,
-                                completed_at = COALESCE(completed_at, ?),
-                                error = CASE WHEN error = '' THEN 'Archive extraction was interrupted — file is complete' ELSE error END
-                            WHERE id = ?;
-                            """,
-                            (time.time(), str(r["id"])),
-                        )
-                        continue
+                    fname = str(r["filename"] or "").strip()
+                    if fname and fname not in (".", ".."):
+                        fpath = Path(str(r["save_dir"])) / fname
+                        if fpath.exists():
+                            self._conn.execute(
+                                """
+                                UPDATE downloads
+                                SET status = 'completed', speed_bps = 0.0, upload_bps = 0.0, eta_seconds = 0,
+                                    completed_at = COALESCE(completed_at, ?),
+                                    error = CASE WHEN error = '' THEN 'Archive extraction was interrupted — file is complete' ELSE error END
+                                WHERE id = ?;
+                                """,
+                                (time.time(), str(r["id"])),
+                            )
+                            continue
                 except OSError:
                     pass
                 self._conn.execute(

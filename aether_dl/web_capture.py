@@ -1105,8 +1105,17 @@ class AetherCaptureWindow:
                 and not is_known_ad_url(uri)
                 and (is_preintercept_download_url(uri, base) or is_direct_extension(uri))
             )
+            allow_unwrap_popup = bool(
+                self._unwrap_mode
+                and (
+                    is_file_host(uri)
+                    or is_media_host(uri)
+                    or is_direct_extension(uri)
+                    or uri.lower().startswith("magnet:")
+                )
+            )
             if uri and not is_known_ad_url(uri) and (
-                self._unwrap_mode or allow_cdn or is_allowed_capture_navigation(uri, base)
+                allow_unwrap_popup or allow_cdn or is_allowed_capture_navigation(uri, base)
             ):
                 self.webview.load_uri(uri)
             elif uri:
@@ -1469,6 +1478,7 @@ class ChromiumCaptureManager:
         self._preintercept_claimed = False
         self._recent_requests: dict[str, tuple[str, str]] = {}
         self._context: dict[str, str] = {}
+        self._session_seq = 0
         self._live_downloads: dict[str, dict[str, Any]] = {}
         self._staging_dir = _chromium_capture_root() / "staging"
 
@@ -1533,6 +1543,7 @@ class ChromiumCaptureManager:
                 }
                 self._unwrap_mode = bool(unwrap_mode)
                 self._preintercept_claimed = False
+                self._session_seq += 1
                 self._recent_requests.clear()
                 self._current_url = clean
 
@@ -1920,6 +1931,7 @@ class ChromiumCaptureManager:
                     "part_path": self._staging_dir / guid,
                     "target_path": save_dir / fname,
                     "handoff_mode": "probing",
+                    "session_seq": self._session_seq,
                     "finished_early": False,
                     "promoted": False,
                     "early_file_path": None,
@@ -2010,12 +2022,13 @@ class ChromiumCaptureManager:
                     st = self._live_downloads.pop(guid, {})
                     if st:
                         st["failed_early"] = "Browser download cancelled"
+                    same_session = int(st.get("session_seq") or 0) == self._session_seq
+                    has_remaining_active = any(
+                        x.get("handoff_mode") in ("browser", "probing") and not x.get("cancelled")
+                        for x in self._live_downloads.values()
+                    )
                     should_close_empty = bool(
-                        st.get("cancelled")
-                        and not any(
-                            x.get("handoff_mode") == "browser" and not x.get("cancelled")
-                            for x in self._live_downloads.values()
-                        )
+                        st.get("cancelled") and same_session and not has_remaining_active
                     )
                 part_path = st.get("part_path")
                 if part_path:
@@ -2194,10 +2207,13 @@ class ChromiumCaptureManager:
                 route_mode = "browser"
 
         if route_mode == "http" and probe_info is not None:
+            cap_fname = str(cap_state.get("filename") or "").strip()
+            cap_is_generic = not cap_fname or cap_fname.lower() in ("capture_download", "download")
+            probe_fname = str(probe_info.get("filename") or "").strip()
             best_name = (
-                str(probe_info.get("filename") or "")
-                if probe_info.get("has_content_disposition")
-                else (cap_state["filename"] or str(probe_info.get("filename") or ""))
+                probe_fname
+                if (probe_info.get("has_content_disposition") or cap_is_generic) and probe_fname
+                else (cap_fname or probe_fname)
             )
             dl_item = _make_capture_download_item(
                 cap_state,
@@ -2326,7 +2342,7 @@ class ChromiumCaptureManager:
     def close_window(self, force: bool = True) -> None:
         with self._lock:
             has_active = any(
-                st.get("handoff_mode") == "browser" and not st.get("cancelled")
+                st.get("handoff_mode") in ("browser", "probing") and not st.get("cancelled")
                 for st in self._live_downloads.values()
             )
             if not force and has_active:
@@ -2553,7 +2569,12 @@ class CaptureSessionManager:
         with self._lock:
             grabbed_id = self._context.get("grabbed_id", "")
         if self._chromium.is_running():
-            self._chromium.close_window(force=False)
+            threading.Thread(
+                target=self._chromium.close_window,
+                kwargs={"force": False},
+                name="aether-cdp-close",
+                daemon=True,
+            ).start()
         if self._window is not None:
             if GLib is not None:
                 GLib.idle_add(lambda: (self.close_window(), False)[1])
@@ -2880,10 +2901,13 @@ class CaptureSessionManager:
                 route_mode = "webkit"
 
         if route_mode == "http" and probe_info is not None:
+            cap_fname = str(cap_state.get("filename") or "").strip()
+            cap_is_generic = not cap_fname or cap_fname.lower() in ("capture_download", "download")
+            probe_fname = str(probe_info.get("filename") or "").strip()
             best_name = (
-                str(probe_info.get("filename") or "")
-                if probe_info.get("has_content_disposition")
-                else (cap_state["filename"] or str(probe_info.get("filename") or ""))
+                probe_fname
+                if (probe_info.get("has_content_disposition") or cap_is_generic) and probe_fname
+                else (cap_fname or probe_fname)
             )
             dl_item = self._build_download_item(
                 cap_state,

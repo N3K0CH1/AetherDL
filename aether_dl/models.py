@@ -13,6 +13,7 @@ from typing import Any
 VALID_COOKIES_BROWSERS = ("none", "file", "firefox", "librewolf", "waterfox", "chrome", "chromium", "brave", "edge", "vivaldi", "opera")
 VALID_TORRENT_ENGINES = ("auto", "libtorrent", "qbittorrent", "transmission", "rtorrent", "aria2c")
 VALID_CAPTURE_BROWSERS = ("auto", "chrome", "chromium", "brave", "vivaldi", "edge", "opera", "webkit")
+VALID_DEBRID_PROVIDERS = ("none", "realdebrid", "alldebrid", "torbox", "debridlink", "premiumize")
 
 
 def default_download_dir() -> str:
@@ -177,6 +178,7 @@ class GrabbedItem:
     extra_headers: dict[str, str] = field(default_factory=dict)
     host_key: str = ""
     can_open_browser: bool = False
+    speed_tier: str = ""  # debrid | fast | standard | throttled | ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -220,6 +222,7 @@ class GrabbedItem:
             extra_headers={str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {},
             host_key=str(data.get("host_key", "") or ""),
             can_open_browser=bool(data.get("can_open_browser", False)),
+            speed_tier=str(data.get("speed_tier", "") or ""),
         )
 
 
@@ -243,8 +246,9 @@ class AppSettings:
     default_quality: str = "best"  # best | 2160p | 1080p | 720p | audio_mp3 | audio_flac
     cookies_browser: str = "none"  # none | file | firefox | chrome | chromium | brave | edge | ...
     cookies_file: str = ""  # path to a Netscape cookies.txt (used when cookies_browser == "file")
-    debrid_provider: str = "none"  # none | realdebrid | alldebrid | torbox
+    debrid_provider: str = "none"  # none | realdebrid | alldebrid | torbox | debridlink | premiumize
     debrid_api_key: str = ""
+    premium_multi_chunk: bool = False
     quota_auto_resume: bool = True
     torrent_engine: str = "auto"  # auto | libtorrent | qbittorrent | transmission | rtorrent | aria2c
     torrent_upload_limit_kbps: int = 0
@@ -298,8 +302,9 @@ class AppSettings:
             ),
             cookies_browser=cb if cb in VALID_COOKIES_BROWSERS else defaults.cookies_browser,
             cookies_file=str(data.get("cookies_file", defaults.cookies_file) or ""),
-            debrid_provider=dp if dp in ("none", "realdebrid", "alldebrid", "torbox") else defaults.debrid_provider,
+            debrid_provider=dp if dp in VALID_DEBRID_PROVIDERS else defaults.debrid_provider,
             debrid_api_key=str(data.get("debrid_api_key", defaults.debrid_api_key) or "").strip(),
+            premium_multi_chunk=bool(data.get("premium_multi_chunk", defaults.premium_multi_chunk)),
             quota_auto_resume=bool(data.get("quota_auto_resume", defaults.quota_auto_resume)),
             torrent_engine=te if te in VALID_TORRENT_ENGINES else defaults.torrent_engine,
             torrent_upload_limit_kbps=max(0, int(data.get("torrent_upload_limit_kbps", defaults.torrent_upload_limit_kbps))),

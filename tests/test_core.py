@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.9")
+        self.assertEqual(APP_VERSION, "1.2.10")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.9")
+                self.assertEqual(init_data["app"]["version"], "1.2.10")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -3462,6 +3462,200 @@ class AetherCoreTests(unittest.TestCase):
 
         # 5. Aria2RpcManager sets --stop-with-process so aria2c never leaks on parent crash
         self.assertIn("--stop-with-process=", inspect.getsource(Aria2RpcManager.ensure_running))
+
+    def test_v1210_debrid_providers_torbox_polling_mirror_sort_and_chunks(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from aether_dl.debrid import test_account, unrestrict_link
+        from aether_dl.link_analyzer import classify_host_speed
+        from aether_dl.models import GrabbedItem
+
+        class _FakeResp:
+            def __init__(self, status_code: int, payload: dict, ctype: str = "application/json") -> None:
+                self.status_code = status_code
+                self._payload = payload
+                self.headers = {"content-type": ctype}
+                self.text = str(payload)
+
+            def json(self) -> dict:
+                return self._payload
+
+        class _FakeClient:
+            def __init__(self, routes: list) -> None:
+                self._routes = routes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def get(self, url: str, **_kw):
+                for idx, (method, pat, fn) in enumerate(self._routes):
+                    if method == "GET" and pat in url:
+                        return fn(url, _kw)
+                raise AssertionError(f"Unexpected GET {url}")
+
+            def post(self, url: str, **_kw):
+                for idx, (method, pat, fn) in enumerate(self._routes):
+                    if method == "POST" and pat in url:
+                        return fn(url, _kw)
+                raise AssertionError(f"Unexpected POST {url}")
+
+        # 1. Debrid-Link account test & link unrestriction
+        dl_client = _FakeClient([
+            ("GET", "/v2/account/infos", lambda _u, _kw: _FakeResp(200, {
+                "success": True,
+                "value": {"username": "dl_user", "premium": True, "premiumLeft": 99999},
+            })),
+            ("POST", "/v2/downloader/add", lambda _u, _kw: _FakeResp(200, {
+                "success": True,
+                "value": {"downloadUrl": "https://cdn99.debrid-link.com/dl/Release.zip", "name": "Release.zip", "size": 5242880},
+            })),
+        ])
+        with patch("aether_dl.debrid.httpx.Client", return_value=dl_client):
+            acc_dl = test_account("debridlink", "dl-key-123")
+            self.assertTrue(acc_dl["ok"])
+            self.assertIn("dl_user", acc_dl["message"])
+            self.assertIn("Premium", acc_dl["message"])
+            it_dl = unrestrict_link("debridlink", "dl-key-123", "https://rapidgator.net/file/111/Release.zip")
+            assert it_dl is not None
+            self.assertEqual(it_dl.status, "ready")
+            self.assertEqual(it_dl.filename, "Release.zip")
+            self.assertEqual(it_dl.size_bytes, 5242880)
+            self.assertEqual(it_dl.speed_tier, "debrid")
+            self.assertEqual(it_dl.package_name, "Debrid (Debrid-Link)")
+            self.assertTrue(it_dl.supports_range)
+
+        # 2. Premiumize account test & link unrestriction
+        pm_client = _FakeClient([
+            ("GET", "/api/account/info", lambda _u, _kw: _FakeResp(200, {
+                "status": "success",
+                "customer_id": "pm_42",
+                "premium_until": time.time() + 86400,
+            })),
+            ("POST", "/api/transfer/directdl", lambda _u, _kw: _FakeResp(200, {
+                "status": "success",
+                "location": "https://s4.energycdn.com/dl/Archive.7z",
+                "filename": "Archive.7z",
+                "filesize": 9876543,
+            })),
+        ])
+        with patch("aether_dl.debrid.httpx.Client", return_value=pm_client):
+            acc_pm = test_account("premiumize", "pm-key-abc")
+            self.assertTrue(acc_pm["ok"])
+            self.assertIn("pm_42", acc_pm["message"])
+            self.assertIn("Premium", acc_pm["message"])
+            it_pm = unrestrict_link("premiumize", "pm-key-abc", "https://katfile.com/xyz/Archive.7z")
+            assert it_pm is not None
+            self.assertEqual(it_pm.status, "ready")
+            self.assertEqual(it_pm.filename, "Archive.7z")
+            self.assertEqual(it_pm.size_bytes, 9876543)
+            self.assertEqual(it_pm.speed_tier, "debrid")
+            self.assertEqual(it_pm.package_name, "Debrid (Premiumize)")
+
+        # 3. TorBox async polling (downloading -> download_present -> requestdl)
+        poll_calls = [0]
+
+        def _tb_mylist(_u, _kw):
+            poll_calls[0] += 1
+            if poll_calls[0] == 1:
+                return _FakeResp(200, {"success": True, "data": {"id": 77, "download_state": "downloading", "download_present": False}})
+            return _FakeResp(200, {"success": True, "data": {"id": 77, "download_state": "cached", "download_present": True, "name": "FastBundle.rar", "size": 333333}})
+
+        tb_client = _FakeClient([
+            ("POST", "/v1/api/webdl/createwebdownload", lambda _u, _kw: _FakeResp(200, {"success": True, "data": {"webdownload_id": 77}})),
+            ("GET", "/v1/api/webdl/mylist", _tb_mylist),
+            ("GET", "/v1/api/webdl/requestdl", lambda _u, _kw: _FakeResp(200, {"success": True, "data": "https://cdn.tb-edge.example/dl/FastBundle.rar"})),
+        ])
+        with (
+            patch("aether_dl.debrid.httpx.Client", return_value=tb_client),
+            patch("aether_dl.debrid.time.sleep", return_value=None),
+        ):
+            it_tb = unrestrict_link("torbox", "tb-key-999", "https://1fichier.com/?test77")
+            assert it_tb is not None
+            self.assertEqual(it_tb.status, "ready")
+            self.assertEqual(poll_calls[0], 2)
+            self.assertEqual(it_tb.filename, "FastBundle.rar")
+            self.assertEqual(it_tb.size_bytes, 333333)
+            self.assertEqual(it_tb.speed_tier, "debrid")
+            self.assertEqual(it_tb.resolved_url, "https://cdn.tb-edge.example/dl/FastBundle.rar")
+
+        # 4. AppSettings validates new providers & premium_multi_chunk; Bridge preserves Debrid Direct & DownloadManager unlocks multi-chunk
+        cfg = AppSettings.from_dict({"debrid_provider": "debridlink", "premium_multi_chunk": False})
+        self.assertEqual(cfg.debrid_provider, "debridlink")
+        self.assertFalse(cfg.premium_multi_chunk)
+        cfg_pm = AppSettings.from_dict({"debrid_provider": "premiumize", "premium_multi_chunk": True})
+        self.assertEqual(cfg_pm.debrid_provider, "premiumize")
+        self.assertTrue(cfg_pm.premium_multi_chunk)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "v1210.db")
+            dm = DownloadManager(db, cfg)
+            win = MagicMock()
+            win.settings = cfg
+            br = Bridge(win, db, dm, cfg)
+            try:
+                dl_obj = br._grabbed_to_download_item(it_tb)
+                self.assertEqual(dl_obj.quality_label, "Debrid Direct")
+                # Even on an unrecognized CDN domain, Debrid Direct gets full chunks
+                self.assertEqual(
+                    dm._effective_chunks_for_item(
+                        "https://rapidgator.net/file/123",
+                        "https://unknown-edge-99.example/dl/file.zip",
+                        "rapidgator",
+                        8,
+                        quality_label=dl_obj.quality_label,
+                        supports_range=True,
+                    ),
+                    8,
+                )
+                # Direct Rapidgator without Debrid: capped to 1 when premium_multi_chunk=False, unlocked when True + supports_range
+                self.assertEqual(
+                    dm._effective_chunks_for_item(
+                        "https://rapidgator.net/file/123",
+                        "https://pr1.rapidgator.net/dl/file.zip",
+                        "rapidgator",
+                        8,
+                        quality_label="Direct",
+                        supports_range=True,
+                    ),
+                    1,
+                )
+                dm.update_settings(cfg_pm)
+                self.assertEqual(
+                    dm._effective_chunks_for_item(
+                        "https://rapidgator.net/file/123",
+                        "https://pr1.rapidgator.net/dl/file.zip",
+                        "rapidgator",
+                        8,
+                        quality_label="Direct",
+                        supports_range=True,
+                    ),
+                    8,
+                )
+
+                # 5. Smart host speed classification & grabber_sort_fastest ranking
+                self.assertEqual(classify_host_speed("https://rapidgator.net/file/1", is_debrid=True), (0, "debrid"))
+                self.assertEqual(classify_host_speed("https://gofile.io/d/abc"), (1, "fast"))
+                self.assertEqual(classify_host_speed("https://buzzheavier.com/abc"), (1, "fast"))
+                self.assertEqual(classify_host_speed("https://example.org/app.zip"), (2, "standard"))
+                self.assertEqual(classify_host_speed("https://rapidgator.net/file/1"), (3, "throttled"))
+
+                with br._grab_lock:
+                    br._grabbed = [
+                        GrabbedItem(url="https://rapidgator.net/file/slow", filename="slow.zip", speed_tier="throttled"),
+                        GrabbedItem(url="https://example.org/mid.zip", filename="mid.zip", speed_tier="standard"),
+                        GrabbedItem(url="https://gofile.io/d/fast", filename="fast.zip", speed_tier="fast"),
+                        it_dl,
+                    ]
+                br._execute_action("grabber_sort_fastest", {})
+                with br._grab_lock:
+                    ordered = [g.filename for g in br._grabbed]
+                self.assertEqual(ordered, ["Release.zip", "fast.zip", "mid.zip", "slow.zip"])
+            finally:
+                br.shutdown()
+                dm.shutdown()
+                db.close()
 
 
 if __name__ == "__main__":

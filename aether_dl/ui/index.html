@@ -190,7 +190,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge">Version 1.2.9</span>
+                  <span class="version-badge">Version 1.2.10</span>
                 </div>
                 <button class="menu-action developer-credit-item" data-cmd="open-about">
                   <span>Developer</span>
@@ -440,6 +440,7 @@
                   <option value="audio_mp3">All: MP3 320k</option>
                   <option value="audio_flac">All: FLAC Lossless</option>
                 </select>
+                <button class="glass-btn subtle hidden" id="btn-grabber-sort-fastest" title="Move Debrid &amp; fast uncapped mirrors to the top">Fastest First</button>
                 <button class="glass-btn subtle" id="btn-grabber-batch-dir" title="Set destination folder for all staged items">Folder for All…</button>
                 <button class="glass-btn subtle" id="btn-grabber-select-all">Select All</button>
                 <button class="glass-btn subtle" id="btn-grabber-deselect">None</button>
@@ -787,8 +788,10 @@
                     </div>
                     <select id="set-debrid-provider" class="glass-select" data-custom-select="true">
                       <option value="none">None</option>
+                      <option value="alldebrid">AllDebrid (Best for Filehosters)</option>
                       <option value="realdebrid">Real-Debrid</option>
-                      <option value="alldebrid">AllDebrid</option>
+                      <option value="debridlink">Debrid-Link</option>
+                      <option value="premiumize">Premiumize</option>
                       <option value="torbox">TorBox</option>
                     </select>
                   </div>
@@ -796,10 +799,18 @@
                     <label>API Token / Key</label>
                     <div class="input-with-btn">
                       <input type="password" id="set-debrid-api-key" class="glass-input" placeholder="Paste API key…" autocomplete="off" />
+                      <button class="glass-btn subtle" id="btn-toggle-debrid-key" type="button" title="Show or hide API key">Show</button>
                       <button class="glass-btn subtle" id="btn-test-debrid" type="button">Test Key</button>
                     </div>
                     <div class="switch-sub" id="debrid-test-status">Enter key and click Test Key to verify account</div>
                   </div>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title">Multi-Chunk for Premium Hoster Accounts</div>
+                      <div class="switch-sub">Enable parallel connections when using a paid Rapidgator, Katfile, or 1Fichier account in-app</div>
+                    </div>
+                    <input type="checkbox" id="set-premium-multi-chunk" class="glass-switch" />
+                  </label>
                 </div>
 
                 <!-- Package & Engine Updates -->
@@ -830,7 +841,7 @@
               <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
             </div>
             <div class="telemetry-right">
-              <span class="telemetry-ver">AetherDL • Version 1.2.9</span>
+              <span class="telemetry-ver">AetherDL • Version 1.2.10</span>
             </div>
           </footer>
         </main>

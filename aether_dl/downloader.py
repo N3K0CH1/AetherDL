@@ -85,7 +85,16 @@ SINGLE_CONNECTION_HOSTS: frozenset[str] = frozenset({
     "uploady",
 })
 
-DEBRID_CDN_HINTS: tuple[str, ...] = ("real-debrid", "alldebrid", "torbox")
+DEBRID_CDN_HINTS: tuple[str, ...] = (
+    "real-debrid",
+    "rdeb.io",
+    "alldebrid",
+    "debrid.it",
+    "torbox",
+    "debrid-link",
+    "premiumize",
+    "energycdn",
+)
 
 
 class _DownloadPaused(Exception):
@@ -1492,7 +1501,8 @@ class DownloadManager:
         cookie_jar = load_cookie_jar(self.settings.cookies_browser, self.settings.cookies_file)
 
         # Refresh host-specific direct URL & headers when an unresolved/stale host URL is queued
-        if not resuming and is_file_host(orig_url) and (url == orig_url or not extra_headers):
+        skip_re_resolve = item.quality_label == "Debrid Direct" and url != orig_url
+        if not resuming and not skip_re_resolve and is_file_host(orig_url) and (url == orig_url or not extra_headers):
             try:
                 resolved_list = resolve_file_host(
                     orig_url,
@@ -1532,7 +1542,14 @@ class DownloadManager:
             cookies=cookie_jar,
         ) as client:
             pre_hk = item.host_key or host_key_from_url(orig_url) or host_key_from_url(url)
-            eff_chunks_pre = self._effective_chunks_for_item(orig_url, url, pre_hk, desired_chunks)
+            eff_chunks_pre = self._effective_chunks_for_item(
+                orig_url,
+                url,
+                pre_hk,
+                desired_chunks,
+                quality_label=item.quality_label,
+                supports_range=item.supports_range,
+            )
             skip_head_probe = (eff_chunks_pre <= 1) or (item.quality_label == "Captured" and not item.supports_range)
             if not item.chunks and not skip_head_probe and (item.total_bytes == 0 or not item.supports_range):
                 try:
@@ -1572,7 +1589,14 @@ class DownloadManager:
             supports_range = item.supports_range
             host_key = item.host_key or host_key_from_url(orig_url) or host_key_from_url(url)
 
-        eff_chunks = self._effective_chunks_for_item(orig_url, url, host_key, desired_chunks)
+        eff_chunks = self._effective_chunks_for_item(
+            orig_url,
+            url,
+            host_key,
+            desired_chunks,
+            quality_label=item.quality_label,
+            supports_range=supports_range,
+        )
         use_multi_chunk = (
             supports_range
             and total_bytes >= CHUNK_THRESHOLD_BYTES
@@ -1661,11 +1685,18 @@ class DownloadManager:
         resolved_url: str,
         host_key: str,
         desired_chunks: int,
+        *,
+        quality_label: str = "",
+        supports_range: bool = False,
     ) -> int:
         if desired_chunks <= 1:
             return 1
+        if quality_label == "Debrid Direct":
+            return desired_chunks
         low_res = (resolved_url or "").lower()
         if any(hint in low_res for hint in DEBRID_CDN_HINTS):
+            return desired_chunks
+        if getattr(self.settings, "premium_multi_chunk", False) and supports_range:
             return desired_chunks
         hk = (host_key or "").lower()
         if hk and (hk in SINGLE_CONNECTION_HOSTS or hk in self._single_conn_hosts):

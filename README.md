@@ -1,6 +1,6 @@
 # AetherDL
 
-**Version 1.2.9** • Developer: **N3K0CH1**
+**Version 1.2.10** • Developer: **N3K0CH1**
 
 A modern Linux desktop download manager inspired by JDownloader, featuring a **Liquid Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
 
@@ -15,7 +15,7 @@ A modern Linux desktop download manager inspired by JDownloader, featuring a **L
   - **Transparent Host Quotas & Reset Timers**: Dedicated **Host Quotas** tab (with live active-cooldown badge) tracking rolling-window local device byte usage across **16+ rate-limited file hosts** (`MEGA`, `Pixeldrain`, `1Fichier`, `Google Drive`, `GoFile`, `Krakenfiles`, `Buzzheavier`, `MediaFire`, `Yandex Disk`, `pCloud`, `Workupload`, `Send.cm`, `DataNodes`, `SwissTransfer`, `Dropbox`, `Box`) with exact server-reported cooldown countdowns, counter resets, and optional Auto-Resume After Quota Reset.
 - **LinkGrabber Workflow**: Paste URLs or `magnet:` links, drop `.txt`/`.torrent` files anywhere, pass URLs via CLI (`aether-dl <url>`), or let the **Wayland-aware Clipboard Monitor** auto-capture copied links.
 - **Instant Download Mode**: Use **Download Now** (`Ctrl+Shift+Enter`) or enable **Auto-Start Direct Links** in Settings to skip staging for single direct files.
-- **File Hosting, Debrid & In-App Browser Capture**: 30+ hosters including **MEGA**, MediaFire (files & folders), Google Drive, GoFile, Pixeldrain, Archive.org, **Yandex Disk**, **pCloud**, **SwissTransfer**, **Modrinth**, **Qiwi.gg**, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin, Catbox/Litterbox/0x0.st/Uguu/Pomf/AnonDrop, GitHub/GitLab/Codeberg, SourceForge, Buzzheavier, Bunkr/CyberDrop, HuggingFace, Dropbox, OneDrive, Box, Mail.ru Cloud, VikingFile, Send.cm, DataNodes, and Nextcloud/OwnCloud shares — plus optional **Real-Debrid / AllDebrid / TorBox** multi-hoster unrestriction and built-in **WebKitGTK Verify & Capture** (`Verify in App` / auto-open verification window + 16-chunk or native WebKit stream handoff) for Cloudflare and human-verification pages. FTP/FTPS, `data:` URIs, `hxxps://` and Base64-encoded URLs are understood.
+- **File Hosting, Debrid & In-App Browser Capture**: 30+ hosters including **MEGA**, MediaFire (files & folders), Google Drive, GoFile, Pixeldrain, Archive.org, **Yandex Disk**, **pCloud**, **SwissTransfer**, **Modrinth**, **Qiwi.gg**, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin, Catbox/Litterbox/0x0.st/Uguu/Pomf/AnonDrop, GitHub/GitLab/Codeberg, SourceForge, Buzzheavier, Bunkr/CyberDrop, HuggingFace, Dropbox, OneDrive, Box, Mail.ru Cloud, VikingFile, Send.cm, DataNodes, and Nextcloud/OwnCloud shares — plus optional **AllDebrid / Real-Debrid / Debrid-Link / Premiumize / TorBox** multi-hoster unrestriction and built-in **Verify & Capture** (`Verify in App` / auto-open verification window + 16-chunk or native handoff) for Cloudflare and human-verification pages. FTP/FTPS, `data:` URIs, `hxxps://` and Base64-encoded URLs are understood.
 - **Batch Patterns** (`Ctrl+B`, Tools menu): expand `file[01-10].zip` into many links.
 - **Organisation**: category filters (Video, Audio, Archives, Software, Documents), collapsible LinkGrabber packages, right-click context menus, move-to-top / force-start.
 - **Integrity & Access**: SHA-256 verifier in the Transfer Inspector; browser cookies (native/Flatpak/Snap + custom `cookies.txt`) with integrated Deno EJS solver.
@@ -25,12 +25,12 @@ A modern Linux desktop download manager inspired by JDownloader, featuring a **L
 
 ## Installing on Any Linux Distro (Shareable Release)
 
-Share either `dist/AetherDL-1.2.9-linux-installer.run` or `dist/AetherDL-1.2.9-linux.tar.gz`:
+Share either `dist/AetherDL-1.2.10-linux-installer.run` or `dist/AetherDL-1.2.10-linux.tar.gz`:
 
 ### Option A — Single-File Installer (Recommended)
 ```bash
-chmod +x AetherDL-1.2.9-linux-installer.run
-./AetherDL-1.2.9-linux-installer.run
+chmod +x AetherDL-1.2.10-linux-installer.run
+./AetherDL-1.2.10-linux-installer.run
 ```
 - Installs cleanly under `~/.local/share/aether-dl/app` without `sudo`.
 - Checks GTK4 + WebKitGTK 6.0 bindings (and prints the exact install command for your distro — Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS — if something is missing).
@@ -39,8 +39,8 @@ chmod +x AetherDL-1.2.9-linux-installer.run
 
 ### Option B — Portable Archive
 ```bash
-tar -xzf AetherDL-1.2.9-linux.tar.gz
-cd AetherDL-1.2.9-linux
+tar -xzf AetherDL-1.2.10-linux.tar.gz
+cd AetherDL-1.2.10-linux
 ./install.sh
 ```
 

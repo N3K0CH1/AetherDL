@@ -16,6 +16,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .cookies import load_cookie_jar, ydl_cookie_opts
+from .debrid import is_debrid_only_host
 from .host_resolvers import resolve_file_host
 from .mega_engine import resolve_mega_url
 from .models import GrabbedItem
@@ -302,6 +303,58 @@ def is_media_host(url: str) -> bool:
     """Return True if URL belongs to a known video/audio streaming platform."""
     host = (urlparse(url).hostname or "").lower()
     return any(host == dom or host.endswith(f".{dom}") for dom in KNOWN_MEDIA_HOSTS)
+
+
+FAST_FREE_HOSTS: frozenset[str] = frozenset({
+    "gofile.io",
+    "buzzheavier.com",
+    "fuckingfast.co",
+    "mediafire.com",
+    "krakenfiles.com",
+    "workupload.com",
+    "vikingfile.com",
+    "vik1ngf1le.site",
+    "pixeldrain.com",
+    "swisstransfer.com",
+    "qiwi.gg",
+    "catbox.moe",
+    "files.catbox.moe",
+    "litterbox.catbox.moe",
+    "filebin.net",
+    "dropbox.com",
+    "drive.google.com",
+    "drive.usercontent.google.com",
+    "pcloud.link",
+    "disk.yandex.com",
+    "disk.yandex.ru",
+    "1fichier.com",
+    "mega.nz",
+    "mega.co.nz",
+    "github.com",
+    "raw.githubusercontent.com",
+    "gitlab.com",
+    "codeberg.org",
+    "huggingface.co",
+    "archive.org",
+    "sourceforge.net",
+    "modrinth.com",
+    "bunkr",
+    "cyberdrop",
+})
+
+
+def classify_host_speed(url: str, *, is_debrid: bool = False, engine: str = "http") -> tuple[int, str]:
+    """Return (sort_rank, tier_label) prioritizing Debrid and uncapped fast mirrors over throttled hosts."""
+    if is_debrid:
+        return (0, "debrid")
+    if engine in ("torrent", "ytdlp"):
+        return (1, "fast")
+    host = (urlparse(url or "").hostname or "").lower()
+    if host and any(host == tok or host.endswith(f".{tok}") or (tok in ("bunkr", "cyberdrop") and tok in host) for tok in FAST_FREE_HOSTS):
+        return (1, "fast")
+    if is_debrid_only_host(url):
+        return (3, "throttled")
+    return (2, "standard")
 
 
 def expand_url_pattern(url: str, max_items: int = 200) -> list[str]:
@@ -1192,6 +1245,7 @@ def _scrape_download_links(url: str) -> list[GrabbedItem]:
     items: list[GrabbedItem] = []
     for link in found_urls[:100]:
         fname = filename_from_url(link)
+        _rank, tier = classify_host_speed(link)
         items.append(
             GrabbedItem(
                 url=link,
@@ -1203,9 +1257,11 @@ def _scrape_download_links(url: str) -> list[GrabbedItem]:
                 category=infer_category(fname),
                 formats=[{"id": "best", "label": "Direct File", "ext": Path(fname).suffix.lstrip(".")}],
                 selected_format="best",
+                speed_tier=tier,
                 status="ready",
             )
         )
+    items.sort(key=lambda it: classify_host_speed(it.url, engine=it.engine)[0])
     return items
 
 
@@ -1219,6 +1275,33 @@ def analyze_url(
     debrid_api_key: str = "",
 ) -> list[GrabbedItem]:
     """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, Magnet/.torrent, File Hosts, Media, Webpage) into GrabbedItems."""
+    results = _analyze_url_impl(
+        url,
+        deep_page_scan=deep_page_scan,
+        default_quality=default_quality,
+        cookies_browser=cookies_browser,
+        cookies_file=cookies_file,
+        debrid_provider=debrid_provider,
+        debrid_api_key=debrid_api_key,
+    )
+    for it in results:
+        if not it.speed_tier:
+            is_deb = it.package_name.startswith("Debrid (") or any(
+                f.get("label") == "Debrid Direct" for f in (it.formats or [])
+            )
+            it.speed_tier = classify_host_speed(it.url, is_debrid=is_deb, engine=it.engine)[1]
+    return results
+
+
+def _analyze_url_impl(
+    url: str,
+    deep_page_scan: bool = True,
+    default_quality: str = "best",
+    cookies_browser: str = "none",
+    cookies_file: str = "",
+    debrid_provider: str = "none",
+    debrid_api_key: str = "",
+) -> list[GrabbedItem]:
     low = url.lower()
     if low.startswith("data:"):
         return _analyze_data_uri(url)

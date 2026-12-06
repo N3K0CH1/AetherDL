@@ -17,10 +17,11 @@ from gi.repository import GLib
 from . import APP_NAME, APP_VERSION, DEVELOPER, TAGLINE
 from .cookies import installed_browsers, prepare as prepare_cookies
 from .database import Database
-from .debrid import test_account as test_debrid_account
+from .debrid import is_debrid_only_host, test_account as test_debrid_account
 from .downloader import DownloadManager
 from .link_analyzer import (
     analyze_url,
+    classify_host_speed,
     extract_urls,
     get_engine_status,
     resolve_grabbed_media_selection,
@@ -375,6 +376,25 @@ class Bridge:
         if action == "grabber_clear":
             with self._grab_lock:
                 self._grabbed.clear()
+            self._emit_grabber()
+            return {"ok": True}
+
+        if action == "grabber_sort_fastest":
+            with self._grab_lock:
+                self._grabbed.sort(
+                    key=lambda g: (
+                        classify_host_speed(
+                            g.url,
+                            is_debrid=(
+                                g.speed_tier == "debrid"
+                                or g.package_name.startswith("Debrid (")
+                                or any(f.get("label") == "Debrid Direct" for f in (g.formats or []))
+                            ),
+                            engine=g.engine,
+                        )[0],
+                        1 if g.status == "error" else 0,
+                    )
+                )
             self._emit_grabber()
             return {"ok": True}
 
@@ -750,7 +770,21 @@ class Bridge:
                         )
                     self._emit_grabber()
 
-        for u in urls:
+        for u in (
+            sorted(
+                urls,
+                key=lambda item_u: classify_host_speed(
+                    item_u,
+                    is_debrid=bool(
+                        debrid_provider != "none"
+                        and debrid_api_key.strip()
+                        and is_debrid_only_host(item_u)
+                    ),
+                )[0],
+            )
+            if len(urls) > 1
+            else urls
+        ):
             self._analyzer_pool.submit(analyze_one, u)
 
         if source == "clipboard":
@@ -787,7 +821,14 @@ class Bridge:
 
     def _grabbed_to_download_item(self, g: GrabbedItem) -> DownloadItem:
         q_label = QUALITY_LABELS.get(g.selected_format, "Original")
-        if g.engine == "http":
+        is_debrid = (
+            g.speed_tier == "debrid"
+            or g.package_name.startswith("Debrid (")
+            or any(f.get("label") == "Debrid Direct" for f in (g.formats or []))
+        )
+        if is_debrid:
+            q_label = "Debrid Direct"
+        elif g.engine == "http":
             q_label = "Direct"
         elif g.engine == "mega":
             q_label = "MEGA"

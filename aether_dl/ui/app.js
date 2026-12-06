@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.2.9", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.2.10", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -59,6 +59,7 @@
       notifications: true,
       debrid_provider: "none",
       debrid_api_key: "",
+      premium_multi_chunk: false,
       quota_auto_resume: true,
       torrent_engine: "auto",
       torrent_upload_limit_kbps: 0,
@@ -105,6 +106,7 @@
     shaComputingId: null,
     renderedDownloadIds: [],
     renderedInspectorId: null,
+    renderedInspectorStatus: null,
   };
 
   // ---------------- Helpers ----------------
@@ -256,10 +258,44 @@
     $("#cookies-test-row").classList.toggle("hidden", src === "none");
   }
 
+  function engineLabel(item) {
+    switch (item.engine) {
+      case "torrent":
+        return "BitTorrent Engine";
+      case "mega":
+        return "Native MEGA AES-CTR";
+      case "ytdlp":
+        return "yt-dlp Media Engine";
+      case "ftp":
+        return "FTP / FTPS Engine";
+      case "data":
+        return "Data URI Decoder";
+      case "webkit":
+        return "Browser Capture Stream";
+      default:
+        return item.quality_label === "Debrid Direct"
+          ? "Debrid Multi-Chunk"
+          : item.supports_range
+            ? "Multi-Chunk HTTP"
+            : "HTTP Stream";
+    }
+  }
+
   function syncDebridUi() {
     const prov = state.settings.debrid_provider || "none";
     const row = $("#debrid-key-row");
     if (row) row.classList.toggle("hidden", prov === "none");
+    const keyInput = $("#set-debrid-api-key");
+    if (keyInput) {
+      const placeholders = {
+        alldebrid: "Paste AllDebrid API key (alldebrid.com/apikeys)…",
+        realdebrid: "Paste Real-Debrid API token (real-debrid.com/apitoken)…",
+        debridlink: "Paste Debrid-Link API key (debrid-link.com/webapp/apikey)…",
+        premiumize: "Paste Premiumize API key (premiumize.me/account)…",
+        torbox: "Paste TorBox API key (torbox.app/settings)…",
+      };
+      keyInput.placeholder = placeholders[prov] || "Paste API key…";
+    }
   }
 
   function setCookiesStatus(text, kind) {
@@ -603,6 +639,9 @@
     if ($("#set-debrid-api-key") && document.activeElement !== $("#set-debrid-api-key")) {
       $("#set-debrid-api-key").value = state.settings.debrid_api_key || "";
     }
+    if ($("#set-premium-multi-chunk")) {
+      $("#set-premium-multi-chunk").checked = !!state.settings.premium_multi_chunk;
+    }
     syncDebridUi();
     syncTorrentEngineUi();
     syncCaptureBrowserUi();
@@ -721,6 +760,9 @@
     batchSel.classList.toggle("hidden", !hasMedia);
     if (batchSel._syncCustomLabel) batchSel._syncCustomLabel();
 
+    const sortFastBtn = $("#btn-grabber-sort-fastest");
+    if (sortFastBtn) sortFastBtn.classList.toggle("hidden", state.grabbed.length < 2);
+
     const pill = $("#analyzing-pill");
     const beam = $("#omnibar-shell");
     if (state.analyzingCount > 0) {
@@ -734,11 +776,26 @@
   }
 
   // ---------------- Render Downloads (Flicker-Free In-Place Patching) ----------------
-  function buildDownloadCardHtml(d) {
+  function progressVisualState(d) {
     const pct = d.total_bytes > 0
       ? Math.min(100, (d.downloaded_bytes / d.total_bytes) * 100)
-      : d.status === "completed" ? 100 : 0;
-    const isIndet = d.status === "downloading" && d.total_bytes <= 0;
+      : (d.status === "completed" || d.status === "seeding") ? 100 : 0;
+    const isConnecting = d.status === "downloading" && Number(d.downloaded_bytes || 0) === 0 && Number(d.total_bytes || 0) > 0;
+    const isExtract = d.status === "extracting";
+    const isIndet = (d.status === "downloading" && Number(d.total_bytes || 0) <= 0) || isExtract;
+    const isEmpty = !isIndet && !isConnecting && pct <= 0.1;
+    const pctText = isExtract
+      ? "Extracting…"
+      : d.status === "seeding"
+        ? "Seeding"
+        : isIndet
+          ? (d.status === "downloading" && d.downloaded_bytes > 0 ? formatBytes(d.downloaded_bytes) : "…")
+          : `${pct.toFixed(0)}%`;
+    return { pct, isConnecting, isExtract, isIndet, isEmpty, pctText };
+  }
+
+  function buildDownloadCardHtml(d) {
+    const { pct, isConnecting, isIndet, isEmpty, pctText } = progressVisualState(d);
     const statusLabel = d.status === "extracting"
       ? "Extracting"
       : d.status === "seeding"
@@ -777,7 +834,7 @@
               ${d.is_live ? `<span class="chip status-live">● LIVE</span>` : ""}
               <span class="chip status-${esc(d.status)}" data-role="status-chip">${esc(statusLabel)}</span>
               <span data-role="quota-chip-wrap">${quotaChipHtml}</span>
-              <span class="chip">${esc(d.quality_label)}</span>
+              <span class="chip" data-role="quality-chip">${esc(d.quality_label)}</span>
               ${d.bitrate_kbps > 0 ? `<span class="chip">${esc(formatBitrate(d.bitrate_kbps))}</span>` : ""}
             </div>
             <div class="dl-meta-row" data-role="meta-row">
@@ -790,7 +847,7 @@
             </div>
           </div>
           <div class="dl-actions">
-            <span class="dl-meta-mono" data-role="pct">${isIndet ? "…" : `${pct.toFixed(0)}%`}</span>
+            <span class="dl-meta-mono" data-role="pct">${esc(pctText)}</span>
             <span data-role="primary-btn">${primaryActionButtonHtml(d)}</span>
             <button class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="Open Folder">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
@@ -800,7 +857,7 @@
             </button>
           </div>
         </div>
-        <div class="progress-track ${isIndet ? "indeterminate" : ""}" data-role="track">
+        <div class="progress-track ${isIndet ? "indeterminate" : ""} ${isConnecting ? "connecting" : ""} ${isEmpty ? "is-empty" : ""}" data-role="track">
           <div class="progress-fill" data-role="fill" style="width:${pct.toFixed(1)}%"></div>
         </div>
         <div data-role="chunks-wrap">${chunkStrip}</div>
@@ -808,10 +865,7 @@
   }
 
   function patchDownloadCard(card, d) {
-    const pct = d.total_bytes > 0
-      ? Math.min(100, (d.downloaded_bytes / d.total_bytes) * 100)
-      : d.status === "completed" ? 100 : 0;
-    const isIndet = d.status === "downloading" && d.total_bytes <= 0;
+    const { pct, isConnecting, isIndet, isEmpty, pctText } = progressVisualState(d);
     const prevStatus = card.dataset.status;
 
     if (prevStatus !== d.status) {
@@ -832,13 +886,22 @@
       if (pWrap) pWrap.innerHTML = primaryActionButtonHtml(d);
     }
 
+    const qChip = card.querySelector('[data-role="quality-chip"]');
+    if (qChip && qChip.textContent !== d.quality_label) {
+      qChip.textContent = d.quality_label;
+    }
+
     const qWrap = card.querySelector('[data-role="quota-chip-wrap"]');
     if (qWrap) {
       const nowSec = Date.now() / 1000;
       const quotaRem = d.status === "paused" && d.quota_reset_at > nowSec ? Math.round(d.quota_reset_at - nowSec) : 0;
-      qWrap.innerHTML = quotaRem > 0
+      const qHtml = quotaRem > 0
         ? `<span class="chip status-quota-wait" data-quota-reset="${esc(d.quota_reset_at)}">Resets in ${esc(formatCountdown(quotaRem))}</span>`
         : "";
+      if (qWrap.dataset.prevQ !== qHtml) {
+        qWrap.dataset.prevQ = qHtml;
+        qWrap.innerHTML = qHtml;
+      }
     }
 
     const nameEl = card.querySelector(".dl-filename");
@@ -855,20 +918,28 @@
       : "";
     const metaEl = card.querySelector('[data-role="meta-row"]');
     if (metaEl) {
-      metaEl.innerHTML = `
+      const nextMeta = `
         <span>${esc(d.package_name)}</span>
         <span>•</span>
         <span class="dl-meta-mono">${esc(sizeStr)}</span>
         ${d.status === "downloading" ? `<span>•</span><span class="dl-meta-mono">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span>ETA ${esc(formatEta(d.eta_seconds))}</span>` : ""}
         ${torrentMetaHtml}
         ${d.error ? `<span>•</span><span style="color:var(--accent-rose)">${esc(d.error)}</span>` : ""}`;
+      if (metaEl.dataset.prevMeta !== nextMeta) {
+        metaEl.dataset.prevMeta = nextMeta;
+        metaEl.innerHTML = nextMeta;
+      }
     }
 
     const pctEl = card.querySelector('[data-role="pct"]');
-    if (pctEl) pctEl.textContent = isIndet ? "…" : `${pct.toFixed(0)}%`;
+    if (pctEl && pctEl.textContent !== pctText) pctEl.textContent = pctText;
 
     const trackEl = card.querySelector('[data-role="track"]');
-    if (trackEl) trackEl.classList.toggle("indeterminate", isIndet);
+    if (trackEl) {
+      trackEl.classList.toggle("indeterminate", isIndet);
+      trackEl.classList.toggle("connecting", isConnecting);
+      trackEl.classList.toggle("is-empty", isEmpty);
+    }
 
     const fillEl = card.querySelector('[data-role="fill"]');
     if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
@@ -1001,6 +1072,14 @@
       : (g.size_bytes > 0 ? `${g.size_estimated ? "~" : ""}${formatBytes(g.size_bytes)}` : "Size auto");
     const bitrateText = formatBitrate(g.bitrate_kbps);
 
+    const speedBadge = g.speed_tier === "debrid"
+      ? `<span class="chip status-debrid" title="Unlocked via Debrid multi-chunk CDN">⚡ Debrid</span>`
+      : g.speed_tier === "throttled"
+        ? `<span class="chip status-throttled" title="Free host limits speed/connections — pick another mirror or connect Debrid if available">Slow Free Tier</span>`
+        : g.speed_tier === "fast" && state.grabbed.length > 1
+          ? `<span class="chip status-fast" title="Fast uncapped mirror">Fast Mirror</span>`
+          : "";
+
     return `
       <div class="grab-card glass-card" data-grab-id="${esc(g.id)}" data-category="${esc(g.category)}">
         <input type="checkbox" class="grab-checkbox" data-grab-sel="${esc(g.id)}" ${g.selected ? "checked" : ""} />
@@ -1008,6 +1087,7 @@
         <div class="grab-fields">
           <div class="grab-title-wrap">
             <input type="text" class="grab-name-input" data-grab-name="${esc(g.id)}" value="${esc(g.filename)}" />
+            ${speedBadge}
             ${sizeBadge}
           </div>
           <div class="dl-meta-row">
@@ -1089,8 +1169,10 @@
       }
     }
 
+    const prevScroll = container.scrollTop;
     container.innerHTML = htmlParts.join("");
     container.querySelectorAll("select[data-custom-select='true']").forEach((sel) => enhanceSelect(sel));
+    container.scrollTop = prevScroll;
   }
 
   // ---------------- Render History ----------------
@@ -1146,6 +1228,7 @@
     const drawer = $("#inspector-drawer");
     if (!state.inspectedId) {
       state.renderedInspectorId = null;
+      state.renderedInspectorStatus = null;
       state.deleteConfirmId = null;
       drawer.classList.add("hidden");
       return;
@@ -1154,39 +1237,51 @@
     if (!item) {
       state.inspectedId = null;
       state.renderedInspectorId = null;
+      state.renderedInspectorStatus = null;
       drawer.classList.add("hidden");
       return;
     }
     drawer.classList.remove("hidden");
     $("#insp-filename").textContent = item.filename;
 
-    if (!forceRebuild && state.renderedInspectorId === item.id) {
+    const { pct, isIndet, isEmpty, pctText } = progressVisualState(item);
+    if (!forceRebuild && state.renderedInspectorId === item.id && state.renderedInspectorStatus === item.status) {
       const statusEl = $("#insp-status-val");
       const bytesEl = $("#insp-bytes-val");
+      const inspPctEl = $("#insp-progress-pct");
+      const inspTrackEl = $("#insp-progress-track");
+      const inspFillEl = $("#insp-progress-fill");
       if (statusEl) {
-        statusEl.textContent = `${item.status.toUpperCase()} • ${item.engine === "ytdlp" ? "yt-dlp Media Engine" : item.engine === "ftp" ? "FTP Engine" : "Multi-Chunk HTTP"} (${item.quality_label})`;
+        statusEl.textContent = `${item.status.toUpperCase()} • ${engineLabel(item)} (${item.quality_label})`;
       }
       if (bytesEl) {
         bytesEl.textContent = `${formatBytes(item.downloaded_bytes)} / ${item.total_bytes > 0 ? formatBytes(item.total_bytes) : "Unknown"}`;
       }
+      if (inspPctEl) inspPctEl.textContent = pctText;
+      if (inspTrackEl) {
+        inspTrackEl.classList.toggle("indeterminate", isIndet);
+        inspTrackEl.classList.toggle("is-empty", isEmpty);
+      }
+      if (inspFillEl) inspFillEl.style.width = `${pct.toFixed(1)}%`;
       if (item.chunks && item.chunks.length) {
         const fills = $$("#insp-chunks .progress-fill");
         const pcts = $$("#insp-chunks .chunk-pct");
         if (fills.length === item.chunks.length) {
           item.chunks.forEach((c, idx) => {
             const span = Math.max(1, c.end - c.start + 1);
-            const pct = Math.min(100, ((c.current - c.start) / span) * 100);
-            fills[idx].style.width = `${pct.toFixed(1)}%`;
-            if (pcts[idx]) pcts[idx].textContent = `${pct.toFixed(0)}%`;
+            const cpct = Math.min(100, ((c.current - c.start) / span) * 100);
+            fills[idx].style.width = `${cpct.toFixed(1)}%`;
+            if (pcts[idx]) pcts[idx].textContent = `${cpct.toFixed(0)}%`;
           });
           return;
         }
-      } else if (item.status !== "completed") {
+      } else {
         return;
       }
     }
 
     state.renderedInspectorId = item.id;
+    state.renderedInspectorStatus = item.status;
     const chunksHtml = item.chunks && item.chunks.length
       ? `<div class="insp-block">
            <div class="insp-label">Parallel Chunk Connections (${item.chunks.length})</div>
@@ -1233,17 +1328,23 @@
     $("#inspector-body").innerHTML = `
       <div class="insp-block">
         <div class="insp-label">Status &amp; Engine</div>
-        <div class="insp-value" id="insp-status-val">${esc(item.status.toUpperCase())} • ${esc(item.engine === "ytdlp" ? "yt-dlp Media Engine" : item.engine === "ftp" ? "FTP Engine" : "Multi-Chunk HTTP")} (${esc(item.quality_label)})</div>
+        <div class="insp-value" id="insp-status-val">${esc(item.status.toUpperCase())} • ${esc(engineLabel(item))} (${esc(item.quality_label)})</div>
+      </div>
+      <div class="insp-block">
+        <div class="insp-progress-head">
+          <div class="insp-label">Transferred</div>
+          <span class="dl-meta-mono" id="insp-progress-pct">${esc(pctText)}</span>
+        </div>
+        <div class="insp-value" id="insp-bytes-val">${esc(formatBytes(item.downloaded_bytes))} / ${item.total_bytes > 0 ? esc(formatBytes(item.total_bytes)) : "Unknown"}</div>
+        <div class="progress-track insp-progress-track ${isIndet ? "indeterminate" : ""} ${isEmpty ? "is-empty" : ""}" id="insp-progress-track">
+          <div class="progress-fill" id="insp-progress-fill" style="width:${pct.toFixed(1)}%"></div>
+        </div>
       </div>
       ${item.bitrate_kbps > 0 || (item.container && item.container !== "auto") || (item.codec && item.codec !== "auto") ? `
       <div class="insp-block">
         <div class="insp-label">Media Stream Profile</div>
         <div class="insp-value">${[item.container && item.container !== "auto" ? item.container.toUpperCase() : "", item.codec && item.codec !== "auto" ? item.codec.toUpperCase() : "", formatBitrate(item.bitrate_kbps)].filter(Boolean).join(" • ")}</div>
       </div>` : ""}
-      <div class="insp-block">
-        <div class="insp-label">Transferred</div>
-        <div class="insp-value" id="insp-bytes-val">${esc(formatBytes(item.downloaded_bytes))} / ${item.total_bytes > 0 ? esc(formatBytes(item.total_bytes)) : "Unknown"}</div>
-      </div>
       <div class="insp-block">
         <div class="insp-label">Source URL</div>
         <div class="insp-value">${esc(item.url)}</div>
@@ -2047,6 +2148,13 @@
       if (e.target._syncCustomLabel) e.target._syncCustomLabel();
       callBackend("grabber_set_all_format", { selected_format: fmt });
     });
+    if ($("#btn-grabber-sort-fastest")) {
+      $("#btn-grabber-sort-fastest").addEventListener("click", () => {
+        callBackend("grabber_sort_fastest").then(() =>
+          showToast("Sorted by Speed", "Fastest mirrors and Debrid links moved to the top.", "info")
+        );
+      });
+    }
     $("#btn-grabber-batch-dir").addEventListener("click", () => {
       callBackend("pick_folder", { initial: state.settings.download_dir }).then((res) => {
         if (res && res.path) {
@@ -2458,16 +2566,38 @@
       $("#set-debrid-provider").addEventListener("change", (e) => {
         updateSetting({ debrid_provider: e.target.value });
         syncDebridUi();
+        const stEl = $("#debrid-test-status");
+        if (stEl) {
+          stEl.textContent = "Enter key and click Test Key to verify account";
+          stEl.style.color = "";
+        }
       });
     }
     if ($("#set-debrid-api-key")) {
       $("#set-debrid-api-key").addEventListener("change", (e) => updateSetting({ debrid_api_key: e.target.value.trim() }));
     }
+    if ($("#btn-toggle-debrid-key")) {
+      $("#btn-toggle-debrid-key").addEventListener("click", () => {
+        const keyInput = $("#set-debrid-api-key");
+        const btn = $("#btn-toggle-debrid-key");
+        if (!keyInput || !btn) return;
+        const hidden = keyInput.type === "password";
+        keyInput.type = hidden ? "text" : "password";
+        btn.textContent = hidden ? "Hide" : "Show";
+      });
+    }
+    if ($("#set-premium-multi-chunk")) {
+      $("#set-premium-multi-chunk").addEventListener("change", (e) =>
+        updateSetting({ premium_multi_chunk: e.target.checked })
+      );
+    }
     if ($("#btn-test-debrid")) {
       $("#btn-test-debrid").addEventListener("click", () => {
         const prov = ($("#set-debrid-provider") && $("#set-debrid-provider").value) || state.settings.debrid_provider;
         const key = ($("#set-debrid-api-key") && $("#set-debrid-api-key").value.trim()) || state.settings.debrid_api_key || "";
+        const btn = $("#btn-test-debrid");
         const stEl = $("#debrid-test-status");
+        if (btn) btn.disabled = true;
         if (stEl) {
           stEl.textContent = "Verifying key…";
           stEl.style.color = "";
@@ -2484,6 +2614,8 @@
             stEl.textContent = err.message;
             stEl.style.color = "var(--accent-rose)";
           }
+        }).finally(() => {
+          if (btn) btn.disabled = false;
         });
       });
     }

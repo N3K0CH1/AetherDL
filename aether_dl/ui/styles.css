@@ -933,9 +933,13 @@ html[data-theme="light"] .settings-card::before {
   pointer-events: none;
 }
 
+.omnibar-shell.scanning {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
 .omnibar-shell.scanning .scan-beam {
   opacity: 1;
-  animation: scanSweep 1.25s linear infinite;
+  animation: scanSweep 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 @keyframes scanSweep {
@@ -1490,7 +1494,28 @@ html[data-density="compact"] .dl-card {
   height: 9px;
   border-radius: var(--radius-pill);
   background: var(--track-bg);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22);
   overflow: hidden;
+}
+
+html[data-theme="light"] .progress-track {
+  border-color: rgba(15, 23, 42, 0.08);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.progress-track.connecting::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.42), transparent);
+  animation: connectingSweep 1.35s ease-in-out infinite;
+}
+
+@keyframes connectingSweep {
+  0%   { transform: translateX(-110%); }
+  100% { transform: translateX(260%); }
 }
 
 .progress-fill {
@@ -1523,11 +1548,17 @@ html[data-density="compact"] .dl-card {
   right: 0;
   top: 50%;
   transform: translateY(-50%);
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 0 8px #fff, 0 0 14px var(--cat-color);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.dl-card.status-downloading .progress-track:not(.is-empty):not(.indeterminate):not(.connecting) .progress-fill::after,
+.insp-progress-track:not(.is-empty):not(.indeterminate) .progress-fill::after {
   opacity: 0.92;
 }
 
@@ -1535,16 +1566,51 @@ html[data-density="compact"] .dl-card {
   background-image: linear-gradient(90deg, var(--accent-emerald), var(--accent-cyan));
   background-size: 100% 100%;
 }
-.dl-card.status-completed .progress-fill::after { opacity: 0; }
+
+.dl-card.status-seeding .progress-fill {
+  background-image: linear-gradient(90deg, var(--accent-cyan), var(--accent-emerald), var(--accent-cyan));
+  background-size: 240px 100%;
+  animation: liquidShimmer 2.6s linear infinite, seedingPulse 2.4s ease-in-out infinite;
+}
+
+@keyframes seedingPulse {
+  0%, 100% { opacity: 0.85; }
+  50%      { opacity: 1; }
+}
+
+.dl-card.status-paused .progress-fill {
+  background-image: linear-gradient(90deg, color-mix(in srgb, var(--accent-amber) 75%, transparent), var(--accent-amber));
+  background-size: 100% 100%;
+  box-shadow: none;
+  opacity: 0.78;
+}
+
+.dl-card.status-failed .progress-track {
+  border-color: rgba(251, 113, 133, 0.35);
+}
+.dl-card.status-failed .progress-fill {
+  background-image: linear-gradient(90deg, color-mix(in srgb, var(--accent-rose) 80%, transparent), var(--accent-rose));
+  background-size: 100% 100%;
+  box-shadow: none;
+}
+
+.dl-card.status-extracting .progress-fill {
+  width: 42% !important;
+  background-image: linear-gradient(90deg, transparent, var(--accent-indigo), var(--accent-cyan), transparent);
+  background-size: 100% 100%;
+  animation: indeterminateWave 1.35s ease-in-out infinite;
+}
 
 .progress-track.indeterminate .progress-fill {
-  width: 38% !important;
-  animation: indeterminateWave 1.5s ease-in-out infinite, liquidShimmer 2s linear infinite;
+  width: 40% !important;
+  background-image: linear-gradient(90deg, transparent, var(--accent-cyan), var(--accent-indigo), transparent);
+  background-size: 100% 100%;
+  animation: indeterminateWave 1.45s ease-in-out infinite;
 }
 
 @keyframes indeterminateWave {
   0%   { transform: translateX(-110%); }
-  100% { transform: translateX(290%); }
+  100% { transform: translateX(280%); }
 }
 
 @keyframes liquidShimmer {
@@ -1555,7 +1621,7 @@ html[data-density="compact"] .dl-card {
 .chunk-strip {
   display: grid;
   gap: 3px;
-  height: 4px;
+  height: 5px;
 }
 .chunk-seg {
   border-radius: 99px;
@@ -1564,7 +1630,7 @@ html[data-density="compact"] .dl-card {
 }
 .chunk-seg-fill {
   height: 100%;
-  background: linear-gradient(90deg, var(--accent-cyan), var(--accent-pink));
+  background: linear-gradient(90deg, var(--accent-cyan), var(--cat-color));
   transition: width 0.25s ease;
 }
 
@@ -2280,7 +2346,7 @@ html[data-density="compact"] .dl-card {
 
 /* ---------------- Host Quotas, Torrents & Debrid ---------------- */
 .chip.status-quota-wait {
-  color: #fbbf24;
+  color: var(--accent-amber);
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(245, 158, 11, 0.42);
   font-family: var(--font-mono);
@@ -2290,6 +2356,37 @@ html[data-density="compact"] .dl-card {
   color: var(--accent-cyan);
   background: rgba(56, 189, 248, 0.15);
   border-color: rgba(56, 189, 248, 0.4);
+}
+
+.chip.status-debrid {
+  color: var(--accent-indigo);
+  background: rgba(129, 140, 248, 0.16);
+  border-color: rgba(129, 140, 248, 0.45);
+}
+
+.chip.status-fast {
+  color: var(--accent-emerald);
+  background: rgba(52, 211, 153, 0.14);
+  border-color: rgba(52, 211, 153, 0.4);
+}
+
+.chip.status-throttled {
+  color: var(--accent-amber);
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.36);
+}
+
+.insp-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.insp-progress-track {
+  height: 7px;
+  margin-top: 2px;
+  --cat-color: var(--accent-cyan);
 }
 
 .engine-mini-pill {
@@ -2308,7 +2405,7 @@ html[data-density="compact"] .dl-card {
   background: rgba(52, 211, 153, 0.12);
 }
 .engine-mini-pill.missing {
-  color: #fbbf24;
+  color: var(--accent-amber);
   border-color: rgba(245, 158, 11, 0.4);
   background: rgba(245, 158, 11, 0.12);
 }
@@ -2400,7 +2497,7 @@ html[data-density="compact"] .dl-card {
 /* Dedicated Host Quotas View & Nav Badge */
 .nav-badge.quota-warn {
   background: rgba(245, 158, 11, 0.22);
-  color: #fbbf24;
+  color: var(--accent-amber);
   border: 1px solid rgba(245, 158, 11, 0.45);
 }
 

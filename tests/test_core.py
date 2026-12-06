@@ -4124,6 +4124,195 @@ class AetherCoreTests(unittest.TestCase):
         self.assertIn("!e.altKey", app_js)
         self.assertIn("renderedHistorySig", app_js)
 
+    def test_multi_chunk_all_hosts_setting(self) -> None:
+        cfg_default = AppSettings.from_dict({})
+        self.assertFalse(cfg_default.multi_chunk_all_hosts)
+
+        cfg_all = AppSettings.from_dict({"multi_chunk_all_hosts": True, "chunks_per_download": 6})
+        self.assertTrue(cfg_all.multi_chunk_all_hosts)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "mc_all.db"
+            db = Database(db_path)
+            db.save_settings(cfg_all)
+            self.assertTrue(db.load_settings().multi_chunk_all_hosts)
+
+            dm = DownloadManager(db, cfg_default)
+            try:
+                dm._single_conn_hosts.add("example.invalid")
+                # Default: strict hoster and dynamically downshifted host are capped to 1
+                self.assertEqual(
+                    dm._effective_chunks_for_item(
+                        "https://rapidgator.net/file/123",
+                        "https://pr1.rapidgator.net/dl/file.zip",
+                        "rapidgator",
+                        6,
+                        supports_range=False,
+                    ),
+                    1,
+                )
+                self.assertEqual(
+                    dm._effective_chunks_for_item(
+                        "https://example.invalid/a.bin",
+                        "https://example.invalid/a.bin",
+                        "",
+                        6,
+                        supports_range=True,
+                    ),
+                    1,
+                )
+
+                # Enabled: all hosts get desired chunks (still respects desired_chunks <= 1)
+                dm.update_settings(cfg_all)
+                self.assertEqual(
+                    dm._effective_chunks_for_item(
+                        "https://rapidgator.net/file/123",
+                        "https://pr1.rapidgator.net/dl/file.zip",
+                        "rapidgator",
+                        6,
+                        supports_range=False,
+                    ),
+                    6,
+                )
+                self.assertEqual(
+                    dm._effective_chunks_for_item(
+                        "https://example.invalid/a.bin",
+                        "https://example.invalid/a.bin",
+                        "",
+                        6,
+                        supports_range=True,
+                    ),
+                    6,
+                )
+                self.assertEqual(
+                    dm._effective_chunks_for_item(
+                        "https://rapidgator.net/file/123",
+                        "https://pr1.rapidgator.net/dl/file.zip",
+                        "rapidgator",
+                        1,
+                        supports_range=True,
+                    ),
+                    1,
+                )
+            finally:
+                dm.shutdown()
+                db.close()
+
+        repo_root = Path(__file__).resolve().parent.parent
+        index_html = (repo_root / "aether_dl" / "ui" / "index.html").read_text(encoding="utf-8")
+        app_js = (repo_root / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="set-multi-chunk-all-hosts"', index_html)
+        self.assertIn("multi_chunk_all_hosts", app_js)
+
+        # should_keep_browser_stream respects multi_chunk_all_hosts override
+        from aether_dl.web_capture import should_keep_browser_stream
+
+        self.assertTrue(should_keep_browser_stream("https://rapidgator.net/file/123", "https://pr1.rapidgator.net/dl/a.zip"))
+        self.assertFalse(
+            should_keep_browser_stream(
+                "https://rapidgator.net/file/123",
+                "https://pr1.rapidgator.net/dl/a.zip",
+                multi_chunk_all_hosts=True,
+            )
+        )
+
+        # Dynamic fallback override + Captured/no-Accept-Ranges HEAD probe -> stays multi-chunk
+        payload = os.urandom(2 * 1024 * 1024)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        range_hits = {"n": 0, "transient_503_sent": False}
+        hits_lock = threading.Lock()
+
+        class _FlakyMultiChunkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                # Deliberately omit Accept-Ranges on HEAD to verify Range: bytes=0-0 probe
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                rng = self.headers.get("Range") or ""
+                if rng.startswith("bytes="):
+                    spec = rng.replace("bytes=", "").strip()
+                    s_str, e_str = spec.split("-", 1)
+                    start = int(s_str) if s_str else 0
+                    end = int(e_str) if e_str else len(payload) - 1
+                    end = min(end, len(payload) - 1)
+                    if not (start == 0 and end == 0):
+                        with hits_lock:
+                            range_hits["n"] += 1
+                            send_503 = (start > 0 and not range_hits["transient_503_sent"])
+                            if send_503:
+                                range_hits["transient_503_sent"] = True
+                        if send_503:
+                            self.send_response(503)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                    body = payload[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+        srv = _ThreadedHTTPServer(("127.0.0.1", 0), _FlakyMultiChunkHandler)
+        srv_port = srv.server_address[1]
+        srv_t = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db = Database(Path(tmp) / "mc_override.db")
+                settings = AppSettings(
+                    download_dir=tmp,
+                    chunks_per_download=4,
+                    multi_chunk_all_hosts=True,
+                    auto_extract=False,
+                    notifications=False,
+                )
+                mgr = DownloadManager(db, settings)
+                try:
+                    item = DownloadItem(
+                        url=f"http://127.0.0.1:{srv_port}/file.bin",
+                        filename="forced_mc.bin",
+                        save_dir=tmp,
+                        quality_label="Captured",
+                        supports_range=False,
+                        total_bytes=0,
+                    )
+                    mgr.enqueue_items([item])
+                    deadline = time.monotonic() + 15.0
+                    final_snap = None
+                    while time.monotonic() < deadline:
+                        snap = mgr.get_snapshot()["downloads"][0]
+                        if snap["status"] == "completed":
+                            final_snap = snap
+                            break
+                        self.assertNotEqual(snap["status"], "failed", f"Download failed: {snap['error']}")
+                        time.sleep(0.05)
+                    self.assertIsNotNone(final_snap, "Forced multi-chunk download did not complete")
+                    self.assertEqual(len(final_snap["chunks"]), 4)
+                    self.assertTrue(range_hits["transient_503_sent"])
+                    self.assertNotIn("127.0.0.1", mgr._single_conn_hosts)
+                    out_file = Path(tmp) / final_snap["filename"]
+                    self.assertEqual(hashlib.sha256(out_file.read_bytes()).hexdigest(), expected_sha)
+                finally:
+                    mgr.shutdown()
+                    db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

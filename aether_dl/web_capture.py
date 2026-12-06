@@ -64,8 +64,15 @@ def should_handoff_to_http(probe_info: dict[str, Any] | None) -> bool:
     return bool(probe_info.get("supports_range") or int(probe_info.get("status_code") or 0) == 206)
 
 
-def should_keep_browser_stream(orig_url: str, final_url: str) -> bool:
+def should_keep_browser_stream(
+    orig_url: str,
+    final_url: str,
+    *,
+    multi_chunk_all_hosts: bool = False,
+) -> bool:
     """Return True when a captured host uses single-use or strict-TLS URLs that must stay in the browser stream."""
+    if multi_chunk_all_hosts:
+        return False
     from .downloader import DEBRID_CDN_HINTS, SINGLE_CONNECTION_HOSTS
 
     low_final = (final_url or "").lower()
@@ -2062,7 +2069,11 @@ class ChromiumCaptureManager:
             resolved_url=final_url,
             filename=fname,
             size_bytes=0,
-            supports_range=not should_keep_browser_stream(orig_url, final_url),
+            supports_range=not should_keep_browser_stream(
+                orig_url,
+                final_url,
+                multi_chunk_all_hosts=bool(getattr(self.bridge.settings, "multi_chunk_all_hosts", False)),
+            ),
             extra_headers=extra_headers,
             quality_label="Captured",
             auto_extract=self.bridge.settings.auto_extract,
@@ -2102,7 +2113,11 @@ class ChromiumCaptureManager:
         if cookie_hdr:
             extra_headers["Cookie"] = cookie_hdr
 
-        keep_browser = should_keep_browser_stream(cap_state["orig_url"], final_url)
+        keep_browser = should_keep_browser_stream(
+            cap_state["orig_url"],
+            final_url,
+            multi_chunk_all_hosts=bool(getattr(self.bridge.settings, "multi_chunk_all_hosts", False)),
+        )
         probe_info: dict[str, Any] | None = None
         if not keep_browser:
             try:
@@ -2779,7 +2794,11 @@ class CaptureSessionManager:
         if cookie_header:
             extra_headers["Cookie"] = cookie_header
 
-        keep_browser = should_keep_browser_stream(cap_state["orig_url"], final_url)
+        keep_browser = should_keep_browser_stream(
+            cap_state["orig_url"],
+            final_url,
+            multi_chunk_all_hosts=bool(getattr(self.bridge.settings, "multi_chunk_all_hosts", False)),
+        )
         probe_info: dict[str, Any] | None = None
         if not keep_browser:
             try:

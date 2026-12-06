@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.3.3")
+        self.assertEqual(APP_VERSION, "1.3.4")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.3.3")
+                self.assertEqual(init_data["app"]["version"], "1.3.4")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -4536,6 +4536,343 @@ class AetherCoreTests(unittest.TestCase):
                     self.assertEqual(hashlib.sha256((Path(tmp) / "single_use.bin").read_bytes()).hexdigest(), expected_sha)
                 finally:
                     mgr.shutdown()
+                    db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_v134_multi_chunk_probe_stepdown_premium_and_host_caps(self) -> None:
+        """Verify v1.3.4 multi-chunk fixes: probe_http Range fallback, adaptive step-down & TTL caps,
+        expired-URL refresh without poisoning, premium_multi_chunk end-to-end, domain-boundary matching,
+        soft host caps, Debrid CDN hints, and yt-dlp concurrent_fragment_downloads."""
+        import hashlib
+        import http.server
+        import socketserver
+        from unittest.mock import MagicMock, patch
+
+        from aether_dl.bridge import Bridge
+        from aether_dl.downloader import (
+            DEBRID_CDN_HINTS,
+            SOFT_CHUNK_CAP_HOSTS,
+            _host_matches_token,
+        )
+        from aether_dl.models import GrabbedItem
+        from aether_dl.net_utils import probe_http
+        from aether_dl.web_capture import should_handoff_to_http, should_keep_browser_stream
+
+        # 1. Domain-boundary matching prevents substring false positives
+        self.assertTrue(_host_matches_token("dl.rg.to", "rg.to"))
+        self.assertTrue(_host_matches_token("rg.to", "rg.to"))
+        self.assertFalse(_host_matches_token("org.today", "rg.to"))
+        self.assertTrue(_host_matches_token("s1.fileq.net", "fileq"))
+        self.assertFalse(_host_matches_token("filequeue.example.com", "fileq"))
+        self.assertTrue(_host_matches_token("k2s.cc", "k2s"))
+        self.assertFalse(_host_matches_token("myk2s.example.com", "k2s"))
+        self.assertTrue(_host_matches_token("dl1.fikper-cdn.net", "fikper-cdn"))
+        self.assertIn("debrid.link", DEBRID_CDN_HINTS)
+        self.assertIn("tb-cdn", DEBRID_CDN_HINTS)
+
+        # 2. Soft caps vs strict hosts & premium_multi_chunk browser stream bypass
+        self.assertTrue(should_keep_browser_stream("https://rapidgator.net/file/1", "https://pr1.rapidgator.net/dl/1"))
+        self.assertFalse(
+            should_keep_browser_stream(
+                "https://rapidgator.net/file/1",
+                "https://pr1.rapidgator.net/dl/1",
+                premium_multi_chunk=True,
+            )
+        )
+        self.assertFalse(should_keep_browser_stream("https://workupload.com/file/abc", "https://fs1.workupload.com/dl/abc"))
+        self.assertFalse(should_keep_browser_stream("https://vikingfile.com/f/abc", "https://cdn.vikingfile.com/abc"))
+        self.assertEqual(SOFT_CHUNK_CAP_HOSTS["workupload"], 4)
+        self.assertEqual(SOFT_CHUNK_CAP_HOSTS["send.cm"], 2)
+
+        payload = os.urandom(1_600_000)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        probe_stats = {"range_gets": 0, "max_part_len": 0}
+        stepdown_state = {"calls": 0}
+
+        class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        class _V134Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                if self.path == "/omit-ar":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                elif self.path == "/omit-clen":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                elif self.path == "/ar-none":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Accept-Ranges", "none")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                elif self.path == "/head-404":
+                    self.send_response(404)
+                    self.end_headers()
+                elif self.path in ("/max2", "/expired", "/fresh", "/premium-cap"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    if self.path != "/premium-cap":
+                        self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                rng = self.headers.get("Range") or ""
+                if self.path == "/ar-none":
+                    probe_stats["range_gets"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    return
+                if self.path == "/expired":
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if rng.startswith("bytes="):
+                    s_str, e_str = rng.replace("bytes=", "").strip().split("-", 1)
+                    start = int(s_str) if s_str else 0
+                    end = min(int(e_str) if e_str else len(payload) - 1, len(payload) - 1)
+                    span = end - start + 1
+                    if self.path == "/max2" and span < (len(payload) // 2):
+                        # Reject 8-chunk (200KB) and 4-chunk (400KB) ranges; allow 2-chunk (800KB)
+                        stepdown_state["calls"] += 1
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    body = payload[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+        srv = _ThreadedHTTPServer(("127.0.0.1", 0), _V134Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            # 3. probe_http discovers Range & size when HEAD omits Accept-Ranges, omits Content-Length, or returns 404
+            info_ar = probe_http(f"http://127.0.0.1:{port}/omit-ar")
+            self.assertTrue(info_ar["supports_range"])
+            self.assertEqual(info_ar["content_length"], len(payload))
+            self.assertTrue(should_handoff_to_http(info_ar))
+
+            info_cl = probe_http(f"http://127.0.0.1:{port}/omit-clen")
+            self.assertTrue(info_cl["supports_range"])
+            self.assertEqual(info_cl["content_length"], len(payload))
+
+            info_404 = probe_http(f"http://127.0.0.1:{port}/head-404")
+            self.assertTrue(info_404["supports_range"])
+            self.assertEqual(info_404["content_length"], len(payload))
+
+            # Explicit Accept-Ranges: none does NOT trigger an extra Range GET
+            before_gets = probe_stats["range_gets"]
+            info_none = probe_http(f"http://127.0.0.1:{port}/ar-none")
+            self.assertFalse(info_none["supports_range"])
+            self.assertEqual(probe_stats["range_gets"], before_gets)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                db = Database(Path(tmp) / "v134.db")
+                cfg = AppSettings(download_dir=tmp, chunks_per_download=8, auto_extract=False, notifications=False)
+                dm = DownloadManager(db, cfg)
+                try:
+                    # 4. Effective chunks: soft caps, Debrid hints, domain boundaries
+                    self.assertEqual(dm._effective_chunks_for_item("https://workupload.com/file/abc", "https://fs1.workupload.com/abc", "workupload", 8), 4)
+                    self.assertEqual(dm._effective_chunks_for_item("https://send.cm/abc123", "https://fs1.send.cm/file.zip", "sendcm", 8), 2)
+                    self.assertEqual(dm._effective_chunks_for_item("https://org.today/file.zip", "https://org.today/file.zip", "", 8), 8)
+                    self.assertEqual(dm._effective_chunks_for_item("https://rapidgator.net/file/1", "https://dl2.debrid.link/d/1", "rapidgator", 8), 8)
+                    self.assertEqual(dm._effective_chunks_for_item("https://rapidgator.net/file/1", "https://cdn.tb-cdn.net/d/1", "rapidgator", 8), 8)
+
+                    # 5. Adaptive step-down: 8 -> 4 -> 2 succeeds in 2-chunk mode without poisoning to 1
+                    it_step = DownloadItem(
+                        url=f"http://127.0.0.1:{port}/max2",
+                        filename="max2.bin",
+                        save_dir=tmp,
+                        total_bytes=len(payload),
+                        supports_range=True,
+                        auto_extract=False,
+                    )
+                    dm.enqueue_items([it_step])
+                    deadline = time.monotonic() + 10.0
+                    snap_step = None
+                    while time.monotonic() < deadline:
+                        s = next(d for d in dm.get_snapshot()["downloads"] if d["id"] == it_step.id)
+                        if s["status"] == "completed":
+                            snap_step = s
+                            break
+                        self.assertNotEqual(s["status"], "failed", f"Step-down failed: {s['error']}")
+                        time.sleep(0.05)
+                    self.assertIsNotNone(snap_step)
+                    self.assertEqual(len(snap_step["chunks"]), 2)
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "max2.bin").read_bytes()).hexdigest(), expected_sha)
+                    self.assertNotIn("127.0.0.1", dm._single_conn_hosts)
+                    self.assertEqual(dm._get_runtime_host_cap(("127.0.0.1",)), 2)
+
+                    # 6. Runtime host cap TTL expires cleanly (restoring full chunks)
+                    dm._record_runtime_host_cap(("expire-test.example",), 1, ttl=1.0)
+                    self.assertIn("expire-test.example", dm._single_conn_hosts)
+                    self.assertEqual(dm._get_runtime_host_cap(("expire-test.example",)), 1)
+                    with dm._lock:
+                        dm._host_chunk_caps["expire-test.example"] = (1, time.monotonic() - 1.0)
+                    self.assertIsNone(dm._get_runtime_host_cap(("expire-test.example",)))
+                    self.assertNotIn("expire-test.example", dm._single_conn_hosts)
+
+                    # Clear 127.0.0.1 cap before expired-URL and premium tests
+                    with dm._lock:
+                        dm._host_chunk_caps.clear()
+                        dm._single_conn_hosts.clear()
+
+                    # 7. Expired CDN URL (403) refreshes without stepping down or poisoning host caps
+                    fresh_item = GrabbedItem(
+                        url="https://gofile.io/d/demo123",
+                        resolved_url=f"http://127.0.0.1:{port}/fresh",
+                        filename="refreshed.bin",
+                        package_name="GoFile",
+                        size_bytes=len(payload),
+                        supports_range=True,
+                        status="ready",
+                    )
+                    it_exp = DownloadItem(
+                        url="https://gofile.io/d/demo123",
+                        resolved_url=f"http://127.0.0.1:{port}/expired",
+                        filename="refreshed.bin",
+                        save_dir=tmp,
+                        total_bytes=len(payload),
+                        supports_range=True,
+                        host_key="gofile",
+                        extra_headers={"Cookie": "accountToken=tok"},
+                        auto_extract=False,
+                    )
+                    with patch("aether_dl.downloader.resolve_file_host", return_value=[fresh_item]):
+                        dm.enqueue_items([it_exp])
+                        deadline = time.monotonic() + 10.0
+                        snap_exp = None
+                        while time.monotonic() < deadline:
+                            s = next(d for d in dm.get_snapshot()["downloads"] if d["id"] == it_exp.id)
+                            if s["status"] == "completed":
+                                snap_exp = s
+                                break
+                            self.assertNotEqual(s["status"], "failed", f"Refresh failed: {s['error']}")
+                            time.sleep(0.05)
+                    self.assertIsNotNone(snap_exp)
+                    self.assertEqual(len(snap_exp["chunks"]), 8)
+                    self.assertIsNone(dm._get_runtime_host_cap(("gofile", "127.0.0.1")))
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "refreshed.bin").read_bytes()).hexdigest(), expected_sha)
+
+                    # 8. premium_multi_chunk probes Captured item with supports_range=False & downloads multi-chunk
+                    dm.update_settings(
+                        AppSettings(
+                            download_dir=tmp,
+                            chunks_per_download=4,
+                            premium_multi_chunk=True,
+                            auto_extract=False,
+                            notifications=False,
+                        )
+                    )
+                    it_prem = DownloadItem(
+                        url="https://rapidgator.net/file/999/prem.bin",
+                        resolved_url=f"http://127.0.0.1:{port}/premium-cap",
+                        filename="prem.bin",
+                        save_dir=tmp,
+                        quality_label="Captured",
+                        supports_range=False,
+                        total_bytes=0,
+                        host_key="rapidgator",
+                        extra_headers={"Cookie": "user__=paid"},
+                        auto_extract=False,
+                    )
+                    dm.enqueue_items([it_prem])
+                    deadline = time.monotonic() + 10.0
+                    snap_prem = None
+                    while time.monotonic() < deadline:
+                        s = next(d for d in dm.get_snapshot()["downloads"] if d["id"] == it_prem.id)
+                        if s["status"] == "completed":
+                            snap_prem = s
+                            break
+                        self.assertNotEqual(s["status"], "failed", f"Premium download failed: {s['error']}")
+                        time.sleep(0.05)
+                    self.assertIsNotNone(snap_prem)
+                    self.assertEqual(len(snap_prem["chunks"]), 4)
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "prem.bin").read_bytes()).hexdigest(), expected_sha)
+
+                    # 9. Re-download of Captured filehost resets quality_label to Direct
+                    win = MagicMock()
+                    win.settings = dm.settings
+                    br = Bridge(win, db, dm, dm.settings)
+                    with patch.object(dm, "enqueue_items") as enq_mock:
+                        br._execute_action("download_redownload", {"id": it_prem.id})
+                        self.assertEqual(enq_mock.call_count, 1)
+                        re_item = enq_mock.call_args[0][0][0]
+                        self.assertEqual(re_item.quality_label, "Direct")
+
+                    # 10. yt-dlp sets concurrent_fragment_downloads for non-live media and omits for live
+                    captured_ydl_opts: list[dict[str, object]] = []
+
+                    class _FakeYdl:
+                        def __init__(self, opts: dict[str, object]) -> None:
+                            captured_ydl_opts.append(dict(opts))
+
+                        def __enter__(self) -> "_FakeYdl":
+                            return self
+
+                        def __exit__(self, *args: object) -> bool:
+                            return False
+
+                        def extract_info(self, url: str, download: bool = True) -> dict[str, object]:
+                            out = Path(tmp) / "vid_test.mp4"
+                            out.write_bytes(b"video")
+                            return {"_filename": str(out)}
+
+                        def prepare_filename(self, info: dict[str, object]) -> str:
+                            return str(info["_filename"])
+
+                    it_vod = DownloadItem(
+                        url="https://example.com/watch?v=1",
+                        filename="vid_test.mp4",
+                        save_dir=tmp,
+                        engine="ytdlp",
+                        is_live=False,
+                        auto_extract=False,
+                    )
+                    it_live = DownloadItem(
+                        url="https://example.com/live/1",
+                        filename="live_test.mp4",
+                        save_dir=tmp,
+                        engine="ytdlp",
+                        is_live=True,
+                        auto_extract=False,
+                    )
+                    with dm._lock:
+                        dm._items[it_vod.id] = it_vod
+                        dm._items[it_live.id] = it_live
+                    with patch("aether_dl.downloader.yt_dlp") as mock_ydl_mod:
+                        mock_ydl_mod.YoutubeDL = _FakeYdl
+                        dm._download_ytdlp(it_vod.id, threading.Event(), threading.Event())
+                        dm._download_ytdlp(it_live.id, threading.Event(), threading.Event())
+                    self.assertEqual(captured_ydl_opts[0].get("concurrent_fragment_downloads"), 4)
+                    self.assertNotIn("concurrent_fragment_downloads", captured_ydl_opts[1])
+                finally:
+                    dm.shutdown()
                     db.close()
         finally:
             srv.shutdown()

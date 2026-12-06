@@ -533,6 +533,12 @@ class Bridge:
             resolved_url = src["url"] if is_fhost else (src.get("resolved_url") or src["url"])
             re_engine = "http" if (src["engine"] == "webkit" and is_fhost) else src["engine"]
             re_headers = {} if is_fhost else dict(src.get("extra_headers") or {})
+            orig_q = str(src.get("quality_label") or "")
+            re_q = (
+                "Direct"
+                if (is_fhost and (orig_q == "Captured" or orig_q.endswith("Stream")))
+                else orig_q
+            )
             new_dl = DownloadItem(
                 url=src["url"],
                 resolved_url=resolved_url,
@@ -541,7 +547,7 @@ class Bridge:
                 save_dir=src["save_dir"] or self.settings.download_dir,
                 engine=re_engine,
                 format_id=src["format_id"],
-                quality_label=src["quality_label"],
+                quality_label=re_q,
                 category=src["category"],
                 thumbnail=src.get("thumbnail", ""),
                 total_bytes=int(src.get("total_bytes") or 0),

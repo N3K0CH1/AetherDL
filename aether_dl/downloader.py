@@ -149,6 +149,8 @@ def _sanitize_torrent_root_name(name: str) -> str:
         return ""
     return cleaned
 
+HOST_CAP_TTL_SECONDS = 900.0  # 15 min TTL for runtime per-host concurrency caps
+
 SINGLE_CONNECTION_HOSTS: frozenset[str] = frozenset({
     "dailyuploads",
     "usersdrive",
@@ -159,7 +161,6 @@ SINGLE_CONNECTION_HOSTS: frozenset[str] = frozenset({
     "ddl.to",
     "fileq",
     "1fichier",
-    "workupload",
     "turbobit",
     "nitroflare",
     "k2s",
@@ -167,11 +168,6 @@ SINGLE_CONNECTION_HOSTS: frozenset[str] = frozenset({
     "hitfile",
     "fikper",
     "fikper-cdn",
-    "vikingfile",
-    "vik1ngf1le",
-    "send.cm",
-    "send.now",
-    "datanodes",
     "uploadgig",
     "filefactory",
     "alfafile",
@@ -179,12 +175,25 @@ SINGLE_CONNECTION_HOSTS: frozenset[str] = frozenset({
     "hexupload",
     "mexashare",
     "rapidrar",
-    "clicknupload",
     "drop.download",
     "douploads",
     "filedot",
-    "uploady",
 })
+
+# Hosts that generally allow modest parallel connections (2-4) rather than strictly 1,
+# and gracefully step down via adaptive chunking if a specific mirror throttles.
+SOFT_CHUNK_CAP_HOSTS: dict[str, int] = {
+    "workupload": 4,
+    "vikingfile": 4,
+    "vik1ngf1le": 4,
+    "vikingf1le": 4,
+    "datanodes": 4,
+    "send.cm": 2,
+    "send.now": 2,
+    "sendcm": 2,
+    "uploady": 2,
+    "clicknupload": 2,
+}
 
 DEBRID_CDN_HINTS: tuple[str, ...] = (
     "real-debrid",
@@ -192,10 +201,24 @@ DEBRID_CDN_HINTS: tuple[str, ...] = (
     "alldebrid",
     "debrid.it",
     "torbox",
+    "tb-cdn",
     "debrid-link",
+    "debrid.link",
     "premiumize",
     "energycdn",
 )
+
+
+def _host_matches_token(dom: str, token: str) -> bool:
+    """Match a host token on exact domain/subdomain or full DNS label boundaries."""
+    d = (dom or "").lower().strip(".")
+    t = (token or "").lower().strip(".")
+    if not d or not t:
+        return False
+    if "." in t:
+        return d == t or d.endswith(f".{t}")
+    labels = d.split(".")
+    return any(lbl == t or lbl.startswith(f"{t}-") or lbl.endswith(f"-{t}") for lbl in labels)
 
 
 class _DownloadPaused(Exception):
@@ -835,6 +858,7 @@ class DownloadManager:
         self.quotas = QuotaTracker(db)
         self.torrent_rpc = create_torrent_backend(settings.torrent_engine)
         self._single_conn_hosts: set[str] = set()
+        self._host_chunk_caps: dict[str, tuple[int, float]] = {}
         self._speed_history: list[float] = [0.0] * 60
         self._peak_speed_bps: float = 0.0
         self._stop_manager = threading.Event()
@@ -2675,15 +2699,18 @@ class DownloadManager:
             cookies=cookie_jar,
         ) as client:
             pre_hk = "" if is_debrid else (item.host_key or host_key_from_url(orig_url) or host_key_from_url(url))
+            prem_mc = bool(getattr(self.settings, "premium_multi_chunk", False))
             eff_chunks_pre = self._effective_chunks_for_item(
                 orig_url,
                 url,
                 pre_hk,
                 desired_chunks,
                 quality_label=item.quality_label,
-                supports_range=item.supports_range,
+                supports_range=(item.supports_range or prem_mc),
             )
-            skip_head_probe = (eff_chunks_pre <= 1) or (item.quality_label == "Captured" and not item.supports_range)
+            skip_head_probe = (eff_chunks_pre <= 1) or (
+                item.quality_label == "Captured" and not item.supports_range and not prem_mc
+            )
             if not item.chunks and not skip_head_probe and (item.total_bytes == 0 or not item.supports_range):
                 try:
                     head = client.head(url)
@@ -2707,10 +2734,12 @@ class DownloadManager:
                                         self.db.upsert_download(it)
                                 head = client.head(url, headers=self._http_headers(url, extra_headers))
                     head_accept_ranges = (head.headers.get("accept-ranges") or "").lower()
-                    need_range_probe = head.status_code in (400, 403, 405, 501) or (
+                    head_clen_raw = (head.headers.get("content-length") or "").strip()
+                    head_clen = int(head_clen_raw) if head_clen_raw.isdigit() else 0
+                    need_range_probe = head.status_code in (400, 403, 404, 405, 500, 501, 502, 503) or (
                         200 <= head.status_code < 300
-                        and "bytes" not in head_accept_ranges
                         and "none" not in head_accept_ranges
+                        and ("bytes" not in head_accept_ranges or head_clen == 0)
                     )
                     if need_range_probe:
                         if 200 <= head.status_code < 300:
@@ -2785,35 +2814,45 @@ class DownloadManager:
             return None
 
         if use_multi_chunk:
-            try:
-                self._run_multi_chunk_http(
-                    download_id,
-                    url,
-                    extra_headers,
-                    part_path,
-                    total_bytes,
-                    eff_chunks,
-                    pause_ev,
-                    cancel_ev,
-                    should_stop,
-                    host_key=host_key,
-                    cookies=cookie_jar,
-                    expect_file=expect_file,
-                )
-            except _DownshiftToSingleStream as ds_exc:
-                # If downshift was triggered by an expired temporary CDN link (403/410), refresh URL first
-                if getattr(ds_exc, "status_code", 0) in (403, 410):
-                    refreshed_pair = _refresh_expired_host_url()
-                    if refreshed_pair:
-                        url, extra_headers = refreshed_pair
-                # Preserve any contiguous completed prefix from chunk 0 so single-stream can resume cleanly
-                keep_prefix = 0
-                preserve_range = bool(getattr(ds_exc, "preserve_range", True))
-                with self._lock:
-                    it = self._items.get(download_id)
-                    if it:
-                        if preserve_range and it.chunks and part_path.exists():
-                            # Contiguous prefix starts at byte 0 across completed leading chunks
+            cur_chunks = eff_chunks
+            url_refreshed_mc = False
+            fallback_single = False
+            single_preserve_range = supports_range
+            while cur_chunks > 1:
+                try:
+                    self._run_multi_chunk_http(
+                        download_id,
+                        url,
+                        extra_headers,
+                        part_path,
+                        total_bytes,
+                        cur_chunks,
+                        pause_ev,
+                        cancel_ev,
+                        should_stop,
+                        host_key=host_key,
+                        cookies=cookie_jar,
+                        expect_file=expect_file,
+                    )
+                    break
+                except _DownshiftToSingleStream as ds_exc:
+                    ds_status = int(getattr(ds_exc, "status_code", 0) or 0)
+                    preserve_range = bool(getattr(ds_exc, "preserve_range", True))
+                    single_preserve_range = preserve_range
+
+                    # If 403/410 came from an expired temporary host URL, refresh once without stepping down or poisoning host caps
+                    if ds_status in (403, 410) and not url_refreshed_mc:
+                        refreshed_pair = _refresh_expired_host_url()
+                        if refreshed_pair:
+                            url, extra_headers = refreshed_pair
+                            url_refreshed_mc = True
+                            continue
+
+                    # Preserve any contiguous completed prefix from chunk 0 so stepped-down or single-stream resumes cleanly
+                    keep_prefix = 0
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it and preserve_range and it.chunks and part_path.exists():
                             for ch in sorted(it.chunks, key=lambda c: c.get("start", 0)):
                                 if ch.get("start", 0) != keep_prefix:
                                     break
@@ -2821,28 +2860,64 @@ class DownloadManager:
                                 keep_prefix = cur
                                 if cur <= int(ch.get("end", -1)):
                                     break
-                        it.chunks = []
-                        it.downloaded_bytes = keep_prefix
-                        if not preserve_range:
-                            it.supports_range = False
-                        self.db.upsert_download(it)
-                if keep_prefix > 0 and part_path.exists():
-                    try:
-                        with open(part_path, "r+b") as fp:
-                            fp.truncate(keep_prefix)
-                    except OSError:
-                        keep_prefix = 0
-                if keep_prefix == 0:
-                    try:
-                        part_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+
+                    cap_keys = (host_key, (urlparse(url).hostname or "").lower())
+                    next_chunks = max(1, cur_chunks // 2) if preserve_range else 1
+                    self._record_runtime_host_cap(cap_keys, next_chunks)
+
+                    remaining_bytes = max(0, total_bytes - keep_prefix)
+                    if preserve_range and next_chunks > 1 and remaining_bytes >= CHUNK_THRESHOLD_BYTES:
+                        new_chunks: list[dict[str, int]] = []
+                        step = total_bytes // next_chunks
+                        for idx in range(next_chunks):
+                            c_start = idx * step
+                            c_end = (total_bytes - 1) if idx == next_chunks - 1 else (c_start + step - 1)
+                            c_cur = min(c_end + 1, max(c_start, keep_prefix))
+                            new_chunks.append({"id": idx, "start": c_start, "end": c_end, "current": c_cur})
+                        with self._lock:
+                            it = self._items.get(download_id)
+                            if it:
+                                it.chunks = new_chunks
+                                it.downloaded_bytes = keep_prefix
+                                self.db.upsert_download(it)
+                        self._emit_update(force=True)
+                        cur_chunks = next_chunks
+                        self._sleep_interruptible(0.35, should_stop)
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_ev.is_set() or self._stop_manager.is_set():
+                            raise _DownloadPaused()
+                        continue
+
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it:
+                            it.chunks = []
+                            it.downloaded_bytes = keep_prefix
+                            if not preserve_range:
+                                it.supports_range = False
+                            self.db.upsert_download(it)
+                    if keep_prefix > 0 and part_path.exists():
+                        try:
+                            with open(part_path, "r+b") as fp:
+                                fp.truncate(keep_prefix)
+                        except OSError:
+                            keep_prefix = 0
+                    if keep_prefix == 0:
+                        try:
+                            part_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    fallback_single = True
+                    break
+
+            if fallback_single:
                 self._run_single_stream_http(
                     download_id,
                     url,
                     extra_headers,
                     part_path,
-                    preserve_range,
+                    single_preserve_range,
                     pause_ev,
                     cancel_ev,
                     should_stop,
@@ -2925,6 +3000,48 @@ class DownloadManager:
                 self._active_part_paths[download_id] = Path(f"{unique}.aetherpart")
             self.db.upsert_download(item)
 
+    def _record_runtime_host_cap(
+        self,
+        keys: tuple[str, ...],
+        max_chunks: int,
+        ttl: float = HOST_CAP_TTL_SECONDS,
+    ) -> None:
+        cap = max(1, int(max_chunks))
+        now = time.monotonic()
+        exp = now + max(1.0, float(ttl))
+        with self._lock:
+            for raw in keys:
+                k = (raw or "").strip().lower()
+                if not k:
+                    continue
+                prev = self._host_chunk_caps.get(k)
+                eff_cap = min(prev[0], cap) if (prev is not None and prev[1] > now) else cap
+                self._host_chunk_caps[k] = (eff_cap, exp)
+                if eff_cap <= 1:
+                    self._single_conn_hosts.add(k)
+                else:
+                    self._single_conn_hosts.discard(k)
+
+    def _get_runtime_host_cap(self, keys: tuple[str, ...]) -> int | None:
+        now = time.monotonic()
+        best: int | None = None
+        with self._lock:
+            for raw in keys:
+                k = (raw or "").strip().lower()
+                if not k:
+                    continue
+                entry = self._host_chunk_caps.get(k)
+                if entry is not None:
+                    cap, exp = entry
+                    if exp <= now:
+                        self._host_chunk_caps.pop(k, None)
+                        self._single_conn_hosts.discard(k)
+                    else:
+                        best = cap if best is None else min(best, cap)
+                elif k in self._single_conn_hosts:
+                    best = 1
+        return best
+
     def _effective_chunks_for_item(
         self,
         orig_url: str,
@@ -2942,20 +3059,35 @@ class DownloadManager:
         low_res = (resolved_url or "").lower()
         if any(hint in low_res for hint in DEBRID_CDN_HINTS):
             return desired_chunks
-        if getattr(self.settings, "premium_multi_chunk", False) and supports_range:
-            return desired_chunks
+
         hk = (host_key or "").lower()
-        if hk and (hk in SINGLE_CONNECTION_HOSTS or hk in self._single_conn_hosts):
+        doms = tuple(
+            d
+            for d in (
+                (urlparse(orig_url or "").hostname or "").lower(),
+                (urlparse(resolved_url or "").hostname or "").lower(),
+            )
+            if d
+        )
+        runtime_cap = self._get_runtime_host_cap((hk, *doms))
+        cap = desired_chunks if runtime_cap is None else min(desired_chunks, runtime_cap)
+        if cap <= 1:
             return 1
-        for u in (orig_url, resolved_url):
-            dom = (urlparse(u or "").hostname or "").lower()
-            if not dom:
-                continue
-            if dom in self._single_conn_hosts:
+
+        if getattr(self.settings, "premium_multi_chunk", False) and supports_range:
+            return cap
+
+        if hk and hk in SINGLE_CONNECTION_HOSTS:
+            return 1
+        if hk and hk in SOFT_CHUNK_CAP_HOSTS:
+            cap = min(cap, SOFT_CHUNK_CAP_HOSTS[hk])
+        for dom in doms:
+            if any(_host_matches_token(dom, h) for h in SINGLE_CONNECTION_HOSTS):
                 return 1
-            if any(h in dom for h in SINGLE_CONNECTION_HOSTS):
-                return 1
-        return desired_chunks
+            for soft_tok, soft_max in SOFT_CHUNK_CAP_HOSTS.items():
+                if _host_matches_token(dom, soft_tok):
+                    cap = min(cap, soft_max)
+        return max(1, cap)
 
     def _sleep_interruptible(self, seconds: float, should_stop: Callable[[], bool]) -> None:
         end = time.monotonic() + seconds
@@ -3240,12 +3372,6 @@ class DownloadManager:
                 if isinstance(werr, _QuotaCooldownError) and not cancel_ev.is_set():
                     raise werr
             if downshift_ev.is_set() and not cancel_ev.is_set() and not pause_ev.is_set() and not self._stop_manager.is_set():
-                with self._lock:
-                    if host_key:
-                        self._single_conn_hosts.add(host_key.lower())
-                    host_dom = (urlparse(url).hostname or "").lower()
-                    if host_dom:
-                        self._single_conn_hosts.add(host_dom)
                 ds = _DownshiftToSingleStream()
                 ds.status_code = int(downshift_meta.get("status_code") or 0)  # type: ignore[attr-defined]
                 ds.preserve_range = bool(downshift_meta.get("preserve_range", True))  # type: ignore[attr-defined]
@@ -3763,6 +3889,10 @@ class DownloadManager:
             ydl_opts["hls_prefer_native"] = True
             if live_from_start:
                 ydl_opts["live_from_start"] = True
+        else:
+            frag_conns = max(1, min(int(self.settings.chunks_per_download), 4))
+            if frag_conns > 1:
+                ydl_opts["concurrent_fragment_downloads"] = frag_conns
 
         cookie_opts = ydl_cookie_opts(cookies_browser, cookies_file)
         if cookie_opts:

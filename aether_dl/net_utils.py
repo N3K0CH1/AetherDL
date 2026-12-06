@@ -237,7 +237,7 @@ def probe_http(
             resp = client.head(url)
             if resp.status_code == 403 and not has_referer:
                 resp = client.head(url, headers={"Referer": origin_referer(url)})
-            if resp.status_code in (400, 403, 405, 501):
+            if resp.status_code in (400, 403, 404, 405, 500, 501, 502, 503):
                 resp = None
         except httpx.HTTPError:
             resp = None
@@ -248,7 +248,46 @@ def probe_http(
                 req_hdrs["Referer"] = origin_referer(url)
             with client.stream("GET", url, headers=req_hdrs) as stream_resp:
                 return extract_probe_info(stream_resp)
-        return extract_probe_info(resp)
+
+        head_info = extract_probe_info(resp)
+        head_ar = (resp.headers.get("accept-ranges") or "").lower()
+        need_range_check = (
+            200 <= resp.status_code < 300
+            and not head_info["is_html"]
+            and "none" not in head_ar
+            and ("bytes" not in head_ar or head_info["content_length"] == 0)
+        )
+        if need_range_check:
+            req_hdrs = {"Range": "bytes=0-0"}
+            if not has_referer:
+                req_hdrs["Referer"] = origin_referer(url)
+            try:
+                probe_url = str(resp.url) or url
+                with client.stream("GET", probe_url, headers=req_hdrs) as stream_resp:
+                    if 200 <= stream_resp.status_code < 300:
+                        range_info = extract_probe_info(stream_resp)
+                        if not range_info["is_html"]:
+                            merged = dict(head_info)
+                            if range_info["supports_range"]:
+                                merged["supports_range"] = True
+                            if range_info["content_length"] > 0:
+                                merged["content_length"] = range_info["content_length"]
+                            if range_info["resolved_url"]:
+                                merged["resolved_url"] = range_info["resolved_url"]
+                            if range_info["status_code"] == 206:
+                                merged["status_code"] = 206
+                            if range_info["etag"] and not merged["etag"]:
+                                merged["etag"] = range_info["etag"]
+                            if range_info["last_modified"] and not merged["last_modified"]:
+                                merged["last_modified"] = range_info["last_modified"]
+                            if range_info["is_attachment"]:
+                                merged["is_attachment"] = True
+                                if range_info["filename"]:
+                                    merged["filename"] = range_info["filename"]
+                            return merged
+            except httpx.HTTPError:
+                pass
+        return head_info
 
 
 def detect_captcha_or_challenge(html_text: str, status_code: int = 200) -> str | None:

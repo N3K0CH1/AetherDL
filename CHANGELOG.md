@@ -2,6 +2,17 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.3.4] — 2026-12-06
+
+### Multi-Chunk Engine & Filehoster Reliability
+- **Universal Range & Size Probing (`probe_http` & `_download_http`):** Added automatic `Range: bytes=0-0` fallback in `probe_http()` when `HEAD` returns `200 OK` without `Accept-Ranges` (while still respecting explicit `Accept-Ranges: none`), omits `Content-Length`, or rejects `HEAD` with `404`/`500`/`502`/`503`. Captured downloads from CDNs that omit `Accept-Ranges` on `HEAD` now cleanly hand off from the browser stream to the multi-chunk HTTP engine.
+- **Adaptive Chunk Step-Down & TTL Host Caps:** Replaced instant `N → 1` permanent session blacklisting on `503`/`502`/`429`/`403` with graceful halving (`8 → 4 → 2 → 1`) that preserves contiguous downloaded bytes, learns per-host concurrency limits with an automatic 15-minute TTL, and refreshes expired temporary CDN URLs (`403`/`410`) without stepping down or poisoning host caps.
+- **Fixed `premium_multi_chunk` ("Multi-Chunk for Premium Hoster Accounts"):** Wired `premium_multi_chunk` into `should_keep_browser_stream()` and pre-download probe gating so paid Rapidgator, Katfile, and 1Fichier accounts captured or queued in-app actually probe `HEAD`/`Range` and unlock parallel chunks when supported.
+- **Domain-Boundary Host Matching, Soft Caps & Expanded Debrid CDNs:** Replaced raw substring matching on `SINGLE_CONNECTION_HOSTS` with DNS domain-boundary matching (preventing false positives such as `rg.to` matching `org.today`), moved multi-connection-capable hosters (`workupload`, `vikingfile`, `datanodes`, `send.cm`, `send.now`, `uploady`, `clicknupload`) to soft 2–4 chunk caps with adaptive step-down, expanded `DEBRID_CDN_HINTS` (`debrid.link`, `tb-cdn`), and reset stale `Captured`/`Stream` labels on filehoster re-downloads.
+- **Concurrent Fragment Downloads for `yt-dlp`:** Enabled `concurrent_fragment_downloads` (capped at `min(chunks_per_download, 4)`) for non-live HLS/DASH media streams.
+
+---
+
 ## [1.3.3] — 2026-12-06
 
 ### New Features & Contributors

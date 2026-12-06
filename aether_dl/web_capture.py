@@ -64,10 +64,17 @@ def should_handoff_to_http(probe_info: dict[str, Any] | None) -> bool:
     return bool(probe_info.get("supports_range") or int(probe_info.get("status_code") or 0) == 206)
 
 
-def should_keep_browser_stream(orig_url: str, final_url: str) -> bool:
+def should_keep_browser_stream(
+    orig_url: str,
+    final_url: str,
+    *,
+    premium_multi_chunk: bool = False,
+) -> bool:
     """Return True when a captured host uses single-use or strict-TLS URLs that must stay in the browser stream."""
-    from .downloader import DEBRID_CDN_HINTS, SINGLE_CONNECTION_HOSTS
+    from .downloader import DEBRID_CDN_HINTS, SINGLE_CONNECTION_HOSTS, _host_matches_token
 
+    if premium_multi_chunk:
+        return False
     low_final = (final_url or "").lower()
     if any(hint in low_final for hint in DEBRID_CDN_HINTS):
         return False
@@ -75,7 +82,7 @@ def should_keep_browser_stream(orig_url: str, final_url: str) -> bool:
         return True
     for u in (orig_url, final_url):
         host = (urlparse(u or "").hostname or "").lower()
-        if host and any(tok in host for tok in SINGLE_CONNECTION_HOSTS):
+        if host and any(_host_matches_token(host, tok) for tok in SINGLE_CONNECTION_HOSTS):
             return True
     return False
 
@@ -2056,13 +2063,16 @@ class ChromiumCaptureManager:
             "save_dir": save_dir,
             "mime": "",
         }
+        prem_mc = bool(getattr(self.bridge.settings, "premium_multi_chunk", False))
         dl_item = _make_capture_download_item(
             cap_state,
             engine="http",
             resolved_url=final_url,
             filename=fname,
             size_bytes=0,
-            supports_range=not should_keep_browser_stream(orig_url, final_url),
+            supports_range=not should_keep_browser_stream(
+                orig_url, final_url, premium_multi_chunk=prem_mc
+            ),
             extra_headers=extra_headers,
             quality_label="Captured",
             auto_extract=self.bridge.settings.auto_extract,
@@ -2102,7 +2112,10 @@ class ChromiumCaptureManager:
         if cookie_hdr:
             extra_headers["Cookie"] = cookie_hdr
 
-        keep_browser = should_keep_browser_stream(cap_state["orig_url"], final_url)
+        prem_mc = bool(getattr(self.bridge.settings, "premium_multi_chunk", False))
+        keep_browser = should_keep_browser_stream(
+            cap_state["orig_url"], final_url, premium_multi_chunk=prem_mc
+        )
         probe_info: dict[str, Any] | None = None
         if not keep_browser:
             try:
@@ -2779,7 +2792,10 @@ class CaptureSessionManager:
         if cookie_header:
             extra_headers["Cookie"] = cookie_header
 
-        keep_browser = should_keep_browser_stream(cap_state["orig_url"], final_url)
+        prem_mc = bool(getattr(self.bridge.settings, "premium_multi_chunk", False))
+        keep_browser = should_keep_browser_stream(
+            cap_state["orig_url"], final_url, premium_multi_chunk=prem_mc
+        )
         probe_info: dict[str, Any] | None = None
         if not keep_browser:
             try:

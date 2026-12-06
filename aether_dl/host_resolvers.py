@@ -6,6 +6,7 @@ import base64
 import html as html_lib
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse, urlunparse
@@ -95,6 +96,9 @@ def _is_viking_mirror(host: str) -> bool:
     return bool(re.search(r"(?:^|\.)vik[i1]ngf[i1]le\.", host))
 
 
+_NEXTCLOUD_SHARE_PATH_RE = re.compile(r"^/(?:index\.php/)?s/[A-Za-z0-9]{8,}(?:/download)?/?$")
+
+
 def is_file_host(url: str) -> bool:
     """Return True when the URL belongs to a known dedicated file host or Nextcloud/OwnCloud share."""
     parsed = urlparse(url)
@@ -103,7 +107,7 @@ def is_file_host(url: str) -> bool:
         return True
     if _is_viking_mirror(host):
         return True
-    if re.search(r"/(?:index\.php/)?s/[A-Za-z0-9]{8,}", parsed.path):
+    if _NEXTCLOUD_SHARE_PATH_RE.match(parsed.path or ""):
         return True
     return False
 
@@ -198,6 +202,48 @@ def _safe_json(resp: httpx.Response) -> Any | None:
         return None
 
 
+def _fetch_html_or_direct(
+    client: httpx.Client,
+    url: str,
+    pkg_label: str,
+    *,
+    headers: dict[str, str] | None = None,
+    max_html_bytes: int = 4 * 1024 * 1024,
+) -> tuple[GrabbedItem | None, int, str, str]:
+    """Stream-inspect a URL: return a ready GrabbedItem immediately if binary/attachment (never OOMing on multi-GB links), else bounded HTML text."""
+    with client.stream("GET", url, headers=headers) as resp:
+        info = extract_probe_info(resp)
+        if not info["is_html"] and resp.status_code < 400 and (
+            info["is_attachment"] or (info["content_type"] and not info["content_type"].startswith("text/"))
+        ):
+            item = _make_direct_item(
+                url=url,
+                resolved_url=info["resolved_url"],
+                filename=info["filename"],
+                package_name=pkg_label,
+                size_bytes=int(info["content_length"] or 0),
+                supports_range=bool(info["supports_range"]),
+                content_type=info["content_type"],
+            )
+            return item, resp.status_code, str(resp.url), ""
+        chunks: list[bytes] = []
+        total = 0
+        for part in resp.iter_bytes(chunk_size=65536):
+            if isinstance(part, (bytes, bytearray)):
+                chunks.append(bytes(part))
+                total += len(part)
+                if total >= max_html_bytes:
+                    break
+        if chunks:
+            raw_enc = getattr(resp, "encoding", None)
+            enc = raw_enc if isinstance(raw_enc, str) and raw_enc else "utf-8"
+            text = b"".join(chunks).decode(enc, errors="replace")
+        else:
+            raw_text = getattr(resp, "text", "")
+            text = raw_text if isinstance(raw_text, str) else ""
+        return None, resp.status_code, str(resp.url), text
+
+
 # ---------------- MediaFire ----------------
 
 def parse_mediafire_html(html_text: str, page_url: str) -> str | None:
@@ -231,14 +277,18 @@ def parse_mediafire_html(html_text: str, page_url: str) -> str | None:
 
 
 def _resolve_mediafire_file(url: str, client: httpx.Client, cookies: Any = None) -> GrabbedItem:
-    resp = client.get(url, headers=_browser_headers("https://www.mediafire.com/"))
-    gate = detect_captcha_or_challenge(resp.text, resp.status_code)
+    direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(
+        client, url, "MediaFire", headers=_browser_headers("https://www.mediafire.com/")
+    )
+    if direct_item is not None:
+        return direct_item
+    gate = detect_captcha_or_challenge(html_text, status_code)
     if gate:
         return _make_error_item(url, "MediaFire", gate, can_open_browser=True)
-    if resp.status_code >= 400:
-        return _make_error_item(url, "MediaFire", f"MediaFire returned HTTP {resp.status_code}")
+    if status_code >= 400:
+        return _make_error_item(url, "MediaFire", f"MediaFire returned HTTP {status_code}")
 
-    direct = parse_mediafire_html(resp.text, str(resp.url))
+    direct = parse_mediafire_html(html_text, eff_url)
     if not direct:
         return _make_error_item(url, "MediaFire", "Could not locate MediaFire download button on page", can_open_browser=True)
 
@@ -527,12 +577,35 @@ def parse_gofile_response(data: dict[str, Any], token: str, page_url: str) -> li
     return items
 
 
+_GOFILE_WT_CACHE: tuple[float, str] = (0.0, "4fd6sg89d7s6")
+
+
+def _get_gofile_wt(client: httpx.Client) -> str:
+    global _GOFILE_WT_CACHE
+    ts, val = _GOFILE_WT_CACHE
+    now = time.monotonic()
+    if ts > 0.0 and (now - ts) < 3600.0:
+        return val
+    try:
+        r = client.get("https://gofile.io/dist/js/config.js", timeout=6.0)
+        if r.status_code == 200:
+            m = re.search(r"""wt\s*[:=]\s*["']([A-Za-z0-9_-]{8,32})["']""", r.text)
+            if m:
+                val = m.group(1)
+    except Exception:
+        pass
+    _GOFILE_WT_CACHE = (now, val)
+    return val
+
+
 def _resolve_gofile(url: str, cookies: Any = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     m = re.match(r"^/d/([a-zA-Z0-9_-]+)", parsed.path)
     if not m:
         return []
     content_id = m.group(1)
+    wanted_child = (parsed.fragment or "").strip()
+    clean_page_url = url.split("#", 1)[0]
 
     try:
         with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(15.0, connect=8.0), headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
@@ -544,7 +617,7 @@ def _resolve_gofile(url: str, cookies: Any = None) -> list[GrabbedItem]:
             token = ((acc_json.get("data") or {}).get("token")) or ""
             if not token:
                 return [_make_error_item(url, "GoFile", "Could not acquire GoFile guest token", can_open_browser=True)]
-            wt = "4fd6sg89d7s6"
+            wt = _get_gofile_wt(client)
             res = client.get(
                 f"https://api.gofile.io/contents/{content_id}",
                 params={"wt": wt},
@@ -553,8 +626,12 @@ def _resolve_gofile(url: str, cookies: Any = None) -> list[GrabbedItem]:
             res_json = _safe_json(res)
             if not isinstance(res_json, dict):
                 return [_make_error_item(url, "GoFile", f"GoFile contents returned non-JSON HTTP {res.status_code}", can_open_browser=True)]
-            items = parse_gofile_response(res_json, token, url)
+            items = parse_gofile_response(res_json, token, clean_page_url)
             if items:
+                if wanted_child:
+                    matched = [it for it in items if it.url.endswith(f"#{wanted_child}")]
+                    if matched:
+                        return matched
                 return items
             status = res_json.get("status", "unknown")
             return [_make_error_item(url, "GoFile", f"GoFile returned status: {status}", can_open_browser=True)]
@@ -759,11 +836,13 @@ def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
             headers=_browser_headers("https://buzzheavier.com/"),
             cookies=cookies,
         ) as client:
-            page_r = client.get(url)
-            gate = detect_captcha_or_challenge(page_r.text, page_r.status_code)
+            direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(client, url, "Buzzheavier")
+            if direct_item is not None:
+                return [direct_item]
+            gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
                 return [_make_error_item(url, "Buzzheavier", gate, can_open_browser=True)]
-            hx_path, fallback_name = parse_buzzheavier_hx_get(page_r.text)
+            hx_path, fallback_name = parse_buzzheavier_hx_get(html_text)
             dl_endpoint = urljoin(origin, hx_path) if hx_path else f"{origin}/{fid}/download"
 
             dl_r = client.get(
@@ -771,9 +850,9 @@ def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
                 follow_redirects=False,
                 headers={
                     "User-Agent": USER_AGENT,
-                    "Referer": str(page_r.url),
+                    "Referer": eff_url,
                     "HX-Request": "true",
-                    "HX-Current-URL": str(page_r.url),
+                    "HX-Current-URL": eff_url,
                 },
             )
             direct = dl_r.headers.get("hx-redirect") or dl_r.headers.get("location")
@@ -790,7 +869,7 @@ def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
                         can_open_browser=True,
                     )
                 ]
-            extra = {"Referer": str(page_r.url)}
+            extra = {"Referer": eff_url}
             info = probe_http(direct, extra_headers=extra, cookies=cookies)
             if info["is_html"] or info["status_code"] >= 400:
                 return [
@@ -914,17 +993,19 @@ def parse_krakenfiles_html(html_text: str, page_url: str) -> tuple[str | None, s
 def _resolve_krakenfiles(url: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
-            resp = client.get(url)
-            gate = detect_captcha_or_challenge(resp.text, resp.status_code)
+            direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(client, url, "Krakenfiles")
+            if direct_item is not None:
+                return [direct_item]
+            gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
                 return [_make_error_item(url, "Krakenfiles", gate, can_open_browser=True)]
-            action, token, fname = parse_krakenfiles_html(resp.text, str(resp.url))
+            action, token, fname = parse_krakenfiles_html(html_text, eff_url)
             if not action or not token:
                 return [_make_error_item(url, "Krakenfiles", "Could not find Krakenfiles download token", can_open_browser=True)]
             post_r = client.post(
                 action,
                 data={"token": token},
-                headers={"User-Agent": USER_AGENT, "Referer": str(resp.url), "X-Requested-With": "XMLHttpRequest"},
+                headers={"User-Agent": USER_AGENT, "Referer": eff_url, "X-Requested-With": "XMLHttpRequest"},
             )
             data = _safe_json(post_r)
             if not isinstance(data, dict):
@@ -933,7 +1014,7 @@ def _resolve_krakenfiles(url: str, cookies: Any = None) -> list[GrabbedItem]:
             direct = str(data.get("url") or "").strip()
             if not direct:
                 return [_make_error_item(url, "Krakenfiles", f"Krakenfiles returned: {data.get('status', 'no url')}", can_open_browser=True)]
-            extra = {"Referer": str(resp.url)}
+            extra = {"Referer": eff_url}
             try:
                 info = probe_http(direct, extra_headers=extra, cookies=cookies)
                 if info["is_html"] or info["status_code"] >= 400:
@@ -1046,14 +1127,16 @@ def parse_fuckingfast_html(html_text: str) -> str | None:
 def _resolve_fuckingfast(url: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
-            r = client.get(url)
-            gate = detect_captcha_or_challenge(r.text, r.status_code)
+            direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(client, url, "FuckingFast")
+            if direct_item is not None:
+                return [direct_item]
+            gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
                 return [_make_error_item(url, "FuckingFast", gate)]
-            direct = parse_fuckingfast_html(r.text)
+            direct = parse_fuckingfast_html(html_text)
             if not direct:
                 return [_make_error_item(url, "FuckingFast", "Could not locate FuckingFast direct link on page")]
-            extra = {"Referer": str(r.url)}
+            extra = {"Referer": eff_url}
             info = probe_http(direct, extra_headers=extra, cookies=cookies)
             if info["is_html"] or info["status_code"] >= 400:
                 return [_make_error_item(url, "FuckingFast", "FuckingFast returned a webpage instead of file — click 'Verify in App' to download.", can_open_browser=True)]
@@ -1098,25 +1181,13 @@ def parse_1fichier_html(html_text: str, page_url: str) -> tuple[str | None, str 
 def _resolve_1fichier(url: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
-            r = client.get(url)
-            ctype = (r.headers.get("content-type") or "").lower()
-            if "html" not in ctype and r.status_code < 400:
-                info = extract_probe_info(r)
-                return [
-                    _make_direct_item(
-                        url=url,
-                        resolved_url=info["resolved_url"],
-                        filename=info["filename"],
-                        package_name="1Fichier",
-                        size_bytes=int(info["content_length"] or 0),
-                        supports_range=bool(info["supports_range"]),
-                        content_type=info["content_type"],
-                    )
-                ]
-            direct, err = parse_1fichier_html(r.text, str(r.url))
+            direct_item, _status_code, eff_url, html_text = _fetch_html_or_direct(client, url, "1Fichier")
+            if direct_item is not None:
+                return [direct_item]
+            direct, err = parse_1fichier_html(html_text, eff_url)
             if err or not direct:
                 return [_make_error_item(url, "1Fichier", err or "1Fichier extraction failed", can_open_browser=True)]
-            info = probe_http(direct, extra_headers={"Referer": str(r.url)}, cookies=cookies)
+            info = probe_http(direct, extra_headers={"Referer": eff_url}, cookies=cookies)
             if info["is_html"] or info["status_code"] >= 400:
                 return [_make_error_item(url, "1Fichier", "1Fichier returned a webpage instead of file — click 'Verify in App' to download.", can_open_browser=True)]
             return [
@@ -1128,7 +1199,7 @@ def _resolve_1fichier(url: str, cookies: Any = None) -> list[GrabbedItem]:
                     size_bytes=int(info["content_length"] or 0),
                     supports_range=bool(info["supports_range"]),
                     content_type=info["content_type"],
-                    extra_headers={"Referer": str(r.url)},
+                    extra_headers={"Referer": eff_url},
                 )
             ]
     except Exception as exc:
@@ -1350,13 +1421,15 @@ def _resolve_pcloud(url: str) -> list[GrabbedItem]:
     try:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
             fallback_name = ""
-            page_r = client.get(url)
-            if page_r.status_code == 200:
+            direct_item, status_code, _eff_url, html_text = _fetch_html_or_direct(client, url, "pCloud")
+            if direct_item is not None:
+                return [direct_item]
+            if status_code == 200:
                 if not code:
-                    m_code = re.search(r'"code"\s*:\s*"([A-Za-z0-9]+)"', page_r.text)
+                    m_code = re.search(r'"code"\s*:\s*"([A-Za-z0-9]+)"', html_text)
                     if m_code:
                         code = m_code.group(1)
-                m_name = re.search(r'"name"\s*:\s*"([^"]+)"', page_r.text)
+                m_name = re.search(r'"name"\s*:\s*"([^"]+)"', html_text)
                 if m_name:
                     fallback_name = m_name.group(1)
             if not code:
@@ -1491,14 +1564,16 @@ def parse_qiwigg_html(html_text: str, page_url: str) -> tuple[str | None, str]:
 def _resolve_qiwigg(url: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
-            r = client.get(url)
-            gate = detect_captcha_or_challenge(r.text, r.status_code)
+            direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(client, url, "Qiwi.gg")
+            if direct_item is not None:
+                return [direct_item]
+            gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
                 return [_make_error_item(url, "Qiwi.gg", gate, can_open_browser=True)]
-            direct, fname = parse_qiwigg_html(r.text, str(r.url))
+            direct, fname = parse_qiwigg_html(html_text, eff_url)
             if not direct:
                 return [_make_error_item(url, "Qiwi.gg", "Could not extract Qiwi.gg direct download URL", can_open_browser=True)]
-            info = probe_http(direct, extra_headers={"Referer": str(r.url)}, cookies=cookies)
+            info = probe_http(direct, extra_headers={"Referer": eff_url}, cookies=cookies)
             if info["is_html"] or info["status_code"] >= 400:
                 return [_make_error_item(url, "Qiwi.gg", "Qiwi.gg returned a webpage instead of the file — click 'Verify in App' to download.", can_open_browser=True)]
             return [
@@ -1510,7 +1585,7 @@ def _resolve_qiwigg(url: str, cookies: Any = None) -> list[GrabbedItem]:
                     size_bytes=int(info["content_length"] or 0),
                     supports_range=bool(info["supports_range"]),
                     content_type=info["content_type"],
-                    extra_headers={"Referer": str(r.url)},
+                    extra_headers={"Referer": eff_url},
                 )
             ]
     except Exception as exc:
@@ -1646,8 +1721,10 @@ def parse_nextcloud_html(html_text: str, page_url: str) -> str | None:
 def _resolve_nextcloud(url: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
         with httpx.Client(follow_redirects=True, timeout=12.0, headers=_browser_headers(url), cookies=cookies) as client:
-            r = client.get(url)
-            direct = parse_nextcloud_html(r.text, str(r.url))
+            direct_item, _status_code, eff_url, html_text = _fetch_html_or_direct(client, url, "Nextcloud")
+            if direct_item is not None:
+                return [direct_item]
+            direct = parse_nextcloud_html(html_text, eff_url)
             if not direct:
                 return []
             info = probe_http(direct, cookies=cookies)
@@ -1777,7 +1854,7 @@ def resolve_file_host(
         res = _resolve_sendcm_or_datanodes(url, "DataNodes", cookies=cookies)
     elif host in ("anondrop.net", "www.anondrop.net", "box.com", "app.box.com", "cloud.mail.ru") or _is_viking_mirror(host):
         res = _resolve_box_or_mailru_or_viking(url, host, cookies=cookies)
-    elif re.search(r"/(?:index\.php/)?s/[A-Za-z0-9]{8,}", parsed.path):
+    elif _NEXTCLOUD_SHARE_PATH_RE.match(parsed.path or ""):
         res = _resolve_nextcloud(url, cookies=cookies) or None
 
     # Optional Debrid fallback when a free host hits a CAPTCHA/cooldown gate

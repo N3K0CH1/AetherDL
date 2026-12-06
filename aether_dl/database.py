@@ -27,6 +27,8 @@ class Database:
         self.db_path = Path(db_path) if db_path is not None else default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._closed = False
+        self._last_quota_prune: float = 0.0
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -35,6 +37,8 @@ class Database:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS downloads (
@@ -75,7 +79,9 @@ class Database:
                     peers INTEGER NOT NULL DEFAULT 0,
                     upload_bps REAL NOT NULL DEFAULT 0.0,
                     share_ratio REAL NOT NULL DEFAULT 0.0,
-                    torrent_gid TEXT NOT NULL DEFAULT ''
+                    torrent_gid TEXT NOT NULL DEFAULT '',
+                    etag TEXT NOT NULL DEFAULT '',
+                    last_modified TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -101,6 +107,8 @@ class Database:
                 ("upload_bps", "REAL NOT NULL DEFAULT 0.0"),
                 ("share_ratio", "REAL NOT NULL DEFAULT 0.0"),
                 ("torrent_gid", "TEXT NOT NULL DEFAULT ''"),
+                ("etag", "TEXT NOT NULL DEFAULT ''"),
+                ("last_modified", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(
@@ -120,6 +128,11 @@ class Database:
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_quota_host_ts ON quota_events (host, ts);
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_quota_ts ON quota_events (ts);
                 """
             )
             self._conn.execute(
@@ -144,23 +157,55 @@ class Database:
             self._conn.commit()
 
     def _recover_interrupted(self) -> None:
-        """Reset any previously active or seeding downloads to paused on startup."""
+        """Reset interrupted downloads on startup without forcing completed archives to re-download."""
         with self._lock:
+            extracting_rows = self._conn.execute(
+                "SELECT id, save_dir, filename FROM downloads WHERE status = 'extracting';"
+            ).fetchall()
+            for r in extracting_rows:
+                try:
+                    fpath = Path(str(r["save_dir"])) / str(r["filename"])
+                    if fpath.is_file():
+                        self._conn.execute(
+                            """
+                            UPDATE downloads
+                            SET status = 'completed', speed_bps = 0.0, upload_bps = 0.0, eta_seconds = 0,
+                                completed_at = COALESCE(completed_at, ?),
+                                error = CASE WHEN error = '' THEN 'Archive extraction was interrupted — file is complete' ELSE error END
+                            WHERE id = ?;
+                            """,
+                            (time.time(), str(r["id"])),
+                        )
+                        continue
+                except OSError:
+                    pass
+                self._conn.execute(
+                    "UPDATE downloads SET status = 'paused', speed_bps = 0.0, upload_bps = 0.0, eta_seconds = 0 WHERE id = ?;",
+                    (str(r["id"]),),
+                )
             self._conn.execute(
                 """
                 UPDATE downloads
                 SET status = 'paused', speed_bps = 0.0, upload_bps = 0.0, eta_seconds = 0
-                WHERE status IN ('downloading', 'extracting', 'seeding');
+                WHERE status IN ('downloading', 'seeding');
                 """
             )
             self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._conn.close()
+            except Exception:
+                pass
 
     def upsert_download(self, item: DownloadItem) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._conn.execute(
                 """
                 INSERT INTO downloads (
@@ -171,7 +216,8 @@ class Database:
                     created_at, completed_at, auto_extract, priority, sha256,
                     bitrate_kbps, is_live, live_from_start, container, codec,
                     ydl_format_spec, extra_headers_json,
-                    host_key, quota_reset_at, seeders, peers, upload_bps, share_ratio, torrent_gid
+                    host_key, quota_reset_at, seeders, peers, upload_bps, share_ratio, torrent_gid,
+                    etag, last_modified
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
@@ -180,7 +226,8 @@ class Database:
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     url = excluded.url,
@@ -218,7 +265,9 @@ class Database:
                     peers = excluded.peers,
                     upload_bps = excluded.upload_bps,
                     share_ratio = excluded.share_ratio,
-                    torrent_gid = excluded.torrent_gid;
+                    torrent_gid = excluded.torrent_gid,
+                    etag = excluded.etag,
+                    last_modified = excluded.last_modified;
                 """,
                 (
                     item.id,
@@ -259,20 +308,32 @@ class Database:
                     float(item.upload_bps),
                     float(item.share_ratio),
                     str(item.torrent_gid),
+                    str(item.etag),
+                    str(item.last_modified),
                 ),
             )
             self._conn.commit()
 
     def get_all_downloads(self) -> list[DownloadItem]:
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 "SELECT * FROM downloads ORDER BY priority DESC, created_at DESC;"
             ).fetchall()
         items: list[DownloadItem] = []
         for row in rows:
             data = dict(row)
-            data["chunks"] = json.loads(data.pop("chunks_json", "[]") or "[]")
-            data["extra_headers"] = json.loads(data.pop("extra_headers_json", "{}") or "{}")
+            try:
+                parsed_chunks = json.loads(data.pop("chunks_json", "[]") or "[]")
+                data["chunks"] = parsed_chunks if isinstance(parsed_chunks, list) else []
+            except Exception:
+                data["chunks"] = []
+            try:
+                parsed_hdrs = json.loads(data.pop("extra_headers_json", "{}") or "{}")
+                data["extra_headers"] = parsed_hdrs if isinstance(parsed_hdrs, dict) else {}
+            except Exception:
+                data["extra_headers"] = {}
             data["supports_range"] = bool(data.get("supports_range", 0))
             data["auto_extract"] = bool(data.get("auto_extract", 1))
             data["is_live"] = bool(data.get("is_live", 0))
@@ -282,11 +343,15 @@ class Database:
 
     def delete_download(self, download_id: str) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._conn.execute("DELETE FROM downloads WHERE id = ?;", (download_id,))
             self._conn.commit()
 
     def clear_completed_downloads(self) -> list[str]:
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 "SELECT id FROM downloads WHERE status = 'completed';"
             ).fetchall()
@@ -297,6 +362,8 @@ class Database:
 
     def load_settings(self) -> AppSettings:
         with self._lock:
+            if self._closed:
+                return AppSettings()
             rows = self._conn.execute("SELECT key, value FROM settings;").fetchall()
         raw: dict[str, object] = {}
         for row in rows:
@@ -309,6 +376,8 @@ class Database:
     def save_settings(self, settings: AppSettings) -> None:
         data = settings.to_dict()
         with self._lock:
+            if self._closed:
+                return
             for key, value in data.items():
                 self._conn.execute(
                     """
@@ -325,17 +394,24 @@ class Database:
             return
         now = time.time() if ts is None else float(ts)
         with self._lock:
+            if self._closed:
+                return
             self._conn.execute(
                 "INSERT INTO quota_events (host, bytes, ts) VALUES (?, ?, ?);",
                 (host, int(num_bytes), now),
             )
-            # Prune events older than 48h to keep the table tiny
-            self._conn.execute("DELETE FROM quota_events WHERE ts < ?;", (now - 48 * 3600,))
+            # Prune events older than 48h periodically rather than on every insert
+            mono = time.monotonic()
+            if (mono - self._last_quota_prune) >= 300.0 or ts is not None:
+                self._last_quota_prune = mono
+                self._conn.execute("DELETE FROM quota_events WHERE ts < ?;", (now - 48 * 3600,))
             self._conn.commit()
 
     def get_rolling_quota_bytes(self, host: str, window_seconds: int) -> int:
         cutoff = time.time() - max(1, int(window_seconds))
         with self._lock:
+            if self._closed:
+                return 0
             row = self._conn.execute(
                 "SELECT COALESCE(SUM(bytes), 0) AS total FROM quota_events WHERE host = ? AND ts >= ?;",
                 (host, cutoff),
@@ -352,6 +428,8 @@ class Database:
         totals: dict[str, int] = {h: 0 for h in host_windows}
         cutoffs = {h: now - max(1, int(w)) for h, w in host_windows.items()}
         with self._lock:
+            if self._closed:
+                return totals
             rows = self._conn.execute(
                 "SELECT host, bytes, ts FROM quota_events WHERE ts >= ?;",
                 (min_cutoff,),
@@ -367,6 +445,8 @@ class Database:
         if not host:
             return
         with self._lock:
+            if self._closed:
+                return
             self._conn.execute(
                 """
                 INSERT INTO host_cooldowns (host, reset_at, reason, exact)
@@ -382,17 +462,23 @@ class Database:
 
     def clear_host_cooldown(self, host: str) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._conn.execute("DELETE FROM host_cooldowns WHERE host = ?;", (host,))
             self._conn.commit()
 
     def reset_host_quota_bytes(self, host: str) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._conn.execute("DELETE FROM quota_events WHERE host = ?;", (host,))
             self._conn.commit()
 
     def get_all_host_cooldowns(self) -> dict[str, dict[str, object]]:
         now = time.time()
         with self._lock:
+            if self._closed:
+                return {}
             cur = self._conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?;", (now,))
             if cur.rowcount:
                 self._conn.commit()

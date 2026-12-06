@@ -5,11 +5,13 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -88,7 +90,28 @@ def is_newer_version(latest: str | None, current: str | None) -> bool:
     max_len = max(len(lat_t), len(cur_t))
     lat_pad = lat_t + (0,) * (max_len - len(lat_t))
     cur_pad = cur_t + (0,) * (max_len - len(cur_t))
-    return lat_pad > cur_pad
+    if lat_pad != cur_pad:
+        return lat_pad > cur_pad
+    # Same numeric prefix: stable release is newer than a pre-release (a/b/rc/dev)
+    pre_re = re.compile(r"(?:a|b|rc|dev)\d*$", re.IGNORECASE)
+    lat_pre = bool(pre_re.search(latest.strip()))
+    cur_pre = bool(pre_re.search(current.strip()))
+    return (not lat_pre) and cur_pre
+
+
+def _detect_system_deno_version() -> str | None:
+    deno_bin = shutil.which("deno")
+    if not deno_bin:
+        return None
+    try:
+        proc = subprocess.run([deno_bin, "--version"], capture_output=True, text=True, timeout=3)
+        if proc.returncode == 0:
+            m = re.search(r"deno\s+(\d+\.\d+\.\d+)", proc.stdout)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return None
 
 
 def get_installed_versions() -> dict[str, str | None]:
@@ -104,6 +127,7 @@ def get_installed_versions() -> dict[str, str | None]:
         "        out[n] = None\n"
         "print(json.dumps(out))"
     )
+    res: dict[str, str | None] | None = None
     try:
         proc = subprocess.run(
             [sys.executable, "-c", script, *names],
@@ -114,31 +138,79 @@ def get_installed_versions() -> dict[str, str | None]:
         )
         parsed = json.loads(proc.stdout.strip())
         if isinstance(parsed, dict):
-            return {n: parsed.get(n) for n in names}
+            res = {n: parsed.get(n) for n in names}
     except Exception:
         pass
 
-    fallback: dict[str, str | None] = {}
-    for n in names:
+    if res is None:
+        res = {}
+        for n in names:
+            try:
+                res[n] = importlib.metadata.version(n)
+            except Exception:
+                res[n] = None
+    if res.get("deno") is None:
+        sys_deno = _detect_system_deno_version()
+        if sys_deno:
+            res["deno"] = sys_deno
+    return res
+
+
+def _select_compatible_pypi_version(payload: dict[str, Any]) -> str:
+    """Pick the latest stable PyPI version compatible with the running Python."""
+    fallback = str((payload.get("info") or {}).get("version") or "")
+    releases = payload.get("releases")
+    if not isinstance(releases, dict) or not releases:
+        return fallback
+    try:
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
+    except Exception:
+        return fallback
+
+    py_ver = Version(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+    best: tuple[Any, str] | None = None
+    for ver_str, files in releases.items():
+        if not isinstance(files, list) or not files:
+            continue
         try:
-            fallback[n] = importlib.metadata.version(n)
+            v = Version(ver_str)
         except Exception:
-            fallback[n] = None
-    return fallback
+            continue
+        if v.is_prerelease or v.is_devrelease:
+            continue
+        compat = False
+        for f in files:
+            if not isinstance(f, dict) or f.get("yanked"):
+                continue
+            req = f.get("requires_python")
+            if not req:
+                compat = True
+                break
+            try:
+                if py_ver in SpecifierSet(str(req)):
+                    compat = True
+                    break
+            except Exception:
+                compat = True
+                break
+        if compat and (best is None or v > best[0]):
+            best = (v, ver_str)
+    return best[1] if best is not None else fallback
 
 
 def fetch_latest_pypi_version(pkg_name: str, client: httpx.Client | None = None) -> str:
-    """Fetch the latest published version of pkg_name from PyPI JSON API."""
+    """Fetch the latest compatible stable version of pkg_name from PyPI JSON API."""
     url = f"https://pypi.org/pypi/{pkg_name}/json"
     if client is not None:
         resp = client.get(url)
         resp.raise_for_status()
-        return str(resp.json()["info"]["version"])
+        return _select_compatible_pypi_version(resp.json())
 
     with httpx.Client(timeout=httpx.Timeout(8.0, connect=5.0), follow_redirects=True) as c:
         resp = c.get(url)
         resp.raise_for_status()
-        return str(resp.json()["info"]["version"])
+        return _select_compatible_pypi_version(resp.json())
 
 
 def check_package_updates(
@@ -224,6 +296,19 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
         }
 
     try:
+        in_venv = sys.prefix != sys.base_prefix
+        if not in_venv:
+            stdlib_marker = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "EXTERNALLY-MANAGED"
+            if stdlib_marker.exists():
+                check_res = check_package_updates()
+                return {
+                    "ok": False,
+                    "updated_names": [],
+                    "restart_recommended": False,
+                    "output_tail": "",
+                    "error": "AetherDL is running outside its virtual environment on an externally-managed system Python; update packages via your distro package manager or reinstall via ./install.sh.",
+                    **check_res,
+                }
         cmd = [sys.executable, "-m", "pip", "install", "--upgrade", *valid_names]
         try:
             proc = subprocess.run(

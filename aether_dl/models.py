@@ -90,6 +90,8 @@ class DownloadItem:
     upload_bps: float = 0.0
     share_ratio: float = 0.0
     torrent_gid: str = ""
+    etag: str = ""
+    last_modified: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -136,6 +138,8 @@ class DownloadItem:
             upload_bps=float(data.get("upload_bps", 0.0) or 0.0),
             share_ratio=float(data.get("share_ratio", 0.0) or 0.0),
             torrent_gid=str(data.get("torrent_gid", "") or ""),
+            etag=str(data.get("etag", "") or ""),
+            last_modified=str(data.get("last_modified", "") or ""),
         )
 
 

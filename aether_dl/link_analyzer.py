@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup
 
 from .cookies import load_cookie_jar, ydl_cookie_opts
 from .debrid import is_debrid_only_host
-from .host_resolvers import resolve_file_host
+from .host_resolvers import is_file_host, resolve_file_host
 from .mega_engine import resolve_mega_url
 from .models import GrabbedItem
 from .quotas import host_key_from_url
@@ -188,6 +188,38 @@ def _extract_static_query_redirect(url: str) -> str | None:
     return None
 
 
+_KNOWN_QUERY_REDIRECT_HOSTS: frozenset[str] = frozenset({
+    "l.facebook.com",
+    "lm.facebook.com",
+    "out.reddit.com",
+    "l.instagram.com",
+    "t.umblr.com",
+    "vk.com",
+    "exit.sc",
+    "steamcommunity.com",
+    "away.vk.com",
+})
+_QUERY_REDIRECT_PATH_RE = re.compile(r"^/(?:url|redirect|out|go|away|l\.php|linkfilter|redir)(?:/|$)", re.IGNORECASE)
+
+
+def _should_check_query_redirect(url: str) -> bool:
+    if is_ad_shortener_host(url):
+        return False
+    if _is_plain_shortener_host(url):
+        return True
+    if is_file_host(url) or is_media_host(url) or is_direct_extension(url):
+        return False
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in _KNOWN_QUERY_REDIRECT_HOSTS:
+        return True
+    if host in ("www.google.com", "google.com") and parsed.path.rstrip("/") == "/url":
+        return True
+    if _QUERY_REDIRECT_PATH_RE.match(parsed.path or ""):
+        return True
+    return False
+
+
 def unwrap_redirect_chain(url: str, cookies: Any = None, max_hops: int = 8) -> tuple[str, bool]:
     """Resolve chained shorteners/redirectors statically; return (final_url, needs_interactive_capture)."""
     current = url
@@ -197,10 +229,11 @@ def unwrap_redirect_chain(url: str, cookies: Any = None, max_hops: int = 8) -> t
             break
         visited.add(current)
 
-        q_next = _extract_static_query_redirect(current)
-        if q_next and q_next != current and not is_ad_shortener_host(current):
-            current = q_next
-            continue
+        if _should_check_query_redirect(current):
+            q_next = _extract_static_query_redirect(current)
+            if q_next and q_next != current:
+                current = q_next
+                continue
 
         is_ad = is_ad_shortener_host(current)
         is_plain = _is_plain_shortener_host(current)
@@ -411,14 +444,17 @@ def extract_urls(raw_text: str) -> list[str]:
             cleaned = "http://" + cleaned[7:]
         elif lower.startswith("hxxps://"):
             cleaned = "https://" + cleaned[8:]
+        lower = cleaned.lower()
+
+        # Never expand [01-10] bracket patterns inside magnet: or data: URIs
+        if lower.startswith(("data:", "magnet:")):
+            if cleaned not in seen:
+                seen.add(cleaned)
+                urls.append(cleaned)
+            continue
 
         for expanded in expand_url_pattern(cleaned):
             if expanded in seen:
-                continue
-            low_exp = expanded.lower()
-            if low_exp.startswith(("data:", "magnet:")):
-                seen.add(expanded)
-                urls.append(expanded)
                 continue
             parsed = urlparse(expanded)
             if parsed.scheme.lower() in ("http", "https", "ftp", "ftps") and parsed.netloc:
@@ -776,7 +812,37 @@ def resolve_grabbed_media_selection(item: GrabbedItem, changed_field: str = "") 
         for tid, _lbl, band, _always in RESOLUTION_TIERS
         if band is not None and _match_tier_streams(media_streams, tid)
     }
-    ext_display = "webm" if item.selected_container == "webm" else "mp4"
+    ext_display = (
+        item.selected_container
+        if item.selected_container in ("mp4", "webm", "mkv")
+        else "mp4"
+    )
+
+    # Pure audio-only platforms (SoundCloud, Bandcamp, podcasts) — keep audio category & audio-only presets
+    if not media_streams and audio_streams:
+        best_a = audio_streams[0]
+        native_ext = str(best_a.get("ext") or "m4a").lstrip(".").lower()
+        if native_ext not in ("mp3", "flac", "m4a", "opus", "ogg", "wav", "aac"):
+            native_ext = "m4a"
+        item.category = "audio"
+        item.available_containers = []
+        item.available_codecs = []
+        item.formats = [
+            {"id": "best", "label": f"Original Audio ({native_ext.upper()})", "ext": native_ext, "available": True},
+            {"id": "audio_mp3", "label": "Audio Only (MP3 320k)", "ext": "mp3", "available": True},
+            {"id": "audio_flac", "label": "Audio Only (FLAC)", "ext": "flac", "available": True},
+        ]
+        if item.selected_format not in ("best", "audio_mp3", "audio_flac"):
+            item.selected_format = "best"
+        if item.selected_format == "best":
+            item.filename = replace_media_ext(item.filename, f".{native_ext}")
+            item.bitrate_kbps = int(best_a.get("abr_kbps") or 0)
+            item.fps = 0
+            item.size_bytes = 0 if is_live else int(best_a.get("filesize") or 0)
+            item.size_estimated = not is_live and bool(best_a.get("estimated", True))
+            fid = str(best_a.get("format_id") or "")
+            item.resolved_format_spec = f"{fid}/bestaudio/best" if fid else "bestaudio/best"
+            return
 
     if media_streams:
         formats_out: list[dict[str, Any]] = []
@@ -1131,11 +1197,15 @@ def _analyze_with_ytdlp(
         for entry in itertools.islice(entries, 150):
             if not entry:
                 continue
-            entry_url = entry.get("webpage_url") or entry.get("url") or ""
+            entry_url = str(entry.get("webpage_url") or entry.get("url") or "").strip()
             if not entry_url:
                 continue
-            if not entry_url.startswith(("http://", "https://")) and entry.get("ie_key"):
-                continue
+            if not entry_url.startswith(("http://", "https://")):
+                ie_low = str(entry.get("ie_key") or "").lower()
+                if "youtube" in ie_low and re.match(r"^[A-Za-z0-9_-]{11}$", entry_url):
+                    entry_url = f"https://www.youtube.com/watch?v={entry_url}"
+                else:
+                    continue
             title = sanitize_filename(entry.get("title") or "media", "media")
             ext = "mp3" if default_quality == "audio_mp3" else ("flac" if default_quality == "audio_flac" else (entry.get("ext") or "mp4"))
             fname = title if title.lower().endswith(f".{ext}") else f"{title}.{ext}"
@@ -1360,7 +1430,7 @@ def _analyze_url_impl(
     if low_unwrapped.startswith("magnet:"):
         return analyze_torrent_source(url)
     if low_unwrapped.startswith(("ftp://", "ftps://")):
-        return [_analyze_ftp_url(url)]
+        return _analyze_ftp(url)
 
     # 1. Dedicated file host resolvers (MEGA, MediaFire, Google Drive, GoFile, Pixeldrain, Yandex, pCloud, Debrid, etc.)
     host_items = resolve_file_host(
@@ -1412,6 +1482,23 @@ def _analyze_url_impl(
         )
         if is_direct_file and not probe["is_html"] and probe["status_code"] < 400:
             fname = probe["filename"]
+            is_torrent_http = (
+                probe["content_type"] == "application/x-bittorrent"
+                or fname.lower().endswith(".torrent")
+            ) and int(probe["content_length"] or 0) <= 10 * 1024 * 1024
+            if is_torrent_http:
+                try:
+                    with httpx.Client(
+                        follow_redirects=True,
+                        timeout=httpx.Timeout(12.0, connect=6.0),
+                        headers={"User-Agent": USER_AGENT},
+                        cookies=cookie_jar,
+                    ) as t_client:
+                        t_resp = t_client.get(probe["resolved_url"])
+                        if t_resp.status_code < 400 and len(t_resp.content) <= 10 * 1024 * 1024:
+                            return analyze_torrent_source(probe["resolved_url"], raw_bytes=t_resp.content)
+                except Exception:
+                    pass
             cat = infer_category(fname, probe["content_type"])
             return [
                 GrabbedItem(
@@ -1475,6 +1562,13 @@ def _analyze_url_impl(
         and probe.get("is_html")
         and not unquote(urlparse(effective_url).path).lower().endswith((".html", ".htm", ".xhtml"))
     ):
+        # Try configured Debrid provider for the 70+ supported hosters not hardcoded in DEBRID_ONLY_DOMAINS
+        if debrid_provider and debrid_provider != "none" and (debrid_api_key or "").strip():
+            from .debrid import unrestrict_link
+
+            deb_item = unrestrict_link(debrid_provider, debrid_api_key, url)
+            if deb_item is not None and deb_item.status == "ready":
+                return [deb_item]
         return [
             GrabbedItem(
                 url=url,

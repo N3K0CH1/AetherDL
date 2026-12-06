@@ -187,7 +187,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge" id="menu-version-badge">Version 1.3.1</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.3.2</span>
                 </div>
                 <div class="menu-meta-row">
                   <span>Developer</span>
@@ -390,6 +390,10 @@
               placeholder="Paste any URL, MEGA, magnet:, playlist, cloud share, FTP, or [01-10] pattern (or drop .torrent)…"
               spellcheck="false"
             ></textarea>
+            <span class="omnibar-count-badge hidden" id="omnibar-line-count"></span>
+            <button class="icon-btn omnibar-clear-btn hidden" id="btn-omnibar-clear" title="Clear input" type="button">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke-linecap="round"/></svg>
+            </button>
             <div class="omnibar-actions">
               <button class="glass-btn subtle" id="btn-paste-grab" title="Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)">
                 Paste &amp; Grab
@@ -409,16 +413,26 @@
           <!-- View: Downloads -->
           <section class="view-pane active" id="view-downloads">
             <div class="view-toolbar">
-              <div class="filter-pills glass-surface">
-                <button class="filter-pill active" data-filter="all">All</button>
-                <button class="filter-pill" data-filter="active">Active<span class="pill-count hidden" id="dl-count-active"></span></button>
-                <button class="filter-pill" data-filter="queued">Queued<span class="pill-count hidden" id="dl-count-queued"></span></button>
-                <button class="filter-pill" data-filter="paused">Paused<span class="pill-count hidden" id="dl-count-paused"></span></button>
-                <button class="filter-pill" data-filter="completed">Completed<span class="pill-count hidden" id="dl-count-completed"></span></button>
-                <button class="filter-pill" data-filter="failed">Failed<span class="pill-count hidden" id="dl-count-failed"></span></button>
+              <div class="toolbar-left">
+                <div class="filter-pills glass-surface">
+                  <button class="filter-pill active" data-filter="all">All</button>
+                  <button class="filter-pill" data-filter="active">Active<span class="pill-count hidden" id="dl-count-active"></span></button>
+                  <button class="filter-pill" data-filter="queued">Queued<span class="pill-count hidden" id="dl-count-queued"></span></button>
+                  <button class="filter-pill" data-filter="paused">Paused<span class="pill-count hidden" id="dl-count-paused"></span></button>
+                  <button class="filter-pill" data-filter="completed">Completed<span class="pill-count hidden" id="dl-count-completed"></span></button>
+                  <button class="filter-pill" data-filter="failed">Failed<span class="pill-count hidden" id="dl-count-failed"></span></button>
+                </div>
+                <button class="active-cat-chip hidden" id="dl-active-cat-chip" type="button" title="Click to clear category filter"></button>
               </div>
               <div class="toolbar-right">
                 <input type="search" id="search-downloads" class="glass-input compact" placeholder="Search transfers…" />
+                <select class="glass-select" id="dl-sort" data-custom-select="true" data-compact="true" title="Sort transfers">
+                  <option value="queue">Queue Order</option>
+                  <option value="active">Active First</option>
+                  <option value="newest">Newest</option>
+                  <option value="name">Name A–Z</option>
+                  <option value="size">Largest</option>
+                </select>
                 <button class="glass-btn subtle hidden" id="btn-retry-failed" title="Re-queue all failed transfers">Retry Failed</button>
                 <button class="glass-btn subtle" id="btn-start-all" title="Start or resume all transfers (F5)">Start All</button>
                 <button class="glass-btn subtle" id="btn-pause-all" title="Pause all active transfers (F6)">Pause All</button>
@@ -439,6 +453,7 @@
                 </span>
               </div>
               <div class="toolbar-right">
+                <input type="search" id="search-grabber" class="glass-input compact hidden" placeholder="Filter staged…" />
                 <select class="glass-select hidden" id="grabber-batch-format" data-custom-select="true" title="Set quality for all media links">
                   <option value="">Batch Quality…</option>
                   <option value="best">All: Best Quality</option>
@@ -454,9 +469,10 @@
                 <button class="glass-btn subtle hidden" id="btn-grabber-sort-fastest" title="Move Debrid &amp; fast uncapped mirrors to the top">Fastest First</button>
                 <button class="glass-btn subtle hidden" id="btn-grabber-batch-dir" title="Set destination folder for all staged items">Folder for All…</button>
                 <button class="glass-btn subtle hidden" id="btn-grabber-toggle-sel">Select All</button>
+                <button class="glass-btn subtle btn-danger-outline hidden" id="btn-grabber-clear-errors" title="Remove all failed extraction cards" type="button">Clear Errors</button>
                 <button class="glass-btn subtle hidden" id="btn-grabber-clear">Clear</button>
                 <button class="glass-btn primary glow-cta" id="btn-grabber-start" disabled>
-                  <span>Start Selected (<span id="grabber-selected-count">0</span>)</span>
+                  <span>Start Selected (<span id="grabber-selected-count">0</span><span id="grabber-selected-size"></span>)</span>
                 </button>
               </div>
             </div>
@@ -466,9 +482,17 @@
           <!-- View: History -->
           <section class="view-pane" id="view-history">
             <div class="view-toolbar">
-              <h2 class="view-heading">Completed Downloads</h2>
+              <div class="toolbar-left">
+                <h2 class="view-heading">Completed Downloads</h2>
+                <button class="active-cat-chip hidden" id="hist-active-cat-chip" type="button" title="Click to clear category filter"></button>
+              </div>
               <div class="toolbar-right">
                 <input type="search" id="search-history" class="glass-input compact" placeholder="Search completed…" />
+                <select class="glass-select" id="hist-sort" data-custom-select="true" data-compact="true" title="Sort completed">
+                  <option value="newest">Newest</option>
+                  <option value="name">Name A–Z</option>
+                  <option value="size">Largest</option>
+                </select>
                 <button class="glass-btn subtle" id="btn-history-open-folder">Open Folder</button>
                 <button class="glass-btn subtle" id="btn-history-clear">Clear History</button>
               </div>
@@ -546,14 +570,20 @@
                       <div class="switch-title">Max Concurrent Downloads</div>
                       <div class="switch-sub">Active queue slots (<span id="val-max-concurrent">3</span>)</div>
                     </div>
-                    <input type="range" id="set-max-concurrent" min="1" max="10" step="1" class="glass-range" />
+                    <div class="range-control">
+                      <input type="range" id="set-max-concurrent" min="1" max="10" step="1" class="glass-range" />
+                      <span class="range-val-pill" id="pill-max-concurrent">3</span>
+                    </div>
                   </div>
                   <div class="setting-row">
                     <div>
                       <div class="switch-title">Parallel Chunks per File</div>
                       <div class="switch-sub">Segmented HTTP connections (<span id="val-chunks">3</span> — 3 recommended; auto-downshifts on strict hosts)</div>
                     </div>
-                    <input type="range" id="set-chunks" min="1" max="16" step="1" class="glass-range" />
+                    <div class="range-control">
+                      <input type="range" id="set-chunks" min="1" max="16" step="1" class="glass-range" />
+                      <span class="range-val-pill" id="pill-chunks">3</span>
+                    </div>
                   </div>
                   <div class="setting-row">
                     <div>
@@ -874,7 +904,7 @@
             <div class="telemetry-left">
               <span class="telemetry-item" id="telemetry-disk">Disk: --</span>
               <span class="pill-sep">•</span>
-              <span class="telemetry-item" id="telemetry-slots">Slots: 0 / 3</span>
+              <button class="telemetry-link telemetry-slots-btn" id="telemetry-slots" title="Click to configure Max Concurrent Downloads" type="button">Slots: 0 / 3</button>
               <span class="pill-sep">•</span>
               <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
               <span class="pill-sep hidden" id="telemetry-debrid-sep">•</span>
@@ -882,10 +912,13 @@
             </div>
             <div class="telemetry-right">
               <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
-              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.3.1</span>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.3.2</span>
             </div>
           </footer>
         </main>
+
+        <!-- Responsive Inspector Backdrop (visible only when floating below 1180px) -->
+        <div class="inspector-backdrop hidden" id="inspector-backdrop"></div>
 
         <!-- Docked Right-Side Liquid Glass Inspector Pane -->
         <aside class="inspector-drawer glass-surface hidden" id="inspector-drawer">
@@ -911,7 +944,7 @@
 
     <!-- Modal Backdrop -->
     <div class="modal-backdrop hidden" id="modal-backdrop">
-      <div class="modal-card glass-surface" id="modal-card">
+      <div class="modal-card glass-surface" id="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <div class="modal-head">
           <h3 id="modal-title">Modal</h3>
           <button class="icon-btn" id="btn-close-modal" title="Close" type="button">

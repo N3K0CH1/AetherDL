@@ -99,8 +99,9 @@ class AetherWindow(Gtk.ApplicationWindow):
         # Wayland-compatible Clipboard Monitoring
         display = Gdk.Display.get_default()
         self._clipboard = display.get_clipboard() if display else None
+        self._clip_handler_id: int | None = None
         if self._clipboard is not None:
-            self._clipboard.connect("changed", self._on_clipboard_changed)
+            self._clip_handler_id = self._clipboard.connect("changed", self._on_clipboard_changed)
         self.connect("notify::is-active", self._on_active_changed)
         self.connect("close-request", self._on_close_request)
 
@@ -179,6 +180,9 @@ class AetherWindow(Gtk.ApplicationWindow):
         _edge, cursor_name = self._edge_at(x, y)
         if cursor_name != self._last_cursor_name:
             self._last_cursor_name = cursor_name
+            if cursor_name == "default":
+                self.set_cursor(None)
+                return
             cur = self._cursor_cache.get(cursor_name)
             if cur is None and cursor_name not in self._cursor_cache:
                 cur = Gdk.Cursor.new_from_name(cursor_name, None)
@@ -308,10 +312,13 @@ class AetherWindow(Gtk.ApplicationWindow):
         except GLib.Error as err:
             if err.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
                 return
-            self._clip_seeded = True
+            # On Wayland, unfocused clipboard reads fail by design — wait until focused before seeding
+            if self.is_active():
+                self._clip_seeded = True
             return
         except Exception:
-            self._clip_seeded = True
+            if self.is_active():
+                self._clip_seeded = True
             return
         if not text or len(text) > 512_000:
             self._clip_seeded = True
@@ -346,8 +353,9 @@ class AetherWindow(Gtk.ApplicationWindow):
         self._clipboard.read_text_async(None, on_done)
 
     def seed_clipboard_monitor(self) -> bool:
-        """Seed the current clipboard hash when monitoring is enabled mid-session."""
-        if self._clipboard and not self._clip_seeded:
+        """Seed the current clipboard hash whenever monitoring is enabled mid-session."""
+        if self._clipboard:
+            self._clip_seeded = False
             self._check_clipboard(self._clipboard)
         return False
 
@@ -490,9 +498,15 @@ class AetherWindow(Gtk.ApplicationWindow):
                 self._clip_cancellable.cancel()
             except Exception:
                 pass
+        if self._clipboard is not None and self._clip_handler_id is not None:
+            try:
+                self._clipboard.disconnect(self._clip_handler_id)
+            except Exception:
+                pass
+            self._clip_handler_id = None
         self.bridge.shutdown()
-        self.downloader.shutdown()
         self.capture_manager.close_window(force=True)
+        self.downloader.shutdown()
         self.db.close()
         return False
 
@@ -507,32 +521,59 @@ class AetherApplication(Gtk.Application):
         )
         self._window: AetherWindow | None = None
 
+    def _on_window_destroy(self, *_args: object) -> None:
+        self._window = None
+
     def do_activate(self) -> None:
         if self._window is None:
             self._window = AetherWindow(self)
+            self._window.connect("destroy", self._on_window_destroy)
         self._window.present()
 
     def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
         self.activate()
         args = command_line.get_arguments()[1:]
         if args and self._window is not None:
-            collected: list[str] = []
+            window = self._window
+            resolved_items: list[tuple[str, str]] = []
+            _URL_PREFIXES = ("http://", "https://", "ftp://", "ftps://", "magnet:", "data:")
             for arg in args:
-                p = Path(arg)
-                if p.is_file() and p.suffix.lower() == ".torrent" and p.stat().st_size < 10 * 1024 * 1024:
-                    try:
-                        self._window.bridge.grab_torrent_bytes(p.read_bytes(), str(p))
-                        continue
-                    except OSError:
-                        pass
-                if p.is_file() and p.stat().st_size < 2 * 1024 * 1024:
-                    try:
-                        collected.append(p.read_text(encoding="utf-8", errors="replace"))
-                        continue
-                    except OSError:
-                        pass
-                collected.append(arg)
-            joined = "\n".join(collected)
-            if joined.strip():
-                self._window.bridge.grab_links_from_text(joined, source="cli")
+                low = str(arg or "").strip().lower()
+                if low.startswith(_URL_PREFIXES):
+                    resolved_items.append(("text", arg))
+                    continue
+                local_path: str | None = None
+                try:
+                    gfile = command_line.create_file_for_arg(arg)
+                    if gfile is not None and gfile.is_native():
+                        local_path = gfile.get_path()
+                except Exception:
+                    local_path = None
+                if local_path:
+                    resolved_items.append(("path", local_path))
+                else:
+                    resolved_items.append(("text", arg))
+
+            def _process_cli_args() -> None:
+                collected: list[str] = []
+                for kind, val in resolved_items:
+                    if kind == "path":
+                        p = Path(val)
+                        try:
+                            if p.is_file():
+                                size = p.stat().st_size
+                                if p.suffix.lower() == ".torrent" and size < 10 * 1024 * 1024:
+                                    window.bridge.grab_torrent_bytes(p.read_bytes(), str(p))
+                                    continue
+                                if size < 2 * 1024 * 1024:
+                                    collected.append(p.read_text(encoding="utf-8", errors="replace"))
+                                    continue
+                        except OSError:
+                            pass
+                    collected.append(val)
+                joined = "\n".join(collected)
+                if joined.strip():
+                    window.bridge.grab_links_from_text(joined, source="cli")
+
+            threading.Thread(target=_process_cli_args, name="aether-cli-args", daemon=True).start()
         return 0

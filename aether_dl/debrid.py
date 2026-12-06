@@ -95,7 +95,8 @@ def test_account(provider: str, api_key: str) -> dict[str, Any]:
             if prov == "alldebrid":
                 r = client.get(
                     "https://api.alldebrid.com/v4/user",
-                    params={"agent": "AetherDL", "apikey": key},
+                    headers={"Authorization": f"Bearer {key}"},
+                    params={"agent": "AetherDL"},
                 )
                 d = _safe_json(r)
                 if r.status_code != 200 or d.get("status") != "success":
@@ -136,7 +137,6 @@ def test_account(provider: str, api_key: str) -> dict[str, Any]:
             if prov == "premiumize":
                 r = client.get(
                     "https://www.premiumize.me/api/account/info",
-                    headers={"Authorization": f"Bearer {key}"},
                     params={"apikey": key},
                 )
                 d = _safe_json(r)
@@ -163,10 +163,25 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
     direct = ""
     fname = ""
     size = 0
+
+    def _req_with_429_retry(client: httpx.Client, method: str, endpoint: str, **kwargs: Any) -> httpx.Response:
+        fn = getattr(client, method.lower(), None)
+        call = (lambda: fn(endpoint, **kwargs)) if callable(fn) else (lambda: client.request(method, endpoint, **kwargs))
+        resp = call()
+        if resp.status_code == 429:
+            hdrs = getattr(resp, "headers", None) or {}
+            ra = (hdrs.get("retry-after") or "").strip()
+            wait_s = min(4.0, max(0.8, float(ra))) if ra.isdigit() else 1.5
+            time.sleep(wait_s)
+            resp = call()
+        return resp
+
     try:
         with httpx.Client(timeout=18.0, headers={"User-Agent": USER_AGENT}) as client:
             if prov == "realdebrid":
-                r = client.post(
+                r = _req_with_429_retry(
+                    client,
+                    "POST",
                     "https://api.real-debrid.com/rest/1.0/unrestrict/link",
                     headers={"Authorization": f"Bearer {key}"},
                     data={"link": url},
@@ -180,9 +195,12 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                 size = int(d.get("filesize") or 0)
 
             elif prov == "alldebrid":
-                r = client.get(
+                r = _req_with_429_retry(
+                    client,
+                    "GET",
                     "https://api.alldebrid.com/v4/link/unlock",
-                    params={"agent": "AetherDL", "apikey": key, "link": url},
+                    headers={"Authorization": f"Bearer {key}"},
+                    params={"agent": "AetherDL", "link": url},
                 )
                 d = _safe_json(r)
                 if r.status_code != 200 or d.get("status") != "success":
@@ -192,9 +210,29 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                 direct = str(info.get("link") or "")
                 fname = sanitize_filename(str(info.get("filename") or ""), "")
                 size = int(info.get("filesize") or 0)
+                delayed_id = info.get("delayed")
+                if not direct and delayed_id:
+                    for _ in range(8):
+                        time.sleep(1.0)
+                        dr = client.get(
+                            "https://api.alldebrid.com/v4/link/delayed",
+                            headers={"Authorization": f"Bearer {key}"},
+                            params={"agent": "AetherDL", "id": str(delayed_id)},
+                        )
+                        dd = _safe_json(dr)
+                        ddata = dd.get("data") or {}
+                        if int(ddata.get("status") or 0) == 2 and ddata.get("link"):
+                            direct = str(ddata.get("link") or "")
+                            break
+                        if int(ddata.get("status") or 0) in (3, 4):
+                            raise RuntimeError("AllDebrid: Delayed link failed on host")
+                    if not direct:
+                        raise RuntimeError("AllDebrid: Link is still preparing on host — retry in a moment.")
 
             elif prov == "torbox":
-                r = client.post(
+                r = _req_with_429_retry(
+                    client,
+                    "POST",
                     "https://api.torbox.app/v1/api/webdl/createwebdownload",
                     headers={"Authorization": f"Bearer {key}"},
                     data={"link": url},
@@ -203,43 +241,65 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                 if r.status_code != 200 or not d.get("success"):
                     raise RuntimeError(f"TorBox: {d.get('detail') or f'HTTP {r.status_code}'}")
                 wid = (d.get("data") or {}).get("webdownload_id")
-                if wid:
-                    ready = False
-                    for attempt in range(_TORBOX_POLL_ATTEMPTS):
-                        my_resp = client.get(
-                            "https://api.torbox.app/v1/api/webdl/mylist",
-                            headers={"Authorization": f"Bearer {key}"},
-                            params={"id": str(wid), "bypass_cache": "true"},
-                        )
-                        my_r = _safe_json(my_resp)
-                        w_data = my_r.get("data")
-                        w_item = w_data[0] if isinstance(w_data, list) and w_data else (w_data if isinstance(w_data, dict) else {})
-                        if w_item:
-                            if not fname and w_item.get("name"):
-                                fname = sanitize_filename(str(w_item.get("name") or ""), "")
-                            if not size and w_item.get("size"):
-                                size = int(w_item.get("size") or 0)
-                            state_low = str(w_item.get("download_state") or "").lower()
-                            if "error" in state_low or "fail" in state_low:
-                                raise RuntimeError("TorBox: Web download failed")
-                            if bool(w_item.get("download_present")) or state_low in ("cached", "completed", "ready", "uploading"):
-                                ready = True
-                                break
-                        if attempt < _TORBOX_POLL_ATTEMPTS - 1:
-                            time.sleep(_TORBOX_POLL_INTERVAL)
-                    if not ready:
-                        raise RuntimeError("TorBox: Web download still preparing — try again in a few seconds.")
-                    dl_resp = client.get(
-                        "https://api.torbox.app/v1/api/webdl/requestdl",
-                        params={"token": key, "web_id": str(wid)},
+                if not wid:
+                    raise RuntimeError("TorBox: API did not return a webdownload_id for this link")
+                ready = False
+                file_id: str | None = None
+                for attempt in range(_TORBOX_POLL_ATTEMPTS):
+                    my_resp = client.get(
+                        "https://api.torbox.app/v1/api/webdl/mylist",
+                        headers={"Authorization": f"Bearer {key}"},
+                        params={"id": str(wid), "bypass_cache": "true"},
                     )
-                    dl_r = _safe_json(dl_resp)
-                    if dl_resp.status_code != 200 or not dl_r.get("success"):
-                        raise RuntimeError(f"TorBox: {dl_r.get('detail') or f'HTTP {dl_resp.status_code}'}")
-                    direct = str(dl_r.get("data") or "")
+                    my_r = _safe_json(my_resp)
+                    w_data = my_r.get("data")
+                    w_item = w_data[0] if isinstance(w_data, list) and w_data else (w_data if isinstance(w_data, dict) else {})
+                    if w_item:
+                        files_list = w_item.get("files")
+                        if isinstance(files_list, list) and files_list:
+                            first_f = max(
+                                (f for f in files_list if isinstance(f, dict)),
+                                key=lambda f: int(f.get("size") or 0),
+                                default=None,
+                            )
+                            if first_f:
+                                if first_f.get("id") is not None:
+                                    file_id = str(first_f.get("id"))
+                                if not fname and first_f.get("short_name") or first_f.get("name"):
+                                    fname = sanitize_filename(str(first_f.get("short_name") or first_f.get("name") or ""), "")
+                                if not size and first_f.get("size"):
+                                    size = int(first_f.get("size") or 0)
+                        if not fname and w_item.get("name"):
+                            fname = sanitize_filename(str(w_item.get("name") or ""), "")
+                        if not size and w_item.get("size"):
+                            size = int(w_item.get("size") or 0)
+                        state_low = str(w_item.get("download_state") or "").lower()
+                        if "error" in state_low or "fail" in state_low:
+                            raise RuntimeError("TorBox: Web download failed")
+                        if bool(w_item.get("download_present")) or state_low in ("cached", "completed", "ready", "uploading"):
+                            ready = True
+                            break
+                    if attempt < _TORBOX_POLL_ATTEMPTS - 1:
+                        time.sleep(_TORBOX_POLL_INTERVAL)
+                if not ready:
+                    raise RuntimeError("TorBox: Web download still preparing — try again in a few seconds.")
+                req_params: dict[str, str] = {"token": key, "web_id": str(wid)}
+                if file_id is not None:
+                    req_params["file_id"] = file_id
+                dl_resp = client.get(
+                    "https://api.torbox.app/v1/api/webdl/requestdl",
+                    headers={"Authorization": f"Bearer {key}"},
+                    params=req_params,
+                )
+                dl_r = _safe_json(dl_resp)
+                if dl_resp.status_code != 200 or not dl_r.get("success"):
+                    raise RuntimeError(f"TorBox: {dl_r.get('detail') or f'HTTP {dl_resp.status_code}'}")
+                direct = str(dl_r.get("data") or "")
 
             elif prov == "debridlink":
-                r = client.post(
+                r = _req_with_429_retry(
+                    client,
+                    "POST",
                     "https://debrid-link.com/api/v2/downloader/add",
                     headers={"Authorization": f"Bearer {key}"},
                     json={"url": url},
@@ -255,9 +315,10 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                 size = int(val.get("size") or 0)
 
             elif prov == "premiumize":
-                r = client.post(
+                r = _req_with_429_retry(
+                    client,
+                    "POST",
                     "https://www.premiumize.me/api/transfer/directdl",
-                    headers={"Authorization": f"Bearer {key}"},
                     data={"src": url, "apikey": key},
                 )
                 d = _safe_json(r)
@@ -277,6 +338,8 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                             fname = sanitize_filename(str(best.get("path") or ""), "")
                         if not size:
                             size = int(best.get("size") or 0)
+            if not direct:
+                raise RuntimeError(f"{_PROVIDER_LABELS.get(prov, prov.upper())}: Provider did not return a direct download URL")
     except Exception as exc:
         label = _PROVIDER_LABELS.get(prov, prov.upper())
         return GrabbedItem(
@@ -291,8 +354,6 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
             error=str(exc),
         )
 
-    if not direct:
-        return None
     final_name = fname or filename_from_url(direct)
     label = _PROVIDER_LABELS.get(prov, prov.upper())
     return GrabbedItem(
@@ -302,6 +363,7 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
         package_name=f"Debrid ({label})",
         size_bytes=size,
         engine="http",
+        host_key="",
         category=infer_category(final_name),
         formats=[{"id": "best", "label": "Debrid Direct", "ext": Path(final_name).suffix.lstrip(".")}],
         selected_format="best",

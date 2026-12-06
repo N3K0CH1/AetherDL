@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.3.1")
+        self.assertEqual(APP_VERSION, "1.3.2")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.3.1")
+                self.assertEqual(init_data["app"]["version"], "1.3.2")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -3939,6 +3939,190 @@ class AetherCoreTests(unittest.TestCase):
         self.assertIn("--hairline-border:", styles_css)
         self.assertIn(".sidebar-scroll", styles_css)
         self.assertIn("@media (max-width: 1180px)", styles_css)
+
+    def test_v132_deep_qc_fixes_and_ui_polish(self) -> None:
+        """v1.3.2 deep QC pass: launcher/packaging, SpeedMeter, disk check, split archives, DB closed/etag/extracting recovery, anchored Content-Disposition, torrent private/meta/checking guards, link_analyzer FTP/redirect/audio-only, Nextcloud anchor, Debrid host_key, preintercept redirect safety & frontend UX polish."""
+        from unittest.mock import MagicMock, patch
+        from aether_dl.database import Database
+        from aether_dl.downloader import SpeedMeter, _ensure_disk_space, _split_archive_info
+        from aether_dl.host_resolvers import _NEXTCLOUD_SHARE_PATH_RE
+        from aether_dl.link_analyzer import (
+            _should_check_query_redirect,
+            analyze_url,
+            extract_urls,
+            resolve_grabbed_media_selection,
+        )
+        from aether_dl.models import DownloadItem, GrabbedItem
+        from aether_dl.net_utils import parse_content_disposition
+        from aether_dl.torrent_engine import (
+            Aria2RpcManager,
+            RtorrentSessionManager,
+            TransmissionRpcManager,
+            _looks_like_private_magnet,
+            analyze_torrent_source,
+        )
+        from aether_dl.web_capture import is_preintercept_download_url
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. Launcher & packaging fixes
+        run_sh = (repo_root / "run.sh").read_text(encoding="utf-8")
+        build_sh = (repo_root / "scripts" / "build-release.sh").read_text(encoding="utf-8")
+        self.assertIn("readlink -f", run_sh)
+        self.assertNotIn('cd "$SCRIPT_DIR"', run_sh)
+        self.assertNotIn('exec bash "$TMP_DIR', build_sh)
+        self.assertIn("APP_VERSION=", build_sh)
+
+        # 2. SpeedMeter O(1) warm-up, disk space check, split archive detection, anchored Content-Disposition
+        sm = SpeedMeter()
+        self.assertGreater(sm.add(1024 * 512, now=10.5), 0.0)
+        self.assertGreater(sm.add(1024 * 512, now=11.0), 0.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RuntimeError):
+                _ensure_disk_space(Path(tmp), 10**18)
+        self.assertEqual(_split_archive_info("release.part1.rar"), ("release", 1))
+        self.assertEqual(_split_archive_info("release.part02.rar"), ("release", 2))
+        self.assertEqual(_split_archive_info("backup.7z.001"), ("backup.7z", 1))
+        self.assertEqual(_split_archive_info("pack.zip.003"), ("pack.zip", 3))
+        self.assertIsNone(parse_content_disposition('inline; x-filename="spoof.exe"'))
+        self.assertEqual(parse_content_disposition('attachment; filename="real.zip"'), "real.zip")
+
+        # 3. Database etag/last_modified persistence, _closed guard & interrupted extracting recovery
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "v132.db"
+            final_file = Path(tmp) / "archive.zip"
+            final_file.write_bytes(b"zipdata")
+            db1 = Database(db_path)
+            item_etag = DownloadItem(
+                url="https://example.com/file.bin",
+                filename="file.bin",
+                save_dir=tmp,
+                etag='"abc-123"',
+                last_modified="Mon, 01 Jan 2026 00:00:00 GMT",
+            )
+            item_ext = DownloadItem(
+                url="https://example.com/archive.zip",
+                filename="archive.zip",
+                save_dir=tmp,
+                status="extracting",
+            )
+            db1.upsert_download(item_etag)
+            db1.upsert_download(item_ext)
+            db1.close()
+            # Closed DB must not raise on post-close calls
+            self.assertEqual(db1.get_all_downloads(), [])
+
+            db2 = Database(db_path)
+            loaded = {d.id: d for d in db2.get_all_downloads()}
+            self.assertEqual(loaded[item_etag.id].etag, '"abc-123"')
+            self.assertEqual(loaded[item_etag.id].last_modified, "Mon, 01 Jan 2026 00:00:00 GMT")
+            self.assertEqual(loaded[item_ext.id].status, "completed")
+            self.assertIn("extraction was interrupted", loaded[item_ext.id].error.lower())
+            db2.close()
+
+        # 4. BitTorrent private magnet, malformed magnet, aria2 seed-ratio, Transmission checking, rTorrent handoff grace
+        priv_mag = "magnet:?xt=urn:btih:" + "a" * 40 + "&tr=https%3A%2F%2Ftracker.example.org%2Fpasskey%2Fsecret1234567890%2Fannounce"
+        self.assertTrue(_looks_like_private_magnet(priv_mag))
+        bad_mag = analyze_torrent_source("magnet:?xt=urn:btih:NOT_VALID_HASH")
+        self.assertEqual(len(bad_mag), 1)
+        self.assertEqual(bad_mag[0].status, "error")
+
+        a2 = Aria2RpcManager()
+        with patch.object(a2, "ensure_running", return_value="http://127.0.0.1:1/jsonrpc"), \
+             patch.object(a2, "_call", return_value="gid_priv") as mock_a2_rpc:
+            a2.add_magnet(priv_mag, Path("/tmp"))
+            add_opts = mock_a2_rpc.call_args[0][1][1]
+            self.assertNotIn("bt-tracker", add_opts)
+
+        tr = TransmissionRpcManager()
+        with patch.object(tr, "ensure_running"), \
+             patch.object(tr, "_rpc_call", return_value={
+                 "torrents": [{
+                     "hashString": "c" * 40,
+                     "name": "c" * 40,
+                     "status": 2,
+                     "totalSize": 0,
+                     "haveValid": 0,
+                     "downloadedEver": 0,
+                     "uploadedEver": 0,
+                     "rateDownload": 0,
+                     "rateUpload": 0,
+                     "percentDone": 1.0,
+                     "metadataPercentComplete": 0.0,
+                     "peersConnected": 0,
+                     "peersSendingToUs": 0,
+                     "error": 0,
+                     "errorString": "",
+                     "isFinished": False,
+                 }]
+             }):
+            st_tr = tr.tell_status("c" * 40)
+            self.assertEqual(st_tr["status"], "active")
+            self.assertEqual(st_tr.get("bittorrent", {}).get("info", {}).get("name", ""), "")
+
+        rt = RtorrentSessionManager()
+        rt._last_is_meta["D" * 40] = time.monotonic()
+        with patch.object(rt, "ensure_running"), patch.object(rt, "_scgi_call", side_effect=[
+            "Real Name", 1000, 1000, 0, 0, 0, 1, 1, 0, 0, "", 0, 0
+        ]):
+            st_rt_grace = rt.tell_status("d" * 40)
+            self.assertEqual(st_rt_grace["status"], "active")
+
+        # 5. LinkAnalyzer FTP dispatch, query-redirect scoping, magnet non-expansion, audio-only selection
+        with patch("aether_dl.link_analyzer._analyze_ftp", return_value=[GrabbedItem(url="ftp://example.com/a.bin", filename="a.bin", engine="ftp")]) as mock_ftp:
+            res_ftp = analyze_url("ftp://example.com/a.bin")
+            self.assertEqual(len(res_ftp), 1)
+            self.assertEqual(res_ftp[0].engine, "ftp")
+            mock_ftp.assert_called_once()
+        self.assertFalse(_should_check_query_redirect("https://github.com/org/repo/releases/tag/v1?r=https%3A%2F%2Fevil.example%2Fx"))
+        self.assertTrue(_should_check_query_redirect("https://example.com/out?url=https%3A%2F%2Ftarget.example%2Ffile.zip"))
+        mag_brackets = "magnet:?xt=urn:btih:" + "e" * 40 + "&dn=Show[01-05].mkv"
+        self.assertEqual(extract_urls(mag_brackets), [mag_brackets])
+
+        audio_g = GrabbedItem(
+            url="https://soundcloud.com/artist/track",
+            filename="Track.mp3",
+            engine="ytdlp",
+            category="audio",
+            selected_format="audio_best",
+            audio_streams=[{"ext": "m4a", "abr": 256, "acodec": "mp4a.40.2", "filesize": 5_000_000}],
+        )
+        resolve_grabbed_media_selection(audio_g)
+        self.assertEqual(audio_g.category, "audio")
+        self.assertGreaterEqual(audio_g.size_bytes, 5_000_000)
+
+        # 6. Nextcloud regex safety, preintercept redirect safety, & frontend v1.3.2 regression checks
+        self.assertIsNone(_NEXTCLOUD_SHARE_PATH_RE.match("/r/linux/s/AbCdEf1234"))
+        self.assertIsNotNone(_NEXTCLOUD_SHARE_PATH_RE.match("/s/AbCdEf1234"))
+        self.assertFalse(
+            is_preintercept_download_url(
+                "https://app.box.com/s/abcdef123456",
+                "https://box.com/s/abcdef123456",
+                current_url="https://box.com/s/abcdef123456",
+                is_redirect=True,
+            )
+        )
+
+        ui_dir = repo_root / "aether_dl" / "ui"
+        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
+        styles_css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
+
+        self.assertIn('id="dl-sort"', index_html)
+        self.assertIn('id="hist-sort"', index_html)
+        self.assertIn('id="search-grabber"', index_html)
+        self.assertIn('id="btn-grabber-clear-errors"', index_html)
+        self.assertIn('id="inspector-backdrop"', index_html)
+        self.assertIn('[data-role="chunks-wrap"]:empty', styles_css)
+        self.assertIn("--popover-shadow:", styles_css)
+        self.assertIn("--accent-purple:", styles_css)
+        self.assertIn('html[data-density="compact"] .grab-card', styles_css)
+        self.assertIn("@media (max-width: 1020px)", styles_css)
+        self.assertIn("prefers-reduced-motion", styles_css)
+        self.assertIn("grabber_remove_package", app_js)
+        self.assertIn("grabber_clear_errors", app_js)
+        self.assertIn("!e.altKey", app_js)
+        self.assertIn("renderedHistorySig", app_js)
 
 
 if __name__ == "__main__":

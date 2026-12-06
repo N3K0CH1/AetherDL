@@ -3,7 +3,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_VERSION="1.3.1"
+APP_VERSION="$(sed -n 's/^APP_VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT_DIR/aether_dl/__init__.py" | head -n 1)"
+if [[ -z "$APP_VERSION" ]]; then
+  echo "ERROR: Could not read APP_VERSION from aether_dl/__init__.py" >&2
+  exit 1
+fi
 PKG_NAME="AetherDL-${APP_VERSION}-linux"
 DIST_DIR="$ROOT_DIR/dist"
 STAGE_ROOT="$(mktemp -d)"
@@ -109,12 +113,23 @@ print_install_hint() {
 }
 
 PYTHON_BIN=""
-for cand in python3 python3.14 python3.13 python3.12 python3.11 python3.10 python3.9 python; do
-  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
-    PYTHON_BIN="$(command -v "$cand")"
-    break
+PYTHON_FALLBACK=""
+for cand in python3 /usr/bin/python3 python3.15 python3.14 python3.13 python3.12 python3.11 python3.10 python3.9 python; do
+  cand_path=""
+  if [[ "$cand" == /* ]]; then
+    [[ -x "$cand" ]] && cand_path="$cand"
+  else
+    cand_path="$(command -v "$cand" 2>/dev/null || true)"
+  fi
+  if [[ -n "$cand_path" ]] && "$cand_path" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+    [[ -z "$PYTHON_FALLBACK" ]] && PYTHON_FALLBACK="$cand_path"
+    if "$cand_path" -c 'import gi; gi.require_version("Gtk","4.0"); gi.require_version("WebKit","6.0"); from gi.repository import Gtk, WebKit' 2>/dev/null; then
+      PYTHON_BIN="$cand_path"
+      break
+    fi
   fi
 done
+[[ -z "$PYTHON_BIN" ]] && PYTHON_BIN="$PYTHON_FALLBACK"
 if [[ -z "$PYTHON_BIN" ]]; then
   echo "ERROR: Python 3.9 or newer is required." >&2
   print_install_hint >&2
@@ -209,27 +224,41 @@ fi
 
 echo "==> Installing AetherDL to $APP_DIR..."
 mkdir -p "$APP_HOME" "$BIN_DIR" "$ICON_DIR" "$DESKTOP_DIR"
-rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR"
-cp -R "$SRC_DIR/aether_dl" "$SRC_DIR/assets" "$SRC_DIR/requirements.txt" "$SRC_DIR/run.sh" "$SRC_DIR/README.md" "$APP_DIR/"
-chmod +x "$APP_DIR/run.sh"
+APP_NEW="$APP_HOME/app.new.$$"
+APP_OLD="$APP_HOME/app.old.$$"
+cleanup_stage() {
+  rm -rf "$APP_NEW"
+}
+trap cleanup_stage EXIT
+rm -rf "$APP_NEW" "$APP_OLD"
+mkdir -p "$APP_NEW"
+cp -R "$SRC_DIR/aether_dl" "$SRC_DIR/assets" "$SRC_DIR/requirements.txt" "$SRC_DIR/run.sh" "$SRC_DIR/README.md" "$APP_NEW/"
+chmod +x "$APP_NEW/run.sh"
 
 echo "==> Setting up Python virtual environment..."
-"$PYTHON_BIN" -m venv --system-site-packages "$APP_DIR/.venv"
+"$PYTHON_BIN" -m venv --system-site-packages "$APP_NEW/.venv"
 
 if [[ "$SKIP_PIP" -eq 0 ]]; then
   echo "==> Installing Python packages (yt-dlp, yt-dlp-ejs, deno, cryptography, httpx, beautifulsoup4, lxml)..."
   PKGS=("yt-dlp" "yt-dlp-ejs" "deno")
-  "$APP_DIR/.venv/bin/python" -c "import cryptography" 2>/dev/null || PKGS+=("cryptography")
-  "$APP_DIR/.venv/bin/python" -c "import httpx" 2>/dev/null || PKGS+=("httpx")
-  "$APP_DIR/.venv/bin/python" -c "import bs4" 2>/dev/null || PKGS+=("beautifulsoup4")
-  "$APP_DIR/.venv/bin/python" -c "import lxml" 2>/dev/null || PKGS+=("lxml")
-  if ! "$APP_DIR/.venv/bin/pip" install --upgrade "${PKGS[@]}"; then
-    echo "ERROR: pip could not install ${PKGS[*]} (check your internet connection and retry)." >&2
+  "$APP_NEW/.venv/bin/python" -c "import cryptography" 2>/dev/null || PKGS+=("cryptography")
+  "$APP_NEW/.venv/bin/python" -c "import httpx" 2>/dev/null || PKGS+=("httpx")
+  "$APP_NEW/.venv/bin/python" -c "import bs4" 2>/dev/null || PKGS+=("beautifulsoup4")
+  "$APP_NEW/.venv/bin/python" -c "import lxml" 2>/dev/null || PKGS+=("lxml")
+  if ! "$APP_NEW/.venv/bin/pip" install --upgrade "${PKGS[@]}"; then
+    echo "ERROR: pip could not install ${PKGS[*]} (check your internet connection and retry). Existing installation was preserved." >&2
     exit 1
   fi
-  "$APP_DIR/.venv/bin/pip" install --upgrade --only-binary=:all: libtorrent >/dev/null 2>&1 || true
+  "$APP_NEW/.venv/bin/pip" install --upgrade --only-binary=:all: libtorrent >/dev/null 2>&1 || true
 fi
+
+if [[ -d "$APP_DIR" ]]; then
+  mv "$APP_DIR" "$APP_OLD"
+fi
+mv "$APP_NEW" "$APP_DIR"
+rm -rf "$APP_OLD"
+# Rebuild venv symlinks/scripts for final APP_DIR path
+"$PYTHON_BIN" -m venv --system-site-packages "$APP_DIR/.venv"
 
 ln -sf "$APP_DIR/run.sh" "$BIN_DIR/aether-dl"
 cp "$APP_DIR/assets/aether-dl.svg" "$ICON_DIR/${APP_ID}.svg"
@@ -248,10 +277,11 @@ Type=Application
 Name=AetherDL
 GenericName=Download Manager
 Comment=Universal Linux Download Manager
-Exec=$APP_DIR/run.sh %U
+Exec="$APP_DIR/run.sh" %U
 Icon=$APP_ID
 Terminal=false
 Categories=Network;FileTransfer;GTK;
+MimeType=application/x-bittorrent;x-scheme-handler/magnet;
 Keywords=download;downloader;yt-dlp;youtube;torrent;jdownloader;
 X-GNOME-UsesNotifications=true
 StartupNotify=true
@@ -272,14 +302,15 @@ UNINSTALL_EOF
 chmod +x "$APP_HOME/uninstall.sh"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
-  desktop-file-validate "$DESKTOP_DIR/${APP_ID}.desktop"
+  desktop-file-validate "$DESKTOP_DIR/${APP_ID}.desktop" || true
 fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 
 command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
 
+INSTALLED_VER="$(sed -n 's/^APP_VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$APP_DIR/aether_dl/__init__.py" | head -n 1)"
 echo ""
-echo "AetherDL Version 1.3.1 installed successfully!"
+echo "AetherDL Version ${INSTALLED_VER:-unknown} installed successfully!"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "  Note: add $BIN_DIR to your PATH to run 'aether-dl' from a terminal." ;;
@@ -314,7 +345,7 @@ trap cleanup EXIT
 
 tail -n +"$PAYLOAD_LINE" "$0" | tar -xz -C "$TMP_EXTRACT"
 PKG_SUBDIR="$(find "$TMP_EXTRACT" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-exec "$PKG_SUBDIR/install.sh" "$@"
+"$PKG_SUBDIR/install.sh" "$@"
 __ARCHIVE_BELOW__
 HEADER_EOF
 cat "$TAR_PATH" >> "$RUN_PATH"

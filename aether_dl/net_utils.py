@@ -86,7 +86,7 @@ def parse_content_disposition(header_val: str | None) -> str | None:
     """Extract filename from Content-Disposition (supports RFC 5987 filename*= & language tags)."""
     if not header_val:
         return None
-    rfc5987 = re.search(r"filename\*\s*=\s*([^']*)'[^']*'([^;]+)", header_val, re.IGNORECASE)
+    rfc5987 = re.search(r"(?:^|[;\s])filename\*\s*=\s*([^']*)'[^']*'([^;]+)", header_val, re.IGNORECASE)
     if rfc5987:
         charset = (rfc5987.group(1) or "utf-8").strip() or "utf-8"
         raw_val = rfc5987.group(2).strip().strip('"')
@@ -97,11 +97,11 @@ def parse_content_disposition(header_val: str | None) -> str | None:
         cleaned = sanitize_filename(decoded, "", unquote_name=False)
         if cleaned:
             return cleaned
-    quoted = re.search(r'filename\s*=\s*"([^"]*)"', header_val, re.IGNORECASE)
+    quoted = re.search(r'(?:^|[;\s])filename\s*=\s*"([^"]*)"', header_val, re.IGNORECASE)
     if quoted:
         cleaned = sanitize_filename(quoted.group(1), "", unquote_name=False)
         return cleaned or None
-    unquoted = re.search(r"filename\s*=\s*([^;]+)", header_val, re.IGNORECASE)
+    unquoted = re.search(r"(?:^|[;\s])filename\s*=\s*([^;]+)", header_val, re.IGNORECASE)
     if unquoted:
         raw_val = unquoted.group(1).strip().strip('"').strip("'")
         cleaned = sanitize_filename(raw_val, "", unquote_name=False)
@@ -109,11 +109,17 @@ def parse_content_disposition(header_val: str | None) -> str | None:
     return None
 
 
+_SPLIT_ARCHIVE_RE = re.compile(
+    r"(?:\.(?:7z|zip|rar|tar\.(?:gz|xz|bz2|zst))\.\d{3}|\.part\d+\.rar|\.r\d{2})$",
+    re.IGNORECASE,
+)
+
+
 def infer_category(filename: str, content_type: str = "") -> str:
     """Infer semantic category from filename extension and MIME type."""
     lower = filename.lower()
     ext = Path(lower).suffix
-    if lower.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")):
+    if lower.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")) or _SPLIT_ARCHIVE_RE.search(lower):
         return "archive"
     if ext in ARCHIVE_EXTS:
         return "archive"
@@ -152,7 +158,7 @@ def filename_from_url(url: str, content_type: str = "") -> str:
 def is_direct_extension(url: str) -> bool:
     """Return True if the URL path ends with a recognized downloadable file extension."""
     path_lower = unquote(urlparse(url).path).lower()
-    if path_lower.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")):
+    if path_lower.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")) or _SPLIT_ARCHIVE_RE.search(path_lower):
         return True
     return Path(path_lower).suffix in ALL_DOWNLOAD_EXTS
 
@@ -180,7 +186,10 @@ def extract_probe_info(resp: httpx.Response) -> dict[str, Any]:
         if raw_len.isdigit():
             clen = int(raw_len)
     accept_ranges = (resp.headers.get("accept-ranges") or "").lower()
-    supports_range = "bytes" in accept_ranges or bool(content_range)
+    supports_range = (
+        ("bytes" in accept_ranges or (resp.status_code == 206 and bool(content_range)))
+        and resp.status_code < 400
+    )
     resolved_url = str(resp.url)
     cd_name = parse_content_disposition(cdisp)
     filename = cd_name or filename_from_url(resolved_url, ctype)
@@ -194,6 +203,8 @@ def extract_probe_info(resp: httpx.Response) -> dict[str, Any]:
         "filename": filename,
         "is_attachment": is_attachment,
         "is_html": ctype in ("text/html", "application/xhtml+xml"),
+        "etag": (resp.headers.get("etag") or "").strip(),
+        "last_modified": (resp.headers.get("last-modified") or "").strip(),
     }
 
 
@@ -226,7 +237,7 @@ def probe_http(
             resp = client.head(url)
             if resp.status_code == 403 and not has_referer:
                 resp = client.head(url, headers={"Referer": origin_referer(url)})
-            if resp.status_code in (403, 405, 501):
+            if resp.status_code in (400, 403, 405, 501):
                 resp = None
         except httpx.HTTPError:
             resp = None

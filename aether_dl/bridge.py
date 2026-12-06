@@ -422,6 +422,23 @@ class Bridge:
             self._emit_grabber()
             return {"ok": True}
 
+        if action == "grabber_remove_package":
+            pkg = str(payload.get("package_name") or "")
+            if pkg:
+                with self._grab_lock:
+                    self._grabbed = [g for g in self._grabbed if (g.package_name or "Grabbed Links") != pkg]
+                self._emit_grabber()
+            return {"ok": True}
+
+        if action == "grabber_clear_errors":
+            with self._grab_lock:
+                before = len(self._grabbed)
+                self._grabbed = [g for g in self._grabbed if g.status != "error"]
+                removed = before - len(self._grabbed)
+            if removed:
+                self._emit_grabber()
+            return {"ok": True, "removed": removed}
+
         if action == "grabber_clear":
             with self._grab_lock:
                 self._grabbed.clear()
@@ -493,6 +510,19 @@ class Bridge:
             src = next((d for d in snap if d["id"] == did), None)
             if not src:
                 raise ValueError("Download item not found")
+            if src["engine"] == "torrent":
+                same_active = next(
+                    (
+                        d
+                        for d in snap
+                        if d["engine"] == "torrent"
+                        and d["status"] in ("downloading", "seeding", "queued", "paused")
+                        and (d["url"] == src["url"] or (src.get("resolved_url") and d.get("resolved_url") == src.get("resolved_url")))
+                    ),
+                    None,
+                )
+                if same_active is not None:
+                    raise RuntimeError("This torrent is already active or paused in your Downloads queue — resume or remove it first.")
             is_fhost = src["engine"] in ("http", "webkit") and is_file_host(src["url"])
             resolved_url = src["url"] if is_fhost else (src.get("resolved_url") or src["url"])
             re_engine = "http" if (src["engine"] == "webkit" and is_fhost) else src["engine"]
@@ -518,7 +548,7 @@ class Bridge:
                 codec=str(src.get("codec") or "auto"),
                 ydl_format_spec=str(src.get("ydl_format_spec") or ""),
                 extra_headers=re_headers,
-                host_key=str(src.get("host_key") or ""),
+                host_key="" if src.get("quality_label") == "Debrid Direct" else str(src.get("host_key") or ""),
                 status="queued",
             )
             self.downloader.enqueue_items([new_dl])
@@ -791,16 +821,42 @@ class Bridge:
                 )
                 if should_instant:
                     direct_enqueue = [self._grabbed_to_download_item(item) for item in ready_items]
+                    ready_urls = {it.url for it in ready_items}
+                    if ready_urls:
+                        with self._grab_lock:
+                            self._grabbed = [
+                                g for g in self._grabbed if not (g.status == "error" and g.url in ready_urls)
+                            ]
                 stage_items = error_items if should_instant else found
+                gate_item: GrabbedItem | None = None
                 if stage_items:
                     with self._grab_lock:
-                        existing_keys = {(g.url, g.resolved_url) for g in self._grabbed}
+                        ready_stage_urls = {it.url for it in stage_items if it.status != "error"}
+                        if ready_stage_urls:
+                            self._grabbed = [
+                                g for g in self._grabbed if not (g.status == "error" and g.url in ready_stage_urls)
+                            ]
+                        existing_ready_keys = {(g.url, g.resolved_url) for g in self._grabbed if g.status != "error"}
+                        existing_err_by_url = {g.url: g for g in self._grabbed if g.status == "error"}
                         new_items: list[GrabbedItem] = []
                         for item in stage_items:
-                            key = (item.url, item.resolved_url)
-                            if key not in existing_keys:
+                            if item.status == "error":
+                                prev_err = existing_err_by_url.get(item.url)
+                                if prev_err is not None:
+                                    prev_err.error = item.error
+                                    prev_err.can_open_browser = item.can_open_browser
+                                    if len(error_items) == 1 and item is error_items[0]:
+                                        gate_item = prev_err
+                                    continue
+                                existing_err_by_url[item.url] = item
                                 new_items.append(item)
-                                existing_keys.add(key)
+                                if len(error_items) == 1 and item is error_items[0]:
+                                    gate_item = item
+                            else:
+                                key = (item.url, item.resolved_url)
+                                if key not in existing_ready_keys:
+                                    new_items.append(item)
+                                    existing_ready_keys.add(key)
                         if new_items:
                             self._grabbed = new_items + self._grabbed
                 if (
@@ -810,13 +866,13 @@ class Bridge:
                     and error_items[0].can_open_browser
                     and (instant or self.settings.auto_open_capture)
                 ):
-                    gate_item = error_items[0]
+                    target_gate = gate_item or error_items[0]
                     GLib.idle_add(
-                        lambda: self._auto_open_capture_if_idle(
-                            gate_item.url,
-                            gate_item.save_dir,
-                            gate_item.id,
-                            gate_item.error,
+                        lambda tg=target_gate: self._auto_open_capture_if_idle(
+                            tg.url,
+                            tg.save_dir,
+                            tg.id,
+                            tg.error,
                         )
                         or False
                     )
@@ -884,7 +940,7 @@ class Bridge:
         if fmt in unavailable:
             fmt = "best"
         g.selected_format = fmt
-        if g.media_streams:
+        if g.media_streams or g.audio_streams:
             resolve_grabbed_media_selection(g)
             return
         if g.size_by_format.get(fmt):
@@ -947,7 +1003,7 @@ class Bridge:
             codec=g.selected_codec,
             ydl_format_spec=g.resolved_format_spec,
             extra_headers=dict(g.extra_headers or {}),
-            host_key=g.host_key,
+            host_key="" if is_debrid else g.host_key,
         )
 
     def _update_grabbed_item(self, item_id: str, payload: dict[str, Any]) -> None:

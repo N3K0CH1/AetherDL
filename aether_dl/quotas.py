@@ -197,7 +197,9 @@ class QuotaTracker:
     def record_transfer(self, host_key: str, byte_count: int) -> None:
         if host_key in QUOTA_HOSTS and byte_count > 0:
             self.db.record_quota_bytes(host_key, byte_count)
-            self._invalidate_cache()
+            with self._cache_lock:
+                if self._cache_ts > 0.0:
+                    self._cached_usage[host_key] = int(self._cached_usage.get(host_key, 0)) + int(byte_count)
 
     def set_cooldown(
         self,

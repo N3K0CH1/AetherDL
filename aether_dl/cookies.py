@@ -297,23 +297,29 @@ def _from_browser(key: str) -> CookieResult:
         )
     last_err = ""
     for root in profiles:
+        tmp_dest: Path | None = None
         try:
             jar = extract_cookies_from_browser(ytdlp_name, str(root))
-            dest = _cache_dir() / f"cookies-{key}.txt"
-            tmp_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp"
-            jar.save(str(tmp_dest), ignore_discard=True, ignore_expires=True)
-            _sanitize_netscape_file(tmp_dest)
-            try:
-                tmp_dest.chmod(0o600)
-            except OSError:
-                pass
-            os.replace(tmp_dest, dest)
             count = len(list(jar))
             if count == 0:
                 last_err = "profile contains no cookies"
                 continue
+            dest = _cache_dir() / f"cookies-{key}.txt"
+            tmp_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp"
+            # Pre-create with 0o600 permissions before writing cookies
+            fd = os.open(str(tmp_dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
+            jar.save(str(tmp_dest), ignore_discard=True, ignore_expires=True)
+            _sanitize_netscape_file(tmp_dest)
+            os.replace(tmp_dest, dest)
+            tmp_dest = None
             return CookieResult(True, str(dest), count, f"Loaded {count} cookies from {label}", label)
         except Exception as exc:  # noqa: BLE001 - surface any decryption/DB error to the user
+            if tmp_dest is not None:
+                try:
+                    tmp_dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
             last_err = str(exc) or type(exc).__name__
     hint = ""
     if "keyring" in last_err.lower() or "decrypt" in last_err.lower() or "secret" in last_err.lower():
@@ -357,7 +363,11 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
     res = prepare(source, custom_file)
     cap_path = _capture_cookies_path()
     has_primary = bool(res.ok and res.path and Path(res.path).exists())
-    has_cap = cap_path.exists() and cap_path.stat().st_size > 32 if cap_path.exists() else False
+    has_cap = False
+    try:
+        has_cap = cap_path.stat().st_size > 32
+    except OSError:
+        has_cap = False
     if not has_primary and not has_cap:
         return {}
     runs_dir = _cache_dir() / "runs"

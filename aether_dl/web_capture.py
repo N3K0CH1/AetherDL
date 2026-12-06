@@ -28,6 +28,7 @@ from .net_utils import (
     USER_AGENT,
     filename_from_url,
     infer_category,
+    is_direct_extension,
     parse_content_disposition,
     probe_http,
     sanitize_filename,
@@ -139,6 +140,18 @@ _PREINTERCEPT_BIN_EXTS = (
     ".mp4", ".mkv", ".webm", ".avi", ".mov", ".mp3", ".flac", ".wav", ".m4a",
     ".pdf", ".epub", ".pkg",
 )
+_PREINTERCEPT_HTML_SUBDOMAINS = (
+    "www.",
+    "app.",
+    "my.",
+    "get.",
+    "m.",
+    "eu.",
+    "us.",
+    "account.",
+    "auth.",
+    "login.",
+)
 _PREINTERCEPT_SERVER_SUBDOMAIN_RE = re.compile(
     r"^(?:(?:pr|dl|fs|cdn|store|storage|download|files|get|srv|server|node|edge)\d*|[a-z]\d+|[a-z]-\d*)[.-]"
 )
@@ -223,7 +236,7 @@ def is_preintercept_download_url(
         has_gdrive_confirm = any(k in ("confirm", "uuid") and bool(v) for k, v in query_items)
         if not has_gdrive_confirm:
             is_cdn_host = False
-    is_server_sub = (not host.startswith("www.")) and bool(_PREINTERCEPT_SERVER_SUBDOMAIN_RE.match(host))
+    is_server_sub = (not host.startswith(_PREINTERCEPT_HTML_SUBDOMAINS)) and bool(_PREINTERCEPT_SERVER_SUBDOMAIN_RE.match(host))
     if path_low.startswith("/file/") and not (is_cdn_host or is_server_sub or has_attachment_query or has_bare_download_flag):
         return False
 
@@ -262,7 +275,7 @@ def is_preintercept_download_url(
 
     # D. 302 redirect directly into a download/CDN endpoint (including POST -> 302 to an external storage CDN)
     if is_redirect:
-        if same_site and cur_host and host != cur_host and not host.startswith("www."):
+        if same_site and cur_host and host != cur_host and is_server_sub:
             return True
         if "/download" in path_low or "/dl/" in path_low or "/cdn" in path_low or has_token_query:
             return True
@@ -1031,7 +1044,7 @@ class AetherCaptureWindow:
             and not uri.startswith(("about:", "data:", "blob:"))
             and not is_known_ad_url(uri)
             and not is_ad_shortener_host(uri)
-            and (is_file_host(uri) or is_media_host(uri) or uri.lower().startswith("magnet:"))
+            and (is_file_host(uri) or is_media_host(uri) or is_direct_extension(uri) or uri.lower().startswith("magnet:"))
         ):
             self._unwrap_mode = False
             if self._on_unwrapped_url is not None:
@@ -1082,11 +1095,13 @@ class AetherCaptureWindow:
                 resp = decision.get_response()
                 uri = resp.get_uri() if resp else ""
                 mime = str(resp.get_mime_type() or "").lower() if resp else ""
+                status = int(resp.get_status_code() or 0) if resp and hasattr(resp, "get_status_code") else 0
                 hdrs = resp.get_http_headers() if resp else None
                 cdisp = ""
                 if hdrs is not None and hasattr(hdrs, "get_one"):
                     cdisp = str(hdrs.get_one("Content-Disposition") or "").lower()
-                if "attachment" in cdisp or (not decision.is_mime_type_supported() and uri):
+                ok_status = status == 0 or (200 <= status < 400)
+                if ok_status and ("attachment" in cdisp or (not decision.is_mime_type_supported() and uri)):
                     decision.download()
                     return True
                 base = self._origin_url or self.current_uri()
@@ -1204,17 +1219,24 @@ class _CdpWebSocket:
             f"Sec-WebSocket-Key: {ws_key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n\r\n"
         ).encode("ascii")
-        self._sock.sendall(handshake)
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("CDP WebSocket handshake closed early")
-            buf += chunk
-        hdr, rest = buf.split(b"\r\n\r\n", 1)
-        status_line = hdr.split(b"\r\n", 1)[0]
-        if b" 101 " not in status_line:
-            raise ConnectionError(f"Unexpected CDP handshake response: {status_line.decode('utf-8', 'ignore')}")
+        try:
+            self._sock.sendall(handshake)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("CDP WebSocket handshake closed early")
+                buf += chunk
+            hdr, rest = buf.split(b"\r\n\r\n", 1)
+            status_line = hdr.split(b"\r\n", 1)[0]
+            if b" 101 " not in status_line:
+                raise ConnectionError(f"Unexpected CDP handshake response: {status_line.decode('utf-8', 'ignore')}")
+        except Exception:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            raise
         self._buf = rest
         self._sock.settimeout(None)
         self._on_event = on_event
@@ -1483,6 +1505,26 @@ class ChromiumCaptureManager:
                     return
                 self._terminate_proc()
 
+            # Remove stale Chromium profile singleton locks left by prior crashes
+            for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                lp = profile_dir / lock_name
+                if lp.is_symlink() or lp.exists():
+                    stale = True
+                    if lock_name == "SingletonLock" and lp.is_symlink():
+                        try:
+                            target = os.readlink(lp)
+                            pid_str = target.rsplit("-", 1)[-1]
+                            if pid_str.isdigit():
+                                os.kill(int(pid_str), 0)
+                                stale = False
+                        except (OSError, ValueError):
+                            stale = True
+                    if stale:
+                        try:
+                            lp.unlink()
+                        except OSError:
+                            pass
+
             cdp_port = _free_local_port()
             chrome_args = [
                 f"--user-data-dir={profile_dir}",
@@ -1492,7 +1534,7 @@ class ChromiumCaptureManager:
                 "--no-default-browser-check",
                 "--window-size=1040,760",
                 *self._extra_args,
-                f"--app={clean}",
+                "--app=about:blank",
             ]
             if browser_spec.get("kind") == "flatpak":
                 fp_id = str(browser_spec.get("flatpak_id") or "")
@@ -1509,6 +1551,20 @@ class ChromiumCaptureManager:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
+
+            def _reap_failed_proc() -> None:
+                if proc.poll() is not None:
+                    return
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+
             ver_info: dict[str, Any] | None = None
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
@@ -1523,10 +1579,7 @@ class ChromiumCaptureManager:
                     time.sleep(0.2)
 
             if not ver_info or not ver_info.get("webSocketDebuggerUrl"):
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                _reap_failed_proc()
                 raise RuntimeError("Timed out connecting to Chromium DevTools Protocol")
 
             try:
@@ -1537,10 +1590,7 @@ class ChromiumCaptureManager:
                     timeout=5.0,
                 )
             except Exception:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                _reap_failed_proc()
                 raise
 
             with self._lock:
@@ -1569,6 +1619,9 @@ class ChromiumCaptureManager:
                     if t.get("type") == "page":
                         self._bind_primary_target(str(t.get("targetId") or ""))
                         break
+                # Navigate only AFTER CDP download/fetch hooks are armed so fast 302s are never missed
+                if not self._navigate_existing(clean):
+                    ws.call("Target.createTarget", {"url": clean}, timeout=4.0)
             except Exception as exc:
                 self._terminate_proc()
                 raise RuntimeError(f"Failed initializing Chromium CDP capture: {exc}") from exc
@@ -1675,7 +1728,13 @@ class ChromiumCaptureManager:
                 threading.Thread(target=self._bind_primary_target, args=(tid,), daemon=True).start()
             if not is_primary:
                 if turl and not turl.startswith("about:"):
-                    if is_known_ad_url(turl) or (not unwrap and not is_allowed_capture_navigation(turl, orig_url)):
+                    allow_cdn_popup = (
+                        not is_known_ad_url(turl)
+                        and (is_preintercept_download_url(turl, orig_url) or is_direct_extension(turl))
+                    )
+                    if is_known_ad_url(turl) or (
+                        not unwrap and not allow_cdn_popup and not is_allowed_capture_navigation(turl, orig_url)
+                    ):
                         if ws is not None:
                             try:
                                 ws.send("Target.closeTarget", {"targetId": tid})
@@ -1690,7 +1749,7 @@ class ChromiumCaptureManager:
                     and not turl.startswith(("about:", "data:", "blob:"))
                     and not is_known_ad_url(turl)
                     and not is_ad_shortener_host(turl)
-                    and (is_file_host(turl) or is_media_host(turl) or turl.lower().startswith("magnet:"))
+                    and (is_file_host(turl) or is_media_host(turl) or is_direct_extension(turl) or turl.lower().startswith("magnet:"))
                 ):
                     with self._lock:
                         self._unwrap_mode = False
@@ -1747,6 +1806,8 @@ class ChromiumCaptureManager:
                 try:
                     ws.send("Fetch.failRequest", {"requestId": req_id, "errorReason": "Aborted"})
                 except Exception:
+                    with self._lock:
+                        self._preintercept_claimed = False
                     return
                 threading.Thread(
                     target=self._handle_preintercept_download,
@@ -1892,18 +1953,20 @@ class ChromiumCaptureManager:
                     if st:
                         st["failed_early"] = "Browser download cancelled"
                 part_path = st.get("part_path")
-                if part_path and Path(part_path).exists():
-                    try:
-                        Path(part_path).unlink()
-                    except OSError:
-                        pass
+                if part_path:
+                    for cand in (Path(part_path), Path(f"{part_path}.crdownload")):
+                        if cand.exists():
+                            try:
+                                cand.unlink()
+                            except OSError:
+                                pass
                 dl_item = st.get("dl_item")
                 if st.get("handoff_mode") == "browser" and not st.get("cancelled") and dl_item is not None:
                     self.bridge.downloader.fail_webkit_download(dl_item.id, "Browser download cancelled")
 
     def _handle_unwrap(self, grabbed_id: str, final_url: str) -> None:
         self._export_cookies()
-        self.close_window(force=True)
+        self.close_window(force=False)
         if self._on_unwrapped_url is not None:
             try:
                 self._on_unwrapped_url(final_url)
@@ -1984,8 +2047,8 @@ class ChromiumCaptureManager:
         if cookie_hdr:
             extra_headers["Cookie"] = cookie_hdr
 
-        # Close Chromium immediately BEFORE starting native HTTP transfer (0 packets left Chrome -> virgin URL)
-        self.close_window(force=True)
+        # Close Chromium immediately BEFORE starting native HTTP transfer (unless another browser stream is active)
+        self.close_window(force=False)
 
         fname = _guess_preintercept_filename(final_url, orig_url)
         cap_state = {
@@ -2079,11 +2142,13 @@ class ChromiumCaptureManager:
                 except Exception:
                     pass
             pp: Path | None = cap_state.get("part_path")
-            if pp and Path(pp).exists():
-                try:
-                    Path(pp).unlink()
-                except OSError:
-                    pass
+            if pp:
+                for cand in (Path(pp), Path(f"{pp}.crdownload")):
+                    if cand.exists():
+                        try:
+                            cand.unlink()
+                        except OSError:
+                            pass
             self.close_window(force=False)
             self.bridge.on_capture_completed(
                 cap_state["grabbed_id"],
@@ -2108,6 +2173,14 @@ class ChromiumCaptureManager:
             init_done = int(cap_state["bytes_received"])
             early_fail = str(cap_state.get("failed_early") or "")
         if early_fail:
+            self.bridge.emit_event(
+                "toast",
+                {
+                    "type": "error",
+                    "title": "Capture Download Failed",
+                    "message": early_fail,
+                },
+            )
             return
         dl_item = _make_capture_download_item(
             cap_state,
@@ -2214,7 +2287,7 @@ class CaptureSessionManager:
         self._lock = threading.RLock()
         self._hidden_mode = False
         self._use_chromium_on_reveal = False
-        self._chromium_launching = False
+        self._chromium_launch_count = 0
         self._reveal_timer_id: int | None = None
         self._settle_timer_id: int | None = None
         self._chromium = ChromiumCaptureManager(bridge, on_unwrapped_url=self._on_unwrapped_url)
@@ -2251,10 +2324,13 @@ class CaptureSessionManager:
             self._session.connect("download-started", self._on_download_started)
         return self._session
 
-    def is_window_open(self) -> bool:
+    @property
+    def _chromium_launching(self) -> bool:
         with self._lock:
-            launching = self._chromium_launching
-        return (self._window is not None and self._window.is_visible()) or self._chromium.is_running() or launching
+            return self._chromium_launch_count > 0
+
+    def is_window_open(self) -> bool:
+        return (self._window is not None and self._window.is_visible()) or self._chromium.is_running() or self._chromium_launching
 
     def _open_webkit_window(
         self,
@@ -2297,7 +2373,7 @@ class CaptureSessionManager:
         unwrap_mode: bool,
     ) -> None:
         with self._lock:
-            self._chromium_launching = True
+            self._chromium_launch_count += 1
 
         def _worker() -> None:
             try:
@@ -2323,7 +2399,7 @@ class CaptureSessionManager:
                     )
             finally:
                 with self._lock:
-                    self._chromium_launching = False
+                    self._chromium_launch_count = max(0, self._chromium_launch_count - 1)
 
         threading.Thread(target=_worker, name="aether-cdp-launch", daemon=True).start()
 
@@ -2353,12 +2429,13 @@ class CaptureSessionManager:
         effective_hidden = bool(hidden_first and not effective_unwrap and should_use_hidden_first(url))
         chromium_spec = self._active_chromium_spec()
         eff_save_dir = save_dir or self.bridge.settings.download_dir
-        self._context = {
-            "orig_url": url,
-            "save_dir": eff_save_dir,
-            "grabbed_id": grabbed_id,
-            "replace_download_id": replace_download_id,
-        }
+        with self._lock:
+            self._context = {
+                "orig_url": url,
+                "save_dir": eff_save_dir,
+                "grabbed_id": grabbed_id,
+                "replace_download_id": replace_download_id,
+            }
 
         if not effective_hidden and chromium_spec is not None:
             if self._window is not None:
@@ -2781,12 +2858,25 @@ class CaptureSessionManager:
             GLib.idle_add(cap_state["wk_dl"].cancel)
 
         with self._lock:
-            if cap_state.get("cancelled") or cap_state.get("failed_early"):
+            if cap_state.get("cancelled"):
                 return
+            pre_fail = str(cap_state.get("failed_early") or "")
+        if pre_fail:
+            self.bridge.emit_event(
+                "toast",
+                {
+                    "type": "error",
+                    "title": "Capture Download Failed",
+                    "message": pre_fail,
+                },
+            )
+            return
         registered = self.bridge.downloader.register_webkit_download(dl_item, _cancel_webkit)
         with self._lock:
             cap_state["dl_item"] = registered
             cap_state["target_path"] = Path(registered.save_dir) / registered.filename
+            done_bytes = int(cap_state["bytes_received"])
+            tot_bytes = int(cap_state["total_bytes"])
             early_err = str(cap_state.get("failed_early") or "")
             promote_now = bool(not early_err and cap_state["finished_early"] and not cap_state.get("promoted"))
             if promote_now:
@@ -2795,6 +2885,9 @@ class CaptureSessionManager:
         if early_err:
             self.bridge.downloader.fail_webkit_download(registered.id, early_err)
             return
+
+        if done_bytes > 0 or tot_bytes > 0:
+            self.bridge.downloader.update_webkit_progress(registered.id, done_bytes, tot_bytes, 0.0)
 
         def _finish_ui_switch() -> bool:
             self.close_window()
@@ -2848,20 +2941,24 @@ class CaptureSessionManager:
 
     def _on_received_data(self, cap_state: dict[str, Any], data_length: int) -> None:
         now = time.monotonic()
-        cap_state["bytes_received"] += int(data_length)
-        win: list[tuple[float, int]] = cap_state["speed_window"]
-        win.append((now, int(data_length)))
-        cutoff = now - 2.0
-        while win and win[0][0] < cutoff:
-            win.pop(0)
-        bps = sum(b for _, b in win) / 2.0
+        with self._lock:
+            cap_state["bytes_received"] += int(data_length)
+            win: list[tuple[float, int]] = cap_state["speed_window"]
+            win.append((now, int(data_length)))
+            cutoff = now - 2.0
+            while win and win[0][0] < cutoff:
+                win.pop(0)
+            bps = sum(b for _, b in win) / 2.0
+            mode = cap_state.get("handoff_mode")
+            dl_item: DownloadItem | None = cap_state.get("dl_item")
+            done_b = int(cap_state["bytes_received"])
+            tot_b = int(cap_state["total_bytes"])
 
-        dl_item: DownloadItem | None = cap_state.get("dl_item")
-        if cap_state.get("handoff_mode") == "webkit" and dl_item is not None:
+        if mode == "webkit" and dl_item is not None:
             self.bridge.downloader.update_webkit_progress(
                 dl_item.id,
-                cap_state["bytes_received"],
-                cap_state["total_bytes"],
+                done_b,
+                tot_b,
                 bps,
             )
 

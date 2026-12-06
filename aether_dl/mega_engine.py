@@ -144,22 +144,37 @@ def fetch_mega_file_download(file_id: str, raw_key: bytes, folder_id: str = "") 
 
     with httpx.Client(timeout=httpx.Timeout(12.0, connect=6.0), headers={"User-Agent": USER_AGENT}) as client:
         resp = client.post(MEGA_API_URL, params=params, json=[req_obj])
-        data = resp.json()
+        if resp.status_code == 509:
+            raise MegaQuotaExceeded(parse_mega_time_left(resp.headers))
+        if resp.status_code >= 400:
+            raise RuntimeError(f"MEGA API returned HTTP {resp.status_code}")
+        try:
+            data = resp.json()
+        except Exception as exc:
+            raise RuntimeError(f"Invalid response from MEGA API: {exc}") from exc
 
     if isinstance(data, int) and data < 0:
+        if data == -17:
+            raise MegaQuotaExceeded(3600)
         raise RuntimeError(_api_error_message(data))
     if not isinstance(data, list) or not data:
         raise RuntimeError("Unexpected response from MEGA API")
     entry = data[0]
     if isinstance(entry, int) and entry < 0:
+        if entry == -17:
+            raise MegaQuotaExceeded(3600)
         raise RuntimeError(_api_error_message(entry))
+
+    dl_url = str(entry.get("g") or "").strip()
+    if not dl_url:
+        raise RuntimeError("MEGA API returned no download URL for this file")
 
     attrs = decrypt_attr(str(entry.get("at") or ""), aes_key)
     fname = sanitize_filename(str(attrs.get("n") or f"mega_{file_id}"))
     return {
         "filename": fname,
         "size": int(entry.get("s") or 0),
-        "dl_url": str(entry.get("g") or ""),
+        "dl_url": dl_url,
         "aes_key": aes_key,
         "iv_nonce": iv_nonce,
     }
@@ -285,8 +300,9 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
             raise RuntimeError(_api_error_message(nodes))
         nodes = nodes or []
 
-        # Find folder title from root folder node (t == 1)
+        # Find folder title from true root folder node (parent not in returned node set)
         folder_name = f"MEGA ({folder_id})"
+        all_node_ids = {str(n.get("h") or "") for n in nodes if isinstance(n, dict) and n.get("h")}
         items: list[GrabbedItem] = []
         only_sub = parsed.get("node_id") or ""
 
@@ -305,7 +321,10 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
             except Exception:
                 continue
 
-            if ntype == 1 and node.get("h") == folder_id or (ntype == 1 and folder_name == f"MEGA ({folder_id})"):
+            is_root_folder = ntype == 1 and (
+                nid == folder_id or str(node.get("p") or "") not in all_node_ids
+            )
+            if is_root_folder or (ntype == 1 and folder_name == f"MEGA ({folder_id})"):
                 try:
                     f_attrs = decrypt_attr(str(node.get("a") or ""), node_raw_key[:16])
                     if f_attrs.get("n"):
@@ -455,53 +474,86 @@ def stream_mega_file(
     filename = meta["filename"]
 
     part_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = part_path.stat().st_size if part_path.exists() else 0
-    if existing > total_size > 0:
-        existing = 0
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        if should_stop():
+            break
+        existing = part_path.stat().st_size if part_path.exists() else 0
+        if existing > total_size > 0:
+            existing = 0
 
-    if existing == total_size and total_size > 0:
-        on_chunk(existing, total_size)
-        return filename, total_size
+        if existing == total_size and total_size > 0:
+            on_chunk(existing, total_size)
+            return filename, total_size
 
-    headers = {"User-Agent": USER_AGENT}
-    if existing > 0:
-        headers["Range"] = f"bytes={existing}-"
+        headers = {"User-Agent": USER_AGENT}
+        if existing > 0:
+            headers["Range"] = f"bytes={existing}-"
 
-    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, connect=10.0)) as client:
-        with client.stream("GET", dl_url, headers=headers) as resp:
-            if resp.status_code == 509:
-                wait_s = parse_mega_time_left(resp.headers)
-                raise MegaQuotaExceeded(wait_s)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"MEGA stream returned HTTP {resp.status_code}")
+        try:
+            with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+                with client.stream("GET", dl_url, headers=headers) as resp:
+                    if resp.status_code == 509:
+                        wait_s = parse_mega_time_left(resp.headers)
+                        raise MegaQuotaExceeded(wait_s)
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"MEGA stream returned HTTP {resp.status_code}")
 
-            append = resp.status_code == 206 and existing > 0
-            offset = existing if append else 0
-            mode = "ab" if append else "wb"
-            dec, _ = make_ctr_decryptor(aes_key, iv_nonce, offset=offset)
+                    append = False
+                    if resp.status_code == 206 and existing > 0:
+                        cr = resp.headers.get("content-range") or ""
+                        m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
+                        if m_cr and int(m_cr.group(1)) == existing:
+                            append = True
+                    offset = existing if append else 0
+                    mode = "ab" if append else "wb"
+                    dec, _ = make_ctr_decryptor(aes_key, iv_nonce, offset=offset)
 
-            written = offset
-            with open(part_path, mode) as fp:
-                for enc_chunk in resp.iter_bytes(chunk_size=65536):
+                    written = offset
+                    with open(part_path, mode) as fp:
+                        for enc_chunk in resp.iter_bytes(chunk_size=65536):
+                            if should_stop():
+                                break
+                            consume_rate(len(enc_chunk), should_stop)
+                            if should_stop():
+                                break
+                            plain_chunk = dec.update(enc_chunk)
+                            fp.write(plain_chunk)
+                            written += len(plain_chunk)
+                            on_chunk(written, total_size)
+                        if not should_stop():
+                            tail = dec.finalize()
+                            if tail:
+                                fp.write(tail)
+                                written += len(tail)
+                                on_chunk(written, total_size)
+
                     if should_stop():
-                        break
-                    consume_rate(len(enc_chunk), should_stop)
-                    if should_stop():
-                        break
-                    plain_chunk = dec.update(enc_chunk)
-                    fp.write(plain_chunk)
-                    written += len(plain_chunk)
-                    on_chunk(written, total_size)
-                if not should_stop():
-                    tail = dec.finalize()
-                    if tail:
-                        fp.write(tail)
-                        written += len(tail)
-                        on_chunk(written, total_size)
+                        return filename, total_size
+                    if total_size > 0 and written < total_size:
+                        raise RuntimeError(
+                            f"Incomplete MEGA stream ({written} / {total_size} bytes received)"
+                        )
+                    return filename, total_size
+        except MegaQuotaExceeded:
+            raise
+        except (httpx.HTTPError, OSError, RuntimeError) as exc:
+            last_exc = exc
+            if should_stop() or attempt >= 2:
+                raise
+            # Refresh temporary MEGA download URL before retrying
+            try:
+                meta = fetch_mega_file_download(file_id, raw_key, folder_id=folder_id)
+                dl_url = meta["dl_url"]
+            except MegaQuotaExceeded:
+                raise
+            except Exception:
+                pass
+            for _ in range(10):
+                if should_stop():
+                    return filename, total_size
+                time.sleep(0.15)
 
-            if not should_stop() and total_size > 0 and written < total_size:
-                raise RuntimeError(
-                    f"Incomplete MEGA stream ({written} / {total_size} bytes received)"
-                )
-
+    if last_exc is not None and not should_stop():
+        raise last_exc
     return filename, total_size

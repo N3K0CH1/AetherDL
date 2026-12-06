@@ -15,14 +15,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install PyGObject, GLib & JavaScriptCore typelibs
+      - name: Install PyGObject, GTK4, WebKitGTK 6.0 & FFmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             python3-venv \
             python3-gi \
             gir1.2-glib-2.0 \
-            gir1.2-javascriptcore-6.0
+            gir1.2-gtk-4.0 \
+            gir1.2-webkit-6.0 \
+            gir1.2-javascriptcore-6.0 \
+            ffmpeg
 
       - name: Create venv and install Python dependencies
         run: |

@@ -9,6 +9,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tarfile
 import threading
@@ -227,6 +228,201 @@ class _DownshiftToSingleStream(Exception):
     """Signals that multi-chunk download hit strict server concurrency limits and should retry as 1 connection."""
 
 
+class _ArchivePasswordError(RuntimeError):
+    """Signals that an archive requires a password that was missing or did not match."""
+
+
+def _read_rar5_vint(buf: bytes, offset: int) -> tuple[int, int] | None:
+    """Decode a RAR5 variable-length unsigned integer at `offset`."""
+    val = 0
+    shift = 0
+    pos = offset
+    limit = min(len(buf), offset + 10)
+    while pos < limit:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    return None
+
+
+def _has_7z_aes_coder(header_bytes: bytes) -> bool:
+    """Return True if a 7z Header/EncodedHeader contains the 7zAES coder ID (06 F1 07 01)."""
+    aes_id = b"\x06\xf1\x07\x01"
+    idx = 0
+    while True:
+        pos = header_bytes.find(aes_id, idx)
+        if pos < 0:
+            return False
+        if pos > 0 and (header_bytes[pos - 1] & 0x0F) == 4:
+            return True
+        idx = pos + 1
+
+
+def detect_archive_encryption(
+    head_bytes: bytes,
+    tail_bytes: bytes = b"",
+    total_bytes: int = 0,
+) -> bool | None:
+    """Inspect archive header/tail bytes for password protection without full download.
+
+    Returns:
+      - True if encryption is detected (ZIP, RAR4, RAR5, or 7z),
+      - False if the archive header was parsed and is unencrypted,
+      - None if the format is unrecognized or more bytes are needed.
+    """
+    if not head_bytes or len(head_bytes) < 8:
+        return None
+
+    # 1. ZIP (Local File Header at byte 0 + optional Central Directory in tail_bytes)
+    if head_bytes.startswith(b"PK\x03\x04"):
+        if len(head_bytes) >= 30:
+            flags = struct.unpack_from("<H", head_bytes, 6)[0]
+            if flags & 0x0001:
+                return True
+        scan_buf = tail_bytes if tail_bytes else head_bytes
+        cd_pos = 0
+        while True:
+            idx = scan_buf.find(b"PK\x01\x02", cd_pos)
+            if idx < 0 or idx + 46 > len(scan_buf):
+                break
+            cd_flags = struct.unpack_from("<H", scan_buf, idx + 8)[0]
+            if cd_flags & 0x0001:
+                return True
+            cd_pos = idx + 46
+        return False if len(head_bytes) >= 30 else None
+
+    # 2. RAR5 (magic Rar!\x1a\x07\x01\x00)
+    if head_bytes.startswith(b"Rar!\x1a\x07\x01\x00"):
+        pos = 8
+        while pos + 7 <= len(head_bytes):
+            p = pos + 4  # skip 4-byte HEAD_CRC
+            res = _read_rar5_vint(head_bytes, p)
+            if res is None:
+                return None
+            head_size, p = res
+            block_start = p
+            block_end = block_start + head_size
+            res = _read_rar5_vint(head_bytes, p)
+            if res is None:
+                return None
+            head_type, p = res
+            res = _read_rar5_vint(head_bytes, p)
+            if res is None:
+                return None
+            head_flags, p = res
+            if head_type == 4:
+                # RAR5 Archive Encryption Header (header-encrypted)
+                return True
+            extra_size = 0
+            data_size = 0
+            if head_flags & 0x0001:
+                res = _read_rar5_vint(head_bytes, p)
+                if res is None:
+                    return None
+                extra_size, p = res
+            if head_flags & 0x0002:
+                res = _read_rar5_vint(head_bytes, p)
+                if res is None:
+                    return None
+                data_size, p = res
+            if head_type == 2:
+                # File Header — check extra area for File Encryption record (type 0x01)
+                if block_end > len(head_bytes):
+                    return None
+                if extra_size > 0 and extra_size <= head_size:
+                    ep = block_end - extra_size
+                    while ep < block_end:
+                        r_sz = _read_rar5_vint(head_bytes, ep)
+                        if r_sz is None:
+                            break
+                        rec_size, ep = r_sz
+                        rec_body_start = ep
+                        r_tp = _read_rar5_vint(head_bytes, ep)
+                        if r_tp is None:
+                            break
+                        rec_type, _ = r_tp
+                        if rec_type == 0x01:
+                            return True
+                        if rec_size <= 0:
+                            break
+                        ep = rec_body_start + rec_size
+                return False
+            next_pos = block_end + data_size
+            if next_pos <= pos:
+                break
+            pos = next_pos
+        return None
+
+    # 3. RAR4 (magic Rar!\x1a\x07\x00)
+    if head_bytes.startswith(b"Rar!\x1a\x07\x00"):
+        pos = 7
+        while pos + 7 <= len(head_bytes):
+            _crc, head_type, head_flags, head_size = struct.unpack_from("<HBHH", head_bytes, pos)
+            if head_size < 7:
+                break
+            if head_type == 0x73:
+                if head_flags & 0x0080:  # MHD_PASSWORD (header-encrypted)
+                    return True
+                pos += head_size
+            elif head_type == 0x74:
+                if head_flags & 0x0004:  # LHD_PASSWORD (file-encrypted)
+                    return True
+                return False
+            else:
+                add_size = 0
+                if (head_flags & 0x8000) and pos + 11 <= len(head_bytes):
+                    add_size = struct.unpack_from("<I", head_bytes, pos + 7)[0]
+                pos += head_size + add_size
+        return None
+
+    # 4. 7z (magic 7z\xbc\xaf\x27\x1c — metadata header at end of file)
+    if head_bytes.startswith(b"7z\xbc\xaf\x27\x1c"):
+        if len(head_bytes) < 32:
+            return None
+        next_offset, next_size = struct.unpack_from("<QQ", head_bytes, 12)
+        if next_size == 0 or next_size > 16 * 1024 * 1024:
+            return None
+        hdr_start = 32 + next_offset
+        hdr_end = hdr_start + next_size
+        nh = b""
+        if hdr_end <= len(head_bytes):
+            nh = head_bytes[hdr_start:hdr_end]
+        elif tail_bytes and total_bytes >= hdr_end:
+            tail_start = total_bytes - len(tail_bytes)
+            if hdr_start >= tail_start:
+                nh = tail_bytes[hdr_start - tail_start : hdr_end - tail_start]
+        if not nh:
+            return None
+        if nh[0:1] in (b"\x01", b"\x17"):
+            return _has_7z_aes_coder(nh)
+        return None
+
+    return None
+
+
+def detect_archive_file_encryption(archive_path: Path) -> bool | None:
+    """Inspect an archive file on disk for password protection."""
+    try:
+        size = archive_path.stat().st_size
+        if size < 8:
+            return None
+        with open(archive_path, "rb") as fp:
+            head = fp.read(min(8192, size))
+            tail = b""
+            if size > 8192:
+                tail_len = min(65536, size)
+                fp.seek(size - tail_len)
+                tail = fp.read(tail_len)
+            else:
+                tail = head
+        return detect_archive_encryption(head, tail_bytes=tail, total_bytes=size)
+    except OSError:
+        return None
+
+
 class TokenBucketLimiter:
     """Thread-safe shared bandwidth limiter across all active workers."""
 
@@ -329,8 +525,9 @@ def _archive_stem(path: Path) -> str:
     return path.stem
 
 
-def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
+def _safe_extract_zip(archive_path: Path, dest_dir: Path, password: str = "") -> None:
     dest_resolved = dest_dir.resolve()
+    pwd_bytes = password.encode("utf-8") if password else None
     with zipfile.ZipFile(archive_path, "r") as zf:
         total_uncompressed = 0
         for member in zf.infolist():
@@ -339,7 +536,7 @@ def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
                 raise ValueError(f"Unsafe zip path: {member.filename}")
             total_uncompressed += max(0, int(member.file_size))
         _ensure_disk_space(dest_dir, total_uncompressed)
-        zf.extractall(dest_dir)
+        zf.extractall(dest_dir, pwd=pwd_bytes)
 
 
 def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
@@ -376,13 +573,17 @@ def _run_extractor_cmd(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        start_new_session=True,
     )
     if register_proc:
         register_proc(proc)
     try:
         _, stderr_b = proc.communicate(timeout=1800)
         if proc.returncode != 0:
-            raise subprocess.CalledProcessError(proc.returncode, cmd, stderr=stderr_b)
+            err_txt = (stderr_b or b"").decode("utf-8", errors="replace").strip()
+            tool_name = Path(cmd[0]).name if cmd else "extractor"
+            detail = f": {err_txt[:160]}" if err_txt else ""
+            raise RuntimeError(f"{tool_name} failed (exit {proc.returncode}){detail}")
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
@@ -395,6 +596,7 @@ def _run_extractor_cmd(
 def extract_archive(
     archive_path: Path,
     *,
+    passwords: list[str] | None = None,
     register_proc: Callable[[subprocess.Popen[bytes]], None] | None = None,
     unregister_proc: Callable[[subprocess.Popen[bytes]], None] | None = None,
 ) -> Path | None:
@@ -413,60 +615,161 @@ def extract_archive(
 
     dest_dir = archive_path.parent / _archive_stem(archive_path)
 
-    if lower.endswith(".zip"):
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            _safe_extract_zip(archive_path, dest_dir)
-            return dest_dir
-        except ValueError:
-            raise
-        except Exception:
-            if shutil.which("unzip"):
-                _run_extractor_cmd(
-                    ["unzip", "-o", "-P", "", str(archive_path), "-d", str(dest_dir)],
-                    register_proc=register_proc,
-                    unregister_proc=unregister_proc,
-                )
-                return dest_dir
-            raise
-
     if lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2")):
         dest_dir.mkdir(parents=True, exist_ok=True)
         _safe_extract_tar(archive_path, dest_dir)
         return dest_dir
 
+    clean_pwds: list[str] = []
+    seen_pwds: set[str] = set()
+    for p in passwords or []:
+        s = str(p).strip()
+        if s and s not in seen_pwds:
+            seen_pwds.add(s)
+            clean_pwds.append(s)
+
+    is_encrypted = detect_archive_file_encryption(archive_path) is True
+    if is_encrypted and not clean_pwds:
+        raise _ArchivePasswordError(
+            "Archive is password-protected (add passwords in Settings → Archive Passwords)"
+        )
+
+    candidates = (clean_pwds + [""]) if is_encrypted else ([""] + clean_pwds)
     sevenz = find_7z()
-    if (lower.endswith(".7z") or _SPLIT_NUM_RE.match(name)) and sevenz:
-        dest_dir.mkdir(parents=True, exist_ok=True)
+    bsdtar_bin = shutil.which("bsdtar")
+    last_exc: Exception | None = None
+
+    def _run_bsdtar(pw: str) -> None:
+        assert bsdtar_bin is not None
+        cmd = [bsdtar_bin]
+        if pw:
+            cmd.extend(["--passphrase", pw])
+        cmd.extend(["-xf", str(archive_path), "-C", str(dest_dir)])
         _run_extractor_cmd(
-            [sevenz, "x", "-y", "-p", f"-o{dest_dir}", str(archive_path)],
+            cmd,
             register_proc=register_proc,
             unregister_proc=unregister_proc,
         )
-        return dest_dir
+
+    def _password_failure_error() -> Exception:
+        if is_encrypted:
+            if not clean_pwds:
+                return _ArchivePasswordError(
+                    "Archive is password-protected (add passwords in Settings → Archive Passwords)"
+                )
+            noun = "password" if len(clean_pwds) == 1 else "passwords"
+            return _ArchivePasswordError(
+                f"Archive is password-protected (none of {len(clean_pwds)} saved {noun} matched)"
+            )
+        return last_exc or RuntimeError("Archive extraction failed")
+
+    if lower.endswith(".zip"):
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        unzip_bin = shutil.which("unzip")
+        unsupported_aes = False
+        for pw in candidates:
+            try:
+                _safe_extract_zip(archive_path, dest_dir, password=pw)
+                return dest_dir
+            except ValueError:
+                raise
+            except NotImplementedError as exc:
+                # Python stdlib zipfile does not support WinZip AES (compression method 99)
+                unsupported_aes = True
+                last_exc = exc
+            except Exception as exc:
+                last_exc = exc
+
+            if sevenz:
+                try:
+                    _run_extractor_cmd(
+                        [sevenz, "x", "-y", f"-p{pw}", f"-o{dest_dir}", str(archive_path)],
+                        register_proc=register_proc,
+                        unregister_proc=unregister_proc,
+                    )
+                    return dest_dir
+                except Exception as sz_exc:
+                    last_exc = sz_exc
+            if bsdtar_bin and (pw or not is_encrypted):
+                try:
+                    _run_bsdtar(pw)
+                    return dest_dir
+                except Exception as bt_exc:
+                    last_exc = bt_exc
+            if unzip_bin and not unsupported_aes:
+                try:
+                    _run_extractor_cmd(
+                        [unzip_bin, "-o", "-P", pw, str(archive_path), "-d", str(dest_dir)],
+                        register_proc=register_proc,
+                        unregister_proc=unregister_proc,
+                    )
+                    return dest_dir
+                except Exception as uz_exc:
+                    last_exc = uz_exc
+        if unsupported_aes and not sevenz and not bsdtar_bin:
+            raise _ArchivePasswordError(
+                "Archive uses AES encryption; install 7z (p7zip) or bsdtar (libarchive) to extract it"
+            )
+        raise _password_failure_error()
+
+    if lower.endswith(".7z") or _SPLIT_NUM_RE.match(name):
+        if sevenz or (bsdtar_bin and lower.endswith(".7z")):
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for pw in candidates:
+                if sevenz:
+                    try:
+                        _run_extractor_cmd(
+                            [sevenz, "x", "-y", f"-p{pw}", f"-o{dest_dir}", str(archive_path)],
+                            register_proc=register_proc,
+                            unregister_proc=unregister_proc,
+                        )
+                        return dest_dir
+                    except Exception as exc:
+                        last_exc = exc
+                if bsdtar_bin and lower.endswith(".7z") and (pw or not is_encrypted):
+                    try:
+                        _run_bsdtar(pw)
+                        return dest_dir
+                    except Exception as exc:
+                        last_exc = exc
+            raise _password_failure_error()
 
     if lower.endswith(".rar"):
         unrar = find_unrar()
-        if unrar:
+        if unrar or sevenz or bsdtar_bin:
             dest_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                if Path(unrar).name == "unrar-free":
-                    rar_cmd = [unrar, "-x", "-f", str(archive_path), str(dest_dir)]
-                else:
-                    rar_cmd = [unrar, "x", "-o+", "-p-", str(archive_path), str(dest_dir) + os.sep]
-                _run_extractor_cmd(rar_cmd, register_proc=register_proc, unregister_proc=unregister_proc)
-                return dest_dir
-            except subprocess.CalledProcessError:
-                if not sevenz:
-                    raise
-        if sevenz:
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            _run_extractor_cmd(
-                [sevenz, "x", "-y", "-p", f"-o{dest_dir}", str(archive_path)],
-                register_proc=register_proc,
-                unregister_proc=unregister_proc,
-            )
-            return dest_dir
+            for pw in candidates:
+                if unrar:
+                    try:
+                        if Path(unrar).name == "unrar-free":
+                            rar_cmd = [unrar, "-x", "-f"]
+                            if pw:
+                                rar_cmd.append(f"-p{pw}")
+                            rar_cmd.extend([str(archive_path), str(dest_dir)])
+                        else:
+                            pw_arg = f"-p{pw}" if pw else "-p-"
+                            rar_cmd = [unrar, "x", "-o+", pw_arg, str(archive_path), str(dest_dir) + os.sep]
+                        _run_extractor_cmd(rar_cmd, register_proc=register_proc, unregister_proc=unregister_proc)
+                        return dest_dir
+                    except Exception as exc:
+                        last_exc = exc
+                if sevenz:
+                    try:
+                        _run_extractor_cmd(
+                            [sevenz, "x", "-y", f"-p{pw}", f"-o{dest_dir}", str(archive_path)],
+                            register_proc=register_proc,
+                            unregister_proc=unregister_proc,
+                        )
+                        return dest_dir
+                    except Exception as exc:
+                        last_exc = exc
+                if bsdtar_bin and (pw or not is_encrypted):
+                    try:
+                        _run_bsdtar(pw)
+                        return dest_dir
+                    except Exception as exc:
+                        last_exc = exc
+            raise _password_failure_error()
 
     return None
 
@@ -492,11 +795,16 @@ class DownloadManager:
         settings: AppSettings,
         on_update: Callable[[dict[str, Any]], None] | None = None,
         on_notify: Callable[[str, str], None] | None = None,
+        on_toast: Callable[[str, str, str], None] | None = None,
+        on_password_detected: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
         self._on_update = on_update
         self._on_notify = on_notify
+        self._on_toast = on_toast
+        self._on_password_detected = on_password_detected
+        self._item_passwords: dict[str, str] = {}
 
         self._lock = threading.RLock()
         self._items: dict[str, DownloadItem] = {}
@@ -534,9 +842,171 @@ class DownloadManager:
         self,
         on_update: Callable[[dict[str, Any]], None] | None,
         on_notify: Callable[[str, str], None] | None = None,
+        on_toast: Callable[[str, str, str], None] | None = None,
+        on_password_detected: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._on_update = on_update
         self._on_notify = on_notify
+        self._on_toast = on_toast
+        self._on_password_detected = on_password_detected
+
+    def _candidate_passwords_for(self, download_id: str) -> list[str]:
+        """Return ordered candidate archive passwords for `download_id`."""
+        out: list[str] = []
+        seen: set[str] = set()
+        with self._lock:
+            item_pw = (self._item_passwords.get(download_id) or "").strip()
+            saved = list(getattr(self.settings, "archive_passwords", []) or [])
+        for raw in ([item_pw] if item_pw else []) + saved:
+            s = str(raw).strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        return out
+
+    def set_archive_password(
+        self,
+        download_id: str,
+        password: str,
+        *,
+        save_to_list: bool = True,
+        extract_now: bool = False,
+    ) -> dict[str, Any]:
+        """Attach an archive password to a download, optionally save to Settings, and extract if completed."""
+        pw = str(password or "").strip()
+        if not pw:
+            raise ValueError("Password cannot be empty")
+        settings_updated = False
+        extract_target: Path | None = None
+        with self._lock:
+            it = self._items.get(download_id)
+            if not it:
+                raise ValueError("Download not found")
+            self._item_passwords[download_id] = pw
+            it.password_protected = True
+            if save_to_list:
+                cur = list(getattr(self.settings, "archive_passwords", []) or [])
+                if pw not in cur:
+                    cur.append(pw)
+                    self.settings.archive_passwords = cur
+                    self.db.save_settings(self.settings)
+                    settings_updated = True
+            if it.status == "completed" and (extract_now or bool(it.auto_extract)):
+                cand = Path(it.save_dir) / it.filename
+                if cand.is_file() and _is_extractable_archive_name(cand.name):
+                    split_info = _split_archive_info(cand.name)
+                    if split_info is None:
+                        extract_target = cand
+                    else:
+                        extract_target = self._find_ready_multipart_volume1(cand) or cand
+                if extract_target is None:
+                    raise FileNotFoundError(f"Archive not found on disk: {cand}")
+                it.status = "extracting"
+                it.error = ""
+                self.db.upsert_download(it)
+            else:
+                self.db.upsert_download(it)
+
+        self._emit_update(force=True)
+
+        if extract_target is not None:
+            def _manual_extract(arc_target: Path = extract_target) -> None:
+                try:
+                    extract_archive(
+                        arc_target,
+                        passwords=self._candidate_passwords_for(download_id),
+                        register_proc=self._register_extract_proc,
+                        unregister_proc=self._unregister_extract_proc,
+                    )
+                    with self._lock:
+                        item_done = self._items.get(download_id)
+                        if item_done:
+                            item_done.status = "completed"
+                            item_done.error = ""
+                            self.db.upsert_download(item_done)
+                            fname = item_done.filename
+                    if self._on_toast:
+                        self._on_toast("Archive Extracted", f"{fname} unpacked successfully.", "success")
+                except Exception as exc:
+                    with self._lock:
+                        item_err = self._items.get(download_id)
+                        if item_err:
+                            item_err.status = "completed"
+                            item_err.error = f"Download saved, but extraction failed: {str(exc)[:220]}"
+                            self.db.upsert_download(item_err)
+                            fname = item_err.filename
+                    if self._on_toast:
+                        self._on_toast("Extraction Failed", f"{fname}: {str(exc)[:180]}", "error")
+                finally:
+                    with self._lock:
+                        self._extra_threads.discard(threading.current_thread())
+                    self._emit_update(force=True)
+
+            t = threading.Thread(target=_manual_extract, name=f"aether-extract-{download_id}", daemon=True)
+            with self._lock:
+                self._extra_threads.add(t)
+            t.start()
+
+        return {
+            "ok": True,
+            "settings_updated": settings_updated,
+            "extracting": extract_target is not None,
+        }
+
+    def _check_incoming_archive_bytes(
+        self,
+        download_id: str,
+        head_bytes: bytes,
+        tail_bytes: bytes = b"",
+        total_bytes: int = 0,
+    ) -> bool | None:
+        """Detect password-protected archives right as bytes start arriving (zero extra requests)."""
+        res = detect_archive_encryption(head_bytes, tail_bytes=tail_bytes, total_bytes=total_bytes)
+        if res is True:
+            event_payload: dict[str, Any] | None = None
+            toast_msg: tuple[str, str, str] | None = None
+            with self._lock:
+                it = self._items.get(download_id)
+                if not it or it.password_protected:
+                    return True
+                it.password_protected = True
+                self.db.upsert_download(it)
+                has_pwds = bool(self._candidate_passwords_for(download_id))
+                fname = it.filename
+                pkg = it.package_name
+                split_info = _split_archive_info(fname)
+                is_continuation = split_info is not None and split_info[1] > 1
+                event_payload = {
+                    "id": download_id,
+                    "filename": fname,
+                    "package_name": pkg,
+                    "has_passwords": has_pwds,
+                    "is_continuation": is_continuation,
+                }
+                if has_pwds:
+                    toast_msg = (
+                        "Password-Protected Archive",
+                        f"{fname} is encrypted — will try your saved Archive Passwords on extract.",
+                        "warning",
+                    )
+                else:
+                    toast_msg = (
+                        "Password-Protected Archive",
+                        f"{fname} is encrypted — no passwords saved yet. Click to enter a password.",
+                        "warning",
+                    )
+            self._emit_update(force=True)
+            if event_payload and self._on_password_detected:
+                try:
+                    self._on_password_detected(event_payload)
+                except Exception:
+                    pass
+            elif toast_msg and self._on_toast:
+                try:
+                    self._on_toast(*toast_msg)
+                except Exception:
+                    pass
+        return res
 
     def _reserved_filenames(self, save_dir: Path, exclude_id: str) -> set[str]:
         """Return lowercased filenames already owned by other items in save_dir."""
@@ -857,6 +1327,7 @@ class DownloadManager:
                 self._cancel_flags[download_id].set()
             if download_id in self._pause_flags:
                 self._pause_flags[download_id].set()
+            self._item_passwords.pop(download_id, None)
             wk_cancel = self._webkit_cancels.pop(download_id, None)
             ytdlp_stem_info = self._ytdlp_stems.pop(download_id, None)
             self._last_progress_ts.pop(download_id, None)
@@ -1095,11 +1566,31 @@ class DownloadManager:
 
             def _extract_worker(arc_target: Path = extract_target) -> None:
                 try:
-                    extract_archive(
-                        arc_target,
-                        register_proc=self._register_extract_proc,
-                        unregister_proc=self._unregister_extract_proc,
-                    )
+                    if detect_archive_file_encryption(arc_target) is True:
+                        with self._lock:
+                            it_enc = self._items.get(download_id)
+                            if it_enc and not it_enc.password_protected:
+                                it_enc.password_protected = True
+                                self.db.upsert_download(it_enc)
+                    first_pwds = self._candidate_passwords_for(download_id)
+                    try:
+                        extract_archive(
+                            arc_target,
+                            passwords=first_pwds,
+                            register_proc=self._register_extract_proc,
+                            unregister_proc=self._unregister_extract_proc,
+                        )
+                    except _ArchivePasswordError:
+                        retry_pwds = self._candidate_passwords_for(download_id)
+                        if retry_pwds != first_pwds and retry_pwds:
+                            extract_archive(
+                                arc_target,
+                                passwords=retry_pwds,
+                                register_proc=self._register_extract_proc,
+                                unregister_proc=self._unregister_extract_proc,
+                            )
+                        else:
+                            raise
                     with self._lock:
                         it = self._items.get(download_id)
                         if it:
@@ -1346,11 +1837,31 @@ class DownloadManager:
                         self.db.upsert_download(item)
                 self._emit_update(force=True)
                 try:
-                    extract_archive(
-                        extract_target,
-                        register_proc=self._register_extract_proc,
-                        unregister_proc=self._unregister_extract_proc,
-                    )
+                    if detect_archive_file_encryption(extract_target) is True:
+                        with self._lock:
+                            it_enc = self._items.get(download_id)
+                            if it_enc and not it_enc.password_protected:
+                                it_enc.password_protected = True
+                                self.db.upsert_download(it_enc)
+                    first_pwds = self._candidate_passwords_for(download_id)
+                    try:
+                        extract_archive(
+                            extract_target,
+                            passwords=first_pwds,
+                            register_proc=self._register_extract_proc,
+                            unregister_proc=self._unregister_extract_proc,
+                        )
+                    except _ArchivePasswordError:
+                        retry_pwds = self._candidate_passwords_for(download_id)
+                        if retry_pwds != first_pwds and retry_pwds:
+                            extract_archive(
+                                extract_target,
+                                passwords=retry_pwds,
+                                register_proc=self._register_extract_proc,
+                                unregister_proc=self._unregister_extract_proc,
+                            )
+                        else:
+                            raise
                 except Exception as ext_exc:
                     if not self._stop_manager.is_set() and not cancel_ev.is_set():
                         extract_warning = f"Download saved, but extraction failed: {str(ext_exc)[:220]}"
@@ -1550,11 +2061,20 @@ class DownloadManager:
         quota_buf = [0]
         last_written = [part_path.stat().st_size if part_path.exists() else 0]
         disk_checked = [False]
+        enc_checked = [False]
 
         def on_chunk(written: int, total_bytes: int) -> None:
             if not disk_checked[0] and total_bytes > 0:
                 disk_checked[0] = True
                 _ensure_disk_space(part_path.parent, total_bytes, already_allocated=last_written[0])
+            if not enc_checked[0] and written >= 64 and part_path.exists():
+                enc_checked[0] = True
+                try:
+                    with open(part_path, "rb") as _hfp:
+                        _head = _hfp.read(8192)
+                    self._check_incoming_archive_bytes(download_id, _head, total_bytes=total_bytes)
+                except OSError:
+                    pass
             delta = max(0, written - last_written[0])
             last_written[0] = written
             now = time.monotonic()
@@ -1985,6 +2505,8 @@ class DownloadManager:
                 written = existing
                 meter = SpeedMeter()
                 last_persist = time.monotonic()
+                ftp_head_buf = bytearray()
+                ftp_enc_done = use_rest
 
                 with open(part_path, mode) as fp:
                     try:
@@ -1997,6 +2519,14 @@ class DownloadManager:
                                 break
                             fp.write(data)
                             written += len(data)
+                            if not ftp_enc_done:
+                                ftp_head_buf.extend(data[: max(0, 8192 - len(ftp_head_buf))])
+                                if len(ftp_head_buf) >= 64:
+                                    res_enc = self._check_incoming_archive_bytes(
+                                        download_id, bytes(ftp_head_buf), total_bytes=total_sz
+                                    )
+                                    if res_enc is not None or len(ftp_head_buf) >= 8192:
+                                        ftp_enc_done = True
                             now = time.monotonic()
                             bps = meter.add(len(data), now)
                             eta = int((total_sz - written) / bps) if (total_sz > written and bps > 1) else 0
@@ -2490,6 +3020,9 @@ class DownloadManager:
             last_persist = [time.monotonic()]
             last_quota_flush = [time.monotonic()]
             worker_errors: list[Exception] = []
+            mc_head_buf = bytearray()
+            mc_head_done = [False]
+            mc_tail_done = [False]
             downshift_ev = threading.Event()
             downshift_meta: dict[str, Any] = {"status_code": 0, "preserve_range": True}
             abort_ev = threading.Event()
@@ -2578,7 +3111,20 @@ class DownloadManager:
                                         return
 
                                     os.pwrite(fd, data, pos)
+                                    prev_pos = pos
                                     pos += len(data)
+
+                                    if chunk_idx == 0 and not mc_head_done[0] and prev_pos < 8192:
+                                        if prev_pos == len(mc_head_buf):
+                                            mc_head_buf.extend(data[: max(0, 8192 - len(mc_head_buf))])
+                                            if len(mc_head_buf) >= 64:
+                                                res_enc = self._check_incoming_archive_bytes(
+                                                    download_id, bytes(mc_head_buf), total_bytes=total_bytes
+                                                )
+                                                if res_enc is not None or len(mc_head_buf) >= 8192:
+                                                    mc_head_done[0] = True
+                                        else:
+                                            mc_head_done[0] = True
 
                                     with chunk_lock:
                                         c["current"] = pos
@@ -2590,6 +3136,17 @@ class DownloadManager:
                             raise RuntimeError(
                                 f"Incomplete chunk {chunk_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)"
                             )
+                        if chunk_idx == len(chunks) - 1 and pos > end and not mc_tail_done[0]:
+                            mc_tail_done[0] = True
+                            try:
+                                head_sample = os.pread(fd, min(8192, total_bytes), 0)
+                                tail_len = min(65536, total_bytes)
+                                tail_sample = os.pread(fd, tail_len, max(0, total_bytes - tail_len))
+                                self._check_incoming_archive_bytes(
+                                    download_id, head_sample, tail_bytes=tail_sample, total_bytes=total_bytes
+                                )
+                            except OSError:
+                                pass
                         return
                     except (_QuotaCooldownError, _HtmlResponseError):
                         raise
@@ -2699,6 +3256,8 @@ class DownloadManager:
         meter = SpeedMeter()
         last_persist = time.monotonic()
         last_quota_flush = time.monotonic()
+        head_buf = bytearray()
+        enc_checked = written_start > 0
         with open(part_path, mode) as fp:
             for data in chunk_iter:
                 if not data:
@@ -2710,6 +3269,14 @@ class DownloadManager:
                     break
                 fp.write(data)
                 written += len(data)
+                if not enc_checked:
+                    head_buf.extend(data[: max(0, 8192 - len(head_buf))])
+                    if len(head_buf) >= 64:
+                        res_enc = self._check_incoming_archive_bytes(
+                            download_id, bytes(head_buf), total_bytes=expected_total
+                        )
+                        if res_enc is not None or len(head_buf) >= 8192:
+                            enc_checked = True
                 now = time.monotonic()
                 if host_key:
                     quota_buf[0] += len(data)

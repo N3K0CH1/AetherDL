@@ -92,6 +92,7 @@ class DownloadItem:
     torrent_gid: str = ""
     etag: str = ""
     last_modified: str = ""
+    password_protected: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -140,6 +141,7 @@ class DownloadItem:
             torrent_gid=str(data.get("torrent_gid", "") or ""),
             etag=str(data.get("etag", "") or ""),
             last_modified=str(data.get("last_modified", "") or ""),
+            password_protected=bool(data.get("password_protected", False)),
         )
 
 
@@ -243,6 +245,7 @@ class AppSettings:
     card_density: str = "comfortable"  # comfortable | compact
     clipboard_monitor: bool = True
     auto_extract: bool = True
+    archive_passwords: list[str] = field(default_factory=list)
     deep_page_scan: bool = True
     auto_start_direct: bool = False
     auto_open_capture: bool = False
@@ -299,6 +302,21 @@ class AppSettings:
                     val = default
             return max(lo, val)
 
+        raw_pwds = data.get("archive_passwords", defaults.archive_passwords)
+        clean_pwds: list[str] = []
+        if isinstance(raw_pwds, str):
+            raw_iter: list[Any] = raw_pwds.splitlines()
+        elif isinstance(raw_pwds, (list, tuple)):
+            raw_iter = list(raw_pwds)
+        else:
+            raw_iter = []
+        seen_pwds: set[str] = set()
+        for p in raw_iter:
+            s = str(p).strip()
+            if s and s not in seen_pwds:
+                seen_pwds.add(s)
+                clean_pwds.append(s)
+
         cb = str(data.get("cookies_browser", defaults.cookies_browser) or defaults.cookies_browser).lower()
         cb_cap = str(data.get("capture_browser", defaults.capture_browser) or defaults.capture_browser).lower()
         dp = str(data.get("debrid_provider", defaults.debrid_provider) or defaults.debrid_provider).lower()
@@ -321,6 +339,7 @@ class AppSettings:
             ),
             clipboard_monitor=bool(data.get("clipboard_monitor", defaults.clipboard_monitor)),
             auto_extract=bool(data.get("auto_extract", defaults.auto_extract)),
+            archive_passwords=clean_pwds,
             deep_page_scan=bool(data.get("deep_page_scan", defaults.deep_page_scan)),
             auto_start_direct=bool(data.get("auto_start_direct", defaults.auto_start_direct)),
             auto_open_capture=bool(data.get("auto_open_capture", defaults.auto_open_capture)),

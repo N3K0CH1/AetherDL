@@ -445,7 +445,7 @@ class DownloadManager:
         """Start a download immediately regardless of max_concurrent slots."""
         with self._lock:
             item = self._items.get(download_id)
-            if not item or item.status in ("downloading", "extracting", "completed"):
+            if not item or item.status in ("downloading", "extracting", "seeding", "completed"):
                 return
             if download_id in self._active_threads and self._active_threads[download_id].is_alive():
                 return
@@ -618,11 +618,32 @@ class DownloadManager:
     def start_all(self) -> None:
         with self._lock:
             for item in self._items.values():
-                if item.status == "failed" or (item.status == "paused" and item.engine != "webkit"):
+                if (item.status in ("failed", "paused")) and item.engine != "webkit":
                     item.status = "queued"
                     item.error = ""
+                    item.quota_reset_at = 0.0
                     self.db.upsert_download(item)
         self._emit_update(force=True)
+
+    def retry_failed(self) -> int:
+        """Re-queue all failed non-webkit downloads and return how many were requeued."""
+        count = 0
+        with self._lock:
+            for item in self._items.values():
+                if item.status == "failed" and item.engine != "webkit":
+                    item.status = "queued"
+                    item.error = ""
+                    item.quota_reset_at = 0.0
+                    item.speed_bps = 0.0
+                    item.upload_bps = 0.0
+                    item.eta_seconds = 0
+                    if not item.chunks:
+                        item.downloaded_bytes = 0
+                    self.db.upsert_download(item)
+                    count += 1
+        if count:
+            self._emit_update(force=True)
+        return count
 
     def pause_all(self) -> None:
         wk_cancels: list[Callable[[], None]] = []
@@ -918,6 +939,8 @@ class DownloadManager:
                 return
             engine = item.engine
             raw_url = item.url
+            initial_save_dir = item.save_dir
+            initial_filename = item.filename
 
         # Auto-detect protocol if legacy row had engine='http'
         low_url = raw_url.lower()
@@ -1023,6 +1046,15 @@ class DownloadManager:
             self._emit_update(force=True)
 
         except _DownloadCancelled:
+            with self._lock:
+                still_exists = download_id in self._items
+            if not still_exists and initial_save_dir and initial_filename:
+                stale_part = Path(initial_save_dir) / f"{initial_filename}.aetherpart"
+                if stale_part.exists():
+                    try:
+                        stale_part.unlink()
+                    except OSError:
+                        pass
             self._record_zero_if_idle()
             self._emit_update(force=True)
             return
@@ -2264,7 +2296,9 @@ class DownloadManager:
             "remote_components": ["ejs:github"],
         }
         if not fmt_choice.startswith("audio_") and not is_live and ffmpeg_ok:
-            ydl_opts["merge_output_format"] = "webm" if container == "webm" else "mp4"
+            ydl_opts["merge_output_format"] = (
+                container if container in ("mp4", "webm", "mkv") else "mp4"
+            )
         if is_live:
             ydl_opts["hls_use_mpegts"] = True
             ydl_opts["hls_prefer_native"] = True

@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.2.10")
+        self.assertEqual(APP_VERSION, "1.3.0")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.2.10")
+                self.assertEqual(init_data["app"]["version"], "1.3.0")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -3656,6 +3656,115 @@ class AetherCoreTests(unittest.TestCase):
                 br.shutdown()
                 dm.shutdown()
                 db.close()
+
+    def test_v130_deep_qc_fixes_mkv_instant_paste_retry_failed_and_ui(self) -> None:
+        """v1.3.0 QC pass: MKV merge_output_format, force_start seeding guard, retry_failed, instant paste_and_grab, & UI integrity."""
+        from unittest.mock import MagicMock, patch
+        from aether_dl.bridge import Bridge
+        from aether_dl.downloader import DownloadManager
+        from aether_dl.models import AppSettings, DownloadItem
+
+        # 1. MKV container selection must pass merge_output_format="mkv" to yt-dlp (never forced to mp4)
+        dl_src = Path(__file__).resolve().parent.parent / "aether_dl" / "downloader.py"
+        dl_text = dl_src.read_text(encoding="utf-8")
+        self.assertIn('container if container in ("mp4", "webm", "mkv") else "mp4"', dl_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppSettings(download_dir=tmp)
+            db = Database(Path(tmp) / "v130.db")
+            dm = DownloadManager(db, cfg)
+            win = MagicMock()
+            win.settings = cfg
+            br = Bridge(win, db, dm, cfg)
+            try:
+                # 2. force_start must ignore seeding items
+                seed_item = DownloadItem(
+                    url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                    filename="linux.iso",
+                    save_dir=tmp,
+                    engine="torrent",
+                    status="seeding",
+                )
+                failed_http = DownloadItem(
+                    url="https://example.org/a.bin",
+                    filename="a.bin",
+                    save_dir=tmp,
+                    engine="http",
+                    status="failed",
+                    error="Timeout",
+                )
+                failed_webkit = DownloadItem(
+                    url="https://rapidgator.net/file/123",
+                    filename="rg.rar",
+                    save_dir=tmp,
+                    engine="webkit",
+                    status="failed",
+                    error="Expired",
+                )
+                paused_http = DownloadItem(
+                    url="https://example.org/b.bin",
+                    filename="b.bin",
+                    save_dir=tmp,
+                    engine="http",
+                    status="paused",
+                )
+                with dm._lock:
+                    for it in (seed_item, failed_http, failed_webkit, paused_http):
+                        dm._items[it.id] = it
+                        db.upsert_download(it)
+
+                dm.force_start(seed_item.id)
+                with dm._lock:
+                    self.assertEqual(dm._items[seed_item.id].status, "seeding")
+                    self.assertNotIn(seed_item.id, dm._active_threads)
+
+                # 3. download_retry_failed requeues failed non-webkit items only and leaves paused/seeding/webkit untouched
+                res = br._execute_action("download_retry_failed", {})
+                self.assertEqual(res.get("count"), 1)
+                with dm._lock:
+                    self.assertEqual(dm._items[failed_http.id].status, "queued")
+                    self.assertEqual(dm._items[failed_http.id].error, "")
+                    self.assertEqual(dm._items[failed_webkit.id].status, "failed")
+                    self.assertEqual(dm._items[paused_http.id].status, "paused")
+                    self.assertEqual(dm._items[seed_item.id].status, "seeding")
+
+                # 4. paste_and_grab forwards instant=True directly into grab_links_from_text without races
+                grab_calls: list[tuple[str, str, bool]] = []
+                with patch.object(
+                    br,
+                    "grab_links_from_text",
+                    side_effect=lambda txt, source="manual", instant=False: (grab_calls.append((txt, source, instant)) or 1),
+                ):
+                    br._handle_paste_and_grab("req_1", "https://example.org/direct.zip", instant=True)
+                    br._handle_paste_and_grab("req_2", "https://example.org/stage.zip", instant=False)
+                self.assertEqual(
+                    grab_calls,
+                    [
+                        ("https://example.org/direct.zip", "instant", True),
+                        ("https://example.org/stage.zip", "paste", False),
+                    ],
+                )
+            finally:
+                br.shutdown()
+                dm.shutdown()
+                db.close()
+
+        # 5. Frontend QC regression checks (scoped filter pills, no setTimeout paste race, settings grid alignment, Paused filter)
+        ui_dir = Path(__file__).resolve().parent.parent / "aether_dl" / "ui"
+        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
+        styles_css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
+
+        self.assertIn('$$("#view-downloads .filter-pill")', app_js)
+        self.assertIn('$$("#view-quotas .quota-filter-pill")', app_js)
+        self.assertIn('callBackend("paste_and_grab", { instant: true })', app_js)
+        self.assertNotIn('setTimeout(() => callBackend("grabber_start_selected"), 600)', app_js)
+        self.assertIn("requestAnimationFrame(", app_js)
+        self.assertIn("align-items: start;", styles_css)
+        self.assertIn('data-filter="paused"', index_html)
+        self.assertIn('id="btn-retry-failed"', index_html)
+        self.assertIn('data-sgroup="browser"', index_html)
+        self.assertIn('id="telemetry-debrid-btn"', index_html)
 
 
 if __name__ == "__main__":

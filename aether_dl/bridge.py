@@ -157,10 +157,11 @@ class Bridge:
             return
 
         if action == "paste_and_grab":
+            instant = bool(payload.get("instant", False))
             self.window.read_clipboard_text(
-                lambda text: threading.Thread(
+                lambda text, inst=instant: threading.Thread(
                     target=self._handle_paste_and_grab,
-                    args=(req_id, text),
+                    args=(req_id, text, inst),
                     name="aether-paste-grab",
                     daemon=True,
                 ).start()
@@ -258,12 +259,21 @@ class Bridge:
         count = self.grab_links_from_text(content, source=f"file:{fname or 'links.txt'}")
         self._reply(req_id, True, {"count": count, "cancelled": False})
 
-    def _handle_paste_and_grab(self, req_id: str | None, text: str | None) -> None:
+    def _handle_paste_and_grab(
+        self,
+        req_id: str | None,
+        text: str | None,
+        instant: bool = False,
+    ) -> None:
         if not text:
-            self._reply(req_id, True, {"count": 0})
+            self._reply(req_id, True, {"count": 0, "instant": instant})
             return
-        count = self.grab_links_from_text(text, source="paste")
-        self._reply(req_id, True, {"count": count})
+        count = self.grab_links_from_text(
+            text,
+            source="instant" if instant else "paste",
+            instant=instant,
+        )
+        self._reply(req_id, True, {"count": count, "instant": instant})
 
     def _dispatch_worker(self, req_id: str | None, action: str, payload: dict[str, Any]) -> None:
         try:
@@ -484,6 +494,10 @@ class Bridge:
         if action == "download_start_all":
             self.downloader.start_all()
             return {"ok": True}
+
+        if action == "download_retry_failed":
+            count = self.downloader.retry_failed()
+            return {"ok": True, "count": count}
 
         if action == "download_pause_all":
             self.downloader.pause_all()

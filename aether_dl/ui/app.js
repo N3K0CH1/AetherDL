@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.2.10", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.3.0", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -96,6 +96,7 @@
     updaterRestartBanner: false,
     updaterModalOpen: false,
     activeView: "downloads",
+    settingsGroup: "all",
     filterStatus: "all",
     filterCategory: "all",
     searchDownloads: "",
@@ -226,18 +227,30 @@
     </button>`;
   }
 
-  function showToast(title, message = "", type = "info") {
+  function showToast(title, message = "", type = "info", opts = null) {
     const stack = $("#toast-stack");
     const el = document.createElement("div");
-    el.className = `toast ${type}`;
-    el.innerHTML = `<div class="toast-title">${esc(title)}</div>${message ? `<div class="toast-msg">${esc(message)}</div>` : ""}`;
-    stack.appendChild(el);
-    setTimeout(() => {
+    const onClick = opts && typeof opts.onClick === "function" ? opts.onClick : null;
+    const hint = opts && opts.hint ? opts.hint : "";
+    el.className = `toast ${type}${onClick ? " clickable" : ""}`;
+    el.innerHTML = `<div class="toast-title">${esc(title)}</div>${message ? `<div class="toast-msg">${esc(message)}</div>` : ""}${hint ? `<div class="toast-hint">${esc(hint)}</div>` : ""}`;
+    let dismissed = false;
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
       el.style.opacity = "0";
       el.style.transform = "translateY(8px)";
       el.style.transition = "all 0.25s ease";
       setTimeout(() => el.remove(), 260);
-    }, 3600);
+    };
+    if (onClick) {
+      el.addEventListener("click", () => {
+        onClick();
+        dismiss();
+      });
+    }
+    stack.appendChild(el);
+    setTimeout(dismiss, onClick ? 4800 : 3600);
   }
 
   // ---------------- Custom Liquid Glass Popover Select System ----------------
@@ -704,12 +717,44 @@
     renderTelemetry();
   }
 
+  const DEBRID_LABELS = {
+    alldebrid: "AllDebrid",
+    realdebrid: "Real-Debrid",
+    debridlink: "Debrid-Link",
+    premiumize: "Premiumize",
+    torbox: "TorBox",
+  };
+
   function renderTelemetry() {
     const diskEl = $("#telemetry-disk");
     diskEl.textContent = state.diskFreeBytes > 0 ? `Free: ${formatBytes(state.diskFreeBytes)}` : "Disk: --";
     $("#telemetry-slots").textContent = `Slots: ${state.activeCount} / ${state.settings.max_concurrent}`;
     const kbps = Number(state.settings.speed_limit_kbps || 0);
     $("#telemetry-speed-btn").textContent = kbps > 0 ? `Limit: ${formatSpeed(kbps * 1024)}` : "Limit: Unlimited";
+
+    const debSep = $("#telemetry-debrid-sep");
+    const debBtn = $("#telemetry-debrid-btn");
+    if (debSep && debBtn) {
+      const prov = (state.settings.debrid_provider || "none").toLowerCase();
+      const hasKey = !!(state.settings.debrid_api_key || "").trim();
+      const active = prov !== "none" && hasKey;
+      debSep.classList.toggle("hidden", !active);
+      debBtn.classList.toggle("hidden", !active);
+      if (active) {
+        debBtn.textContent = `Debrid: ${DEBRID_LABELS[prov] || prov}`;
+      }
+    }
+  }
+
+  function setSettingsGroup(group) {
+    state.settingsGroup = group || "all";
+    $$("#view-settings .settings-filter-pill").forEach((p) => {
+      p.classList.toggle("active", (p.dataset.sgroup || "all") === state.settingsGroup);
+    });
+    $$("#view-settings .settings-card[data-settings-group]").forEach((card) => {
+      const match = state.settingsGroup === "all" || card.dataset.settingsGroup === state.settingsGroup;
+      card.classList.toggle("hidden-group", !match);
+    });
   }
 
   // ---------------- Navigation & Badges ----------------
@@ -717,6 +762,11 @@
     state.activeView = viewName;
     $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === viewName));
     $$(".view-pane").forEach((v) => v.classList.toggle("active", v.id === `view-${viewName}`));
+    const omnibarShell = $("#omnibar-shell");
+    if (omnibarShell) {
+      const hideOmnibar = viewName === "settings" || viewName === "quotas";
+      omnibarShell.classList.toggle("omnibar-collapsed", hideOmnibar);
+    }
     if (viewName === "quotas") {
       renderQuotasView();
       callBackend("quotas_get")
@@ -731,11 +781,48 @@
   }
 
   function updateBadges() {
-    const completed = state.downloads.filter((d) => d.status === "completed").length;
+    let activeN = 0;
+    let queuedN = 0;
+    let pausedN = 0;
+    let completed = 0;
+    let failedN = 0;
+    let retryableFailedN = 0;
+    state.downloads.forEach((d) => {
+      if (["downloading", "extracting", "seeding"].includes(d.status)) activeN++;
+      else if (d.status === "queued") queuedN++;
+      else if (d.status === "paused") pausedN++;
+      else if (d.status === "completed") completed++;
+      else if (d.status === "failed") {
+        failedN++;
+        if (d.engine !== "webkit") retryableFailedN++;
+      }
+    });
+
     $("#badge-downloads").textContent = state.downloads.length;
     $("#badge-grabber").textContent = state.grabbed.length;
     $("#badge-history").textContent = completed;
     $("#grabber-selected-count").textContent = state.grabbed.filter((g) => g.selected).length;
+
+    const pillCounts = {
+      active: activeN,
+      queued: queuedN,
+      paused: pausedN,
+      completed,
+      failed: failedN,
+    };
+    Object.entries(pillCounts).forEach(([k, val]) => {
+      const el = $(`#dl-count-${k}`);
+      if (el) {
+        el.textContent = val;
+        el.classList.toggle("hidden", val === 0);
+      }
+    });
+
+    const retryFailedBtn = $("#btn-retry-failed");
+    if (retryFailedBtn) {
+      retryFailedBtn.classList.toggle("hidden", retryableFailedN === 0);
+      retryFailedBtn.textContent = retryableFailedN > 1 ? `Retry Failed (${retryableFailedN})` : "Retry Failed";
+    }
 
     const nowSec = Date.now() / 1000;
     const activeCooldowns = ((state.quotas && state.quotas.hosts) || []).filter((h) => h.reset_at > nowSec).length;
@@ -824,8 +911,9 @@
          </div>`
       : "";
 
+    const inspectedCls = state.inspectedId === d.id ? " inspected" : "";
     return `
-      <article class="dl-card glass-card status-${esc(d.status)}" data-id="${esc(d.id)}" data-status="${esc(d.status)}" data-category="${esc(d.status === "failed" ? "failed" : d.category)}">
+      <article class="dl-card glass-card status-${esc(d.status)}${inspectedCls}" data-id="${esc(d.id)}" data-status="${esc(d.status)}" data-category="${esc(d.status === "failed" ? "failed" : d.category)}">
         <div class="dl-top">
           <div class="cat-thumb">${thumbHtml}</div>
           <div class="dl-info">
@@ -869,7 +957,7 @@
     const prevStatus = card.dataset.status;
 
     if (prevStatus !== d.status) {
-      card.className = `dl-card glass-card status-${d.status}`;
+      card.className = `dl-card glass-card status-${d.status}${state.inspectedId === d.id ? " inspected" : ""}`;
       card.dataset.status = d.status;
       card.dataset.category = d.status === "failed" ? "failed" : d.category;
       const statusLabel = d.status === "extracting"
@@ -976,6 +1064,7 @@
       if (state.filterCategory !== "all" && d.category !== state.filterCategory) return false;
       if (state.filterStatus === "active" && !["downloading", "extracting", "seeding"].includes(d.status)) return false;
       if (state.filterStatus === "queued" && d.status !== "queued") return false;
+      if (state.filterStatus === "paused" && d.status !== "paused") return false;
       if (state.filterStatus === "completed" && d.status !== "completed") return false;
       if (state.filterStatus === "failed" && d.status !== "failed") return false;
       if (q && !d.filename.toLowerCase().includes(q) && !d.package_name.toLowerCase().includes(q)) return false;
@@ -984,11 +1073,20 @@
 
     if (!list.length) {
       state.renderedDownloadIds = [];
+      const hasFilteredItems = state.downloads.length > 0;
       container.innerHTML = `
         <div class="empty-state glass-surface">
           <div class="empty-orb">${categoryIcon(state.filterCategory === "all" ? "other" : state.filterCategory)}</div>
-          <h3>${state.downloads.length ? "No Matching Transfers" : "Ready for Any Download Link"}</h3>
-          <p>Paste direct HTTP/FTP links, YouTube/streaming playlists, Google Drive, Dropbox, GitHub files, or [01-10] sequences above—or copy any URL and Clipboard Watch will catch it.</p>
+          <h3>${hasFilteredItems ? "No Matching Transfers" : "Ready for Any Download Link"}</h3>
+          <p>${hasFilteredItems
+            ? "No transfers match the active status, category, or search filter."
+            : "Paste direct HTTP/FTP links, YouTube/streaming playlists, MEGA, BitTorrent magnets, or [01-10] sequences above—or copy any URL and Clipboard Watch will catch it."}</p>
+          <div class="empty-actions">
+            ${hasFilteredItems
+              ? `<button class="glass-btn subtle" data-empty-act="clear-filters" type="button">Show All Transfers</button>`
+              : `<button class="glass-btn primary glow-cta" data-empty-act="paste-grab" type="button">Paste from Clipboard</button>
+                 <button class="glass-btn subtle" data-empty-act="import-file" type="button">Import Links / .torrent…</button>`}
+          </div>
         </div>`;
       return;
     }
@@ -1126,11 +1224,23 @@
     }
 
     if (!state.grabbed.length) {
+      if (state.analyzingCount > 0) {
+        container.innerHTML = `
+          <div class="empty-state glass-surface">
+            <div class="empty-orb">${categoryIcon("software")}</div>
+            <h3>Analyzing ${state.analyzingCount} Link${state.analyzingCount > 1 ? "s" : ""}…</h3>
+            <p>Inspecting file metadata, available formats, mirrors, and Debrid eligibility. Results will appear here as soon as probing finishes.</p>
+            <div class="progress-track indeterminate analyzing-empty-track">
+              <div class="progress-fill"></div>
+            </div>
+          </div>`;
+        return;
+      }
       container.innerHTML = `
         <div class="empty-state glass-surface">
           <div class="empty-orb">${categoryIcon("software")}</div>
           <h3>LinkGrabber is Clear</h3>
-          <p>Paste URLs in the Omnibar, use <strong>Tools → Batch Link Pattern Generator</strong>, drop a <code>.txt</code> list, or copy any link to stage packages and pick formats before downloading.</p>
+          <p>Paste URLs in the Omnibar, use <strong>Tools → Batch Link Pattern Generator</strong>, drop a <code>.txt</code> or <code>.torrent</code> file, or copy any link to stage packages and pick formats before downloading.</p>
         </div>`;
       return;
     }
@@ -1224,7 +1334,14 @@
   }
 
   // ---------------- Inspector Drawer (With SHA-256 Verifier) ----------------
+  function syncInspectedCardHighlight() {
+    $$("#downloads-list .dl-card[data-id]").forEach((el) => {
+      el.classList.toggle("inspected", el.dataset.id === state.inspectedId);
+    });
+  }
+
   function renderInspector(forceRebuild = false) {
+    syncInspectedCardHighlight();
     const drawer = $("#inspector-drawer");
     if (!state.inspectedId) {
       state.renderedInspectorId = null;
@@ -1359,7 +1476,8 @@
       <div class="insp-block">
         <div class="insp-label">Transfer Controls</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
-          ${["queued", "paused"].includes(item.status) ? `<button class="glass-btn primary" id="btn-insp-force">Force Start Now</button>` : ""}
+          ${["queued", "paused"].includes(item.status) && item.engine !== "webkit" ? `<button class="glass-btn primary" id="btn-insp-force">Force Start Now</button>` : ""}
+          ${(item.engine === "webkit" && ["paused", "failed"].includes(item.status)) || (item.engine === "http" && item.status === "failed") ? `<button class="glass-btn primary" id="btn-insp-verify-app">Verify in App</button>` : ""}
           <button class="glass-btn subtle" id="btn-insp-redownload">Re-download</button>
           <button class="glass-btn btn-danger-outline" id="btn-insp-delete-disk">${confirmDelete ? "Confirm Delete File?" : "Delete File from Disk"}</button>
         </div>
@@ -1414,15 +1532,28 @@
     const forceBtn = $("#btn-insp-force");
     if (forceBtn) {
       forceBtn.onclick = () => {
-        callBackend("download_force_start", { id: item.id });
-        showToast("Force Started", `Starting ${item.filename} immediately`, "info");
+        callBackend("download_force_start", { id: item.id })
+          .then(() => showToast("Force Started", `Starting ${item.filename} immediately`, "info"))
+          .catch((err) => showToast("Force Start Failed", err.message, "error"));
+      };
+    }
+    const verifyInspBtn = $("#btn-insp-verify-app");
+    if (verifyInspBtn) {
+      verifyInspBtn.onclick = () => {
+        callBackend("capture_open_url", {
+          url: item.url,
+          download_id: item.id,
+          save_dir: item.save_dir,
+          hidden_first: true,
+        }).catch((err) => showToast("Capture Failed", err.message, "error"));
       };
     }
     const redlBtn = $("#btn-insp-redownload");
     if (redlBtn) {
       redlBtn.onclick = () => {
-        callBackend("download_redownload", { id: item.id });
-        showToast("Queued", `Re-downloading ${item.filename}`, "info");
+        callBackend("download_redownload", { id: item.id })
+          .then(() => showToast("Queued", `Re-downloading ${item.filename}`, "info", { onClick: () => switchView("downloads"), hint: "View in Downloads →" }))
+          .catch((err) => showToast("Re-download Failed", err.message, "error"));
       };
     }
     const delBtn = $("#btn-insp-delete-disk");
@@ -1676,7 +1807,7 @@
          <span style="font-weight:600;color:var(--text-primary)">Developer</span>
          <span class="dev-badge">${esc(state.app.developer || "N3K0CH1")}</span>
        </div>
-       <p>Powered by a multi-chunk HTTP/HTTPS &amp; FTP engine, native <strong>MEGA AES-CTR</strong> decryption, transparent host quota timers, <strong>BitTorrent (libtorrent-rasterbar / Transmission / rTorrent / aria2c)</strong> magnet/.torrent transfers, 30+ file host resolvers (+ Debrid support), <strong>yt-dlp</strong> (1,000+ streaming platforms &amp; playlists), <strong>FFmpeg</strong> muxing, SHA-256 verification, and automatic archive extraction inside a native GTK4 + WebKitGTK 6.0 shell.</p>`
+       <p>Powered by a multi-chunk HTTP/HTTPS &amp; FTP engine, native <strong>MEGA AES-CTR</strong> decryption, transparent host quota timers, <strong>BitTorrent (libtorrent-rasterbar / qBittorrent / Transmission / rTorrent / aria2c)</strong> magnet/.torrent transfers, 30+ file host resolvers with <strong>AllDebrid, Real-Debrid, Debrid-Link, Premiumize &amp; TorBox</strong> acceleration, Chromium/WebKit in-app verification capture, <strong>yt-dlp</strong> (1,000+ streaming platforms &amp; playlists), <strong>FFmpeg</strong> muxing, SHA-256 verification, and automatic archive extraction inside a native GTK4 + WebKitGTK 6.0 shell.</p>`
     );
   }
 
@@ -1880,7 +2011,18 @@
     } else if (name === "navigate_view" && payload && payload.view) {
       switchView(payload.view);
     } else if (name === "toast") {
-      showToast(payload.title || "Notice", payload.message || "", payload.type || "info");
+      const title = payload.title || "Notice";
+      const msg = payload.message || "";
+      const lowTitle = title.toLowerCase();
+      let opts = null;
+      if (lowTitle.includes("clipboard") || lowTitle.includes("linkgrabber") || lowTitle.includes("staged")) {
+        opts = { onClick: () => switchView("grabber"), hint: "Click to open LinkGrabber →" };
+      } else if (lowTitle.includes("download") || lowTitle.includes("capture")) {
+        opts = { onClick: () => switchView("downloads"), hint: "Click to view Downloads →" };
+      } else if (lowTitle.includes("quota")) {
+        opts = { onClick: () => switchView("quotas"), hint: "Click to inspect Host Quotas →" };
+      }
+      showToast(title, msg, payload.type || "info", opts);
     }
   }
 
@@ -1919,6 +2061,9 @@
     }
     switch (cmd) {
       case "focus-omnibar":
+        if (state.activeView === "settings" || state.activeView === "quotas") {
+          switchView("downloads");
+        }
         $("#omnibar-input").focus();
         break;
       case "paste-grab":
@@ -1933,7 +2078,9 @@
         });
         break;
       case "open-downloads-dir":
-        callBackend("open_folder", { path: state.settings.download_dir });
+        callBackend("open_folder", { path: state.settings.download_dir }).catch((err) =>
+          showToast("Open Folder Failed", err.message, "error")
+        );
         break;
       case "quit":
         callBackend("quit_app");
@@ -2099,7 +2246,19 @@
     $("#btn-quick-clipboard").addEventListener("click", () => runCommand("toggle-clipboard"));
     $("#telemetry-speed-btn").addEventListener("click", () => {
       switchView("settings");
+      setSettingsGroup("general");
       $("#set-speed-limit").focus();
+    });
+    if ($("#telemetry-debrid-btn")) {
+      $("#telemetry-debrid-btn").addEventListener("click", () => {
+        switchView("settings");
+        setSettingsGroup("debrid");
+        const provEl = $("#set-debrid-api-key") || $("#set-debrid-provider");
+        if (provEl) provEl.focus();
+      });
+    }
+    $$("#view-settings .settings-filter-pill").forEach((btn) => {
+      btn.addEventListener("click", () => setSettingsGroup(btn.dataset.sgroup || "all"));
     });
 
     // Omnibar
@@ -2121,12 +2280,12 @@
     $("#btn-download-now").addEventListener("click", () => submitOmnibar(true));
     $("#btn-paste-grab").addEventListener("click", () => runCommand("paste-grab"));
 
-    // Downloads toolbar
-    $$(".filter-pill").forEach((btn) => {
+    // Downloads toolbar (strictly scoped so Quotas & Settings pills never collide)
+    $$("#view-downloads .filter-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
-        $$(".filter-pill").forEach((p) => p.classList.remove("active"));
+        $$("#view-downloads .filter-pill").forEach((p) => p.classList.remove("active"));
         btn.classList.add("active");
-        state.filterStatus = btn.dataset.filter;
+        state.filterStatus = btn.dataset.filter || "all";
         state.renderedDownloadIds = [];
         renderDownloads();
       });
@@ -2136,6 +2295,17 @@
       state.renderedDownloadIds = [];
       renderDownloads();
     });
+    if ($("#btn-retry-failed")) {
+      $("#btn-retry-failed").addEventListener("click", () => {
+        callBackend("download_retry_failed")
+          .then((res) => {
+            if (res && res.count > 0) {
+              showToast("Retrying Failed", `Re-queued ${res.count} failed transfer${res.count > 1 ? "s" : ""}.`, "info");
+            }
+          })
+          .catch((err) => showToast("Retry Failed", err.message, "error"));
+      });
+    }
     $("#btn-start-all").addEventListener("click", () => runCommand("start-all"));
     $("#btn-pause-all").addEventListener("click", () => runCommand("pause-all"));
     $("#btn-clear-completed").addEventListener("click", () => runCommand("clear-completed"));
@@ -2179,26 +2349,44 @@
     // Delegated Download card events
     const dlList = $("#downloads-list");
     dlList.addEventListener("click", (e) => {
+      const emptyBtn = e.target.closest("[data-empty-act]");
+      if (emptyBtn) {
+        const eAct = emptyBtn.dataset.emptyAct;
+        if (eAct === "paste-grab") runCommand("paste-grab");
+        else if (eAct === "import-file") runCommand("import-file");
+        else if (eAct === "clear-filters") {
+          state.filterStatus = "all";
+          state.filterCategory = "all";
+          state.searchDownloads = "";
+          $("#search-downloads").value = "";
+          $$("#view-downloads .filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.filter === "all"));
+          $$(".cat-filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.catFilter === "all"));
+          state.renderedDownloadIds = [];
+          renderDownloads();
+        }
+        return;
+      }
       const actBtn = e.target.closest("[data-dl-act]");
       if (actBtn) {
         e.stopPropagation();
         const id = actBtn.dataset.id;
         const act = actBtn.dataset.dlAct;
         const item = state.downloads.find((d) => d.id === id);
-        if (act === "pause") callBackend("download_pause", { id });
-        else if (act === "stop-seeding") callBackend("torrent_stop_seeding", { id });
-        else if (act === "resume") callBackend("download_resume", { id });
-        else if (act === "retry") callBackend("download_retry", { id });
+        const onErr = (err) => showToast("Action Failed", err.message, "error");
+        if (act === "pause") callBackend("download_pause", { id }).catch(onErr);
+        else if (act === "stop-seeding") callBackend("torrent_stop_seeding", { id }).catch(onErr);
+        else if (act === "resume") callBackend("download_resume", { id }).catch(onErr);
+        else if (act === "retry") callBackend("download_retry", { id }).catch(onErr);
         else if (act === "verify-app" && item) {
-          callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, hidden_first: true });
+          callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, hidden_first: true }).catch(onErr);
         }
         else if (act === "remove") {
           if (state.inspectedId === id) state.inspectedId = null;
-          callBackend("download_remove", { id });
+          callBackend("download_remove", { id }).catch(onErr);
         } else if (act === "open-file" && item) {
-          callBackend("open_file", { path: `${item.save_dir}/${item.filename}` });
+          callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr);
         } else if (act === "open-folder" && item) {
-          callBackend("open_folder", { path: item.save_dir });
+          callBackend("open_folder", { path: item.save_dir }).catch(onErr);
         }
         return;
       }
@@ -2215,7 +2403,9 @@
       if (!card) return;
       const item = state.downloads.find((d) => d.id === card.dataset.id);
       if (item && item.status === "completed") {
-        callBackend("open_file", { path: `${item.save_dir}/${item.filename}` });
+        callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch((err) =>
+          showToast("Open Failed", err.message, "error")
+        );
       }
     });
 
@@ -2228,26 +2418,33 @@
         if (!item) return;
         const menuItems = [];
         let idx = 1;
+        const onErr = (err) => showToast("Action Failed", err.message, "error");
         if (item.status === "completed") {
-          menuItems.push({ idx: idx++, label: "Open File", run: () => callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }) });
+          menuItems.push({ idx: idx++, label: "Open File", run: () => callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr) });
         }
-        menuItems.push({ idx: idx++, label: "Show in Folder", run: () => callBackend("open_folder", { path: item.save_dir }) });
+        menuItems.push({ idx: idx++, label: "Show in Folder", run: () => callBackend("open_folder", { path: item.save_dir }).catch(onErr) });
         if (item.status === "seeding") {
-          menuItems.push({ idx: idx++, label: "Stop Seeding & Finish", run: () => callBackend("torrent_stop_seeding", { id: item.id }) });
+          menuItems.push({ idx: idx++, label: "Stop Seeding & Finish", run: () => callBackend("torrent_stop_seeding", { id: item.id }).catch(onErr) });
         }
         if (["downloading", "queued"].includes(item.status)) {
-          menuItems.push({ idx: idx++, label: "Pause Transfer", run: () => callBackend("download_pause", { id: item.id }) });
+          menuItems.push({ idx: idx++, label: "Pause Transfer", run: () => callBackend("download_pause", { id: item.id }).catch(onErr) });
         } else if (item.status === "paused") {
-          menuItems.push({ idx: idx++, label: "Resume Transfer", run: () => callBackend("download_resume", { id: item.id }) });
+          if (item.engine === "webkit") {
+            menuItems.push({ idx: idx++, label: "Verify & Re-capture in App", run: () => callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, hidden_first: true }).catch(onErr) });
+          } else {
+            menuItems.push({ idx: idx++, label: "Resume Transfer", run: () => callBackend("download_resume", { id: item.id }).catch(onErr) });
+          }
         } else if (item.status === "failed") {
-          menuItems.push({ idx: idx++, label: "Retry Transfer", run: () => callBackend("download_retry", { id: item.id }) });
+          if (item.engine !== "webkit") {
+            menuItems.push({ idx: idx++, label: "Retry Transfer", run: () => callBackend("download_retry", { id: item.id }).catch(onErr) });
+          }
           if (item.engine === "http" || item.engine === "webkit") {
-            menuItems.push({ idx: idx++, label: "Verify & Capture in App", run: () => callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, hidden_first: true }) });
+            menuItems.push({ idx: idx++, label: "Verify & Capture in App", run: () => callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, hidden_first: true }).catch(onErr) });
           }
         }
-        if (["queued", "paused"].includes(item.status)) {
-          menuItems.push({ idx: idx++, label: "Force Start Immediately", run: () => callBackend("download_force_start", { id: item.id }) });
-          menuItems.push({ idx: idx++, label: "Move to Top of Queue", run: () => callBackend("download_move_top", { id: item.id }) });
+        if (["queued", "paused"].includes(item.status) && item.engine !== "webkit") {
+          menuItems.push({ idx: idx++, label: "Force Start Immediately", run: () => callBackend("download_force_start", { id: item.id }).catch(onErr) });
+          menuItems.push({ idx: idx++, label: "Move to Top of Queue", run: () => callBackend("download_move_top", { id: item.id }).catch(onErr) });
         }
         menuItems.push({ sep: true });
         menuItems.push({
@@ -2269,7 +2466,7 @@
         menuItems.push({
           idx: idx++,
           label: "Re-download Copy",
-          run: () => callBackend("download_redownload", { id: item.id }),
+          run: () => callBackend("download_redownload", { id: item.id }).catch(onErr),
         });
         menuItems.push({ sep: true });
         menuItems.push({
@@ -2278,7 +2475,7 @@
           danger: true,
           run: () => {
             if (state.inspectedId === item.id) state.inspectedId = null;
-            callBackend("download_remove", { id: item.id, delete_file: false });
+            callBackend("download_remove", { id: item.id, delete_file: false }).catch(onErr);
           },
         });
         showContextMenu(e.clientX, e.clientY, menuItems);
@@ -2292,9 +2489,12 @@
             idx: 2,
             label: "Paste & Download Immediately",
             run: () => {
-              callBackend("paste_and_grab").then(() => {
-                setTimeout(() => callBackend("grabber_start_selected"), 600);
-              });
+              callBackend("paste_and_grab", { instant: true })
+                .then((r) => {
+                  if (r && r.count > 0) switchView("downloads");
+                  else showToast("Clipboard Empty", "No URLs found in your clipboard.", "warning");
+                })
+                .catch((err) => showToast("Paste Failed", err.message, "error"));
             },
           },
           { sep: true },
@@ -2312,14 +2512,16 @@
       const act = actBtn.dataset.dlAct;
       const item = state.downloads.find((d) => d.id === id);
       if (!item) return;
-      if (act === "open-file") callBackend("open_file", { path: `${item.save_dir}/${item.filename}` });
-      else if (act === "open-folder") callBackend("open_folder", { path: item.save_dir });
+      const onErr = (err) => showToast("Action Failed", err.message, "error");
+      if (act === "open-file") callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr);
+      else if (act === "open-folder") callBackend("open_folder", { path: item.save_dir }).catch(onErr);
       else if (act === "inspect") {
         state.inspectedId = id;
         renderInspector(true);
       } else if (act === "redownload") {
-        callBackend("download_redownload", { id });
-        showToast("Queued", `Re-downloading ${item.filename}`, "info");
+        callBackend("download_redownload", { id })
+          .then(() => showToast("Queued", `Re-downloading ${item.filename}`, "info", { onClick: () => switchView("downloads"), hint: "View in Downloads →" }))
+          .catch(onErr);
       } else if (act === "copy-url") {
         callBackend("copy_text", { text: item.url });
         showToast("Copied", "URL copied to clipboard", "success");
@@ -2488,9 +2690,9 @@
     if ($("#quotas-tab-auto-resume")) {
       $("#quotas-tab-auto-resume").addEventListener("change", (e) => updateSetting({ quota_auto_resume: e.target.checked }));
     }
-    $$(".quota-filter-pill").forEach((btn) => {
+    $$("#view-quotas .quota-filter-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
-        $$(".quota-filter-pill").forEach((p) => p.classList.remove("active"));
+        $$("#view-quotas .quota-filter-pill").forEach((p) => p.classList.remove("active"));
         btn.classList.add("active");
         state.quotaFilter = btn.dataset.qfilter || "all";
         renderQuotasView();
@@ -2634,14 +2836,24 @@
       if (e.target.id === "modal-backdrop") closeModal();
     });
 
-    // Interactive Liquid Glass Specular Sheen tracking (disabled on None glow or Light theme)
+    // Interactive Liquid Glass Specular Sheen tracking (rAF-throttled; disabled on None glow or Light theme)
+    let sheenRaf = 0;
+    let sheenEvent = null;
     document.addEventListener("pointermove", (e) => {
       if (state.settings.glow_intensity === "none" || state.settings.theme === "light") return;
-      const target = e.target.closest(".glass-card, .omnibar-shell, .settings-card");
-      if (!target) return;
-      const rect = target.getBoundingClientRect();
-      target.style.setProperty("--mx", `${e.clientX - rect.left}px`);
-      target.style.setProperty("--my", `${e.clientY - rect.top}px`);
+      sheenEvent = e;
+      if (sheenRaf) return;
+      sheenRaf = window.requestAnimationFrame(() => {
+        sheenRaf = 0;
+        const ev = sheenEvent;
+        sheenEvent = null;
+        if (!ev || !ev.target || typeof ev.target.closest !== "function") return;
+        const target = ev.target.closest(".glass-card, .omnibar-shell, .settings-card");
+        if (!target) return;
+        const rect = target.getBoundingClientRect();
+        target.style.setProperty("--mx", `${ev.clientX - rect.left}px`);
+        target.style.setProperty("--my", `${ev.clientY - rect.top}px`);
+      });
     });
 
     // Full-window Drag & Drop URLs or .txt files
@@ -2687,16 +2899,26 @@
       }
     });
 
-    // Live 1s countdown ticker for host quota reset pills
+    // Live 1s countdown ticker for host quota reset pills (idle-safe: no DOM churn when no cooldowns exist)
     setInterval(() => {
+      const countdownEls = $$("[data-quota-reset]");
       const nowSec = Date.now() / 1000;
-      $$("[data-quota-reset]").forEach((el) => {
-        const resetAt = Number(el.dataset.quotaReset || 0);
-        const rem = Math.max(0, Math.round(resetAt - nowSec));
-        el.textContent = rem > 0 ? `Resets in ${formatCountdown(rem)}` : "Ready";
-      });
-      renderTelemetry();
-      updateBadges();
+      let anyFinished = false;
+      if (countdownEls.length) {
+        countdownEls.forEach((el) => {
+          const resetAt = Number(el.dataset.quotaReset || 0);
+          const rem = Math.max(0, Math.round(resetAt - nowSec));
+          const nextText = rem > 0 ? `Resets in ${formatCountdown(rem)}` : "Ready";
+          if (el.textContent !== nextText) {
+            el.textContent = nextText;
+            if (rem === 0) anyFinished = true;
+          }
+        });
+      }
+      if (anyFinished) {
+        updateBadges();
+        renderTelemetry();
+      }
     }, 1000);
 
     // Global Keyboard Shortcuts

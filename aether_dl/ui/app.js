@@ -43,6 +43,7 @@
       download_dir: "",
       max_concurrent: 3,
       chunks_per_download: 3,
+      multi_chunk_all_hosts: false,
       speed_limit_kbps: 0,
       theme: "dark",
       glow_intensity: "vivid",
@@ -686,6 +687,9 @@
     $("#set-chunks").value = state.settings.chunks_per_download;
     $("#val-chunks").textContent = state.settings.chunks_per_download;
     if ($("#pill-chunks")) $("#pill-chunks").textContent = state.settings.chunks_per_download;
+    if ($("#set-multi-chunk-all-hosts")) {
+      $("#set-multi-chunk-all-hosts").checked = !!state.settings.multi_chunk_all_hosts;
+    }
     setInputIfUnfocused("#set-speed-limit", state.settings.speed_limit_kbps);
     $("#set-clipboard-monitor").checked = !!state.settings.clipboard_monitor;
     $("#set-deep-scan").checked = !!state.settings.deep_page_scan;
@@ -3436,6 +3440,11 @@
       if ($("#pill-chunks")) $("#pill-chunks").textContent = e.target.value;
     });
     $("#set-chunks").addEventListener("change", (e) => updateSetting({ chunks_per_download: Number(e.target.value) }));
+    if ($("#set-multi-chunk-all-hosts")) {
+      $("#set-multi-chunk-all-hosts").addEventListener("change", (e) =>
+        updateSetting({ multi_chunk_all_hosts: e.target.checked })
+      );
+    }
     $("#set-speed-limit").addEventListener("change", (e) =>
       updateSetting({ speed_limit_kbps: safeNumInput(e.target, 0, null, 0) })
     );

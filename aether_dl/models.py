@@ -237,6 +237,7 @@ class AppSettings:
     download_dir: str = field(default_factory=default_download_dir)
     max_concurrent: int = 3
     chunks_per_download: int = 3
+    multi_chunk_all_hosts: bool = False
     speed_limit_kbps: int = 0  # 0 = unlimited
     theme: str = "dark"  # dark | light
     glow_intensity: str = "vivid"  # none | subtle | vivid | ultra
@@ -307,6 +308,7 @@ class AppSettings:
             download_dir=str(data.get("download_dir") or defaults.download_dir),
             max_concurrent=_safe_int("max_concurrent", defaults.max_concurrent, 1, 10),
             chunks_per_download=_safe_int("chunks_per_download", defaults.chunks_per_download, 1, 16),
+            multi_chunk_all_hosts=bool(data.get("multi_chunk_all_hosts", defaults.multi_chunk_all_hosts)),
             speed_limit_kbps=_safe_int("speed_limit_kbps", defaults.speed_limit_kbps, 0),
             theme=data.get("theme") if data.get("theme") in ("dark", "light") else defaults.theme,
             glow_intensity=(

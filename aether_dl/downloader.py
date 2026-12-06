@@ -2144,7 +2144,10 @@ class DownloadManager:
                 quality_label=item.quality_label,
                 supports_range=item.supports_range,
             )
-            skip_head_probe = (eff_chunks_pre <= 1) or (item.quality_label == "Captured" and not item.supports_range)
+            force_all_hosts = bool(getattr(self.settings, "multi_chunk_all_hosts", False))
+            skip_head_probe = (eff_chunks_pre <= 1) or (
+                not force_all_hosts and item.quality_label == "Captured" and not item.supports_range
+            )
             if not item.chunks and not skip_head_probe and (item.total_bytes == 0 or not item.supports_range):
                 try:
                     head = client.head(url)
@@ -2167,7 +2170,16 @@ class DownloadManager:
                                         it.extra_headers = extra_headers
                                         self.db.upsert_download(it)
                                 head = client.head(url, headers=self._http_headers(url, extra_headers))
-                    if head.status_code in (400, 403, 405, 501):
+                    head_accept_ranges = (head.headers.get("accept-ranges") or "").lower()
+                    need_range_probe = head.status_code in (400, 403, 405, 501) or (
+                        force_all_hosts
+                        and 200 <= head.status_code < 300
+                        and "bytes" not in head_accept_ranges
+                        and "none" not in head_accept_ranges
+                    )
+                    if need_range_probe:
+                        if 200 <= head.status_code < 300:
+                            self._apply_http_headers(download_id, head, save_dir, resuming)
                         range_hdrs = self._http_headers(url, extra_headers)
                         range_hdrs["Range"] = "bytes=0-0"
                         with client.stream("GET", url, headers=range_hdrs) as r:
@@ -2390,6 +2402,8 @@ class DownloadManager:
     ) -> int:
         if desired_chunks <= 1:
             return 1
+        if getattr(self.settings, "multi_chunk_all_hosts", False):
+            return desired_chunks
         if quality_label == "Debrid Direct":
             return desired_chunks
         low_res = (resolved_url or "").lower()
@@ -2474,6 +2488,7 @@ class DownloadManager:
                 if it_init:
                     it_init.chunks = chunks
                     self.db.upsert_download(it_init)
+            self._emit_update(force=True)
 
         initial_done = sum(c["current"] - c["start"] for c in chunks)
         part_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2492,6 +2507,7 @@ class DownloadManager:
             worker_errors: list[Exception] = []
             downshift_ev = threading.Event()
             downshift_meta: dict[str, Any] = {"status_code": 0, "preserve_range": True}
+            allow_downshift = not bool(getattr(self.settings, "multi_chunk_all_hosts", False))
             abort_ev = threading.Event()
             monitor_stop = threading.Event()
             fallback_host = host_key or (urlparse(url).hostname or "").lower() or "http"
@@ -2529,12 +2545,12 @@ class DownloadManager:
                                         f"Host quota / rate limit reached (HTTP {resp.status_code})",
                                         exact=exact_hdr,
                                     )
-                                if resp.status_code in (503, 429, 403, 502) and num_chunks > 1:
+                                if allow_downshift and resp.status_code in (503, 429, 403, 502) and num_chunks > 1:
                                     downshift_meta["status_code"] = resp.status_code
                                     downshift_meta["preserve_range"] = True
                                     downshift_ev.set()
                                     return
-                                if resp.status_code == 200 and num_chunks > 1 and (pos > 0 or (if_range_val and reuse_chunks)):
+                                if allow_downshift and resp.status_code == 200 and num_chunks > 1 and (pos > 0 or (if_range_val and reuse_chunks)):
                                     downshift_meta["status_code"] = 200
                                     downshift_meta["preserve_range"] = False
                                     downshift_ev.set()
@@ -2545,10 +2561,14 @@ class DownloadManager:
                                     cr = resp.headers.get("content-range") or ""
                                     m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
                                     if m_cr and int(m_cr.group(1)) != pos:
-                                        downshift_meta["status_code"] = 206
-                                        downshift_meta["preserve_range"] = False
-                                        downshift_ev.set()
-                                        return
+                                        if allow_downshift:
+                                            downshift_meta["status_code"] = 206
+                                            downshift_meta["preserve_range"] = False
+                                            downshift_ev.set()
+                                            return
+                                        raise RuntimeError(
+                                            f"Mismatched Content-Range start on chunk {chunk_idx} (got {m_cr.group(1)}, expected {pos})"
+                                        )
                                 if expect_file:
                                     ctype = (resp.headers.get("content-type") or "").lower()
                                     cdisp = (resp.headers.get("content-disposition") or "").lower()
@@ -2661,7 +2681,7 @@ class DownloadManager:
             for werr in worker_errors:
                 if isinstance(werr, _QuotaCooldownError) and not cancel_ev.is_set():
                     raise werr
-            if downshift_ev.is_set() and not cancel_ev.is_set() and not pause_ev.is_set() and not self._stop_manager.is_set():
+            if allow_downshift and downshift_ev.is_set() and not cancel_ev.is_set() and not pause_ev.is_set() and not self._stop_manager.is_set():
                 with self._lock:
                     if host_key:
                         self._single_conn_hosts.add(host_key.lower())

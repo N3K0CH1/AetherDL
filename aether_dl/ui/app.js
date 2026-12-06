@@ -743,6 +743,7 @@
       }
     }
     inp.value = "";
+    inp.style.height = "";
     if (added > 0) {
       updateSetting({ archive_passwords: cur });
     }
@@ -3671,7 +3672,7 @@
     }
     if ($("#set-archive-pw-input")) {
       $("#set-archive-pw-input").addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
+        if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           addArchivePasswordsFromInput();
         }

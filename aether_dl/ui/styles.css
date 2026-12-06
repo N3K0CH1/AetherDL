@@ -1524,6 +1524,7 @@ html[data-density="compact"] .cards-scroll {
 .dl-card[data-category="failed"],   .grab-card[data-category="failed"]   { --cat-color: var(--accent-rose); }
 
 [data-role="live-chip-wrap"]:empty,
+[data-role="lock-chip-wrap"]:empty,
 [data-role="quota-chip-wrap"]:empty,
 [data-role="chunks-wrap"]:empty,
 [data-role="error-line"]:empty {
@@ -2783,6 +2784,14 @@ html[data-theme="light"] .progress-track {
   border-radius: var(--radius-pill);
   background: var(--glass-pill-bg);
   border: 1px solid var(--hairline-border);
+}
+
+.archive-pw-input {
+  resize: none;
+  min-height: 36px;
+  max-height: 76px;
+  line-height: 1.4;
+  overflow-y: auto;
 }
 
 .archive-pw-list {

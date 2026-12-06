@@ -614,6 +614,11 @@ def extract_archive(
         return None
 
     dest_dir = archive_path.parent / _archive_stem(archive_path)
+    dest_existed = dest_dir.exists()
+
+    def _cleanup_failed_dest() -> None:
+        if not dest_existed and dest_dir.is_dir():
+            shutil.rmtree(dest_dir, ignore_errors=True)
 
     if lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2")):
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -652,6 +657,7 @@ def extract_archive(
         )
 
     def _password_failure_error() -> Exception:
+        _cleanup_failed_dest()
         if is_encrypted:
             if not clean_pwds:
                 return _ArchivePasswordError(
@@ -707,6 +713,7 @@ def extract_archive(
                 except Exception as uz_exc:
                     last_exc = uz_exc
         if unsupported_aes and not sevenz and not bsdtar_bin:
+            _cleanup_failed_dest()
             raise _ArchivePasswordError(
                 "Archive uses AES encryption; install 7z (p7zip) or bsdtar (libarchive) to extract it"
             )
@@ -905,6 +912,8 @@ class DownloadManager:
                 it.error = ""
                 self.db.upsert_download(it)
             else:
+                if it.status != "completed":
+                    it.auto_extract = True
                 self.db.upsert_download(it)
 
         self._emit_update(force=True)
@@ -2697,7 +2706,15 @@ class DownloadManager:
                                         it.extra_headers = extra_headers
                                         self.db.upsert_download(it)
                                 head = client.head(url, headers=self._http_headers(url, extra_headers))
-                    if head.status_code in (400, 403, 405, 501):
+                    head_accept_ranges = (head.headers.get("accept-ranges") or "").lower()
+                    need_range_probe = head.status_code in (400, 403, 405, 501) or (
+                        200 <= head.status_code < 300
+                        and "bytes" not in head_accept_ranges
+                        and "none" not in head_accept_ranges
+                    )
+                    if need_range_probe:
+                        if 200 <= head.status_code < 300:
+                            self._apply_http_headers(download_id, head, save_dir, resuming)
                         range_hdrs = self._http_headers(url, extra_headers)
                         range_hdrs["Range"] = "bytes=0-0"
                         with client.stream("GET", url, headers=range_hdrs) as r:
@@ -3004,6 +3021,7 @@ class DownloadManager:
                 if it_init:
                     it_init.chunks = chunks
                     self.db.upsert_download(it_init)
+            self._emit_update(force=True)
 
         initial_done = sum(c["current"] - c["start"] for c in chunks)
         part_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3137,16 +3155,19 @@ class DownloadManager:
                                 f"Incomplete chunk {chunk_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)"
                             )
                         if chunk_idx == len(chunks) - 1 and pos > end and not mc_tail_done[0]:
-                            mc_tail_done[0] = True
-                            try:
-                                head_sample = os.pread(fd, min(8192, total_bytes), 0)
-                                tail_len = min(65536, total_bytes)
-                                tail_sample = os.pread(fd, tail_len, max(0, total_bytes - tail_len))
-                                self._check_incoming_archive_bytes(
-                                    download_id, head_sample, tail_bytes=tail_sample, total_bytes=total_bytes
-                                )
-                            except OSError:
-                                pass
+                            with chunk_lock:
+                                head_ready = chunks[0]["current"] >= min(8192, total_bytes)
+                            if head_ready:
+                                mc_tail_done[0] = True
+                                try:
+                                    head_sample = os.pread(fd, min(8192, total_bytes), 0)
+                                    tail_len = min(65536, total_bytes)
+                                    tail_sample = os.pread(fd, tail_len, max(0, total_bytes - tail_len))
+                                    self._check_incoming_archive_bytes(
+                                        download_id, head_sample, tail_bytes=tail_sample, total_bytes=total_bytes
+                                    )
+                                except OSError:
+                                    pass
                         return
                     except (_QuotaCooldownError, _HtmlResponseError):
                         raise

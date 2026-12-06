@@ -4400,6 +4400,144 @@ class AetherCoreTests(unittest.TestCase):
         self.assertIn(".chip.status-locked", styles_css)
         self.assertIn(".toast-close", styles_css)
 
+    def test_archive_password_polish_and_range_probe_fallback(self) -> None:
+        """Verify lock-chip empty collapse, multi-line textarea paste, auto_extract enable on in-progress password set, empty dest cleanup, and safe HEAD-without-Accept-Ranges probing."""
+        repo_root = Path(__file__).resolve().parent.parent
+        index_html = (repo_root / "aether_dl" / "ui" / "index.html").read_text(encoding="utf-8")
+        styles_css = (repo_root / "aether_dl" / "ui" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('[data-role="lock-chip-wrap"]:empty', styles_css)
+        self.assertIn('<textarea id="set-archive-pw-input"', index_html)
+
+        # 1. set_archive_password enables auto_extract for in-progress downloads even when global auto_extract is False
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "pw_polish.db")
+            cfg = AppSettings(download_dir=tmp, auto_extract=False, notifications=False)
+            mgr = DownloadManager(db, cfg)
+            try:
+                it = DownloadItem(
+                    url="https://example.com/secret.zip",
+                    filename="secret.zip",
+                    save_dir=tmp,
+                    status="paused",
+                    auto_extract=False,
+                )
+                with mgr._lock:
+                    mgr._items[it.id] = it
+                    db.upsert_download(it)
+                res = mgr.set_archive_password(it.id, "my-secret", save_to_list=True, extract_now=False)
+                self.assertTrue(res["ok"])
+                self.assertFalse(res["extracting"])
+                self.assertTrue(mgr._items[it.id].auto_extract)
+                self.assertTrue(mgr._items[it.id].password_protected)
+            finally:
+                mgr.shutdown()
+                db.close()
+
+        # 2. Failed extraction cleans up empty newly created destination directory
+        with tempfile.TemporaryDirectory() as tmp:
+            corrupt_zip = Path(tmp) / "broken_enc.zip"
+            corrupt_zip.write_bytes(b"PK\x03\x04\x14\x00\x01\x00" + b"\x00" * 60)
+            with self.assertRaises(RuntimeError):
+                extract_archive(corrupt_zip, passwords=["wrong"])
+            self.assertFalse((Path(tmp) / "broken_enc").exists())
+
+        # 3. Safe HEAD (200 OK omitting Accept-Ranges) -> Range: bytes=0-0 probe unlocks multi-chunk on normal hosts
+        payload = os.urandom(2 * 1024 * 1024)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        head_calls = {"count": 0}
+
+        class _OmitAcceptRangesHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                head_calls["count"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                rng = self.headers.get("Range") or ""
+                if rng.startswith("bytes="):
+                    s_str, e_str = rng.replace("bytes=", "").strip().split("-", 1)
+                    start = int(s_str) if s_str else 0
+                    end = min(int(e_str) if e_str else len(payload) - 1, len(payload) - 1)
+                    body = payload[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+        srv = _ThreadedHTTPServer(("127.0.0.1", 0), _OmitAcceptRangesHandler)
+        srv_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db = Database(Path(tmp) / "range_probe.db")
+                cfg = AppSettings(download_dir=tmp, chunks_per_download=4, auto_extract=False, notifications=False)
+                mgr = DownloadManager(db, cfg)
+                try:
+                    # Normal direct item discovers Range support via bytes=0-0 fallback and downloads in 4 chunks
+                    it_norm = DownloadItem(
+                        url=f"http://127.0.0.1:{srv_port}/normal.bin",
+                        filename="normal.bin",
+                        save_dir=tmp,
+                        supports_range=False,
+                        total_bytes=0,
+                    )
+                    mgr.enqueue_items([it_norm])
+                    deadline = time.monotonic() + 10.0
+                    snap_norm = None
+                    while time.monotonic() < deadline:
+                        s = next(d for d in mgr.get_snapshot()["downloads"] if d["id"] == it_norm.id)
+                        if s["status"] == "completed":
+                            snap_norm = s
+                            break
+                        self.assertNotEqual(s["status"], "failed", f"Normal download failed: {s['error']}")
+                        time.sleep(0.05)
+                    self.assertIsNotNone(snap_norm)
+                    self.assertEqual(len(snap_norm["chunks"]), 4)
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "normal.bin").read_bytes()).hexdigest(), expected_sha)
+
+                    # Captured single-use item (supports_range=False) STILL skips HEAD probe completely
+                    head_before = head_calls["count"]
+                    it_cap = DownloadItem(
+                        url=f"http://127.0.0.1:{srv_port}/single_use.bin",
+                        filename="single_use.bin",
+                        save_dir=tmp,
+                        quality_label="Captured",
+                        supports_range=False,
+                        total_bytes=0,
+                    )
+                    mgr.enqueue_items([it_cap])
+                    deadline = time.monotonic() + 10.0
+                    snap_cap = None
+                    while time.monotonic() < deadline:
+                        s = next(d for d in mgr.get_snapshot()["downloads"] if d["id"] == it_cap.id)
+                        if s["status"] == "completed":
+                            snap_cap = s
+                            break
+                        self.assertNotEqual(s["status"], "failed", f"Captured download failed: {s['error']}")
+                        time.sleep(0.05)
+                    self.assertIsNotNone(snap_cap)
+                    self.assertEqual(head_calls["count"], head_before)
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "single_use.bin").read_bytes()).hexdigest(), expected_sha)
+                finally:
+                    mgr.shutdown()
+                    db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

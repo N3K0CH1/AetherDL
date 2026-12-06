@@ -83,6 +83,9 @@ class Bridge:
             on_toast=lambda title, msg, kind="warning": self.emit_event(
                 "toast", {"type": kind, "title": title, "message": msg}
             ),
+            on_password_detected=lambda info: self.emit_event(
+                "archive_password_detected", info
+            ),
         )
 
     def _get_disk_usage(self) -> dict[str, int]:
@@ -579,6 +582,23 @@ class Bridge:
         if action == "download_clear_completed":
             self.downloader.clear_completed()
             return {"ok": True}
+
+        if action == "download_set_archive_password":
+            did = str(payload.get("id") or "")
+            pw = str(payload.get("password") or "")
+            save_to_list = bool(payload.get("save_to_list", True))
+            extract_now = bool(payload.get("extract_now", False))
+            res = self.downloader.set_archive_password(
+                did, pw, save_to_list=save_to_list, extract_now=extract_now
+            )
+            if res.get("settings_updated"):
+                with self._settings_lock:
+                    self.settings = self.downloader.settings
+                self.emit_event(
+                    "settings_updated",
+                    {**self.settings.to_dict(), **self._get_disk_usage()},
+                )
+            return {**res, "settings": self.settings.to_dict()}
 
         if action == "open_file":
             path = Path(str(payload.get("path") or ""))

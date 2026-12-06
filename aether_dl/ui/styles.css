@@ -2560,7 +2560,29 @@ html[data-theme="light"] .progress-track {
   animation: popIn 0.22s var(--ease-spring);
 }
 
+.toast-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
 .toast-title { font-size: 13px; font-weight: 700; color: var(--text-primary); }
+.toast-close {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 3px;
+  margin: -2px -4px 0 0;
+  border-radius: 6px;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+.toast-close:hover {
+  color: var(--text-primary);
+  background: var(--glass-pill-bg);
+}
 .toast-msg { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
 .toast.info { border-left: 3px solid var(--accent-cyan); }
 .toast.success { border-left: 3px solid var(--accent-emerald); }
@@ -2741,6 +2763,14 @@ html[data-theme="light"] .progress-track {
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(245, 158, 11, 0.42);
   font-family: var(--font-mono);
+}
+.chip.status-locked.clickable {
+  cursor: pointer;
+  transition: filter 0.15s ease, transform 0.15s ease;
+}
+.chip.status-locked.clickable:hover {
+  filter: brightness(1.15);
+  transform: translateY(-1px);
 }
 
 .pw-count-badge {

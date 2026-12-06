@@ -4316,7 +4316,7 @@ class AetherCoreTests(unittest.TestCase):
                     mgr.shutdown()
                     db.close()
 
-                # Verify password_protected persisted to SQLite
+                # Verify password_protected persisted to SQLite + test on_password_detected & manual set_archive_password
                 db2 = Database(Path(tmp) / "enc_dl.db")
                 try:
                     reloaded = db2.get_all_downloads()
@@ -4324,6 +4324,64 @@ class AetherCoreTests(unittest.TestCase):
                     self.assertTrue(reloaded[0].password_protected)
                 finally:
                     db2.close()
+
+                # Empty password list -> fires on_password_detected(has_passwords=False), then user enters password via Bridge
+                db3 = Database(Path(tmp) / "enc_prompt.db")
+                empty_cfg = AppSettings(
+                    download_dir=tmp,
+                    auto_extract=True,
+                    archive_passwords=[],
+                    notifications=False,
+                )
+                detected_events: list[dict[str, object]] = []
+                mgr3 = DownloadManager(
+                    db3,
+                    empty_cfg,
+                    on_password_detected=lambda info: detected_events.append(info),
+                )
+                try:
+                    item3 = DownloadItem(
+                        url=f"http://127.0.0.1:{srv_port}/prompted.zip",
+                        filename="prompted.zip",
+                        save_dir=tmp,
+                        category="archive",
+                        auto_extract=True,
+                    )
+                    mgr3.enqueue_items([item3])
+                    deadline = time.monotonic() + 10.0
+                    snap3 = None
+                    while time.monotonic() < deadline:
+                        s = mgr3.get_snapshot()["downloads"][0]
+                        if s["status"] == "completed":
+                            snap3 = s
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(snap3)
+                    self.assertTrue(snap3["password_protected"])
+                    self.assertIn("password-protected", snap3["error"].lower())
+                    self.assertEqual(len(detected_events), 1)
+                    self.assertFalse(detected_events[0]["has_passwords"])
+                    self.assertFalse(detected_events[0]["is_continuation"])
+
+                    # Now user submits password via set_archive_password(..., extract_now=True)
+                    res_pw = mgr3.set_archive_password(item3.id, "s3cr3t!", save_to_list=True, extract_now=True)
+                    self.assertTrue(res_pw["ok"])
+                    self.assertTrue(res_pw["settings_updated"])
+                    self.assertTrue(res_pw["extracting"])
+                    self.assertIn("s3cr3t!", mgr3.settings.archive_passwords)
+
+                    deadline = time.monotonic() + 10.0
+                    extracted3 = Path(tmp) / "prompted" / "secret.txt"
+                    while time.monotonic() < deadline:
+                        s = mgr3.get_snapshot()["downloads"][0]
+                        if s["status"] == "completed" and extracted3.exists():
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(extracted3.exists())
+                    self.assertEqual(extracted3.read_bytes(), secret_payload)
+                finally:
+                    mgr3.shutdown()
+                    db3.close()
         finally:
             srv.shutdown()
             srv.server_close()
@@ -4336,7 +4394,11 @@ class AetherCoreTests(unittest.TestCase):
         self.assertIn('id="archive-pw-list"', index_html)
         self.assertIn("archive_passwords", app_js)
         self.assertIn("status-locked", app_js)
+        self.assertIn("openArchivePasswordModal", app_js)
+        self.assertIn("archive_password_detected", app_js)
+        self.assertIn("persistent", app_js)
         self.assertIn(".chip.status-locked", styles_css)
+        self.assertIn(".toast-close", styles_css)
 
 
 if __name__ == "__main__":

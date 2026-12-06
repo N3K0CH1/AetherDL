@@ -78,6 +78,7 @@
     quotaFilter: "all",
     searchQuotas: "",
     collapsedPackages: new Set(),
+    dismissedPasswordPackages: new Set(),
     grabberRenderDeferred: false,
     clearDoneConfirmUntil: 0,
     clearDoneConfirmBtnId: null,
@@ -285,8 +286,15 @@
     const el = document.createElement("div");
     const onClick = opts && typeof opts.onClick === "function" ? opts.onClick : null;
     const hint = opts && opts.hint ? opts.hint : "";
-    el.className = `toast ${type}${onClick ? " clickable" : ""}`;
-    el.innerHTML = `<div class="toast-title">${esc(title)}</div>${message ? `<div class="toast-msg">${esc(message)}</div>` : ""}${hint ? `<div class="toast-hint">${esc(hint)}</div>` : ""}`;
+    const persistent = !!(opts && opts.persistent);
+    el.className = `toast ${type}${onClick ? " clickable" : ""}${persistent ? " persistent" : ""}`;
+    el.innerHTML = `
+      <div class="toast-head">
+        <div class="toast-title">${esc(title)}</div>
+        ${persistent ? `<button type="button" class="toast-close" title="Dismiss">×</button>` : ""}
+      </div>
+      ${message ? `<div class="toast-msg">${esc(message)}</div>` : ""}
+      ${hint ? `<div class="toast-hint">${esc(hint)}</div>` : ""}`;
     let dismissed = false;
     const dismiss = () => {
       if (dismissed) return;
@@ -296,14 +304,23 @@
       el.style.transition = "all 0.25s ease";
       setTimeout(() => el.remove(), 260);
     };
-    if (onClick) {
-      el.addEventListener("click", () => {
-        onClick();
+    const closeBtn = el.querySelector(".toast-close");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
         dismiss();
       });
     }
+    if (onClick) {
+      el.addEventListener("click", () => {
+        onClick();
+        if (!persistent) dismiss();
+      });
+    }
     stack.appendChild(el);
-    setTimeout(dismiss, onClick ? 4800 : 3600);
+    if (!persistent) {
+      setTimeout(dismiss, onClick ? 4800 : 3600);
+    }
   }
 
   // ---------------- Custom Liquid Glass Popover Select System ----------------
@@ -1242,7 +1259,7 @@
             <div class="dl-title-row">
               <span class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</span>
               <span data-role="live-chip-wrap">${d.is_live ? `<span class="chip status-live">● LIVE</span>` : ""}</span>
-              <span data-role="lock-chip-wrap">${d.password_protected ? `<span class="chip status-locked" title="Password-protected archive detected">🔒 Password</span>` : ""}</span>
+              <span data-role="lock-chip-wrap">${d.password_protected ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">🔒 Password</button>` : ""}</span>
               <span class="chip status-${esc(d.status)}" data-role="status-chip">${esc(statusLabel)}</span>
               <span data-role="quota-chip-wrap">${quotaChipHtml}</span>
             </div>
@@ -1301,7 +1318,7 @@
       if (lockWrap.dataset.prevLock !== nextLock) {
         lockWrap.dataset.prevLock = nextLock;
         lockWrap.innerHTML = d.password_protected
-          ? `<span class="chip status-locked" title="Password-protected archive detected">🔒 Password</span>`
+          ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">🔒 Password</button>`
           : "";
       }
     }
@@ -1950,7 +1967,10 @@
 
     const lockBlock = `<div class="insp-block${item.password_protected ? "" : " hidden"}" id="insp-lock-block">
            <div class="insp-label">Archive Encryption</div>
-           <div class="insp-value" style="color:var(--accent-amber)">🔒 Password-protected archive (uses Settings → Archive Passwords on extract)</div>
+           <div class="insp-value" style="color:var(--accent-amber)">🔒 Password-protected archive</div>
+           <div style="margin-top:6px">
+             <button class="glass-btn subtle" id="btn-insp-archive-pw" type="button">${item.status === "completed" ? "Extract with Password…" : "Set Archive Password…"}</button>
+           </div>
          </div>`;
 
     const torrentBlock = item.engine === "torrent"
@@ -2121,6 +2141,10 @@
           .catch((err) => showToast("Re-download Failed", err.message, "error"));
       };
     }
+    const inspLockBtn = $("#btn-insp-archive-pw");
+    if (inspLockBtn) {
+      inspLockBtn.onclick = () => openArchivePasswordModal(item.id);
+    }
     const delBtn = $("#btn-insp-delete-disk");
     if (delBtn) {
       delBtn.onclick = () => {
@@ -2153,6 +2177,118 @@
   function closeModal() {
     state.updaterModalOpen = false;
     $("#modal-backdrop").classList.add("hidden");
+  }
+
+  function openArchivePasswordModal(downloadId, fallbackMeta = null) {
+    const item = state.downloads.find((d) => d.id === downloadId);
+    const filename = (item && item.filename) || (fallbackMeta && fallbackMeta.filename) || "Archive";
+    const pkgName = (item && item.package_name) || (fallbackMeta && fallbackMeta.package_name) || "";
+    const status = (item && item.status) || "downloading";
+    const isCompleted = status === "completed";
+    const canPause = status === "downloading" || status === "queued";
+    const desc = isCompleted
+      ? `<strong>${esc(filename)}</strong> is password-protected. Enter the password to extract it now.`
+      : `<strong>${esc(filename)}</strong> is password-protected. It is downloading in the background — enter its password now so AetherDL auto-extracts it when done.`;
+
+    openModal(
+      "Password-Protected Archive",
+      `<div style="display:flex;flex-direction:column;gap:12px">
+         <div style="font-size:13px;color:var(--text-secondary);line-height:1.45">${desc}</div>
+         <div class="input-with-btn">
+           <input type="password" id="modal-archive-pw" class="glass-input" placeholder="Enter archive password…" autocomplete="off" />
+           <button class="glass-btn subtle" id="btn-modal-pw-toggle" type="button">Show</button>
+         </div>
+         <label class="switch-row" style="padding:8px 10px">
+           <div>
+             <div class="switch-title" style="font-size:12.5px">Save to Archive Passwords list</div>
+             <div class="switch-sub">Reuse automatically for future encrypted archives in Settings</div>
+           </div>
+           <input type="checkbox" id="modal-archive-pw-save" class="glass-switch" checked />
+         </label>
+         <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:4px">
+           <button class="glass-btn subtle" id="btn-modal-pw-skip" type="button">Skip</button>
+           ${canPause ? `<button class="glass-btn btn-danger-outline" id="btn-modal-pw-pause" type="button">Pause Download</button>` : ""}
+           <button class="glass-btn primary glow-cta" id="btn-modal-pw-submit" type="button">${isCompleted ? "Extract Now" : "Save & Auto-Extract"}</button>
+         </div>
+       </div>`
+    );
+
+    const pwInput = $("#modal-archive-pw");
+    const toggleBtn = $("#btn-modal-pw-toggle");
+    const saveChk = $("#modal-archive-pw-save");
+    const submitBtn = $("#btn-modal-pw-submit");
+    const skipBtn = $("#btn-modal-pw-skip");
+    const pauseBtn = $("#btn-modal-pw-pause");
+
+    if (pwInput) setTimeout(() => pwInput.focus(), 30);
+    if (toggleBtn && pwInput) {
+      toggleBtn.addEventListener("click", () => {
+        const hidden = pwInput.type === "password";
+        pwInput.type = hidden ? "text" : "password";
+        toggleBtn.textContent = hidden ? "Hide" : "Show";
+      });
+    }
+
+    const markDismissed = () => {
+      const key = (pkgName || filename || downloadId).toLowerCase();
+      if (key) state.dismissedPasswordPackages.add(key);
+    };
+
+    const doSubmit = () => {
+      const pw = (pwInput && pwInput.value ? pwInput.value : "").trim();
+      if (!pw) {
+        showToast("Password Required", "Enter a password or click Skip.", "warning");
+        if (pwInput) pwInput.focus();
+        return;
+      }
+      const saveToList = !!(saveChk && saveChk.checked);
+      closeModal();
+      callBackend("download_set_archive_password", {
+        id: downloadId,
+        password: pw,
+        save_to_list: saveToList,
+        extract_now: isCompleted,
+      })
+        .then((res) => {
+          if (res && res.settings) {
+            Object.assign(state.settings, res.settings);
+            applyVisualSettings();
+          }
+          showToast(
+            isCompleted ? "Extracting Archive" : "Archive Password Saved",
+            isCompleted
+              ? `Unpacking ${filename}…`
+              : `${filename} will auto-extract using this password once finished.`,
+            "success"
+          );
+        })
+        .catch((err) => showToast("Password Error", err.message, "error"));
+    };
+
+    if (submitBtn) submitBtn.addEventListener("click", doSubmit);
+    if (pwInput) {
+      pwInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          doSubmit();
+        }
+      });
+    }
+    if (skipBtn) {
+      skipBtn.addEventListener("click", () => {
+        markDismissed();
+        closeModal();
+      });
+    }
+    if (pauseBtn) {
+      pauseBtn.addEventListener("click", () => {
+        markDismissed();
+        closeModal();
+        callBackend("download_pause", { id: downloadId })
+          .then(() => showToast("Download Paused", `${filename} paused.`, "info"))
+          .catch((err) => showToast("Pause Failed", err.message, "error"));
+      });
+    }
   }
 
   function renderQuotasView() {
@@ -2590,17 +2726,38 @@
       applyWindowState(!!(payload && payload.maximized));
     } else if (name === "navigate_view" && payload && payload.view) {
       switchView(payload.view);
+    } else if (name === "archive_password_detected" && payload) {
+      const did = payload.id || "";
+      const fname = payload.filename || "Archive";
+      const pkgKey = String(payload.package_name || fname || did).toLowerCase();
+      const hasPwds = !!payload.has_passwords;
+      const isCont = !!payload.is_continuation;
+      if (!isCont) {
+        const msg = hasPwds
+          ? `${fname} is encrypted — will try your saved Archive Passwords on extract.`
+          : `${fname} is encrypted and no Archive Passwords are saved yet.`;
+        showToast("Password-Protected Archive", msg, "warning", {
+          persistent: true,
+          onClick: () => openArchivePasswordModal(did, payload),
+          hint: "Click to enter password →",
+        });
+        const modalHidden = $("#modal-backdrop") && $("#modal-backdrop").classList.contains("hidden");
+        if (!hasPwds && modalHidden && !state.dismissedPasswordPackages.has(pkgKey)) {
+          state.dismissedPasswordPackages.add(pkgKey);
+          openArchivePasswordModal(did, payload);
+        }
+      }
     } else if (name === "toast") {
       const title = payload.title || "Notice";
       const msg = payload.message || "";
       const lowTitle = title.toLowerCase();
-      let opts = null;
+      let opts = payload.persistent ? { persistent: true } : null;
       if (lowTitle.includes("clipboard") || lowTitle.includes("linkgrabber") || lowTitle.includes("staged")) {
-        opts = { onClick: () => switchView("grabber"), hint: "Click to open LinkGrabber →" };
+        opts = { ...(opts || {}), onClick: () => switchView("grabber"), hint: "Click to open LinkGrabber →" };
       } else if (lowTitle.includes("download") || lowTitle.includes("capture")) {
-        opts = { onClick: () => switchView("downloads"), hint: "Click to view Downloads →" };
+        opts = { ...(opts || {}), onClick: () => switchView("downloads"), hint: "Click to view Downloads →" };
       } else if (lowTitle.includes("quota")) {
-        opts = { onClick: () => switchView("quotas"), hint: "Click to inspect Host Quotas →" };
+        opts = { ...(opts || {}), onClick: () => switchView("quotas"), hint: "Click to inspect Host Quotas →" };
       }
       showToast(title, msg, payload.type || "info", opts);
     }
@@ -3100,6 +3257,9 @@
         else if (act === "retry") callBackend("download_retry", { id }).catch(onErr);
         else if (act === "verify-app" && item) {
           callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, error: item.error || "", hidden_first: true }).catch(onErr);
+        }
+        else if (act === "archive-password" && item) {
+          openArchivePasswordModal(item.id);
         }
         else if (act === "remove") {
           if (state.inspectedId === id) {

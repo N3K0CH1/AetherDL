@@ -81,7 +81,8 @@ class Database:
                     share_ratio REAL NOT NULL DEFAULT 0.0,
                     torrent_gid TEXT NOT NULL DEFAULT '',
                     etag TEXT NOT NULL DEFAULT '',
-                    last_modified TEXT NOT NULL DEFAULT ''
+                    last_modified TEXT NOT NULL DEFAULT '',
+                    password_protected INTEGER NOT NULL DEFAULT 0
                 );
                 """
             )
@@ -109,6 +110,7 @@ class Database:
                 ("torrent_gid", "TEXT NOT NULL DEFAULT ''"),
                 ("etag", "TEXT NOT NULL DEFAULT ''"),
                 ("last_modified", "TEXT NOT NULL DEFAULT ''"),
+                ("password_protected", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(
@@ -217,7 +219,7 @@ class Database:
                     bitrate_kbps, is_live, live_from_start, container, codec,
                     ydl_format_spec, extra_headers_json,
                     host_key, quota_reset_at, seeders, peers, upload_bps, share_ratio, torrent_gid,
-                    etag, last_modified
+                    etag, last_modified, password_protected
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
@@ -227,7 +229,7 @@ class Database:
                     ?, ?, ?, ?, ?,
                     ?, ?,
                     ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?
+                    ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     url = excluded.url,
@@ -267,7 +269,8 @@ class Database:
                     share_ratio = excluded.share_ratio,
                     torrent_gid = excluded.torrent_gid,
                     etag = excluded.etag,
-                    last_modified = excluded.last_modified;
+                    last_modified = excluded.last_modified,
+                    password_protected = excluded.password_protected;
                 """,
                 (
                     item.id,
@@ -310,6 +313,7 @@ class Database:
                     str(item.torrent_gid),
                     str(item.etag),
                     str(item.last_modified),
+                    1 if item.password_protected else 0,
                 ),
             )
             self._conn.commit()
@@ -338,6 +342,7 @@ class Database:
             data["auto_extract"] = bool(data.get("auto_extract", 1))
             data["is_live"] = bool(data.get("is_live", 0))
             data["live_from_start"] = bool(data.get("live_from_start", 0))
+            data["password_protected"] = bool(data.get("password_protected", 0))
             items.append(DownloadItem.from_dict(data))
         return items
 

@@ -70,7 +70,7 @@ def should_keep_browser_stream(
     *,
     premium_multi_chunk: bool = False,
 ) -> bool:
-    """Return True when a captured host uses single-use or strict-TLS URLs that must stay in the browser stream."""
+    """Return True when a captured host uses ultra-strict single-use tokens that could break if probed while streaming."""
     from .downloader import DEBRID_CDN_HINTS, SINGLE_CONNECTION_HOSTS, _host_matches_token
 
     if premium_multi_chunk:
@@ -78,8 +78,6 @@ def should_keep_browser_stream(
     low_final = (final_url or "").lower()
     if any(hint in low_final for hint in DEBRID_CDN_HINTS):
         return False
-    if is_debrid_only_host(orig_url) or is_debrid_only_host(final_url):
-        return True
     for u in (orig_url, final_url):
         host = (urlparse(u or "").hostname or "").lower()
         if host and any(_host_matches_token(host, tok) for tok in SINGLE_CONNECTION_HOSTS):
@@ -275,16 +273,31 @@ def is_preintercept_download_url(
         if _PREINTERCEPT_TRAILING_DL_RE.match(path_low):
             return True
 
-    # C. Binary file extension with download signal (CDN subdomain, 302 redirect, download path, or token query)
-    if path_low.endswith(_PREINTERCEPT_BIN_EXTS):
-        if (orig_host and host != orig_host) or is_redirect or "/download" in path_low or "/dl/" in path_low or "/get/" in path_low or has_token_query:
+    # C. Binary or split-archive file extension with download signal (CDN/IP storage, 302 redirect, download path, or token query)
+    is_split_ext = bool(re.search(r"\.(?:\d{3}|r\d{2})$", path_low))
+    if path_low.endswith(_PREINTERCEPT_BIN_EXTS) or is_split_ext:
+        if (
+            (orig_host and host != orig_host)
+            or is_redirect
+            or "/download" in path_low
+            or "/dl/" in path_low
+            or "/d/" in path_low
+            or "/get/" in path_low
+            or has_token_query
+        ):
             return True
+
+    # C2. Direct IP-based storage node (common on XFileSharing Pro mirrors such as DailyUploads/UsersDrive/Katfile)
+    if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", host) and (
+        "/d/" in path_low or "/dl/" in path_low or "/files/" in path_low or "/download" in path_low
+    ):
+        return True
 
     # D. 302 redirect directly into a download/CDN endpoint (including POST -> 302 to an external storage CDN)
     if is_redirect:
         if same_site and cur_host and host != cur_host and is_server_sub:
             return True
-        if "/download" in path_low or "/dl/" in path_low or "/cdn" in path_low or has_token_query:
+        if "/download" in path_low or "/dl/" in path_low or "/d/" in path_low or "/cdn" in path_low or has_token_query:
             return True
         if (redirect_from_method or "").upper() == "POST":
             prev_parsed = urlparse(redirect_from_url or "")
@@ -2063,16 +2076,15 @@ class ChromiumCaptureManager:
             "save_dir": save_dir,
             "mime": "",
         }
-        prem_mc = bool(getattr(self.bridge.settings, "premium_multi_chunk", False))
+        # Leave supports_range=False so Stream-First dynamic splitting starts with 1 virgin GET
+        # (zero HEAD probes) and automatically scales to multi-chunk if the server proves HTTP 206.
         dl_item = _make_capture_download_item(
             cap_state,
             engine="http",
             resolved_url=final_url,
             filename=fname,
             size_bytes=0,
-            supports_range=not should_keep_browser_stream(
-                orig_url, final_url, premium_multi_chunk=prem_mc
-            ),
+            supports_range=False,
             extra_headers=extra_headers,
             quality_label="Captured",
             auto_extract=self.bridge.settings.auto_extract,

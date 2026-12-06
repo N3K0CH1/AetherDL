@@ -2,6 +2,15 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.3.5] — 2026-12-06
+
+### Stream-First Dynamic Multi-Chunk Engine & Work-Stealing
+- **Stream-First Dynamic Mid-Stream Splitting (`_run_stream_first_dynamic_http`):** Eliminated the 26-host static `SINGLE_CONNECTION_HOSTS` chunk blacklist and pre-flight `HEAD`/`Range` probes on unverified/captured downloads. Connection 0 immediately starts with a single virgin `GET` from byte `0` (so single-use tokens can never be burned), then probes Connection 1 on the tail range mid-stream. If `206 Partial Content` is proven, AetherDL dynamically partitions the remaining bytes into parallel chunks — automatically unlocking multi-chunk on hosters such as `dailyuploads.net`, `usersdrive.com`, `katfile`, `1fichier`, and any unknown hoster with zero extra settings. If the server rejects `Range` or parallel connections (`503`/`429`/`403`/`200`/HTML), Connection 1 exits silently while Connection 0 finishes the file uninterrupted and caches a 15-minute host cap of `1`.
+- **Per-Worker Work-Stealing with Keep-Alive Connection Reuse:** Both `_run_multi_chunk_http` and `_run_stream_first_dynamic_http` now reuse persistent HTTP Keep-Alive clients per worker and dynamically steal unclaimed chunks when a host enforces a lower concurrency cap (e.g., `limit_conn 2` when `8` chunks were requested), settling cleanly at the server's exact maximum concurrency with zero restarts and learning the exact cap (15-min TTL).
+- **Improved Browser Capture Handoff & Pre-Intercept Coverage:** Removed blanket `DEBRID_ONLY_DOMAINS` blocking from `should_keep_browser_stream()` (retaining only the minimal non-preintercepted browser-stream guard for Rapidgator & Nitroflare unless `premium_multi_chunk` is enabled), routed all pre-intercepted virgin URLs through Stream-First dynamic splitting, skipped redundant `resolve_file_host()` re-resolution on already-captured CDN URLs, and added pre-intercept recognition for IP-based XFS storage nodes (`http(s)://<ip>/d/...`) and split archives (`.001`, `.r00`).
+
+---
+
 ## [1.3.4] — 2026-12-06
 
 ### Multi-Chunk Engine & Filehoster Reliability

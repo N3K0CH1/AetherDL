@@ -23,7 +23,7 @@
   <img src="docs/screenshots/hero-dark.png" alt="AetherDL Downloads and Transfer Inspector" width="100%" />
 </picture>
 
-<sub>Adapts automatically to your GitHub theme — shown in <strong>Dark Obsidian</strong> or <strong>Light Pearl</strong>. Built natively on GTK4 + WebKitGTK 6.0 by <strong>N3K0CH1</strong> (v1.3.4).</sub>
+<sub>Adapts automatically to your GitHub theme — shown in <strong>Dark Obsidian</strong> or <strong>Light Pearl</strong>. Built natively on GTK4 + WebKitGTK 6.0 by <strong>N3K0CH1</strong> (v1.3.5).</sub>
 
 </div>
 
@@ -81,9 +81,9 @@ Grab the latest release from the [GitHub Releases](https://github.com/N3K0CH1/Ae
 ### Option A — Single-File Linux Installer (Recommended)
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.4/AetherDL-1.3.4-linux-installer.run
-chmod +x AetherDL-1.3.4-linux-installer.run
-./AetherDL-1.3.4-linux-installer.run
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.5/AetherDL-1.3.5-linux-installer.run
+chmod +x AetherDL-1.3.5-linux-installer.run
+./AetherDL-1.3.5-linux-installer.run
 ```
 
 - Installs cleanly into `~/.local/share/aether-dl/app` with an isolated Python `.venv` and atomic upgrade staging.
@@ -94,9 +94,9 @@ chmod +x AetherDL-1.3.4-linux-installer.run
 ### Option B — Portable Archive
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.4/AetherDL-1.3.4-linux.tar.gz
-tar -xzf AetherDL-1.3.4-linux.tar.gz
-cd AetherDL-1.3.4-linux
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.5/AetherDL-1.3.5-linux.tar.gz
+tar -xzf AetherDL-1.3.5-linux.tar.gz
+cd AetherDL-1.3.5-linux
 ./install.sh
 ```
 
@@ -104,8 +104,8 @@ cd AetherDL-1.3.4-linux
 <summary><strong>Verify Release Checksum (SHA-256)</strong></summary>
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.4/AetherDL-1.3.4-SHA256SUMS.txt
-sha256sum -c --ignore-missing AetherDL-1.3.4-SHA256SUMS.txt
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.5/AetherDL-1.3.5-SHA256SUMS.txt
+sha256sum -c --ignore-missing AetherDL-1.3.5-SHA256SUMS.txt
 ```
 
 </details>

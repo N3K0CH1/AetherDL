@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.3.4", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.3.5", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,

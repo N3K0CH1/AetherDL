@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.3.4")
+        self.assertEqual(APP_VERSION, "1.3.5")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.3.4")
+                self.assertEqual(init_data["app"]["version"], "1.3.5")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1738,8 +1738,8 @@ class AetherCoreTests(unittest.TestCase):
         from aether_dl.downloader import SINGLE_CONNECTION_HOSTS
 
         self.assertEqual(AppSettings().chunks_per_download, 3)
-        self.assertIn("dailyuploads", SINGLE_CONNECTION_HOSTS)
-        self.assertIn("usersdrive", SINGLE_CONNECTION_HOSTS)
+        self.assertIn("rapidgator", SINGLE_CONNECTION_HOSTS)
+        self.assertIn("nitroflare", SINGLE_CONNECTION_HOSTS)
 
         payload = os.urandom(1_500_000)
 
@@ -1788,9 +1788,11 @@ class AetherCoreTests(unittest.TestCase):
                     cfg = AppSettings(download_dir=tmp, chunks_per_download=3, notifications=False, auto_extract=False)
                     dm = DownloadManager(db, cfg)
                     try:
-                        # Host cap forces 1 chunk on single-connection free hosts, keeps 6 on Debrid CDN
+                        # No static blacklist caps dailyuploads/usersdrive; runtime caps & Debrid CDN hints work dynamically
+                        self.assertEqual(dm._effective_chunks_for_item("https://dailyuploads.net/abc", "https://s1.dailyuploads.net/file.rar", "dailyuploads", 6), 6)
+                        self.assertEqual(dm._effective_chunks_for_item("https://usersdrive.com/xyz", "https://usersdrive.com/d/file.rar", "usersdrive", 6), 6)
+                        dm._record_runtime_host_cap(("dailyuploads",), 1)
                         self.assertEqual(dm._effective_chunks_for_item("https://dailyuploads.net/abc", "https://s1.dailyuploads.net/file.rar", "dailyuploads", 6), 1)
-                        self.assertEqual(dm._effective_chunks_for_item("https://usersdrive.com/xyz", "https://usersdrive.com/d/file.rar", "usersdrive", 6), 1)
                         self.assertEqual(dm._effective_chunks_for_item("https://dailyuploads.net/abc", "https://1-2.download.real-debrid.com/d/file.rar", "dailyuploads", 6), 6)
 
                         # Unknown host returning HTTP 503 on chunk >0 dynamically downshifts to 1 stream & completes
@@ -3610,7 +3612,19 @@ class AetherCoreTests(unittest.TestCase):
                     ),
                     8,
                 )
-                # Direct Rapidgator without Debrid: capped to 1 when premium_multi_chunk=False, unlocked when True + supports_range
+                # Dynamic probing allows attempting full chunks on Rapidgator unless runtime-capped; Debrid always gets full chunks
+                self.assertEqual(
+                    dm._effective_chunks_for_item(
+                        "https://rapidgator.net/file/123",
+                        "https://pr1.rapidgator.net/dl/file.zip",
+                        "rapidgator",
+                        8,
+                        quality_label="Direct",
+                        supports_range=True,
+                    ),
+                    8,
+                )
+                dm._record_runtime_host_cap(("rapidgator",), 1)
                 self.assertEqual(
                     dm._effective_chunks_for_item(
                         "https://rapidgator.net/file/123",
@@ -3626,10 +3640,10 @@ class AetherCoreTests(unittest.TestCase):
                 self.assertEqual(
                     dm._effective_chunks_for_item(
                         "https://rapidgator.net/file/123",
-                        "https://pr1.rapidgator.net/dl/file.zip",
+                        "https://1-2.download.real-debrid.com/dl/file.zip",
                         "rapidgator",
                         8,
-                        quality_label="Direct",
+                        quality_label="Debrid Direct",
                         supports_range=True,
                     ),
                     8,
@@ -4553,7 +4567,6 @@ class AetherCoreTests(unittest.TestCase):
         from aether_dl.bridge import Bridge
         from aether_dl.downloader import (
             DEBRID_CDN_HINTS,
-            SOFT_CHUNK_CAP_HOSTS,
             _host_matches_token,
         )
         from aether_dl.models import GrabbedItem
@@ -4583,8 +4596,7 @@ class AetherCoreTests(unittest.TestCase):
         )
         self.assertFalse(should_keep_browser_stream("https://workupload.com/file/abc", "https://fs1.workupload.com/dl/abc"))
         self.assertFalse(should_keep_browser_stream("https://vikingfile.com/f/abc", "https://cdn.vikingfile.com/abc"))
-        self.assertEqual(SOFT_CHUNK_CAP_HOSTS["workupload"], 4)
-        self.assertEqual(SOFT_CHUNK_CAP_HOSTS["send.cm"], 2)
+        self.assertFalse(should_keep_browser_stream("https://dailyuploads.net/xzmnm3c5gkxr", "https://s1.dailyuploads.net/d/abc/file.rar"))
 
         payload = os.urandom(1_600_000)
         expected_sha = hashlib.sha256(payload).hexdigest()
@@ -4696,9 +4708,9 @@ class AetherCoreTests(unittest.TestCase):
                 cfg = AppSettings(download_dir=tmp, chunks_per_download=8, auto_extract=False, notifications=False)
                 dm = DownloadManager(db, cfg)
                 try:
-                    # 4. Effective chunks: soft caps, Debrid hints, domain boundaries
-                    self.assertEqual(dm._effective_chunks_for_item("https://workupload.com/file/abc", "https://fs1.workupload.com/abc", "workupload", 8), 4)
-                    self.assertEqual(dm._effective_chunks_for_item("https://send.cm/abc123", "https://fs1.send.cm/file.zip", "sendcm", 8), 2)
+                    # 4. Effective chunks: dynamic (no static blacklist), Debrid hints, domain boundaries
+                    self.assertEqual(dm._effective_chunks_for_item("https://workupload.com/file/abc", "https://fs1.workupload.com/abc", "workupload", 8), 8)
+                    self.assertEqual(dm._effective_chunks_for_item("https://dailyuploads.net/xzmnm3c5gkxr", "https://s1.dailyuploads.net/d/file.zip", "dailyuploads", 8), 8)
                     self.assertEqual(dm._effective_chunks_for_item("https://org.today/file.zip", "https://org.today/file.zip", "", 8), 8)
                     self.assertEqual(dm._effective_chunks_for_item("https://rapidgator.net/file/1", "https://dl2.debrid.link/d/1", "rapidgator", 8), 8)
                     self.assertEqual(dm._effective_chunks_for_item("https://rapidgator.net/file/1", "https://cdn.tb-cdn.net/d/1", "rapidgator", 8), 8)
@@ -4871,6 +4883,427 @@ class AetherCoreTests(unittest.TestCase):
                         dm._download_ytdlp(it_live.id, threading.Event(), threading.Event())
                     self.assertEqual(captured_ydl_opts[0].get("concurrent_fragment_downloads"), 4)
                     self.assertNotIn("concurrent_fragment_downloads", captured_ydl_opts[1])
+                finally:
+                    dm.shutdown()
+                    db.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_v135_stream_first_dynamic_splitting_and_work_stealing(self) -> None:
+        """Verify v1.3.5 Stream-First Dynamic Splitting & Work-Stealing:
+        1. DailyUploads-style Captured URL (no Accept-Ranges, HEAD=404) dynamically splits to 4 chunks with 0 HEADs.
+        2. Strict 1-conn host rejecting Connection 1 with 503 completes uninterrupted on Connection 0 & caches cap=1.
+        3. Non-Range host returning 200 OK to Connection 1 completes cleanly on Connection 0 without corruption.
+        4. Host enforcing live limit_conn=2 with 8 requested chunks settles via work-stealing (no restart, cap=2).
+        5. Hostile server dropping Connection 0 when Connection 1 probes seamlessly recovers via single-stream fallback.
+        6. Pre-intercept matches IP-based XFS storage nodes & split archives; Pause/Resume works after dynamic split."""
+        import hashlib
+        import http.server
+        import socketserver
+        from aether_dl.web_capture import is_preintercept_download_url, should_keep_browser_stream
+
+        # Pre-intercept coverage for DailyUploads / XFS IP storage nodes & split archives
+        self.assertTrue(
+            is_preintercept_download_url(
+                "https://185.107.56.12:183/d/abc123tok/MyArchive.rar",
+                "https://dailyuploads.net/xzmnm3c5gkxr",
+            )
+        )
+        self.assertTrue(
+            is_preintercept_download_url(
+                "https://s12.dailyuploads.net/d/abc123tok/Game.7z.001",
+                "https://dailyuploads.net/xzmnm3c5gkxr",
+            )
+        )
+        self.assertFalse(
+            should_keep_browser_stream(
+                "https://dailyuploads.net/xzmnm3c5gkxr",
+                "https://s12.dailyuploads.net/d/abc123tok/Game.7z.001",
+            )
+        )
+        self.assertTrue(
+            should_keep_browser_stream(
+                "https://rapidgator.net/file/123",
+                "https://pr1.rapidgator.net/dl/123",
+            )
+        )
+
+        payload = os.urandom(1_600_000)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        stats = {
+            "heads": 0,
+            "strict_conn0_gets": 0,
+            "limit2_active": 0,
+            "limit2_max_seen": 0,
+            "limit2_503s": 0,
+            "hostile_dropped": False,
+        }
+        slock = threading.Lock()
+
+        class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        class _V135Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                with slock:
+                    stats["heads"] += 1
+                self.send_response(404)
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                rng = self.headers.get("Range") or ""
+
+                # 1. DailyUploads-like host: omits Accept-Ranges on 200, supports 206 on Range
+                if self.path == "/dailyuploads":
+                    if rng.startswith("bytes="):
+                        s_str, e_str = rng.replace("bytes=", "").strip().split("-", 1)
+                        start = int(s_str) if s_str else 0
+                        end = min(int(e_str) if e_str else len(payload) - 1, len(payload) - 1)
+                        body = payload[start : end + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", 'attachment; filename="DailyRelease.rar"')
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    for off in range(0, len(payload), 65536):
+                        try:
+                            self.wfile.write(payload[off : off + 65536])
+                        except OSError:
+                            return
+                    return
+
+                # 2. Strict 1-connection host: Conn 0 works, any Range probe gets 503
+                if self.path == "/strict-1conn":
+                    if rng.startswith("bytes="):
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    with slock:
+                        stats["strict_conn0_gets"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+
+                # 3. Server ignoring Range completely (returns 200 OK even with Range header)
+                if self.path == "/ignore-range":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    for off in range(0, len(payload), 65536):
+                        try:
+                            self.wfile.write(payload[off : off + 65536])
+                        except OSError:
+                            return
+                    return
+
+                # 4. Live limit_conn=2 server (allows max 2 concurrent connections, 503 on 3rd+)
+                if self.path == "/limit2":
+                    with slock:
+                        if stats["limit2_active"] >= 2:
+                            stats["limit2_503s"] += 1
+                            rejected = True
+                        else:
+                            stats["limit2_active"] += 1
+                            stats["limit2_max_seen"] = max(stats["limit2_max_seen"], stats["limit2_active"])
+                            rejected = False
+                    if rejected:
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    try:
+                        if rng.startswith("bytes="):
+                            s_str, e_str = rng.replace("bytes=", "").strip().split("-", 1)
+                            start = int(s_str) if s_str else 0
+                            end = min(int(e_str) if e_str else len(payload) - 1, len(payload) - 1)
+                            body = payload[start : end + 1]
+                            self.send_response(206)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            for off in range(0, len(body), 65536):
+                                try:
+                                    self.wfile.write(body[off : off + 65536])
+                                    time.sleep(0.008)
+                                except OSError:
+                                    break
+                        else:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.send_header("Content-Length", str(len(payload)))
+                            self.end_headers()
+                            for off in range(0, len(payload), 65536):
+                                try:
+                                    self.wfile.write(payload[off : off + 65536])
+                                    time.sleep(0.008)
+                                except OSError:
+                                    break
+                    finally:
+                        with slock:
+                            stats["limit2_active"] -= 1
+                    return
+
+                # 5. Hostile server: drops Conn 0 mid-stream on first attempt when Conn 1 probes 503
+                if self.path == "/hostile-drop":
+                    if rng.startswith("bytes="):
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    with slock:
+                        drop_now = not stats["hostile_dropped"]
+                        if drop_now:
+                            stats["hostile_dropped"] = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    if drop_now:
+                        self.wfile.write(payload[:131072])
+                        self.wfile.flush()
+                        return  # Abruptly truncate stream!
+                    self.wfile.write(payload)
+                    return
+
+                # 6. Slow multi-chunk stream for mid-transfer pause/resume test
+                if self.path == "/slow-split":
+                    if rng.startswith("bytes="):
+                        s_str, e_str = rng.replace("bytes=", "").strip().split("-", 1)
+                        start = int(s_str) if s_str else 0
+                        end = min(int(e_str) if e_str else len(payload) - 1, len(payload) - 1)
+                        body = payload[start : end + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        for off in range(0, len(body), 65536):
+                            try:
+                                self.wfile.write(body[off : off + 65536])
+                                time.sleep(0.015)
+                            except OSError:
+                                return
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    for off in range(0, len(payload), 65536):
+                        try:
+                            self.wfile.write(payload[off : off + 65536])
+                            time.sleep(0.015)
+                        except OSError:
+                            return
+                    return
+
+                self.send_response(404)
+                self.end_headers()
+
+        srv = _ThreadedHTTPServer(("127.0.0.1", 0), _V135Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db = Database(Path(tmp) / "v135.db")
+                cfg = AppSettings(download_dir=tmp, chunks_per_download=4, auto_extract=False, notifications=False)
+                dm = DownloadManager(db, cfg)
+                try:
+                    def _wait_done(item_id: str, timeout: float = 15.0) -> dict:
+                        dl = time.monotonic() + timeout
+                        while time.monotonic() < dl:
+                            row = next(d for d in dm.get_snapshot()["downloads"] if d["id"] == item_id)
+                            if row["status"] == "completed":
+                                return row
+                            self.assertNotEqual(row["status"], "failed", f"Item failed: {row['error']}")
+                            time.sleep(0.04)
+                        self.fail(f"Timed out waiting for {item_id}")
+
+                    # Case 1: DailyUploads Captured item dynamically splits to 4 chunks with 0 HEAD requests & Content-Disposition rename
+                    it_du = DownloadItem(
+                        url="https://dailyuploads.net/xzmnm3c5gkxr",
+                        resolved_url=f"http://127.0.0.1:{port}/dailyuploads",
+                        filename="capture_download",
+                        save_dir=tmp,
+                        quality_label="Captured",
+                        supports_range=False,
+                        total_bytes=0,
+                        auto_extract=False,
+                    )
+                    dm.enqueue_items([it_du])
+                    snap_du = _wait_done(it_du.id)
+                    self.assertEqual(stats["heads"], 0)
+                    self.assertEqual(snap_du["filename"], "DailyRelease.rar")
+                    self.assertEqual(len(snap_du["chunks"]), 4)
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "DailyRelease.rar").read_bytes()).hexdigest(), expected_sha)
+
+                    # Case 2: Strict 1-connection host completes uninterrupted on Conn 0 & caches cap=1
+                    it_s1 = DownloadItem(
+                        url=f"http://127.0.0.1:{port}/strict-1conn",
+                        filename="strict1.bin",
+                        save_dir=tmp,
+                        supports_range=False,
+                        total_bytes=0,
+                        auto_extract=False,
+                    )
+                    dm.enqueue_items([it_s1])
+                    snap_s1 = _wait_done(it_s1.id)
+                    self.assertEqual(stats["strict_conn0_gets"], 1)
+                    self.assertEqual(snap_s1["chunks"], [])
+                    self.assertEqual(dm._get_runtime_host_cap(("127.0.0.1",)), 1)
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "strict1.bin").read_bytes()).hexdigest(), expected_sha)
+
+                    # Clear cap for Case 3
+                    with dm._lock:
+                        dm._host_chunk_caps.clear()
+                        dm._single_conn_hosts.clear()
+
+                    # Case 3: Server ignoring Range completes cleanly on Conn 0 without corruption
+                    it_ign = DownloadItem(
+                        url=f"http://127.0.0.1:{port}/ignore-range",
+                        filename="ignore_range.bin",
+                        save_dir=tmp,
+                        supports_range=False,
+                        total_bytes=0,
+                        auto_extract=False,
+                    )
+                    dm.enqueue_items([it_ign])
+                    snap_ign = _wait_done(it_ign.id)
+                    self.assertEqual(snap_ign["chunks"], [])
+                    self.assertEqual(dm._get_runtime_host_cap(("127.0.0.1",)), 1)
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "ignore_range.bin").read_bytes()).hexdigest(), expected_sha)
+
+                    # Clear cap & test Case 4: live limit_conn=2 with 8 requested chunks (work-stealing!)
+                    with dm._lock:
+                        dm._host_chunk_caps.clear()
+                        dm._single_conn_hosts.clear()
+                    dm.update_settings(
+                        AppSettings(download_dir=tmp, chunks_per_download=8, auto_extract=False, notifications=False)
+                    )
+                    it_lim2 = DownloadItem(
+                        url=f"http://127.0.0.1:{port}/limit2",
+                        filename="limit2_mc.bin",
+                        save_dir=tmp,
+                        supports_range=True,
+                        total_bytes=len(payload),
+                        auto_extract=False,
+                    )
+                    dm.enqueue_items([it_lim2])
+                    snap_lim2 = _wait_done(it_lim2.id)
+                    self.assertGreater(stats["limit2_503s"], 0)
+                    self.assertEqual(stats["limit2_max_seen"], 2)
+                    self.assertEqual(len(snap_lim2["chunks"]), 8)
+                    self.assertEqual(dm._get_runtime_host_cap(("127.0.0.1",)), 2)
+                    self.assertNotIn("127.0.0.1", dm._single_conn_hosts)
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "limit2_mc.bin").read_bytes()).hexdigest(), expected_sha)
+
+                    # Clear cap & test Case 5: Hostile drop on Conn 0 seamlessly recovers on single-stream
+                    with dm._lock:
+                        dm._host_chunk_caps.clear()
+                        dm._single_conn_hosts.clear()
+                    it_hos = DownloadItem(
+                        url=f"http://127.0.0.1:{port}/hostile-drop",
+                        filename="hostile.bin",
+                        save_dir=tmp,
+                        supports_range=False,
+                        total_bytes=0,
+                        auto_extract=False,
+                    )
+                    dm.enqueue_items([it_hos])
+                    _wait_done(it_hos.id)
+                    self.assertTrue(stats["hostile_dropped"])
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "hostile.bin").read_bytes()).hexdigest(), expected_sha)
+
+                    # Clear cap & test Case 6: Pause/Resume mid-transfer after Stream-First dynamic split
+                    with dm._lock:
+                        dm._host_chunk_caps.clear()
+                        dm._single_conn_hosts.clear()
+                    dm.update_settings(
+                        AppSettings(
+                            download_dir=tmp,
+                            chunks_per_download=4,
+                            speed_limit_kbps=1200,
+                            auto_extract=False,
+                            notifications=False,
+                        )
+                    )
+                    it_pr = DownloadItem(
+                        url=f"http://127.0.0.1:{port}/slow-split",
+                        filename="slow_split.bin",
+                        save_dir=tmp,
+                        supports_range=False,
+                        total_bytes=0,
+                        auto_extract=False,
+                    )
+                    dm.enqueue_items([it_pr])
+                    dl_wait = time.monotonic() + 5.0
+                    while time.monotonic() < dl_wait:
+                        row_pr = next(d for d in dm.get_snapshot()["downloads"] if d["id"] == it_pr.id)
+                        if len(row_pr.get("chunks") or []) >= 2 and row_pr["downloaded_bytes"] > 100_000:
+                            break
+                        time.sleep(0.02)
+                    dm.pause(it_pr.id)
+                    time.sleep(0.3)
+                    paused_row = next(d for d in dm.get_snapshot()["downloads"] if d["id"] == it_pr.id)
+                    self.assertEqual(paused_row["status"], "paused")
+                    self.assertGreaterEqual(len(paused_row["chunks"]), 2)
+                    dm.update_settings(
+                        AppSettings(
+                            download_dir=tmp,
+                            chunks_per_download=4,
+                            speed_limit_kbps=0,
+                            auto_extract=False,
+                            notifications=False,
+                        )
+                    )
+                    dm.resume(it_pr.id)
+                    snap_pr = _wait_done(it_pr.id)
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "slow_split.bin").read_bytes()).hexdigest(), expected_sha)
+                    self.assertGreaterEqual(len(snap_pr["chunks"]), 2)
+
+                    # Clear cap & test Case 7: Stream-First dynamic split + live limit_conn=2 work-stealing end-to-end
+                    with dm._lock:
+                        dm._host_chunk_caps.clear()
+                        dm._single_conn_hosts.clear()
+                    with slock:
+                        stats["limit2_503s"] = 0
+                        stats["limit2_max_seen"] = 0
+                    dm.update_settings(
+                        AppSettings(download_dir=tmp, chunks_per_download=6, auto_extract=False, notifications=False)
+                    )
+                    it_sf_lim2 = DownloadItem(
+                        url="https://usersdrive.com/demo123456.html",
+                        resolved_url=f"http://127.0.0.1:{port}/limit2",
+                        filename="sf_limit2.bin",
+                        save_dir=tmp,
+                        quality_label="Captured",
+                        supports_range=False,
+                        total_bytes=0,
+                        auto_extract=False,
+                    )
+                    dm.enqueue_items([it_sf_lim2])
+                    snap_sf_lim2 = _wait_done(it_sf_lim2.id)
+                    self.assertGreater(stats["limit2_503s"], 0)
+                    self.assertEqual(stats["limit2_max_seen"], 2)
+                    self.assertGreaterEqual(len(snap_sf_lim2["chunks"]), 2)
+                    self.assertEqual(dm._get_runtime_host_cap(("127.0.0.1",)), 2)
+                    self.assertEqual(hashlib.sha256((Path(tmp) / "sf_limit2.bin").read_bytes()).hexdigest(), expected_sha)
                 finally:
                     dm.shutdown()
                     db.close()

@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to **AetherDL** are documented in this file.
+
+## [1.3.2] — 2026-12-06
+
+### Core Engine, Packaging & Persistence
+- **CLI Launcher & Installer:** `run.sh` resolves symlinks via `readlink -f`, preserves the caller's working directory for relative `.torrent`/`.txt` paths, and falls back gracefully to system `python3`. `scripts/build-release.sh` reads `APP_VERSION` dynamically from `aether_dl/__init__.py`, cleans temporary extraction directories on exit, stages `.venv` upgrades atomically, and registers `magnet:` / `.torrent` MIME handlers in the desktop entry.
+- **HTTP, Multi-Chunk & Disk Safety:** Added O(1) EWMA `SpeedMeter`, pre-flight disk-space checks before downloads and archive extractions, `ETag`/`Last-Modified` (`If-Range`) validation, verified `Content-Range` offsets, expired CDN URL refresh on `403`/`410`, contiguous prefix preservation on multi-chunk downshift with automatic fallback when strict hosts reject mid-file `Range` resumes, split-archive detection (`.part1.rar`, `.7z.001`, `.zip.001`, `.r00`), and non-fatal extraction warnings.
+- **yt-dlp, MEGA & SQLite:** Fixed `yt-dlp` multi-stream progress accumulation, version-dot-safe unique output stems, postprocessor cancellation, and temp file cleanup; added MEGA `-17` quota detection, true root folder lookup, verified `206` offsets, and interruptible retries; added SQLite `busy_timeout=5000`, `idx_quota_ts` index, `_closed` guards, and interrupted `'extracting'` recovery.
+
+### BitTorrent, Link Analyzer, Debrid & Web Capture
+- **BitTorrent Multi-Backend Engine:** Added Linux `PR_SET_PDEATHSIG` + `atexit` cleanup, private-magnet tracker/cache protection, `delete_files` support across all 5 backends, `aria2c` `--seed-ratio=0.0`, `libtorrent`/`Transmission` checking/metadata guards, and `rTorrent` metadata handoff grace window.
+- **Link Analysis, Resolvers & Debrid:** Fixed `ftp://` dispatch (`_analyze_ftp`), scoped query-redirect unwrapping away from normal host URLs, prevented `[01-05]` expansion inside `magnet:`/`data:`, fixed audio-only `yt-dlp` selection, switched 8 HTML host resolvers to bounded streaming inspection, anchored Nextcloud `/s/<id>` detection, improved AllDebrid/Premiumize/TorBox/429 handling, and excluded Debrid from free-host quotas.
+- **Browser Capture:** Eliminated the Chromium CDP startup race (`--app=about:blank` → arm hooks → `Page.navigate`), cleaned stale `SingletonLock` and `.crdownload` leftovers, tightened pre-intercept subdomain rules (`box.com -> app.box.com` / `pcloud.com -> my.pcloud.com`), allowed CDN download popups, and synchronized WebKitGTK capture progress.
+
+### UI/UX & Visual Design
+- Added `Queued #1/#2` rank badges, hover-revealed Move-to-Top (`↑`) buttons, compact sort selectors in Downloads & Completed, full Pause/Resume/Retry/Stop Seeding controls in the Transfer Inspector, and narrow-viewport Inspector backdrop dismissal.
+- Added LinkGrabber selected size + low-disk warning CTA, indeterminate partial package checkboxes, per-package Remove (`×`), staged-link filter, `Clear Errors`, and 2-step multi-item Clear confirmation.
+- Added Adaptive Omnibar (`Paste & Grab` when empty; `×` clear + multi-line count badge while typing), dismissible active category filter chips, `/` quick-search shortcut, modal `Tab` focus trap, diff-guarded Completed/Quotas patching, Light Pearl elevation shadows, full Compact Density scaling, and `prefers-reduced-motion` support.
+
+---
+
+## [1.3.1] — 2026-12-06
+- Fixed low-rate `TokenBucket` throttling, safe `AppSettings` coercion, zip-slip archive protection, DB seeding recovery, torrent bencode/magnet/qB/rTorrent edge cases, capture host aliases & RFC 6265 cookie path boundaries, and balanced URL parenthesis extraction.
+- Added compact density option, sidebar scrolling, hairline border tokens, and responsive floating Transfer Inspector below `1180px`.
+
+## [1.3.0] — 2026-12-05
+- Added grouped Settings tabs (`General`, `Browser & Cookies`, `Debrid`, `BitTorrent`, `Appearance`), `Paused` filter pill, `Retry Failed` action, telemetry Debrid/Quota indicators, MKV `merge_output_format`, `force_start` seeding guard, and instant `paste_and_grab`.
+
+## [1.2.10] — 2026-12-05
+- Added **Debrid-Link** and **Premiumize** alongside AllDebrid, Real-Debrid, and TorBox; added TorBox polling, LinkGrabber `Fastest First` mirror priority sorting, and multi-chunk premium hoster toggle.
+
+## [1.2.9] — 2026-12-05
+- Moved clipboard monitoring and browser capture handoffs fully off the GTK main thread for zero UI stalls.
+
+## [1.2.5] – [1.2.8] — 2026-12-05
+- Introduced real system Chromium/Chrome/Brave CDP capture mode with zero-waste pre-intercept handoff (`Fetch.requestPaused`) and single-use browser stream support.
+
+## [1.2.0] – [1.2.4] — 2026-12-05
+- Introduced the 5-backend BitTorrent architecture (`libtorrent-rasterbar`, `qbittorrent-nox`, `transmission-daemon`, `rtorrent`, `aria2c`) with parallel multi-tier tracker announcing, adaptive chunk downshifting, and bidirectional YouTube Container × Resolution × Codec selection.
+
+## [1.1.3] – [1.1.7] — 2026-12-05
+- Added built-in WebKitGTK 6.0 Verify & Capture browser with ad/popup blocking, hidden-first probe mode, native MEGA AES-128-CTR decryption, and the dedicated Host Quotas tab.

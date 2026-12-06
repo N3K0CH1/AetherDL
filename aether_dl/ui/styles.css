@@ -1477,6 +1477,7 @@ html[data-theme="light"] .glass-select option {
   flex-direction: column;
   gap: 10px;
   cursor: pointer;
+  flex-shrink: 0;
 }
 
 html[data-density="compact"] .dl-card {
@@ -1891,6 +1892,7 @@ html[data-theme="light"] .progress-track {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
 }
 
 .pkg-header {
@@ -1954,6 +1956,7 @@ html[data-theme="light"] .progress-track {
   gap: 10px 12px;
   padding: 12px 16px;
   border-radius: var(--radius-lg);
+  flex-shrink: 0;
 }
 
 .grab-checkbox {

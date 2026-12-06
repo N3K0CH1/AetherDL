@@ -1,76 +1,213 @@
+<div align="center">
+
+<img src="assets/icons/128.png" alt="AetherDL Logo" width="96" height="96" />
+
 # AetherDL
 
-**Version 1.3.2** • Developer: **N3K0CH1**
+**A modern Liquid Glass universal download manager for Linux.**  
+*Multi-chunk HTTP/HTTPS & FTP • `yt-dlp` 4K/Audio • Multi-Backend BitTorrent • Native MEGA AES-CTR • 30+ File Hosters • 5 Debrid Providers • In-App Browser Capture*
 
-A modern Linux desktop download manager inspired by JDownloader, featuring a **Liquid Glass** interface with dynamic glowing effects, **Dark Obsidian** and **Light Pearl** themes, and universal link support.
+[![Latest Release](https://img.shields.io/github/v/release/N3K0CH1/AetherDL?style=for-the-badge&color=38bdf8&labelColor=0f172a)](https://github.com/N3K0CH1/AetherDL/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/N3K0CH1/AetherDL/ci.yml?branch=main&style=for-the-badge&label=Tests&labelColor=0f172a)](https://github.com/N3K0CH1/AetherDL/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/N3K0CH1/AetherDL?style=for-the-badge&color=818cf8&labelColor=0f172a)](LICENSE)
+[![Platform: Linux](https://img.shields.io/badge/Linux-GTK4%20%2B%20WebKitGTK%206.0-34d399?style=for-the-badge&labelColor=0f172a)](#desktop-environments--requirements)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-f472b6?style=for-the-badge&labelColor=0f172a)](#running-from-source)
+
+[Features](#highlights) • [Screenshots](#screenshots) • [Installation](#installation) • [Engines & Hosters](#supported-engines--protocols) • [Shortcuts](#keyboard-shortcuts) • [Changelog](CHANGELOG.md)
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.png" />
+  <img src="docs/screenshots/hero-dark.png" alt="AetherDL Downloads and Transfer Inspector" width="100%" />
+</picture>
+
+<sub>Adapts automatically to your GitHub theme — shown in <strong>Dark Obsidian</strong> or <strong>Light Pearl</strong>. Built natively on GTK4 + WebKitGTK 6.0 by <strong>N3K0CH1</strong> (v1.3.2).</sub>
+
+</div>
+
+---
 
 ## Highlights
 
-- **Universal Link Support**:
-  - **Multi-Chunk HTTP/HTTPS Engine** (up to 16 parallel byte-range connections with pause/resume).
-  - **`yt-dlp` + `ffmpeg` + `deno` Integration** for 1,000+ video/audio platforms, playlists, livestreams (live or finished, with optional DVR "From Start"), dynamic Container/Resolution/Codec/Bitrate selection, and MP3/FLAC extraction.
-  - **Deep Webpage Link Scraper** (BeautifulSoup4) for release pages, directory listings, and embedded media.
-  - **Native MEGA (`mega.nz` / `mega.co.nz`) Engine**: Client-side API resolution for files & folders with seekable AES-128-CTR decryption, `.aetherpart` Range resume, and HTTP `509` / `X-MEGA-Time-Left` quota awareness.
-  - **BitTorrent (`magnet:` & `.torrent`)**: Multi-backend engine auto-detecting **libtorrent-rasterbar**, **qBittorrent (`qbittorrent-nox`)**, **Transmission (`transmission-daemon`)**, **rTorrent (`libtorrent-rakshasa`)**, and **aria2c** (plus a manual Backend Picker in Settings) with DHT/PEX/LPD discovery, live seeders/peers & share ratio telemetry, upload speed limit, target seed ratio, max seed time, peer limit, listen port, protocol encryption, sequential download option, and Stop Seeding controls.
-  - **Transparent Host Quotas & Reset Timers**: Dedicated **Host Quotas** tab (with live active-cooldown badge) tracking rolling-window local device byte usage across **16+ rate-limited file hosts** (`MEGA`, `Pixeldrain`, `1Fichier`, `Google Drive`, `GoFile`, `Krakenfiles`, `Buzzheavier`, `MediaFire`, `Yandex Disk`, `pCloud`, `Workupload`, `Send.cm`, `DataNodes`, `SwissTransfer`, `Dropbox`, `Box`) with exact server-reported cooldown countdowns, counter resets, and optional Auto-Resume After Quota Reset.
-- **LinkGrabber Workflow**: Paste URLs or `magnet:` links, drop `.txt`/`.torrent` files anywhere, pass URLs via CLI (`aether-dl <url>`), or let the **Wayland-aware Clipboard Monitor** auto-capture copied links.
-- **Instant Download Mode**: Use **Download Now** (`Ctrl+Shift+Enter`) or enable **Auto-Start Direct Links** in Settings to skip staging for single direct files.
-- **File Hosting, Debrid & In-App Browser Capture**: 30+ hosters including **MEGA**, MediaFire (files & folders), Google Drive, GoFile, Pixeldrain, Archive.org, **Yandex Disk**, **pCloud**, **SwissTransfer**, **Modrinth**, **Qiwi.gg**, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin, Catbox/Litterbox/0x0.st/Uguu/Pomf/AnonDrop, GitHub/GitLab/Codeberg, SourceForge, Buzzheavier, Bunkr/CyberDrop, HuggingFace, Dropbox, OneDrive, Box, Mail.ru Cloud, VikingFile, Send.cm, DataNodes, and Nextcloud/OwnCloud shares — plus optional **AllDebrid / Real-Debrid / Debrid-Link / Premiumize / TorBox** multi-hoster unrestriction and built-in **Verify & Capture** (`Verify in App` / auto-open verification window + 16-chunk or native handoff) for Cloudflare and human-verification pages. FTP/FTPS, `data:` URIs, `hxxps://` and Base64-encoded URLs are understood.
-- **Batch Patterns** (`Ctrl+B`, Tools menu): expand `file[01-10].zip` into many links.
-- **Organisation**: category filters (Video, Audio, Archives, Software, Documents), collapsible LinkGrabber packages, right-click context menus, move-to-top / force-start.
-- **Integrity & Access**: SHA-256 verifier in the Transfer Inspector; browser cookies (native/Flatpak/Snap + custom `cookies.txt`) with integrated Deno EJS solver.
-- **Built-in Updater** (Tools → Package & Engine Updater): shows installed vs. latest version of `yt-dlp`, `yt-dlp-ejs`, `deno`, `cryptography`, `certifi`, `httpcore`, `httpx`, `beautifulsoup4`, and `lxml` with one-click update.
-- **Auto-Extract Archives**: Automatically unpacks `.zip`, `.tar.gz`, `.tar.xz`, `.7z`, and `.rar` files.
-- **Liquid Glass UI**: Frosted translucent glass surfaces, background ambient aurora glow, adaptive glow modes (**None**, Subtle, Vivid, and Ultra Neon; cursor highlight cleanly disabled on **None** and **Light Pearl**), live speed sparkline, disk telemetry footer, and Dark/Light themes.
+- **Multi-Chunk HTTP/HTTPS & FTP Engine** — Parallel byte-range segmentation (1–16 chunks) with `ETag`/`Last-Modified` (`If-Range`) validation, O(1) EWMA throughput telemetry, pre-flight disk-space checks, automatic downshift on strict single-connection hosts, and `.aetherpart` pause/resume.
+- **1,000+ Media Sites (`yt-dlp` + `ffmpeg` + `deno`)** — Playlists, livestreams (live or DVR *"From Start"*), bidirectional **Container (`MKV`/`MP4`/`WEBM`) × Resolution (`4K`–`360p`) × Codec (`AV1`/`VP9`/`H.264`)** picker with live size/bitrate estimates, plus lossless **FLAC** and **MP3 320 kbps** audio extraction.
+- **Multi-Backend BitTorrent (`magnet:` & `.torrent`)** — Automatically detects and drives **libtorrent-rasterbar**, **qBittorrent (`qbittorrent-nox`)**, **Transmission**, **rTorrent**, or **aria2c** (or pick manually in Settings), with live seeders/peers/share-ratio telemetry, upload caps, target seed ratio & seed time, sequential piece mode, private-magnet protection, and Stop Seeding controls.
+- **Native MEGA (`mega.nz` / `mega.co.nz`)** — Pure client-side file & folder resolution with seekable **AES-128-CTR** decryption, byte-range resume, and server-reported `HTTP 509` / `X-MEGA-Time-Left` quota awareness.
+- **30+ File Hosters, 5 Debrid Providers & In-App Browser Capture** — Dedicated resolvers for 30+ popular hosters, optional multi-hoster unrestriction via **AllDebrid**, **Real-Debrid**, **Debrid-Link**, **Premiumize**, and **TorBox**, plus a built-in **Verify in App** capture browser (Chromium CDP or WebKitGTK 6.0) with ad/popup blocking and automatic handoff to the native multi-chunk engine.
+- **Transparent Host Quotas & Auto-Resume** — Dedicated **Host Quotas** view tracking rolling local byte usage across 16+ rate-limited hosts with exact server-reported cooldown countdowns and optional **Auto-Resume After Quota Reset**.
+- **Smart LinkGrabber Workflow** — Paste links, drop `.torrent` or `.txt` files anywhere, pass links/files via CLI (`aether-dl <url>`), expand numbered batch patterns (`archive.part[01-10].rar`), or enable **Clipboard Watch** (Wayland & X11 aware). Skip staging anytime with **Download Now** (`Ctrl+Shift+Enter`) or **Auto-Start Direct Links**.
+- **Integrity, Cookies & Archive Automation** — Built-in **SHA-256** checksum verifier in the Transfer Inspector, automatic extraction for `.zip`, `.tar.*`, `.7z`, `.rar`, and split archives (`.part1.rar`, `.7z.001`), native/Flatpak/Snap browser cookie import + custom `cookies.txt`, and a one-click **Package & Engine Updater**.
+- **Liquid Glass UI** — Frameless native window with translucent glass refraction, ambient aurora backdrop, **Dark Obsidian** & **Light Pearl** themes, 4 glow presets (**None**, Subtle, Vivid, Ultra Neon), **Comfortable / Compact** card density, live bandwidth sparkline, and `prefers-reduced-motion` support.
 
-## Installing on Any Linux Distro (Shareable Release)
+---
 
-Share either `dist/AetherDL-1.3.2-linux-installer.run` or `dist/AetherDL-1.3.2-linux.tar.gz`:
+## Screenshots
 
-### Option A — Single-File Installer (Recommended)
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/linkgrabber-dark.png" alt="LinkGrabber Staging with 4K YouTube & Debrid Packages" />
+      <br />
+      <sub><strong>LinkGrabber Staging</strong> — 4K container/codec pickers, collapsible packages, Debrid badges &amp; total size preview</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/quotas-dark.png" alt="Host Quotas and Cooldown Timers" />
+      <br />
+      <sub><strong>Host Quotas &amp; Timers</strong> — Rolling device usage bars, exact server cooldown countdowns &amp; Auto-Resume</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/hero-dark.png" alt="Dark Obsidian Theme" />
+      <br />
+      <sub><strong>Dark Obsidian</strong> — Active multi-chunk transfers, BitTorrent seeding, queue ranks &amp; live Transfer Inspector</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/hero-light.png" alt="Light Pearl Theme" />
+      <br />
+      <sub><strong>Light Pearl</strong> — Crisp translucent daylight theme with sapphire elevation &amp; high-contrast status chips</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Installation
+
+Grab the latest release from the [GitHub Releases](https://github.com/N3K0CH1/AetherDL/releases/latest) page (no `sudo` required).
+
+### Option A — Single-File Linux Installer (Recommended)
+
 ```bash
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.2/AetherDL-1.3.2-linux-installer.run
 chmod +x AetherDL-1.3.2-linux-installer.run
 ./AetherDL-1.3.2-linux-installer.run
 ```
-- Installs cleanly under `~/.local/share/aether-dl/app` without `sudo`.
-- Checks GTK4 + WebKitGTK 6.0 bindings (and prints the exact install command for your distro — Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS — if something is missing).
-- Creates `~/.local/bin/aether-dl` and adds **AetherDL** to your Linux app menu.
-- Uninstall anytime with `~/.local/share/aether-dl/uninstall.sh`.
+
+- Installs cleanly into `~/.local/share/aether-dl/app` with an isolated Python `.venv` and atomic upgrade staging.
+- Verifies GTK4 + WebKitGTK 6.0 system bindings and prints exact distro install commands if anything is missing.
+- Creates `~/.local/bin/aether-dl` and registers **AetherDL** in your app launcher with `magnet:` & `.torrent` MIME associations.
+- Uninstall cleanly anytime via `~/.local/share/aether-dl/uninstall.sh`.
 
 ### Option B — Portable Archive
+
 ```bash
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.2/AetherDL-1.3.2-linux.tar.gz
 tar -xzf AetherDL-1.3.2-linux.tar.gz
 cd AetherDL-1.3.2-linux
 ./install.sh
 ```
 
-### Building Release Artifacts Yourself
+<details>
+<summary><strong>Verify Release Checksum (SHA-256)</strong></summary>
+
+```bash
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.3.2/AetherDL-1.3.2-SHA256SUMS.txt
+sha256sum -c --ignore-missing AetherDL-1.3.2-SHA256SUMS.txt
+```
+
+</details>
+
+### Option C — Running from Source
+
+```bash
+git clone https://github.com/N3K0CH1/AetherDL.git
+cd AetherDL
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install -r requirements.txt
+./run.sh
+```
+
+To build shareable `.run` and `.tar.gz` release packages locally:
+
 ```bash
 ./scripts/build-release.sh
 ```
 
-## Desktop Environments
+---
 
-Built on plain GTK4 + WebKitGTK 6.0, so it runs on **GNOME**, **KDE Plasma**, and other Wayland/X11 desktops. The window is frameless with its own minimize/maximize/close buttons, native edge resizing and drag-to-move, and the app icon is matched via the `dev.n3k0ch1.AetherDL` app id. 
+## Supported Engines & Protocols
 
-### Requirements & tested distros
+| Engine / Module | Supported Sources | Key Capabilities |
+| :--- | :--- | :--- |
+| **Multi-Chunk HTTP/HTTPS** | Any direct link, CDN, release asset, `data:` URI | 1–16 parallel byte-range chunks, `If-Range` resume, automatic strict-host downshift, disk pre-check |
+| **yt-dlp + FFmpeg + Deno** | YouTube & 1,000+ streaming platforms, playlists, livestreams | Container/Resolution/Codec picker, live DVR recording, FLAC/MP3 extraction, EJS challenge solver |
+| **BitTorrent (5 Backends)** | `magnet:` URIs & `.torrent` files | Auto-selects `libtorrent`, `qbittorrent-nox`, `transmission-daemon`, `rtorrent`, or `aria2c`; DHT/PEX/LPD, seed controls |
+| **Native MEGA Engine** | `mega.nz` / `mega.co.nz` files & folders | Client-side API resolution, seekable AES-128-CTR decryption, `.aetherpart` resume, HTTP 509 quota timer |
+| **File Hoster & Debrid** | 30+ file hosters + 5 Debrid services | Bounded streaming HTML resolvers, multi-hoster unrestriction, mirror speed ranking |
+| **Browser Verify & Capture** | Cloudflare Turnstile, CAPTCHA & gated downloads | Chromium CDP & WebKitGTK 6.0 sessions, ad/popup blocking, zero-waste pre-intercept handoff |
+| **Deep Webpage Scraper** | Release pages, Apache/Nginx directory indexes, galleries | BeautifulSoup4 asset extraction, `hxxps://` & Base64 URL decoding, `[01-10]` batch patterns |
+| **FTP / FTPS** | `ftp://` & `ftps://` servers | Native `ftplib` transfers with `REST` resume fallback |
 
-Python 3.9+, PyGObject, GTK 4 and WebKitGTK 6.0 (from your distro). Optional: `ffmpeg` (HD merging, MP3/FLAC), `aria2` (`aria2c` for BitTorrent / `magnet:` & `.torrent`), 7-Zip / `unrar` (.7z/.rar), libnotify. Without `ffmpeg` the app falls back to single-file formats; without `aria2c` other download engines still run normally. Install and launch were verified in clean containers on **Ubuntu 24.04, Debian 12 (older GTK 4.8), Fedora and Arch**; file dialogs, notifications, folder opening, Downloads path and archive tools adapt to what the system provides (XDG paths, Flatpak/Snap browsers for cookies, `7z`/`7zz`/`7za`).
+<details>
+<summary><strong>View All 30+ Supported File Hosters &amp; 5 Debrid Providers</strong></summary>
 
-## Running from Source
+- **Direct & Dedicated File Hosters:** MEGA, MediaFire (files & folders), Google Drive, GoFile, Pixeldrain, Archive.org, Yandex Disk, pCloud, SwissTransfer, Modrinth, Qiwi.gg, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin, Catbox / Litterbox, `0x0.st`, Uguu, Pomf, AnonDrop, GitHub / GitLab / Codeberg, SourceForge, Buzzheavier, Bunkr / CyberDrop, HuggingFace, Dropbox, OneDrive, Box, Mail.ru Cloud, VikingFile, Send.cm, DataNodes, and Nextcloud / OwnCloud shares.
+- **Debrid Providers:** AllDebrid, Real-Debrid, Debrid-Link, Premiumize, and TorBox (for Rapidgator, Nitroflare, Turbobit, Katfile, DDownload, Hitfile, Fikper, FileFactory, Uploady, and more).
+- **Host Quotas Tracked:** MEGA, Pixeldrain, 1Fichier, Google Drive, GoFile, Krakenfiles, Buzzheavier, MediaFire, Yandex Disk, pCloud, Workupload, Send.cm, DataNodes, SwissTransfer, Dropbox, Box.
+
+</details>
+
+---
+
+## Desktop Environments & Requirements
+
+AetherDL runs natively on **GNOME**, **KDE Plasma**, **Hyprland**, **Sway**, **COSMIC**, **Cinnamon**, and **XFCE** (Wayland & X11). The frameless window provides native edge resizing, titlebar dragging, and `dev.n3k0ch1.AetherDL` icon/app-ID matching.
+
+- **Required:** Python 3.9+, PyGObject (`gi`), GTK 4, and WebKitGTK 6.0.
+- **Optional (auto-detected):** `ffmpeg` (4K merging & MP3/FLAC), any BitTorrent engine (`python3-libtorrent`, `qbittorrent-nox`, `transmission-daemon`, `rtorrent`, or `aria2`), `7z` / `unrar` (`.7z`/`.rar` extraction), `libnotify`, and Chrome/Chromium/Brave (strictest Cloudflare Turnstile pages).
+- **Verified Distros:** Ubuntu 24.04, Debian 12, Fedora, and Arch Linux.
+
+<details>
+<summary><strong>System Package Commands by Distro</strong></summary>
+
+| Distro | Required (GTK4 + WebKitGTK 6.0) | Recommended Optional Tools |
+| :--- | :--- | :--- |
+| **Debian / Ubuntu** | `sudo apt install python3-gi python3-venv gir1.2-gtk-4.0 gir1.2-webkit-6.0` | `sudo apt install ffmpeg aria2 p7zip-full unrar` |
+| **Fedora / RHEL** | `sudo dnf install python3-gobject gtk4 webkitgtk6.0` | `sudo dnf install ffmpeg aria2 7zip unrar` |
+| **Arch / Manjaro** | `sudo pacman -S python-gobject gtk4 webkitgtk-6.0` | `sudo pacman -S ffmpeg libtorrent-rasterbar aria2 7zip unrar` |
+| **openSUSE** | `sudo zypper install python3-gobject typelib-1_0-Gtk-4_0 typelib-1_0-WebKit-6_0` | `sudo zypper install ffmpeg aria2 7zip unrar` |
+
+</details>
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `/` | Focus search bar in active view |
+| `Ctrl+N` | Focus Omnibar |
+| `Enter` *(in Omnibar)* | Analyze links in LinkGrabber |
+| `Ctrl+Shift+Enter` *(in Omnibar)* | Instant Download Now (skip staging) |
+| `Ctrl+Shift+V` | Paste & analyze clipboard |
+| `Ctrl+Enter` *(in LinkGrabber)* | Send selected staged items to Downloads |
+| `Ctrl+B` | Open Batch Link Pattern Generator (`[01-10]`) |
+| `Ctrl+I` | Import `.txt` link list or `.torrent` file |
+| `Ctrl+M` | Toggle Clipboard Monitor |
+| `Ctrl+O` | Open Downloads folder |
+| `Ctrl+,` | Open Settings |
+| `Ctrl+T` | Toggle Dark Obsidian / Light Pearl theme |
+| `F5` / `F6` | Start All / Pause All transfers |
+| `?` | Show Keyboard Shortcuts modal |
+| `Esc` | Clear active search, close popover/modal/inspector |
+| `Ctrl+Q` | Quit AetherDL |
+
+---
+
+## Testing & Contributing
+
+AetherDL ships with a 50-test automated regression suite covering the HTTP/multi-chunk engine, BitTorrent backends, MEGA crypto, SQLite persistence, Debrid & file-host resolvers, web capture, and frontend integrity:
 
 ```bash
-./run.sh
+.venv/bin/python -m compileall -q aether_dl tests
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
-## Shortcuts
+Contributions, bug reports, and feature ideas are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
-- `Ctrl+N` — Focus Omnibar
-- `Ctrl+Shift+Enter` — Instant Download Now
-- `Ctrl+I` — Import `.txt` link list
-- `Ctrl+M` — Toggle Clipboard Monitor
-- `Ctrl+O` — Open Downloads folder
-- `Ctrl+T` — Toggle Dark / Light theme
-- `F5` / `F6` — Start All / Pause All
-- `Ctrl+Enter` — Send selected LinkGrabber items to Downloads
-- `Ctrl+Q` — Quit
+## License
+
+Released under the [MIT License](LICENSE) — © N3K0CH1.

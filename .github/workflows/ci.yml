@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Syntax & Unit Tests (Ubuntu)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install PyGObject, GLib & JavaScriptCore typelibs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-venv \
+            python3-gi \
+            gir1.2-glib-2.0 \
+            gir1.2-javascriptcore-6.0
+
+      - name: Create venv and install Python dependencies
+        run: |
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -r requirements.txt
+
+      - name: Check Python bytecode & shell scripts
+        run: |
+          .venv/bin/python -m compileall -q aether_dl tests
+          bash -n run.sh install-desktop.sh scripts/build-release.sh
+
+      - name: Verify frontend JS syntax (JavaScriptCore 6.0)
+        run: |
+          .venv/bin/python -c '
+          import gi
+          gi.require_version("JavaScriptCore", "6.0")
+          from gi.repository import JavaScriptCore as JSC
+          src = open("aether_dl/ui/app.js", "r", encoding="utf-8").read()
+          res, ex = JSC.Context().check_syntax(src, len(src.encode("utf-8")), JSC.CheckSyntaxMode.SCRIPT, "app.js", 1)
+          print("JSC_SYNTAX_VERIFIED", int(res), ex)
+          assert int(res) == 0 and ex is None
+          '
+
+      - name: Run unit test suite
+        run: |
+          .venv/bin/python -m unittest discover -s tests -v

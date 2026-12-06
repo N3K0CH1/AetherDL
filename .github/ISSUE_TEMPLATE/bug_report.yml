@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report a crash, broken hoster, BitTorrent issue, or UI bug in AetherDL.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Filling in your environment details helps reproduce and fix it quickly.
+  - type: input
+    id: version
+    attributes:
+      label: AetherDL Version
+      placeholder: e.g. 1.3.2
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Linux Distro & Desktop Environment
+      placeholder: e.g. Fedora 42 / GNOME (Wayland), Arch / KDE Plasma (Wayland), Ubuntu 24.04 (X11)
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Affected Area / Engine
+      options:
+        - HTTP / Multi-Chunk Engine
+        - LinkGrabber / File Hoster Resolver
+        - yt-dlp / Media Streams
+        - BitTorrent (libtorrent / qBittorrent / Transmission / rTorrent / aria2c)
+        - MEGA Engine
+        - Debrid Provider
+        - In-App Browser Verify & Capture
+        - UI / UX / Theme
+        - Installer / Packaging
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Paste URL ...
+        2. Click ...
+        3. Observe error ...
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Terminal Output / Error Details
+      description: Paste any relevant error message (please remove API keys or personal cookies first).
+      render: shell
+    validations:
+      required: false

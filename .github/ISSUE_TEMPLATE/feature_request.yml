@@ -1,0 +1,25 @@
+name: Feature Request
+description: Suggest a new file hoster, engine capability, or UI/UX improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Description
+      description: What would you like AetherDL to support or improve?
+    validations:
+      required: true
+  - type: textarea
+    id: usecase
+    attributes:
+      label: Use Case
+      description: How would this improve your download workflow?
+    validations:
+      required: false
+  - type: textarea
+    id: examples
+    attributes:
+      label: Examples / Reference Links
+      description: Optional example URLs, hoster domains, or UI mockups.
+    validations:
+      required: false

@@ -4363,8 +4363,8 @@ class AetherCoreTests(unittest.TestCase):
                     self.assertFalse(detected_events[0]["has_passwords"])
                     self.assertFalse(detected_events[0]["is_continuation"])
 
-                    # Now user submits password via set_archive_password(..., extract_now=True)
-                    res_pw = mgr3.set_archive_password(item3.id, "s3cr3t!", save_to_list=True, extract_now=True)
+                    # Simulate modal opened while downloading (extract_now=False) but submitted after download already finished
+                    res_pw = mgr3.set_archive_password(item3.id, "s3cr3t!", save_to_list=True, extract_now=False)
                     self.assertTrue(res_pw["ok"])
                     self.assertTrue(res_pw["settings_updated"])
                     self.assertTrue(res_pw["extracting"])

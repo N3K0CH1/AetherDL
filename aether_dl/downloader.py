@@ -891,7 +891,7 @@ class DownloadManager:
                     self.settings.archive_passwords = cur
                     self.db.save_settings(self.settings)
                     settings_updated = True
-            if extract_now and it.status == "completed":
+            if it.status == "completed" and (extract_now or bool(it.auto_extract)):
                 cand = Path(it.save_dir) / it.filename
                 if cand.is_file() and _is_extractable_archive_name(cand.name):
                     split_info = _split_archive_info(cand.name)
@@ -1572,12 +1572,25 @@ class DownloadManager:
                             if it_enc and not it_enc.password_protected:
                                 it_enc.password_protected = True
                                 self.db.upsert_download(it_enc)
-                    extract_archive(
-                        arc_target,
-                        passwords=self._candidate_passwords_for(download_id),
-                        register_proc=self._register_extract_proc,
-                        unregister_proc=self._unregister_extract_proc,
-                    )
+                    first_pwds = self._candidate_passwords_for(download_id)
+                    try:
+                        extract_archive(
+                            arc_target,
+                            passwords=first_pwds,
+                            register_proc=self._register_extract_proc,
+                            unregister_proc=self._unregister_extract_proc,
+                        )
+                    except _ArchivePasswordError:
+                        retry_pwds = self._candidate_passwords_for(download_id)
+                        if retry_pwds != first_pwds and retry_pwds:
+                            extract_archive(
+                                arc_target,
+                                passwords=retry_pwds,
+                                register_proc=self._register_extract_proc,
+                                unregister_proc=self._unregister_extract_proc,
+                            )
+                        else:
+                            raise
                     with self._lock:
                         it = self._items.get(download_id)
                         if it:
@@ -1830,12 +1843,25 @@ class DownloadManager:
                             if it_enc and not it_enc.password_protected:
                                 it_enc.password_protected = True
                                 self.db.upsert_download(it_enc)
-                    extract_archive(
-                        extract_target,
-                        passwords=self._candidate_passwords_for(download_id),
-                        register_proc=self._register_extract_proc,
-                        unregister_proc=self._unregister_extract_proc,
-                    )
+                    first_pwds = self._candidate_passwords_for(download_id)
+                    try:
+                        extract_archive(
+                            extract_target,
+                            passwords=first_pwds,
+                            register_proc=self._register_extract_proc,
+                            unregister_proc=self._unregister_extract_proc,
+                        )
+                    except _ArchivePasswordError:
+                        retry_pwds = self._candidate_passwords_for(download_id)
+                        if retry_pwds != first_pwds and retry_pwds:
+                            extract_archive(
+                                extract_target,
+                                passwords=retry_pwds,
+                                register_proc=self._register_extract_proc,
+                                unregister_proc=self._unregister_extract_proc,
+                            )
+                        else:
+                            raise
                 except Exception as ext_exc:
                     if not self._stop_manager.is_set() and not cancel_ev.is_set():
                         extract_warning = f"Download saved, but extraction failed: {str(ext_exc)[:220]}"

@@ -2242,21 +2242,24 @@
         return;
       }
       const saveToList = !!(saveChk && saveChk.checked);
+      const latestItem = state.downloads.find((d) => d.id === downloadId);
+      const latestCompleted = latestItem ? latestItem.status === "completed" : isCompleted;
       closeModal();
       callBackend("download_set_archive_password", {
         id: downloadId,
         password: pw,
         save_to_list: saveToList,
-        extract_now: isCompleted,
+        extract_now: latestCompleted,
       })
         .then((res) => {
           if (res && res.settings) {
             Object.assign(state.settings, res.settings);
             applyVisualSettings();
           }
+          const extractingNow = !!(res && res.extracting);
           showToast(
-            isCompleted ? "Extracting Archive" : "Archive Password Saved",
-            isCompleted
+            extractingNow ? "Extracting Archive" : "Archive Password Saved",
+            extractingNow
               ? `Unpacking ${filename}…`
               : `${filename} will auto-extract using this password once finished.`,
             "success"

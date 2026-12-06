@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.3.5")
+        self.assertEqual(APP_VERSION, "1.4.0")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.3.5")
+                self.assertEqual(init_data["app"]["version"], "1.4.0")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -5310,6 +5310,250 @@ class AetherCoreTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_v140_full_codebase_audit_fixes(self) -> None:
+        """Verify v1.4.0 audit fixes across Core HTTP/MEGA/Archives/Quotas, BitTorrent, Capture/Resolvers/Debrid/Cookies, and UI/Packaging."""
+        import base64
+        import inspect
+        import struct
+        import subprocess
+        from unittest.mock import MagicMock, patch
+        from aether_dl import cookies as ck_mod
+        from aether_dl import debrid as debrid_mod
+        from aether_dl import downloader as dl_mod
+        from aether_dl import host_resolvers as hr_mod
+        from aether_dl import link_analyzer as la_mod
+        from aether_dl import mega_engine as mega_mod
+        from aether_dl import net_utils as nu_mod
+        from aether_dl import platform_utils as pu_mod
+        from aether_dl import quotas as q_mod
+        from aether_dl import torrent_engine as te_mod
+        from aether_dl import web_capture as wc_mod
+        from aether_dl.database import Database
+        from aether_dl.models import AppSettings, DownloadItem, GrabbedItem
+
+        # 1. MEGA module has `time` imported & preserves literal %xx filenames on decoded names
+        self.assertTrue(hasattr(mega_mod, "time"))
+        self.assertIn("unquote_name=False", inspect.getsource(mega_mod.resolve_mega_url))
+
+        # 2. Folder-first encrypted ZIP & old-style .r00 archive recognition
+        dir_lfh = (
+            b"PK\x03\x04"
+            + struct.pack("<HHHHHIIIHH", 20, 0x0000, 0, 0, 0, 0, 0, 0, 4, 0)
+            + b"dir/"
+        )
+        enc_file_lfh = (
+            b"PK\x03\x04"
+            + struct.pack("<HHHHHIIIHH", 20, 0x0001, 0, 0, 0, 0, 0, 0, 5, 0)
+            + b"a.txt"
+        )
+        self.assertTrue(dl_mod.detect_archive_encryption(dir_lfh + enc_file_lfh))
+        self.assertTrue(dl_mod._is_extractable_archive_name("movie.r00"))
+
+        # 3. DownloadItem.to_dict(for_ui=True) strips torrent-b64:// & extra_headers; GrabbedItem strips torrent-b64://
+        big_t = DownloadItem(
+            url="magnet:?xt=urn:btih:" + "a" * 40,
+            filename="demo.iso",
+            save_dir="/tmp",
+            resolved_url="torrent-b64://" + ("A" * 5000),
+            extra_headers={"Cookie": "secret=1"},
+            engine="torrent",
+        )
+        ui_d = big_t.to_dict(for_ui=True)
+        full_d = big_t.to_dict(for_ui=False)
+        self.assertEqual(ui_d["resolved_url"], "")
+        self.assertEqual(ui_d["extra_headers"], {})
+        self.assertTrue(full_d["resolved_url"].startswith("torrent-b64://"))
+        self.assertEqual(full_d["extra_headers"]["Cookie"], "secret=1")
+
+        big_g = GrabbedItem(
+            url="demo.torrent",
+            filename="demo.iso",
+            resolved_url="torrent-b64://" + ("B" * 5000),
+            engine="torrent",
+        )
+        self.assertEqual(big_g.to_dict(for_ui=True)["resolved_url"], "")
+        self.assertTrue(big_g.to_dict(for_ui=False)["resolved_url"].startswith("torrent-b64://"))
+
+        # 4. SQLite indexed rolling quota totals & QuotaTracker generation counter race safety
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "v140.db")
+            try:
+                qt = q_mod.QuotaTracker(db)
+                qt.record_transfer("mega", 1024 * 1024)
+                qt.record_transfer("pixeldrain", 2 * 1024 * 1024)
+                totals = db.get_rolling_quota_totals({"mega": 3600, "pixeldrain": 86400})
+                self.assertEqual(totals["mega"], 1024 * 1024)
+                self.assertEqual(totals["pixeldrain"], 2 * 1024 * 1024)
+                gen_before = qt._cache_gen
+                qt.set_cooldown("mega", 60.0, reason="HTTP 509")
+                self.assertGreater(qt._cache_gen, gen_before)
+
+                # 5. retry() preserves downloaded_bytes when .aetherpart exists on disk
+                part_file = Path(tmp) / "resume_me.bin.aetherpart"
+                part_file.write_bytes(b"x" * 4096)
+                dm = dl_mod.DownloadManager(db, AppSettings(download_dir=tmp, notifications=False))
+                try:
+                    it_fail = DownloadItem(
+                        url="https://example.invalid/resume_me.bin",
+                        filename="resume_me.bin",
+                        save_dir=tmp,
+                        downloaded_bytes=4096,
+                        total_bytes=8192,
+                        status="failed",
+                    )
+                    dm._items[it_fail.id] = it_fail
+                    dm.retry(it_fail.id)
+                    self.assertEqual(dm._items[it_fail.id].downloaded_bytes, 4096)
+
+                    # 6. Multi-part volume 1 finder excludes finishing item & supports .rar + .r00
+                    (Path(tmp) / "release.rar").write_bytes(b"Rar!")
+                    (Path(tmp) / "release.r00").write_bytes(b"part")
+                    it_fin = DownloadItem(
+                        url="https://example.invalid/release.r00",
+                        filename="release.r00",
+                        save_dir=tmp,
+                        status="downloading",
+                    )
+                    dm._items[it_fin.id] = it_fin
+                    v1 = dm._find_ready_multipart_volume1(Path(tmp) / "release.r00", exclude_download_id=it_fin.id)
+                    self.assertEqual(v1, Path(tmp) / "release.rar")
+
+                    # 7. Disk-backed torrent-file:// offloading & infohash dedup on enqueue_items
+                    t_raw = te_mod._bencode_raw(
+                        {
+                            b"announce": b"udp://tracker.opentrackr.org:1337/announce",
+                            b"info": {
+                                b"name": b"Ubuntu.iso",
+                                b"piece length": 65536,
+                                b"pieces": b"\x07" * 20,
+                                b"length": 65536,
+                            },
+                        }
+                    )
+                    t_b64 = base64.b64encode(t_raw).decode("ascii")
+                    with patch.dict(os.environ, {"XDG_DATA_HOME": tmp}):
+                        t_it1 = DownloadItem(
+                            url="Ubuntu.torrent",
+                            resolved_url=f"torrent-b64://{t_b64}",
+                            filename="Ubuntu.iso",
+                            save_dir=tmp,
+                            engine="torrent",
+                            status="paused",
+                        )
+                        dm.enqueue_items([t_it1])
+                        self.assertTrue(t_it1.resolved_url.startswith("torrent-file://"))
+                        self.assertEqual(te_mod.load_torrent_b64_from_resolved(t_it1.resolved_url), t_b64)
+                        # Enqueuing same infohash as magnet deduplicates instead of creating a second row
+                        ih = te_mod.parse_torrent_bytes(t_raw)["info_hash"]
+                        t_it2 = DownloadItem(
+                            url=f"magnet:?xt=urn:btih:{ih}",
+                            resolved_url=f"magnet:?xt=urn:btih:{ih}",
+                            filename="Ubuntu.iso",
+                            save_dir=tmp,
+                            engine="torrent",
+                            status="queued",
+                        )
+                        res_enq = dm.enqueue_items([t_it2])
+                        self.assertEqual(res_enq[0].id, t_it1.id)
+                        self.assertNotIn(t_it2.id, dm._items)
+                finally:
+                    dm.shutdown()
+            finally:
+                db.close()
+
+        # 8. BitTorrent PR_SET_PDEATHSIG disabled, failed-start does not brick daemon, rTorrent rmtree guard, stall backoff
+        self.assertIsNone(te_mod._linux_pdeathsig_preexec())
+        a2 = te_mod.Aria2RpcManager()
+        a2._cleanup_failed_start()
+        self.assertFalse(a2._closed)
+
+        # Exponential stall reannounce backoff (compatible with 2-tuple & 3-tuple entries)
+        mtimes: dict[str, tuple[Any, ...]] = {"g1": (0.0, 0.0)}
+        with patch("aether_dl.torrent_engine.time.monotonic", return_value=20.0):
+            self.assertTrue(te_mod._should_trigger_stall_reannounce(mtimes, "g1", 0, 0))
+        with patch("aether_dl.torrent_engine.time.monotonic", return_value=45.0):
+            self.assertFalse(te_mod._should_trigger_stall_reannounce(mtimes, "g1", 0, 0))  # needs 40s after 1st retry
+        with patch("aether_dl.torrent_engine.time.monotonic", return_value=61.0):
+            self.assertTrue(te_mod._should_trigger_stall_reannounce(mtimes, "g1", 0, 0))
+
+        # Private tracker alphanumeric passkey detection
+        self.assertTrue(te_mod._looks_like_private_magnet(["https://tracker.priv.example/aB12cD34eF56gH78iJ90kL12mN/announce"]))
+        self.assertFalse(te_mod._looks_like_private_magnet(["https://tracker.opentrackr.org:1337/announce"]))
+
+        # rTorrent remove(delete_files=True) MUST NOT delete save_dir when base_path == directory or is_meta == 1
+        with tempfile.TemporaryDirectory() as tmp_rt:
+            save_root = Path(tmp_rt) / "Downloads"
+            save_root.mkdir()
+            sentinel = save_root / "keep_me.txt"
+            sentinel.write_text("safe", encoding="utf-8")
+            rt = te_mod.RtorrentSessionManager()
+            with patch.object(rt, "_scgi_call", side_effect=[0, str(save_root), str(save_root), 0, 0]):
+                rt.remove("A" * 40, delete_files=True)
+            self.assertTrue(sentinel.exists())
+
+        # 9. Resolvers, LinkAnalyzer, Debrid, Cookies, Capture & Platform fixes
+        # GitHub /releases/download/<tag>/<asset> must NOT redirect to /releases/latest
+        with patch.object(hr_mod, "_resolve_generic_direct", return_value=[]) as mock_gd:
+            hr_mod._resolve_github("https://github.com/org/repo/releases/download/v1.0.0/app.tar.gz")
+            mock_gd.assert_called_once()
+
+        # Modrinth /version/<id> fetches that specific version directly
+        fake_ver_resp = MagicMock(status_code=200)
+        fake_ver_resp.json.return_value = {
+            "files": [{"primary": True, "url": "https://cdn.modrinth.com/mod-1.0.jar", "filename": "mod-1.0.jar", "size": 1234}]
+        }
+        with patch("aether_dl.host_resolvers.httpx.Client") as m_cli:
+            m_cli.return_value.__enter__.return_value.get.return_value = fake_ver_resp
+            mod_items = hr_mod._resolve_modrinth("https://modrinth.com/mod/sodium/version/abc123")
+            self.assertEqual(len(mod_items), 1)
+            self.assertEqual(mod_items[0].filename, "mod-1.0.jar")
+            self.assertIn("/v2/version/abc123", m_cli.return_value.__enter__.return_value.get.call_args[0][0])
+        self.assertEqual(hr_mod._resolve_modrinth("https://modrinth.com/user/someone"), [])
+
+        # l.facebook.com / out.reddit.com unwrap even though facebook.com / reddit.com are media hosts
+        self.assertTrue(la_mod._should_check_query_redirect("https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com%2Ffile.zip"))
+        self.assertTrue(la_mod._should_check_query_redirect("https://out.reddit.com/t3_abc?url=https%3A%2F%2Fexample.com%2Ffile.zip"))
+
+        # clicknupload.click must NOT be blocked as an ad; OAuth redirects must NOT pre-intercept; empty-domain cookies skipped
+        self.assertFalse(wc_mod.is_known_ad_url("https://clicknupload.click/abc123def"))
+        self.assertFalse(
+            wc_mod.is_preintercept_download_url(
+                "https://auth.example.com/oauth/callback?client_id=123&token=secret",
+                "https://host.example.com/file/1",
+                is_redirect=True,
+            )
+        )
+        self.assertEqual(
+            wc_mod._cookie_header_for_url([{"domain": "", "name": "leak", "value": "1"}], "https://victim.example/"),
+            "",
+        )
+
+        # Debrid secret redaction & katfile.cc
+        self.assertTrue(debrid_mod.is_debrid_only_host("https://katfile.cc/abc/file.rar"))
+        self.assertNotIn("SUPER_SECRET_KEY", debrid_mod._redact_secret("https://api?apikey=SUPER_SECRET_KEY failed", "SUPER_SECRET_KEY"))
+
+        # Netscape cookie validator rejects plain JSON/prose
+        with tempfile.TemporaryDirectory() as tmp_ck:
+            bad_ck = Path(tmp_ck) / "not_cookies.json"
+            bad_ck.write_text('{"foo": "bar"}\nhello world\n', encoding="utf-8")
+            self.assertEqual(ck_mod._count_netscape(bad_ck), 0)
+
+        # Platform utils checks ~/.deno/bin and expands ${HOME}
+        self.assertIn(".deno", inspect.getsource(pu_mod.detect_js_runtimes))
+        self.assertIn("${HOME}", inspect.getsource(pu_mod.xdg_download_dir))
+
+        # 10. Frontend & packaging sanity checks
+        root = Path(__file__).resolve().parents[1]
+        app_js = (root / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        styles_css = (root / "aether_dl" / "ui" / "styles.css").read_text(encoding="utf-8")
+        build_sh = (root / "scripts" / "build-release.sh").read_text(encoding="utf-8")
+        self.assertIn("ResizeObserver", app_js)
+        self.assertIn("buildChunkStripHtml", app_js)
+        self.assertIn("data-grab-start-one", app_js)
+        self.assertIn("html.is-tiled .window-shell", styles_css)
+        self.assertIn("REWRITE_SHEBANGS", build_sh)
+        self.assertIn("set +o pipefail", build_sh)
 
 
 if __name__ == "__main__":

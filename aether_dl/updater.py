@@ -285,30 +285,32 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
             valid_names.append(name)
 
     if not _update_lock.acquire(blocking=False):
-        check_res = check_package_updates()
         return {
             "ok": False,
             "updated_names": [],
             "restart_recommended": False,
             "output_tail": "",
             "error": "Another package update is already in progress",
-            **check_res,
         }
 
     try:
         in_venv = sys.prefix != sys.base_prefix
         if not in_venv:
-            stdlib_marker = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "EXTERNALLY-MANAGED"
+            import sysconfig
+
+            stdlib_dir = sysconfig.get_path("stdlib") or str(
+                Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            )
+            stdlib_marker = Path(stdlib_dir) / "EXTERNALLY-MANAGED"
             if stdlib_marker.exists():
-                check_res = check_package_updates()
                 return {
                     "ok": False,
                     "updated_names": [],
                     "restart_recommended": False,
                     "output_tail": "",
                     "error": "AetherDL is running outside its virtual environment on an externally-managed system Python; update packages via your distro package manager or reinstall via ./install.sh.",
-                    **check_res,
                 }
+        before_vers = get_installed_versions()
         cmd = [sys.executable, "-m", "pip", "install", "--upgrade", *valid_names]
         try:
             proc = subprocess.run(
@@ -318,14 +320,12 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
                 timeout=180,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
-            check_res = check_package_updates()
             return {
                 "ok": False,
                 "updated_names": [],
                 "restart_recommended": False,
                 "output_tail": "",
                 "error": f"Package update failed: {exc}",
-                **check_res,
             }
 
         combined_output = "\n".join(
@@ -334,21 +334,21 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
         tail = "\n".join(combined_output.splitlines()[-12:]) if combined_output else ""
 
         if proc.returncode != 0:
-            check_res = check_package_updates()
             return {
                 "ok": False,
                 "updated_names": [],
                 "restart_recommended": False,
                 "output_tail": tail,
                 "error": tail or f"pip exited with code {proc.returncode}",
-                **check_res,
             }
 
         check_res = check_package_updates()
+        after_vers = get_installed_versions()
+        actually_changed = any(after_vers.get(n) != before_vers.get(n) for n in valid_names)
         return {
             "ok": True,
             "updated_names": valid_names,
-            "restart_recommended": True,
+            "restart_recommended": actually_changed,
             "output_tail": tail,
             "error": "",
             **check_res,

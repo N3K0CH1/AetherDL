@@ -38,7 +38,7 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.3.5", developer: "N3K0CH1", tagline: "" },
+    app: { name: "AetherDL", version: "1.4.0", developer: "N3K0CH1", tagline: "" },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -247,6 +247,9 @@
   }
 
   function primaryActionButtonHtml(d) {
+    if (d.status === "extracting") {
+      return "";
+    }
     if (d.status === "seeding") {
       return `<button class="glass-btn subtle compact-btn" data-dl-act="stop-seeding" data-id="${esc(d.id)}" title="Finish torrent and stop seeding">Stop Seeding</button>`;
     }
@@ -272,21 +275,38 @@
       const capBtn = (d.engine === "http" || d.engine === "webkit")
         ? `<button class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Verify / capture inside AetherDL browser window">Verify in App</button>`
         : "";
-      return `${capBtn}<button class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="Retry">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
-      </button>`;
+      const retryBtn = d.engine !== "webkit"
+        ? `<button class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="Retry">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          </button>`
+        : "";
+      return `${capBtn}${retryBtn}`;
     }
     return `<button class="icon-btn" data-dl-act="open-file" data-id="${esc(d.id)}" title="Open File">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7m0-7L10 14"/><path d="M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6"/></svg>
     </button>`;
   }
 
+  const activeToastDismissers = new Map();
+
+  function dismissToastByKey(key) {
+    if (!key) return;
+    const fn = activeToastDismissers.get(key);
+    if (fn) {
+      activeToastDismissers.delete(key);
+      fn();
+    }
+  }
+
   function showToast(title, message = "", type = "info", opts = null) {
     const stack = $("#toast-stack");
+    const toastKey = opts && opts.key ? String(opts.key) : "";
+    if (toastKey) dismissToastByKey(toastKey);
     const el = document.createElement("div");
     const onClick = opts && typeof opts.onClick === "function" ? opts.onClick : null;
     const hint = opts && opts.hint ? opts.hint : "";
     const persistent = !!(opts && opts.persistent);
+    const dismissOnClick = opts && opts.dismissOnClick !== undefined ? !!opts.dismissOnClick : !persistent;
     el.className = `toast ${type}${onClick ? " clickable" : ""}${persistent ? " persistent" : ""}`;
     el.innerHTML = `
       <div class="toast-head">
@@ -299,11 +319,15 @@
     const dismiss = () => {
       if (dismissed) return;
       dismissed = true;
+      if (toastKey && activeToastDismissers.get(toastKey) === dismiss) {
+        activeToastDismissers.delete(toastKey);
+      }
       el.style.opacity = "0";
       el.style.transform = "translateY(8px)";
       el.style.transition = "all 0.25s ease";
       setTimeout(() => el.remove(), 260);
     };
+    if (toastKey) activeToastDismissers.set(toastKey, dismiss);
     const closeBtn = el.querySelector(".toast-close");
     if (closeBtn) {
       closeBtn.addEventListener("click", (e) => {
@@ -314,7 +338,7 @@
     if (onClick) {
       el.addEventListener("click", () => {
         onClick();
-        if (!persistent) dismiss();
+        if (dismissOnClick) dismiss();
       });
     }
     stack.appendChild(el);
@@ -465,9 +489,23 @@
           selectEl.value = btn.dataset.val;
           updateLabel();
           closeSelectPortal();
+          trigger.focus();
           selectEl.dispatchEvent(new Event("change", { bubbles: true }));
         });
       });
+      const enabledOpts = Array.from(portal.querySelectorAll(".portal-opt:not(:disabled)"));
+      const curIdx = Math.max(0, enabledOpts.findIndex((b) => b.classList.contains("selected")));
+      if (enabledOpts[curIdx]) {
+        enabledOpts[curIdx].classList.add("kb-active");
+        enabledOpts[curIdx].focus();
+      }
+    });
+
+    trigger.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        trigger.click();
+      }
     });
 
     selectEl.insertAdjacentElement("afterend", trigger);
@@ -896,6 +934,8 @@
   let settingsCols = null;
   let settingsLastTwoCol = null;
   let settingsLastGroup = null;
+  let settingsResizeObs = null;
+  let settingsLayoutRaf = 0;
 
   function ensureSettingsMasonryCols() {
     const grid = $("#view-settings .settings-grid");
@@ -914,8 +954,38 @@
       grid.appendChild(c0);
       grid.appendChild(c1);
       settingsCols = [c0, c1];
+      if (typeof ResizeObserver !== "undefined" && !settingsResizeObs) {
+        settingsResizeObs = new ResizeObserver(() => {
+          if (state.activeView !== "settings") return;
+          if (settingsLayoutRaf) return;
+          settingsLayoutRaf = window.requestAnimationFrame(() => {
+            settingsLayoutRaf = 0;
+            layoutSettingsMasonry(true);
+          });
+        });
+        settingsCardsOrder.forEach((c) => settingsResizeObs.observe(c));
+      }
     }
     return { grid, cols: settingsCols, cards: settingsCardsOrder };
+  }
+
+  function _placeColumnCardsPreservingFocus(col, desiredCards) {
+    let same = col.children.length === desiredCards.length;
+    if (same) {
+      for (let i = 0; i < desiredCards.length; i++) {
+        if (col.children[i] !== desiredCards[i]) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (same) return;
+    desiredCards.forEach((card, idx) => {
+      const curAt = col.children[idx];
+      if (curAt !== card) {
+        col.insertBefore(card, curAt || null);
+      }
+    });
   }
 
   function layoutSettingsMasonry(force = false) {
@@ -943,20 +1013,27 @@
     grid.classList.toggle("single-group", !useTwoCols);
     if (!useTwoCols) {
       cols[1].classList.add("hidden");
-      visibleCards.forEach((card) => cols[0].appendChild(card));
-      hiddenCards.forEach((card) => cols[0].appendChild(card));
+      _placeColumnCardsPreservingFocus(cols[0], [...visibleCards, ...hiddenCards]);
       return;
     }
 
     cols[1].classList.remove("hidden");
     const heights = [0, 0];
+    const col0Cards = [];
+    const col1Cards = [];
     visibleCards.forEach((card) => {
       const h = card.offsetHeight || (card.querySelectorAll(".setting-row, .switch-row, .theme-picker-row").length * 56 + 76);
-      const targetIdx = heights[0] <= heights[1] ? 0 : 1;
-      cols[targetIdx].appendChild(card);
-      heights[targetIdx] += h + 14;
+      if (heights[0] <= heights[1]) {
+        col0Cards.push(card);
+        heights[0] += h + 14;
+      } else {
+        col1Cards.push(card);
+        heights[1] += h + 14;
+      }
     });
-    hiddenCards.forEach((card) => cols[1].appendChild(card));
+    hiddenCards.forEach((card) => col1Cards.push(card));
+    _placeColumnCardsPreservingFocus(cols[0], col0Cards);
+    _placeColumnCardsPreservingFocus(cols[1], col1Cards);
   }
 
   function setSettingsGroup(group) {
@@ -1110,17 +1187,31 @@
     }, 4100);
   }
 
+  function getVisibleGrabbedItems() {
+    const gq = state.searchGrabber.trim().toLowerCase();
+    if (!gq) return state.grabbed;
+    return state.grabbed.filter((g) =>
+      String(g.filename || "").toLowerCase().includes(gq) ||
+      String(g.package_name || "").toLowerCase().includes(gq) ||
+      String(g.url || "").toLowerCase().includes(gq)
+    );
+  }
+
   function updateBadges() {
     let activeN = 0;
     let queuedN = 0;
     let pausedN = 0;
+    let pausedStartableN = 0;
     let completed = 0;
     let failedN = 0;
     let retryableFailedN = 0;
     state.downloads.forEach((d) => {
       if (["downloading", "extracting", "seeding"].includes(d.status)) activeN++;
       else if (d.status === "queued") queuedN++;
-      else if (d.status === "paused") pausedN++;
+      else if (d.status === "paused") {
+        pausedN++;
+        if (d.engine !== "webkit") pausedStartableN++;
+      }
       else if (d.status === "completed") completed++;
       else if (d.status === "failed") {
         failedN++;
@@ -1133,8 +1224,15 @@
     $("#badge-grabber").textContent = state.grabbed.length;
     $("#badge-history").textContent = completed;
 
-    const readyGrabbed = state.grabbed.filter((g) => g.status !== "error");
-    const errorGrabbedCount = state.grabbed.length - readyGrabbed.length;
+    if (!state.grabbed.length && state.searchGrabber) {
+      state.searchGrabber = "";
+      if ($("#search-grabber")) $("#search-grabber").value = "";
+    }
+
+    const isGrabFiltered = !!state.searchGrabber.trim();
+    const scopedGrabbed = getVisibleGrabbedItems();
+    const readyGrabbed = scopedGrabbed.filter((g) => g.status !== "error");
+    const errorGrabbedCount = state.grabbed.filter((g) => g.status === "error").length;
     const selectedReadyItems = readyGrabbed.filter((g) => g.selected);
     const selectedReadyCount = selectedReadyItems.length;
     const selectedBytes = selectedReadyItems.reduce((acc, g) => acc + Number(g.size_bytes || 0), 0);
@@ -1149,6 +1247,10 @@
       grabStartBtn.disabled = selectedReadyCount === 0;
       const exceedsDisk = state.diskFreeBytes > 0 && selectedBytes > state.diskFreeBytes;
       grabStartBtn.classList.toggle("disk-warn-cta", exceedsDisk);
+      const labelSpan = grabStartBtn.querySelector("span");
+      if (labelSpan && labelSpan.firstChild && labelSpan.firstChild.nodeType === 3) {
+        labelSpan.firstChild.nodeValue = isGrabFiltered ? "Start Visible (" : "Start Selected (";
+      }
       grabStartBtn.title = exceedsDisk
         ? `Selected ${formatBytes(selectedBytes)} exceeds ${formatBytes(state.diskFreeBytes)} free disk space`
         : "Send selected items to Downloads (Ctrl+Enter)";
@@ -1157,7 +1259,7 @@
     const hasGrabbed = state.grabbed.length > 0;
     const grabSearch = $("#search-grabber");
     if (grabSearch) {
-      const showGrabSearch = state.grabbed.length > 3 || !!state.searchGrabber.trim();
+      const showGrabSearch = state.grabbed.length > 3 || !!state.searchGrabber.trim() || document.activeElement === grabSearch;
       grabSearch.classList.toggle("hidden", !showGrabSearch);
     }
     const clearErrBtn = $("#btn-grabber-clear-errors");
@@ -1171,7 +1273,9 @@
     if (toggleSelBtn) {
       toggleSelBtn.classList.toggle("hidden", readyGrabbed.length === 0);
       const allReadySelected = readyGrabbed.length > 0 && selectedReadyCount === readyGrabbed.length;
-      toggleSelBtn.textContent = allReadySelected ? "Deselect All" : "Select All";
+      toggleSelBtn.textContent = allReadySelected
+        ? (isGrabFiltered ? "Deselect Visible" : "Deselect All")
+        : (isGrabFiltered ? "Select Visible" : "Select All");
       toggleSelBtn.dataset.mode = allReadySelected ? "deselect" : "select";
     }
     const grabClearBtn = $("#btn-grabber-clear");
@@ -1179,7 +1283,7 @@
     if (!hasGrabbed && state.grabberClearConfirmUntil) resetGrabberClearConfirm();
 
     const startAllBtn = $("#btn-start-all");
-    if (startAllBtn) startAllBtn.classList.toggle("hidden", pausedN === 0);
+    if (startAllBtn) startAllBtn.classList.toggle("hidden", pausedStartableN === 0);
     const pauseAllBtn = $("#btn-pause-all");
     if (pauseAllBtn) pauseAllBtn.classList.toggle("hidden", activeN + queuedN === 0);
     const clearDoneBtn = $("#btn-clear-completed");
@@ -1288,6 +1392,23 @@
     return d.status.charAt(0).toUpperCase() + d.status.slice(1);
   }
 
+  function buildChunkStripHtml(d) {
+    if (!d.chunks || d.chunks.length <= 1 || d.status === "completed" || d.status === "extracting") {
+      return "";
+    }
+    const spans = d.chunks.map((c) => Math.max(1, Number(c.end || 0) - Number(c.start || 0) + 1));
+    const cols = spans.map((s) => `${s}fr`).join(" ");
+    return `<div class="chunk-strip" style="grid-template-columns: ${cols}">
+      ${d.chunks.map((c, idx) => {
+        const span = spans[idx];
+        const done = Math.max(0, Math.min(span, Number(c.current || 0) - Number(c.start || 0)));
+        const cpct = Math.max(0, Math.min(100, (done / span) * 100));
+        const tip = `Chunk ${idx + 1}: ${cpct.toFixed(0)}% (${formatBytes(done)} / ${formatBytes(span)})`;
+        return `<div class="chunk-seg" title="${esc(tip)}"><div class="chunk-seg-fill" style="width:${cpct.toFixed(1)}%"></div></div>`;
+      }).join("")}
+     </div>`;
+  }
+
   function buildDownloadCardHtml(d, queueRanks) {
     const { pct, isConnecting, isIndet, isEmpty, pctText } = progressVisualState(d);
     const statusLabel = downloadStatusLabel(d, queueRanks);
@@ -1296,7 +1417,7 @@
       : formatBytes(d.downloaded_bytes);
     const thumbHtml = renderThumb(d);
     const nowSec = Date.now() / 1000;
-    const quotaRem = d.status === "paused" && d.quota_reset_at > nowSec ? Math.round(d.quota_reset_at - nowSec) : 0;
+    const quotaRem = d.status === "paused" && d.quota_reset_at > nowSec ? Math.ceil(d.quota_reset_at - nowSec) : 0;
     const quotaChipHtml = quotaRem > 0
       ? `<span class="chip status-quota-wait" data-quota-reset="${esc(d.quota_reset_at)}">Resets in ${esc(formatCountdown(quotaRem))}</span>`
       : "";
@@ -1304,15 +1425,7 @@
       ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>Fetching metadata…</span>` : ""}<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
       : "";
 
-    const chunkStrip = d.chunks && d.chunks.length > 1 && d.status !== "completed"
-      ? `<div class="chunk-strip" style="grid-template-columns: repeat(${d.chunks.length}, 1fr)">
-          ${d.chunks.map((c) => {
-            const span = Math.max(1, c.end - c.start + 1);
-            const cpct = Math.min(100, ((c.current - c.start) / span) * 100);
-            return `<div class="chunk-seg"><div class="chunk-seg-fill" style="width:${cpct.toFixed(1)}%"></div></div>`;
-          }).join("")}
-         </div>`
-      : "";
+    const chunkStrip = buildChunkStripHtml(d);
 
     const inspectedCls = state.inspectedId === d.id ? " inspected" : "";
     const qualityMeta = d.quality_label && d.quality_label !== "Direct" ? `<span>•</span><span>${esc(d.quality_label)}</span>` : "";
@@ -1407,7 +1520,7 @@
     const qWrap = card.querySelector('[data-role="quota-chip-wrap"]');
     if (qWrap) {
       const nowSec = Date.now() / 1000;
-      const quotaRem = d.status === "paused" && d.quota_reset_at > nowSec ? Math.round(d.quota_reset_at - nowSec) : 0;
+      const quotaRem = d.status === "paused" && d.quota_reset_at > nowSec ? Math.ceil(d.quota_reset_at - nowSec) : 0;
       const qHtml = quotaRem > 0
         ? `<span class="chip status-quota-wait" data-quota-reset="${esc(d.quota_reset_at)}">Resets in ${esc(formatCountdown(quotaRem))}</span>`
         : "";
@@ -1471,22 +1584,27 @@
 
     const chunksWrap = card.querySelector('[data-role="chunks-wrap"]');
     if (chunksWrap) {
-      if (d.chunks && d.chunks.length > 1 && d.status !== "completed") {
+      if (d.chunks && d.chunks.length > 1 && d.status !== "completed" && d.status !== "extracting") {
+        const spans = d.chunks.map((c) => Math.max(1, Number(c.end || 0) - Number(c.start || 0) + 1));
+        const cols = spans.map((s) => `${s}fr`).join(" ");
+        const stripEl = chunksWrap.querySelector(".chunk-strip");
         const existingSegs = chunksWrap.querySelectorAll(".chunk-seg-fill");
-        if (existingSegs.length === d.chunks.length) {
+        const existingParents = chunksWrap.querySelectorAll(".chunk-seg");
+        if (stripEl && existingSegs.length === d.chunks.length) {
+          if (stripEl.style.gridTemplateColumns !== cols) {
+            stripEl.style.gridTemplateColumns = cols;
+          }
           d.chunks.forEach((c, idx) => {
-            const span = Math.max(1, c.end - c.start + 1);
-            const cpct = Math.min(100, ((c.current - c.start) / span) * 100);
+            const span = spans[idx];
+            const done = Math.max(0, Math.min(span, Number(c.current || 0) - Number(c.start || 0)));
+            const cpct = Math.max(0, Math.min(100, (done / span) * 100));
             existingSegs[idx].style.width = `${cpct.toFixed(1)}%`;
+            if (existingParents[idx]) {
+              existingParents[idx].title = `Chunk ${idx + 1}: ${cpct.toFixed(0)}% (${formatBytes(done)} / ${formatBytes(span)})`;
+            }
           });
         } else {
-          chunksWrap.innerHTML = `<div class="chunk-strip" style="grid-template-columns: repeat(${d.chunks.length}, 1fr)">
-            ${d.chunks.map((c) => {
-              const span = Math.max(1, c.end - c.start + 1);
-              const cpct = Math.min(100, ((c.current - c.start) / span) * 100);
-              return `<div class="chunk-seg"><div class="chunk-seg-fill" style="width:${cpct.toFixed(1)}%"></div></div>`;
-            }).join("")}
-          </div>`;
+          chunksWrap.innerHTML = buildChunkStripHtml(d);
         }
       } else if (chunksWrap.innerHTML) {
         chunksWrap.innerHTML = "";
@@ -1663,6 +1781,9 @@
           ${formatSelect}
           ${codecSelect}
           ${liveStartToggle}
+          <button class="icon-btn" data-grab-start-one="${esc(g.id)}" title="Download this item immediately">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+          </button>
           <button class="icon-btn" data-grab-dir="${esc(g.id)}" title="Save folder: ${esc(g.save_dir || state.settings.download_dir)}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
           </button>
@@ -1764,6 +1885,7 @@
               <input type="checkbox" class="grab-checkbox" data-pkg-check="${esc(pkgName)}" ${allChecked ? "checked" : ""} ${readyItems.length === 0 ? "disabled" : ""} />
               <span class="pkg-title" title="${esc(pkgName)}">${esc(pkgName)}</span>
               <span class="chip">${items.length} files${totalBytes > 0 ? ` • ${items.some((i) => i.size_estimated) ? "~" : ""}${esc(formatBytes(totalBytes))}` : ""}</span>
+              ${readyItems.length > 0 ? `<button class="icon-btn" data-pkg-start="${esc(pkgName)}" title="Download entire package now" type="button"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>` : ""}
               <button class="icon-btn" data-pkg-dir="${esc(pkgName)}" title="Set folder for entire package" type="button">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
               </button>
@@ -1807,7 +1929,7 @@
     });
 
     const sig = `${allCompleted.length}|${state.filterCategory}|${q}|${histSort}|${state.inspectedId || ""}|` +
-      completed.map((d) => `${d.id}:${d.filename}:${d.total_bytes}:${d.completed_at}:${d.save_dir}`).join(",");
+      completed.map((d) => `${d.id}:${d.filename}:${d.total_bytes}:${d.completed_at}:${d.save_dir}:${d.password_protected ? 1 : 0}:${d.error || ""}`).join(",");
     if (sig === state.renderedHistorySig) return;
     state.renderedHistorySig = sig;
 
@@ -1829,7 +1951,10 @@
       <div class="grab-card glass-card${state.inspectedId === d.id ? " inspected" : ""}" data-id="${esc(d.id)}" data-history-card="1" data-category="${esc(d.category)}">
         <div class="cat-thumb">${renderThumb(d)}</div>
         <div class="grab-fields">
-          <div class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</div>
+          <div class="dl-title-row">
+            <span class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</span>
+            ${d.password_protected ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password and extract">🔒 Password</button>` : ""}
+          </div>
           <div class="dl-meta-row">
             <span class="dl-meta-mono">${esc(formatBytes(d.total_bytes))}</span>
             <span>•</span>
@@ -1837,6 +1962,7 @@
             <span>•</span>
             <span>${esc(d.save_dir)}</span>
           </div>
+          ${d.error ? `<div class="history-warn-line" title="${esc(d.error)}">${esc(d.error)}</div>` : ""}
         </div>
         <div class="grab-controls">
           <button class="glass-btn subtle" data-dl-act="open-file" data-id="${esc(d.id)}">Open</button>
@@ -2245,16 +2371,30 @@
     $("#modal-backdrop").classList.add("hidden");
   }
 
+  function archivePasswordDismissKey(downloadId, filename) {
+    const clean = String(filename || "")
+      .toLowerCase()
+      .replace(/\.part\d+\.rar$/i, "")
+      .replace(/\.(?:7z|zip|rar)\.\d{3}$/i, "")
+      .replace(/\.r\d{2}$/i, "")
+      .replace(/\.(?:zip|rar|7z|tar\.(?:gz|xz|bz2)|tgz|txz|tbz2)$/i, "")
+      .trim();
+    return clean || String(downloadId || "").toLowerCase();
+  }
+
   function openArchivePasswordModal(downloadId, fallbackMeta = null) {
+    dismissToastByKey(`pw:${downloadId}`);
     const item = state.downloads.find((d) => d.id === downloadId);
     const filename = (item && item.filename) || (fallbackMeta && fallbackMeta.filename) || "Archive";
-    const pkgName = (item && item.package_name) || (fallbackMeta && fallbackMeta.package_name) || "";
     const status = (item && item.status) || "downloading";
     const isCompleted = status === "completed";
+    const isExtracting = status === "extracting";
     const canPause = status === "downloading" || status === "queued";
     const desc = isCompleted
       ? `<strong>${esc(filename)}</strong> is password-protected. Enter the password to extract it now.`
-      : `<strong>${esc(filename)}</strong> is password-protected. It is downloading in the background — enter its password now so AetherDL auto-extracts it when done.`;
+      : isExtracting
+        ? `<strong>${esc(filename)}</strong> is currently extracting. Enter its password to save and retry extraction if needed.`
+        : `<strong>${esc(filename)}</strong> is password-protected. It is downloading in the background — enter its password now so AetherDL auto-extracts it when done.`;
 
     openModal(
       "Password-Protected Archive",
@@ -2296,13 +2436,13 @@
     }
 
     const markDismissed = () => {
-      const key = (pkgName || filename || downloadId).toLowerCase();
+      const key = archivePasswordDismissKey(downloadId, filename);
       if (key) state.dismissedPasswordPackages.add(key);
     };
 
     const doSubmit = () => {
-      const pw = (pwInput && pwInput.value ? pwInput.value : "").trim();
-      if (!pw) {
+      const pw = (pwInput && pwInput.value ? pwInput.value : "").replace(/[\r\n]+/g, "");
+      if (!pw.trim()) {
         showToast("Password Required", "Enter a password or click Skip.", "warning");
         if (pwInput) pwInput.focus();
         return;
@@ -2310,6 +2450,7 @@
       const saveToList = !!(saveChk && saveChk.checked);
       const latestItem = state.downloads.find((d) => d.id === downloadId);
       const latestCompleted = latestItem ? latestItem.status === "completed" : isCompleted;
+      dismissToastByKey(`pw:${downloadId}`);
       closeModal();
       callBackend("download_set_archive_password", {
         id: downloadId,
@@ -2392,7 +2533,7 @@
       hosts.forEach((h) => {
         const card = container.querySelector(`.quota-tab-card[data-quota-host="${CSS.escape(h.host)}"]`);
         if (!card) return;
-        const rem = h.reset_at > nowSec ? Math.round(h.reset_at - nowSec) : 0;
+        const rem = h.reset_at > nowSec ? Math.ceil(h.reset_at - nowSec) : 0;
         const limitBytes = Number(h.soft_limit_bytes || 0);
         const winHours = Math.max(1, Math.round(Number(h.window_seconds || 3600) / 3600));
         const pct = limitBytes > 0 ? Math.min(100, (h.used_bytes / limitBytes) * 100) : (rem > 0 ? 100 : (h.used_bytes > 0 ? 18 : 0));
@@ -2436,7 +2577,7 @@
 
     state.renderedQuotaKeys = nextKeys;
     container.innerHTML = hosts.map((h) => {
-      const rem = h.reset_at > nowSec ? Math.round(h.reset_at - nowSec) : 0;
+      const rem = h.reset_at > nowSec ? Math.ceil(h.reset_at - nowSec) : 0;
       const limitBytes = Number(h.soft_limit_bytes || 0);
       const winHours = Math.max(1, Math.round(Number(h.window_seconds || 3600) / 3600));
       const pct = limitBytes > 0 ? Math.min(100, (h.used_bytes / limitBytes) * 100) : (rem > 0 ? 100 : (h.used_bytes > 0 ? 18 : 0));
@@ -2520,12 +2661,17 @@
     let validPattern = false;
     const updatePreview = () => {
       const val = patIn.value.trim();
+      const hasValidScheme = /^(?:https?|ftps?|hxxps?):\/\/\S+/i.test(val);
       const m = val.match(/\[(\d{1,5})-(\d{1,5})\]/);
-      if (!m) {
+      if (!m || !hasValidScheme) {
         validPattern = false;
         grabBtn.disabled = true;
         dlBtn.disabled = true;
-        preview.textContent = val ? "Add a range token like [01-10] inside the URL." : "Enter a URL containing [01-10], e.g. https://example.com/archive.part[01-05].rar";
+        preview.textContent = !val
+          ? "Enter a URL containing [01-10], e.g. https://example.com/archive.part[01-05].rar"
+          : !hasValidScheme
+            ? "URL must start with http://, https://, ftp://, or ftps://."
+            : "Add a range token like [01-10] inside the URL.";
         return;
       }
       const s = Number(m[1]);
@@ -2674,7 +2820,7 @@
           let statusRight = "";
           if (p.status === "update_available" || p.status === "not_installed") {
             statusRight = `
-              <button class="glass-btn primary glow-cta" type="button" data-upd-pkg="${esc(p.name)}" ${isUpdating || state.updaterChecking ? "disabled" : ""}>
+              <button class="glass-btn primary glow-cta" type="button" data-upd-pkg="${esc(p.name)}" ${isBusy ? "disabled" : ""}>
                 ${isUpdating ? "Updating…" : p.current_version ? "Update" : "Install"}
               </button>`;
           } else if (p.status === "error") {
@@ -2786,19 +2932,23 @@
       updateBadges();
       renderGrabber(false);
     } else if (name === "settings_updated") {
-      Object.assign(state.settings, payload || {});
-      if (typeof payload.disk_free_bytes === "number") state.diskFreeBytes = payload.disk_free_bytes;
+      const cleanPayload = { ...(payload || {}) };
+      if (typeof cleanPayload.disk_free_bytes === "number") state.diskFreeBytes = cleanPayload.disk_free_bytes;
+      if (typeof cleanPayload.disk_total_bytes === "number") state.diskTotalBytes = cleanPayload.disk_total_bytes;
+      delete cleanPayload.disk_free_bytes;
+      delete cleanPayload.disk_total_bytes;
+      Object.assign(state.settings, cleanPayload);
       applyVisualSettings();
     } else if (name === "updates_checked") {
       state.updaterData = payload;
     } else if (name === "window_state_changed") {
-      applyWindowState(!!(payload && payload.maximized));
+      applyWindowState(payload || {});
     } else if (name === "navigate_view" && payload && payload.view) {
       switchView(payload.view);
     } else if (name === "archive_password_detected" && payload) {
       const did = payload.id || "";
       const fname = payload.filename || "Archive";
-      const pkgKey = String(payload.package_name || fname || did).toLowerCase();
+      const pkgKey = archivePasswordDismissKey(did, fname);
       const hasPwds = !!payload.has_passwords;
       const isCont = !!payload.is_continuation;
       if (!isCont) {
@@ -2806,7 +2956,9 @@
           ? `${fname} is encrypted — will try your saved Archive Passwords on extract.`
           : `${fname} is encrypted and no Archive Passwords are saved yet.`;
         showToast("Password-Protected Archive", msg, "warning", {
+          key: `pw:${did}`,
           persistent: true,
+          dismissOnClick: true,
           onClick: () => openArchivePasswordModal(did, payload),
           hint: "Click to enter password →",
         });
@@ -2949,8 +3101,12 @@
         const flushPromise = focusedName
           ? callBackend("grabber_update_item", { id: focusedName.dataset.grabName, filename: focusedName.value }).catch(() => {})
           : Promise.resolve();
+        const isFiltered = !!state.searchGrabber.trim();
+        const startPayload = isFiltered
+          ? { ids: getVisibleGrabbedItems().filter((g) => g.status !== "error" && g.selected).map((g) => g.id) }
+          : {};
         flushPromise.then(() =>
-          callBackend("grabber_start_selected")
+          callBackend("grabber_start_selected", startPayload)
             .then((r) => {
               if (r && r.started > 0) switchView("downloads");
             })
@@ -2991,8 +3147,13 @@
     }
   }
 
-  function applyWindowState(isMax) {
+  function applyWindowState(ws) {
+    const isMax = typeof ws === "boolean" ? ws : !!(ws && ws.maximized);
+    const isFs = typeof ws === "object" && !!(ws && ws.fullscreen);
+    const isTiled = typeof ws === "object" && !!(ws && ws.tiled);
     document.documentElement.classList.toggle("is-maximized", isMax);
+    document.documentElement.classList.toggle("is-fullscreen", isFs);
+    document.documentElement.classList.toggle("is-tiled", isTiled);
     const maxBtn = $("#btn-win-max");
     if (maxBtn) {
       maxBtn.title = isMax ? "Restore" : "Maximize";
@@ -3227,10 +3388,47 @@
     $("#btn-pause-all").addEventListener("click", () => runCommand("pause-all"));
     $("#btn-clear-completed").addEventListener("click", (e) => handleClearCompletedClick(e.currentTarget));
 
+    // Keyboard navigation inside custom glass select popover
+    const selectPortal = $("#glass-select-portal");
+    if (selectPortal) {
+      selectPortal.addEventListener("keydown", (e) => {
+        if (selectPortal.classList.contains("hidden")) return;
+        const opts = Array.from(selectPortal.querySelectorAll(".portal-opt:not(:disabled)"));
+        if (!opts.length) return;
+        const curIdx = Math.max(0, opts.indexOf(document.activeElement));
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          opts.forEach((b) => b.classList.remove("kb-active"));
+          const nextIdx = e.key === "ArrowDown"
+            ? (curIdx + 1) % opts.length
+            : (curIdx - 1 + opts.length) % opts.length;
+          opts[nextIdx].classList.add("kb-active");
+          opts[nextIdx].focus();
+        } else if (e.key === "Home" || e.key === "End") {
+          e.preventDefault();
+          opts.forEach((b) => b.classList.remove("kb-active"));
+          const targetIdx = e.key === "Home" ? 0 : opts.length - 1;
+          opts[targetIdx].classList.add("kb-active");
+          opts[targetIdx].focus();
+        } else if (e.key === "Enter" || e.key === " ") {
+          if (document.activeElement && selectPortal.contains(document.activeElement)) {
+            e.preventDefault();
+            document.activeElement.click();
+          }
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          const prevTrig = activeSelectTrigger;
+          closeSelectPortal();
+          if (prevTrig) prevTrig.focus();
+        }
+      });
+    }
+
     // LinkGrabber toolbar & batch controls
     if ($("#search-grabber")) {
       $("#search-grabber").addEventListener("input", (e) => {
         state.searchGrabber = e.target.value;
+        updateBadges();
         renderGrabber(true);
       });
     }
@@ -3259,7 +3457,12 @@
     if ($("#btn-grabber-toggle-sel")) {
       $("#btn-grabber-toggle-sel").addEventListener("click", (e) => {
         const shouldSelect = e.currentTarget.dataset.mode !== "deselect";
-        callBackend("grabber_toggle_all", { selected: shouldSelect });
+        if (state.searchGrabber.trim()) {
+          const visIds = getVisibleGrabbedItems().filter((g) => g.status !== "error").map((g) => g.id);
+          Promise.all(visIds.map((id) => callBackend("grabber_update_item", { id, selected: shouldSelect }))).catch(() => {});
+        } else {
+          callBackend("grabber_toggle_all", { selected: shouldSelect });
+        }
       });
     }
     if ($("#btn-grabber-clear-errors")) {
@@ -3305,8 +3508,11 @@
           $("#search-downloads").value = "";
           $$("#view-downloads .filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.filter === "all"));
           $$(".cat-filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.catFilter === "all"));
+          syncActiveCategoryChips();
           state.renderedDownloadIds = [];
+          state.renderedHistorySig = "";
           renderDownloads();
+          renderHistory();
         }
         return;
       }
@@ -3351,6 +3557,7 @@
       }
     });
     dlList.addEventListener("dblclick", (e) => {
+      if (e.target.closest("[data-dl-act], button, input, select, a")) return;
       const card = e.target.closest(".dl-card[data-id]");
       if (!card) return;
       const item = state.downloads.find((d) => d.id === card.dataset.id);
@@ -3363,6 +3570,16 @@
 
     // Custom Right-Click Context Menu across the app
     document.addEventListener("contextmenu", (e) => {
+      const targetEl = e.target;
+      const isTextInput =
+        targetEl &&
+        ((targetEl.tagName === "TEXTAREA") ||
+          (targetEl.tagName === "INPUT" && !["checkbox", "radio", "range", "button", "submit", "color"].includes((targetEl.type || "").toLowerCase())));
+      const hasSelection = !!(window.getSelection && String(window.getSelection() || "").trim());
+      if (isTextInput || hasSelection) {
+        closeContextMenu();
+        return;
+      }
       e.preventDefault();
       const card = e.target.closest(".dl-card[data-id]");
       if (card) {
@@ -3511,7 +3728,7 @@
         return;
       }
 
-      if (e.target.closest("#omnibar-shell, .cards-scroll")) {
+      if (e.target.closest("#omnibar-shell, #downloads-list, #grabber-list")) {
         showContextMenu(e.clientX, e.clientY, [
           { idx: 1, label: "Paste & Analyze in LinkGrabber", hint: "Ctrl+Shift+V", run: () => runCommand("paste-grab") },
           {
@@ -3534,6 +3751,17 @@
     });
 
     // Delegated History actions
+    $("#history-list").addEventListener("dblclick", (e) => {
+      if (e.target.closest("[data-dl-act], button, input, select, a")) return;
+      const card = e.target.closest("[data-history-card][data-id]");
+      if (!card) return;
+      const item = state.downloads.find((d) => d.id === card.dataset.id);
+      if (item) {
+        callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch((err) =>
+          showToast("Open Failed", err.message, "error")
+        );
+      }
+    });
     $("#history-list").addEventListener("click", (e) => {
       const emptyBtn = e.target.closest("[data-hist-empty-act]");
       if (emptyBtn && emptyBtn.dataset.histEmptyAct === "clear-search") {
@@ -3541,6 +3769,10 @@
         state.filterCategory = "all";
         $("#search-history").value = "";
         $$(".cat-filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.catFilter === "all"));
+        syncActiveCategoryChips();
+        state.renderedDownloadIds = [];
+        state.renderedHistorySig = "";
+        renderDownloads();
         renderHistory();
         return;
       }
@@ -3555,6 +3787,7 @@
         if (act === "open-file") callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr);
         else if (act === "open-folder") callBackend("open_folder", { path: item.save_dir }).catch(onErr);
         else if (act === "inspect") inspectDownload(id, false);
+        else if (act === "archive-password") openArchivePasswordModal(id);
         else if (act === "redownload") {
           callBackend("download_redownload", { id })
             .then(() => showToast("Queued", `Re-downloading ${item.filename}`, "info", { onClick: () => switchView("downloads"), hint: "View in Downloads →" }))
@@ -3648,6 +3881,22 @@
         }
         return;
       }
+      const pkgStart = e.target.closest("[data-pkg-start]");
+      if (pkgStart) {
+        e.stopPropagation();
+        const pkgName = pkgStart.dataset.pkgStart;
+        const pkgIds = getVisibleGrabbedItems()
+          .filter((x) => (x.package_name || "Grabbed Links") === pkgName && x.status !== "error")
+          .map((x) => x.id);
+        if (pkgIds.length) {
+          callBackend("grabber_start_selected", { ids: pkgIds })
+            .then((r) => {
+              if (r && r.started > 0) switchView("downloads");
+            })
+            .catch((err) => showToast("Start Package Failed", err.message, "error"));
+        }
+        return;
+      }
       const pkgRm = e.target.closest("[data-pkg-rm]");
       if (pkgRm) {
         e.stopPropagation();
@@ -3710,6 +3959,24 @@
         );
         return;
       }
+      const startOne = e.target.closest("[data-grab-start-one]");
+      if (startOne) {
+        const gid = startOne.dataset.grabStartOne;
+        const focusedName = document.activeElement && document.activeElement.hasAttribute("data-grab-name")
+          ? document.activeElement
+          : null;
+        const flushP = focusedName && focusedName.dataset.grabName === gid
+          ? callBackend("grabber_update_item", { id: gid, filename: focusedName.value }).catch(() => {})
+          : Promise.resolve();
+        flushP.then(() =>
+          callBackend("grabber_start_selected", { ids: [gid] })
+            .then((r) => {
+              if (r && r.started > 0) switchView("downloads");
+            })
+            .catch((err) => showToast("Start Failed", err.message, "error"))
+        );
+        return;
+      }
       const rm = e.target.closest("[data-grab-rm]");
       if (rm) {
         callBackend("grabber_remove", { id: rm.dataset.grabRm });
@@ -3738,7 +4005,12 @@
       $("#btn-add-archive-pw").addEventListener("click", addArchivePasswordsFromInput);
     }
     if ($("#set-archive-pw-input")) {
-      $("#set-archive-pw-input").addEventListener("keydown", (e) => {
+      const pwArea = $("#set-archive-pw-input");
+      pwArea.addEventListener("input", () => {
+        pwArea.style.height = "auto";
+        pwArea.style.height = `${Math.min(120, Math.max(34, pwArea.scrollHeight))}px`;
+      });
+      pwArea.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           addArchivePasswordsFromInput();
@@ -3746,7 +4018,28 @@
       });
     }
     if ($("#btn-clear-archive-pw")) {
-      $("#btn-clear-archive-pw").addEventListener("click", () => updateSetting({ archive_passwords: [] }));
+      let clearPwConfirmUntil = 0;
+      const clearPwBtn = $("#btn-clear-archive-pw");
+      clearPwBtn.addEventListener("click", () => {
+        const now = Date.now();
+        if (clearPwConfirmUntil > now) {
+          clearPwConfirmUntil = 0;
+          clearPwBtn.textContent = "Clear";
+          clearPwBtn.classList.remove("btn-danger-outline");
+          updateSetting({ archive_passwords: [] });
+          return;
+        }
+        clearPwConfirmUntil = now + 4000;
+        clearPwBtn.textContent = "Clear All?";
+        clearPwBtn.classList.add("btn-danger-outline");
+        setTimeout(() => {
+          if (clearPwConfirmUntil && Date.now() >= clearPwConfirmUntil) {
+            clearPwConfirmUntil = 0;
+            clearPwBtn.textContent = "Clear";
+            clearPwBtn.classList.remove("btn-danger-outline");
+          }
+        }, 4100);
+      });
     }
     $("#set-max-concurrent").addEventListener("input", (e) => {
       $("#val-max-concurrent").textContent = e.target.value;
@@ -3937,7 +4230,10 @@
           stEl.textContent = "Verifying key…";
           stEl.style.color = "";
         }
-        updateSetting({ debrid_provider: prov, debrid_api_key: key }).then(() =>
+        const needsSave =
+          prov !== (state.settings.debrid_provider || "none") ||
+          key !== (state.settings.debrid_api_key || "");
+        (needsSave ? updateSetting({ debrid_provider: prov, debrid_api_key: key }) : Promise.resolve()).then(() =>
           callBackend("debrid_test", { provider: prov, api_key: key })
         ).then((res) => {
           if (stEl) {
@@ -4063,12 +4359,19 @@
             (f.type && f.type.startsWith("text/")) ||
             /\.(txt|urls|list|m3u8?|csv|html?|htm|md|log)$/i.test(lowName);
           if (isTextLike && f.size < 2 * 1024 * 1024) {
-            handledTextFiles++;
-            chunks.push(await f.text());
+            try {
+              const body = await f.text();
+              if (body) {
+                handledTextFiles++;
+                chunks.push(body);
+              }
+            } catch (_readErr) {
+              // Ignore unreadable dropped files
+            }
           }
         }
         if (chunks.length) text = chunks.join("\n");
-        else if (/^file:\/\//i.test(text.trim())) text = "";
+        else if (/^(?:file:\/\/|\/)/i.test(text.trim())) text = "";
       }
       if (droppedFilesCount > 0 && !handledTorrent && handledTextFiles === 0 && !text.trim()) {
         showToast("Unsupported File Drop", "Drop URLs, magnets, .torrent files, or plain-text link lists (.txt).", "warning");
@@ -4083,14 +4386,17 @@
     });
 
     // Live 1s countdown ticker for host quota reset pills (idle-safe: no DOM churn when no cooldowns exist)
+    let prevActiveQuotaCount = 0;
     setInterval(() => {
       const countdownEls = $$("[data-quota-reset]");
       const nowSec = Date.now() / 1000;
-      let anyFinished = false;
+      const liveCooldowns = ((state.quotas && state.quotas.hosts) || []).filter((h) => h.reset_at > nowSec).length;
+      let anyFinished = prevActiveQuotaCount > 0 && liveCooldowns < prevActiveQuotaCount;
+      prevActiveQuotaCount = liveCooldowns;
       if (countdownEls.length) {
         countdownEls.forEach((el) => {
           const resetAt = Number(el.dataset.quotaReset || 0);
-          const rem = Math.max(0, Math.round(resetAt - nowSec));
+          const rem = Math.max(0, Math.ceil(resetAt - nowSec));
           const nextText = rem > 0 ? `Resets in ${formatCountdown(rem)}` : "Ready";
           if (el.textContent !== nextText) {
             el.textContent = nextText;
@@ -4117,7 +4423,10 @@
     // Global Keyboard Shortcuts (modal focus-trap, clean modifier gating, and / quick-search)
     document.addEventListener("keydown", (e) => {
       const activeEl = document.activeElement;
-      const inEditable = ["INPUT", "TEXTAREA"].includes(activeEl?.tagName);
+      const inEditable =
+        activeEl?.tagName === "TEXTAREA" ||
+        (activeEl?.tagName === "INPUT" &&
+          !["checkbox", "radio", "range", "button", "submit", "color"].includes((activeEl.type || "").toLowerCase()));
       const modalOpen = !$("#modal-backdrop").classList.contains("hidden");
 
       if (modalOpen && e.key === "Tab") {
@@ -4262,7 +4571,11 @@
         state.installedPackages = data.installed_packages || {};
         if (data.quotas) state.quotas = data.quotas;
 
-        applyWindowState(!!data.maximized);
+        applyWindowState({
+          maximized: !!data.maximized,
+          fullscreen: !!data.fullscreen,
+          tiled: !!data.tiled,
+        });
         applyVisualSettings();
         renderThroughput();
         updateBadges();
@@ -4270,6 +4583,9 @@
         renderGrabber(true);
         renderHistory();
         renderQuotasView();
+        if (data.initial_view) {
+          switchView(data.initial_view);
+        }
 
         callBackend("cookies_browsers")
           .then((res) => {

@@ -94,8 +94,53 @@ class DownloadItem:
     last_modified: str = ""
     password_protected: bool = False
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self, *, for_ui: bool = False) -> dict[str, Any]:
+        res_url = self.resolved_url
+        if for_ui and res_url.startswith("torrent-b64://"):
+            res_url = ""
+        return {
+            "url": self.url,
+            "filename": self.filename,
+            "package_name": self.package_name,
+            "save_dir": self.save_dir,
+            "id": self.id,
+            "resolved_url": res_url,
+            "engine": self.engine,
+            "format_id": self.format_id,
+            "quality_label": self.quality_label,
+            "category": self.category,
+            "thumbnail": self.thumbnail,
+            "total_bytes": self.total_bytes,
+            "downloaded_bytes": self.downloaded_bytes,
+            "speed_bps": self.speed_bps,
+            "eta_seconds": self.eta_seconds,
+            "status": self.status,
+            "error": self.error,
+            "chunks": [dict(c) for c in self.chunks] if self.chunks else [],
+            "supports_range": self.supports_range,
+            "created_at": self.created_at,
+            "completed_at": self.completed_at,
+            "auto_extract": self.auto_extract,
+            "priority": self.priority,
+            "sha256": self.sha256,
+            "bitrate_kbps": self.bitrate_kbps,
+            "is_live": self.is_live,
+            "live_from_start": self.live_from_start,
+            "container": self.container,
+            "codec": self.codec,
+            "ydl_format_spec": self.ydl_format_spec,
+            "extra_headers": {} if for_ui else dict(self.extra_headers or {}),
+            "host_key": self.host_key,
+            "quota_reset_at": self.quota_reset_at,
+            "seeders": self.seeders,
+            "peers": self.peers,
+            "upload_bps": self.upload_bps,
+            "share_ratio": self.share_ratio,
+            "torrent_gid": self.torrent_gid,
+            "etag": self.etag,
+            "last_modified": self.last_modified,
+            "password_protected": self.password_protected,
+        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DownloadItem":
@@ -186,8 +231,11 @@ class GrabbedItem:
     can_open_browser: bool = False
     speed_tier: str = ""  # debrid | fast | standard | throttled | ""
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self, *, for_ui: bool = False) -> dict[str, Any]:
+        d = asdict(self)
+        if for_ui and str(d.get("resolved_url") or "").startswith("torrent-b64://"):
+            d["resolved_url"] = ""
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GrabbedItem":

@@ -201,6 +201,7 @@ def extract_probe_info(resp: httpx.Response) -> dict[str, Any]:
         "content_length": clen,
         "supports_range": supports_range,
         "filename": filename,
+        "has_content_disposition": bool(cd_name),
         "is_attachment": is_attachment,
         "is_html": ctype in ("text/html", "application/xhtml+xml"),
         "etag": (resp.headers.get("etag") or "").strip(),
@@ -215,7 +216,10 @@ def probe_http(
     cookies: Any = None,
 ) -> dict[str, Any]:
     """Perform fast HEAD (with Range GET & Referer fallback) probe to inspect headers."""
-    base_headers: dict[str, str] = {"User-Agent": user_agent or USER_AGENT}
+    base_headers: dict[str, str] = {
+        "User-Agent": user_agent or USER_AGENT,
+        "Accept-Encoding": "identity",
+    }
     if extra_headers:
         lower_existing = {k.lower(): k for k in base_headers}
         for k, v in extra_headers.items():
@@ -247,7 +251,12 @@ def probe_http(
             if not has_referer:
                 req_hdrs["Referer"] = origin_referer(url)
             with client.stream("GET", url, headers=req_hdrs) as stream_resp:
-                return extract_probe_info(stream_resp)
+                if stream_resp.status_code not in (403, 416, 501):
+                    return extract_probe_info(stream_resp)
+            # Plain streaming GET fallback when server rejects both HEAD and Range (e.g. 0-byte file or strict non-Range)
+            plain_hdrs = {} if has_referer else {"Referer": origin_referer(url)}
+            with client.stream("GET", url, headers=plain_hdrs) as plain_resp:
+                return extract_probe_info(plain_resp)
 
         head_info = extract_probe_info(resp)
         head_ar = (resp.headers.get("accept-ranges") or "").lower()

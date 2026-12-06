@@ -155,18 +155,21 @@ class QuotaTracker:
         self.db = db
         self._cache_lock = threading.Lock()
         self._cache_ts: float = 0.0
+        self._cache_gen: int = 0
         self._cached_cooldowns: dict[str, dict[str, Any]] = {}
         self._cached_usage: dict[str, int] = {}
 
     def _invalidate_cache(self) -> None:
         with self._cache_lock:
             self._cache_ts = 0.0
+            self._cache_gen += 1
 
     def _load_cached_state(self) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
         now_mono = time.monotonic()
         with self._cache_lock:
             if self._cache_ts > 0.0 and (now_mono - self._cache_ts) < 5.0:
                 return dict(self._cached_cooldowns), dict(self._cached_usage)
+            read_gen = self._cache_gen
         cooldowns = self.db.get_all_host_cooldowns()
         all_keys: list[str] = list(QUOTA_HOSTS.keys())
         for ck in cooldowns:
@@ -178,9 +181,10 @@ class QuotaTracker:
         }
         usage = self.db.get_rolling_quota_totals(windows)
         with self._cache_lock:
-            self._cached_cooldowns = dict(cooldowns)
-            self._cached_usage = dict(usage)
-            self._cache_ts = time.monotonic()
+            if self._cache_gen == read_gen:
+                self._cached_cooldowns = dict(cooldowns)
+                self._cached_usage = dict(usage)
+                self._cache_ts = time.monotonic()
         return cooldowns, usage
 
     def get_active_cooldown(self, host_key: str) -> float:

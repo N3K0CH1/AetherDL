@@ -216,6 +216,11 @@ def is_preintercept_download_url(
         return False
 
     query_items = [(k.lower(), v.lower()) for k, v in parse_qsl(parsed.query or "", keep_blank_values=True)]
+    # Never pre-intercept OAuth / SSO / login callbacks carrying ?token= or ?key=
+    if any(k in ("client_id", "redirect_uri", "response_type", "oauth_token", "samlrequest", "code_challenge") for k, _ in query_items):
+        return False
+    if any(seg in path_low for seg in ("/oauth", "/sso/", "/authorize", "/callback", "/signin", "/sign-in")):
+        return False
     has_attachment_query = any(
         k in ("response-content-disposition", "content-disposition", "disposition") and "attachment" in v
         for k, v in query_items
@@ -390,6 +395,8 @@ def is_known_ad_url(url: str) -> bool:
     """Return True when url points to a known popunder / ad-redirect host."""
     host = (urlparse(url or "").hostname or "").lower()
     if not host:
+        return False
+    if is_debrid_only_host(url) or is_file_host(url):
         return False
     if any(host == dom or host.endswith(f".{dom}") for dom in _KNOWN_AD_DOMAIN_SUFFIXES):
         return True
@@ -591,7 +598,7 @@ def _cookie_header_for_url(cookies: list[dict[str, Any]], url: str) -> str:
         if not name:
             continue
         domain = str(c.get("domain") or "").lower().lstrip(".")
-        if domain and req_host != domain and not req_host.endswith(f".{domain}"):
+        if not domain or (req_host != domain and not req_host.endswith(f".{domain}")):
             continue
         cpath = str(c.get("path") or "/") or "/"
         if cpath != "/" and not (
@@ -1088,11 +1095,19 @@ class AetherCaptureWindow:
         self.blocked_lbl.set_visible(True)
 
     def _on_create_popup(self, _wv: Any, nav_action: Any) -> Any:
-        # Allow same-site / verification popups inside this capture view; drop third-party ad popups
+        # Allow same-site / verification / unwrap / CDN download popups inside this capture view; drop ad popups
         try:
             req = nav_action.get_request()
             uri = req.get_uri() if req else ""
-            if uri and is_allowed_capture_navigation(uri, self._origin_url or self.current_uri()):
+            base = self._origin_url or self.current_uri()
+            allow_cdn = bool(
+                uri
+                and not is_known_ad_url(uri)
+                and (is_preintercept_download_url(uri, base) or is_direct_extension(uri))
+            )
+            if uri and not is_known_ad_url(uri) and (
+                self._unwrap_mode or allow_cdn or is_allowed_capture_navigation(uri, base)
+            ):
                 self.webview.load_uri(uri)
             elif uri:
                 self._note_blocked_ad()
@@ -1483,6 +1498,7 @@ class ChromiumCaptureManager:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=1.0)
                 except Exception:
                     pass
 
@@ -1525,21 +1541,23 @@ class ChromiumCaptureManager:
                     return
                 self._terminate_proc()
 
-            # Remove stale Chromium profile singleton locks left by prior crashes
-            for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
-                lp = profile_dir / lock_name
-                if lp.is_symlink() or lp.exists():
-                    stale = True
-                    if lock_name == "SingletonLock" and lp.is_symlink():
-                        try:
-                            target = os.readlink(lp)
-                            pid_str = target.rsplit("-", 1)[-1]
-                            if pid_str.isdigit():
-                                os.kill(int(pid_str), 0)
-                                stale = False
-                        except (OSError, ValueError):
-                            stale = True
-                    if stale:
+            # Remove stale Chromium profile singleton locks left by prior crashes.
+            # Evaluate liveness ONCE from SingletonLock before touching SingletonSocket/SingletonCookie.
+            lock_path = profile_dir / "SingletonLock"
+            profile_is_live = False
+            if lock_path.is_symlink():
+                try:
+                    target = os.readlink(lock_path)
+                    pid_str = target.rsplit("-", 1)[-1]
+                    if pid_str.isdigit():
+                        os.kill(int(pid_str), 0)
+                        profile_is_live = True
+                except (OSError, ValueError):
+                    profile_is_live = False
+            if not profile_is_live:
+                for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                    lp = profile_dir / lock_name
+                    if lp.is_symlink() or lp.exists():
                         try:
                             lp.unlink()
                         except OSError:
@@ -1641,7 +1659,10 @@ class ChromiumCaptureManager:
                         break
                 # Navigate only AFTER CDP download/fetch hooks are armed so fast 302s are never missed
                 if not self._navigate_existing(clean):
-                    ws.call("Target.createTarget", {"url": clean}, timeout=4.0)
+                    created = ws.call("Target.createTarget", {"url": clean}, timeout=4.0)
+                    new_tid = str((created or {}).get("targetId") or "")
+                    if new_tid:
+                        self._bind_primary_target(new_tid)
             except Exception as exc:
                 self._terminate_proc()
                 raise RuntimeError(f"Failed initializing Chromium CDP capture: {exc}") from exc
@@ -1747,7 +1768,22 @@ class ChromiumCaptureManager:
             if need_bind:
                 threading.Thread(target=self._bind_primary_target, args=(tid,), daemon=True).start()
             if not is_primary:
-                if turl and not turl.startswith("about:"):
+                if turl and not turl.startswith(("about:", "data:", "blob:")):
+                    if (
+                        unwrap
+                        and not is_known_ad_url(turl)
+                        and not is_ad_shortener_host(turl)
+                        and (is_file_host(turl) or is_media_host(turl) or is_direct_extension(turl) or turl.lower().startswith("magnet:"))
+                    ):
+                        with self._lock:
+                            self._unwrap_mode = False
+                            grabbed_id = self._context.get("grabbed_id", "")
+                        threading.Thread(
+                            target=self._handle_unwrap,
+                            args=(grabbed_id, turl),
+                            daemon=True,
+                        ).start()
+                        return
                     allow_cdn_popup = (
                         not is_known_ad_url(turl)
                         and (is_preintercept_download_url(turl, orig_url) or is_direct_extension(turl))
@@ -1924,7 +1960,8 @@ class ChromiumCaptureManager:
                 cutoff = now - 2.0
                 while win and win[0][0] < cutoff:
                     win.pop(0)
-                bps = sum(b for _, b in win) / 2.0
+                span = max(0.25, min(2.0, now - win[0][0])) if len(win) > 1 else 0.5
+                bps = sum(b for _, b in win) / span
                 mode = st["handoff_mode"]
                 dl_item: DownloadItem | None = st.get("dl_item")
                 cancelled = st["cancelled"]
@@ -1968,10 +2005,18 @@ class ChromiumCaptureManager:
                         daemon=True,
                     ).start()
             elif state_str == "canceled":
+                should_close_empty = False
                 with self._lock:
                     st = self._live_downloads.pop(guid, {})
                     if st:
                         st["failed_early"] = "Browser download cancelled"
+                    should_close_empty = bool(
+                        st.get("cancelled")
+                        and not any(
+                            x.get("handoff_mode") == "browser" and not x.get("cancelled")
+                            for x in self._live_downloads.values()
+                        )
+                    )
                 part_path = st.get("part_path")
                 if part_path:
                     for cand in (Path(part_path), Path(f"{part_path}.crdownload")):
@@ -1983,6 +2028,8 @@ class ChromiumCaptureManager:
                 dl_item = st.get("dl_item")
                 if st.get("handoff_mode") == "browser" and not st.get("cancelled") and dl_item is not None:
                     self.bridge.downloader.fail_webkit_download(dl_item.id, "Browser download cancelled")
+                if should_close_empty:
+                    threading.Thread(target=self.close_window, kwargs={"force": False}, daemon=True).start()
 
     def _handle_unwrap(self, grabbed_id: str, final_url: str) -> None:
         self._export_cookies()
@@ -2147,11 +2194,16 @@ class ChromiumCaptureManager:
                 route_mode = "browser"
 
         if route_mode == "http" and probe_info is not None:
+            best_name = (
+                str(probe_info.get("filename") or "")
+                if probe_info.get("has_content_disposition")
+                else (cap_state["filename"] or str(probe_info.get("filename") or ""))
+            )
             dl_item = _make_capture_download_item(
                 cap_state,
                 engine="http",
                 resolved_url=str(probe_info.get("resolved_url") or final_url),
-                filename=sanitize_filename(str(probe_info.get("filename") or cap_state["filename"])),
+                filename=sanitize_filename(best_name or "capture_download"),
                 size_bytes=max(int(probe_info.get("content_length") or 0), cap_state["total_bytes"]),
                 supports_range=bool(probe_info.get("supports_range")),
                 extra_headers=extra_headers,
@@ -2273,7 +2325,10 @@ class ChromiumCaptureManager:
 
     def close_window(self, force: bool = True) -> None:
         with self._lock:
-            has_active = any(st.get("handoff_mode") == "browser" for st in self._live_downloads.values())
+            has_active = any(
+                st.get("handoff_mode") == "browser" and not st.get("cancelled")
+                for st in self._live_downloads.values()
+            )
             if not force and has_active:
                 return
             ws = self._ws
@@ -2497,15 +2552,13 @@ class CaptureSessionManager:
     def _on_unwrapped_url(self, final_url: str) -> None:
         with self._lock:
             grabbed_id = self._context.get("grabbed_id", "")
-
-        def _close_ui() -> bool:
-            self.close_window()
-            return False
-
-        if GLib is not None:
-            GLib.idle_add(_close_ui)
-        else:
-            self.close_window()
+        if self._chromium.is_running():
+            self._chromium.close_window(force=False)
+        if self._window is not None:
+            if GLib is not None:
+                GLib.idle_add(lambda: (self.close_window(), False)[1])
+            else:
+                self.close_window()
         self.bridge.on_capture_unwrapped(grabbed_id, final_url)
 
     def _on_capture_load_finished(self) -> None:
@@ -2827,11 +2880,16 @@ class CaptureSessionManager:
                 route_mode = "webkit"
 
         if route_mode == "http" and probe_info is not None:
+            best_name = (
+                str(probe_info.get("filename") or "")
+                if probe_info.get("has_content_disposition")
+                else (cap_state["filename"] or str(probe_info.get("filename") or ""))
+            )
             dl_item = self._build_download_item(
                 cap_state,
                 engine="http",
                 resolved_url=str(probe_info.get("resolved_url") or final_url),
-                filename=sanitize_filename(str(probe_info.get("filename") or cap_state["filename"])),
+                filename=sanitize_filename(best_name or "capture_download"),
                 size_bytes=max(int(probe_info.get("content_length") or 0), cap_state["total_bytes"]),
                 supports_range=bool(probe_info.get("supports_range")),
                 extra_headers=extra_headers,
@@ -2976,7 +3034,8 @@ class CaptureSessionManager:
             cutoff = now - 2.0
             while win and win[0][0] < cutoff:
                 win.pop(0)
-            bps = sum(b for _, b in win) / 2.0
+            span = max(0.25, min(2.0, now - win[0][0])) if len(win) > 1 else 0.5
+            bps = sum(b for _, b in win) / span
             mode = cap_state.get("handoff_mode")
             dl_item: DownloadItem | None = cap_state.get("dl_item")
             done_b = int(cap_state["bytes_received"])

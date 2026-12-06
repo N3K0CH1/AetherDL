@@ -157,7 +157,9 @@ html, body {
   box-shadow: inset 0 1px 0 var(--specular-top);
 }
 
-html.is-maximized .window-shell {
+html.is-maximized .window-shell,
+html.is-fullscreen .window-shell,
+html.is-tiled .window-shell {
   border-radius: 0;
   border-color: transparent;
 }
@@ -1208,6 +1210,10 @@ html[data-theme="light"] .settings-card::before {
   pointer-events: none !important;
   width: 0 !important;
   height: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  margin: 0 !important;
+  overflow: hidden !important;
 }
 
 /* Custom Liquid Glass Popover Portal for Selects & Context Menus */
@@ -1804,8 +1810,11 @@ html[data-theme="light"] .progress-track {
 }
 
 .dl-card.status-downloading .progress-track:not(.is-empty):not(.indeterminate):not(.connecting) .progress-fill::after,
-.insp-progress-track.status-downloading:not(.is-empty):not(.indeterminate) .progress-fill::after {
+.insp-progress-track.status-downloading:not(.is-empty):not(.indeterminate):not(.connecting) .progress-fill::after {
   opacity: 0.92;
+}
+.insp-progress-track.status-downloading:not(.is-empty):not(.indeterminate):not(.connecting) .progress-fill {
+  animation: liquidShimmer 2.6s linear infinite;
 }
 
 .dl-card.status-completed .progress-fill {
@@ -2183,7 +2192,7 @@ html[data-theme="light"] .progress-track {
   display: flex;
   gap: 8px;
 }
-.input-with-btn .glass-input { flex: 1; }
+.input-with-btn .glass-input { flex: 1; min-width: 0; }
 
 .switch-row {
   display: flex;
@@ -2775,7 +2784,20 @@ html[data-theme="light"] .progress-track {
 }
 .chip.status-locked.clickable {
   cursor: pointer;
+  flex-shrink: 0;
   transition: filter 0.15s ease, transform 0.15s ease;
+}
+.portal-opt.kb-active {
+  background: var(--glass-card-hover);
+  color: var(--text-primary);
+}
+.history-warn-line {
+  font-size: 11.5px;
+  color: var(--accent-amber);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .chip.status-locked.clickable:hover {
   filter: brightness(1.15);

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
@@ -170,7 +171,7 @@ def fetch_mega_file_download(file_id: str, raw_key: bytes, folder_id: str = "") 
         raise RuntimeError("MEGA API returned no download URL for this file")
 
     attrs = decrypt_attr(str(entry.get("at") or ""), aes_key)
-    fname = sanitize_filename(str(attrs.get("n") or f"mega_{file_id}"))
+    fname = sanitize_filename(str(attrs.get("n") or f"mega_{file_id}"), unquote_name=False)
     return {
         "filename": fname,
         "size": int(entry.get("s") or 0),
@@ -289,6 +290,10 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
                 params={"id": "1", "n": folder_id},
                 json=[{"a": "f", "c": 1, "r": 1}],
             )
+            if resp.status_code == 509:
+                raise MegaQuotaExceeded(parse_mega_time_left(resp.headers))
+            if resp.status_code >= 400:
+                raise RuntimeError(f"MEGA folder API returned HTTP {resp.status_code}")
             data = resp.json()
         if isinstance(data, int) and data < 0:
             raise RuntimeError(_api_error_message(data))
@@ -306,6 +311,28 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
         items: list[GrabbedItem] = []
         only_sub = parsed.get("node_id") or ""
 
+        # First pass: resolve root folder title before capping file list at 150
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("t") != 1:
+                continue
+            nid = str(node.get("h") or "")
+            raw_k = str(node.get("k") or "")
+            if not nid or ":" not in raw_k:
+                continue
+            is_root_folder = nid == folder_id or str(node.get("p") or "") not in all_node_ids
+            if not is_root_folder and folder_name != f"MEGA ({folder_id})":
+                continue
+            try:
+                enc_key_b64 = raw_k.split("/", 1)[0].split(":", 1)[1]
+                node_raw_key = _aes_ecb_decrypt(mega_b64decode(enc_key_b64), folder_key)
+                f_attrs = decrypt_attr(str(node.get("a") or ""), node_raw_key[:16])
+                if f_attrs.get("n"):
+                    folder_name = sanitize_filename(str(f_attrs["n"]), folder_name, unquote_name=False)
+                    if is_root_folder:
+                        break
+            except Exception:
+                pass
+
         for node in nodes:
             if not isinstance(node, dict):
                 continue
@@ -314,6 +341,10 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
             raw_k = str(node.get("k") or "")
             if not nid or ":" not in raw_k:
                 continue
+            if ntype != 0:
+                continue
+            if only_sub and nid != only_sub:
+                continue
             try:
                 first_k = raw_k.split("/", 1)[0]
                 enc_key_b64 = first_k.split(":", 1)[1]
@@ -321,27 +352,10 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
             except Exception:
                 continue
 
-            is_root_folder = ntype == 1 and (
-                nid == folder_id or str(node.get("p") or "") not in all_node_ids
-            )
-            if is_root_folder or (ntype == 1 and folder_name == f"MEGA ({folder_id})"):
-                try:
-                    f_attrs = decrypt_attr(str(node.get("a") or ""), node_raw_key[:16])
-                    if f_attrs.get("n"):
-                        folder_name = sanitize_filename(str(f_attrs["n"]), folder_name)
-                except Exception:
-                    pass
-                continue
-
-            if ntype != 0:
-                continue
-            if only_sub and nid != only_sub:
-                continue
-
             try:
                 aes_key, _nonce = split_file_key(node_raw_key)
                 attrs = decrypt_attr(str(node.get("a") or ""), aes_key)
-                fname = sanitize_filename(str(attrs.get("n") or f"mega_{nid}"))
+                fname = sanitize_filename(str(attrs.get("n") or f"mega_{nid}"), unquote_name=False)
             except Exception:
                 fname = f"mega_{nid}.bin"
 
@@ -519,7 +533,10 @@ def stream_mega_file(
                                 break
                             plain_chunk = dec.update(enc_chunk)
                             fp.write(plain_chunk)
+                            prev_written = written
                             written += len(plain_chunk)
+                            if prev_written < 8192 and written >= 64:
+                                fp.flush()
                             on_chunk(written, total_size)
                         if not should_stop():
                             tail = dec.finalize()

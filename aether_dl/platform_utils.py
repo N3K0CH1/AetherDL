@@ -25,7 +25,7 @@ def xdg_download_dir() -> Path:
             line = line.strip()
             if line.startswith("XDG_DOWNLOAD_DIR="):
                 raw = shlex.split(line.split("=", 1)[1])[0]
-                path = raw.replace("$HOME", str(Path.home()))
+                path = raw.replace("${HOME}", str(Path.home())).replace("$HOME", str(Path.home()))
                 if path and Path(path) != Path.home():
                     return Path(path)
     except (OSError, ValueError, IndexError):
@@ -55,8 +55,15 @@ def has_ffmpeg() -> bool:
 
 
 def detect_js_runtimes() -> dict[str, dict[str, str]]:
-    """Discover JS runtimes (deno/node/bun/quickjs) including the active venv bin."""
-    bin_dirs = [Path(sys.executable).parent, Path(sys.prefix) / "bin"]
+    """Discover JS runtimes (deno/node/bun/quickjs) including the active venv and user tool bins."""
+    home = Path.home()
+    bin_dirs = [
+        Path(sys.executable).parent,
+        Path(sys.prefix) / "bin",
+        home / ".deno" / "bin",
+        home / ".bun" / "bin",
+        home / ".local" / "bin",
+    ]
     runtimes: dict[str, dict[str, str]] = {}
     for runtime_name, exe_name in (
         ("deno", "deno"),

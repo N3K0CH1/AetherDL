@@ -45,6 +45,7 @@ class AetherWindow(Gtk.ApplicationWindow):
 
         self._drag_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._last_press: tuple[Gdk.Device | None, float, float, int] = (None, 0.0, 0.0, 0)
+        self._last_n_press: int = 1
         self._init_icon_theme_and_css()
 
         self.db = Database()
@@ -55,6 +56,9 @@ class AetherWindow(Gtk.ApplicationWindow):
 
         self._native_dialog = None
         self._is_maximized = False
+        self._is_fullscreen = False
+        self._is_tiled = False
+        self._pending_view: str = ""
         self._last_clip_hash = ""
         self._clip_seeded = False
         self._clip_cancellable: Gio.Cancellable | None = None
@@ -91,7 +95,9 @@ class AetherWindow(Gtk.ApplicationWindow):
         click_ctrl.connect("pressed", self._on_pointer_pressed)
         self.add_controller(click_ctrl)
 
-        self.connect("notify::maximized", self._on_maximized_changed)
+        self.connect("notify::maximized", self._on_window_state_changed)
+        self.connect("notify::fullscreened", self._on_window_state_changed)
+        self.connect("realize", self._on_realize_bind_toplevel)
 
         ui_index = Path(__file__).resolve().parent / "ui" / "index.html"
         self.webview.load_uri(ui_index.as_uri())
@@ -113,6 +119,9 @@ class AetherWindow(Gtk.ApplicationWindow):
         if assets_dir.exists():
             icon_theme = Gtk.IconTheme.get_for_display(display)
             icon_theme.add_search_path(str(assets_dir))
+            icons_sub = assets_dir / "icons"
+            if icons_sub.exists():
+                icon_theme.add_search_path(str(icons_sub))
         Gtk.Window.set_default_icon_name(APP_ID)
 
         css = Gtk.CssProvider()
@@ -148,7 +157,7 @@ class AetherWindow(Gtk.ApplicationWindow):
         )
 
     def _edge_at(self, x: float, y: float) -> tuple[Gdk.SurfaceEdge | None, str]:
-        if self.is_maximized():
+        if self.is_maximized() or self.is_fullscreen():
             return None, "default"
         w = self.get_width()
         h = self.get_height()
@@ -190,7 +199,7 @@ class AetherWindow(Gtk.ApplicationWindow):
             self.set_cursor(cur)
 
     def _on_pointer_pressed(
-        self, gesture: Gtk.GestureClick, _n_press: int, x: float, y: float
+        self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float
     ) -> None:
         surface = self.get_surface()
         if not isinstance(surface, Gdk.Toplevel):
@@ -198,6 +207,7 @@ class AetherWindow(Gtk.ApplicationWindow):
         device = gesture.get_current_event_device()
         timestamp = gesture.get_current_event_time()
         self._last_press = (device, x, y, timestamp)
+        self._last_n_press = int(n_press or 1)
 
         edge, _ = self._edge_at(x, y)
         if edge is not None:
@@ -206,20 +216,47 @@ class AetherWindow(Gtk.ApplicationWindow):
 
     def window_begin_drag(self) -> bool:
         """Initiate native Wayland/X11 window move using the latest pointer press serial."""
+        if self._last_n_press >= 2:
+            return False
         surface = self.get_surface()
         device, x, y, timestamp = self._last_press
         if isinstance(surface, Gdk.Toplevel) and device is not None:
             surface.begin_move(device, 1, x, y, timestamp)
         return False
 
-    def _on_maximized_changed(self, *_args: object) -> None:
-        is_max = self.is_maximized()
-        self._is_maximized = bool(is_max)
-        if is_max:
-            self.add_css_class("maximized")
-        else:
-            self.remove_css_class("maximized")
-        self.bridge.emit_event("window_state_changed", {"maximized": is_max})
+    def _on_realize_bind_toplevel(self, *_args: object) -> None:
+        surface = self.get_surface()
+        if isinstance(surface, Gdk.Toplevel):
+            surface.connect("notify::state", self._on_window_state_changed)
+            self._on_window_state_changed()
+
+    def _on_window_state_changed(self, *_args: object) -> None:
+        is_max = bool(self.is_maximized())
+        is_fs = bool(self.is_fullscreen())
+        is_tiled = False
+        surface = self.get_surface()
+        if isinstance(surface, Gdk.Toplevel):
+            st = surface.get_state()
+            tiled_mask = (
+                Gdk.ToplevelState.TILED
+                | Gdk.ToplevelState.TOP_TILED
+                | Gdk.ToplevelState.RIGHT_TILED
+                | Gdk.ToplevelState.BOTTOM_TILED
+                | Gdk.ToplevelState.LEFT_TILED
+            )
+            is_tiled = bool(st & tiled_mask)
+        self._is_maximized = is_max
+        self._is_fullscreen = is_fs
+        self._is_tiled = is_tiled
+        for cls_name, active in (("maximized", is_max), ("fullscreen", is_fs), ("tiled", is_tiled)):
+            if active:
+                self.add_css_class(cls_name)
+            else:
+                self.remove_css_class(cls_name)
+        self.bridge.emit_event(
+            "window_state_changed",
+            {"maximized": is_max, "fullscreen": is_fs, "tiled": is_tiled},
+        )
 
     def set_drag_region(self, x1: float, x2: float, y1: float, y2: float) -> bool:
         self._drag_rect = (float(x1), float(x2), float(y1), float(y2))
@@ -240,8 +277,16 @@ class AetherWindow(Gtk.ApplicationWindow):
         self.close()
         return False
 
-    def _on_context_menu(self, *_args: object) -> bool:
-        # Suppress default WebKit context menu so our custom glass UI feels native
+    def _on_context_menu(self, _webview: object = None, _menu: object = None, hit_test: object = None, *_args: object) -> bool:
+        # Allow native Cut/Copy/Paste/Select All inside editable fields & text selections; suppress elsewhere
+        try:
+            if hit_test is not None and (
+                (hasattr(hit_test, "context_is_editable") and hit_test.context_is_editable())
+                or (hasattr(hit_test, "context_is_selection") and hit_test.context_is_selection())
+            ):
+                return False
+        except Exception:
+            pass
         return True
 
     def _on_script_message(self, _ucm: WebKit.UserContentManager, js_value: object) -> None:
@@ -272,6 +317,11 @@ class AetherWindow(Gtk.ApplicationWindow):
     def _on_clipboard_changed(self, clipboard: Gdk.Clipboard) -> None:
         if not self.bridge.settings.clipboard_monitor:
             return
+        try:
+            if clipboard.is_local():
+                return
+        except Exception:
+            pass
         self._check_clipboard(clipboard)
 
     def _on_active_changed(self, *_args: object) -> None:
@@ -296,6 +346,7 @@ class AetherWindow(Gtk.ApplicationWindow):
     def _check_clipboard(self, clipboard: Gdk.Clipboard) -> None:
         if not self._clipboard_has_text(clipboard):
             self._clip_seeded = True
+            self._last_clip_hash = ""
             return
         if self._clip_cancellable is not None:
             try:
@@ -322,6 +373,8 @@ class AetherWindow(Gtk.ApplicationWindow):
             return
         if not text or len(text) > 512_000:
             self._clip_seeded = True
+            if not text:
+                self._last_clip_hash = ""
             return
         digest = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
         if not self._clip_seeded:
@@ -555,7 +608,9 @@ class AetherApplication(Gtk.Application):
                     resolved_items.append(("text", arg))
 
             def _process_cli_args() -> None:
+                window._pending_view = "grabber"
                 collected: list[str] = []
+                got_torrent = False
                 for kind, val in resolved_items:
                     if kind == "path":
                         p = Path(val)
@@ -563,7 +618,8 @@ class AetherApplication(Gtk.Application):
                             if p.is_file():
                                 size = p.stat().st_size
                                 if p.suffix.lower() == ".torrent" and size < 10 * 1024 * 1024:
-                                    window.bridge.grab_torrent_bytes(p.read_bytes(), str(p))
+                                    if window.bridge.grab_torrent_bytes(p.read_bytes(), str(p)) > 0:
+                                        got_torrent = True
                                     continue
                                 if size < 2 * 1024 * 1024:
                                     collected.append(p.read_text(encoding="utf-8", errors="replace"))
@@ -571,6 +627,16 @@ class AetherApplication(Gtk.Application):
                         except OSError:
                             pass
                     collected.append(val)
+                if got_torrent:
+                    window.bridge.emit_event("navigate_view", {"view": "grabber"})
+                    window.bridge.emit_event(
+                        "toast",
+                        {
+                            "type": "info",
+                            "title": "Torrent Opened",
+                            "message": "Staged .torrent file in LinkGrabber.",
+                        },
+                    )
                 joined = "\n".join(collected)
                 if joined.strip():
                     window.bridge.grab_links_from_text(joined, source="cli")

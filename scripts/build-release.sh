@@ -64,8 +64,11 @@ uninstall_app() {
   rm -rf "$APP_DIR"
   rm -f "$BIN_DIR/aether-dl"
   rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg" "$ICON_ROOT"/*/apps/${APP_ID}.png
+  rm -f "$ICON_ROOT/icon-theme.cache"
   rm -f "$DESKTOP_DIR/${APP_ID}.desktop" "$DESKTOP_DIR/aether-dl.desktop"
+  rm -f "$APP_HOME/uninstall.sh"
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
+  command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
   echo "AetherDL uninstalled. Your downloads and database in $APP_HOME/aether.db were preserved."
 }
 
@@ -239,8 +242,8 @@ echo "==> Setting up Python virtual environment..."
 "$PYTHON_BIN" -m venv --system-site-packages "$APP_NEW/.venv"
 
 if [[ "$SKIP_PIP" -eq 0 ]]; then
-  echo "==> Installing Python packages (yt-dlp, yt-dlp-ejs, deno, cryptography, httpx, beautifulsoup4, lxml)..."
-  PKGS=("yt-dlp" "yt-dlp-ejs" "deno")
+  echo "==> Installing Python packages (yt-dlp, yt-dlp-ejs, cryptography, httpx, beautifulsoup4, lxml)..."
+  PKGS=("yt-dlp" "yt-dlp-ejs")
   "$APP_NEW/.venv/bin/python" -c "import cryptography" 2>/dev/null || PKGS+=("cryptography")
   "$APP_NEW/.venv/bin/python" -c "import httpx" 2>/dev/null || PKGS+=("httpx")
   "$APP_NEW/.venv/bin/python" -c "import bs4" 2>/dev/null || PKGS+=("beautifulsoup4")
@@ -249,16 +252,44 @@ if [[ "$SKIP_PIP" -eq 0 ]]; then
     echo "ERROR: pip could not install ${PKGS[*]} (check your internet connection and retry). Existing installation was preserved." >&2
     exit 1
   fi
+  # Optional binary wheels (best-effort so musl/Alpine/ARM installs still succeed)
+  "$APP_NEW/.venv/bin/pip" install --upgrade --only-binary=:all: deno >/dev/null 2>&1 || echo "  [Optional] deno wheel unavailable for this platform (install deno/node for YouTube JS challenges)"
   "$APP_NEW/.venv/bin/pip" install --upgrade --only-binary=:all: libtorrent >/dev/null 2>&1 || true
 fi
 
 if [[ -d "$APP_DIR" ]]; then
   mv "$APP_DIR" "$APP_OLD"
 fi
-mv "$APP_NEW" "$APP_DIR"
+if ! mv "$APP_NEW" "$APP_DIR"; then
+  if [[ -d "$APP_OLD" ]]; then
+    mv "$APP_OLD" "$APP_DIR" || true
+  fi
+  echo "ERROR: Failed to move new installation into $APP_DIR; previous version restored." >&2
+  exit 1
+fi
 rm -rf "$APP_OLD"
-# Rebuild venv symlinks/scripts for final APP_DIR path
+# Rebuild venv symlinks and rewrite entry-point shebangs from APP_NEW -> APP_DIR
 "$PYTHON_BIN" -m venv --system-site-packages "$APP_DIR/.venv"
+"$PYTHON_BIN" - "$APP_NEW" "$APP_DIR" <<'REWRITE_SHEBANGS'
+import os, sys
+old_root, new_root = sys.argv[1].encode("utf-8"), sys.argv[2].encode("utf-8")
+bin_dir = os.path.join(sys.argv[2], ".venv", "bin")
+if os.path.isdir(bin_dir):
+    for name in os.listdir(bin_dir):
+        p = os.path.join(bin_dir, name)
+        if not os.path.isfile(p) or os.path.islink(p):
+            continue
+        try:
+            data = open(p, "rb").read()
+            if data.startswith(b"#!") and old_root in data:
+                first_nl = data.find(b"\n")
+                head = data[:first_nl] if first_nl != -1 else data
+                rest = data[first_nl:] if first_nl != -1 else b""
+                if old_root in head:
+                    open(p, "wb").write(head.replace(old_root, new_root) + rest)
+        except OSError:
+            pass
+REWRITE_SHEBANGS
 
 ln -sf "$APP_DIR/run.sh" "$BIN_DIR/aether-dl"
 cp "$APP_DIR/assets/aether-dl.svg" "$ICON_DIR/${APP_ID}.svg"
@@ -295,8 +326,11 @@ set -euo pipefail
 rm -rf "$APP_DIR"
 rm -f "$BIN_DIR/aether-dl"
 rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg" "$ICON_ROOT"/*/apps/${APP_ID}.png
+rm -f "$ICON_ROOT/icon-theme.cache"
 rm -f "$DESKTOP_DIR/${APP_ID}.desktop" "$DESKTOP_DIR/aether-dl.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
+rm -f "$APP_HOME/uninstall.sh"
 echo "AetherDL removed cleanly."
 UNINSTALL_EOF
 chmod +x "$APP_HOME/uninstall.sh"
@@ -343,9 +377,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-tail -n +"$PAYLOAD_LINE" "$0" | tar -xz -C "$TMP_EXTRACT"
+# Avoid pipefail SIGPIPE when tar finishes reading before tail closes
+(set +o pipefail; tail -n +"$PAYLOAD_LINE" "$0" | tar -xz -C "$TMP_EXTRACT")
 PKG_SUBDIR="$(find "$TMP_EXTRACT" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 "$PKG_SUBDIR/install.sh" "$@"
+exit 0
 __ARCHIVE_BELOW__
 HEADER_EOF
 cat "$TAR_PATH" >> "$RUN_PATH"

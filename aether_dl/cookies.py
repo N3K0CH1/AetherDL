@@ -90,6 +90,7 @@ class CookieResult:
 
 
 _lock = threading.Lock()
+_capture_lock = threading.Lock()
 _cache: dict[tuple[str, str], tuple[float, float, CookieResult]] = {}
 
 
@@ -158,13 +159,21 @@ def installed_browsers() -> list[dict[str, str]]:
 
 
 def _count_netscape(path: Path) -> int:
+    count = 0
     try:
-        return sum(
-            1 for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            if line.strip() and (not line.startswith("#") or line.startswith("#HttpOnly_"))
-        )
+        for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.rstrip("\r\n")
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_") :]
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "$")):
+                continue
+            parts = line.split("\t", 6)
+            if len(parts) >= 6 and parts[0].strip() and parts[5].strip():
+                count += 1
     except OSError:
         return 0
+    return count
 
 
 def _sanitize_netscape_file(path: Path) -> None:
@@ -344,6 +353,13 @@ def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieRe
             mtime = Path(custom_file).expanduser().stat().st_mtime
         except OSError:
             mtime = 0.0
+    elif source in BROWSERS:
+        try:
+            profs = detect_profiles(source)
+            if profs:
+                mtime = _cookie_db_mtime(profs[0])
+        except OSError:
+            mtime = 0.0
     with _lock:
         hit = _cache.get(key)
         if hit and not force and hit[1] == mtime:
@@ -353,9 +369,11 @@ def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieRe
                     return hit[2]
             elif not hit[2].ok and age < FAILED_CACHE_TTL_SECONDS:
                 return hit[2]
-        result = _from_file(custom_file) if source == "file" else _from_browser(source)
+    # Perform potentially slow file/keyring extraction outside the global cache lock
+    result = _from_file(custom_file) if source == "file" else _from_browser(source)
+    with _lock:
         _cache[key] = (time.time(), mtime, result)
-        return result
+    return result
 
 
 def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
@@ -406,19 +424,23 @@ def save_capture_cookies(cookies: list[dict[str, Any]]) -> None:
     if not cookies:
         return
     path = _capture_cookies_path()
-    with _lock:
+    now_ts = int(time.time())
+    with _capture_lock:
         merged: dict[tuple[str, str, str], tuple[str, bool, str, bool, int, str, str]] = {}
         if path.exists():
             existing = _parse_netscape_cookie_jar(path)
             if existing is not None:
                 for ck in existing:
+                    exp_existing = int(ck.expires or 0)
+                    if exp_existing > 0 and exp_existing < now_ts:
+                        continue
                     is_http_only = bool(ck.has_nonstandard_attr("HttpOnly"))
                     merged[(ck.domain, ck.path or "/", ck.name)] = (
                         ck.domain,
                         bool(ck.domain_specified or ck.domain.startswith(".")),
                         ck.path or "/",
                         bool(ck.secure),
-                        int(ck.expires or 0),
+                        exp_existing,
                         ck.name,
                         str(ck.value or ""),
                     ) if not is_http_only else (
@@ -426,7 +448,7 @@ def save_capture_cookies(cookies: list[dict[str, Any]]) -> None:
                         bool(ck.domain_specified or ck.domain.startswith(".")),
                         ck.path or "/",
                         bool(ck.secure),
-                        int(ck.expires or 0),
+                        exp_existing,
                         ck.name,
                         str(ck.value or ""),
                     )
@@ -443,6 +465,9 @@ def save_capture_cookies(cookies: list[dict[str, Any]]) -> None:
                 expires = max(0, int(item.get("expires") or 0))
             except (TypeError, ValueError):
                 expires = 0
+            if expires > 0 and expires < now_ts:
+                merged.pop((domain, path_val, name), None)
+                continue
             dom_flag = domain.startswith(".")
             dom_out = f"#HttpOnly_{domain}" if http_only else domain
             merged[(domain, path_val, name)] = (dom_out, dom_flag, path_val, secure, expires, name, val)
@@ -464,12 +489,19 @@ def save_capture_cookies(cookies: list[dict[str, Any]]) -> None:
 
 
 def clear_capture_cookies() -> None:
-    """Remove stored in-app capture cookies when clearing session data."""
-    with _lock:
+    """Remove stored in-app capture cookies and temporary run copies when clearing session data."""
+    with _capture_lock:
         try:
             _capture_cookies_path().unlink(missing_ok=True)
         except OSError:
             pass
+        runs_dir = _cache_dir() / "runs"
+        if runs_dir.is_dir():
+            try:
+                for p in runs_dir.glob("ck-*.txt"):
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def load_cookie_jar(source: str, custom_file: str = "") -> http.cookiejar.CookieJar | None:

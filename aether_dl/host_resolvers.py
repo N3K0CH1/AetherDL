@@ -6,6 +6,7 @@ import base64
 import html as html_lib
 import json
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -200,6 +201,60 @@ def _safe_json(resp: httpx.Response) -> Any | None:
         return resp.json()
     except Exception:
         return None
+
+
+def _export_client_cookies(client: httpx.Client, target_url: str, *extra_hosts: str) -> str:
+    """Extract matching Cookie header pairs from an httpx.Client cookie jar for target_url."""
+    jar = getattr(getattr(client, "cookies", None), "jar", None)
+    if jar is None:
+        return ""
+    target_host = (urlparse(target_url).hostname or "").lower()
+    allowed_hosts = {h.lower().lstrip(".") for h in (target_host, *extra_hosts) if h}
+    pairs: list[str] = []
+    seen: set[str] = set()
+    try:
+        for c in jar:
+            cname = str(getattr(c, "name", "") or "")
+            if not cname or cname in seen:
+                continue
+            dom = str(getattr(c, "domain", "") or "").lstrip(".").lower()
+            if dom and allowed_hosts and not any(h == dom or h.endswith(f".{dom}") for h in allowed_hosts):
+                continue
+            seen.add(cname)
+            pairs.append(f"{cname}={getattr(c, 'value', '')}")
+    except Exception:
+        return ""
+    return "; ".join(pairs)
+
+
+def _read_bounded_text(resp: httpx.Response, max_bytes: int = 4 * 1024 * 1024) -> str:
+    """Read up to max_bytes from a streaming httpx.Response without OOMing on binary payloads."""
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        for part in resp.iter_bytes(chunk_size=65536):
+            if isinstance(part, (bytes, bytearray)):
+                chunks.append(bytes(part))
+                total += len(part)
+                if total >= max_bytes:
+                    break
+    except Exception:
+        pass
+    if chunks:
+        raw_enc = getattr(resp, "encoding", None)
+        enc = raw_enc if isinstance(raw_enc, str) and raw_enc else "utf-8"
+        return b"".join(chunks).decode(enc, errors="replace")
+    raw_text = getattr(resp, "text", None)
+    if isinstance(raw_text, str) and raw_text:
+        return raw_text
+    if not isinstance(resp, httpx.Response) and hasattr(resp, "read"):
+        try:
+            raw_b = resp.read()
+            if isinstance(raw_b, (bytes, bytearray)):
+                return bytes(raw_b[:max_bytes]).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+    return ""
 
 
 def _fetch_html_or_direct(
@@ -408,7 +463,7 @@ def parse_gdrive_confirm_html(html_text: str, page_url: str) -> str | None:
     return None
 
 
-def _gdrive_item_from_info(url: str, info: dict[str, Any]) -> GrabbedItem:
+def _gdrive_item_from_info(url: str, info: dict[str, Any], extra_headers: dict[str, str] | None = None) -> GrabbedItem:
     return _make_direct_item(
         url=url,
         resolved_url=info["resolved_url"],
@@ -417,6 +472,7 @@ def _gdrive_item_from_info(url: str, info: dict[str, Any]) -> GrabbedItem:
         size_bytes=int(info["content_length"] or 0),
         supports_range=bool(info["supports_range"]),
         content_type=info["content_type"],
+        extra_headers=extra_headers,
     )
 
 
@@ -450,8 +506,9 @@ def _resolve_gdrive(url: str, cookies: Any = None) -> list[GrabbedItem]:
                 last_url = str(resp.url)
                 last_status = resp.status_code
                 if not info["is_html"] and resp.status_code < 400:
-                    return [_gdrive_item_from_info(url, info)]
-                html_text = resp.read().decode("utf-8", errors="ignore")
+                    ck = _export_client_cookies(client, info["resolved_url"], "google.com")
+                    return [_gdrive_item_from_info(url, info, {"Cookie": ck} if ck else None)]
+                html_text = _read_bounded_text(resp)
 
             confirmed = parse_gdrive_confirm_html(html_text, last_url)
             if confirmed:
@@ -460,16 +517,18 @@ def _resolve_gdrive(url: str, cookies: Any = None) -> list[GrabbedItem]:
                     last_url = str(c_resp.url)
                     last_status = c_resp.status_code
                     if not c_info["is_html"] and c_resp.status_code < 400:
-                        return [_gdrive_item_from_info(url, c_info)]
-                    html_text = c_resp.read().decode("utf-8", errors="ignore")
+                        ck = _export_client_cookies(client, c_info["resolved_url"], "google.com")
+                        return [_gdrive_item_from_info(url, c_info, {"Cookie": ck} if ck else None)]
+                    html_text = _read_bounded_text(c_resp)
 
             with client.stream("GET", uc_url) as uc_resp:
                 uc_info = extract_probe_info(uc_resp)
                 last_url = str(uc_resp.url)
                 last_status = uc_resp.status_code
                 if not uc_info["is_html"] and uc_resp.status_code < 400:
-                    return [_gdrive_item_from_info(url, uc_info)]
-                uc_html = uc_resp.read().decode("utf-8", errors="ignore")
+                    ck = _export_client_cookies(client, uc_info["resolved_url"], "google.com")
+                    return [_gdrive_item_from_info(url, uc_info, {"Cookie": ck} if ck else None)]
+                uc_html = _read_bounded_text(uc_resp)
                 if uc_html:
                     html_text = uc_html
 
@@ -480,8 +539,9 @@ def _resolve_gdrive(url: str, cookies: Any = None) -> list[GrabbedItem]:
                     last_url = str(c2_resp.url)
                     last_status = c2_resp.status_code
                     if not c2_info["is_html"] and c2_resp.status_code < 400:
-                        return [_gdrive_item_from_info(url, c2_info)]
-                    html_text = c2_resp.read().decode("utf-8", errors="ignore")
+                        ck = _export_client_cookies(client, c2_info["resolved_url"], "google.com")
+                        return [_gdrive_item_from_info(url, c2_info, {"Cookie": ck} if ck else None)]
+                    html_text = _read_bounded_text(c2_resp)
 
             low_html = html_text.lower()
             low_url = last_url.lower()
@@ -577,24 +637,30 @@ def parse_gofile_response(data: dict[str, Any], token: str, page_url: str) -> li
     return items
 
 
+_GOFILE_WT_LOCK = threading.Lock()
 _GOFILE_WT_CACHE: tuple[float, str] = (0.0, "4fd6sg89d7s6")
 
 
 def _get_gofile_wt(client: httpx.Client) -> str:
     global _GOFILE_WT_CACHE
-    ts, val = _GOFILE_WT_CACHE
     now = time.monotonic()
-    if ts > 0.0 and (now - ts) < 3600.0:
-        return val
+    with _GOFILE_WT_LOCK:
+        ts, val = _GOFILE_WT_CACHE
+        if ts > 0.0 and (now - ts) < 3600.0:
+            return val
+    fetched = False
     try:
         r = client.get("https://gofile.io/dist/js/config.js", timeout=6.0)
         if r.status_code == 200:
             m = re.search(r"""wt\s*[:=]\s*["']([A-Za-z0-9_-]{8,32})["']""", r.text)
             if m:
                 val = m.group(1)
+                fetched = True
     except Exception:
         pass
-    _GOFILE_WT_CACHE = (now, val)
+    if fetched:
+        with _GOFILE_WT_LOCK:
+            _GOFILE_WT_CACHE = (now, val)
     return val
 
 
@@ -753,13 +819,18 @@ def _resolve_github(url: str) -> list[GrabbedItem]:
             pass
         return [_make_error_item(url, f"{owner}/{repo}", "GitHub returned a webpage or error instead of raw file.", can_open_browser=True)]
 
-    # GitHub Releases page -> GitHub REST API assets
+    # GitHub Releases page -> GitHub REST API assets (never hijack direct /releases/download/<tag>/<asset> URLs!)
     if len(parts) >= 3 and parts[2] == "releases":
         owner, repo = parts[0], parts[1]
+        if len(parts) >= 4 and parts[3] == "download":
+            return _resolve_generic_direct(url, f"{owner}/{repo}")
         if len(parts) >= 5 and parts[3] == "tag":
-            api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{parts[4]}"
-        else:
+            tag_path = "/".join(parts[4:])
+            api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{quote(tag_path, safe='')}"
+        elif len(parts) == 3 or (len(parts) == 4 and parts[3] == "latest"):
             api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+        else:
+            return []
         try:
             with httpx.Client(timeout=12.0, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}) as client:
                 r = client.get(api_url)
@@ -870,6 +941,9 @@ def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
                     )
                 ]
             extra = {"Referer": eff_url}
+            ck = _export_client_cookies(client, direct, "buzzheavier.com")
+            if ck:
+                extra["Cookie"] = ck
             info = probe_http(direct, extra_headers=extra, cookies=cookies)
             if info["is_html"] or info["status_code"] >= 400:
                 return [
@@ -1014,7 +1088,11 @@ def _resolve_krakenfiles(url: str, cookies: Any = None) -> list[GrabbedItem]:
             direct = str(data.get("url") or "").strip()
             if not direct:
                 return [_make_error_item(url, "Krakenfiles", f"Krakenfiles returned: {data.get('status', 'no url')}", can_open_browser=True)]
+            direct = urljoin(eff_url, direct)
             extra = {"Referer": eff_url}
+            ck = _export_client_cookies(client, direct, "krakenfiles.com")
+            if ck:
+                extra["Cookie"] = ck
             try:
                 info = probe_http(direct, extra_headers=extra, cookies=cookies)
                 if info["is_html"] or info["status_code"] >= 400:
@@ -1132,11 +1210,14 @@ def _resolve_fuckingfast(url: str, cookies: Any = None) -> list[GrabbedItem]:
                 return [direct_item]
             gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
-                return [_make_error_item(url, "FuckingFast", gate)]
+                return [_make_error_item(url, "FuckingFast", gate, can_open_browser=True)]
             direct = parse_fuckingfast_html(html_text)
             if not direct:
-                return [_make_error_item(url, "FuckingFast", "Could not locate FuckingFast direct link on page")]
+                return [_make_error_item(url, "FuckingFast", "Could not locate FuckingFast direct link on page", can_open_browser=True)]
             extra = {"Referer": eff_url}
+            ck = _export_client_cookies(client, direct, "buzzheavier.com")
+            if ck:
+                extra["Cookie"] = ck
             info = probe_http(direct, extra_headers=extra, cookies=cookies)
             if info["is_html"] or info["status_code"] >= 400:
                 return [_make_error_item(url, "FuckingFast", "FuckingFast returned a webpage instead of file — click 'Verify in App' to download.", can_open_browser=True)]
@@ -1269,11 +1350,13 @@ def _resolve_gitlab_codeberg(url: str, host_label: str, cookies: Any = None) -> 
 def _resolve_bunkr_cyberdrop(url: str, host_label: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
-            r = client.get(url)
-            gate = detect_captcha_or_challenge(r.text, r.status_code)
+            direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(client, url, host_label)
+            if direct_item is not None:
+                return [direct_item]
+            gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
-                return [_make_error_item(url, host_label, gate)]
-            soup = BeautifulSoup(r.text, "lxml")
+                return [_make_error_item(url, host_label, gate, can_open_browser=True)]
+            soup = BeautifulSoup(html_text, "lxml")
             media_links: list[str] = []
             seen: set[str] = set()
             for sel, attr in (
@@ -1287,7 +1370,7 @@ def _resolve_bunkr_cyberdrop(url: str, host_label: str, cookies: Any = None) -> 
                     ref = str(el.get(attr) or "").strip()
                     if not ref or ref.startswith("#"):
                         continue
-                    abs_u = urljoin(str(r.url), ref)
+                    abs_u = urljoin(eff_url, ref)
                     if abs_u not in seen and abs_u.startswith(("http://", "https://")):
                         seen.add(abs_u)
                         media_links.append(abs_u)
@@ -1299,7 +1382,7 @@ def _resolve_bunkr_cyberdrop(url: str, host_label: str, cookies: Any = None) -> 
                         filename=filename_from_url(link),
                         package_name=host_label,
                         supports_range=True,
-                        extra_headers={"Referer": str(r.url)},
+                        extra_headers={"Referer": eff_url},
                     )
                     for link in media_links[:50]
                 ]
@@ -1370,7 +1453,7 @@ def _resolve_yandex_disk(url: str) -> list[GrabbedItem]:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
             meta_r = client.get(api, params={"public_key": url, "limit": 100})
             if meta_r.status_code != 200:
-                return [_make_error_item(url, "Yandex Disk", f"Yandex Disk returned HTTP {meta_r.status_code}")]
+                return [_make_error_item(url, "Yandex Disk", f"Yandex Disk returned HTTP {meta_r.status_code}", can_open_browser=meta_r.status_code != 404)]
             data = _safe_json(meta_r)
             if not isinstance(data, dict):
                 return [_make_error_item(url, "Yandex Disk", "Yandex Disk returned non-JSON response")]
@@ -1416,15 +1499,21 @@ def _resolve_pcloud(url: str) -> list[GrabbedItem]:
         if m:
             code = m.group(1)
     if not code and parsed.path.strip("/"):
-        code = parsed.path.strip("/").split("/")[-1]
-    api_host = "eapi.pcloud.com" if parsed.hostname and parsed.hostname.startswith("e.") else "api.pcloud.com"
+        tail = parsed.path.strip("/").split("/")[-1]
+        if tail.lower() not in ("show", "publink"):
+            code = tail
     try:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url)) as client:
             fallback_name = ""
-            direct_item, status_code, _eff_url, html_text = _fetch_html_or_direct(client, url, "pCloud")
+            direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(client, url, "pCloud")
             if direct_item is not None:
                 return [direct_item]
+            eff_parsed = urlparse(eff_url or url)
+            api_host = "eapi.pcloud.com" if (eff_parsed.hostname or "").lower().startswith("e.") else "api.pcloud.com"
             if status_code == 200:
+                if not code:
+                    eff_qs = parse_qs(eff_parsed.query)
+                    code = (eff_qs.get("code") or [""])[0]
                 if not code:
                     m_code = re.search(r'"code"\s*:\s*"([A-Za-z0-9]+)"', html_text)
                     if m_code:
@@ -1433,25 +1522,27 @@ def _resolve_pcloud(url: str) -> list[GrabbedItem]:
                 if m_name:
                     fallback_name = m_name.group(1)
             if not code:
-                return [_make_error_item(url, "pCloud", "Could not find pCloud share code")]
+                return [_make_error_item(url, "pCloud", "Could not find pCloud share code", can_open_browser=True)]
             api_r = client.get(f"https://{api_host}/getpublinkdownload", params={"code": code})
             p_json = _safe_json(api_r)
             if not isinstance(p_json, dict):
-                return [_make_error_item(url, "pCloud", f"pCloud API returned HTTP {api_r.status_code}")]
+                return [_make_error_item(url, "pCloud", f"pCloud API returned HTTP {api_r.status_code}", can_open_browser=True)]
             items = parse_pcloud_json(p_json, url, fallback_name=fallback_name)
             if items and items[0].status == "ready":
                 try:
                     info = probe_http(items[0].resolved_url)
                     items[0].size_bytes = int(info["content_length"] or items[0].size_bytes)
                     items[0].supports_range = bool(info["supports_range"])
-                    if info["filename"]:
+                    if info.get("has_content_disposition") and info["filename"]:
+                        items[0].filename = info["filename"]
+                    elif not items[0].filename and info["filename"]:
                         items[0].filename = info["filename"]
                 except Exception:
                     pass
                 return items
-            return items or [_make_error_item(url, "pCloud", "pCloud returned no files")]
+            return items or [_make_error_item(url, "pCloud", "pCloud returned no files", can_open_browser=True)]
     except Exception as exc:
-        return [_make_error_item(url, "pCloud", f"pCloud error: {exc}")]
+        return [_make_error_item(url, "pCloud", f"pCloud error: {exc}", can_open_browser=True)]
 
 
 def parse_swisstransfer_json(payload: dict[str, Any], link_uuid: str, url: str) -> list[GrabbedItem]:
@@ -1491,16 +1582,16 @@ def _resolve_swisstransfer(url: str) -> list[GrabbedItem]:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}) as client:
             r = client.get(f"https://www.swisstransfer.com/api/links/{uuid}")
             if r.status_code != 200:
-                return [_make_error_item(url, "SwissTransfer", f"SwissTransfer API HTTP {r.status_code}")]
+                return [_make_error_item(url, "SwissTransfer", f"SwissTransfer API HTTP {r.status_code}", can_open_browser=r.status_code != 404)]
             s_json = _safe_json(r)
             if not isinstance(s_json, dict):
-                return [_make_error_item(url, "SwissTransfer", "SwissTransfer returned non-JSON payload")]
+                return [_make_error_item(url, "SwissTransfer", "SwissTransfer returned non-JSON payload", can_open_browser=True)]
             items = parse_swisstransfer_json(s_json, uuid, url)
             if items:
                 return items
     except Exception as exc:
-        return [_make_error_item(url, "SwissTransfer", f"SwissTransfer error: {exc}")]
-    return [_make_error_item(url, "SwissTransfer", "No downloadable files found in SwissTransfer link")]
+        return [_make_error_item(url, "SwissTransfer", f"SwissTransfer error: {exc}", can_open_browser=True)]
+    return [_make_error_item(url, "SwissTransfer", "No downloadable files found in SwissTransfer link", can_open_browser=True)]
 
 
 def parse_modrinth_versions(versions: list[dict[str, Any]], project_slug: str, url: str) -> list[GrabbedItem]:
@@ -1532,9 +1623,21 @@ def _resolve_modrinth(url: str) -> list[GrabbedItem]:
     parts = [p for p in parsed.path.split("/") if p]
     if len(parts) < 2:
         return []
+    kind = parts[0].lower()
+    if kind in ("user", "organization", "collection", "dashboard", "settings"):
+        return []
     slug = parts[1]
+    specific_ver_id = parts[3] if (len(parts) >= 4 and parts[2].lower() == "version") else ""
     try:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+            if specific_ver_id:
+                vr = client.get(f"https://api.modrinth.com/v2/version/{quote(specific_ver_id)}")
+                if vr.status_code == 200:
+                    v_obj = _safe_json(vr)
+                    if isinstance(v_obj, dict):
+                        items = parse_modrinth_versions([v_obj], slug, url)
+                        if items:
+                            return items
             r = client.get(f"https://api.modrinth.com/v2/project/{quote(slug)}/version")
             if r.status_code == 200:
                 vers = _safe_json(r)
@@ -1598,12 +1701,14 @@ def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> l
     if not fid:
         return []
     try:
-        with httpx.Client(follow_redirects=False, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
-            r = client.get(url, follow_redirects=True)
-            gate = detect_captcha_or_challenge(r.text, r.status_code)
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
+            direct_item, status_code, page_eff_url, html_text = _fetch_html_or_direct(client, url, label)
+            if direct_item is not None:
+                return [direct_item]
+            gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
                 return [_make_error_item(url, label, gate, can_open_browser=True)]
-            soup = BeautifulSoup(r.text, "lxml")
+            soup = BeautifulSoup(html_text, "lxml")
             form = soup.find("form", {"name": "F1"}) or soup.find("form")
             if form:
                 data: dict[str, str] = {}
@@ -1611,14 +1716,22 @@ def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> l
                     name = inp.get("name")
                     if name:
                         data[str(name)] = str(inp.get("value") or "")
-                page_eff_url = str(r.url)
                 action = urljoin(page_eff_url, str(form.get("action") or ""))
-                post_r = client.post(action, data=data, headers={"User-Agent": USER_AGENT, "Referer": page_eff_url})
+                post_r = client.post(
+                    action,
+                    data=data,
+                    follow_redirects=False,
+                    headers={"User-Agent": USER_AGENT, "Referer": page_eff_url},
+                )
                 loc = post_r.headers.get("location")
                 if loc:
                     loc = urljoin(page_eff_url, loc)
                 if loc and loc.startswith(("http://", "https://")):
-                    info = probe_http(loc, extra_headers={"Referer": page_eff_url}, cookies=cookies)
+                    extra = {"Referer": page_eff_url}
+                    ck = _export_client_cookies(client, loc, urlparse(page_eff_url).hostname or "")
+                    if ck:
+                        extra["Cookie"] = ck
+                    info = probe_http(loc, extra_headers=extra, cookies=cookies)
                     if info["is_html"] or info["status_code"] >= 400:
                         return [_make_error_item(url, label, f"{label} returned a webpage instead of the file — click 'Verify in App' to download.", can_open_browser=True)]
                     return [
@@ -1630,7 +1743,7 @@ def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> l
                             size_bytes=int(info["content_length"] or 0),
                             supports_range=bool(info["supports_range"]),
                             content_type=info["content_type"],
-                            extra_headers={"Referer": page_eff_url},
+                            extra_headers=extra,
                         )
                     ]
             return [_make_error_item(url, label, f"{label} requires completing a browser gate or Debrid unrestriction.", can_open_browser=True)]
@@ -1641,12 +1754,14 @@ def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> l
 def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -> list[GrabbedItem]:
     try:
         with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
-            r = client.get(url)
-            gate = detect_captcha_or_challenge(r.text, r.status_code)
+            direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(client, url, host)
+            if direct_item is not None:
+                return [direct_item]
+            gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
                 return [_make_error_item(url, host, gate, can_open_browser=True)]
             if "cloud.mail.ru" in host:
-                m_disp = re.search(r'"weblink_get"\s*:\s*\[\s*\{\s*[^}]*"url"\s*:\s*"([^"]+)"', r.text)
+                m_disp = re.search(r'"weblink_get"\s*:\s*\[\s*\{\s*[^}]*"url"\s*:\s*"([^"]+)"', html_text)
                 m_id = re.search(r"/public/([^?#]+)", url)
                 if m_disp and m_id:
                     direct = f"{m_disp.group(1).rstrip('/')}/{m_id.group(1)}"
@@ -1664,7 +1779,7 @@ def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -
                             )
                         ]
             if "box.com" in host:
-                m_fid = re.search(r'"typedID"\s*:\s*"f_(\d+)"', r.text)
+                m_fid = re.search(r'"typedID"\s*:\s*"f_(\d+)"', html_text)
                 m_sname = re.search(r"/s/([a-zA-Z0-9]+)", url)
                 if m_fid and m_sname:
                     parsed = urlparse(url)
@@ -1682,12 +1797,16 @@ def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -
                                 content_type=info["content_type"],
                             )
                         ]
-            soup = BeautifulSoup(r.text, "lxml")
+            soup = BeautifulSoup(html_text, "lxml")
             for sel in ("a#download-btn", "a#downloadButton", "a.download-btn", "a[download]", "a[href*='/dl/']"):
                 el = soup.select_one(sel)
                 if el and el.get("href"):
-                    direct = urljoin(str(r.url), str(el["href"]).strip())
-                    info = probe_http(direct, extra_headers={"Referer": str(r.url)}, cookies=cookies)
+                    direct = urljoin(eff_url, str(el["href"]).strip())
+                    extra = {"Referer": eff_url}
+                    ck = _export_client_cookies(client, direct, host)
+                    if ck:
+                        extra["Cookie"] = ck
+                    info = probe_http(direct, extra_headers=extra, cookies=cookies)
                     if not info["is_html"] and info["status_code"] < 400:
                         return [
                             _make_direct_item(
@@ -1698,7 +1817,7 @@ def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -
                                 size_bytes=int(info["content_length"] or 0),
                                 supports_range=bool(info["supports_range"]),
                                 content_type=info["content_type"],
-                                extra_headers={"Referer": str(r.url)},
+                                extra_headers=extra,
                             )
                         ]
     except Exception as exc:
@@ -1756,7 +1875,7 @@ def resolve_file_host(
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
 
-    if host in ("mega.nz", "mega.co.nz") or host.endswith(".mega.nz"):
+    if host in ("mega.nz", "mega.co.nz") or host.endswith((".mega.nz", ".mega.co.nz")):
         return resolve_mega_url(url)
 
     # Premium/Captcha-heavy hosters handled via optional Debrid account
@@ -1810,7 +1929,7 @@ def resolve_file_host(
     elif "bunkr" in host or "cyberdrop" in host:
         label = "Bunkr" if "bunkr" in host else "CyberDrop"
         res = _resolve_bunkr_cyberdrop(url, label, cookies=cookies) or None
-    elif host.endswith("dropbox.com") and ("/s/" in parsed.path or "/scl/fi/" in parsed.path):
+    elif (host == "dropbox.com" or host.endswith(".dropbox.com")) and ("/s/" in parsed.path or "/scl/fi/" in parsed.path):
         qs = parse_qs(parsed.query, keep_blank_values=True)
         qs["dl"] = ["1"]
         direct = urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
@@ -1857,8 +1976,16 @@ def resolve_file_host(
     elif _NEXTCLOUD_SHARE_PATH_RE.match(parsed.path or ""):
         res = _resolve_nextcloud(url, cookies=cookies) or None
 
-    # Optional Debrid fallback when a free host hits a CAPTCHA/cooldown gate
-    if res and len(res) == 1 and res[0].status == "error" and debrid_provider and debrid_provider != "none" and debrid_api_key.strip():
+    # Optional Debrid fallback when a free host hits a CAPTCHA/cooldown gate (skip for permanent 404/deleted items)
+    if (
+        res
+        and len(res) == 1
+        and res[0].status == "error"
+        and res[0].can_open_browser
+        and debrid_provider
+        and debrid_provider != "none"
+        and debrid_api_key.strip()
+    ):
         debrid_item = unrestrict_link(debrid_provider, debrid_api_key, url)
         if debrid_item and debrid_item.status == "ready":
             return [debrid_item]

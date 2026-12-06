@@ -424,26 +424,27 @@ class Database:
         return int(row["total"] if row else 0)
 
     def get_rolling_quota_totals(self, host_windows: dict[str, int]) -> dict[str, int]:
-        """Compute rolling transferred bytes across all hosts in a single SQLite read."""
+        """Compute rolling transferred bytes across all hosts using indexed SQL aggregation."""
         if not host_windows:
             return {}
         now = time.time()
-        max_window = max(max(1, int(w)) for w in host_windows.values())
-        min_cutoff = now - max_window
         totals: dict[str, int] = {h: 0 for h in host_windows}
-        cutoffs = {h: now - max(1, int(w)) for h, w in host_windows.items()}
+        by_window: dict[int, list[str]] = {}
+        for h, w in host_windows.items():
+            by_window.setdefault(max(1, int(w)), []).append(h)
         with self._lock:
             if self._closed:
                 return totals
-            rows = self._conn.execute(
-                "SELECT host, bytes, ts FROM quota_events WHERE ts >= ?;",
-                (min_cutoff,),
-            ).fetchall()
-        for r in rows:
-            h = str(r["host"])
-            c = cutoffs.get(h)
-            if c is not None and float(r["ts"]) >= c:
-                totals[h] += int(r["bytes"])
+            for win_s, hosts in by_window.items():
+                cutoff = now - win_s
+                placeholders = ",".join("?" for _ in hosts)
+                rows = self._conn.execute(
+                    f"SELECT host, COALESCE(SUM(bytes), 0) AS total "
+                    f"FROM quota_events WHERE host IN ({placeholders}) AND ts >= ? GROUP BY host;",
+                    (*hosts, cutoff),
+                ).fetchall()
+                for r in rows:
+                    totals[str(r["host"])] = int(r["total"] or 0)
         return totals
 
     def set_host_cooldown(self, host: str, reset_at: float, reason: str = "", exact: bool = True) -> None:

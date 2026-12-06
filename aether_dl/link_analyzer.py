@@ -207,14 +207,14 @@ def _should_check_query_redirect(url: str) -> bool:
         return False
     if _is_plain_shortener_host(url):
         return True
-    if is_file_host(url) or is_media_host(url) or is_direct_extension(url):
-        return False
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     if host in _KNOWN_QUERY_REDIRECT_HOSTS:
         return True
     if host in ("www.google.com", "google.com") and parsed.path.rstrip("/") == "/url":
         return True
+    if is_file_host(url) or is_media_host(url) or is_direct_extension(url):
+        return False
     if _QUERY_REDIRECT_PATH_RE.match(parsed.path or ""):
         return True
     return False
@@ -247,14 +247,35 @@ def unwrap_redirect_chain(url: str, cookies: Any = None, max_hops: int = 8) -> t
                 headers={"User-Agent": USER_AGENT},
                 cookies=cookies,
             ) as client:
-                r = client.get(current)
-                loc = r.headers.get("location")
-                if 300 <= r.status_code < 400 and loc:
-                    nxt = urljoin(current, loc.strip())
-                    if nxt != current:
-                        current = nxt
-                        continue
-                body = r.text if "html" in (r.headers.get("content-type") or "").lower() else ""
+                if isinstance(httpx.Client, type):
+                    with client.stream("GET", current) as r:
+                        status_code = r.status_code
+                        loc = r.headers.get("location")
+                        ctype = (r.headers.get("content-type") or "").lower()
+                        if 300 <= status_code < 400 and loc:
+                            nxt = urljoin(current, loc.strip())
+                            if nxt != current:
+                                current = nxt
+                                continue
+                        body = ""
+                        if "html" in ctype:
+                            chunks: list[bytes] = []
+                            tot = 0
+                            for part in r.iter_bytes(chunk_size=32768):
+                                chunks.append(part)
+                                tot += len(part)
+                                if tot >= 2 * 1024 * 1024:
+                                    break
+                            body = b"".join(chunks).decode(r.encoding or "utf-8", errors="replace")
+                else:
+                    r = client.get(current)
+                    loc = r.headers.get("location")
+                    if 300 <= r.status_code < 400 and loc:
+                        nxt = urljoin(current, loc.strip())
+                        if nxt != current:
+                            current = nxt
+                            continue
+                    body = r.text if "html" in (r.headers.get("content-type") or "").lower() else ""
                 if body:
                     if is_ad:
                         m_ysmm = re.search(r"""var\s+ysmm\s*=\s*['"]([^'"]+)['"]""", body)
@@ -436,8 +457,8 @@ def extract_urls(raw_text: str) -> list[str]:
         cleaned = match.rstrip(".,;:!?\"'")
         while cleaned.endswith(")") and cleaned.count("(") < cleaned.count(")"):
             cleaned = cleaned[:-1].rstrip(".,;:!?\"'")
-        if cleaned.endswith("]") and cleaned.count("[") < cleaned.count("]"):
-            cleaned = cleaned.rstrip("]")
+        while cleaned.endswith("]") and cleaned.count("[") < cleaned.count("]"):
+            cleaned = cleaned[:-1].rstrip(".,;:!?\"'")
 
         lower = cleaned.lower()
         if lower.startswith("hxxp://"):
@@ -512,6 +533,7 @@ def _analyze_ftp(url: str) -> list[GrabbedItem]:
     port = parsed.port or (990 if parsed.scheme.lower() == "ftps" else 21)
     fname = sanitize_filename(Path(unquote(parsed.path)).name, "ftp_download.bin")
     size_bytes = 0
+    ftp: ftplib.FTP | None = None
     try:
         ftp_cls = ftplib.FTP_TLS if parsed.scheme.lower() == "ftps" else ftplib.FTP
         ftp = ftp_cls()
@@ -524,8 +546,15 @@ def _analyze_ftp(url: str) -> list[GrabbedItem]:
         if sz is not None and sz > 0:
             size_bytes = int(sz)
         ftp.quit()
+        ftp = None
     except Exception:
         pass
+    finally:
+        if ftp is not None:
+            try:
+                ftp.close()
+            except Exception:
+                pass
     return [
         GrabbedItem(
             url=url,
@@ -645,6 +674,10 @@ def extract_media_catalog(info: dict[str, Any]) -> tuple[list[dict[str, Any]], l
         acodec_raw = f.get("acodec")
         if ext == "mhtml" or vcodec_raw == "images":
             continue
+        # Progressive combined formats on smaller extractors sometimes omit both vcodec and acodec (None)
+        if vcodec_raw is None and acodec_raw is None and (f.get("height") or ext in ("mp4", "mkv", "webm", "mov", "flv", "avi", "m4v", "ts")):
+            vcodec_raw = "avc1"
+            acodec_raw = "mp4a"
         if vcodec_raw in (None, "none") and acodec_raw in (None, "none"):
             continue
 
@@ -1276,16 +1309,29 @@ def _scrape_download_links(url: str, cookies: Any = None) -> list[GrabbedItem]:
             headers=headers,
             cookies=cookies,
         ) as client:
-            resp = client.get(url)
-            if resp.status_code >= 400:
-                return []
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if "html" not in ctype:
-                return []
-            if detect_captcha_or_challenge(resp.text, resp.status_code):
-                return []
-            base_url = str(resp.url)
-            soup = BeautifulSoup(resp.text, "lxml")
+            with client.stream("GET", url) as resp:
+                if resp.status_code >= 400:
+                    return []
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "html" not in ctype:
+                    return []
+                chunks: list[bytes] = []
+                tot = 0
+                for part in resp.iter_bytes(chunk_size=65536):
+                    if isinstance(part, (bytes, bytearray)):
+                        chunks.append(bytes(part))
+                        tot += len(part)
+                        if tot >= 4 * 1024 * 1024:
+                            break
+                html_text = (
+                    b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+                    if chunks
+                    else (resp.text if isinstance(getattr(resp, "text", ""), str) else "")
+                )
+                if detect_captcha_or_challenge(html_text, resp.status_code):
+                    return []
+                base_url = str(resp.url)
+                soup = BeautifulSoup(html_text, "lxml")
     except Exception:
         return []
 
@@ -1346,6 +1392,8 @@ def _scrape_download_links(url: str, cookies: Any = None) -> list[GrabbedItem]:
                 category=infer_category(fname),
                 formats=[{"id": "best", "label": "Direct File", "ext": Path(fname).suffix.lstrip(".")}],
                 selected_format="best",
+                extra_headers={"Referer": base_url},
+                host_key=host_key_from_url(link),
                 speed_tier=tier,
                 status="ready",
             )
@@ -1518,14 +1566,17 @@ def _analyze_url_impl(
             ]
 
     # 5. yt-dlp universal media extractor (other 1000+ supported sites)
-    media_items = _analyze_with_ytdlp(
-        url,
-        default_quality=default_quality,
-        cookies_browser=cookies_browser,
-        cookies_file=cookies_file,
-    )
-    if media_items:
-        return media_items
+    # Short-circuit definite dead HTTP 404/410/451/500/502/504 responses on non-media hosts before spawning yt-dlp
+    probe_code = int(probe.get("status_code") or 200) if probe is not None else 200
+    if probe_code not in (404, 410, 451, 500, 502, 504):
+        media_items = _analyze_with_ytdlp(
+            url,
+            default_quality=default_quality,
+            cookies_browser=cookies_browser,
+            cookies_file=cookies_file,
+        )
+        if media_items:
+            return media_items
 
     # 6. Deep HTML page scraping for downloadable assets
     if deep_page_scan and (probe is None or probe["is_html"]):

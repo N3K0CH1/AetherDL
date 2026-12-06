@@ -30,6 +30,7 @@ DEBRID_ONLY_DOMAINS = (
     "nitroflare.com",
     "katfile.com",
     "katfile.biz",
+    "katfile.cc",
     "katfile.cloud",
     "katfile.online",
     "turbobit.net",
@@ -61,6 +62,12 @@ def is_debrid_only_host(url: str) -> bool:
     """Return True if host is typically CAPTCHA/paywall-locked for free automation."""
     host = (urlparse(url).hostname or "").lower()
     return any(host == dom or host.endswith(f".{dom}") for dom in DEBRID_ONLY_DOMAINS)
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if not secret or not text:
+        return text
+    return text.replace(secret, "[REDACTED]")
 
 
 def _safe_json(resp: httpx.Response) -> dict[str, Any]:
@@ -148,7 +155,7 @@ def test_account(provider: str, api_key: str) -> dict[str, Any]:
                 tier = "Premium" if prem_until > time.time() else "Free"
                 return {"ok": True, "username": cid, "message": f"Connected as {cid} ({tier})"}
     except Exception as exc:
-        return {"ok": False, "message": f"Debrid check failed: {exc}"}
+        return {"ok": False, "message": f"Debrid check failed: {_redact_secret(str(exc), key)}"}
 
     return {"ok": False, "message": f"Unknown provider: {provider}"}
 
@@ -223,6 +230,10 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                         ddata = dd.get("data") or {}
                         if int(ddata.get("status") or 0) == 2 and ddata.get("link"):
                             direct = str(ddata.get("link") or "")
+                            if not fname and ddata.get("filename"):
+                                fname = sanitize_filename(str(ddata.get("filename") or ""), "")
+                            if not size and ddata.get("filesize"):
+                                size = int(ddata.get("filesize") or 0)
                             break
                         if int(ddata.get("status") or 0) in (3, 4):
                             raise RuntimeError("AllDebrid: Delayed link failed on host")
@@ -265,7 +276,7 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                             if first_f:
                                 if first_f.get("id") is not None:
                                     file_id = str(first_f.get("id"))
-                                if not fname and first_f.get("short_name") or first_f.get("name"):
+                                if not fname and (first_f.get("short_name") or first_f.get("name")):
                                     fname = sanitize_filename(str(first_f.get("short_name") or first_f.get("name") or ""), "")
                                 if not size and first_f.get("size"):
                                     size = int(first_f.get("size") or 0)
@@ -351,7 +362,7 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
             selected=False,
             can_open_browser=True,
             status="error",
-            error=str(exc),
+            error=_redact_secret(str(exc), key),
         )
 
     final_name = fname or filename_from_url(direct)

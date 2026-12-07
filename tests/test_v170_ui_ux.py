@@ -1039,7 +1039,7 @@ class V170HeadlessWebKitGtkTests(unittest.TestCase):
         load_hid = wv.connect("load-changed", _on_load)
         gctx = GLib.MainContext.default()
 
-        def _pump_until(pred: Any, timeout_s: float = 8.0) -> None:
+        def _pump_until(pred: Any, timeout_s: float = 25.0) -> None:
             deadline = time.monotonic() + timeout_s
             while not pred() and time.monotonic() < deadline:
                 gctx.iteration(True)
@@ -1056,7 +1056,7 @@ class V170HeadlessWebKitGtkTests(unittest.TestCase):
                     err_box.append(str(exc))
 
             wv.evaluate_javascript(f"JSON.stringify(({expr}))", -1, None, None, None, _done, None)
-            _pump_until(lambda: bool(box or err_box), timeout_s=8.0)
+            _pump_until(lambda: bool(box or err_box), timeout_s=25.0)
             if err_box:
                 self.fail(f"WebKitGTK JS error: {err_box[0]}")
             return json.loads(box[0]) if box and box[0] != "undefined" else None

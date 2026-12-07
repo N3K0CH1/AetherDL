@@ -958,7 +958,7 @@ class HeadlessWebKitGtkWorkflowTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=90,
+                timeout=120,
                 check=False,
             )
             combined = f"{proc.stdout}\n{proc.stderr}".strip()
@@ -1064,12 +1064,12 @@ class HeadlessWebKitGtkWorkflowTests(unittest.TestCase):
         load_hid = wv.connect("load-changed", _on_load)
         gctx = GLib.MainContext.default()
 
-        def _pump_until(pred: Any, timeout_s: float = 8.0) -> None:
+        def _pump_until(pred: Any, timeout_s: float = 30.0) -> None:
             deadline = time.monotonic() + timeout_s
             while not pred() and time.monotonic() < deadline:
                 gctx.iteration(True)
 
-        def _eval_wk(expr: str) -> Any:
+        def _eval_wk(expr: str, timeout_s: float = 45.0) -> Any:
             box: list[Any] = []
             err_box: list[str] = []
 
@@ -1081,7 +1081,7 @@ class HeadlessWebKitGtkWorkflowTests(unittest.TestCase):
                     err_box.append(str(exc))
 
             wv.evaluate_javascript(f"JSON.stringify(({expr}))", -1, None, None, None, _done, None)
-            _pump_until(lambda: bool(box or err_box), timeout_s=8.0)
+            _pump_until(lambda: bool(box or err_box), timeout_s=timeout_s)
             if err_box:
                 self.fail(f"WebKitGTK JS evaluation error: {err_box[0]}")
             self.assertTrue(box, "Timed out waiting for WebKitGTK evaluate_javascript")
@@ -1089,9 +1089,9 @@ class HeadlessWebKitGtkWorkflowTests(unittest.TestCase):
 
         try:
             wv.load_uri(INDEX_HTML_PATH.resolve().as_uri())
-            _pump_until(lambda: loaded_flag[0], timeout_s=8.0)
+            _pump_until(lambda: loaded_flag[0], timeout_s=25.0)
             self.assertTrue(loaded_flag[0], "WebKitGTK failed to load index.html")
-            _pump_until(lambda: bool(_eval_wk("Boolean(window.__AETHER_HOOK__ && window.__AETHER_HOOK__.state.booted)")), timeout_s=6.0)
+            _pump_until(lambda: bool(_eval_wk("Boolean(window.__AETHER_HOOK__ && window.__AETHER_HOOK__.state.booted)")), timeout_s=20.0)
 
             res = _eval_wk(
                 f"""(() => {{

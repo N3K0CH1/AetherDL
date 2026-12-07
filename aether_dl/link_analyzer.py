@@ -11,11 +11,13 @@ import ftplib
 import html as html_lib
 import itertools
 import mimetypes
+import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
@@ -49,7 +51,13 @@ from .net_utils import (
     probe_http,
     sanitize_filename,
 )
-from .platform_utils import detect_js_runtimes, find_7z, find_unrar
+from .platform_utils import detect_js_runtimes, find_7z, find_binary, find_unrar
+
+def _safe_which(cmd: str) -> str | None:
+    try:
+        return shutil.which(cmd)
+    except AttributeError:
+        return None
 
 try:
     import yt_dlp
@@ -712,7 +720,7 @@ def _analyze_ftp(url: str) -> list[GrabbedItem]:
     parsed = urlparse(url)
     host = parsed.hostname or "ftp"
     port = parsed.port or (990 if parsed.scheme.lower() == "ftps" else 21)
-    fname = sanitize_filename(Path(unquote(parsed.path)).name, "ftp_download.bin")
+    fname = sanitize_filename(PurePosixPath(unquote(parsed.path)).name, "ftp_download.bin")
     size_bytes = 0
     ftp: ftplib.FTP | None = None
     try:
@@ -1346,9 +1354,9 @@ _MEDIA_EXTS = {
 def replace_media_ext(filename: str, ext: str) -> str:
     """Safely swap only known media suffixes without mangling dotted titles like 'Python 3.12 Tutorial'."""
     clean = sanitize_filename(filename, "media", unquote_name=False)
-    p = Path(clean)
+    p = PurePosixPath(clean)
     if p.suffix.lower() in _MEDIA_EXTS:
-        return str(p.with_suffix(ext))
+        return f"{clean[: -len(p.suffix)]}{ext}"
     return f"{clean}{ext}"
 
 
@@ -1370,6 +1378,9 @@ def _ydl_extract(
         "js_runtimes": detect_js_runtimes(),
         "remote_components": ["ejs:github"],
     }
+    ff_bin = find_binary("ffmpeg")
+    if ff_bin:
+        ydl_opts["ffmpeg_location"] = ff_bin
     norm_proxy = _normalize_proxy_url(proxy_url)
     if norm_proxy and not _is_loopback_url(url):
         ydl_opts["proxy"] = norm_proxy
@@ -1609,7 +1620,7 @@ def _scrape_download_links(
             if abs_url in seen:
                 continue
             has_dl_attr = tag == "a" and el.has_attr("download")
-            ext_low = Path(unquote(urlparse(abs_url).path)).suffix.lower()
+            ext_low = PurePosixPath(unquote(urlparse(abs_url).path)).suffix.lower()
             if ext_low in _DEEP_SCAN_SKIP_EXTS and not (has_dl_attr or attr == "data-download-url"):
                 continue
             is_deep_fh = False
@@ -1758,6 +1769,15 @@ def analyze_url(
     return results
 
 
+def _is_local_torrent_file(raw: str) -> bool:
+    if not raw or raw.lower().startswith(("http://", "https://", "ftp://", "ftps://", "magnet:", "data:")):
+        return False
+    try:
+        return Path(raw).is_file()
+    except OSError:
+        return False
+
+
 def _analyze_url_impl(
     url: str,
     deep_page_scan: bool = True,
@@ -1776,7 +1796,7 @@ def _analyze_url_impl(
     if low.startswith("data:"):
         return _analyze_data_uri(url)
 
-    if low.startswith("magnet:") or (low.endswith(".torrent") and Path(url).is_file()):
+    if low.startswith("magnet:") or (low.endswith(".torrent") and _is_local_torrent_file(url)):
         return _call_analyze_torrent_source(url, proxy_url=proxy_url)
 
     parsed_orig = urlparse(url)
@@ -2001,7 +2021,7 @@ def _analyze_url_impl(
     # 5. yt-dlp universal media extractor (other 1000+ supported sites)
     # Short-circuit definite dead HTTP errors and obvious binary file extensions before spawning yt-dlp
     probe_code = int(probe.get("status_code") or 200) if probe is not None else 200
-    is_non_media_binary = Path(path_lower).suffix in _NON_MEDIA_BINARY_EXTS
+    is_non_media_binary = PurePosixPath(path_lower).suffix in _NON_MEDIA_BINARY_EXTS
     if probe_code not in (404, 410, 451, 500, 502, 504) and not is_non_media_binary:
         media_items = _analyze_with_ytdlp(
             url,
@@ -2086,6 +2106,9 @@ def _analyze_url_impl(
     ]
 
 
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
 def get_engine_status(
     preferred_torrent_engine: str = "auto",
     *,
@@ -2147,7 +2170,12 @@ def get_engine_status(
             missing_notes.append("libtorrent-rasterbar C++ lib found without python3-libtorrent")
         if sys_libs.get("rakshasa_so"):
             missing_notes.append("libtorrent-rakshasa C++ lib found without rtorrent")
-        ver_msg = "; ".join(missing_notes) if missing_notes else "Missing (install libtorrent, qbittorrent-nox, transmission, rtorrent, or aria2)"
+        default_bt_missing = (
+            "Missing (install libtorrent, qBittorrent, Transmission, or aria2)"
+            if sys.platform == "win32"
+            else "Missing (install libtorrent, qbittorrent-nox, transmission, rtorrent, or aria2)"
+        )
+        ver_msg = "; ".join(missing_notes) if missing_notes else default_bt_missing
         engines.append(
             {
                 "name": "BitTorrent Engine (None Installed)",
@@ -2192,14 +2220,28 @@ def get_engine_status(
         ("unrar", "UnRAR Extractor", "Auto-extracting .rar archives"),
         ("unzip", "Info-ZIP Extractor", "Fast .zip archive fallback"),
     ):
-        path = find_7z() if binary == "7z" else find_unrar() if binary == "unrar" else shutil.which(binary)
+        path = (
+            find_7z()
+            if binary == "7z"
+            else find_unrar()
+            if binary == "unrar"
+            else (find_binary(binary) or _safe_which(binary))
+        )
         version = "Missing"
         if path:
             version = "Installed"
             if binary == "ffmpeg":
                 try:
+                    sub_kw: dict[str, Any] = {}
+                    if os.name == "nt" or sys.platform == "win32":
+                        sub_kw["creationflags"] = _CREATE_NO_WINDOW
                     out = subprocess.check_output(
-                        [path, "-version"], text=True, stderr=subprocess.STDOUT, timeout=2
+                        [path, "-version"],
+                        stdin=subprocess.DEVNULL,
+                        text=True,
+                        stderr=subprocess.STDOUT,
+                        timeout=2,
+                        **sub_kw,
                     )
                     first_line = out.splitlines()[0] if out else ""
                     if first_line:

@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  test-linux:
     name: Syntax & Unit Tests (Ubuntu)
     runs-on: ubuntu-latest
 
@@ -64,3 +64,42 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           xvfb-run -a .venv/bin/python -W default -m unittest discover -s tests -v
+
+  test-windows:
+    name: Syntax & Unit Tests (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies (Windows)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if (Test-Path -LiteralPath "requirements-windows.txt") {
+            python -m pip install -r requirements-windows.txt
+          } else {
+            python -m pip install -r requirements.txt
+          }
+
+      - name: Check Python bytecode
+        shell: pwsh
+        run: |
+          python -W error -m compileall -q aether_dl tests
+
+      - name: Verify frontend JS syntax (Node.js)
+        shell: pwsh
+        run: |
+          node --check aether_dl/ui/i18n.js
+          node --check aether_dl/ui/app.js
+
+      - name: Run cross-platform unit test suite (Windows)
+        shell: pwsh
+        run: |
+          python -W default -m unittest discover -s tests -v

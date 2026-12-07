@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""v1.6.1 stateful multi-language JavaScriptCore 6.0 UI workflow fuzz suite.
+"""Stateful multi-language JavaScriptCore 6.0 UI workflow fuzz suite.
 
 Boots the real ``i18n.js`` + ``app.js`` inside the JSC 6.0 mini-DOM harness for every one of the
 12 shipped languages and drives seeded, randomized end-to-end workflows across Downloads (with live
@@ -27,12 +27,17 @@ import unittest
 import warnings
 from typing import Any
 
-import gi
+try:
+    import gi
 
-gi.require_version("JavaScriptCore", "6.0")
-with warnings.catch_warnings():
-    warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"^gi\.events$")
-    from gi.repository import GLib, JavaScriptCore as JSC  # noqa: E402
+    gi.require_version("JavaScriptCore", "6.0")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"^gi\.events$")
+        from gi.repository import GLib, JavaScriptCore as JSC  # noqa: E402
+except Exception:  # pragma: no cover - Windows / non-JSC environments
+    gi = None  # type: ignore[assignment]
+    GLib = None  # type: ignore[assignment]
+    JSC = None  # type: ignore[assignment]
 
 from tests.test_frontend_jsc import (  # noqa: E402
     APP_JS_PATH,
@@ -212,6 +217,7 @@ def _quota_snapshot(proxy_only_legacy: bool = True) -> dict[str, Any]:
     return {"hosts": hosts, "active_cooldowns": 1, "next_reset_seconds": 900}
 
 
+@unittest.skipIf(JSC is None, "JavaScriptCore 6.0 unavailable")
 class UiFuzzAndWorkflowJscTests(unittest.TestCase):
     maxDiff = None
 
@@ -223,7 +229,7 @@ class UiFuzzAndWorkflowJscTests(unittest.TestCase):
         self._ev(ctx, "globalThis.navigator.language = 'en-US'; globalThis.navigator.languages = ['en-US'];", "nav")
         self._ev(ctx, f"globalThis.__HYDRATE_HTML__({json.dumps(_parse_index_html_tree())});", "hydrate")
         init = {
-            "app": {"name": "AetherDL", "version": "1.6.1", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.7.0", "developer": "N3K0CH1", "tagline": ""},
             "settings": {"language": lang, "theme": "dark", "download_dir": "/tmp", "auto_extract": True,
                          "proxy_mode": "auto_rotate", "archive_passwords": ["pw'1"]},
             "downloads": _downloads(), "grabbed": _grabbed(), "proxies": _proxies(2),
@@ -671,7 +677,7 @@ class UiFuzzAndWorkflowJscTests(unittest.TestCase):
           window.AetherBridge.onEvent("settings_updated", {{ language: "it" }});
           const disarmedByLang = H.state.deleteConfirmId === null;
 
-          // 3. quotas.get_snapshot() v1.6.1 fields + state.quotaFilter = "cooling" alias
+          // 3. quotas.get_snapshot() per-route fields + state.quotaFilter = "cooling" alias
           H.state.quotas = {json.dumps(v161_quotas)};
           H.switchView("quotas");
           H.state.quotaFilter = "cooling";
@@ -915,6 +921,7 @@ class UiFuzzAndWorkflowJscTests(unittest.TestCase):
         self.assertEqual(snap["withSecond"]["coolingAttr"], "4")
 
 
+@unittest.skipIf(JSC is None, "JavaScriptCore 6.0 unavailable")
 class HeadlessWebKitGtkWorkflowTests(unittest.TestCase):
     """Real unmapped/offscreen GTK4 + WebKitGTK 6.0 workflow & computed-style fuzz test across all 12 languages."""
 
@@ -980,7 +987,7 @@ class HeadlessWebKitGtkWorkflowTests(unittest.TestCase):
     def _run_webkitgtk_workflow_inner(self, WebKit: Any) -> None:
 
         init_payload = {
-            "app": {"name": "AetherDL", "version": "1.6.1", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.7.0", "developer": "N3K0CH1", "tagline": ""},
             "settings": {
                 "language": "en",
                 "theme": "dark",

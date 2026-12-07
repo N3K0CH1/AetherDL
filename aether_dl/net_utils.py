@@ -11,7 +11,7 @@ import ipaddress
 import mimetypes
 import re
 import socket
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -56,6 +56,19 @@ ALL_DOWNLOAD_EXTS = (
 )
 
 
+_WIN32_RESERVED_STEM_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", re.IGNORECASE)
+
+
+def _prefix_win32_reserved_stem(name: str) -> str:
+    """Prefix '_' onto bare Win32 reserved device stems (CON, PRN, AUX, NUL, COM1..9, LPT1..9), even with extensions."""
+    if not name:
+        return name
+    stem0 = name.split(".", 1)[0].rstrip(" ")
+    if stem0 and _WIN32_RESERVED_STEM_RE.fullmatch(stem0):
+        return f"_{name}"
+    return name
+
+
 def _truncate_utf8_filename(name: str, max_bytes: int = 240) -> str:
     """Truncate filename to <= max_bytes UTF-8 bytes while preserving extension (including .tar.*)."""
     if len(name.encode("utf-8")) <= max_bytes:
@@ -74,18 +87,26 @@ def _truncate_utf8_filename(name: str, max_bytes: int = 240) -> str:
     budget = max(1, max_bytes - len(suffix.encode("utf-8")))
     encoded = stem.encode("utf-8")[:budget]
     trimmed_stem = encoded.decode("utf-8", errors="ignore").rstrip(" .")
-    return (trimmed_stem or "file") + suffix
+    cand = (trimmed_stem or "file") + suffix
+    if _WIN32_RESERVED_STEM_RE.fullmatch(cand.split(".", 1)[0].rstrip(" ")):
+        if len(cand.encode("utf-8")) + 1 > max_bytes and budget > 1:
+            trimmed2 = stem.encode("utf-8")[: budget - 1].decode("utf-8", errors="ignore").rstrip(" .")
+            cand = (trimmed2 or "file") + suffix
+        if _WIN32_RESERVED_STEM_RE.fullmatch(cand.split(".", 1)[0].rstrip(" ")):
+            cand = f"_{cand}"
+    return cand
 
 
 def sanitize_filename(name: str, fallback: str = "download", *, unquote_name: bool = True) -> str:
-    """Make a filename safe for Linux filesystems without dropping extensions."""
+    """Make a filename safe across Linux and Windows filesystems without dropping valid extensions."""
     raw = unquote(name) if unquote_name else str(name)
     cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", raw).strip()
     cleaned = cleaned.split("/")[-1].split("\\")[-1]
-    cleaned = re.sub(r'[<>:"|?*]+', "_", cleaned)
+    cleaned = re.sub(r'[<>:"/\\|?*]+', "_", cleaned)
     cleaned = cleaned.strip(" .")
     if not cleaned:
         return fallback
+    cleaned = _prefix_win32_reserved_stem(cleaned)
     return _truncate_utf8_filename(cleaned, max_bytes=240)
 
 
@@ -149,7 +170,7 @@ def infer_category(filename: str, content_type: str = "") -> str:
 def filename_from_url(url: str, content_type: str = "") -> str:
     """Derive a sensible filename from URL path and optional MIME type."""
     parsed = urlparse(url)
-    candidate = sanitize_filename(Path(unquote(parsed.path)).name, "", unquote_name=False)
+    candidate = sanitize_filename(PurePosixPath(unquote(parsed.path)).name, "", unquote_name=False)
     if not candidate or candidate in ("download", "uc"):
         # Use .hostname (never .netloc) so embedded 'user:pass@' credentials or IPv6 brackets never become a filename
         try:
@@ -172,7 +193,7 @@ def is_direct_extension(url: str) -> bool:
     path_lower = unquote(urlparse(url).path).lower()
     if path_lower.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")) or _SPLIT_ARCHIVE_RE.search(path_lower):
         return True
-    return Path(path_lower).suffix in ALL_DOWNLOAD_EXTS
+    return PurePosixPath(path_lower).suffix in ALL_DOWNLOAD_EXTS
 
 
 def origin_referer(url: str) -> str:
@@ -264,23 +285,72 @@ def _can_reuse_probe_client(client: Any, url: str, norm_proxy: str | None) -> bo
     return True
 
 
+_TCP_NODELAY_OPT: tuple[int, int, int] | None = (
+    (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if hasattr(socket, "IPPROTO_TCP") and hasattr(socket, "TCP_NODELAY")
+    else None
+)
+
+
+def configure_client_tcp_nodelay(client: Any) -> Any:
+    """Enable TCP_NODELAY on underlying httpcore connection pools without failing on mock transports."""
+    if client is None or _TCP_NODELAY_OPT is None:
+        return client
+    transports: list[Any] = []
+    main_tr = getattr(client, "_transport", None)
+    if main_tr is not None:
+        transports.append(main_tr)
+    mounts = getattr(client, "_mounts", None)
+    if isinstance(mounts, dict):
+        for tr in mounts.values():
+            if tr is not None and tr not in transports:
+                transports.append(tr)
+    for tr in transports:
+        pool = getattr(tr, "_pool", None)
+        if pool is not None and hasattr(pool, "_socket_options"):
+            try:
+                existing = list(getattr(pool, "_socket_options", None) or [])
+                if _TCP_NODELAY_OPT not in existing:
+                    existing.append(_TCP_NODELAY_OPT)
+                    pool._socket_options = existing
+            except Exception:
+                pass
+    return client
+
+
+def apply_stream_tcp_nodelay(resp: Any) -> None:
+    """Apply TCP_NODELAY directly to an active httpx response stream socket when available (safe no-op on mocks)."""
+    if resp is None or _TCP_NODELAY_OPT is None:
+        return
+    try:
+        exts = getattr(resp, "extensions", None)
+        net_stream = exts.get("network_stream") if isinstance(exts, dict) else None
+        extra_fn = getattr(net_stream, "get_extra_info", None)
+        raw_sock = extra_fn("socket") if callable(extra_fn) else None
+        setsockopt_fn = getattr(raw_sock, "setsockopt", None)
+        if callable(setsockopt_fn):
+            setsockopt_fn(*_TCP_NODELAY_OPT)
+    except Exception:
+        pass
+
+
 def make_http_client(
     *,
     proxy_url: str | None = None,
     target_url: str = "",
     **kwargs: Any,
 ) -> httpx.Client:
-    """Construct an httpx.Client honoring loopback bypass and remote-DNS proxy normalization."""
+    """Construct an httpx.Client honoring loopback bypass, remote-DNS proxy normalization, and TCP_NODELAY."""
     if target_url and is_loopback_url(target_url):
         kwargs["proxy"] = None
         kwargs["trust_env"] = False
-        return httpx.Client(**kwargs)
+        return configure_client_tcp_nodelay(httpx.Client(**kwargs))
     norm_proxy = normalize_proxy_url(proxy_url)
     if norm_proxy is not None:
         kwargs["proxy"] = norm_proxy
         kwargs["trust_env"] = False
-        return httpx.Client(**kwargs)
-    return httpx.Client(**kwargs)
+        return configure_client_tcp_nodelay(httpx.Client(**kwargs))
+    return configure_client_tcp_nodelay(httpx.Client(**kwargs))
 
 
 def extract_probe_info(resp: httpx.Response) -> dict[str, Any]:

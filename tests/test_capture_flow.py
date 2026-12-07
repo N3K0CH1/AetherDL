@@ -17,10 +17,14 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import gi
+try:
+    import gi
 
-gi.require_version("JavaScriptCore", "6.0")
-from gi.repository import JavaScriptCore as JSC  # noqa: E402
+    gi.require_version("JavaScriptCore", "6.0")
+    from gi.repository import JavaScriptCore as JSC  # noqa: E402
+except Exception:  # pragma: no cover - Windows / non-JSC environments
+    gi = None  # type: ignore[assignment]
+    JSC = None  # type: ignore[assignment]
 
 import aether_dl.web_capture as wc
 
@@ -371,6 +375,8 @@ _CAPTURE_JSC_DOM_SHIM = r"""
 
 def _eval_flow_probe(url: str, html: str, title: str = "") -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run FLOW_ASSISTANT_PROBE_JS inside real JavaScriptCore 6.0 against a hydrated DOM."""
+    if JSC is None:
+        raise unittest.SkipTest("JavaScriptCore 6.0 unavailable")
     ctx = JSC.Context()
     ctx.evaluate(_CAPTURE_JSC_DOM_SHIM, -1)
     setup_js = f"__SETUP_PAGE__({json.dumps(url)}, {json.dumps(html)}, {json.dumps(title)});"
@@ -440,6 +446,8 @@ class CaptureFlowTests(unittest.TestCase):
     def test_jsc_xfs_steps_method_free_countdown_enabled_downloadbtn_and_ip_storage_final(self) -> None:
         """Verify XFS step-1 method_free (with data-aether-clicked idempotency), step-2 disabled #downloadbtn
         countdown wait, step-2 enabled #downloadbtn click, and step-3 direct-IP storage node link click."""
+        if JSC is None:
+            self.skipTest("JavaScriptCore 6.0 unavailable")
         # Step 1: download1 form + idempotency check in same JSC context
         ctx = JSC.Context()
         ctx.evaluate(_CAPTURE_JSC_DOM_SHIM, -1)
@@ -584,6 +592,8 @@ class CaptureFlowTests(unittest.TestCase):
     def test_jsc_anti_overlay_and_window_open_guard(self) -> None:
         """Verify CHROMIUM_NEW_DOC_GUARD_JS blocks ad window.open popups, neutralizes transparent full-viewport
         clickjack overlays, and never touches Turnstile/forms or pages with an active human gate."""
+        if JSC is None:
+            self.skipTest("JavaScriptCore 6.0 unavailable")
         ctx = JSC.Context()
         ctx.evaluate(_CAPTURE_JSC_DOM_SHIM, -1)
         html = """
@@ -856,6 +866,7 @@ class CaptureFlowTests(unittest.TestCase):
         # CaptureSessionManager.open_url preserves the active Chromium stream and falls back to isolated WebKitGTK proxy session!
         webkit_calls: list[Any] = []
         with (
+            patch.object(wc, "_has_webkit_gtk", return_value=True),
             patch.object(csm, "_active_chromium_spec", return_value={"id": "chrome", "short_name": "Chrome", "available": True, "command": ["google-chrome"]}),
             patch.object(csm._chromium, "_terminate_proc") as term_mock2,
             patch.object(csm, "_open_webkit_window", side_effect=lambda *a, **kw: webkit_calls.append((a, kw))),
@@ -939,6 +950,8 @@ class CaptureFlowTests(unittest.TestCase):
     def test_webkit_window_close_instance_guard_single_export_and_hidden_probe_parity(self) -> None:
         """Verify _close_webkit_window exports cookies once, stale _on_window_closed from a replaced proxy
         window never clobbers the new window/flow timer, and HIDDEN_PROBE_JS has full human-gate parity."""
+        if JSC is None:
+            self.skipTest("JavaScriptCore 6.0 unavailable")
         bridge = MagicMock()
         bridge.settings.download_dir = "/tmp"
         bridge.settings.capture_auto_advance = True

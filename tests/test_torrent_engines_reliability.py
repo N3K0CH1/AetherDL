@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import os
-import pty
+import sys
 import tempfile
 import threading
 import time
@@ -16,6 +17,11 @@ import unittest
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
+
+try:
+    import pty
+except ImportError:  # pragma: no cover - unavailable on Windows
+    pty = None  # type: ignore[assignment]
 
 import httpx
 
@@ -244,6 +250,7 @@ class TorrentEnginesReliabilityTests(unittest.TestCase):
                 rt.remove(h_esc, delete_files=True)
             self.assertTrue(outside_file.exists(), "Path escape must NEVER delete outside save_dir!")
 
+    @unittest.skipIf(pty is None or sys.platform == "win32", "POSIX PTY test")
     def test_rtorrent_pty_single_owner_no_aba_close_on_restart(self) -> None:
         """Stopping an rTorrent PTY drain thread must join cleanly with zero deadlock and NEVER close a reused FD."""
         rt = RtorrentSessionManager()
@@ -592,16 +599,17 @@ class TorrentEnginesReliabilityTests(unittest.TestCase):
         self.assertEqual(AppSettings.from_dict({"torrent_max_peers": 9999}).torrent_max_peers, 500)
 
         # 3. platform_utils.find_binary and reveal_in_folder fallback
-        self.assertIsNotNone(platform_utils.find_binary("python3"))
-        with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "done.bin"
-            f.write_bytes(b"ok")
-            with (
-                patch("aether_dl.platform_utils.open_path", return_value=True) as open_mock,
-                patch("gi.repository.Gio.bus_get_sync", side_effect=RuntimeError("no dbus")),
-            ):
-                self.assertTrue(platform_utils.reveal_in_folder(f))
-                open_mock.assert_called_once_with(f.parent)
+        self.assertIsNotNone(platform_utils.find_binary("python3") or platform_utils.find_binary("python"))
+        if sys.platform != "win32" and importlib.util.find_spec("gi") is not None:
+            with tempfile.TemporaryDirectory() as tmp:
+                f = Path(tmp) / "done.bin"
+                f.write_bytes(b"ok")
+                with (
+                    patch("aether_dl.platform_utils.open_path", return_value=True) as open_mock,
+                    patch("gi.repository.Gio.bus_get_sync", side_effect=RuntimeError("no dbus")),
+                ):
+                    self.assertTrue(platform_utils.reveal_in_folder(f))
+                    open_mock.assert_called_once_with(f.parent)
 
         # 4. updater PEP 691 latest version parser prefers newest non-prerelease version
         pep691_payload = {

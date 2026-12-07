@@ -1,0 +1,261 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      upload_to_release:
+        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v1.7.0)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Installer & Portable Archive
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $IsccPaths = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          $Found = $IsccPaths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $Found -and -not (Get-Command "iscc.exe" -ErrorAction SilentlyContinue)) {
+            Write-Host "Installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $Found = $IsccPaths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
+          if ($Found) {
+            Split-Path -Parent $Found | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Install Windows dependencies, PyInstaller & optional Deno wheel
+        shell: pwsh
+        run: |
+          $PrevEap = $ErrorActionPreference
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed" }
+          if (Test-Path -LiteralPath "requirements-windows.txt") {
+            python -m pip install -r requirements-windows.txt pyinstaller pillow
+          } else {
+            python -m pip install -r requirements.txt "pywebview>=5.0" pyinstaller pillow
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed installing Windows build dependencies" }
+          try {
+            $ErrorActionPreference = "Continue"
+            if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+              $PSNativeCommandUseErrorActionPreference = $false
+            }
+            python -m pip install --only-binary=:all: deno
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Optional deno wheel unavailable; continuing without bundled deno.exe."
+              $global:LASTEXITCODE = 0
+            }
+          } finally {
+            $ErrorActionPreference = $PrevEap
+          }
+
+      - name: Build Windows portable archive & Inno Setup installer
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows.ps1 -PythonExe python -SkipPip
+
+      - name: Smoke-test Windows executable & release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $InitText = Get-Content -LiteralPath "aether_dl/__init__.py" -Raw -Encoding UTF8
+          if ($InitText -notmatch 'APP_VERSION\s*=\s*"([^"]+)"') {
+            throw "Could not parse APP_VERSION from aether_dl/__init__.py"
+          }
+          $Ver = $Matches[1]
+
+          $ExePath = "dist/AetherDL/AetherDL.exe"
+          $SetupPath = "dist/AetherDL-$Ver-windows-x64-setup.exe"
+          $ZipPath = "dist/AetherDL-$Ver-windows-x64-portable.zip"
+          $ShaPath = "dist/SHA256SUMS-windows.txt"
+
+          foreach ($Req in @($ExePath, $SetupPath, $ZipPath, $ShaPath)) {
+            if (-not (Test-Path -LiteralPath $Req)) {
+              throw "Missing expected build artifact: $Req"
+            }
+          }
+
+          $PrevEap = $ErrorActionPreference
+          try {
+            $ErrorActionPreference = "Continue"
+            if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+              $PSNativeCommandUseErrorActionPreference = $false
+            }
+            $VerOut = (& $ExePath --version 2>&1 | Out-String).Trim()
+            $VerExit = $LASTEXITCODE
+            $HelpOut = (& $ExePath --help 2>&1 | Out-String).Trim()
+            $HelpExit = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $PrevEap
+          }
+          if ($VerExit -ne 0) {
+            throw "AetherDL.exe --version failed with exit code $VerExit ($VerOut)"
+          }
+          if ($VerOut -notmatch [regex]::Escape($Ver)) {
+            throw "Unexpected AetherDL.exe --version output: '$VerOut'"
+          }
+          if ($HelpExit -ne 0) {
+            throw "AetherDL.exe --help failed with exit code $HelpExit ($HelpOut)"
+          }
+          Write-Host "Verified CLI output: $VerOut"
+
+          @'
+          import hashlib, pathlib, struct, sys, zipfile
+          ver = sys.argv[1]
+          for pe_rel in ("dist/AetherDL/AetherDL.exe", f"dist/AetherDL-{ver}-windows-x64-setup.exe"):
+              raw = pathlib.Path(pe_rel).read_bytes()
+              assert raw[:2] == b"MZ", f"{pe_rel}: missing MZ header"
+              pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+              assert raw[pe_off:pe_off + 4] == b"PE\x00\x00", f"{pe_rel}: missing PE signature"
+          pe_app = pathlib.Path("dist/AetherDL/AetherDL.exe").read_bytes()
+          pe_off = struct.unpack_from("<I", pe_app, 0x3C)[0]
+          machine = struct.unpack_from("<H", pe_app, pe_off + 4)[0]
+          assert machine == 0x8664, f"Expected x64 PE (0x8664), got {hex(machine)}"
+
+          zp = pathlib.Path(f"dist/AetherDL-{ver}-windows-x64-portable.zip")
+          with zipfile.ZipFile(zp, "r") as zf:
+              names = {n.replace("\\", "/") for n in zf.namelist()}
+              assert any(n.endswith("AetherDL.exe") for n in names), "AetherDL.exe missing in portable zip"
+              assert any(n.endswith("aether_dl/ui/index.html") for n in names), "ui/index.html missing in portable zip"
+              assert any(n.endswith("aether_dl/ui/i18n.js") for n in names), "ui/i18n.js missing in portable zip"
+              assert any(n.endswith("/LICENSE") or n == "LICENSE" for n in names), "LICENSE missing in portable zip"
+              assert any(n.endswith("/NOTICE") or n == "NOTICE" for n in names), "NOTICE missing in portable zip"
+
+          sha_lines = [ln.strip() for ln in pathlib.Path("dist/SHA256SUMS-windows.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+          assert len(sha_lines) >= 2, f"Expected >=2 entries in SHA256SUMS-windows.txt, got {sha_lines}"
+          for ln in sha_lines:
+              digest, fname = ln.split(None, 1)
+              actual = hashlib.sha256((pathlib.Path("dist") / fname.strip()).read_bytes()).hexdigest()
+              assert digest.lower() == actual.lower(), f"SHA-256 mismatch for {fname}"
+          print("WINDOWS_RELEASE_SMOKE_OK", ver)
+          '@ | python -c "import sys, textwrap; exec(textwrap.dedent(sys.stdin.read()))" $Ver
+          if ($LASTEXITCODE -ne 0) {
+            throw "Python PE/ZIP/SHA-256 smoke verification failed"
+          }
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AetherDL-windows-x64
+          if-no-files-found: error
+          path: |
+            dist/AetherDL-*-windows-x64-setup.exe
+            dist/AetherDL-*-windows-x64-portable.zip
+            dist/SHA256SUMS-windows.txt
+
+      - name: Upload assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.upload_to_release != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE: ${{ inputs.upload_to_release }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $RawInput = if ($null -ne $env:INPUT_RELEASE) { $env:INPUT_RELEASE.Trim() } else { "" }
+          if ($env:REF_FULL -notlike "refs/tags/v*") {
+            if (-not $RawInput -or $RawInput -match '^(?i)(false|0|no|skip|none)$') {
+              Write-Host "Skipping GitHub Release upload (workflow_dispatch without release target)."
+              exit 0
+            }
+          }
+
+          $InitText = Get-Content -LiteralPath "aether_dl/__init__.py" -Raw -Encoding UTF8
+          [void]($InitText -match 'APP_VERSION\s*=\s*"([^"]+)"')
+          $Ver = $Matches[1]
+
+          $Tag = ""
+          if ($env:REF_FULL -like "refs/tags/v*") {
+            $Tag = $env:REF_NAME
+          } elseif ($RawInput -match '^(?i)(true|1|yes)$') {
+            $Tag = "v$Ver"
+          } else {
+            $Tag = $RawInput
+          }
+          if (-not $Tag) {
+            throw "Could not determine release tag for upload."
+          }
+
+          $PrevEap = $ErrorActionPreference
+          $ReleaseExists = $false
+          try {
+            $ErrorActionPreference = "Continue"
+            if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+              $PSNativeCommandUseErrorActionPreference = $false
+            }
+            gh release view $Tag *> $null
+            $ReleaseExists = ($LASTEXITCODE -eq 0)
+            $global:LASTEXITCODE = 0
+            if (-not $ReleaseExists) {
+              gh release create $Tag --title "AetherDL $Tag" --generate-notes
+              if ($LASTEXITCODE -ne 0) {
+                $global:LASTEXITCODE = 0
+                gh release view $Tag *> $null
+                $ReleaseExists = ($LASTEXITCODE -eq 0)
+                $global:LASTEXITCODE = 0
+              } else {
+                $ReleaseExists = $true
+              }
+            }
+          } finally {
+            $ErrorActionPreference = $PrevEap
+          }
+          if (-not $ReleaseExists) {
+            throw "Failed to create or locate GitHub Release $Tag"
+          }
+
+          $Assets = @(
+            "dist/AetherDL-$Ver-windows-x64-setup.exe",
+            "dist/AetherDL-$Ver-windows-x64-portable.zip",
+            "dist/SHA256SUMS-windows.txt"
+          )
+          $Uploaded = $false
+          for ($Attempt = 1; $Attempt -le 3; $Attempt++) {
+            $PrevEap = $ErrorActionPreference
+            try {
+              $ErrorActionPreference = "Continue"
+              if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+                $PSNativeCommandUseErrorActionPreference = $false
+              }
+              gh release upload $Tag @Assets --clobber
+              $UploadExit = $LASTEXITCODE
+              $global:LASTEXITCODE = 0
+            } finally {
+              $ErrorActionPreference = $PrevEap
+            }
+            if ($UploadExit -eq 0) {
+              $Uploaded = $true
+              break
+            }
+            if ($Attempt -lt 3) {
+              Write-Warning "gh release upload attempt $Attempt failed (exit $UploadExit); retrying in 3s..."
+              Start-Sleep -Seconds 3
+            }
+          }
+          if (-not $Uploaded) {
+            throw "gh release upload failed for $Tag after 3 attempts"
+          }

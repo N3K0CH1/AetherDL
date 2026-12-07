@@ -15,9 +15,7 @@ import glob
 import hashlib
 import json
 import os
-import pty
 import re
-import resource
 import secrets
 import select
 import shutil
@@ -36,6 +34,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
+
+try:
+    import pty
+except ImportError:  # pragma: no cover - unavailable on Windows
+    pty = None  # type: ignore[assignment]
+try:
+    import resource
+except ImportError:  # pragma: no cover - unavailable on Windows
+    resource = None  # type: ignore[assignment]
 
 import httpx
 
@@ -88,6 +95,51 @@ _VERSION_CACHE_LOCK = threading.Lock()
 _BINARY_VERSION_CACHE: dict[tuple[str, int, str], str] = {}
 _LIBTORRENT_IMPORT_LOCK = threading.Lock()
 _LIBTORRENT_IMPORT_FAILED = False
+_WIN_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_WIN_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+_WIN_LOCK_RETRY_DELAYS: tuple[float, ...] = (0.02, 0.04, 0.08, 0.15, 0.25)
+
+
+def _popen_daemon_kwargs() -> dict[str, Any]:
+    """Return Popen kwargs for isolated background daemon processes without flashing console windows."""
+    if os.name == "nt":
+        return {"creationflags": _WIN_CREATE_NO_WINDOW | _WIN_CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _terminate_daemon_proc(proc: subprocess.Popen[bytes] | None, *, grace_timeout: float = 1.5) -> None:
+    """Terminate a BitTorrent child daemon cleanly on both POSIX and Windows."""
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=grace_timeout)
+        except Exception:
+            pass
+    if proc.poll() is None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                    creationflags=_WIN_CREATE_NO_WINDOW,
+                )
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
 
 
 def _search_prefixes() -> list[str]:
@@ -97,7 +149,39 @@ def _search_prefixes() -> list[str]:
 
 def _find_binary(name: str) -> str | None:
     """Locate an executable on PATH or inside Homebrew, Nix, Guix, ~/.local, Snap, or Flatpak prefixes."""
-    return _platform_find_binary(name)
+    found = _platform_find_binary(name)
+    if found:
+        return found
+    if os.name == "nt" and name and not name.lower().endswith(".exe"):
+        exe_name = f"{name}.exe"
+        found_exe = _platform_find_binary(exe_name) or shutil.which(exe_name)
+        if found_exe:
+            return found_exe
+        win_dirs: list[str] = []
+        for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            raw_env = (os.environ.get(env_key) or "").strip()
+            if raw_env:
+                win_dirs.extend(
+                    [
+                        os.path.join(raw_env, "qBittorrent"),
+                        os.path.join(raw_env, "Transmission"),
+                        os.path.join(raw_env, "aria2"),
+                        os.path.join(raw_env, "aether-dl", "bin"),
+                        os.path.join(raw_env, "Microsoft", "WinGet", "Links"),
+                    ]
+                )
+        for wdir in win_dirs:
+            cand = os.path.join(wdir, exe_name)
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def _find_qbittorrent_binary() -> str | None:
+    cand = _find_binary("qbittorrent-nox")
+    if cand or os.name != "nt":
+        return cand
+    return _find_binary("qbittorrent")
 
 
 def _supports_extent_falloc(path: Path | str | None = None) -> bool:
@@ -163,20 +247,28 @@ def _import_libtorrent() -> Any | None:
             pass
 
         for prefix in _search_prefixes():
-            raw_dirs.extend(
-                [
-                    f"{prefix}/lib/python{ver}/site-packages",
-                    f"{prefix}/lib64/python{ver}/site-packages",
-                    f"{prefix}/lib/python{ver}/dist-packages",
-                    f"{prefix}/lib64/python{ver}/dist-packages",
-                    f"{prefix}/lib/python3/dist-packages",
-                    f"{prefix}/lib64/python3/dist-packages",
-                    f"{prefix}/opt/libtorrent-rasterbar/lib/python{ver}/site-packages",
-                ]
-            )
-            raw_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu/python{ver}/site-packages"))
-            raw_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu/python{ver}/dist-packages"))
-            raw_dirs.extend(glob.glob(f"{prefix}/Cellar/libtorrent-rasterbar/*/lib/python{ver}/site-packages"))
+            if os.name == "nt":
+                raw_dirs.extend(
+                    [
+                        os.path.join(prefix, "Lib", "site-packages"),
+                        os.path.join(prefix, "site-packages"),
+                    ]
+                )
+            else:
+                raw_dirs.extend(
+                    [
+                        f"{prefix}/lib/python{ver}/site-packages",
+                        f"{prefix}/lib64/python{ver}/site-packages",
+                        f"{prefix}/lib/python{ver}/dist-packages",
+                        f"{prefix}/lib64/python{ver}/dist-packages",
+                        f"{prefix}/lib/python3/dist-packages",
+                        f"{prefix}/lib64/python3/dist-packages",
+                        f"{prefix}/opt/libtorrent-rasterbar/lib/python{ver}/site-packages",
+                    ]
+                )
+                raw_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu/python{ver}/site-packages"))
+                raw_dirs.extend(glob.glob(f"{prefix}/lib/*-linux-gnu/python{ver}/dist-packages"))
+                raw_dirs.extend(glob.glob(f"{prefix}/Cellar/libtorrent-rasterbar/*/lib/python{ver}/site-packages"))
 
         seen: set[str] = set()
         for path_str in raw_dirs:
@@ -185,15 +277,19 @@ def _import_libtorrent() -> Any | None:
                 continue
             seen.add(norm)
             has_pkg = os.path.isfile(os.path.join(norm, "libtorrent", "__init__.py"))
-            has_so = any(
-                (
-                    abi_tag in os.path.basename(fname)
-                    or ".abi3.so" in os.path.basename(fname)
-                    or os.path.basename(fname) == "libtorrent.so"
+            has_ext = (
+                bool(glob.glob(os.path.join(norm, "libtorrent*.pyd")))
+                if os.name == "nt"
+                else any(
+                    (
+                        abi_tag in os.path.basename(fname)
+                        or ".abi3.so" in os.path.basename(fname)
+                        or os.path.basename(fname) == "libtorrent.so"
+                    )
+                    for fname in glob.glob(os.path.join(norm, "libtorrent*.so"))
                 )
-                for fname in glob.glob(os.path.join(norm, "libtorrent*.so"))
             )
-            if has_pkg or has_so:
+            if has_pkg or has_ext:
                 sys.path.append(norm)
                 try:
                     import libtorrent  # type: ignore[import-untyped]
@@ -210,6 +306,12 @@ def _import_libtorrent() -> Any | None:
 
 def detect_system_libtorrent_libs() -> dict[str, bool]:
     """Detect C++ shared libraries for libtorrent-rasterbar and libtorrent-rakshasa across prefixes."""
+    if os.name == "nt":
+        rasterbar_dll = bool(
+            ctypes.util.find_library("torrent-rasterbar")
+            or ctypes.util.find_library("libtorrent-rasterbar")
+        )
+        return {"rasterbar_so": rasterbar_dll, "rakshasa_so": False}
     rasterbar_so = bool(ctypes.util.find_library("torrent-rasterbar"))
     rakshasa_so = False
 
@@ -256,7 +358,7 @@ def has_libtorrent() -> bool:
 
 
 def has_qbittorrent() -> bool:
-    return _find_binary("qbittorrent-nox") is not None
+    return _find_qbittorrent_binary() is not None
 
 
 def has_transmission() -> bool:
@@ -264,6 +366,8 @@ def has_transmission() -> bool:
 
 
 def has_rtorrent() -> bool:
+    if os.name == "nt" or pty is None:
+        return False
     return _find_binary("rtorrent") is not None
 
 
@@ -280,7 +384,7 @@ def has_torrent_engine() -> bool:
 def _probe_binary_version(cmd: list[str], fallback: str = "Installed") -> str:
     """Run a fast CLI version probe once and cache its parsed version string keyed by binary mtime."""
     exe = cmd[0]
-    path = _find_binary(exe)
+    path = _find_qbittorrent_binary() if (exe == "qbittorrent-nox" and os.name == "nt") else _find_binary(exe)
     if not path:
         return "Not installed"
     try:
@@ -293,13 +397,18 @@ def _probe_binary_version(cmd: list[str], fallback: str = "Installed") -> str:
     if cached is not None:
         return cached
     ver = fallback
+    run_kw: dict[str, Any] = {}
+    if os.name == "nt":
+        run_kw["creationflags"] = _WIN_CREATE_NO_WINDOW
     try:
         res = subprocess.run(
             [path, *cmd[1:]],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=2.0,
             check=False,
+            **run_kw,
         )
         out = "\n".join(part for part in (res.stdout, res.stderr) if part)
         first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
@@ -349,10 +458,15 @@ def detect_torrent_engines(preferred: str = "auto", *, force_refresh: bool = Fal
         if (not lt_avail and sys_libs["rasterbar_so"])
         else "In-process libtorrent-rasterbar Python bindings (uTP, UPnP/NAT-PMP, DHT, PEX)"
     )
+    is_win = os.name == "nt"
     rt_note = (
-        "C++ libtorrent-rakshasa library found; install rtorrent to use it as the BitTorrent backend"
-        if (not rt_avail and sys_libs["rakshasa_so"])
-        else "Native libtorrent-rakshasa engine via isolated rTorrent SCGI XML-RPC"
+        "Not available on Windows (requires POSIX PTY & Unix domain SCGI sockets)"
+        if is_win
+        else (
+            "C++ libtorrent-rakshasa library found; install rtorrent to use it as the BitTorrent backend"
+            if (not rt_avail and sys_libs["rakshasa_so"])
+            else "Native libtorrent-rakshasa engine via isolated rTorrent SCGI XML-RPC"
+        )
     )
 
     specs: list[dict[str, Any]] = [
@@ -364,7 +478,11 @@ def detect_torrent_engines(preferred: str = "auto", *, force_refresh: bool = Fal
             "available": lt_avail,
             "version": lt_ver,
             "note": lt_note,
-            "install_hint": "sudo pacman -S libtorrent-rasterbar / sudo apt install python3-libtorrent / pip install libtorrent",
+            "install_hint": (
+                "pip install libtorrent"
+                if is_win
+                else "sudo pacman -S libtorrent-rasterbar / sudo apt install python3-libtorrent / pip install libtorrent"
+            ),
         },
         {
             "id": "qbittorrent",
@@ -374,7 +492,11 @@ def detect_torrent_engines(preferred: str = "auto", *, force_refresh: bool = Fal
             "available": qb_avail,
             "version": qb_ver,
             "note": "Headless qBittorrent daemon powered by libtorrent-rasterbar (uTP, UPnP, DHT, PEX)",
-            "install_hint": "sudo pacman -S qbittorrent-nox / sudo apt install qbittorrent-nox",
+            "install_hint": (
+                "winget install qBittorrent.qBittorrent"
+                if is_win
+                else "sudo pacman -S qbittorrent-nox / sudo apt install qbittorrent-nox"
+            ),
         },
         {
             "id": "transmission",
@@ -384,7 +506,11 @@ def detect_torrent_engines(preferred: str = "auto", *, force_refresh: bool = Fal
             "available": tr_avail,
             "version": tr_ver,
             "note": "Transmission RPC daemon with uTP, UPnP/NAT-PMP, DHT, and PEX",
-            "install_hint": "sudo pacman -S transmission-cli / sudo apt install transmission-daemon",
+            "install_hint": (
+                "winget install Transmission.Transmission"
+                if is_win
+                else "sudo pacman -S transmission-cli / sudo apt install transmission-daemon"
+            ),
         },
         {
             "id": "rtorrent",
@@ -394,7 +520,11 @@ def detect_torrent_engines(preferred: str = "auto", *, force_refresh: bool = Fal
             "available": rt_avail,
             "version": rt_ver,
             "note": rt_note,
-            "install_hint": "sudo pacman -S rtorrent / sudo apt install rtorrent / sudo dnf install rtorrent",
+            "install_hint": (
+                "Linux / POSIX only"
+                if is_win
+                else "sudo pacman -S rtorrent / sudo apt install rtorrent / sudo dnf install rtorrent"
+            ),
         },
         {
             "id": "aria2c",
@@ -404,7 +534,11 @@ def detect_torrent_engines(preferred: str = "auto", *, force_refresh: bool = Fal
             "available": aria_avail,
             "version": aria_ver,
             "note": "Lightweight aria2c BitTorrent JSON-RPC fallback",
-            "install_hint": "sudo pacman -S aria2 / sudo apt install aria2 / sudo dnf install aria2",
+            "install_hint": (
+                "winget install Aria2.Aria2"
+                if is_win
+                else "sudo pacman -S aria2 / sudo apt install aria2 / sudo dnf install aria2"
+            ),
         },
     ]
 
@@ -430,8 +564,24 @@ def resolve_torrent_engine_id(preferred: str = "auto") -> str:
     return str(detect_torrent_engines(preferred).get("active_engine") or "none")
 
 
+def _safe_host_path(*parts: str) -> Path:
+    """Construct a host-compatible Path even when tests mock `os.name = 'nt'` on POSIX."""
+    if "nt" not in sys.builtin_module_names:
+        from pathlib import PosixPath
+
+        return PosixPath(*parts)
+    return Path(*parts)
+
+
 def _cache_dir() -> Path:
-    cache_dir = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "aether-dl"
+    if os.name == "nt":
+        raw_local = (os.environ.get("LOCALAPPDATA") or "").strip()
+        base = _safe_host_path(raw_local) if raw_local else (_safe_host_path(os.path.expanduser("~"), "AppData", "Local"))
+        cache_dir = base / "aether-dl" / "cache"
+    else:
+        raw_xdg = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+        base = _safe_host_path(raw_xdg) if raw_xdg else (_safe_host_path(os.path.expanduser("~"), ".cache"))
+        cache_dir = base / "aether-dl"
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir
 
@@ -462,12 +612,19 @@ def _atomic_write_bytes(dest: Path, data: bytes, *, mode: int | None = None) -> 
     tmp = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         tmp.write_bytes(data)
-        if mode is not None:
+        if mode is not None and os.name != "nt":
             try:
                 os.chmod(tmp, mode)
             except OSError:
                 pass
-        os.replace(tmp, dest)
+        for delay in (*_WIN_LOCK_RETRY_DELAYS, None):
+            try:
+                os.replace(tmp, dest)
+                break
+            except PermissionError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -479,10 +636,11 @@ def _atomic_write_bytes(dest: Path, data: bytes, *, mode: int | None = None) -> 
 def _torrents_store_dir() -> Path:
     tdir = _platform_data_home() / "aether-dl" / "torrents"
     tdir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(tdir, 0o700)
-    except OSError:
-        pass
+    if os.name != "nt":
+        try:
+            os.chmod(tdir, 0o700)
+        except OSError:
+            pass
     return tdir
 
 
@@ -1441,19 +1599,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
         proc = self._proc
         self._proc = None
         self._close_http_client_locked()
-        if proc is not None:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
+        _terminate_daemon_proc(proc)
 
     def ensure_running(
         self,
@@ -1541,9 +1687,10 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
 
                 self._proc = subprocess.Popen(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    start_new_session=True,
+                    **_popen_daemon_kwargs(),
                 )
 
                 # Wait briefly for RPC endpoint to listen
@@ -1843,18 +1990,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                         proc.wait(timeout=2.0)
                     except Exception:
                         pass
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=1.5)
-                    except Exception:
-                        pass
-                if proc.poll() is None:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=1.0)
-                    except Exception:
-                        pass
+                _terminate_daemon_proc(proc)
                 self._proc = None
             self._close_http_client_locked()
 
@@ -2468,19 +2604,7 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
         proc = self._proc
         self._proc = None
         self._close_http_client_locked()
-        if proc is not None:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
+        _terminate_daemon_proc(proc)
         if self._tmp_dir:
             shutil.rmtree(self._tmp_dir, ignore_errors=True)
             self._tmp_dir = ""
@@ -2517,7 +2641,7 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                     dht_cache = _tr_dht_cache_path()
                     if dht_cache.exists() and dht_cache.stat().st_size > 0:
                         try:
-                            shutil.copy2(dht_cache, Path(self._tmp_dir) / "dht.dat")
+                            shutil.copy2(dht_cache, _safe_host_path(self._tmp_dir) / "dht.dat")
                         except OSError:
                             pass
                 cmd = [
@@ -2542,9 +2666,10 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                 try:
                     self._proc = subprocess.Popen(
                         cmd,
+                        stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        start_new_session=True,
+                        **_popen_daemon_kwargs(),
                     )
                 except Exception:
                     shutil.rmtree(self._tmp_dir, ignore_errors=True)
@@ -2811,18 +2936,7 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
             self._meta_times.clear()
             proc = self._proc
             if proc is not None:
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
-                if proc.poll() is None:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=1.0)
-                    except Exception:
-                        pass
+                _terminate_daemon_proc(proc, grace_timeout=2.0)
                 self._proc = None
             self._close_http_client_locked()
             if self._tmp_dir:
@@ -2876,19 +2990,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         proc = self._proc
         self._proc = None
         self._close_http_client_locked()
-        if proc is not None:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
+        _terminate_daemon_proc(proc)
         if self._tmp_dir:
             shutil.rmtree(self._tmp_dir, ignore_errors=True)
             self._tmp_dir = ""
@@ -2913,7 +3015,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
             peers_n = max(10, min(500, int(max_peers)))
             cpus = os.cpu_count() or 4
             if self._proc is None or self._proc.poll() is not None:
-                qb_bin = _find_binary("qbittorrent-nox")
+                qb_bin = _find_qbittorrent_binary()
                 if not qb_bin:
                     raise RuntimeError("qbittorrent-nox is not installed.")
                 self._port = _free_port()
@@ -2921,8 +3023,9 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                 if self._tmp_dir:
                     shutil.rmtree(self._tmp_dir, ignore_errors=True)
                 self._tmp_dir = tempfile.mkdtemp(prefix="aether-qb-")
-                cfg_dir = Path(self._tmp_dir) / "qBittorrent" / "config"
-                data_dir = Path(self._tmp_dir) / "qBittorrent" / "data" / "BT_backup"
+                tmp_root = _safe_host_path(self._tmp_dir)
+                cfg_dir = tmp_root / "qBittorrent" / "config"
+                data_dir = tmp_root / "qBittorrent" / "data" / "BT_backup"
                 cfg_dir.mkdir(parents=True, exist_ok=True)
                 data_dir.mkdir(parents=True, exist_ok=True)
                 if enable_dht:
@@ -2932,6 +3035,13 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                             shutil.copy2(qb_dht, data_dir / "dht_state")
                         except OSError:
                             pass
+                qb_stem = os.path.splitext(os.path.basename(qb_bin))[0].lower()
+                gui_minimize_prefs = (
+                    "General\\StartMinimized=true\n"
+                    "General\\MinimizeToTray=true\n"
+                    if qb_stem != "qbittorrent-nox"
+                    else ""
+                )
                 cfg_text = (
                     "[LegalNotice]\n"
                     "Accepted=true\n\n"
@@ -2951,7 +3061,9 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                     "Session\\AnnounceToAllTrackers=true\n"
                     "Session\\DisableAutoTMMByDefault=true\n\n"
                     "[Preferences]\n"
+                    f"{gui_minimize_prefs}"
                     "Connection\\UPnP=true\n"
+                    "WebUI\\Enabled=true\n"
                     "WebUI\\Address=127.0.0.1\n"
                     f"WebUI\\Port={self._port}\n"
                     "WebUI\\LocalHostAuth=false\n"
@@ -2960,18 +3072,24 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                     "WebUI\\CSRFProtection=false\n"
                 )
                 (cfg_dir / "qBittorrent.conf").write_text(cfg_text, encoding="utf-8")
+                (cfg_dir / "qBittorrent.ini").write_text(cfg_text, encoding="utf-8")
 
                 try:
+                    qb_cmd = [
+                        qb_bin,
+                        f"--profile={self._tmp_dir}",
+                        f"--webui-port={self._port}",
+                    ]
+                    if qb_stem == "qbittorrent-nox":
+                        qb_cmd.append("--confirm-legal-notice")
+                    else:
+                        qb_cmd.append("--no-splash")
                     self._proc = subprocess.Popen(
-                        [
-                            qb_bin,
-                            f"--profile={self._tmp_dir}",
-                            f"--webui-port={self._port}",
-                            "--confirm-legal-notice",
-                        ],
+                        qb_cmd,
+                        stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        start_new_session=True,
+                        **_popen_daemon_kwargs(),
                     )
                 except Exception:
                     shutil.rmtree(self._tmp_dir, ignore_errors=True)
@@ -3302,18 +3420,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                         proc.wait(timeout=2.0)
                     except Exception:
                         pass
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=1.5)
-                    except Exception:
-                        pass
-                if proc.poll() is None:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=1.0)
-                    except Exception:
-                        pass
+                _terminate_daemon_proc(proc)
                 self._proc = None
             self._close_http_client_locked()
             if self._tmp_dir:
@@ -3421,8 +3528,11 @@ class RtorrentSessionManager:
         return results[0] if len(results) == 1 else results
 
     def _scgi_call(self, method: str, *params: Any) -> Any:
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            raise RuntimeError("rTorrent Unix SCGI sockets are not supported on Windows")
         packet = self._encode_scgi_xmlrpc(method, params)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        with socket.socket(af_unix, socket.SOCK_STREAM) as sock:
             sock.settimeout(6.0)
             sock.connect(self._sock_path)
             sock.sendall(packet)
@@ -3449,6 +3559,10 @@ class RtorrentSessionManager:
         with self._lock:
             if self._closed:
                 raise RuntimeError("rtorrent is shutting down")
+            if os.name == "nt" or pty is None:
+                raise RuntimeError(
+                    "rTorrent is not supported on Windows (use libtorrent, qBittorrent, Transmission, or aria2c)."
+                )
             self._enable_dht = bool(enable_dht)
             if self._proc is None or self._proc.poll() is not None:
                 rt_bin = _find_binary("rtorrent")
@@ -3490,10 +3604,12 @@ class RtorrentSessionManager:
                         'schedule2 = aether_dht_4, 4, 0, "dht.add_node=dht.libtorrent.org:25401"\n'
                     )
                 self._dht_bootstrapped = bool(enable_dht)
-                try:
-                    soft_nofile = int(resource.getrlimit(resource.RLIMIT_NOFILE)[0])
-                except Exception:
-                    soft_nofile = 1024
+                soft_nofile = 1024
+                if resource is not None and hasattr(resource, "RLIMIT_NOFILE"):
+                    try:
+                        soft_nofile = int(resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+                    except Exception:
+                        soft_nofile = 1024
                 if soft_nofile <= 0:
                     soft_nofile = 1024
                 fd_limit_rc = ""
@@ -3560,12 +3676,16 @@ class RtorrentSessionManager:
                 self._pty_stop_ev = pty_stop_ev
 
                 def _drain_pty(fd: int, stop_ev: threading.Event) -> None:
-                    poller = select.poll()
-                    poller.register(fd, select.POLLIN)
+                    poller = select.poll() if hasattr(select, "poll") else None
+                    if poller is not None:
+                        poller.register(fd, select.POLLIN)
                     try:
                         while not stop_ev.is_set():
                             try:
-                                events = poller.poll(200)
+                                if poller is not None:
+                                    events = poller.poll(200)
+                                else:
+                                    events, _, _ = select.select([fd], [], [], 0.2)
                             except (OSError, ValueError):
                                 break
                             if not events:

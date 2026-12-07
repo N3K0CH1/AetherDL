@@ -500,7 +500,7 @@ class AppSettings:
         return cls(
             download_dir=str(data.get("download_dir") or defaults.download_dir),
             max_concurrent=_safe_int("max_concurrent", defaults.max_concurrent, 1, 10),
-            chunks_per_download=_safe_int("chunks_per_download", defaults.chunks_per_download, 1, 16),
+            chunks_per_download=_safe_int("chunks_per_download", defaults.chunks_per_download, 1, 32),
             speed_limit_kbps=_safe_int("speed_limit_kbps", defaults.speed_limit_kbps, 0),
             theme=data.get("theme") if data.get("theme") in ("dark", "light") else defaults.theme,
             glow_intensity=(

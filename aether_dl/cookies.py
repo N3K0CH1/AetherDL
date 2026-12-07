@@ -16,6 +16,7 @@ import hashlib
 import http.cookiejar
 import os
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -28,58 +29,128 @@ try:
 except ImportError:  # pragma: no cover
     extract_cookies_from_browser = None  # type: ignore[assignment]
 
+_O_BINARY: int = getattr(os, "O_BINARY", 0)
+
 _HOME = Path.home()
 _CFG = Path(os.environ.get("XDG_CONFIG_HOME") or (_HOME / ".config"))
 _VAR = _HOME / ".var" / "app"
 _SNAP = _HOME / "snap"
 
-# key -> (yt-dlp browser name, label, candidate profile roots)
-BROWSERS: dict[str, tuple[str, str, list[Path]]] = {
-    "firefox": ("firefox", "Firefox", [
+
+def _windows_browser_roots(
+    appdata: Path | None = None,
+    localappdata: Path | None = None,
+) -> dict[str, list[Path]]:
+    """Return standard Windows (`%APPDATA%` & `%LOCALAPPDATA%`) profile roots for all supported browsers."""
+    home = Path(os.environ.get("USERPROFILE") or str(Path.home()))
+    roaming = appdata if appdata is not None else Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+    local = localappdata if localappdata is not None else Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+    return {
+        "firefox": [
+            roaming / "Mozilla" / "Firefox",
+            local / "Packages" / "Mozilla.Firefox_n80bbvh6b1yt2" / "LocalCache" / "Roaming" / "Mozilla" / "Firefox",
+        ],
+        "librewolf": [
+            roaming / "librewolf",
+            roaming / "LibreWolf",
+        ],
+        "waterfox": [
+            roaming / "Waterfox",
+        ],
+        "chrome": [
+            local / "Google" / "Chrome" / "User Data",
+        ],
+        "chromium": [
+            local / "Chromium" / "User Data",
+        ],
+        "brave": [
+            local / "BraveSoftware" / "Brave-Browser" / "User Data",
+        ],
+        "edge": [
+            local / "Microsoft" / "Edge" / "User Data",
+        ],
+        "vivaldi": [
+            local / "Vivaldi" / "User Data",
+        ],
+        "opera": [
+            roaming / "Opera Software" / "Opera Stable",
+            roaming / "Opera Software" / "Opera GX Stable",
+            local / "Opera Software" / "Opera Stable",
+        ],
+    }
+
+
+_LINUX_BROWSER_ROOTS: dict[str, list[Path]] = {
+    "firefox": [
         _CFG / "mozilla" / "firefox",  # Firefox 147+
         _VAR / "org.mozilla.firefox" / "config" / "mozilla" / "firefox",
         _HOME / ".mozilla" / "firefox",
         _VAR / "org.mozilla.firefox" / ".mozilla" / "firefox",
         _SNAP / "firefox" / "common" / ".mozilla" / "firefox",
-    ]),
-    "librewolf": ("firefox", "LibreWolf", [
+    ],
+    "librewolf": [
         _CFG / "librewolf" / "librewolf",
         _VAR / "io.gitlab.librewolf-community" / "config" / "librewolf" / "librewolf",
         _HOME / ".librewolf",
         _VAR / "io.gitlab.librewolf-community" / ".librewolf",
-    ]),
-    "waterfox": ("firefox", "Waterfox", [
+    ],
+    "waterfox": [
         _HOME / ".waterfox",
         _VAR / "net.waterfox.waterfox" / ".waterfox",
-    ]),
-    "chrome": ("chrome", "Google Chrome", [
+    ],
+    "chrome": [
         _CFG / "google-chrome",
         _VAR / "com.google.Chrome" / "config" / "google-chrome",
         _VAR / "com.google.ChromeDev" / "config" / "google-chrome-unstable",
-    ]),
-    "chromium": ("chromium", "Chromium", [
+    ],
+    "chromium": [
         _CFG / "chromium",
         _VAR / "org.chromium.Chromium" / "config" / "chromium",
         _VAR / "io.github.ungoogled_software.ungoogled_chromium" / "config" / "chromium",
         _SNAP / "chromium" / "common" / "chromium",
-    ]),
-    "brave": ("brave", "Brave", [
+    ],
+    "brave": [
         _CFG / "BraveSoftware" / "Brave-Browser",
         _VAR / "com.brave.Browser" / "config" / "BraveSoftware" / "Brave-Browser",
-    ]),
-    "edge": ("edge", "Microsoft Edge", [
+    ],
+    "edge": [
         _CFG / "microsoft-edge",
         _VAR / "com.microsoft.Edge" / "config" / "microsoft-edge",
-    ]),
-    "vivaldi": ("vivaldi", "Vivaldi", [
+    ],
+    "vivaldi": [
         _CFG / "vivaldi",
         _VAR / "com.vivaldi.Vivaldi" / "config" / "vivaldi",
-    ]),
-    "opera": ("opera", "Opera", [
+    ],
+    "opera": [
         _CFG / "opera",
         _VAR / "com.opera.Opera" / "config" / "opera",
-    ]),
+    ],
 }
+
+_BROWSER_META: tuple[tuple[str, str, str], ...] = (
+    ("firefox", "firefox", "Firefox"),
+    ("librewolf", "firefox", "LibreWolf"),
+    ("waterfox", "firefox", "Waterfox"),
+    ("chrome", "chrome", "Google Chrome"),
+    ("chromium", "chromium", "Chromium"),
+    ("brave", "brave", "Brave"),
+    ("edge", "edge", "Microsoft Edge"),
+    ("vivaldi", "vivaldi", "Vivaldi"),
+    ("opera", "opera", "Opera"),
+)
+
+_INIT_WIN_ROOTS = _windows_browser_roots() if sys.platform == "win32" else {}
+
+# key -> (yt-dlp browser name, label, candidate profile roots)
+BROWSERS: dict[str, tuple[str, str, list[Path]]] = {
+    key: (
+        ytdlp_name,
+        label,
+        [*_INIT_WIN_ROOTS.get(key, []), *_LINUX_BROWSER_ROOTS[key]],
+    )
+    for key, ytdlp_name, label in _BROWSER_META
+}
+_DEFAULT_ROOT_REFS: dict[str, list[Path]] = {k: v[2] for k, v in BROWSERS.items()}
 
 VALID_SOURCES = ("none", "file", *BROWSERS.keys())
 CACHE_TTL_SECONDS = 120
@@ -100,12 +171,17 @@ _capture_lock = threading.Lock()
 _cache: dict[tuple[str, str], tuple[float, float, CookieResult]] = {}
 _inflight_locks: dict[tuple[str, str], threading.Lock] = {}
 _PROFILE_CACHE_TTL = 5.0
-_profile_cache: dict[str, tuple[float, list[tuple[Path, float]]]] = {}
+_profile_cache: dict[str, tuple[float, tuple[str, str, str], list[tuple[Path, float]]]] = {}
 _parsed_cookie_cache: dict[str, tuple[int, int, int, tuple[http.cookiejar.Cookie, ...]]] = {}
 
 
 def _cache_dir() -> Path:
-    base = Path(os.environ.get("XDG_CACHE_HOME") or (_HOME / ".cache")) / "aether-dl"
+    if sys.platform == "win32":
+        local_raw = (os.environ.get("LOCALAPPDATA") or "").strip()
+        root = Path(local_raw) if local_raw else (Path.home() / "AppData" / "Local")
+        base = root / "aether-dl" / "cache"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "aether-dl"
     base.mkdir(parents=True, exist_ok=True)
     try:
         base.chmod(0o700)
@@ -118,10 +194,10 @@ def _atomic_write_private(dest: Path, text: str) -> None:
     """Atomically write sensitive cookie data with 0600 permissions before rename."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp"
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fp:
-            fp.write(text)
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(text.encode("utf-8"))
         os.replace(tmp, dest)
     except Exception:
         try:
@@ -149,21 +225,45 @@ def _cookie_db_mtime(root: Path) -> float:
     return newest
 
 
+def _candidate_roots_for_browser(key: str, entry: tuple[str, str, list[Path]]) -> list[Path]:
+    """Return candidate profile roots for `key` (honouring test overrides of `BROWSERS[key]`)."""
+    roots = entry[2]
+    if roots is not _DEFAULT_ROOT_REFS.get(key):
+        return list(roots)
+    if sys.platform == "win32":
+        win_roots = _windows_browser_roots().get(key, [])
+        combined: list[Path] = []
+        seen: set[Path] = set()
+        for r in [*win_roots, *roots]:
+            if r not in seen:
+                seen.add(r)
+                combined.append(r)
+        return combined
+    return list(roots)
+
+
 def _detect_profiles_with_mtime(key: str, *, force: bool = False) -> list[tuple[Path, float]]:
     entry = BROWSERS.get(key)
     if not entry:
         return []
+    env_sig = (
+        sys.platform,
+        os.environ.get("APPDATA", ""),
+        os.environ.get("LOCALAPPDATA", ""),
+    )
     now = time.monotonic()
-    if not force:
+    if not force and entry[2] is _DEFAULT_ROOT_REFS.get(key):
         with _lock:
             cached = _profile_cache.get(key)
-            if cached is not None and (now - cached[0]) < _PROFILE_CACHE_TTL:
-                return list(cached[1])
-    found = [(root, _cookie_db_mtime(root)) for root in entry[2] if root.is_dir()]
+            if cached is not None and cached[1] == env_sig and (now - cached[0]) < _PROFILE_CACHE_TTL:
+                return list(cached[2])
+    cand_roots = _candidate_roots_for_browser(key, entry)
+    found = [(root, _cookie_db_mtime(root)) for root in cand_roots if root.is_dir()]
     found = [f for f in found if f[1] > 0]
     found.sort(key=lambda f: f[1], reverse=True)
-    with _lock:
-        _profile_cache[key] = (time.monotonic(), list(found))
+    if entry[2] is _DEFAULT_ROOT_REFS.get(key):
+        with _lock:
+            _profile_cache[key] = (time.monotonic(), env_sig, list(found))
     return found
 
 
@@ -344,7 +444,7 @@ def _from_browser(key: str) -> CookieResult:
             dest = _cache_dir() / f"cookies-{key}.txt"
             tmp_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp"
             # Pre-create with 0o600 permissions before writing cookies
-            fd = os.open(str(tmp_dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd = os.open(str(tmp_dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o600)
             os.close(fd)
             jar.save(str(tmp_dest), ignore_discard=True, ignore_expires=True)
             try:
@@ -365,9 +465,12 @@ def _from_browser(key: str) -> CookieResult:
                     pass
             last_err = str(exc) or type(exc).__name__
     hint = ""
-    if "keyring" in last_err.lower() or "decrypt" in last_err.lower() or "secret" in last_err.lower():
+    low_err = last_err.lower()
+    if sys.platform == "win32" and any(k in low_err for k in ("dpapi", "app-bound", "could not copy", "decrypt", "locked", "permission")):
+        hint = " Close the browser completely and retry, or use In-App Capture / a cookies.txt file."
+    elif "keyring" in low_err or "decrypt" in low_err or "secret" in low_err:
         hint = " The browser's cookie encryption key couldn't be read (unlock your keyring/KWallet), or use a cookies.txt file."
-    elif "locked" in last_err.lower():
+    elif "locked" in low_err:
         hint = " Close the browser and try again."
     return CookieResult(False, message=f"Couldn't read {label} cookies: {last_err}.{hint}", source=label)
 

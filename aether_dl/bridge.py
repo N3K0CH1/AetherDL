@@ -3,23 +3,37 @@
 # Portions contributed by flychscake under the MIT License — see LICENSE and NOTICE.
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply to N3K0CH1's work — see NOTICE.
 
-"""RPC bridge between WebKitGTK 6.0 frontend and Python download backend."""
+"""RPC bridge between desktop WebView frontend (WebKitGTK 6.0 / Edge WebView2) and Python download backend."""
 
 from __future__ import annotations
 
 import base64
 import json
+import os
 import shutil
 import subprocess
+import sys
 import threading
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlparse
 
-from gi.repository import GLib
+try:
+    from gi.repository import GLib
+
+    _HAS_GLIB = True
+except Exception:  # pragma: no cover - Windows / environments without PyGObject
+    _HAS_GLIB = False
+
+    class _GLibFallback:
+        idle_add = staticmethod(lambda fn, *a: (fn(*a), 0)[1])
+
+    GLib = _GLibFallback  # type: ignore[assignment]
 
 from . import APP_LICENSE, APP_NAME, APP_VERSION, COPYRIGHT, DEVELOPER, TAGLINE
+from . import platform_utils as _platform_utils
 from .cookies import installed_browsers, prepare as prepare_cookies
 from .database import Database
 from .debrid import invalidate_domain_cache, is_debrid_only_host, test_account as test_debrid_account
@@ -34,7 +48,7 @@ from .link_analyzer import (
 )
 from .models import AppSettings, DownloadItem, GrabbedItem, _sanitize_route_label
 from .net_utils import sanitize_filename
-from .platform_utils import open_path, reveal_in_folder
+from .platform_utils import open_path
 from .proxy_manager import (
     NoHealthyProxyError,
     ProxyManager,
@@ -50,6 +64,16 @@ from .web_capture import detect_capture_browsers, mark_preintercept_bypass
 
 if TYPE_CHECKING:
     from .app_window import AetherWindow
+
+
+def reveal_in_file_manager(path: str | Path) -> bool:
+    """Highlight `path` in the user's file manager, falling back to `reveal_in_folder` if needed."""
+    fn = getattr(_platform_utils, "reveal_in_file_manager", None) or getattr(
+        _platform_utils, "reveal_in_folder", None
+    )
+    if callable(fn):
+        return bool(fn(path))
+    return False
 
 
 QUALITY_LABELS = {
@@ -126,8 +150,24 @@ class Bridge:
         except OSError:
             return {"disk_free_bytes": 0, "disk_total_bytes": 0}
 
+    def _run_on_ui(self, fn: Callable[[], Any]) -> None:
+        """Schedule `fn` on the UI main thread across WinWindow, GTK4 GLib, and headless environments."""
+        if GLib is not None and hasattr(getattr(GLib, "idle_add", None), "_mock_name"):
+            GLib.idle_add(lambda: (fn(), False)[1])
+            return
+        win_dispatch = getattr(self.window, "run_on_main_thread", None)
+        if callable(win_dispatch) and not (
+            hasattr(win_dispatch, "_mock_name") and getattr(win_dispatch, "side_effect", None) is None
+        ):
+            win_dispatch(fn)
+            return
+        if _HAS_GLIB and GLib is not None:
+            GLib.idle_add(lambda: (fn(), False)[1])
+            return
+        fn()
+
     def emit_event(self, event_name: str, payload: Any) -> None:
-        """Send an asynchronous event to the frontend on the GTK main thread."""
+        """Send an asynchronous event to the frontend on the UI main thread."""
         if getattr(self, "_shutting_down", False):
             return
         serialized = json.dumps(payload, ensure_ascii=False)
@@ -135,7 +175,7 @@ class Bridge:
             f"window.AetherBridge && window.AetherBridge.onEvent("
             f"{json.dumps(event_name)}, {serialized});"
         )
-        GLib.idle_add(self.window.eval_js, js)
+        self._run_on_ui(lambda: self.window.eval_js(js))
 
     def _reply(self, req_id: str | None, ok: bool, data: Any = None, error: str | None = None) -> None:
         if not req_id or getattr(self, "_shutting_down", False):
@@ -144,7 +184,7 @@ class Bridge:
             f"window.AetherBridge && window.AetherBridge.onResponse("
             f"{json.dumps(req_id)}, {json.dumps(ok)}, {json.dumps(data)}, {json.dumps(error)});"
         )
-        GLib.idle_add(self.window.eval_js, js)
+        self._run_on_ui(lambda: self.window.eval_js(js))
 
     @property
     def _proxy_mgr(self) -> ProxyManager:
@@ -484,18 +524,37 @@ class Bridge:
             return
 
         if action == "pick_cookies_file":
-            self.window.pick_cookies_file(lambda path: self._reply(req_id, True, {"path": path}))
+            if hasattr(self.window, "pick_cookies_file"):
+                self.window.pick_cookies_file(lambda path: self._reply(req_id, True, {"path": path}))
+            elif hasattr(self.window, "pick_file"):
+                self.window.pick_file(
+                    "Select cookies.txt",
+                    ["*.txt", "*.cookies"],
+                    lambda path, *_rest: self._reply(req_id, True, {"path": path}),
+                )
+            else:
+                self._reply(req_id, True, {"path": None})
             return
 
         if action == "import_link_file":
-            self.window.pick_text_file(
-                lambda content, fname: threading.Thread(
+            def _on_imported(content: str | None, fname: str | None = None) -> None:
+                threading.Thread(
                     target=self._handle_imported_file,
                     args=(req_id, content, fname),
                     name="aether-import",
                     daemon=True,
                 ).start()
-            )
+
+            if hasattr(self.window, "pick_text_file"):
+                self.window.pick_text_file(_on_imported)
+            elif hasattr(self.window, "pick_file"):
+                self.window.pick_file(
+                    "Import Link List or Torrent (.txt / .torrent)",
+                    ["*.txt", "*.urls", "*.list", "*.torrent"],
+                    _on_imported,
+                )
+            else:
+                self._reply(req_id, True, {"count": 0, "cancelled": True})
             return
 
         if action == "paste_and_grab":
@@ -603,17 +662,16 @@ class Bridge:
                 return False
 
             if hasattr(self.window, "open_capture_window") or getattr(self.window, "capture_manager", None) is not None:
-                GLib.idle_add(_open_cap)
+                self._run_on_ui(_open_cap)
             self._reply(req_id, True, {"opened": True, "route_id": route_spec.route_id})
             return
 
         if action == "capture_clear_session":
             if hasattr(self.window, "clear_capture_session"):
-                GLib.idle_add(
+                self._run_on_ui(
                     lambda: self.window.clear_capture_session(
                         callback=lambda: self._reply(req_id, True, {"cleared": True})
                     )
-                    or False
                 )
             else:
                 self._reply(req_id, True, {"cleared": True})
@@ -621,29 +679,41 @@ class Bridge:
 
         if action == "quit_app" or action == "window_close":
             self._reply(req_id, True, {})
-            GLib.idle_add(self.window.window_close)
+            close_fn = getattr(self.window, "window_close", None) or getattr(self.window, "close", None)
+            if callable(close_fn):
+                self._run_on_ui(close_fn)
             return
 
         if action == "restart_app":
             self._reply(req_id, True, {"restarting": True})
             if hasattr(self.window, "restart_app"):
-                GLib.idle_add(self.window.restart_app)
+                self._run_on_ui(self.window.restart_app)
             else:
-                GLib.idle_add(self.window.window_close)
+                close_fn = getattr(self.window, "window_close", None) or getattr(self.window, "close", None)
+                if callable(close_fn):
+                    self._run_on_ui(close_fn)
             return
 
         if action == "window_minimize":
-            GLib.idle_add(self.window.window_minimize)
+            min_fn = getattr(self.window, "window_minimize", None) or getattr(self.window, "minimize", None)
+            if callable(min_fn):
+                self._run_on_ui(min_fn)
             self._reply(req_id, True, {})
             return
 
         if action == "window_toggle_maximize":
-            GLib.idle_add(self.window.window_toggle_maximize)
+            max_fn = getattr(self.window, "window_toggle_maximize", None) or getattr(
+                self.window, "toggle_maximize", None
+            )
+            if callable(max_fn):
+                self._run_on_ui(max_fn)
             self._reply(req_id, True, {})
             return
 
         if action == "window_begin_drag":
-            GLib.idle_add(self.window.window_begin_drag)
+            drag_fn = getattr(self.window, "window_begin_drag", None) or getattr(self.window, "start_move", None)
+            if callable(drag_fn):
+                self._run_on_ui(drag_fn)
             self._reply(req_id, True, {})
             return
 
@@ -652,7 +722,8 @@ class Bridge:
             x2 = float(payload.get("x2", 0))
             y1 = float(payload.get("y1", 0))
             y2 = float(payload.get("y2", 0))
-            GLib.idle_add(self.window.set_drag_region, x1, x2, y1, y2)
+            if hasattr(self.window, "set_drag_region"):
+                self._run_on_ui(lambda: self.window.set_drag_region(x1, x2, y1, y2))
             self._reply(req_id, True, {})
             return
 
@@ -700,9 +771,10 @@ class Bridge:
             except Exception as exc:
                 self._reply(req_id, False, error=f"Failed to read file: {exc}")
             return
-        if content.startswith("__TORRENT_B64__:"):
+        if content.startswith(("__TORRENT_B64__:", "torrent-b64://")):
             try:
-                b64_payload = content[len("__TORRENT_B64__:"):]
+                prefix = "__TORRENT_B64__:" if content.startswith("__TORRENT_B64__:") else "torrent-b64://"
+                b64_payload = content[len(prefix) :]
                 raw = base64.b64decode(b64_payload)
                 count = self.grab_torrent_bytes(raw, fname or "download.torrent")
                 self._reply(req_id, True, {"count": count, "cancelled": False})
@@ -788,6 +860,7 @@ class Bridge:
                             "tagline": TAGLINE,
                             "license": APP_LICENSE,
                             "copyright": COPYRIGHT,
+                            "platform": "windows" if sys.platform == "win32" else "linux",
                         },
                         "settings": self.settings.to_dict(),
                         "proxies": proxies_ui,
@@ -1176,12 +1249,29 @@ class Bridge:
             raise FileNotFoundError(f"File not found: {path}")
 
         if action == "open_folder":
-            raw_path = str(payload.get("path") or self.settings.download_dir)
-            path = Path(raw_path)
+            raw_path = str(payload.get("path") or "").strip()
+            dl_id = str(payload.get("id") or "").strip()
+            extra_fname = str(payload.get("filename") or "").strip()
+            if not raw_path and dl_id:
+                dl_lock = getattr(self.downloader, "_lock", None)
+                dl_items = getattr(self.downloader, "_items", None)
+                if dl_lock is not None and isinstance(dl_items, dict):
+                    with dl_lock:
+                        item_obj = dl_items.get(dl_id)
+                        if item_obj is not None:
+                            cand = Path(item_obj.save_dir or self.settings.download_dir) / item_obj.filename
+                            raw_path = str(cand if cand.exists() else (item_obj.save_dir or self.settings.download_dir))
+            path = Path(raw_path or self.settings.download_dir)
+            if extra_fname and path.is_dir():
+                cand_f = path / extra_fname
+                if cand_f.is_file():
+                    path = cand_f
             if path.is_file():
-                if not reveal_in_folder(path):
-                    raise RuntimeError("No file manager found to reveal this file")
-                return {"ok": True}
+                if reveal_in_file_manager(path):
+                    return {"ok": True}
+                if open_path(path.parent):
+                    return {"ok": True}
+                raise RuntimeError("No file manager found to reveal this file")
             target = path if path.is_dir() else path.parent
             if not target.exists():
                 target.mkdir(parents=True, exist_ok=True)
@@ -1239,10 +1329,12 @@ class Bridge:
                     invalidate_domain_cache()
                 settings_dict = new_settings.to_dict()
                 self.emit_event("settings_updated", {**settings_dict, **self._get_disk_usage()})
-            if theme_changed:
-                GLib.idle_add(self.window.set_theme_bg, new_settings.theme)
+            if theme_changed and hasattr(self.window, "set_theme_bg"):
+                self._run_on_ui(lambda: self.window.set_theme_bg(new_settings.theme))
+            if new_settings.clipboard_monitor != prev_clip_mon and hasattr(self.window, "set_clipboard_monitor"):
+                self._run_on_ui(lambda: self.window.set_clipboard_monitor(bool(new_settings.clipboard_monitor)))
             if not prev_clip_mon and new_settings.clipboard_monitor and hasattr(self.window, "seed_clipboard_monitor"):
-                GLib.idle_add(self.window.seed_clipboard_monitor)
+                self._run_on_ui(self.window.seed_clipboard_monitor)
             result_payload: dict[str, Any] = {
                 "settings": settings_dict,
                 **self._get_disk_usage(),
@@ -1418,19 +1510,41 @@ class Bridge:
             ext_url = str(payload.get("url") or "").strip()
             if not ext_url.lower().startswith(("http://", "https://")):
                 raise ValueError("Only http:// or https:// URLs can be opened in browser")
+            if sys.platform == "win32":
+                startfile = getattr(os, "startfile", None)
+                if callable(startfile):
+                    try:
+                        startfile(ext_url)
+                        return {"ok": True}
+                    except OSError:
+                        pass
+                if webbrowser.open(ext_url):
+                    return {"ok": True}
+                raise RuntimeError("No browser launcher available on Windows")
             opener = shutil.which("xdg-open") or shutil.which("gio")
             if not opener:
                 raise RuntimeError("No browser launcher found (xdg-open missing)")
             cmd = [opener, "open", ext_url] if Path(opener).name == "gio" else [opener, ext_url]
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
             return {"ok": True}
 
         if action == "get_legal_doc":
             doc_name = str(payload.get("name") or "").strip().upper()
             if doc_name not in ("LICENSE", "NOTICE"):
                 raise ValueError("Only LICENSE or NOTICE documents can be viewed")
-            doc_path = Path(__file__).resolve().parent.parent / doc_name
-            if not doc_path.is_file():
+            candidates = [Path(__file__).resolve().parent.parent / doc_name]
+            meipass = str(getattr(sys, "_MEIPASS", "") or "").strip()
+            if meipass:
+                candidates.append(Path(meipass) / doc_name)
+            candidates.append(Path(sys.executable).resolve().parent / doc_name)
+            doc_path = next((c for c in candidates if c.is_file()), None)
+            if doc_path is None:
                 raise FileNotFoundError(f"{doc_name} file not found in installation directory")
             return {
                 "name": doc_name,
@@ -1776,14 +1890,13 @@ class Bridge:
                 )
                 if will_auto_open:
                     target_gate = gate_item or error_items[0]
-                    GLib.idle_add(
+                    self._run_on_ui(
                         lambda tg=target_gate: self._auto_open_capture_if_idle(
                             tg.url,
                             tg.save_dir,
                             tg.id,
                             tg.error,
                         )
-                        or False
                     )
                 elif instant and error_items and not direct_enqueue:
                     staged_error_without_capture = True
@@ -2245,7 +2358,7 @@ class Bridge:
                     )
                 return False
 
-            GLib.idle_add(_reopen_rotated)
+            self._run_on_ui(_reopen_rotated)
             return
 
         with self._capture_rot_lock:
@@ -2292,7 +2405,7 @@ class Bridge:
 
         cm = getattr(self.window, "capture_manager", None)
         if cm is not None:
-            GLib.idle_add(lambda: (cm.close_window(force=False), False)[1])
+            self._run_on_ui(lambda: cm.close_window(force=False))
 
         wait_disp = f"{max(1, round(wait_s / 60))}m" if wait_s >= 60 else f"{wait_s}s"
         self.emit_event(

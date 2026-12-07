@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""v1.6.1 stress, race, failure-injection and state-machine tests for the download engine core.
+"""Stress, race, failure-injection and state-machine tests for the download engine core.
 
 Covers: LocalSocksHttpRelay protocol hygiene + half-close draining, MEGA parallel AES-CTR crash-safe
 prefix truncation and resume, safe-reconnect interruptibility / sibling deadlock, proxy-mode mutation
@@ -18,6 +18,7 @@ import os
 import socket
 import socketserver
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -617,6 +618,7 @@ class ReconnectInterruptAndDeadlockTests(_MgrHarness):
         mgr._reconnect_poll_interval = 0.01
         mgr._reconnect_poll_attempts = 3
 
+    @unittest.skipIf(os.name == "nt" or sys.platform == "win32", "POSIX shell process-group reconnect test")
     def test_pause_interrupts_hung_reconnect_script_and_kills_process_group(self) -> None:
         mgr = self.make_mgr()
         pid_file = Path(self._tmp.name) / "pid"
@@ -646,6 +648,7 @@ class ReconnectInterruptAndDeadlockTests(_MgrHarness):
         self.assertTrue(mgr._reconnect_lock.acquire(timeout=0.5))
         mgr._reconnect_lock.release()
 
+    @unittest.skipIf(os.name == "nt" or sys.platform == "win32", "POSIX shell process-group reconnect test")
     def test_shutdown_interrupts_reconnect_wait_for_lock_and_script(self) -> None:
         mgr = self.make_mgr()
         self._cfg(mgr, "sleep 30")
@@ -665,7 +668,7 @@ class ReconnectInterruptAndDeadlockTests(_MgrHarness):
     def test_two_quota_blocked_workers_do_not_deadlock_and_share_one_ip_rotation(self) -> None:
         mgr = self.make_mgr()
         counter_file = Path(self._tmp.name) / "runs"
-        self._cfg(mgr, f"echo run >> {counter_file}")
+        self._cfg(mgr, f'echo run >> "{counter_file}"')
         block = threading.Event()
         self.addCleanup(block.set)
         for did in ("wA", "wB"):

@@ -1,0 +1,10 @@
+# Windows runtime dependencies for AetherDL (Edge WebView2 native window + transfer engines).
+# Optional JS runtime (installed best-effort as binary wheel by scripts/build-windows.ps1): deno
+yt-dlp
+yt-dlp-ejs
+httpx
+socksio
+beautifulsoup4
+lxml
+cryptography
+pywebview>=5.0

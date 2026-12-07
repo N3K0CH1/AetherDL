@@ -76,6 +76,13 @@ MANAGED_PACKAGES: list[dict[str, str]] = [
 
 MANAGED_PACKAGE_NAMES = {pkg["name"] for pkg in MANAGED_PACKAGES}
 BINARY_ONLY_OPTIONAL_PACKAGES = frozenset({"deno"})
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+def _win_no_window_kwargs() -> dict[str, Any]:
+    if os.name == "nt" or sys.platform == "win32":
+        return {"creationflags": _CREATE_NO_WINDOW}
+    return {}
 
 
 def _load_packaging_types() -> tuple[Any, Any] | None:
@@ -98,9 +105,22 @@ def _load_packaging_types() -> tuple[Any, Any] | None:
 
 def get_updater_environment() -> dict[str, Any]:
     """Report whether in-app pip upgrades are supported in the running Python environment."""
+    if bool(getattr(sys, "frozen", False)):
+        return {
+            "frozen": True,
+            "in_venv": False,
+            "externally_managed": False,
+            "pip_available": False,
+            "can_update_in_app": False,
+            "releases_url": "https://github.com/N3K0CH1/AetherDL/releases",
+            "hint": (
+                "This standalone build bundles Python and all core dependencies. "
+                "Download the latest installer or portable archive from GitHub Releases to update."
+            ),
+        }
     in_venv = sys.prefix != sys.base_prefix
     externally_managed = False
-    if not in_venv:
+    if not in_venv and sys.platform != "win32":
         stdlib_dir = sysconfig.get_path("stdlib") or str(
             Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
         )
@@ -109,10 +129,15 @@ def get_updater_environment() -> dict[str, Any]:
     can_update = pip_available and (in_venv or not externally_managed)
     hint = ""
     if not pip_available:
-        hint = "pip is not available in this Python environment; update packages via your distro package manager or reinstall via ./install.sh."
+        hint = (
+            "pip is not available in this Python environment; run 'python -m ensurepip --upgrade' or reinstall via run.bat."
+            if sys.platform == "win32"
+            else "pip is not available in this Python environment; update packages via your distro package manager or reinstall via ./install.sh."
+        )
     elif externally_managed:
         hint = "AetherDL is running outside its virtual environment on an externally-managed system Python; update packages via your distro package manager or reinstall via ./install.sh."
     return {
+        "frozen": False,
         "in_venv": in_venv,
         "externally_managed": externally_managed,
         "pip_available": pip_available,
@@ -163,16 +188,50 @@ def is_newer_version(latest: str | None, current: str | None) -> bool:
 
 
 def _detect_system_deno_version() -> str | None:
-    home_deno = Path.home() / ".deno" / "bin" / "deno"
-    deno_bin = (
-        str(home_deno)
-        if (home_deno.is_file() and os.access(home_deno, os.X_OK))
-        else find_binary("deno")
-    )
+    deno_bin: str | None = None
+    if os.name == "nt" or sys.platform == "win32":
+        win_cands: list[Path] = []
+        meipass = str(getattr(sys, "_MEIPASS", "") or "").strip()
+        if meipass:
+            win_cands.append(Path(meipass) / "bin" / "deno.exe")
+            win_cands.append(Path(meipass) / "deno.exe")
+        exe_parent = Path(sys.executable).parent
+        win_cands.extend(
+            [
+                exe_parent / "deno.exe",
+                exe_parent / "Scripts" / "deno.exe",
+                exe_parent / "bin" / "deno.exe",
+            ]
+        )
+        user_profile = (os.environ.get("USERPROFILE") or str(Path.home())).strip()
+        if user_profile:
+            win_cands.append(Path(user_profile) / ".deno" / "bin" / "deno.exe")
+        for cand in win_cands:
+            if cand.is_file():
+                deno_bin = str(cand)
+                break
+        if not deno_bin:
+            deno_bin = find_binary("deno.exe") or find_binary("deno")
+    else:
+        venv_deno = Path(sys.executable).parent / "deno"
+        home_deno = Path.home() / ".deno" / "bin" / "deno"
+        if venv_deno.is_file() and os.access(venv_deno, os.X_OK):
+            deno_bin = str(venv_deno)
+        elif home_deno.is_file() and os.access(home_deno, os.X_OK):
+            deno_bin = str(home_deno)
+        else:
+            deno_bin = find_binary("deno")
     if not deno_bin:
         return None
     try:
-        proc = subprocess.run([deno_bin, "--version"], capture_output=True, text=True, timeout=3)
+        proc = subprocess.run(
+            [deno_bin, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            **_win_no_window_kwargs(),
+        )
         if proc.returncode == 0:
             m = re.search(r"deno\s+(\d+\.\d+\.\d+)", proc.stdout)
             if m:
@@ -183,32 +242,35 @@ def _detect_system_deno_version() -> str | None:
 
 
 def get_installed_versions() -> dict[str, str | None]:
-    """Read installed versions from sys.executable environment via a fresh subprocess."""
+    """Read installed versions from sys.executable environment via a fresh subprocess (or in-process if frozen)."""
     names = [p["name"] for p in MANAGED_PACKAGES]
-    script = (
-        "import importlib.metadata, json, sys; "
-        "out = {}; "
-        "for n in sys.argv[1:]:\n"
-        "    try:\n"
-        "        out[n] = importlib.metadata.version(n)\n"
-        "    except Exception:\n"
-        "        out[n] = None\n"
-        "print(json.dumps(out))"
-    )
     res: dict[str, str | None] | None = None
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", script, *names],
-            capture_output=True,
-            text=True,
-            timeout=6,
-            check=True,
+    if not bool(getattr(sys, "frozen", False)):
+        script = (
+            "import importlib.metadata, json, sys; "
+            "out = {}; "
+            "for n in sys.argv[1:]:\n"
+            "    try:\n"
+            "        out[n] = importlib.metadata.version(n)\n"
+            "    except Exception:\n"
+            "        out[n] = None\n"
+            "print(json.dumps(out))"
         )
-        parsed = json.loads(proc.stdout.strip())
-        if isinstance(parsed, dict):
-            res = {n: parsed.get(n) for n in names}
-    except Exception:
-        pass
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script, *names],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=True,
+                **_win_no_window_kwargs(),
+            )
+            parsed = json.loads(proc.stdout.strip())
+            if isinstance(parsed, dict):
+                res = {n: parsed.get(n) for n in names}
+        except Exception:
+            pass
 
     if res is None:
         res = {}
@@ -542,7 +604,13 @@ def update_packages(
         optional_warnings: list[str] = []
 
         if core_names:
-            run_kw_core: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 180}
+            run_kw_core: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "capture_output": True,
+                "text": True,
+                "timeout": 180,
+                **_win_no_window_kwargs(),
+            }
             if pip_env is not None:
                 run_kw_core["env"] = pip_env
             try:
@@ -575,7 +643,13 @@ def update_packages(
         # Install binary-only optional packages (e.g. deno) separately with --only-binary=:all:
         # so an unavailable platform wheel never blocks yt-dlp/httpx updates.
         for opt_pkg in opt_bin_names:
-            run_kw_opt: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 120}
+            run_kw_opt: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "capture_output": True,
+                "text": True,
+                "timeout": 120,
+                **_win_no_window_kwargs(),
+            }
             if pip_env is not None:
                 run_kw_opt["env"] = pip_env
             try:

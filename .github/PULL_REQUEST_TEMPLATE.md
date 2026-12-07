@@ -26,7 +26,7 @@
 - [ ] `.venv/bin/python -W error -m compileall -q aether_dl tests` passes
 - [ ] `bash -n run.sh install-desktop.sh scripts/build-release.sh` passes
 - [ ] **JavaScriptCore 6.0** syntax check passes for `aether_dl/ui/i18n.js` **and** `aether_dl/ui/app.js` (snippet in [CONTRIBUTING.md](https://github.com/N3K0CH1/AetherDL/blob/main/CONTRIBUTING.md))
-- [ ] Full **245-test** suite passes with **no warnings**: `.venv/bin/python -W default -m unittest discover -s tests -v`
+- [ ] Full **292-test** suite passes with **no warnings**: `.venv/bin/python -W default -m unittest discover -s tests -v`
 - [ ] Added or updated regression tests under `tests/` for the changed behavior
 
 **UI, i18n & accessibility** (if applicable):

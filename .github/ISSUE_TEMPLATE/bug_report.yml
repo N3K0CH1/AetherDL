@@ -31,7 +31,7 @@ body:
     attributes:
       label: AetherDL version
       description: Shown in **Help → About AetherDL**.
-      placeholder: "e.g. 1.6.1"
+      placeholder: "e.g. 1.7.0"
     validations:
       required: true
 
@@ -40,9 +40,11 @@ body:
     attributes:
       label: Installation method
       options:
-        - Single-file installer (.run)
-        - Portable archive (.tar.gz + install.sh)
-        - From source (git clone + ./run.sh)
+        - Linux single-file installer (.run)
+        - Linux portable archive (.tar.gz + install.sh)
+        - Windows installer (setup.exe)
+        - Windows portable archive (portable.zip)
+        - From source (git clone + ./run.sh or .\run.bat)
         - Other / distro package (please specify below)
     validations:
       required: true
@@ -50,8 +52,8 @@ body:
   - type: input
     id: distro
     attributes:
-      label: Linux distribution & version
-      placeholder: "e.g. Fedora 43, Ubuntu 24.04, Arch (rolling), openSUSE Tumbleweed, NixOS 25.11"
+      label: OS / Linux distribution & version
+      placeholder: "e.g. Windows 11 24H2, Windows 10 22H2, Fedora 43, Ubuntu 24.04, Arch (rolling)"
     validations:
       required: true
 
@@ -67,6 +69,8 @@ body:
         - COSMIC
         - Cinnamon
         - XFCE
+        - Windows 11 DWM / Explorer
+        - Windows 10 DWM / Explorer
         - Other (please specify below)
     validations:
       required: true
@@ -79,6 +83,7 @@ body:
         - Wayland
         - X11 / Xorg
         - XWayland
+        - Windows Win32 / DWM
         - Not sure
     validations:
       required: true

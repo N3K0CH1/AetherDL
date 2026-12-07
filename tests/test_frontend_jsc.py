@@ -13,10 +13,14 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
-import gi
+try:
+    import gi
 
-gi.require_version("JavaScriptCore", "6.0")
-from gi.repository import JavaScriptCore as JSC  # noqa: E402
+    gi.require_version("JavaScriptCore", "6.0")
+    from gi.repository import JavaScriptCore as JSC  # noqa: E402
+except Exception:  # pragma: no cover - Windows / non-JSC environments
+    gi = None  # type: ignore[assignment]
+    JSC = None  # type: ignore[assignment]
 
 from aether_dl.bridge import Bridge  # noqa: E402
 from tests.helpers import managed_download_manager  # noqa: E402
@@ -495,6 +499,7 @@ _JSC_DOM_HARNESS = r"""
 """
 
 
+@unittest.skipIf(JSC is None, "JavaScriptCore 6.0 unavailable")
 class FrontendJscAndWindowTests(unittest.TestCase):
     def _boot_app_js(self, init_payload: dict[str, Any] | None = None) -> JSC.Context:
         ctx = JSC.Context()
@@ -510,7 +515,7 @@ class FrontendJscAndWindowTests(unittest.TestCase):
         tree_json = json.dumps(_parse_index_html_tree())
         _eval(f"globalThis.__HYDRATE_HTML__({tree_json});", "hydrate_html")
         default_init = {
-            "app": {"name": "AetherDL", "version": "1.6.1", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.7.0", "developer": "N3K0CH1", "tagline": ""},
             "settings": {"theme": "dark", "download_dir": "/tmp", "auto_extract": True},
             "downloads": [],
             "grabbed": [],

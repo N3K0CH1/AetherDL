@@ -12,6 +12,7 @@ import hashlib
 import http.server
 import os
 import socketserver
+import sys
 import tempfile
 import threading
 import time
@@ -140,7 +141,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.6.1")
+        self.assertEqual(APP_VERSION, "1.7.0")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -243,42 +244,43 @@ class AetherCoreTests(unittest.TestCase):
     def test_cookies_txt_and_flatpak_profile_detection(self) -> None:
         from aether_dl import cookies as ck
 
+        from unittest.mock import patch
+
         with tempfile.TemporaryDirectory() as tmp:
-            os.environ["XDG_CACHE_HOME"] = tmp
-            good = Path(tmp) / "cookies.txt"
-            good.write_text(
-                "# Netscape HTTP Cookie File\n"
-                ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tSID\tabc\n"
-                "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2000000000\tHSID\tdef\n",
-                encoding="utf-8",
-            )
-            res = ck.prepare("file", str(good), force=True)
-            self.assertTrue(res.ok)
-            self.assertEqual(res.count, 2)
-            self.assertNotEqual(res.path, str(good))  # private copy, original untouched
-            opts = ck.ydl_cookie_opts("file", str(good))
-            self.assertIn("cookiefile", opts)
-            self.assertNotEqual(opts["cookiefile"], str(good))
-            self.assertEqual(Path(opts["cookiefile"]).read_text(encoding="utf-8"), Path(res.path).read_text(encoding="utf-8"))
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp, "LOCALAPPDATA": tmp}):
+                good = Path(tmp) / "cookies.txt"
+                good.write_text(
+                    "# Netscape HTTP Cookie File\n"
+                    ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tSID\tabc\n"
+                    "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2000000000\tHSID\tdef\n",
+                    encoding="utf-8",
+                )
+                res = ck.prepare("file", str(good), force=True)
+                self.assertTrue(res.ok)
+                self.assertEqual(res.count, 2)
+                self.assertNotEqual(res.path, str(good))  # private copy, original untouched
+                opts = ck.ydl_cookie_opts("file", str(good))
+                self.assertIn("cookiefile", opts)
+                self.assertNotEqual(opts["cookiefile"], str(good))
+                self.assertEqual(Path(opts["cookiefile"]).read_text(encoding="utf-8"), Path(res.path).read_text(encoding="utf-8"))
 
-            empty = Path(tmp) / "empty.txt"
-            empty.write_text("# nothing\n", encoding="utf-8")
-            self.assertFalse(ck.prepare("file", str(empty), force=True).ok)
-            self.assertFalse(ck.prepare("file", str(Path(tmp) / "missing.txt"), force=True).ok)
-            self.assertEqual(ck.ydl_cookie_opts("file", str(empty)), {})
-            self.assertEqual(ck.ydl_cookie_opts("none"), {})
+                empty = Path(tmp) / "empty.txt"
+                empty.write_text("# nothing\n", encoding="utf-8")
+                self.assertFalse(ck.prepare("file", str(empty), force=True).ok)
+                self.assertFalse(ck.prepare("file", str(Path(tmp) / "missing.txt"), force=True).ok)
+                self.assertEqual(ck.ydl_cookie_opts("file", str(empty)), {})
+                self.assertEqual(ck.ydl_cookie_opts("none"), {})
 
-            # Flatpak profile root is detected via its cookie database
-            fake = Path(tmp) / "flat" / "Default"
-            fake.mkdir(parents=True)
-            (fake / "Cookies").write_bytes(b"x")
-            orig = ck.BROWSERS["chrome"]
-            ck.BROWSERS["chrome"] = (orig[0], orig[1], [Path(tmp) / "flat"])
-            try:
-                self.assertEqual(ck.detect_profiles("chrome"), [Path(tmp) / "flat"])
-            finally:
-                ck.BROWSERS["chrome"] = orig
-            os.environ.pop("XDG_CACHE_HOME", None)
+                # Flatpak profile root is detected via its cookie database
+                fake = Path(tmp) / "flat" / "Default"
+                fake.mkdir(parents=True)
+                (fake / "Cookies").write_bytes(b"x")
+                orig = ck.BROWSERS["chrome"]
+                ck.BROWSERS["chrome"] = (orig[0], orig[1], [Path(tmp) / "flat"])
+                try:
+                    self.assertEqual(ck.detect_profiles("chrome"), [Path(tmp) / "flat"])
+                finally:
+                    ck.BROWSERS["chrome"] = orig
 
     def test_container_codec_bitrate_and_live_catalog(self) -> None:
         from aether_dl.link_analyzer import (
@@ -293,9 +295,10 @@ class AetherCoreTests(unittest.TestCase):
         from unittest.mock import patch
 
         with tempfile.TemporaryDirectory() as fake_bin_dir:
-            fake_deno = Path(fake_bin_dir) / "deno"
+            fake_deno = Path(fake_bin_dir) / ("deno.exe" if sys.platform == "win32" else "deno")
             fake_deno.write_text("#!/bin/sh\necho deno 2.0.0\n", encoding="utf-8")
-            fake_deno.chmod(0o755)
+            if sys.platform != "win32":
+                fake_deno.chmod(0o755)
             orig_path = os.environ.get("PATH", "")
             try:
                 with patch.dict(os.environ, {"PATH": f"{fake_bin_dir}{os.pathsep}{orig_path}"}):
@@ -596,6 +599,8 @@ class AetherCoreTests(unittest.TestCase):
         self.assertNotIn("https://example.org/notes", scraped_urls)
 
     def test_engine_status(self) -> None:
+        from aether_dl.platform_utils import detect_js_runtimes, has_ffmpeg
+
         engines = get_engine_status()
         names = {e["name"]: e["available"] for e in engines}
         self.assertTrue(names.get("Multi-Chunk HTTP/HTTPS + 30+ Host Resolvers"))
@@ -604,8 +609,10 @@ class AetherCoreTests(unittest.TestCase):
             any(k.startswith("BitTorrent Engine") for k in names)
         )
         self.assertTrue(names.get("yt-dlp Universal Media Extractor"))
-        self.assertTrue(names.get("JavaScript Runtime (YouTube EJS)"))
-        self.assertTrue(names.get("FFmpeg Muxer & Transcoder"))
+        if detect_js_runtimes():
+            self.assertTrue(names.get("JavaScript Runtime (YouTube EJS)"))
+        if has_ffmpeg():
+            self.assertTrue(names.get("FFmpeg Muxer & Transcoder"))
 
     def test_multi_chunk_download_and_pause_resume(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -693,7 +700,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.6.1")
+                self.assertEqual(init_data["app"]["version"], "1.7.0")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1571,7 +1578,7 @@ class AetherCoreTests(unittest.TestCase):
 
         # 2. Capture session cookies persist and merge even when source == "none"
         with tempfile.TemporaryDirectory() as tmp_cache:
-            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp_cache}):
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp_cache, "LOCALAPPDATA": tmp_cache}):
                 clear_capture_cookies()
                 save_capture_cookies(
                     [
@@ -2275,6 +2282,7 @@ class AetherCoreTests(unittest.TestCase):
         self.assertNotIn("M24 4L41 14v20L24 44", about_block)
         self.assertNotIn("<strong>BitTorrent (aria2c)</strong>", about_block)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX Homebrew/Nix .so & rtorrent discovery test")
     def test_v122_universal_prefix_and_binary_discovery(self) -> None:
         from unittest.mock import patch
         from aether_dl.torrent_engine import _find_binary, _search_prefixes, detect_system_libtorrent_libs
@@ -2630,6 +2638,7 @@ class AetherCoreTests(unittest.TestCase):
             self.assertEqual(rt_scgi.call_count, 2)
             self.assertEqual(rt_scgi.call_args_list[1][0][0], "d.tracker_announce")
 
+    @unittest.skipIf(sys.platform == "win32", "Linux WebKitGTK/Flatpak detection test")
     def test_v125_capture_browser_detection_webkit_fixes_and_cdp_handoff(self) -> None:
         import base64
         import hashlib
@@ -5456,7 +5465,7 @@ class AetherCoreTests(unittest.TestCase):
                         }
                     )
                     t_b64 = base64.b64encode(t_raw).decode("ascii")
-                    with patch.dict(os.environ, {"XDG_DATA_HOME": tmp}):
+                    with patch.dict(os.environ, {"XDG_DATA_HOME": tmp, "LOCALAPPDATA": tmp}):
                         t_it1 = DownloadItem(
                             url="Ubuntu.torrent",
                             resolved_url=f"torrent-b64://{t_b64}",

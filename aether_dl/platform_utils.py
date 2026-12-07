@@ -2,25 +2,138 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""Distro-agnostic helpers: XDG paths, external tool discovery, opening files/folders."""
+"""Cross-platform (Linux + Windows) helpers: user dirs, external tool discovery, file reveal & process trees."""
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
+from typing import Any
+
+IS_WINDOWS: bool = sys.platform == "win32"
+_INIT_IS_WINDOWS: bool = IS_WINDOWS
+
+CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+CREATE_NEW_PROCESS_GROUP: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+
+# Windows Known Folder GUID for Downloads: {374DE290-123F-4565-9164-39C4925E467B}
+FOLDERID_DOWNLOADS = "{374DE290-123F-4565-9164-39C4925E467B}"
 
 _JS_RUNTIMES_LOCK = threading.Lock()
-_JS_RUNTIMES_CACHE: tuple[float, dict[str, dict[str, str]]] | None = None
+_JS_RUNTIMES_CACHE: tuple[float, bool, dict[str, dict[str, str]]] | None = None
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _on_windows() -> bool:
+    """Detect Windows runtime (respecting unit tests patching either `sys.platform` or `IS_WINDOWS`)."""
+    if IS_WINDOWS != _INIT_IS_WINDOWS:
+        return bool(IS_WINDOWS)
+    return sys.platform == "win32"
+
+
+def popen_hidden_kwargs() -> dict[str, Any]:
+    """Return `subprocess.Popen`/`run` kwargs that suppress console windows & isolate process groups."""
+    if _on_windows():
+        return {"creationflags": CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def terminate_process_tree(proc: subprocess.Popen[Any] | None, timeout: float = 2.0) -> None:
+    """Terminate `proc` and all of its descendants cleanly on Windows (`taskkill /T`) and POSIX (`killpg`)."""
+    if proc is None or proc.poll() is not None:
+        return
+    wait_s = max(0.2, float(timeout))
+    if _on_windows():
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=max(0.5, wait_s),
+                check=False,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            proc.wait(timeout=wait_s)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+
+    killpg = getattr(os, "killpg", None)
+    sigterm = getattr(signal, "SIGTERM", 15)
+    sigkill = getattr(signal, "SIGKILL", 9)
+    try:
+        if callable(killpg):
+            killpg(proc.pid, sigterm)
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        return
+    except Exception:  # noqa: BLE001
+        try:
+            proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.wait(timeout=wait_s)
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if callable(killpg):
+            killpg(proc.pid, sigkill)
+        else:
+            proc.kill()
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.wait(timeout=0.5)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def data_home() -> Path:
-    """Return XDG_DATA_HOME per XDG Base Directory Spec (ignoring relative paths)."""
+    """Return user app-data base dir (`%LOCALAPPDATA%` on Windows, `XDG_DATA_HOME` on Linux).
+
+    Callers append `"aether-dl"`, resolving to `%LOCALAPPDATA%\\aether-dl` on Windows
+    and `~/.local/share/aether-dl` on Linux.
+    """
+    if _on_windows():
+        raw_local = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if raw_local:
+            p = Path(os.path.expandvars(raw_local)).expanduser()
+            if p.is_absolute() or (len(str(p)) >= 2 and str(p)[1] == ":"):
+                return p
+        return Path.home() / "AppData" / "Local"
+
     raw = (os.environ.get("XDG_DATA_HOME") or "").strip()
     if raw:
         p = Path(os.path.expandvars(raw)).expanduser()
@@ -30,7 +143,35 @@ def data_home() -> Path:
 
 
 def xdg_download_dir() -> Path:
-    """The user's real Downloads folder (honours localized names via user-dirs.dirs)."""
+    """The user's real Downloads folder (`FOLDERID_Downloads` on Windows, `user-dirs.dirs` on Linux)."""
+    if _on_windows():
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None and hasattr(windll, "shell32"):
+            folder_guid = _GUID.from_buffer_copy(uuid.UUID(FOLDERID_DOWNLOADS).bytes_le)
+            path_ptr = ctypes.c_wchar_p()
+            try:
+                hr = windll.shell32.SHGetKnownFolderPath(
+                    ctypes.byref(folder_guid),
+                    0,
+                    None,
+                    ctypes.byref(path_ptr),
+                )
+                if hr == 0 and path_ptr.value:
+                    return Path(path_ptr.value)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                try:
+                    raw_addr = ctypes.cast(path_ptr, ctypes.c_void_p).value
+                    if (raw_addr or path_ptr.value) and hasattr(windll, "ole32"):
+                        windll.ole32.CoTaskMemFree(path_ptr)
+                except Exception:  # noqa: BLE001
+                    pass
+        userprofile = (os.environ.get("USERPROFILE") or "").strip()
+        if userprofile:
+            return Path(userprofile) / "Downloads"
+        return Path.home() / "Downloads"
+
     env = (os.environ.get("XDG_DOWNLOAD_DIR") or "").strip()
     if env:
         cand = Path(os.path.expandvars(env)).expanduser()
@@ -57,6 +198,24 @@ def xdg_download_dir() -> Path:
 
 def search_prefixes() -> list[str]:
     """Return deduplicated existing filesystem prefixes for distro, Homebrew, Nix, Guix & user installs."""
+    if _on_windows():
+        win_candidates = [
+            getattr(sys, "_MEIPASS", "") or "",
+            sys.prefix,
+            sys.base_prefix,
+            str(data_home() / "aether-dl"),
+        ]
+        prefixes_w: list[str] = []
+        seen_w: set[str] = set()
+        for p in win_candidates:
+            if not p:
+                continue
+            norm = os.path.normpath(p)
+            if norm not in seen_w and os.path.isdir(norm):
+                seen_w.add(norm)
+                prefixes_w.append(norm)
+        return prefixes_w
+
     home = str(Path.home())
     raw_candidates: list[str] = []
     hb_env = os.environ.get("HOMEBREW_PREFIX", "").strip()
@@ -99,10 +258,72 @@ def search_prefixes() -> list[str]:
     return prefixes
 
 
+def _windows_binary_search_dirs() -> list[Path]:
+    """Ordered search directories for bundled, per-user, and package-manager tools on Windows."""
+    dirs: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        mp = Path(meipass)
+        dirs.extend([mp / "bin", mp])
+    exe_parent = Path(sys.executable).parent
+    dirs.extend([exe_parent / "bin", exe_parent, exe_parent / "Scripts"])
+    local_data = data_home()
+    dirs.append(local_data / "aether-dl" / "bin")
+
+    pf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    pf86 = Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)")
+    prog_data = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
+    user_home = Path(os.environ.get("USERPROFILE") or str(Path.home()))
+
+    dirs.extend(
+        [
+            pf / "7-Zip",
+            pf86 / "7-Zip",
+            pf / "WinRAR",
+            pf86 / "WinRAR",
+            pf / "qBittorrent",
+            pf86 / "qBittorrent",
+            pf / "Transmission",
+            pf / "aria2",
+            pf / "FFmpeg" / "bin",
+            local_data / "Microsoft" / "WinGet" / "Links",
+            user_home / "scoop" / "shims",
+            prog_data / "chocolatey" / "bin",
+        ]
+    )
+    return dirs
+
+
+def _is_executable_file(path: str | Path, *, windows: bool) -> bool:
+    p = str(path)
+    if not os.path.isfile(p):
+        return False
+    if windows and p.lower().endswith((".exe", ".cmd", ".bat", ".com")):
+        return True
+    return os.access(p, os.X_OK)
+
+
 def find_binary(name: str) -> str | None:
-    """Locate an executable on PATH or inside venv, Homebrew, Nix, Guix, ~/.local, Snap, or Flatpak prefixes."""
-    if not name or os.sep in name or "/" in name:
+    """Locate an executable on PATH or inside platform-standard install prefixes."""
+    if not name or os.sep in name or "/" in name or "\\" in name or ".." in name:
         return None
+    if _on_windows():
+        found = shutil.which(name)
+        if found:
+            return found
+        has_ext = name.lower().endswith((".exe", ".cmd", ".bat", ".com"))
+        if not has_ext:
+            found_exe = shutil.which(f"{name}.exe")
+            if found_exe:
+                return found_exe
+        names = [name] if has_ext else [f"{name}.exe", name]
+        for bdir in _windows_binary_search_dirs():
+            for nm in names:
+                cand = bdir / nm
+                if _is_executable_file(cand, windows=True):
+                    return str(cand)
+        return None
+
     found = shutil.which(name)
     if found:
         return found
@@ -134,6 +355,8 @@ def find_7z() -> str | None:
 
 
 def find_unrar() -> str | None:
+    if _on_windows():
+        return find_tool("UnRAR", "unrar", "Rar", "rar")
     return find_tool("unrar", "unrar-free", "rar")
 
 
@@ -142,55 +365,127 @@ def has_ffmpeg() -> bool:
 
 
 def detect_js_runtimes(force_refresh: bool = False) -> dict[str, dict[str, str]]:
-    """Discover JS runtimes (deno/node/bun/quickjs) across venv, user tool managers, Homebrew, Nix & PATH."""
+    """Discover JS runtimes (deno/node/bun/quickjs) across venv, user tool managers, and PATH."""
     global _JS_RUNTIMES_CACHE
+    win = _on_windows()
     now = time.monotonic()
     with _JS_RUNTIMES_LOCK:
-        if not force_refresh and _JS_RUNTIMES_CACHE is not None and (now - _JS_RUNTIMES_CACHE[0]) < 30.0:
-            return {k: dict(v) for k, v in _JS_RUNTIMES_CACHE[1].items()}
+        if (
+            not force_refresh
+            and _JS_RUNTIMES_CACHE is not None
+            and _JS_RUNTIMES_CACHE[1] == win
+            and (now - _JS_RUNTIMES_CACHE[0]) < 30.0
+        ):
+            return {k: dict(v) for k, v in _JS_RUNTIMES_CACHE[2].items()}
 
-    home = Path.home()
-    bin_dirs = [
-        Path(sys.executable).parent,
-        Path(sys.prefix) / "bin",
-        home / ".deno" / "bin",
-        home / ".bun" / "bin",
-        home / ".volta" / "bin",
-        home / ".local" / "share" / "mise" / "shims",
-        home / ".asdf" / "shims",
-        home / ".local" / "share" / "fnm" / "aliases" / "default" / "bin",
-        home / ".local" / "bin",
-    ]
     runtimes: dict[str, dict[str, str]] = {}
-    for runtime_name, exe_name in (
-        ("deno", "deno"),
-        ("node", "node"),
-        ("bun", "bun"),
-        ("quickjs", "qjs"),
-    ):
-        for bdir in bin_dirs:
-            cand = bdir / exe_name
-            if cand.is_file() and os.access(cand, os.X_OK):
-                runtimes[runtime_name] = {"path": str(cand)}
-                break
-        if runtime_name in runtimes:
-            continue
-        found = find_binary(exe_name)
-        if found:
-            runtimes[runtime_name] = {"path": found}
+    if win:
+        userprofile = Path(os.environ.get("USERPROFILE") or str(Path.home()))
+        appdata = Path(os.environ.get("APPDATA") or (userprofile / "AppData" / "Roaming"))
+        localappdata = data_home()
+        pf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+        meipass = getattr(sys, "_MEIPASS", None)
+        bin_dirs: list[Path] = []
+        if meipass:
+            bin_dirs.extend([Path(meipass) / "bin", Path(meipass)])
+        bin_dirs.extend(
+            [
+                Path(sys.executable).parent,
+                Path(sys.executable).parent / "Scripts",
+                Path(sys.executable).parent / "bin",
+                Path(sys.prefix) / "Scripts",
+                Path(sys.prefix) / "bin",
+                localappdata / "aether-dl" / "bin",
+                userprofile / ".deno" / "bin",
+                userprofile / ".bun" / "bin",
+                appdata / "fnm" / "aliases" / "default",
+                appdata / "fnm",
+                localappdata / "fnm_multishells",
+                localappdata / "Volta" / "bin",
+                pf / "nodejs",
+            ]
+        )
+        runtime_specs = (
+            ("deno", "deno.exe", "deno"),
+            ("node", "node.exe", "node"),
+            ("bun", "bun.exe", "bun"),
+            ("quickjs", "qjs.exe", "qjs"),
+        )
+        for runtime_name, exe_win, exe_stem in runtime_specs:
+            for bdir in bin_dirs:
+                cand = bdir / exe_win
+                if _is_executable_file(cand, windows=True):
+                    runtimes[runtime_name] = {"path": str(cand)}
+                    break
+            if runtime_name in runtimes:
+                continue
+            found = find_binary(exe_stem)
+            if found:
+                runtimes[runtime_name] = {"path": found}
+    else:
+        home = Path.home()
+        bin_dirs = [
+            Path(sys.executable).parent,
+            Path(sys.prefix) / "bin",
+            home / ".deno" / "bin",
+            home / ".bun" / "bin",
+            home / ".volta" / "bin",
+            home / ".local" / "share" / "mise" / "shims",
+            home / ".asdf" / "shims",
+            home / ".local" / "share" / "fnm" / "aliases" / "default" / "bin",
+            home / ".local" / "bin",
+        ]
+        for runtime_name, exe_name in (
+            ("deno", "deno"),
+            ("node", "node"),
+            ("bun", "bun"),
+            ("quickjs", "qjs"),
+        ):
+            for bdir in bin_dirs:
+                cand = bdir / exe_name
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    runtimes[runtime_name] = {"path": str(cand)}
+                    break
+            if runtime_name in runtimes:
+                continue
+            found = find_binary(exe_name)
+            if found:
+                runtimes[runtime_name] = {"path": found}
+
     with _JS_RUNTIMES_LOCK:
-        _JS_RUNTIMES_CACHE = (time.monotonic(), {k: dict(v) for k, v in runtimes.items()})
+        _JS_RUNTIMES_CACHE = (time.monotonic(), win, {k: dict(v) for k, v in runtimes.items()})
     return runtimes
 
 
 def open_path(path: str | Path) -> bool:
-    """Open an existing file or folder with the user's default handler on any desktop."""
+    """Open an existing file or folder with the user's default handler on Windows or Linux."""
     if not str(path).strip():
         return False
     target = Path(path)
     if not target.exists():
         return False
-    uri = target.resolve().as_uri()
+    resolved = target.resolve()
+    if _on_windows():
+        startfile = getattr(os, "startfile", None)
+        if callable(startfile):
+            try:
+                startfile(str(resolved))
+                return True
+            except OSError:
+                return False
+        try:
+            subprocess.Popen(
+                ["explorer.exe", str(resolved)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return True
+        except OSError:
+            return False
+
+    uri = resolved.as_uri()
     try:
         import gi
 
@@ -213,6 +508,7 @@ def open_path(path: str | Path) -> bool:
             try:
                 proc = subprocess.Popen(
                     [exe, *cmd[1:]],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
@@ -224,14 +520,64 @@ def open_path(path: str | Path) -> bool:
     return False
 
 
-def reveal_in_folder(path: str | Path) -> bool:
-    """Highlight `path` inside the user's file manager via FreeDesktop FileManager1 D-Bus, falling back to open_path."""
+def _reveal_via_gdbus(uri: str) -> bool:
+    """Invoke `org.freedesktop.FileManager1.ShowItems` via `gdbus` CLI with a 1.5s timeout."""
+    gdbus_exe = find_binary("gdbus")
+    if not gdbus_exe:
+        return False
+    safe_uri = uri.replace("'", "%27")
+    try:
+        res = subprocess.run(
+            [
+                gdbus_exe,
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.FileManager1",
+                "--object-path",
+                "/org/freedesktop/FileManager1",
+                "--method",
+                "org.freedesktop.FileManager1.ShowItems",
+                f"['{safe_uri}']",
+                "",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def reveal_in_file_manager(path: str | Path) -> bool:
+    """Highlight `path` inside Explorer (`/select,`) on Windows or FileManager1 D-Bus on Linux."""
     if not str(path).strip():
         return False
     target = Path(path)
     if not target.exists():
         return open_path(target.parent) if target.parent.exists() else False
-    uri = target.resolve().as_uri()
+    if target.is_dir():
+        return open_path(target)
+
+    resolved = target.resolve()
+    if _on_windows():
+        try:
+            subprocess.Popen(
+                ["explorer.exe", f"/select,{resolved}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return True
+        except OSError:
+            return open_path(target.parent)
+
+    uri = resolved.as_uri()
+    gi_missing = False
     try:
         import gi
 
@@ -250,6 +596,16 @@ def reveal_in_folder(path: str | Path) -> bool:
             None,
         )
         return True
+    except ImportError:
+        gi_missing = True
     except Exception:  # noqa: BLE001
         pass
-    return open_path(target.parent if target.is_file() else target)
+
+    if gi_missing and _reveal_via_gdbus(uri):
+        return True
+    return open_path(target.parent)
+
+
+def reveal_in_folder(path: str | Path) -> bool:
+    """Backward-compatible alias for `reveal_in_file_manager`."""
+    return reveal_in_file_manager(path)

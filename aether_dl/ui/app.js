@@ -47,7 +47,8 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.6.1",
+      version: "1.7.0",
+      platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
       license: "GPL-3.0-or-later",
@@ -131,6 +132,7 @@
     telemetryPopMode: null,
     telemetryPopAnchor: null,
     internalDragging: false,
+    dragEnterDepth: 0,
     cookiesBrowsers: [],
     analyzingCount: 0,
     totalSpeedBps: 0,
@@ -344,10 +346,51 @@
     return false;
   }
 
+  function joinSavePath(saveDir, filename) {
+    const dir = String(saveDir ?? "");
+    const file = String(filename ?? "").replace(/^[\\/]+/, "");
+    if (!dir) return file;
+    if (!file) return dir;
+    const isWin =
+      dir.includes("\\") ||
+      /^[A-Za-z]:/.test(dir) ||
+      (state.app && state.app.platform === "windows");
+    const sep = isWin ? "\\" : "/";
+    if (/^[A-Za-z]:[\\/]*$/.test(dir)) {
+      return `${dir.slice(0, 2)}\\${file}`;
+    }
+    if (/^\/+$/.test(dir)) {
+      return `/${file}`;
+    }
+    const cleanDir = dir.replace(/[\\/]+$/, "");
+    return `${cleanDir}${sep}${file}`;
+  }
+
+  function normalizeSaveDirForCompare(rawPath) {
+    const raw = String(rawPath ?? "").trim();
+    if (!raw) return "";
+    const isWin =
+      raw.includes("\\") ||
+      /^[A-Za-z]:/.test(raw) ||
+      (state.app && state.app.platform === "windows");
+    if (isWin) {
+      const unified = raw.replace(/\//g, "\\");
+      const trimmed = /^[A-Za-z]:\\+$/.test(unified)
+        ? `${unified.slice(0, 2)}\\`
+        : unified.replace(/\\+$/, "");
+      return trimmed.toLowerCase();
+    }
+    return /^\/+$/.test(raw) ? "/" : raw.replace(/\/+$/, "");
+  }
+
+  function sameSaveDir(a, b) {
+    return normalizeSaveDirForCompare(a) === normalizeSaveDirForCompare(b);
+  }
+
   function downloadFolderTarget(item) {
     if (!item) return state.settings.download_dir || "";
     if (item.status === "completed" && item.save_dir && item.filename) {
-      return `${item.save_dir}/${item.filename}`;
+      return joinSavePath(item.save_dir, item.filename);
     }
     return item.save_dir || state.settings.download_dir || "";
   }
@@ -865,6 +908,7 @@
   function applyVisualSettings() {
     const langChanged = applyLanguageIfChanged(false);
     const html = document.documentElement;
+    syncPlatformDataset();
     html.setAttribute("data-theme", state.settings.theme || "dark");
     html.setAttribute("data-glow", state.settings.glow_intensity || "vivid");
     html.setAttribute("data-density", state.settings.card_density || "comfortable");
@@ -923,6 +967,20 @@
       if (state.cmdPaletteOpen) renderCommandPalette();
       if (state.activeView === "settings") rebalanceSettingsMasonry();
     }
+  }
+
+  function normalizePlatform(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    return s === "windows" || s === "win32" ? "windows" : "linux";
+  }
+
+  function syncPlatformDataset() {
+    const plat = normalizePlatform(state.app && state.app.platform);
+    if (state.app) state.app.platform = plat;
+    if (typeof document !== "undefined" && document.documentElement) {
+      document.documentElement.dataset.platform = plat;
+    }
+    return plat;
   }
 
   function syncTorrentEngineUi() {
@@ -1011,7 +1069,9 @@
           : `Active: ${activeObj.short_name} (${activeObj.version}) • ${avail.length} engine${avail.length > 1 ? "s" : ""} installed`;
         sub.textContent = `${baseActive}${extra}`;
       } else {
-        sub.textContent = t("settings.torrent.none_sub", "No BitTorrent engine found — install libtorrent, qBittorrent, Transmission, rTorrent, or aria2");
+        sub.textContent = syncPlatformDataset() === "windows"
+          ? t("settings.torrent.none_sub_win", "No BitTorrent engine found — install qBittorrent, Transmission, or aria2 (winget install Aria2.Aria2)")
+          : t("settings.torrent.none_sub", "No BitTorrent engine found — install libtorrent, qBittorrent, Transmission, rTorrent, or aria2");
       }
     }
   }
@@ -1163,9 +1223,10 @@
     $("#set-max-concurrent").value = state.settings.max_concurrent;
     if ($("#val-max-concurrent")) $("#val-max-concurrent").textContent = state.settings.max_concurrent;
     if ($("#pill-max-concurrent")) $("#pill-max-concurrent").textContent = state.settings.max_concurrent;
-    $("#set-chunks").value = state.settings.chunks_per_download;
-    if ($("#val-chunks")) $("#val-chunks").textContent = state.settings.chunks_per_download;
-    if ($("#pill-chunks")) $("#pill-chunks").textContent = state.settings.chunks_per_download;
+    const clampedChunks = Math.max(1, Math.min(32, Math.round(Number(state.settings.chunks_per_download) || 3)));
+    $("#set-chunks").value = clampedChunks;
+    if ($("#val-chunks")) $("#val-chunks").textContent = clampedChunks;
+    if ($("#pill-chunks")) $("#pill-chunks").textContent = clampedChunks;
     setInputIfUnfocused("#set-speed-limit", state.settings.speed_limit_kbps);
     $("#set-clipboard-monitor").checked = !!state.settings.clipboard_monitor;
     $("#set-deep-scan").checked = !!state.settings.deep_page_scan;
@@ -1417,7 +1478,7 @@
     const base = m ? m[1].toLowerCase() : (d.filename.toLowerCase().endsWith(".rar") ? d.filename.slice(0, -4).toLowerCase() : "");
     if (!base) return false;
     return (state.downloads || []).some((other) => {
-      if (!other || other.id === d.id || other.save_dir !== d.save_dir || !other.filename) return false;
+      if (!other || other.id === d.id || !sameSaveDir(other.save_dir, d.save_dir) || !other.filename) return false;
       if (other.status === "completed") return false;
       const low = other.filename.toLowerCase();
       return low.startsWith(base + ".part") || low.startsWith(base + ".r") || low.startsWith(base + ".");
@@ -1653,6 +1714,7 @@
     state.filterCategory = "all";
     $$(".cat-filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.catFilter === "all"));
     syncActiveCategoryChips();
+    renderQueueSummary();
     state.renderedDownloadIds = [];
     state.renderedHistorySig = "";
     renderDownloads();
@@ -1821,6 +1883,59 @@
       String(g.package_name || "").toLowerCase().includes(gq) ||
       String(g.url || "").toLowerCase().includes(gq)
     );
+  }
+
+  function renderQueueSummary() {
+    const pill = $("#dl-queue-summary");
+    if (!pill) return;
+    const activeWithKnownBytes = state.downloads.filter(
+      (d) =>
+        d &&
+        d.status === "downloading" &&
+        !d.is_live &&
+        Number(d.total_bytes) > 0 &&
+        Number(d.total_bytes) > Number(d.downloaded_bytes || 0)
+    );
+    if (!activeWithKnownBytes.length) {
+      pill.classList.add("hidden");
+      pill.textContent = "";
+      return;
+    }
+    let remainingBytes = 0;
+    state.downloads.forEach((d) => {
+      if (!d || d.is_live) return;
+      if (d.status === "downloading" || d.status === "queued") {
+        const tot = Number(d.total_bytes || 0);
+        const cur = Math.max(0, Number(d.downloaded_bytes || 0));
+        if (tot > cur) remainingBytes += tot - cur;
+      }
+    });
+    if (!(remainingBytes > 0)) {
+      pill.classList.add("hidden");
+      pill.textContent = "";
+      return;
+    }
+    const sumActiveSpeed = activeWithKnownBytes.reduce(
+      (acc, d) => acc + Math.max(0, Number(d.speed_bps || 0)),
+      0
+    );
+    const effSpeed = Math.max(Number(state.totalSpeedBps || 0), sumActiveSpeed);
+    let etaSecs = 0;
+    if (effSpeed > 0) {
+      etaSecs = Math.max(1, Math.ceil(remainingBytes / effSpeed));
+    } else {
+      const maxItemEta = activeWithKnownBytes.reduce(
+        (mx, d) => Math.max(mx, Math.floor(Number(d.eta_seconds || 0))),
+        0
+      );
+      if (maxItemEta > 0) etaSecs = maxItemEta;
+    }
+    const sizeStr = formatBytes(remainingBytes);
+    const text = etaSecs > 0
+      ? t("dl.queue_summary", "Remaining: {size} • ~{eta}", { size: sizeStr, eta: formatEta(etaSecs) })
+      : t("dl.queue_summary_no_eta", "Remaining: {size}", { size: sizeStr });
+    if (pill.textContent !== text) pill.textContent = text;
+    pill.classList.remove("hidden");
   }
 
   function updateBadges() {
@@ -1996,6 +2111,7 @@
       if (catBtn) catBtn.classList.toggle("is-zero", val === 0 && k !== "all");
     });
     syncActiveCategoryChips();
+    renderQueueSummary();
 
     const hasMedia = state.grabbed.some((g) => g.engine === "ytdlp");
     const batchSel = $("#grabber-batch-format");
@@ -2326,6 +2442,7 @@
   }
 
   function renderDownloads() {
+    renderQueueSummary();
     const container = $("#downloads-list");
     const q = state.searchDownloads.trim().toLowerCase();
     const queueRanks = getQueuedRankMap();
@@ -2465,7 +2582,7 @@
           ? `<span class="chip status-fast" title="Fast uncapped mirror">${esc(t("grabber.card.fast_mirror", "Fast Mirror"))}</span>`
           : "";
 
-    const customDirChip = g.save_dir && state.settings.download_dir && g.save_dir !== state.settings.download_dir
+    const customDirChip = g.save_dir && state.settings.download_dir && !sameSaveDir(g.save_dir, state.settings.download_dir)
       ? `<span>•</span><span class="chip" title="Custom folder: ${esc(g.save_dir)}">📁 ${esc(g.save_dir.split(/[\\/]/).filter(Boolean).pop() || g.save_dir)}</span>`
       : "";
 
@@ -2605,7 +2722,7 @@
         const pkgDirTip = isGrabFiltered ? "Set folder for visible files in package" : "Set folder for entire package";
         const pkgRmTip = isGrabFiltered ? "Remove visible files in package" : "Remove entire package";
         htmlParts.push(`
-          <section class="pkg-group glass-surface ${collapsed ? "collapsed" : ""}" data-pkg="${esc(pkgName)}">
+          <section class="pkg-group grabber-pkg glass-surface ${collapsed ? "collapsed" : ""}" data-pkg="${esc(pkgName)}">
             <div class="pkg-header" data-pkg-toggle="${esc(pkgName)}">
               <svg class="pkg-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6" stroke-linecap="round"/></svg>
               <input type="checkbox" class="grab-checkbox" data-pkg-check="${esc(pkgName)}" ${allChecked ? "checked" : ""} ${readyItems.length === 0 ? "disabled" : ""} />
@@ -2883,7 +3000,7 @@
         bytesEl.textContent = `${formatBytes(item.downloaded_bytes)} / ${item.total_bytes > 0 ? formatBytes(item.total_bytes) : t("common.unknown", "Unknown")}`;
       }
       if (destEl) {
-        destEl.textContent = `${item.save_dir}/${item.filename}`;
+        destEl.textContent = joinSavePath(item.save_dir, item.filename);
       }
       if (errBlock && errVal) {
         errBlock.classList.toggle("hidden", !item.error);
@@ -3023,7 +3140,7 @@
       </div>
       <div class="insp-block">
         <div class="insp-label">${esc(t("inspector.destination", "Destination"))}</div>
-        <div class="insp-value" id="insp-dest-val">${esc(item.save_dir)}/${esc(item.filename)}</div>
+        <div class="insp-value" id="insp-dest-val">${esc(joinSavePath(item.save_dir, item.filename))}</div>
       </div>
       ${shaBlock}
       <div id="insp-chunks-slot">${chunksHtml}</div>
@@ -3087,7 +3204,7 @@
     const openFileBtn = $("#btn-insp-open-file");
     if (openFileBtn) {
       openFileBtn.onclick = () => {
-        callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch((err) =>
+        callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch((err) =>
           showToast("Open Failed", err.message, "error")
         );
       };
@@ -3601,7 +3718,7 @@
         ? t("quotas.tracked", "Tracked: {size}", { size: formatBytes(h.used_bytes) })
         : t("quotas.no_local", "No local transfers recorded");
       return `
-        <div class="quota-tab-card glass-card" data-quota-host="${esc(h.host)}">
+        <div class="quota-tab-card quota-card glass-card" data-quota-host="${esc(h.host)}">
           <div class="quota-host-head">
             <div>
               <div class="quota-host-title" style="display:flex;align-items:center;gap:7px;flex-wrap:wrap"><span>${esc(h.label)}</span>${scopeBadge}</div>
@@ -4358,6 +4475,31 @@
     );
   }
 
+  function engineInstallHintForPlatform(eng, plat) {
+    if (!eng || eng.available) return "";
+    const lowName = String(eng.name || "").toLowerCase();
+    if (plat === "windows") {
+      if (lowName.includes("ffmpeg")) return "winget install Gyan.FFmpeg";
+      if (lowName.includes("bittorrent") || lowName.includes("aria2") || lowName.includes("torrent")) return "winget install Aria2.Aria2";
+      if (lowName.includes("7-zip") || lowName.includes("7z") || lowName.includes("unzip") || lowName.includes("info-zip")) return "winget install 7zip.7zip";
+      if (lowName.includes("unrar")) return "winget install RARLab.WinRAR";
+      if (lowName.includes("javascript") || lowName.includes("deno")) return "winget install DenoLand.Deno";
+      return "";
+    }
+    if (lowName.includes("ffmpeg")) return "apt / dnf / pacman: ffmpeg";
+    if (lowName.includes("bittorrent") || lowName.includes("aria2") || lowName.includes("torrent")) return "apt / dnf / pacman: python3-libtorrent aria2";
+    if (lowName.includes("7-zip") || lowName.includes("7z")) return "apt / dnf / pacman: 7zip / p7zip-full";
+    return "";
+  }
+
+  function formatEngineVersionForPlatform(eng, plat) {
+    const ver = String((eng && eng.version) || "");
+    if (plat === "windows" && !eng.available && /qbittorrent-nox|rtorrent/i.test(ver)) {
+      return "Missing (winget install Aria2.Aria2 or qBittorrent)";
+    }
+    return ver;
+  }
+
   function openEnginesModal(openerOverride = null) {
     const curAe = openerOverride || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
     const inMenu = curAe && curAe.closest ? curAe.closest(".menu-root") : null;
@@ -4368,16 +4510,36 @@
         state.torrentEngines = res.torrent_engines;
         syncTorrentEngineUi();
       }
+      const plat = syncPlatformDataset();
+      const platformHintHtml = plat === "windows"
+        ? `<div class="engines-platform-hint" data-platform-hint="windows" title="${esc(t("modal.engines.win_cli_hint", "Install optional muxing, torrent & archive tools via PowerShell: winget install Gyan.FFmpeg • winget install Aria2.Aria2 • winget install 7zip.7zip"))}">
+             <div class="engines-platform-title">${esc(t("modal.engines.win_cli_title", "Optional CLI Tools on Windows (WinGet)"))}</div>
+             <div class="engines-cli-pills">
+               <code class="engines-cli-code">winget install Gyan.FFmpeg</code>
+               <code class="engines-cli-code">winget install Aria2.Aria2</code>
+               <code class="engines-cli-code">winget install 7zip.7zip</code>
+             </div>
+           </div>`
+        : `<div class="engines-platform-hint" data-platform-hint="linux">
+             <div class="engines-platform-title">${esc(t("modal.engines.linux_cli_title", "Optional System CLI Tools (Linux)"))}</div>
+             <div>${esc(t("modal.engines.linux_cli_hint", "Install optional muxing, torrent & archive packages via your distro manager (apt / dnf / pacman): ffmpeg • aria2 • p7zip-full / 7zip"))}</div>
+           </div>`;
       openModal(
         t("modal.engines.title", "Supported Sites & Engines"),
-        `${state.engines.map((e) => `
+        `${state.engines.map((e) => {
+          const hintCmd = engineInstallHintForPlatform(e, plat);
+          const verText = formatEngineVersionForPlatform(e, plat);
+          return `
           <div class="engine-row">
             <div>
               <div style="font-weight:650;color:var(--text-primary)">${esc(e.name)}</div>
               <div style="font-size:12px;color:var(--text-muted)">${esc(e.role)}</div>
+              ${hintCmd ? `<div class="engine-install-hint">${esc(hintCmd)}</div>` : ""}
             </div>
-            <span class="chip ${e.available ? "status-completed" : "status-failed"}">${esc(e.version)}</span>
-          </div>`).join("")}
+            <span class="chip ${e.available ? "status-completed" : "status-failed"}">${esc(verText)}</span>
+          </div>`;
+        }).join("")}
+        ${platformHintHtml}
         <div style="display:flex;justify-content:flex-end;margin-top:4px">
           <button class="glass-btn primary glow-cta" id="btn-engines-check-updates" type="button">${esc(t("modal.engines.check_updates", "Check for Package Updates"))}</button>
         </div>`,
@@ -4390,29 +4552,50 @@
 
   function renderUpdaterModal() {
     const data = state.updaterData;
+    const envInfo = (data && data.environment && typeof data.environment === "object") ? data.environment : {};
+    const isFrozen = Boolean(envInfo.frozen || (data && data.frozen));
+    const releasesUrl = String(
+      envInfo.releases_url ||
+      (data && data.releases_url) ||
+      (state.app && state.app.releases_url) ||
+      "https://github.com/N3K0CH1/AetherDL/releases/latest"
+    ).trim();
     const pkgs = (data && data.packages) || [];
     const availNames = pkgs.filter((p) => p.update_available).map((p) => p.name);
     const isBusy = state.updaterChecking || state.updatingNames.size > 0;
     const toolbarStatusText = state.updaterChecking
       ? t("updater.checking_pypi", "Checking PyPI for latest releases…")
-      : data
-        ? (availNames.length
-            ? (window.AetherI18n
-                ? t("updater.updates_avail", "{count} package update(s) available", { count: availNames.length })
-                : `${availNames.length} package update${availNames.length > 1 ? "s" : ""} available`)
-            : t("updater.all_up_to_date", "All managed packages are up to date"))
-        : t("updater.ready", "Ready to check");
+      : isFrozen
+        ? t("updater.frozen_status", "Standalone executable — engines bundled")
+        : data
+          ? (availNames.length
+              ? (window.AetherI18n
+                  ? t("updater.updates_avail", "{count} package update(s) available", { count: availNames.length })
+                  : `${availNames.length} package update${availNames.length > 1 ? "s" : ""} available`)
+              : t("updater.all_up_to_date", "All managed packages are up to date"))
+          : t("updater.ready", "Ready to check");
 
     const toolbarHtml = `
       <div class="updater-toolbar">
         <span style="font-size:12.5px;color:var(--text-secondary)">${esc(toolbarStatusText)}</span>
         <div style="display:flex;gap:8px">
           <button class="glass-btn subtle" id="btn-upd-recheck" type="button" ${isBusy ? "disabled" : ""}>${esc(state.updaterChecking ? t("updater.checking_btn", "Checking…") : t("updater.check_again", "Check Again"))}</button>
-          ${availNames.length ? `<button class="glass-btn primary glow-cta" id="btn-upd-all" type="button" ${isBusy ? "disabled" : ""}>${esc(t("updater.update_all", "Update All ({count})", { count: availNames.length }))}</button>` : ""}
+          ${!isFrozen && availNames.length ? `<button class="glass-btn primary glow-cta" id="btn-upd-all" type="button" ${isBusy ? "disabled" : ""}>${esc(t("updater.update_all", "Update All ({count})", { count: availNames.length }))}</button>` : ""}
         </div>
       </div>`;
 
-    const bannerHtml = state.updaterRestartBanner
+    const frozenMsg =
+      state.lastAppliedEffLang && state.lastAppliedEffLang !== "en" && window.AetherI18n
+        ? t("updater.frozen_banner", "This standalone build bundles Python and core engines inside the executable. Download the latest release from GitHub Releases to update AetherDL and its bundled packages.")
+        : (envInfo.hint || t("updater.frozen_banner", "This standalone build bundles Python and core engines inside the executable. Download the latest release from GitHub Releases to update AetherDL and its bundled packages."));
+    const frozenBannerHtml = isFrozen
+      ? `<div class="updater-banner frozen-banner" id="updater-frozen-banner">
+           <span>${esc(frozenMsg)}</span>
+           <button class="glass-btn primary glow-cta compact-btn" id="btn-upd-open-releases" type="button">${esc(t("updater.open_releases", "Open GitHub Releases"))}</button>
+         </div>`
+      : "";
+
+    const bannerHtml = !isFrozen && state.updaterRestartBanner
       ? `<div class="updater-banner">
            <span>${esc(t("updater.restart_banner", "Packages updated cleanly. Restart AetherDL to load the new versions into memory."))}</span>
            <button class="glass-btn primary compact-btn" id="btn-upd-restart-now" type="button">${esc(t("updater.restart_now", "Restart AetherDL Now"))}</button>
@@ -4421,7 +4604,7 @@
     const pepText = esc(
       t("updater.pep668_warn", "Running outside an isolated virtual environment (PEP 668 system Python). Updates will use your user site-packages directory (--user).")
     ).replace("--user", "<code>--user</code>");
-    const envWarnHtml = data && data.environment && data.environment.externally_managed && !data.environment.in_venv
+    const envWarnHtml = !isFrozen && envInfo.externally_managed && !envInfo.in_venv
       ? `<div class="updater-banner warn">${pepText}</div>`
       : "";
 
@@ -4432,7 +4615,9 @@
             ? t("updater.current_ver", "Current: {ver}", { ver: p.current_version })
             : t("updater.not_installed", "Not installed");
           let statusRight = "";
-          if (p.status === "update_available" || p.status === "not_installed") {
+          if (isFrozen) {
+            statusRight = `<span class="chip ${p.current_version ? (p.update_available ? "status-downloading" : "status-completed") : "status-failed"}">${esc(p.current_version ? t("updater.bundled_chip", "Bundled") : t("updater.not_installed", "Not installed"))}</span>`;
+          } else if (p.status === "update_available" || p.status === "not_installed") {
             statusRight = `
               <button class="glass-btn primary glow-cta" type="button" data-upd-pkg="${esc(p.name)}" ${isBusy ? "disabled" : ""}>
                 ${esc(isUpdating ? t("updater.updating", "Updating…") : p.current_version ? t("updater.update_btn", "Update") : t("updater.install_btn", "Install"))}
@@ -4460,7 +4645,7 @@
       : `<div class="updater-row"><span style="color:var(--text-muted)">${esc(state.updaterChecking ? t("updater.fetching", "Fetching installed & latest PyPI versions…") : t("updater.empty", "No package status loaded yet. Click Check Again to retry."))}</span></div>`;
 
     const prevModalScroll = state.updaterModalOpen ? ($("#modal-content").scrollTop || 0) : 0;
-    openModal(t("updater.title", "Package & Engine Updater"), `${toolbarHtml}${envWarnHtml}${bannerHtml}${rowsHtml}`);
+    openModal(t("updater.title", "Package & Engine Updater"), `${toolbarHtml}${frozenBannerHtml}${envWarnHtml}${bannerHtml}${rowsHtml}`);
     state.updaterModalOpen = true;
     if (prevModalScroll > 0) $("#modal-content").scrollTop = prevModalScroll;
 
@@ -4468,6 +4653,14 @@
     if (recheckBtn) recheckBtn.onclick = () => runCheckUpdates();
     const updAllBtn = $("#btn-upd-all");
     if (updAllBtn) updAllBtn.onclick = () => runUpdatePackages(availNames);
+    const openRelBtn = $("#btn-upd-open-releases");
+    if (openRelBtn) {
+      openRelBtn.onclick = () => {
+        callBackend("open_external_url", { url: releasesUrl }).catch((err) =>
+          showToast("Browser Error", err.message, "error")
+        );
+      };
+    }
     const restartBtn = $("#btn-upd-restart-now");
     if (restartBtn) {
       restartBtn.onclick = () => {
@@ -4986,6 +5179,7 @@
         btn.classList.add("active");
         state.filterCategory = btn.dataset.catFilter;
         syncActiveCategoryChips();
+    renderQueueSummary();
         state.renderedDownloadIds = [];
         state.renderedHistorySig = "";
         if (state.activeView === "history") {
@@ -5335,6 +5529,7 @@
           $$("#view-downloads .filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.filter === "all"));
           $$(".cat-filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.catFilter === "all"));
           syncActiveCategoryChips();
+    renderQueueSummary();
           state.renderedDownloadIds = [];
           state.renderedHistorySig = "";
           renderDownloads();
@@ -5395,7 +5590,7 @@
           }
           callBackend("download_remove", { id }).catch(onErr);
         } else if (act === "open-file" && item) {
-          callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr);
+          callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch(onErr);
         } else if (act === "open-folder" && item) {
           callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr);
         }
@@ -5412,7 +5607,7 @@
       if (!card) return;
       const item = state.downloads.find((d) => d.id === card.dataset.id);
       if (item && item.status === "completed") {
-        callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch((err) =>
+        callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch((err) =>
           showToast("Open Failed", err.message, "error")
         );
       }
@@ -5438,7 +5633,7 @@
         let idx = 1;
         const onErr = (err) => showToast("Action Failed", err.message, "error");
         if (item.status === "completed") {
-          menuItems.push({ idx: idx++, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr) });
+          menuItems.push({ idx: idx++, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch(onErr) });
         }
         menuItems.push({ idx: idx++, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr) });
         if (item.status === "seeding") {
@@ -5507,7 +5702,7 @@
         if (!item) return;
         const onErr = (err) => showToast("Action Failed", err.message, "error");
         showContextMenu(e.clientX, e.clientY, [
-          { idx: 1, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr) },
+          { idx: 1, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch(onErr) },
           { idx: 2, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr) },
           { idx: 3, label: t("ctx.inspect_sha", "Inspect & Verify SHA-256"), run: () => inspectDownload(item.id, false) },
           { sep: true },
@@ -5612,7 +5807,7 @@
       if (!card) return;
       const item = state.downloads.find((d) => d.id === card.dataset.id);
       if (item) {
-        callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch((err) =>
+        callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch((err) =>
           showToast("Open Failed", err.message, "error")
         );
       }
@@ -5625,6 +5820,7 @@
         $("#search-history").value = "";
         $$(".cat-filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.catFilter === "all"));
         syncActiveCategoryChips();
+    renderQueueSummary();
         state.renderedDownloadIds = [];
         state.renderedHistorySig = "";
         renderDownloads();
@@ -5639,7 +5835,7 @@
         const item = state.downloads.find((d) => d.id === id);
         if (!item) return;
         const onErr = (err) => showToast("Action Failed", err.message, "error");
-        if (act === "open-file") callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr);
+        if (act === "open-file") callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch(onErr);
         else if (act === "open-folder") callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr);
         else if (act === "inspect") inspectDownload(id, false);
         else if (act === "archive-password") openArchivePasswordModal(id);
@@ -6142,10 +6338,13 @@
     });
     $("#set-max-concurrent").addEventListener("change", (e) => updateSetting({ max_concurrent: Number(e.target.value) }));
     $("#set-chunks").addEventListener("input", (e) => {
-      if ($("#val-chunks")) $("#val-chunks").textContent = e.target.value;
-      if ($("#pill-chunks")) $("#pill-chunks").textContent = e.target.value;
+      const v = safeNumInput(e.target, 1, 32, 3);
+      if ($("#val-chunks")) $("#val-chunks").textContent = v;
+      if ($("#pill-chunks")) $("#pill-chunks").textContent = v;
     });
-    $("#set-chunks").addEventListener("change", (e) => updateSetting({ chunks_per_download: Number(e.target.value) }));
+    $("#set-chunks").addEventListener("change", (e) =>
+      updateSetting({ chunks_per_download: safeNumInput(e.target, 1, 32, 3) })
+    );
     $("#set-speed-limit").addEventListener("change", (e) =>
       updateSetting({ speed_limit_kbps: safeNumInput(e.target, 0, null, 0) })
     );
@@ -6412,58 +6611,116 @@
     });
 
     // Full-window Drag & Drop URLs or .txt/.torrent files
-    let dragDepth = 0;
-    const dropOverlay = $("#drop-overlay");
-    document.addEventListener("dragstart", () => { state.internalDragging = true; });
-    document.addEventListener("dragend", () => {
+    const dropZoneOverlay = $("#drop-zone-overlay") || $("#drop-overlay");
+    const setDropOverlayVisible = (visible) => {
+      if (!dropZoneOverlay) return;
+      dropZoneOverlay.classList.toggle("hidden", !visible);
+      dropZoneOverlay.setAttribute("aria-hidden", visible ? "false" : "true");
+    };
+    const resetDropOverlay = () => {
+      state.dragEnterDepth = 0;
       state.internalDragging = false;
-      dragDepth = 0;
-      dropOverlay.classList.add("hidden");
+      setDropOverlayVisible(false);
+    };
+    const hasExternalDropItems = (e) => {
+      if (state.internalDragging) return false;
+      const dt = e && e.dataTransfer;
+      if (!dt) return false;
+      if (dt.types && typeof dt.types.length === "number" && dt.types.length > 0) {
+        const types = Array.from(dt.types).map((tName) => String(tName).toLowerCase());
+        return (
+          types.includes("files") ||
+          types.includes("application/x-moz-file") ||
+          types.includes("text/uri-list") ||
+          types.includes("text/plain") ||
+          types.includes("url")
+        );
+      }
+      if (dt.files && dt.files.length > 0) return true;
+      if (dt.items && dt.items.length > 0) {
+        return Array.from(dt.items).some(
+          (it) => it && (it.kind === "file" || (it.kind === "string" && /^(text\/(plain|uri-list)|url)$/i.test(it.type || "")))
+        );
+      }
+      if (typeof dt.getData === "function") {
+        try {
+          const probe = dt.getData("text/uri-list") || dt.getData("text/plain") || "";
+          if (String(probe).trim()) return true;
+        } catch (_) {}
+      }
+      return false;
+    };
+
+    document.addEventListener("dragstart", () => {
+      state.internalDragging = true;
+      state.dragEnterDepth = 0;
+      setDropOverlayVisible(false);
     });
-    dropOverlay.addEventListener("click", () => {
-      dragDepth = 0;
-      dropOverlay.classList.add("hidden");
-    });
+    document.addEventListener("dragend", resetDropOverlay);
+    window.addEventListener("dragend", resetDropOverlay);
+    if (dropZoneOverlay) {
+      dropZoneOverlay.addEventListener("click", resetDropOverlay);
+    }
     window.addEventListener("dragenter", (e) => {
-      if (state.internalDragging) return;
+      if (!hasExternalDropItems(e)) return;
       e.preventDefault();
       closeAllMenus();
       closeSelectPortal();
       closeContextMenu();
       closeTelemetryPopover();
-      dragDepth++;
-      dropOverlay.classList.remove("hidden");
+      state.dragEnterDepth++;
+      setDropOverlayVisible(true);
     });
     window.addEventListener("dragover", (e) => {
-      if (state.internalDragging) return;
+      if (!hasExternalDropItems(e)) return;
       e.preventDefault();
+      if (e.dataTransfer) {
+        try {
+          e.dataTransfer.dropEffect = "copy";
+        } catch (_) {}
+      }
     });
-    window.addEventListener("dragleave", () => {
+    window.addEventListener("dragleave", (e) => {
       if (state.internalDragging) return;
-      dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0) dropOverlay.classList.add("hidden");
-    });
-    window.addEventListener("blur", () => {
-      dragDepth = 0;
-      state.internalDragging = false;
-      dropOverlay.classList.add("hidden");
-    });
-    window.addEventListener("drop", async (e) => {
-      e.preventDefault();
-      dragDepth = 0;
-      dropOverlay.classList.add("hidden");
-      if (state.internalDragging) {
-        state.internalDragging = false;
+      if (e && e.relatedTarget === null) {
+        resetDropOverlay();
         return;
       }
-      let text = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain") || "";
+      if (state.dragEnterDepth > 0) {
+        state.dragEnterDepth = Math.max(0, state.dragEnterDepth - 1);
+        if (state.dragEnterDepth === 0) setDropOverlayVisible(false);
+      }
+    });
+    window.addEventListener("blur", resetDropOverlay);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) resetDropOverlay();
+    });
+    window.addEventListener("drop", async (e) => {
+      if (state.internalDragging) {
+        resetDropOverlay();
+        return;
+      }
+      if (!hasExternalDropItems(e)) {
+        resetDropOverlay();
+        return;
+      }
+      e.preventDefault();
+      resetDropOverlay();
+      const dt = e.dataTransfer;
+      const uriListRaw = (dt && typeof dt.getData === "function" ? dt.getData("text/uri-list") : "") || "";
+      const uriListClean = uriListRaw
+        .split(/\r?\n/)
+        .filter((ln) => ln.trim() && !ln.trim().startsWith("#"))
+        .join("\n");
+      const plainRaw = (dt && typeof dt.getData === "function" ? dt.getData("text/plain") : "") || "";
+      let text = uriListClean || plainRaw || "";
       let handledTorrent = false;
       let droppedFilesCount = 0;
       let handledTextFiles = 0;
-      if (e.dataTransfer.files && e.dataTransfer.files.length) {
-        droppedFilesCount = e.dataTransfer.files.length;
+      if (dt && dt.files && dt.files.length) {
+        droppedFilesCount = dt.files.length;
         const chunks = [];
-        for (const f of e.dataTransfer.files) {
+        for (const f of dt.files) {
           const lowName = (f.name || "").toLowerCase();
           if (lowName.endsWith(".torrent") && f.size < 10 * 1024 * 1024) {
             handledTorrent = true;
@@ -6497,15 +6754,23 @@
           }
         }
         if (chunks.length) text = chunks.join("\n");
-        else if (/^(?:file:\/\/|\/)/i.test(text.trim())) text = "";
+        else if (/^(?:file:\/\/|[a-zA-Z]:\\|\/)/i.test(text.trim())) text = "";
       }
       if (droppedFilesCount > 0 && !handledTorrent && handledTextFiles === 0 && !text.trim()) {
         showToast("Unsupported File Drop", "Drop URLs, magnets, .torrent files, or plain-text link lists (.txt).", "warning");
         return;
       }
-      if (text.trim() && !(handledTorrent && /^file:\/\//i.test(text.trim()))) {
-        switchView("grabber");
-        callBackend("grab_links", { text, source: "drop" }).catch((err) =>
+      const trimmedText = text.trim();
+      if (trimmedText && !(handledTorrent && /^file:\/\//i.test(trimmedText))) {
+        const hasScheme = /(?:https?|ftps?|hxxps?):\/\/|magnet:|mega:|data:/i.test(trimmedText);
+        if (!hasScheme && $("#omnibar-input")) {
+          $("#omnibar-input").value = trimmedText;
+          syncOmnibarEmptyState();
+          $("#omnibar-input").focus();
+        } else {
+          switchView("grabber");
+        }
+        callBackend("grab_links", { text: trimmedText, source: "drop" }).catch((err) =>
           showToast("Drop Analyze Failed", err.message, "error")
         );
       }
@@ -6635,9 +6900,12 @@
       }
 
       if (e.key === "Escape") {
-        if (!$("#drop-overlay").classList.contains("hidden")) {
-          dragDepth = 0;
-          $("#drop-overlay").classList.add("hidden");
+        const activeDropOverlay = $("#drop-zone-overlay") || $("#drop-overlay");
+        if (activeDropOverlay && !activeDropOverlay.classList.contains("hidden")) {
+          state.dragEnterDepth = 0;
+          state.internalDragging = false;
+          activeDropOverlay.classList.add("hidden");
+          activeDropOverlay.setAttribute("aria-hidden", "true");
           return;
         }
         const hadPopover =
@@ -6762,7 +7030,8 @@
     syncAllCustomSelects();
     callBackend("init")
       .then((data) => {
-        if (data.app) state.app = data.app;
+        if (data.app) state.app = { ...state.app, ...data.app };
+        syncPlatformDataset();
         if (state.app && state.app.version) {
           const mv = $("#menu-version-badge");
           if (mv) mv.textContent = `Version ${state.app.version}`;
@@ -6865,6 +7134,11 @@
       buildDownloadCardHtml,
       patchDownloadCard,
       updateBadges,
+      renderQueueSummary,
+      openEnginesModal,
+      syncPlatformDataset,
+      joinSavePath,
+      sameSaveDir,
       closeSelectPortal,
     });
   }

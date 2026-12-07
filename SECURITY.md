@@ -6,11 +6,11 @@ AetherDL handles proxy credentials, Debrid API keys, browser cookies, private-tr
 
 | Version | Supported |
 | :--- | :---: |
-| **1.6.x** (latest) | ✅ Security fixes & patch releases |
-| 1.5.x | ⚠️ Critical fixes only, until 1.7.0 ships |
-| < 1.5 | ❌ Please upgrade to the [latest release](https://github.com/N3K0CH1/AetherDL/releases/latest) |
+| **1.7.x** (latest) | ✅ Security fixes & patch releases |
+| 1.6.x | ⚠️ Critical fixes only |
+| < 1.6 | ❌ Please upgrade to the [latest release](https://github.com/N3K0CH1/AetherDL/releases/latest) |
 
-To upgrade AetherDL, run the latest `.run` installer. It upgrades in place and keeps your downloads, settings and database. The in-app **Package & Engine Updater** (Tools → Package & Engine Updater…) keeps `yt-dlp` and the other Python engine packages up to date.
+To upgrade AetherDL, run the latest Linux `.run` installer or Windows `setup.exe` installer. Both upgrade in place and keep your downloads, settings and database. On Linux/source installs, the in-app **Package & Engine Updater** (Tools → Package & Engine Updater…) also keeps `yt-dlp` and the other Python engine packages up to date.
 
 ## Reporting a Vulnerability
 
@@ -22,7 +22,7 @@ Report privately through **GitHub Private Vulnerability Reporting**:
 1. Open the repository's [**Security** tab](https://github.com/N3K0CH1/AetherDL/security).
 2. Click [**Report a vulnerability**](https://github.com/N3K0CH1/AetherDL/security/advisories/new).
 3. Include:
-   - The AetherDL version (`Help → About`), Linux distro, desktop environment and Wayland/X11.
+   - The AetherDL version (`Help → About`), OS (`Windows 10/11` or Linux distro, desktop environment and Wayland/X11).
    - The affected component (e.g. `proxy_manager.py`, `web_capture.py`, `torrent_engine.py`, the archive extractor or the bridge RPC).
    - A minimal proof of concept or reproduction steps, and the impact you observed (credential leak, path escape, code execution, bypass of proxy isolation, etc.).
    - **Redacted** logs only. Never include real proxy passwords, Debrid API keys, cookies, passkeys or private download links.
@@ -47,7 +47,7 @@ Reporters are credited in the advisory and the [CHANGELOG](CHANGELOG.md) unless 
 - Cookie/credential forwarding across sites or from HTTPS to HTTP.
 - Command or argument injection (e.g. reconnect hook handling, external extractors, BitTorrent daemons, `yt-dlp`).
 - Malicious pages escaping the capture browser sandbox, or unsafe bridge RPC (`callBackend`) handling from WebKit content.
-- Integrity issues in the release installer (`.run`), `install.sh` or the updater.
+- Integrity issues in the release installers (`.run` / `setup.exe`), `install.sh`, `installer.iss` or the updater.
 
 **Out of scope:**
 - Vulnerabilities in third-party hosters, Debrid services, `yt-dlp`, FFmpeg, BitTorrent daemons, GTK or WebKitGTK themselves. Please report those upstream. We do want to hear how AetherDL is *exposed* to them.
@@ -70,12 +70,12 @@ AetherDL is designed so that secrets stay local, traffic goes where you configur
 - `socks5h://` resolves DNS remotely. Chromium capture sessions use `--proxy-server` together with a loopback-only bypass list. WebKitGTK uses isolated ephemeral `WebKit.NetworkSession` instances with `WebKit.NetworkProxySettings`. Authenticated SOCKS5 in Chromium goes through a loopback-only RFC 1928/1929 `LocalSocksHttpRelay` that strips `Proxy-*` headers on plain-HTTP requests.
 - Captured CDN links stay pinned to the exit IP (or rotating `{session}` token) that created them.
 - Loopback BitTorrent RPC clients use `trust_env=False`, so environment proxy variables can never redirect local daemon traffic.
-- All credential-redaction, proxy-isolation, cookie-scoping (`0o600`/`0o700`), and XSS/attribute-escaping invariants across all 12 languages are continuously verified by the **245-test** zero-warning regression suite in CI.
+- All credential-redaction, proxy-isolation, cookie-scoping (`0o600`/`0o700`), and XSS/attribute-escaping invariants across all 12 languages are continuously verified by the **292-test** zero-warning dual-OS regression suite in CI.
 
 ### 🧲 Private tracker passkey isolation
 - Private `.torrent` / magnet downloads turn off DHT, PEX and LPD.
 - `aria2c` runs with `--rpc-save-upload-metadata=false`, so passkey-bearing `.torrent` files are **never written to `~/Downloads`**.
-- Cached `.torrent` files are stored privately under `$XDG_DATA_HOME/aether-dl/torrents/` and removed with the download.
+- Cached `.torrent` files are stored privately under `$XDG_DATA_HOME/aether-dl/torrents/` (Linux) or `%LOCALAPPDATA%\aether-dl\torrents\` (Windows) and removed with the download.
 
 ### 🍪 Cookie scoping & downgrade scrubbing
 - Cookies are exported only when domain, path, expiry and `Secure` all match (RFC 6265 boundaries, IPv4/IPv6 and multi-label TLD aware).

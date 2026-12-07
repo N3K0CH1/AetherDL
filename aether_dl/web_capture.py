@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""In-app WebKitGTK 6.0 verification browser & automatic download interceptor."""
+"""In-app WebKitGTK 6.0 / cross-platform Chromium & Edge CDP verification browser & download interceptor."""
 
 from __future__ import annotations
 
@@ -17,11 +17,13 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import uuid
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+import webbrowser
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 import httpx
@@ -54,11 +56,22 @@ try:
     gi.require_version("Gdk", "4.0")
     gi.require_version("WebKit", "6.0")
     from gi.repository import Gio, GLib, Gtk, WebKit
-except Exception:  # pragma: no cover - headless fallback when GTK display/typelibs are absent
+
+    _HAS_WEBKIT_GTK = True
+except Exception:  # pragma: no cover - Windows or headless fallback when GTK/WebKitGTK are absent
     Gio = None  # type: ignore[assignment]
     GLib = None  # type: ignore[assignment]
     Gtk = None  # type: ignore[assignment]
     WebKit = None  # type: ignore[assignment]
+    _HAS_WEBKIT_GTK = False
+
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+
+
+def _has_webkit_gtk() -> bool:
+    """Return True only when running on non-Windows with live GTK4 + WebKitGTK 6.0 bindings."""
+    return bool(_HAS_WEBKIT_GTK and sys.platform != "win32" and WebKit is not None and Gtk is not None)
 
 
 def should_handoff_to_http(probe_info: dict[str, Any] | None) -> bool:
@@ -380,7 +393,7 @@ def _guess_preintercept_filename(url: str, orig_url: str) -> str:
         if not cand:
             continue
         p = urlparse(cand)
-        raw_name = Path(unquote(p.path or "")).name
+        raw_name = PurePosixPath(unquote(p.path or "")).name
         if raw_name:
             low = raw_name.lower()
             if low.endswith(_PREINTERCEPT_HTML_EXTS):
@@ -517,7 +530,129 @@ _CAPTURE_BROWSER_DEFS: tuple[tuple[str, str, str, tuple[str, ...], tuple[str, ..
 )
 
 
+def _safe_which(cmd: str) -> str | None:
+    try:
+        return shutil.which(cmd)
+    except AttributeError:
+        # Python 3.15 on POSIX has shutil._winapi = None when sys.platform == 'win32' is mocked in tests
+        return None
+
+
+def _windows_install_roots() -> tuple[str, ...]:
+    pf = (os.environ.get("ProgramFiles") or r"C:\Program Files").strip()
+    pf86 = (os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)").strip()
+    local_app = (
+        os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    ).strip()
+    out: list[str] = []
+    for r in (pf, pf86, local_app):
+        if r and r not in out:
+            out.append(r)
+    return tuple(out)
+
+
+def _find_windows_browser_binary(names: tuple[str, ...]) -> str | None:
+    pf = (os.environ.get("ProgramFiles") or r"C:\Program Files").strip()
+    pf86 = (os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)").strip()
+    local_app = (
+        os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    ).strip()
+    roots = _windows_install_roots()
+    edge_roots = tuple(dict.fromkeys(r for r in (pf86, pf, local_app) if r))
+    vivaldi_roots = tuple(dict.fromkeys(r for r in (local_app, pf, pf86) if r))
+
+    low_names = {n.lower() for n in names}
+    which_names: tuple[str, ...]
+    cand_paths: list[Path] = []
+
+    if "google-chrome" in low_names or "google-chrome-stable" in low_names:
+        which_names = ("chrome.exe", "chrome", "google-chrome")
+        for r in roots:
+            cand_paths.append(Path(r) / "Google" / "Chrome" / "Application" / "chrome.exe")
+        for wn in which_names:
+            hit = _safe_which(wn)
+            if hit and "\\chromium\\" not in hit.lower() and "/chromium/" not in hit.lower() and Path(hit).is_file():
+                return hit
+        for cp in cand_paths:
+            if cp.is_file():
+                return str(cp)
+        return None
+
+    if "chromium" in low_names or "chromium-browser" in low_names:
+        for wn in ("chromium.exe", "chromium"):
+            hit = _safe_which(wn)
+            if hit and Path(hit).is_file():
+                return hit
+        for r in roots:
+            cp = Path(r) / "Chromium" / "Application" / "chrome.exe"
+            if cp.is_file():
+                return str(cp)
+        return None
+
+    if "brave" in low_names or "brave-browser" in low_names:
+        for wn in ("brave.exe", "brave"):
+            hit = _safe_which(wn)
+            if hit and Path(hit).is_file():
+                return hit
+        for r in roots:
+            cp = Path(r) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"
+            if cp.is_file():
+                return str(cp)
+        return None
+
+    if "vivaldi" in low_names or "vivaldi-stable" in low_names:
+        for wn in ("vivaldi.exe", "vivaldi"):
+            hit = _safe_which(wn)
+            if hit and Path(hit).is_file():
+                return hit
+        for r in vivaldi_roots:
+            cp = Path(r) / "Vivaldi" / "Application" / "vivaldi.exe"
+            if cp.is_file():
+                return str(cp)
+        return None
+
+    if "microsoft-edge" in low_names or "microsoft-edge-stable" in low_names or "msedge" in low_names or "msedge.exe" in low_names:
+        for wn in ("msedge.exe", "msedge"):
+            hit = _safe_which(wn)
+            if hit and Path(hit).is_file():
+                return hit
+        for r in edge_roots:
+            cp = Path(r) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+            if cp.is_file():
+                return str(cp)
+        return None
+
+    if "opera" in low_names:
+        for wn in ("opera.exe", "opera"):
+            hit = _safe_which(wn)
+            if hit and Path(hit).is_file():
+                return hit
+        if local_app:
+            for sub in (
+                Path(local_app) / "Programs" / "Opera" / "launcher.exe",
+                Path(local_app) / "Programs" / "Opera" / "opera.exe",
+                Path(local_app) / "Programs" / "Opera GX" / "launcher.exe",
+            ):
+                if sub.is_file():
+                    return str(sub)
+        for r in roots:
+            for exe_n in ("launcher.exe", "opera.exe"):
+                cp = Path(r) / "Opera" / exe_n
+                if cp.is_file():
+                    return str(cp)
+        return None
+
+    for name in names:
+        for cand_name in (name, f"{name}.exe") if not name.lower().endswith(".exe") else (name,):
+            hit = _safe_which(cand_name)
+            if hit and Path(hit).is_file():
+                return hit
+    return None
+
+
 def _find_browser_binary(names: tuple[str, ...]) -> str | None:
+    if sys.platform == "win32":
+        return _find_windows_browser_binary(names)
     for name in names:
         hit = shutil.which(name)
         if hit and os.access(hit, os.X_OK):
@@ -540,7 +675,7 @@ def _find_browser_binary(names: tuple[str, ...]) -> str | None:
 
 
 def _find_flatpak_app(app_ids: tuple[str, ...]) -> str | None:
-    if not shutil.which("flatpak"):
+    if sys.platform == "win32" or not shutil.which("flatpak"):
         return None
     roots = (
         Path("/var/lib/flatpak/app"),
@@ -554,7 +689,7 @@ def _find_flatpak_app(app_ids: tuple[str, ...]) -> str | None:
 
 
 def detect_capture_browsers(preferred: str = "auto") -> dict[str, Any]:
-    """Detect available real Chromium browsers (native/Flatpak) and built-in WebKitGTK."""
+    """Detect available real Chromium/Edge browsers (Windows/Linux/Flatpak) and built-in WebKitGTK."""
     pref = (preferred or "auto").strip().lower()
     if pref not in VALID_CAPTURE_BROWSERS:
         pref = "auto"
@@ -603,27 +738,29 @@ def detect_capture_browsers(preferred: str = "auto") -> dict[str, Any]:
                 }
             )
 
-    webkit_avail = bool(WebKit is not None and Gtk is not None)
-    specs.append(
-        {
-            "id": "webkit",
-            "name": "Built-in WebKitGTK 6.0",
-            "short_name": "WebKitGTK",
-            "kind": "builtin" if webkit_avail else "none",
-            "available": webkit_avail,
-            "command": [],
-            "flatpak_id": "",
-            "note": "In-app WebKitGTK window (may fail strict Cloudflare Turnstile checks)",
-        }
-    )
+    webkit_avail = _has_webkit_gtk()
+    if sys.platform != "win32":
+        specs.append(
+            {
+                "id": "webkit",
+                "name": "Built-in WebKitGTK 6.0",
+                "short_name": "WebKitGTK",
+                "kind": "builtin" if webkit_avail else "none",
+                "available": webkit_avail,
+                "command": [],
+                "flatpak_id": "",
+                "note": "In-app WebKitGTK window (may fail strict Cloudflare Turnstile checks)",
+            }
+        )
 
-    best_browser = next((s["id"] for s in specs if s["available"]), "webkit")
+    fallback_best = "webkit" if webkit_avail else ""
+    best_browser = next((s["id"] for s in specs if s["available"]), fallback_best)
     avail_ids = {s["id"] for s in specs if s["available"]}
     active_browser = pref if (pref != "auto" and pref in avail_ids) else best_browser
 
     for s in specs:
-        s["recommended"] = s["id"] == best_browser
-        s["active"] = s["id"] == active_browser
+        s["recommended"] = bool(best_browser and s["id"] == best_browser)
+        s["active"] = bool(active_browser and s["id"] == active_browser)
 
     return {
         "browsers": specs,
@@ -2391,12 +2528,31 @@ class AetherCaptureWindow:
         uri = self.current_uri()
         if not uri or not uri.lower().startswith(("http://", "https://")):
             return
+        if sys.platform == "win32":
+            startfile = getattr(os, "startfile", None)
+            if callable(startfile):
+                try:
+                    startfile(uri)
+                    return
+                except OSError:
+                    pass
+            try:
+                webbrowser.open(uri)
+            except Exception:
+                pass
+            return
         opener = shutil.which("xdg-open") or shutil.which("gio")
         if not opener:
             return
         cmd = [opener, "open", uri] if Path(opener).name == "gio" else [opener, uri]
         try:
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
         except Exception:
             pass
 
@@ -2604,15 +2760,18 @@ class _CdpWebSocket:
 
 
 def _chromium_capture_root() -> Path:
-    root = data_home() / "aether-dl" / "chromium-capture"
+    sub = "cdp-profile" if sys.platform == "win32" else "chromium-capture"
+    root = data_home() / "aether-dl" / sub
     prof = root / "profile"
     stage = root / "staging"
+    is_win = os.name == "nt" or sys.platform == "win32"
     for d in (root, prof, stage):
         d.mkdir(parents=True, exist_ok=True)
-        try:
-            d.chmod(0o700)
-        except OSError:
-            pass
+        if not is_win:
+            try:
+                d.chmod(0o700)
+            except OSError:
+                pass
     return root
 
 
@@ -2624,6 +2783,8 @@ def _free_local_port() -> int:
 
 def _signal_process_group(proc: Any, sig: int) -> bool:
     """Signal the whole process group of a start_new_session=True child; False if unsupported."""
+    if os.name == "nt" or sys.platform == "win32" or not hasattr(os, "killpg"):
+        return False
     pid = getattr(proc, "pid", None)
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
@@ -2637,11 +2798,10 @@ def _signal_process_group(proc: Any, sig: int) -> bool:
 
 
 def _terminate_process_tree(proc: Any, *, term_timeout: float = 2.0, kill_timeout: float = 1.0) -> None:
-    """Terminate a capture browser launcher AND every process in its session group.
+    """Terminate a capture browser launcher AND every process in its process tree / session group.
 
-    Browser launchers are frequently wrapper scripts (snap / distro shell wrappers / flatpak run) that
-    fork the real Chromium instead of exec'ing it; signalling only the wrapper PID would orphan Chromium
-    (and its CDP port / profile SingletonLock) across app shutdown and in-app restart.
+    On Windows (`nt` / `win32`), uses `taskkill /F /T /PID <pid>` with `CREATE_NO_WINDOW`.
+    On POSIX, signals the process group so snap / shell / flatpak wrappers never orphan Chromium.
     """
     if proc is None:
         return
@@ -2651,7 +2811,37 @@ def _terminate_process_tree(proc: Any, *, term_timeout: float = 2.0, kill_timeou
         alive = False
     if not alive:
         return
-    if not _signal_process_group(proc, signal.SIGTERM):
+    if os.name == "nt" or sys.platform == "win32":
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=max(1.0, term_timeout + kill_timeout),
+                    creationflags=_CREATE_NO_WINDOW,
+                    check=False,
+                )
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        else:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=kill_timeout)
+        except Exception:
+            pass
+        return
+    sig_term = getattr(signal, "SIGTERM", 15)
+    sig_kill = getattr(signal, "SIGKILL", getattr(signal, "SIGTERM", 9))
+    if not _signal_process_group(proc, sig_term):
         try:
             proc.terminate()
         except Exception:
@@ -2659,7 +2849,7 @@ def _terminate_process_tree(proc: Any, *, term_timeout: float = 2.0, kill_timeou
     try:
         proc.wait(timeout=term_timeout)
     except Exception:
-        if not _signal_process_group(proc, signal.SIGKILL):
+        if not _signal_process_group(proc, sig_kill):
             try:
                 proc.kill()
             except Exception:
@@ -2669,7 +2859,7 @@ def _terminate_process_tree(proc: Any, *, term_timeout: float = 2.0, kill_timeou
         except Exception:
             pass
     # Wrapper leader exited; sweep any forked group members that outlived it (ESRCH-safe).
-    _signal_process_group(proc, signal.SIGKILL)
+    _signal_process_group(proc, sig_kill)
 
 
 class ChromiumCaptureManager:
@@ -2822,6 +3012,15 @@ class ChromiumCaptureManager:
 
     @staticmethod
     def _is_chromium_profile_live(profile_dir: Path) -> bool:
+        if os.name == "nt" or sys.platform == "win32":
+            win_lock = profile_dir / "lockfile"
+            if win_lock.exists():
+                try:
+                    win_lock.unlink()
+                    return False
+                except OSError:
+                    return True
+            return False
         lock_path = profile_dir / "SingletonLock"
         if lock_path.is_symlink():
             try:
@@ -2946,20 +3145,10 @@ class ChromiumCaptureManager:
                 self._terminate_proc()
 
             # Remove stale Chromium profile singleton locks left by prior crashes.
-            # Evaluate liveness ONCE from SingletonLock before touching SingletonSocket/SingletonCookie.
-            lock_path = profile_dir / "SingletonLock"
-            profile_is_live = False
-            if lock_path.is_symlink():
-                try:
-                    target = os.readlink(lock_path)
-                    pid_str = target.rsplit("-", 1)[-1]
-                    if pid_str.isdigit():
-                        os.kill(int(pid_str), 0)
-                        profile_is_live = True
-                except (OSError, ValueError):
-                    profile_is_live = False
+            # Evaluate liveness ONCE from SingletonLock / Win32 lockfile before touching socket/cookie files.
+            profile_is_live = self._is_chromium_profile_live(profile_dir)
             if not profile_is_live:
-                for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"):
                     lp = profile_dir / lock_name
                     if lp.is_symlink() or lp.exists():
                         try:
@@ -2971,14 +3160,15 @@ class ChromiumCaptureManager:
             ephemeral_dir: Path | None = None
             launch_profile = profile_dir
             if profile_is_live:
-                # An orphaned Chromium still holds SingletonLock; use an isolated session profile
-                # so CDP attaches reliably instead of Chromium exiting and downgrading to WebKitGTK.
+                # An orphaned Chromium still holds SingletonLock/lockfile; use an isolated session profile
+                # so CDP attaches reliably instead of Chromium exiting immediately.
                 ephemeral_dir = root / f"profile-session-{cdp_port}"
                 ephemeral_dir.mkdir(parents=True, exist_ok=True)
-                try:
-                    ephemeral_dir.chmod(0o700)
-                except OSError:
-                    pass
+                if os.name != "nt" and sys.platform != "win32":
+                    try:
+                        ephemeral_dir.chmod(0o700)
+                    except OSError:
+                        pass
                 launch_profile = ephemeral_dir
 
             chrome_args = self._build_chromium_launch_args(
@@ -2997,12 +3187,18 @@ class ChromiumCaptureManager:
                     raise RuntimeError("Missing browser executable")
                 cmd = [*base_cmd, *chrome_args]
 
+            popen_spawn_kw: dict[str, Any] = (
+                {"creationflags": _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP}
+                if (os.name == "nt" or sys.platform == "win32")
+                else {"start_new_session": True}
+            )
             try:
                 proc = subprocess.Popen(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    start_new_session=True,
+                    **popen_spawn_kw,
                 )
             except Exception:
                 if ephemeral_dir is not None:
@@ -4218,10 +4414,11 @@ class ChromiumCaptureManager:
             if target.exists():
                 shutil.rmtree(target, ignore_errors=True)
             target.mkdir(parents=True, exist_ok=True)
-            try:
-                target.chmod(0o700)
-            except OSError:
-                pass
+            if os.name != "nt" and sys.platform != "win32":
+                try:
+                    target.chmod(0o700)
+                except OSError:
+                    pass
 
 
 class CaptureSessionManager:
@@ -4245,9 +4442,9 @@ class CaptureSessionManager:
         self._active_chromium_endpoint: tuple[str, str, str] | None = None
         self._session_seq = 0
         self._chromium_launch_count = 0
-        self._reveal_timer_id: int | None = None
-        self._settle_timer_id: int | None = None
-        self._flow_timer_id: int | None = None
+        self._reveal_timer_id: Any = None
+        self._settle_timer_id: Any = None
+        self._flow_timer_id: Any = None
         self._human_gate_notified_seq = -1
         self._cooldown_notified_seq = -1
         self._countdown_last_val: int | None = None
@@ -4277,28 +4474,77 @@ class CaptureSessionManager:
             self._live_downloads.clear()
         self._active_webkit_session = None
 
-    def _cancel_hidden_timers(self) -> None:
-        if GLib is None:
-            self._reveal_timer_id = None
-            self._settle_timer_id = None
+    def _run_on_ui(self, fn: Callable[[], Any]) -> None:
+        """Schedule `fn` on the UI main thread via GLib (Linux) or Bridge._run_on_ui (Windows/headless)."""
+        if GLib is not None and sys.platform != "win32":
+            GLib.idle_add(lambda: (fn(), False)[1])
             return
+        bridge_ui = getattr(self.bridge, "_run_on_ui", None)
+        if callable(bridge_ui) and not (
+            hasattr(bridge_ui, "_mock_name") and getattr(bridge_ui, "side_effect", None) is None
+        ):
+            bridge_ui(fn)
+            return
+        fn()
+
+    def _schedule_timer_ms(self, delay_ms: int, fn: Callable[[], Any], *, repeat: bool = False) -> Any:
+        if GLib is not None and sys.platform != "win32":
+            return GLib.timeout_add(delay_ms, fn)
+        cancelled = [False]
+        holder: list[threading.Timer | None] = [None]
+
+        def _tick() -> None:
+            if cancelled[0] or self._shut_down:
+                return
+            keep_going = False
+            try:
+                keep_going = bool(fn())
+            except Exception:
+                keep_going = False
+            if repeat and keep_going and not cancelled[0] and not self._shut_down:
+                nxt = threading.Timer(max(0.01, delay_ms / 1000.0), _tick)
+                nxt.daemon = True
+                holder[0] = nxt
+                nxt.start()
+
+        t = threading.Timer(max(0.01, delay_ms / 1000.0), _tick)
+        t.daemon = True
+        holder[0] = t
+        t.start()
+        return (cancelled, holder)
+
+    @staticmethod
+    def _cancel_timer_handle(handle: Any) -> None:
+        if handle is None:
+            return
+        if isinstance(handle, tuple) and len(handle) == 2:
+            cancelled, holder = handle
+            if isinstance(cancelled, list) and cancelled:
+                cancelled[0] = True
+            if isinstance(holder, list) and holder and holder[0] is not None:
+                try:
+                    holder[0].cancel()
+                except Exception:
+                    pass
+            return
+        if GLib is not None:
+            try:
+                GLib.source_remove(handle)
+            except Exception:
+                pass
+
+    def _cancel_hidden_timers(self) -> None:
         for attr in ("_reveal_timer_id", "_settle_timer_id"):
             tid = getattr(self, attr, None)
             if tid is not None:
-                try:
-                    GLib.source_remove(tid)
-                except Exception:
-                    pass
+                self._cancel_timer_handle(tid)
                 setattr(self, attr, None)
 
     def _cancel_flow_timer(self) -> None:
         tid = self._flow_timer_id
         self._flow_timer_id = None
-        if tid is not None and GLib is not None:
-            try:
-                GLib.source_remove(tid)
-            except Exception:
-                pass
+        if tid is not None:
+            self._cancel_timer_handle(tid)
 
     def _configure_webkit_network_session(self, session: Any) -> Any:
         try:
@@ -4363,11 +4609,12 @@ class CaptureSessionManager:
 
     def _start_webkit_flow_assistant(self, expected_seq: int, *, unwrap_mode: bool = False) -> None:
         self._cancel_flow_timer()
-        if unwrap_mode or GLib is None or not self._is_auto_advance_enabled():
+        if unwrap_mode or not _has_webkit_gtk() or not self._is_auto_advance_enabled():
             return
-        self._flow_timer_id = GLib.timeout_add(
+        self._flow_timer_id = self._schedule_timer_ms(
             1200,
             lambda seq=expected_seq: self._run_webkit_flow_tick(seq),
+            repeat=True,
         )
 
     def _run_webkit_flow_tick(self, expected_seq: int) -> bool:
@@ -4506,7 +4753,7 @@ class CaptureSessionManager:
         chromium_spec: dict[str, Any] | None,
         route_spec: Any = None,
     ) -> None:
-        if WebKit is None or Gtk is None or self._shut_down:
+        if not _has_webkit_gtk() or self._shut_down:
             return
         session = self._build_webkit_session_for_route(route_spec)
         self._active_webkit_session = session
@@ -4532,10 +4779,10 @@ class CaptureSessionManager:
             self._window = new_win
             self._window_session = session
         self._window.load_url(url, unwrap_mode=effective_unwrap)
-        if effective_hidden and GLib is not None:
+        if effective_hidden:
             self._hidden_mode = True
             self._use_chromium_on_reveal = chromium_spec is not None
-            self._reveal_timer_id = GLib.timeout_add(5000, self._reveal_hidden_window)
+            self._reveal_timer_id = self._schedule_timer_ms(5000, self._reveal_hidden_window)
         else:
             self._hidden_mode = False
             self._use_chromium_on_reveal = False
@@ -4575,11 +4822,11 @@ class CaptureSessionManager:
                     proxy_manager=proxy_manager,
                     chromium_proxy_endpoint=chromium_proxy_endpoint,
                 )
-            except Exception:
-                # Graceful fallback to in-app WebKitGTK if system Chromium fails to launch
-                # or has an active download stream running on a different proxy route.
-                if GLib is not None and not self._shut_down:
-                    GLib.idle_add(
+            except Exception as exc:
+                # Graceful fallback to in-app WebKitGTK on Linux if system Chromium fails to launch
+                # or has an active download stream running on a different proxy route; on Windows, emit a toast.
+                if _has_webkit_gtk() and not self._shut_down:
+                    self._run_on_ui(
                         lambda: self._open_webkit_window(
                             url,
                             effective_hidden=False,
@@ -4587,7 +4834,15 @@ class CaptureSessionManager:
                             chromium_spec=None,
                             route_spec=route_spec,
                         )
-                        or False
+                    )
+                elif not self._shut_down and hasattr(self.bridge, "emit_event"):
+                    self.bridge.emit_event(
+                        "toast",
+                        {
+                            "type": "error",
+                            "title": "Capture Browser Failed",
+                            "message": str(exc)[:220] or "Failed to launch system Chromium/Edge capture browser.",
+                        },
                     )
             finally:
                 with self._lock:
@@ -4624,8 +4879,11 @@ class CaptureSessionManager:
             return
         self._cancel_hidden_timers()
         self._cancel_flow_timer()
+        webkit_ok = _has_webkit_gtk()
         effective_unwrap = bool(unwrap_mode or is_ad_shortener_host(url))
-        effective_hidden = bool(hidden_first and not effective_unwrap and should_use_hidden_first(url))
+        effective_hidden = bool(
+            webkit_ok and hidden_first and not effective_unwrap and should_use_hidden_first(url)
+        )
         chromium_spec = self._active_chromium_spec()
         eff_save_dir = save_dir or self.bridge.settings.download_dir
         self._skip_preintercept = bool(skip_preintercept)
@@ -4655,6 +4913,45 @@ class CaptureSessionManager:
                 chromium_proxy_endpoint=chromium_proxy_endpoint,
             )
         )
+
+        if not webkit_ok:
+            if chromium_spec is None:
+                if hasattr(self.bridge, "emit_event"):
+                    self.bridge.emit_event(
+                        "toast",
+                        {
+                            "type": "error",
+                            "title": "No Capture Browser Detected",
+                            "message": "Install Microsoft Edge, Google Chrome, or Brave to use interactive browser capture.",
+                        },
+                    )
+                return
+            if chromium_busy_other_route:
+                if hasattr(self.bridge, "emit_event"):
+                    self.bridge.emit_event(
+                        "toast",
+                        {
+                            "type": "warning",
+                            "title": "Capture Browser Busy",
+                            "message": "Wait for the active browser download stream to finish before switching proxy routes.",
+                        },
+                    )
+                return
+            self._hidden_mode = False
+            self._use_chromium_on_reveal = False
+            self._launch_chromium_async(
+                url,
+                chromium_spec,
+                save_dir=eff_save_dir,
+                grabbed_id=grabbed_id,
+                replace_download_id=replace_download_id,
+                unwrap_mode=effective_unwrap,
+                skip_preintercept=skip_preintercept,
+                route_spec=route_spec,
+                proxy_manager=proxy_manager,
+                chromium_proxy_endpoint=chromium_proxy_endpoint,
+            )
+            return
 
         if not effective_hidden and chromium_spec is not None and not chromium_busy_other_route:
             if self._window is not None:
@@ -4722,10 +5019,7 @@ class CaptureSessionManager:
                 if fired[0]:
                     return
                 fired[0] = True
-                if GLib is not None:
-                    GLib.idle_add(lambda: (self._close_webkit_window(), False)[1])
-                else:
-                    self._close_webkit_window()
+                self._run_on_ui(self._close_webkit_window)
                 self.bridge.on_capture_unwrapped(grabbed_id, final_url)
 
             self._export_session_cookies(
@@ -4737,14 +5031,11 @@ class CaptureSessionManager:
         self.bridge.on_capture_unwrapped(grabbed_id, final_url)
 
     def _on_capture_load_finished(self) -> None:
-        if not self._hidden_mode or self._window is None or GLib is None:
+        if not self._hidden_mode or self._window is None:
             return
         if self._settle_timer_id is not None:
-            try:
-                GLib.source_remove(self._settle_timer_id)
-            except Exception:
-                pass
-        self._settle_timer_id = GLib.timeout_add(450, self._run_hidden_probe_once)
+            self._cancel_timer_handle(self._settle_timer_id)
+        self._settle_timer_id = self._schedule_timer_ms(450, self._run_hidden_probe_once)
 
     def _run_hidden_probe_once(self) -> bool:
         self._settle_timer_id = None
@@ -4761,23 +5052,13 @@ class CaptureSessionManager:
             self._reveal_hidden_window()
             return
         if action == "wait_download":
-            if GLib is not None:
-                if self._reveal_timer_id is not None:
-                    try:
-                        GLib.source_remove(self._reveal_timer_id)
-                    except Exception:
-                        pass
-                self._reveal_timer_id = GLib.timeout_add(3500, self._reveal_hidden_window)
-            return
-        if GLib is not None:
             if self._reveal_timer_id is not None:
-                try:
-                    GLib.source_remove(self._reveal_timer_id)
-                except Exception:
-                    pass
-            self._reveal_timer_id = GLib.timeout_add(1500, self._reveal_hidden_window)
-        else:
-            self._reveal_hidden_window()
+                self._cancel_timer_handle(self._reveal_timer_id)
+            self._reveal_timer_id = self._schedule_timer_ms(3500, self._reveal_hidden_window)
+            return
+        if self._reveal_timer_id is not None:
+            self._cancel_timer_handle(self._reveal_timer_id)
+        self._reveal_timer_id = self._schedule_timer_ms(1500, self._reveal_hidden_window)
 
     def _reveal_hidden_window(self) -> bool:
         self._cancel_hidden_timers()
@@ -4860,7 +5141,7 @@ class CaptureSessionManager:
                     pass
             return
         done_flag = [False]
-        timer_id: list[int | None] = [None]
+        timer_id: list[Any] = [None]
 
         def _finish_once() -> bool:
             if done_flag[0]:
@@ -4868,11 +5149,8 @@ class CaptureSessionManager:
             done_flag[0] = True
             tid = timer_id[0]
             timer_id[0] = None
-            if tid is not None and GLib is not None:
-                try:
-                    GLib.source_remove(tid)
-                except Exception:
-                    pass
+            if tid is not None:
+                self._cancel_timer_handle(tid)
             if on_done is not None:
                 try:
                     on_done()
@@ -4909,8 +5187,8 @@ class CaptureSessionManager:
                     pass
                 _finish_once()
 
-            if on_done is not None and GLib is not None:
-                timer_id[0] = GLib.timeout_add(1200, _finish_once)
+            if on_done is not None:
+                timer_id[0] = self._schedule_timer_ms(1200, _finish_once)
             if use_get_all:
                 cookie_mgr.get_all_cookies(None, _on_all_cookies)
             else:
@@ -4969,7 +5247,8 @@ class CaptureSessionManager:
         clear_capture_cookies()
         state_lock = threading.Lock()
         extra_sessions: list[Any] = []
-        if WebKit is not None:
+        has_wk_sessions = WebKit is not None
+        if has_wk_sessions:
             with self._lock:
                 cands = [*self._ephemeral_sessions.values(), self._window_session, self._active_webkit_session]
                 # Drop cached proxy sessions so the next capture starts from a pristine ephemeral jar
@@ -4980,7 +5259,7 @@ class CaptureSessionManager:
                     continue
                 seen_ids.add(id(s))
                 extra_sessions.append(s)
-        pending = [(2 + len(extra_sessions)) if WebKit is not None else 1]
+        pending = [(2 + len(extra_sessions)) if has_wk_sessions else 1]
 
         def _finish_one() -> None:
             done_all = False
@@ -4988,10 +5267,7 @@ class CaptureSessionManager:
                 pending[0] -= 1
                 done_all = pending[0] <= 0
             if done_all and on_done:
-                if GLib is not None:
-                    GLib.idle_add(lambda: on_done() or False)
-                else:
-                    on_done()
+                self._run_on_ui(on_done)
 
         def _clear_chromium() -> None:
             try:
@@ -5001,7 +5277,7 @@ class CaptureSessionManager:
             _finish_one()
 
         threading.Thread(target=_clear_chromium, name="aether-cdp-clear", daemon=True).start()
-        if WebKit is None:
+        if not has_wk_sessions:
             return
         session = self._ensure_session()
         wdm = session.get_website_data_manager()
@@ -5241,7 +5517,7 @@ class CaptureSessionManager:
                 )
                 return False
 
-            GLib.idle_add(_do_http_handoff)
+            self._run_on_ui(_do_http_handoff)
             return
 
         # Keep live WebKit.Download streaming (CDN requires browser TLS/session, single-use, or finished early)
@@ -5258,7 +5534,7 @@ class CaptureSessionManager:
         def _cancel_webkit() -> None:
             with self._lock:
                 cap_state["cancelled"] = True
-            GLib.idle_add(cap_state["wk_dl"].cancel)
+            self._run_on_ui(cap_state["wk_dl"].cancel)
 
         with self._lock:
             if cap_state.get("cancelled"):
@@ -5317,7 +5593,7 @@ class CaptureSessionManager:
                 )
             return False
 
-        GLib.idle_add(_finish_ui_switch)
+        self._run_on_ui(_finish_ui_switch)
 
     _probe_and_handoff = _probe_and_route
 

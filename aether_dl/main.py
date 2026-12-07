@@ -2,22 +2,33 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""Entrypoint for AetherDL desktop application."""
+"""Entrypoint for AetherDL desktop application (Linux GTK4/WebKitGTK & Windows Edge WebView2)."""
 
 from __future__ import annotations
 
 import os
 import sys
-
-# Proprietary NVIDIA drivers (common on GNOME/Ubuntu) can render WebKitGTK blank
-# with the DMABUF renderer; fall back to the safe path unless the user opted in.
-if os.path.exists("/proc/driver/nvidia") and "WEBKIT_DISABLE_DMABUF_RENDERER" not in os.environ:
-    os.environ["WEBKIT_DISABLE_DMABUF_RENDERER"] = "1"
-
 from pathlib import Path
 from typing import Any
 
-from .app_window import AetherApplication
+# Proprietary NVIDIA drivers (common on GNOME/Ubuntu) can render WebKitGTK blank
+# with the DMABUF renderer; fall back to the safe path unless the user opted in.
+if (
+    sys.platform != "win32"
+    and os.path.exists("/proc/driver/nvidia")
+    and "WEBKIT_DISABLE_DMABUF_RENDERER" not in os.environ
+):
+    os.environ["WEBKIT_DISABLE_DMABUF_RENDERER"] = "1"
+
+from . import APP_NAME, APP_VERSION
+
+if sys.platform != "win32":
+    try:
+        from .app_window import AetherApplication
+    except Exception:  # pragma: no cover
+        AetherApplication = None  # type: ignore[assignment,misc]
+else:
+    AetherApplication = None  # type: ignore[assignment,misc]
 
 
 def _release_app_resources(app: Any) -> None:
@@ -43,6 +54,8 @@ def _mark_fds_cloexec(min_fd: int = 3) -> int:
     Python's own descriptors are non-inheritable (PEP 446), but C libraries (GLib, WebKit, libnotify,
     torrent RPC clients) may open descriptors without O_CLOEXEC. Returns the count that was changed.
     """
+    if sys.platform == "win32":
+        return 0
     try:
         fds = [int(n) for n in os.listdir("/proc/self/fd") if n.isdigit()]
     except OSError:
@@ -61,8 +74,27 @@ def _mark_fds_cloexec(min_fd: int = 3) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    eff_argv = list(argv if argv is not None else sys.argv)
+    if any(arg in ("--version", "-V") for arg in eff_argv[1:]):
+        print(f"{APP_NAME} {APP_VERSION}")
+        return 0
+    if any(arg in ("--help", "-h") for arg in eff_argv[1:]):
+        print(
+            f"{APP_NAME} {APP_VERSION}\n"
+            "Usage: aether-dl [--version] [--help] [URL | MAGNET | FILE.torrent ...]"
+        )
+        return 0
+
+    if sys.platform == "win32":
+        from .win_window import run_windows_app
+
+        return run_windows_app(eff_argv)
+
+    if AetherApplication is None:
+        raise RuntimeError("GTK4 / WebKitGTK 6.0 (PyGObject) is required to run AetherDL on Linux.")
+
     app = AetherApplication()
-    code = app.run(argv if argv is not None else sys.argv)
+    code = app.run(eff_argv)
     _release_app_resources(app)
     if getattr(app, "_restart_requested", False):
         pkg_root = str(Path(__file__).resolve().parent.parent)

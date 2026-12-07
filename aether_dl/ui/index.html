@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later | Copyright (C) 2026 N3K0CH1 | Portions by flychscake (MIT) | Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE. -->
-<html lang="en" data-theme="dark" data-glow="vivid" data-density="comfortable" data-downloading="false">
+<html lang="en" data-theme="dark" data-glow="vivid" data-density="comfortable" data-downloading="false" data-platform="linux">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -18,16 +18,18 @@
       <div class="ambient-grid"></div>
     </div>
 
-    <!-- Full-window Drag & Drop Portal Overlay -->
-    <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
-      <div class="drop-portal glass-surface">
+    <!-- Full-Window Liquid Glass Drag & Drop Overlay -->
+    <div id="drop-zone-overlay" class="drop-overlay drop-zone-overlay hidden" aria-hidden="true">
+      <div id="drop-overlay" class="drop-portal drop-zone-frame glass-surface">
         <div class="drop-portal-ring"></div>
-        <svg class="drop-portal-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-          <path d="M12 3v12m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round"/>
-        </svg>
-        <h2 data-i18n="drop.title">Drop Any Link, Magnet, Playlist, .torrent, or .txt List</h2>
-        <p data-i18n="drop.subtitle">HTTP/FTP, MEGA, BitTorrent (magnet/.torrent), YouTube &amp; 1,000+ media sites, and 30+ file hosts</p>
+        <div class="drop-portal-icon-wrap">
+          <svg class="drop-portal-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="M12 3v12m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <h2 class="drop-zone-title" data-i18n="drop.title">Drop Links, .torrent, or .txt List</h2>
+        <p class="drop-zone-sub" data-i18n="drop.sub">Release anywhere to analyze in LinkGrabber</p>
       </div>
     </div>
 
@@ -192,7 +194,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.version_label">Version</span>
-                  <span class="version-badge" id="menu-version-badge">Version 1.6.1</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.7.0</span>
                 </div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.developer">Developer</span>
@@ -457,6 +459,7 @@
                   <button class="filter-pill" data-filter="failed" type="button"><span data-i18n="dl.filter.failed">Failed</span><span class="pill-count hidden" id="dl-count-failed"></span></button>
                 </div>
                 <button class="active-cat-chip hidden" id="dl-active-cat-chip" type="button" title="Click to clear category filter"></button>
+                <span class="dl-queue-summary glass-pill hidden" id="dl-queue-summary" role="status" aria-live="polite" title="Total remaining queue size and estimated completion time" data-i18n-title="dl.queue_summary_title"></span>
               </div>
               <div class="toolbar-right">
                 <input type="search" id="search-downloads" class="glass-input compact" placeholder="Search transfers…" data-i18n-placeholder="dl.search_placeholder" />
@@ -691,7 +694,7 @@
                       <div class="switch-sub" data-i18n="settings.speed.chunks_sub">Segmented HTTP connections — auto-probes each host mid-stream and scales smoothly</div>
                     </div>
                     <div class="range-control">
-                      <input type="range" id="set-chunks" min="1" max="16" step="1" class="glass-range" />
+                      <input type="range" id="set-chunks" min="1" max="32" step="1" class="glass-range" />
                       <span class="range-val-pill" id="pill-chunks">3</span>
                     </div>
                   </div>
@@ -1089,7 +1092,7 @@
             </div>
             <div class="telemetry-right">
               <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
-              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.6.1</span>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.7.0</span>
             </div>
           </footer>
         </main>

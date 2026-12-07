@@ -15,19 +15,28 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-import gi
+try:
+    import gi
 
-gi.require_version("Gtk", "4.0")
-gi.require_version("Gdk", "4.0")
-gi.require_version("WebKit", "6.0")
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("WebKit", "6.0")
 
-from gi.repository import Gdk, Gio, GLib, GObject, Gtk, WebKit
+    from gi.repository import Gdk, Gio, GLib, GObject, Gtk, WebKit
 
-try:  # libnotify is optional: fall back to GNotification when its typelib is missing
-    gi.require_version("Notify", "0.7")
-    from gi.repository import Notify
-except (ValueError, ImportError):
-    Notify = None  # type: ignore[assignment]
+    _HAS_GTK = True
+except Exception:  # pragma: no cover - allow clean import when PyGObject/GTK4 is absent
+    gi = None  # type: ignore[assignment]
+    Gdk = Gio = GLib = GObject = Gtk = WebKit = None  # type: ignore[assignment]
+    _HAS_GTK = False
+
+Notify = None
+if _HAS_GTK and gi is not None:
+    try:  # libnotify is optional: fall back to GNotification when its typelib is missing
+        gi.require_version("Notify", "0.7")
+        from gi.repository import Notify  # type: ignore[no-redef]
+    except (ValueError, ImportError):
+        Notify = None  # type: ignore[assignment]
 
 from . import APP_ID, APP_NAME
 from .bridge import Bridge
@@ -37,8 +46,11 @@ from .link_analyzer import extract_urls
 from .proxy_manager import NoHealthyProxyError, redact_proxy_secrets
 from .web_capture import CaptureSessionManager
 
+_GtkApplicationWindowBase: Any = Gtk.ApplicationWindow if _HAS_GTK else object
+_GtkApplicationBase: Any = Gtk.Application if _HAS_GTK else object
 
-class AetherWindow(Gtk.ApplicationWindow):
+
+class AetherWindow(_GtkApplicationWindowBase):
     """Frameless rounded desktop window embedding the WebKitGTK 6.0 UI."""
 
     RESIZE_MARGIN = 8
@@ -346,6 +358,13 @@ class AetherWindow(Gtk.ApplicationWindow):
         self.webview.set_background_color(bg)
         return False
 
+    def run_on_main_thread(self, callback: Callable[[], Any]) -> None:
+        """Schedule `callback` on the GTK main loop thread (unified Linux/Windows Bridge contract)."""
+        if GLib is not None:
+            GLib.idle_add(lambda: (callback(), False)[1])
+        else:
+            callback()
+
     def eval_js(self, script: str) -> bool:
         """Evaluate JavaScript on the WebView (must run on GTK main thread)."""
         try:
@@ -455,6 +474,14 @@ class AetherWindow(Gtk.ApplicationWindow):
         if self._clipboard:
             self._clip_seeded = False
             self._check_clipboard(self._clipboard)
+        return False
+
+    def set_clipboard_monitor(self, enabled: bool) -> bool:
+        """Enable or disable clipboard monitoring (unified Linux/Windows Window contract)."""
+        if hasattr(self, "settings") and self.settings is not None:
+            self.settings.clipboard_monitor = bool(enabled)
+        if enabled:
+            self.seed_clipboard_monitor()
         return False
 
     def copy_to_clipboard(self, text: str) -> None:
@@ -691,7 +718,7 @@ class AetherWindow(Gtk.ApplicationWindow):
         return False
 
 
-class AetherApplication(Gtk.Application):
+class AetherApplication(_GtkApplicationBase):
     """GTK4 Application wrapper for AetherDL."""
 
     def __init__(self) -> None:

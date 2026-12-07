@@ -15,7 +15,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
@@ -1652,7 +1652,7 @@ def parse_archive_org_metadata(identifier: str, data: dict[str, Any], page_url: 
         if f.get("private") in (True, "true", "1"):
             continue
         dl_url = f"https://archive.org/download/{identifier}/{quote(name, safe='/')}"
-        fname = sanitize_filename(Path(name).name)
+        fname = sanitize_filename(PurePosixPath(name).name)
         size = int(f.get("size") or 0) if str(f.get("size") or "").isdigit() else 0
         items.append(
             _make_direct_item(

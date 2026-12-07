@@ -60,6 +60,8 @@ html[data-theme="dark"] {
   --specular-side: rgba(255, 255, 255, 0.08);
   --specular-bottom: rgba(255, 255, 255, 0.05);
   --specular-sheen: rgba(255, 255, 255, 0.15);
+  --card-specular-refraction: rgba(255, 255, 255, 0.34);
+  --card-specular-rim: rgba(186, 230, 253, 0.14);
   --refraction-fill: linear-gradient(170deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.015) 42%, transparent 100%);
   --glass-shadow: 0 22px 52px rgba(2, 6, 18, 0.64), 0 4px 16px rgba(2, 6, 18, 0.4);
   --card-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
@@ -113,6 +115,8 @@ html[data-theme="light"] {
   --specular-side: rgba(255, 255, 255, 0.65);
   --specular-bottom: rgba(255, 255, 255, 0.45);
   --specular-sheen: rgba(255, 255, 255, 0.62);
+  --card-specular-refraction: rgba(255, 255, 255, 0.99);
+  --card-specular-rim: rgba(255, 255, 255, 0.78);
   --refraction-fill: linear-gradient(170deg, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.18) 45%, transparent 100%);
   --glass-shadow: 0 18px 46px rgba(30, 64, 175, 0.11), 0 4px 14px rgba(15, 23, 42, 0.06);
   --card-shadow: 0 8px 24px rgba(30, 58, 138, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
@@ -2748,32 +2752,80 @@ html[data-theme="light"] .progress-track {
 }
 
 /* ---------------- MODALS & DROP OVERLAY ---------------- */
-.drop-overlay {
+.drop-overlay,
+.drop-zone-overlay {
   position: absolute;
   inset: 0;
   z-index: 170;
-  background: var(--backdrop-scrim);
-  backdrop-filter: blur(12px);
+  background: rgba(5, 9, 22, 0.72);
+  backdrop-filter: blur(14px) saturate(175%);
+  -webkit-backdrop-filter: blur(14px) saturate(175%);
   display: grid;
   place-items: center;
+  padding: 28px;
 }
 
-.drop-portal {
+html[data-theme="light"] .drop-overlay,
+html[data-theme="light"] .drop-zone-overlay {
+  background: rgba(226, 234, 248, 0.76);
+}
+
+.drop-portal,
+.drop-zone-frame {
   position: relative;
-  padding: 46px 56px;
-  border-radius: 30px;
+  width: min(540px, 100%);
+  padding: 44px 48px;
+  border-radius: 28px;
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 12px;
-  border-color: var(--accent-cyan);
-  box-shadow: 0 0 60px rgba(56, 189, 248, 0.35);
+  border: 2px dashed rgba(56, 189, 248, 0.76);
+  background:
+    radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.16), transparent 62%),
+    linear-gradient(170deg, rgba(14, 24, 50, 0.95) 0%, rgba(10, 16, 35, 0.98) 100%);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.38),
+    0 0 calc(48px * var(--glow-strength)) rgba(56, 189, 248, 0.3),
+    0 24px 56px rgba(2, 6, 18, 0.72);
+  pointer-events: none;
+}
+
+html[data-theme="light"] .drop-portal,
+html[data-theme="light"] .drop-zone-frame {
+  border-color: rgba(3, 105, 161, 0.62);
+  background: linear-gradient(170deg, rgba(255, 255, 255, 0.98) 0%, rgba(240, 248, 255, 0.96) 100%);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 1),
+    0 0 calc(36px * var(--glow-strength)) rgba(3, 105, 161, 0.18),
+    0 20px 48px rgba(15, 23, 42, 0.14);
+}
+
+.drop-portal-icon-wrap {
+  position: relative;
+  z-index: 1;
+  width: 68px;
+  height: 68px;
+  border-radius: 20px;
+  display: grid;
+  place-items: center;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+html[data-theme="light"] .drop-portal-icon-wrap {
+  background: rgba(3, 105, 161, 0.1);
+  border-color: rgba(3, 105, 161, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95);
 }
 
 .drop-portal-ring {
   position: absolute;
-  top: 26px;
+  top: 35px;
   width: 86px;
   height: 86px;
   border-radius: 50%;
@@ -2788,7 +2840,31 @@ html[data-theme="light"] .progress-track {
   100% { transform: scale(1.42); opacity: 0; }
 }
 
-.drop-portal-icon { position: relative; z-index: 1; width: 48px; height: 48px; color: var(--accent-cyan); }
+.drop-portal-icon { position: relative; z-index: 1; width: 34px; height: 34px; color: var(--accent-cyan); }
+
+.drop-zone-title {
+  font-size: 19px;
+  font-weight: 760;
+  letter-spacing: -0.01em;
+  color: #f8fafc;
+  margin-top: 4px;
+}
+
+html[data-theme="light"] .drop-zone-title {
+  color: #0f172a;
+}
+
+.drop-zone-sub {
+  font-size: 13.5px;
+  font-weight: 520;
+  line-height: 1.5;
+  color: #cbd5e1;
+  max-width: 420px;
+}
+
+html[data-theme="light"] .drop-zone-sub {
+  color: #334155;
+}
 
 .modal-backdrop {
   position: absolute;
@@ -3795,6 +3871,8 @@ html[data-theme="light"] .chip.status-failed {
   .progress-track.connecting::before,
   .progress-track.indeterminate .progress-fill,
   .dl-card.status-downloading .progress-fill,
+  .dl-card[data-status="downloading"] .progress-fill,
+  .dl-card[data-status="downloading"] .progress-fill::before,
   .dl-card.status-seeding .progress-fill,
   .dl-card.status-extracting .progress-fill,
   .insp-progress-track.status-downloading .progress-fill,
@@ -4344,6 +4422,224 @@ html[data-theme="light"] .telemetry-link.telemetry-proxy {
   outline-offset: 2px;
 }
 
+/* ---------------- v1.7.0 SPECULAR GLASS, QUEUE SUMMARY & UNIFIED PLATFORM POLISH ---------------- */
+.dl-card,
+.grabber-pkg,
+.pkg-group,
+.quota-card,
+.quota-tab-card,
+.settings-card {
+  box-shadow:
+    inset 0 1px 0.5px var(--card-specular-refraction),
+    inset 0 2px 10px -4px var(--card-specular-rim),
+    inset 0 -1px 0.5px var(--specular-bottom),
+    var(--card-shadow);
+}
+
+html[data-theme="light"] .dl-card,
+html[data-theme="light"] .grabber-pkg,
+html[data-theme="light"] .pkg-group,
+html[data-theme="light"] .quota-card,
+html[data-theme="light"] .quota-tab-card,
+html[data-theme="light"] .settings-card {
+  box-shadow:
+    inset 0 1px 0.5px var(--card-specular-refraction),
+    inset 0 2px 12px -4px var(--card-specular-rim),
+    inset 0 -1px 0.5px var(--specular-bottom),
+    var(--card-shadow);
+}
+
+.dl-card.status-downloading,
+.dl-card.status-extracting {
+  box-shadow:
+    inset 0 1px 0.5px color-mix(in srgb, var(--cat-color) 42%, var(--card-specular-refraction)),
+    inset 0 2px 10px -4px var(--card-specular-rim),
+    0 0 calc(20px * var(--glow-strength)) color-mix(in srgb, var(--cat-color) 20%, transparent),
+    var(--card-shadow);
+}
+
+/* Optical progress sheen on active downloading cards */
+.dl-card[data-status="downloading"] .progress-fill {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.44),
+    0 0 calc(14px * var(--glow-strength)) color-mix(in srgb, var(--cat-color) 70%, transparent);
+}
+
+.dl-card[data-status="downloading"] .progress-fill::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background-image: linear-gradient(
+    108deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.38) 48%,
+    rgba(255, 255, 255, 0.12) 56%,
+    transparent 78%
+  );
+  background-size: 220% 100%;
+  background-repeat: no-repeat;
+  animation: opticalProgressSheen 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes opticalProgressSheen {
+  0%   { background-position: 140% 0; }
+  100% { background-position: -120% 0; }
+}
+
+html[data-glow="none"] .dl-card[data-status="downloading"] .progress-fill::before {
+  display: none;
+  animation: none;
+}
+
+/* Live Queue Summary Pill in Downloads Toolbar */
+#view-downloads .filter-pill {
+  padding: 5px 9px;
+  font-size: 11.8px;
+}
+
+#view-downloads .toolbar-right .glass-btn {
+  padding: 6px 11px;
+  font-size: 12px;
+}
+
+@media (min-width: 1100px) {
+  #view-downloads .view-toolbar {
+    flex-wrap: nowrap;
+  }
+  #view-downloads #search-downloads {
+    min-width: 152px;
+    flex: 1 1 164px;
+    max-width: 240px;
+  }
+}
+
+.dl-queue-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4.5px 10px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.2px;
+  font-weight: 650;
+  line-height: 1.25;
+  white-space: nowrap;
+  background: rgba(12, 22, 46, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  color: #e0f2fe;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 4px 14px rgba(2, 6, 18, 0.26);
+}
+
+.dl-queue-summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #7dd3fc;
+  box-shadow: 0 0 calc(8px * var(--glow-strength)) rgba(56, 189, 248, 0.65);
+  flex-shrink: 0;
+}
+
+html[data-theme="light"] .dl-queue-summary {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(3, 105, 161, 0.34);
+  color: #0c4a6e;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    0 3px 10px rgba(15, 23, 42, 0.06);
+}
+
+html[data-theme="light"] .dl-queue-summary::before {
+  background: #0369a1;
+  box-shadow: none;
+}
+
+/* Platform-Aware CLI Quick-Install Hints & Standalone Frozen Updater Banner */
+.engines-platform-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 13px;
+  border-radius: 13px;
+  background: rgba(12, 20, 42, 0.84);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #e2e8f0;
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+html[data-theme="light"] .engines-platform-hint {
+  background: rgba(241, 246, 255, 0.96);
+  border-color: rgba(3, 105, 161, 0.28);
+  color: #1e293b;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+.engines-platform-title {
+  font-size: 11.5px;
+  font-weight: 720;
+  letter-spacing: 0.02em;
+  color: #f8fafc;
+}
+
+html[data-theme="light"] .engines-platform-title {
+  color: #0f172a;
+}
+
+.engines-cli-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.engines-cli-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: rgba(8, 13, 28, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  color: #bae6fd;
+  user-select: text;
+}
+
+html[data-theme="light"] .engines-cli-code {
+  background: #ffffff;
+  border-color: rgba(3, 105, 161, 0.32);
+  color: #0c4a6e;
+}
+
+.engine-install-hint {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #bae6fd;
+  user-select: text;
+}
+
+html[data-theme="light"] .engine-install-hint {
+  color: #0c4a6e;
+}
+
+.updater-banner.frozen-banner {
+  background: rgba(12, 25, 52, 0.9);
+  border-color: rgba(56, 189, 248, 0.42);
+  color: #e0f2fe;
+}
+
+html[data-theme="light"] .updater-banner.frozen-banner {
+  background: rgba(224, 242, 254, 0.94);
+  border-color: rgba(3, 105, 161, 0.38);
+  color: #0c4a6e;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sidebar-cmd-trigger,
   .cmd-palette-card,
@@ -4352,9 +4648,19 @@ html[data-theme="light"] .telemetry-link.telemetry-proxy {
   .proxy-row,
   .proxy-health-dot.testing,
   .glass-details-summary,
-  .glass-details-summary::after {
+  .glass-details-summary::after,
+  .dl-card[data-status="downloading"] .progress-fill,
+  .dl-card[data-status="downloading"] .progress-fill::before,
+  .drop-zone-overlay,
+  .drop-zone-frame,
+  .drop-portal-ring,
+  .dl-queue-summary {
     animation: none !important;
     transition: none !important;
+  }
+  .dl-card[data-status="downloading"] .progress-fill::before {
+    display: none !important;
+    opacity: 0 !important;
   }
   .sidebar-cmd-trigger:hover {
     transform: none !important;

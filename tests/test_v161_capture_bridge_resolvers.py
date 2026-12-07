@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""v1.6.1 regression + lifecycle tests for capture browsers, Bridge proxy-route reconciliation,
+"""Regression + lifecycle tests for capture browsers, Bridge proxy-route reconciliation,
 app shutdown / in-app restart teardown, bounded torrent fetches, and installer packaging."""
 
 from __future__ import annotations
@@ -84,6 +84,7 @@ def _proxy_bridge(db: Any, mgr: Any, cfg: Any) -> tuple[Bridge, list[tuple[str, 
 
 
 class CaptureProcessLifecycleTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only test")
     def test_terminate_process_tree_kills_forked_wrapper_children(self) -> None:
         """Signalling only the wrapper PID orphaned the forked browser; the whole session group must die."""
         proc, child = _spawn_forking_wrapper()
@@ -109,6 +110,7 @@ class CaptureProcessLifecycleTests(unittest.TestCase):
         dead.terminate.assert_not_called()
         wc._terminate_process_tree(None)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only test")
     def test_chromium_terminate_proc_reaps_whole_group(self) -> None:
         cm = wc.ChromiumCaptureManager(MagicMock())
         proc, child = _spawn_forking_wrapper()
@@ -125,6 +127,7 @@ class CaptureProcessLifecycleTests(unittest.TestCase):
                 proc.kill()
                 proc.wait(timeout=2)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only test")
     def test_chromium_shutdown_blocks_new_launch_and_aborts_pending_cdp_wait(self) -> None:
         bridge = MagicMock()
         bridge.settings.download_dir = "/tmp"
@@ -486,6 +489,7 @@ class AppShutdownAndRestartTests(unittest.TestCase):
         w2._shutdown_resources.assert_called_once()
         self.assertEqual(app._cleanup_windows, [])
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only test")
     def test_main_releases_resources_before_reexec_and_marks_fds_cloexec(self) -> None:
         order: list[str] = []
         fake_app = MagicMock()
@@ -512,6 +516,7 @@ class AppShutdownAndRestartTests(unittest.TestCase):
         fake_app2.shutdown_all_resources.assert_called_once()
         ex2.assert_not_called()
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only test")
     def test_mark_fds_cloexec_clears_inheritable_flag(self) -> None:
         r, w = os.pipe()
         try:
@@ -587,6 +592,7 @@ class BoundedTorrentFetchTests(unittest.TestCase):
 
 
 class CookiePermissionAndPackagingTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only test")
     def test_capture_cookie_files_are_private(self) -> None:
         import aether_dl.cookies as ck
 
@@ -603,6 +609,7 @@ class CookiePermissionAndPackagingTests(unittest.TestCase):
             self.assertFalse(cap.exists())
             self.assertFalse(run_copy.exists())
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only test")
     def test_self_extracting_installer_runs_install_sh_via_bash_for_noexec_tmp(self) -> None:
         text = (ROOT / "scripts" / "build-release.sh").read_text()
         self.assertIn('bash "$PKG_SUBDIR/install.sh" "$@"', text)

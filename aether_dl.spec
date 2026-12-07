@@ -145,9 +145,43 @@ hidden_imports = [
     "sqlite3",
     "yt_dlp",
     "yt_dlp_ejs",
+    "py7zr",
+    "zstandard",
+    "zstandard.backend_c",
+    "brotli",
+    "_brotli",
+    "bcj",
+    "bcj._bcj",
+    "_bcj",
+    "pyppmd",
+    "pyppmd.c._ppmd",
+    "_ppmd",
+    "pyzstd",
+    "pyzstd.c._zstd",
+    "inflate64",
+    "inflate64._inflate64",
+    "_inflate64",
+    "psutil",
+    "texttable",
 ]
 
-for pkg_name in ("webview", "pythonnet", "clr_loader", "yt_dlp_ejs"):
+for pkg_name in (
+    "webview",
+    "pythonnet",
+    "clr_loader",
+    "yt_dlp_ejs",
+    "py7zr",
+    "zstandard",
+    "Cryptodome",
+    "bcj",
+    "pyppmd",
+    "pyzstd",
+    "inflate64",
+    "multivolumefile",
+    "brotli",
+    "psutil",
+    "texttable",
+):
     try:
         p_datas, p_bins, p_hidden = collect_all(pkg_name)
         bundled_datas.extend(p_datas)
@@ -175,6 +209,17 @@ for dist_name in (
     "pywebview",
     "pythonnet",
     "clr-loader",
+    "py7zr",
+    "zstandard",
+    "pycryptodomex",
+    "pybcj",
+    "pyppmd",
+    "pyzstd",
+    "inflate64",
+    "multivolumefile",
+    "brotli",
+    "psutil",
+    "texttable",
 ):
     try:
         bundled_datas.extend(copy_metadata(dist_name))

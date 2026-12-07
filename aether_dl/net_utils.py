@@ -26,7 +26,7 @@ USER_AGENT = (
 
 ARCHIVE_EXTS = {
     ".zip", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz",
-    ".7z", ".rar", ".zst", ".lz4", ".iso", ".img",
+    ".7z", ".rar", ".zst", ".tzst", ".lz4", ".iso", ".img",
 }
 VIDEO_EXTS = {
     ".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".wmv", ".m4v",
@@ -144,7 +144,7 @@ def parse_content_disposition(header_val: str | None) -> str | None:
 
 
 _SPLIT_ARCHIVE_RE = re.compile(
-    r"(?:\.(?:7z|zip|rar|tar\.(?:gz|xz|bz2|zst))\.\d{3}|\.part\d+\.rar|\.r\d{2})$",
+    r"(?:\.(?:7z|zip|rar|tgz|txz|tbz2|tzst|tar(?:\.(?:gz|xz|bz2|zst))?)\.\d{3}|\.part\d+\.rar|\.r\d{2})$",
     re.IGNORECASE,
 )
 
@@ -275,7 +275,7 @@ def _client_uses_proxy(client: Any) -> bool:
     return bool(mounts)
 
 
-def _can_reuse_probe_client(client: Any, url: str, norm_proxy: str | None) -> bool:
+def _can_reuse_probe_client(client: Any, url: str, norm_proxy: str | None, clean_local: str = "") -> bool:
     if client is None:
         return False
     loopback = is_loopback_url(url)
@@ -286,6 +286,13 @@ def _can_reuse_probe_client(client: Any, url: str, norm_proxy: str | None) -> bo
         if loopback and has_proxy:
             return False
         if norm_proxy is not None and not has_proxy:
+            return False
+        pool_local = str(
+            getattr(getattr(getattr(client, "_transport", None), "_pool", None), "_local_address", None) or ""
+        ).strip()
+        if loopback and pool_local:
+            return False
+        if not loopback and norm_proxy is None and pool_local != clean_local:
             return False
     return True
 
@@ -360,10 +367,11 @@ def _default_ssl_context(http2: bool = False) -> Any:
 def make_http_client(
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
     target_url: str = "",
     **kwargs: Any,
 ) -> httpx.Client:
-    """Construct an httpx.Client honoring loopback bypass, remote-DNS proxy normalization, and TCP_NODELAY."""
+    """Construct an httpx.Client honoring loopback bypass, dual-stack local_address binding, remote-DNS proxy normalization, and TCP_NODELAY."""
     if "verify" not in kwargs and "SSL_CERT_FILE" not in os.environ and "SSL_CERT_DIR" not in os.environ:
         try:
             kwargs["verify"] = _default_ssl_context(bool(kwargs.get("http2", False)))
@@ -378,6 +386,22 @@ def make_http_client(
         kwargs["proxy"] = norm_proxy
         kwargs["trust_env"] = False
         return configure_client_tcp_nodelay(httpx.Client(**kwargs))
+    clean_local = str(local_address or "").strip()
+    if clean_local and "transport" not in kwargs:
+        kwargs["proxy"] = None
+        kwargs["trust_env"] = False
+        tr_kwargs: dict[str, Any] = {
+            "verify": kwargs.get("verify", True),
+            "http1": bool(kwargs.get("http1", True)),
+            "http2": bool(kwargs.get("http2", False)),
+            "trust_env": False,
+            "local_address": clean_local,
+        }
+        if "cert" in kwargs and kwargs["cert"] is not None:
+            tr_kwargs["cert"] = kwargs["cert"]
+        if "limits" in kwargs and kwargs["limits"] is not None:
+            tr_kwargs["limits"] = kwargs["limits"]
+        kwargs["transport"] = httpx.HTTPTransport(**tr_kwargs)
     return configure_client_tcp_nodelay(httpx.Client(**kwargs))
 
 
@@ -527,6 +551,7 @@ def probe_http(
     cookies: Any = None,
     client: httpx.Client | None = None,
     proxy_url: str | None = None,
+    local_address: str | None = None,
 ) -> dict[str, Any]:
     """Perform fast HEAD (with Range GET & Referer fallback) probe to inspect headers."""
     base_headers: dict[str, str] = {
@@ -628,8 +653,9 @@ def probe_http(
         return head_info
 
     norm_proxy = normalize_proxy_url(proxy_url)
+    clean_local = str(local_address or "").strip()
     if (
-        _can_reuse_probe_client(client, url, norm_proxy)
+        _can_reuse_probe_client(client, url, norm_proxy, clean_local)
         and merged_cookies is cookies
         and (
             cookies is None
@@ -640,13 +666,20 @@ def probe_http(
         assert client is not None
         return _run_probe(client, req_base_headers)
 
+    eff_owned_cookies = merged_cookies
+    if eff_owned_cookies is None and client is not None:
+        cli_cookies = getattr(client, "cookies", None)
+        if cli_cookies:
+            eff_owned_cookies = cli_cookies
+
     with make_http_client(
         proxy_url=norm_proxy,
+        local_address=clean_local or None,
         target_url=url,
         follow_redirects=True,
         timeout=httpx.Timeout(12.0, connect=8.0),
         headers=req_base_headers,
-        cookies=merged_cookies,
+        cookies=eff_owned_cookies,
     ) as owned_client:
         return _run_probe(owned_client, {})
 

@@ -424,6 +424,8 @@ class AppSettings:
     proxy_bypass_debrid: bool = True
     proxy_capture_affinity: bool = True
     proxy_hosts_filter: str = ""
+    dual_stack_failover: bool = True
+    auto_discover_local_proxies: bool = True
     capture_auto_advance: bool = True
     reconnect_enabled: bool = False
     reconnect_command: str = ""
@@ -551,6 +553,11 @@ class AppSettings:
             proxy_bypass_debrid=_safe_bool("proxy_bypass_debrid", defaults.proxy_bypass_debrid),
             proxy_capture_affinity=_safe_bool("proxy_capture_affinity", defaults.proxy_capture_affinity),
             proxy_hosts_filter=str(data.get("proxy_hosts_filter", defaults.proxy_hosts_filter) or "").strip(),
+            dual_stack_failover=_safe_bool("dual_stack_failover", defaults.dual_stack_failover),
+            auto_discover_local_proxies=_safe_bool(
+                "auto_discover_local_proxies",
+                defaults.auto_discover_local_proxies,
+            ),
             capture_auto_advance=_safe_bool("capture_auto_advance", defaults.capture_auto_advance),
             reconnect_enabled=_safe_bool("reconnect_enabled", defaults.reconnect_enabled),
             reconnect_command=str(data.get("reconnect_command", defaults.reconnect_command) or "").strip(),

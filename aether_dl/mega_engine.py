@@ -144,20 +144,30 @@ def _sanitize_mega_exc(exc: Exception, proxy_url: str | None) -> Exception:
 def _make_mega_http_client(
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
     target_url: str = "",
     **kwargs: Any,
 ) -> httpx.Client:
-    """Create an httpx.Client routed via `proxy_url` (never proxying loopback targets)."""
+    """Create an httpx.Client routed via `proxy_url` or bound to `local_address` (never proxying loopback targets)."""
     fn = getattr(_net_utils, "make_http_client", None)
     if callable(fn) and getattr(_net_utils, "httpx", None) is httpx:
-        return fn(proxy_url=proxy_url, target_url=target_url, **kwargs)
+        return fn(proxy_url=proxy_url, local_address=local_address, target_url=target_url, **kwargs)
     if target_url and _is_loopback_url(target_url):
         kwargs["proxy"] = None
         kwargs["trust_env"] = False
         return configure_client_tcp_nodelay(httpx.Client(**kwargs))
     norm_proxy = _normalize_proxy_url(proxy_url)
+    clean_local = str(local_address or "").strip()
     if norm_proxy:
         kwargs["proxy"] = norm_proxy
+        kwargs["trust_env"] = False
+    elif clean_local and kwargs.get("transport") is None:
+        t_kw: dict[str, Any] = {"local_address": clean_local, "trust_env": False}
+        for tk in ("verify", "cert", "http1", "http2", "limits"):
+            if tk in kwargs and kwargs[tk] is not None:
+                t_kw[tk] = kwargs[tk]
+        kwargs["transport"] = httpx.HTTPTransport(**t_kw)
+        kwargs["proxy"] = None
         kwargs["trust_env"] = False
     return configure_client_tcp_nodelay(httpx.Client(**kwargs))
 
@@ -313,12 +323,14 @@ def _mega_api_call(
     params: dict[str, str] | None = None,
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
 ) -> Any:
-    """Execute a JSON-RPC POST against MEGA's API endpoint using optional `proxy_url`."""
+    """Execute a JSON-RPC POST against MEGA's API endpoint using optional `proxy_url` / `local_address`."""
     req_params = params if params is not None else {"id": "1"}
     try:
         with _make_mega_http_client(
             proxy_url=proxy_url,
+            local_address=local_address,
             target_url=MEGA_API_URL,
             timeout=httpx.Timeout(12.0, connect=6.0),
             headers={"User-Agent": USER_AGENT},
@@ -349,6 +361,7 @@ def fetch_mega_file_download(
     folder_id: str = "",
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
 ) -> dict[str, Any]:
     """Query MEGA API for file metadata and fresh encrypted HTTPS stream URL."""
     aes_key, iv_nonce = split_file_key(raw_key)
@@ -360,7 +373,7 @@ def fetch_mega_file_download(
     else:
         req_obj["p"] = file_id
 
-    data = _mega_api_call([req_obj], params=params, proxy_url=proxy_url)
+    data = _mega_api_call([req_obj], params=params, proxy_url=proxy_url, local_address=local_address)
 
     if isinstance(data, int) and data < 0:
         if data == -17:
@@ -397,6 +410,7 @@ def resolve_mega_url(
     url: str,
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
     raise_on_cooldown: bool = False,
 ) -> list[GrabbedItem]:
     """Resolve a MEGA file or folder URL into GrabbedItems without bypassing anything."""
@@ -450,7 +464,9 @@ def resolve_mega_url(
 
     if parsed["kind"] == "file":
         try:
-            meta = fetch_mega_file_download(parsed["id"], raw_key, proxy_url=proxy_url)
+            meta = fetch_mega_file_download(
+                parsed["id"], raw_key, proxy_url=proxy_url, local_address=local_address
+            )
             fname = meta["filename"]
             return [
                 GrabbedItem(
@@ -485,6 +501,10 @@ def resolve_mega_url(
                 )
             ]
         except Exception as exc:
+            if raise_on_cooldown and (proxy_url or local_address) and isinstance(
+                exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
+            ):
+                raise
             return [
                 GrabbedItem(
                     url=url,
@@ -521,6 +541,7 @@ def resolve_mega_url(
             [{"a": "f", "c": 1, "r": 1}],
             params={"id": "1", "n": folder_id},
             proxy_url=proxy_url,
+            local_address=local_address,
         )
         if isinstance(data, int) and data < 0:
             if data == -17:
@@ -671,6 +692,10 @@ def resolve_mega_url(
             )
         ]
     except Exception as exc:
+        if raise_on_cooldown and (proxy_url or local_address) and isinstance(
+            exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
+        ):
+            raise
         return [
             GrabbedItem(
                 url=url,
@@ -923,6 +948,7 @@ def _stream_mega_parallel(
     on_chunks_update: Callable[[list[dict[str, int]], int, int], None] | None = None,
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
     throttle: Any = None,
     start_offset: int = 0,
 ) -> bool:
@@ -1016,6 +1042,7 @@ def _stream_mega_parallel(
 
         with _make_mega_http_client(
             proxy_url=proxy_url,
+            local_address=local_address,
             target_url=dl_url,
             follow_redirects=True,
             timeout=httpx.Timeout(30.0, connect=10.0),
@@ -1211,6 +1238,7 @@ def stream_mega_file(
     preallocate_fn: Callable[[int, int], None] | None = None,
     on_chunks_update: Callable[[list[dict[str, int]], int, int], None] | None = None,
     proxy_url: str | None = None,
+    local_address: str | None = None,
     throttle: Any = None,
 ) -> tuple[str, int]:
     """Download and decrypt a MEGA file with Range resume, parallel AES-CTR chunks, and HTTP 509 cooldown."""
@@ -1218,6 +1246,7 @@ def stream_mega_file(
     if not parsed:
         raise RuntimeError("Invalid MEGA URL")
     raw_key = mega_b64decode(parsed["key"])
+    initial_part_bytes = part_path.stat().st_size if part_path.exists() else 0
 
     folder_id = ""
     file_id = parsed["id"]
@@ -1242,7 +1271,8 @@ def stream_mega_file(
         filename = expected_filename
         used_preresolved_url = True
     else:
-        meta = fetch_mega_file_download(file_id, raw_key, folder_id=folder_id, proxy_url=proxy_url)
+        fm_kw = {"local_address": local_address} if local_address else {}
+        meta = fetch_mega_file_download(file_id, raw_key, folder_id=folder_id, proxy_url=proxy_url, **fm_kw)
         dl_url = meta["dl_url"]
         total_size = int(meta["size"])
         aes_key = meta["aes_key"]
@@ -1282,6 +1312,7 @@ def stream_mega_file(
                     preallocate_fn=preallocate_fn,
                     on_chunks_update=on_chunks_update,
                     proxy_url=proxy_url,
+                    **({"local_address": local_address} if local_address else {}),
                     throttle=throttle,
                     start_offset=existing_init,
                 )
@@ -1290,10 +1321,11 @@ def stream_mega_file(
                 break
             except MegaQuotaExceeded:
                 if used_preresolved_url and not should_stop():
-                    # Stale pre-resolved gfs ticket from prior route: refresh once over current proxy_url
+                    # Stale pre-resolved gfs ticket from prior route: refresh once over current route
                     used_preresolved_url = False
+                    fm_kw = {"local_address": local_address} if local_address else {}
                     meta = fetch_mega_file_download(
-                        file_id, raw_key, folder_id=folder_id, proxy_url=proxy_url
+                        file_id, raw_key, folder_id=folder_id, proxy_url=proxy_url, **fm_kw
                     )
                     dl_url = meta["dl_url"]
                     if meta["size"] > 0:
@@ -1306,7 +1338,17 @@ def stream_mega_file(
             except MegaPermanentError:
                 raise
             except Exception as exc:
-                if getattr(exc, "no_retry", False) or should_stop():
+                cur_part_bytes = part_path.stat().st_size if part_path.exists() else 0
+                if (
+                    getattr(exc, "no_retry", False)
+                    or should_stop()
+                    or (
+                        (proxy_url or local_address)
+                        and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError))
+                        and cur_part_bytes <= initial_part_bytes
+                        and not used_preresolved_url
+                    )
+                ):
                     san = _sanitize_mega_exc(exc, proxy_url)
                     if san is not exc:
                         raise san from None
@@ -1315,8 +1357,9 @@ def stream_mega_file(
                 used_preresolved_url = False
                 refreshed_ok = False
                 try:
+                    fm_kw = {"local_address": local_address} if local_address else {}
                     meta = fetch_mega_file_download(
-                        file_id, raw_key, folder_id=folder_id, proxy_url=proxy_url
+                        file_id, raw_key, folder_id=folder_id, proxy_url=proxy_url, **fm_kw
                     )
                     dl_url = meta["dl_url"]
                     if meta["size"] > 0:
@@ -1324,8 +1367,14 @@ def stream_mega_file(
                     refreshed_ok = True
                 except (MegaQuotaExceeded, MegaPermanentError):
                     raise
-                except Exception:
-                    pass
+                except Exception as refresh_exc:
+                    if (proxy_url or local_address) and isinstance(
+                        refresh_exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
+                    ):
+                        san_r = _sanitize_mega_exc(refresh_exc, proxy_url)
+                        if san_r is not refresh_exc:
+                            raise san_r from None
+                        raise
                 # When a stale pre-resolved gfs ticket from a prior IP/proxy returned HTTP 403,
                 # retry parallel transfer once with the freshly minted dl_url instead of dropping to 1 socket!
                 if was_preresolved and _par_try == 0 and refreshed_ok and not should_stop():
@@ -1345,6 +1394,7 @@ def stream_mega_file(
     try:
         client_cm = _make_mega_http_client(
             proxy_url=proxy_url,
+            local_address=local_address,
             target_url=dl_url,
             follow_redirects=True,
             timeout=httpx.Timeout(30.0, connect=10.0),
@@ -1383,8 +1433,9 @@ def stream_mega_file(
                         wait_s = parse_mega_time_left(resp.headers)
                         if used_preresolved_url and attempt == 0 and not should_stop():
                             used_preresolved_url = False
+                            fm_kw = {"local_address": local_address} if local_address else {}
                             meta = fetch_mega_file_download(
-                                file_id, raw_key, folder_id=folder_id, proxy_url=proxy_url
+                                file_id, raw_key, folder_id=folder_id, proxy_url=proxy_url, **fm_kw
                             )
                             dl_url = meta["dl_url"]
                             if meta["size"] > 0:
@@ -1473,7 +1524,13 @@ def stream_mega_file(
                 raise
             except (httpx.HTTPError, OSError, RuntimeError) as exc:
                 san_exc = _sanitize_mega_exc(exc, proxy_url)
-                if getattr(san_exc, "no_retry", False):
+                cur_part_bytes = part_path.stat().st_size if part_path.exists() else 0
+                if getattr(san_exc, "no_retry", False) or (
+                    (proxy_url or local_address)
+                    and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError))
+                    and cur_part_bytes <= initial_part_bytes
+                    and not used_preresolved_url
+                ):
                     if san_exc is not exc:
                         raise san_exc from None
                     raise
@@ -1485,8 +1542,9 @@ def stream_mega_file(
                 # Refresh temporary MEGA download URL before retrying (propagate permanent/quota errors!)
                 try:
                     used_preresolved_url = False
+                    fm_kw = {"local_address": local_address} if local_address else {}
                     meta = fetch_mega_file_download(
-                        file_id, raw_key, folder_id=folder_id, proxy_url=proxy_url
+                        file_id, raw_key, folder_id=folder_id, proxy_url=proxy_url, **fm_kw
                     )
                     dl_url = meta["dl_url"]
                     if meta["size"] > 0:

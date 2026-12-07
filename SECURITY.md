@@ -70,7 +70,7 @@ AetherDL is designed so that secrets stay local, traffic goes where you configur
 - `socks5h://` resolves DNS remotely. Chromium capture sessions use `--proxy-server` together with a loopback-only bypass list. WebKitGTK uses isolated ephemeral `WebKit.NetworkSession` instances with `WebKit.NetworkProxySettings`. Authenticated SOCKS5 in Chromium goes through a loopback-only RFC 1928/1929 `LocalSocksHttpRelay` that strips `Proxy-*` headers on plain-HTTP requests.
 - Captured CDN links stay pinned to the exit IP (or rotating `{session}` token) that created them.
 - Loopback BitTorrent RPC clients use `trust_env=False`, so environment proxy variables can never redirect local daemon traffic.
-- All credential-redaction, proxy-isolation, cookie-scoping (`0o600`/`0o700`), and XSS/attribute-escaping invariants across all 12 languages are continuously verified by the **331-test** zero-warning dual-OS regression suite in CI.
+- All credential-redaction, proxy-isolation, cookie-scoping (`0o600`/`0o700`), and XSS/attribute-escaping invariants across all 12 languages are continuously verified by the **347-test** zero-warning dual-OS regression suite in CI.
 
 ### 🧲 Private tracker passkey isolation
 - Private `.torrent` / magnet downloads turn off DHT, PEX and LPD.

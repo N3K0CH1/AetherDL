@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -50,6 +51,7 @@ from .models import AppSettings, DownloadItem, GrabbedItem, _sanitize_route_labe
 from .net_utils import sanitize_filename
 from .platform_utils import open_path
 from .proxy_manager import (
+    DUAL_STACK_DIRECT_IDS,
     NoHealthyProxyError,
     ProxyManager,
     RouteSpec,
@@ -164,8 +166,14 @@ class Bridge:
         self._dl_emit_lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self._proxy_mgr_lock = threading.Lock()
+        self._proxy_discover_lock = threading.Lock()
         self._capture_rot_lock = threading.Lock()
         self._lazy_proxy_mgr: ProxyManager | None = None
+        meta_fn = getattr(self.db, "get_meta_flag", None)
+        self._proxy_mode_explicitly_saved = bool(
+            (callable(meta_fn) and meta_fn("proxy_mode_user_set"))
+            or str(getattr(settings, "proxy_mode", "off") or "off").strip().lower() != "off"
+        )
         self._capture_rot_state: dict[str, tuple[set[str], int]] = {}
         self._capture_cooled_routes: dict[str, set[str]] = {}
         self._grabbed: list[GrabbedItem] = []
@@ -185,6 +193,105 @@ class Bridge:
                 "archive_password_detected", info
             ),
         )
+
+        # Out-of-the-box non-blocking local VPN/SOCKS5 & OS proxy discovery on real app launches
+        if (
+            self.window is not None
+            and not hasattr(self.window, "_mock_name")
+            and isinstance(self.db, Database)
+            and bool(getattr(self.settings, "auto_discover_local_proxies", True))
+            and os.environ.get("AETHER_DISABLE_STARTUP_PROXY_SCAN") != "1"
+        ):
+            threading.Thread(
+                target=self._startup_local_proxy_scan_safe,
+                name="aether-startup-proxy-scan",
+                daemon=True,
+            ).start()
+
+    def _startup_local_proxy_scan_safe(self) -> None:
+        try:
+            if not getattr(self, "_shutting_down", False):
+                self._run_local_proxy_discovery(notify_toast=False)
+        except Exception:
+            pass
+
+    def _run_local_proxy_discovery(self, *, notify_toast: bool = False) -> dict[str, Any]:
+        """Synchronize running local VPN/SOCKS5 listeners & OS proxies and auto-enable quota rotation when untouched."""
+        disc_lock = getattr(self, "_proxy_discover_lock", None)
+        cm = disc_lock if disc_lock is not None else threading.Lock()
+        with cm:
+            if getattr(self, "_shutting_down", False):
+                return {"discovered": [], "added": 0, "removed": 0, "active_auto": 0, "auto_promoted_mode": False}
+            pm = self._proxy_mgr
+            with self._settings_lock:
+                enabled = bool(getattr(self.settings, "auto_discover_local_proxies", True))
+            res = pm.sync_auto_discovered_proxies(enabled=enabled)
+            with self._settings_lock:
+                still_enabled = bool(getattr(self.settings, "auto_discover_local_proxies", True))
+            if enabled and not still_enabled:
+                enabled = False
+                res = pm.sync_auto_discovered_proxies(enabled=False)
+            auto_promoted = False
+            if enabled and int(res.get("active_auto") or 0) > 0:
+                with self._settings_lock:
+                    if (
+                        bool(getattr(self.settings, "auto_discover_local_proxies", True))
+                        and not getattr(self, "_proxy_mode_explicitly_saved", False)
+                        and str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower() == "off"
+                    ):
+                        promoted_obj = AppSettings.from_dict(
+                            {**self.settings.to_dict(), "proxy_mode": "auto_rotate"}
+                        )
+                        self.settings = promoted_obj
+                        if hasattr(self.window, "settings"):
+                            self.window.settings = promoted_obj
+                        self.db.save_settings(promoted_obj)
+                        self.downloader.update_settings(promoted_obj)
+                        settings_dict = promoted_obj.to_dict()
+                        self.emit_event("settings_updated", {**settings_dict, **self._get_disk_usage()})
+                        auto_promoted = True
+
+            changed_pool = bool(res.get("added") or res.get("removed") or auto_promoted)
+            if changed_pool or notify_toast:
+                snap = self._emit_proxies_updated()
+                if changed_pool:
+                    self._reconcile_all_proxy_routes()
+            else:
+                snap = {
+                    "proxies": pm.list_proxies(for_ui=True),
+                    "summary": pm.get_summary(self.settings),
+                }
+
+            if notify_toast:
+                found_list = res.get("discovered") or []
+                if found_list:
+                    labels = ", ".join(str(x.get("label") or f"{x.get('host')}:{x.get('port')}") for x in found_list[:3])
+                    more = f" (+{len(found_list) - 3} more)" if len(found_list) > 3 else ""
+                    self.emit_event(
+                        "toast",
+                        {
+                            "type": "success",
+                            "title": "Local Proxies Detected",
+                            "message": f"Active local routes ready: {labels}{more}",
+                        },
+                    )
+                else:
+                    self.emit_event(
+                        "toast",
+                        {
+                            "type": "info",
+                            "title": "No Local Proxies Detected",
+                            "message": "No running local VPN SOCKS5 listeners (Mullvad, Clash, v2rayN, WARP, Tor) or OS proxies found.",
+                        },
+                    )
+
+            return {
+                **res,
+                "proxies": snap["proxies"],
+                "summary": snap["summary"],
+                "auto_promoted_mode": auto_promoted,
+                "proxy_mode": str(getattr(self.settings, "proxy_mode", "off") or "off"),
+            }
 
     def _emit_downloads_update(self, _snap: dict[str, Any] | None = None) -> None:
         with self._dl_emit_lock:
@@ -321,39 +428,42 @@ class Bridge:
         preferred_route_id: str = "",
         reset_rotation_state: bool = False,
     ) -> tuple[RouteSpec, tuple[str, str, str] | None]:
-        if not bool(getattr(self.settings, "proxy_capture_affinity", True)):
-            return RouteSpec.direct(), None
-        if str(getattr(self.settings, "proxy_mode", "off") or "off") == "off":
-            return RouteSpec.direct(), None
-
-        pref_id = str(preferred_route_id or "").strip()
-        if not pref_id and grabbed_id:
-            with self._grab_lock:
-                mg = next((g for g in self._grabbed if g.id == grabbed_id), None)
-                if mg is not None and mg.route_id:
-                    pref_id = mg.route_id
-        if not pref_id and replace_dl_id:
-            dl_lock = getattr(self.downloader, "_lock", None)
-            dl_items = getattr(self.downloader, "_items", None)
-            if dl_lock is not None and isinstance(dl_items, dict):
-                with dl_lock:
-                    md = dl_items.get(replace_dl_id)
-                    if md is not None and getattr(md, "route_id", ""):
-                        pref_id = str(md.route_id)
-
-        pm = self._proxy_mgr
-        hk = host_key_from_url(url)
-        route = pm.select_route(
-            self.settings,
-            host_key=hk,
-            url=url,
-            is_debrid=self._is_debrid_cdn_url(url),
-            exclude_routes=exclude_routes,
-            preferred_route_id=pref_id,
-        )
+        route = RouteSpec.direct()
         ep: tuple[str, str, str] | None = None
-        if not route.is_direct and route.proxy_url:
-            ep = pm.ensure_chromium_proxy_endpoint(route)
+        if (
+            bool(getattr(self.settings, "proxy_capture_affinity", True))
+            and str(getattr(self.settings, "proxy_mode", "off") or "off") != "off"
+        ):
+            pref_id = str(preferred_route_id or "").strip()
+            if not pref_id and grabbed_id:
+                with self._grab_lock:
+                    mg = next((g for g in self._grabbed if g.id == grabbed_id), None)
+                    if mg is not None and mg.route_id:
+                        pref_id = mg.route_id
+            if not pref_id and replace_dl_id:
+                dl_lock = getattr(self.downloader, "_lock", None)
+                dl_items = getattr(self.downloader, "_items", None)
+                if dl_lock is not None and isinstance(dl_items, dict):
+                    with dl_lock:
+                        md = dl_items.get(replace_dl_id)
+                        if md is not None and getattr(md, "route_id", ""):
+                            pref_id = str(md.route_id)
+
+            pm = self._proxy_mgr
+            hk = host_key_from_url(url)
+            cap_excluded = set(exclude_routes or ()) | set(DUAL_STACK_DIRECT_IDS)
+            route = pm.select_route(
+                self.settings,
+                host_key=hk,
+                url=url,
+                is_debrid=self._is_debrid_cdn_url(url),
+                exclude_routes=cap_excluded,
+                preferred_route_id="" if pref_id in DUAL_STACK_DIRECT_IDS else pref_id,
+            )
+            if route.route_id in DUAL_STACK_DIRECT_IDS:
+                route = RouteSpec.direct()
+            if not route.is_direct and route.proxy_url:
+                ep = pm.ensure_chromium_proxy_endpoint(route)
 
         if grabbed_id:
             stamp_changed = False
@@ -483,20 +593,52 @@ class Bridge:
                     continue
                 if mode in ("auto_rotate", "always_proxy"):
                     try:
-                        rt = pm.select_route(self.settings, host_key=hk, url=gurl, is_debrid=is_deb)
+                        rt = pm.select_route(
+                            self.settings, host_key=hk, url=gurl, is_debrid=is_deb, allow_dns_lookup=False
+                        )
                     except NoHealthyProxyError:
                         rt = RouteSpec.direct()
-                    new_lbl = "" if rt.is_direct else _sanitize_route_label(rt.label)
+                    new_lbl = "" if rt.route_id == "direct" else _sanitize_route_label(rt.label)
+                    desired[gid] = (rid, rt.route_id, new_lbl)
+                elif (
+                    bool(getattr(self.settings, "dual_stack_failover", True))
+                    and hk
+                    and is_ip_scoped_quota_host(hk, gurl)
+                    and self.downloader.quotas.get_active_cooldown(hk, "direct") > time.time()
+                ):
+                    try:
+                        rt = pm.select_route(
+                            self.settings, host_key=hk, url=gurl, is_debrid=is_deb, allow_dns_lookup=False
+                        )
+                    except NoHealthyProxyError:
+                        rt = RouteSpec.direct()
+                    new_lbl = "" if rt.route_id == "direct" else _sanitize_route_label(rt.label)
                     desired[gid] = (rid, rt.route_id, new_lbl)
                 else:
                     desired[gid] = (rid, "direct", "")
             else:
                 if mode in ("auto_rotate", "always_proxy"):
                     try:
-                        rt = pm.select_route(self.settings, host_key=hk, url=gurl, is_debrid=is_deb)
+                        rt = pm.select_route(
+                            self.settings, host_key=hk, url=gurl, is_debrid=is_deb, allow_dns_lookup=False
+                        )
                     except NoHealthyProxyError:
                         rt = RouteSpec.direct()
-                    new_lbl = "" if rt.is_direct else _sanitize_route_label(rt.label)
+                    new_lbl = "" if rt.route_id == "direct" else _sanitize_route_label(rt.label)
+                    desired[gid] = (rid, rt.route_id, new_lbl)
+                elif (
+                    bool(getattr(self.settings, "dual_stack_failover", True))
+                    and hk
+                    and is_ip_scoped_quota_host(hk, gurl)
+                    and self.downloader.quotas.get_active_cooldown(hk, "direct") > time.time()
+                ):
+                    try:
+                        rt = pm.select_route(
+                            self.settings, host_key=hk, url=gurl, is_debrid=is_deb, allow_dns_lookup=False
+                        )
+                    except NoHealthyProxyError:
+                        rt = RouteSpec.direct()
+                    new_lbl = "" if rt.route_id == "direct" else _sanitize_route_label(rt.label)
                     desired[gid] = (rid, rt.route_id, new_lbl)
                 else:
                     desired[gid] = (rid, "direct", "")
@@ -939,8 +1081,6 @@ class Bridge:
         installed_pkgs = get_installed_versions()
         disk_usage = self._get_disk_usage()
         pm = self._proxy_mgr
-        proxies_ui = pm.list_proxies(for_ui=True)
-        proxy_summary = pm.get_summary(self.settings)
         vlock = getattr(self.window, "_view_lock", None)
 
         def _assemble_and_reply() -> dict[str, Any]:
@@ -954,6 +1094,11 @@ class Bridge:
             if isinstance(raw_toasts, list) and raw_toasts:
                 pending_toasts = list(raw_toasts)
                 raw_toasts.clear()
+            with self._settings_lock:
+                cur_settings = self.settings
+                cur_settings_dict = cur_settings.to_dict()
+            proxies_ui = pm.list_proxies(for_ui=True)
+            proxy_summary = pm.get_summary(cur_settings)
             with self._grab_lock:
                 grabbed = [g.to_dict(for_ui=True) for g in self._grabbed]
                 analyzing = self._analyzing_count
@@ -969,7 +1114,7 @@ class Bridge:
                             "copyright": COPYRIGHT,
                             "platform": "windows" if sys.platform == "win32" else "linux",
                         },
-                        "settings": self.settings.to_dict(),
+                        "settings": cur_settings_dict,
                         "proxies": proxies_ui,
                         "proxy_summary": proxy_summary,
                         "grabbed": grabbed,
@@ -1451,6 +1596,7 @@ class Bridge:
                 prev_cap_pref = str(self.settings.capture_browser or "auto")
                 prev_debrid_prov = str(self.settings.debrid_provider or "none")
                 prev_debrid_key = str(self.settings.debrid_api_key or "")
+                prev_auto_discover = bool(getattr(self.settings, "auto_discover_local_proxies", True))
                 prev_proxy_sig = (
                     self.settings.proxy_mode,
                     self.settings.proxy_bypass_debrid,
@@ -1459,14 +1605,24 @@ class Bridge:
                     self.settings.reconnect_enabled,
                     self.settings.reconnect_command,
                     self.settings.reconnect_wait_for_active,
+                    bool(getattr(self.settings, "dual_stack_failover", True)),
+                    prev_auto_discover,
                 )
                 merged = self.settings.to_dict()
                 merged.update(payload)
                 new_settings = AppSettings.from_dict(merged)
+                if "proxy_mode" in payload:
+                    self._proxy_mode_explicitly_saved = True
+                    set_meta_fn = getattr(self.db, "set_meta_flag", None)
+                    if callable(set_meta_fn):
+                        set_meta_fn("proxy_mode_user_set", True)
                 theme_changed = new_settings.theme != self.settings.theme
                 debrid_changed = (
                     str(new_settings.debrid_provider or "none") != prev_debrid_prov
                     or str(new_settings.debrid_api_key or "") != prev_debrid_key
+                )
+                auto_discover_changed = (
+                    bool(getattr(new_settings, "auto_discover_local_proxies", True)) != prev_auto_discover
                 )
                 proxy_settings_changed = (
                     new_settings.proxy_mode,
@@ -1476,6 +1632,8 @@ class Bridge:
                     new_settings.reconnect_enabled,
                     new_settings.reconnect_command,
                     new_settings.reconnect_wait_for_active,
+                    bool(getattr(new_settings, "dual_stack_failover", True)),
+                    bool(getattr(new_settings, "auto_discover_local_proxies", True)),
                 ) != prev_proxy_sig or any(
                     k in payload
                     for k in (
@@ -1483,6 +1641,8 @@ class Bridge:
                         "proxy_bypass_debrid",
                         "proxy_capture_affinity",
                         "proxy_hosts_filter",
+                        "dual_stack_failover",
+                        "auto_discover_local_proxies",
                     )
                 )
                 self.settings = new_settings
@@ -1504,7 +1664,18 @@ class Bridge:
                 "settings": settings_dict,
                 **self._get_disk_usage(),
             }
-            if proxy_settings_changed:
+            if auto_discover_changed:
+                disc_res = self._run_local_proxy_discovery(notify_toast=False)
+                result_payload["settings"] = self.settings.to_dict()
+                result_payload["proxies"] = disc_res["proxies"]
+                result_payload["proxy_summary"] = disc_res["summary"]
+                if proxy_settings_changed and not (
+                    disc_res.get("added") or disc_res.get("removed") or disc_res.get("auto_promoted_mode")
+                ):
+                    px_snap = self._emit_proxies_updated()
+                    result_payload["proxy_summary"] = px_snap["summary"]
+                    self._reconcile_all_proxy_routes()
+            elif proxy_settings_changed:
                 px_snap = self._emit_proxies_updated()
                 result_payload["proxy_summary"] = px_snap["summary"]
                 self._reconcile_all_proxy_routes()
@@ -1628,6 +1799,9 @@ class Bridge:
                 "proxies": [],
                 "summary": snap["summary"],
             }
+
+        if action in ("proxies_discover_local", "proxy_discover_local"):
+            return self._run_local_proxy_discovery(notify_toast=bool(payload.get("notify", True)))
 
         if action == "proxy_test":
             pm = self._proxy_mgr
@@ -1875,7 +2049,17 @@ class Bridge:
             no_healthy_proxy_exc: NoHealthyProxyError | None = None
             bypass_debrid = bool(getattr(self.settings, "proxy_bypass_debrid", True))
             try:
-                if str(getattr(self.settings, "proxy_mode", "off") or "off") != "off":
+                is_non_proxy_scheme = target_url.lower().startswith(("magnet:", "ftp://", "ftps://", "data:"))
+                target_hk = "" if is_non_proxy_scheme else host_key_from_url(target_url)
+                cur_pmode = str(getattr(self.settings, "proxy_mode", "off") or "off")
+                use_ds_off = (
+                    not is_non_proxy_scheme
+                    and cur_pmode == "off"
+                    and bool(getattr(self.settings, "dual_stack_failover", True))
+                    and bool(target_hk)
+                    and self.downloader.quotas.get_active_cooldown(target_hk, "direct") > time.time()
+                )
+                if (not is_non_proxy_scheme) and (cur_pmode != "off" or use_ds_off):
                     is_debrid_cand = bool(
                         debrid_provider != "none"
                         and debrid_api_key.strip()
@@ -1884,7 +2068,7 @@ class Bridge:
                     try:
                         selected_route = self._proxy_mgr.select_route(
                             self.settings,
-                            host_key=host_key_from_url(target_url),
+                            host_key=target_hk,
                             url=target_url,
                             is_debrid=is_debrid_cand,
                         )
@@ -1919,20 +2103,26 @@ class Bridge:
                     "debrid_provider": debrid_provider,
                     "debrid_api_key": debrid_api_key,
                 }
+                route_extra_kw: dict[str, Any] = {}
                 if selected_route.proxy_url:
+                    route_extra_kw["proxy_url"] = selected_route.proxy_url
+                if getattr(selected_route, "local_address", ""):
+                    route_extra_kw["local_address"] = selected_route.local_address
+                if route_extra_kw:
                     try:
                         found = analyze_url(
                             target_url,
                             **analyze_kwargs,
-                            proxy_url=selected_route.proxy_url,
+                            **route_extra_kw,
                             proxy_bypass_debrid=bypass_debrid,
                         )
                     except TypeError:
                         try:
+                            px_only = {"proxy_url": selected_route.proxy_url} if selected_route.proxy_url else {}
                             found = analyze_url(
                                 target_url,
                                 **analyze_kwargs,
-                                proxy_url=selected_route.proxy_url,
+                                **px_only,
                             )
                         except TypeError:
                             found = analyze_url(target_url, **analyze_kwargs)
@@ -1983,7 +2173,7 @@ class Bridge:
                     else:
                         item.route_id = selected_route.route_id
                         item.route_label = (
-                            "" if selected_route.is_direct else _sanitize_route_label(selected_route.label)
+                            "" if selected_route.route_id == "direct" else _sanitize_route_label(selected_route.label)
                         )
                     if item.error:
                         item.error = self._redact_bridge_error(item.error, extra_route=selected_route)
@@ -2429,6 +2619,7 @@ class Bridge:
 
         pm = self._proxy_mgr
         next_route: RouteSpec | None = None
+        cap_tried_routes = set(tried_routes) | set(DUAL_STACK_DIRECT_IDS)
         can_rotate = (
             rot_count < 3
             and bool(orig_url)
@@ -2437,7 +2628,7 @@ class Bridge:
             and pm.has_alternate_route(
                 self.settings,
                 eff_hk,
-                tried_routes,
+                cap_tried_routes,
                 url=orig_url,
                 is_debrid=self._is_debrid_cdn_url(orig_url),
             )
@@ -2449,10 +2640,10 @@ class Bridge:
                     host_key=eff_hk,
                     url=orig_url,
                     is_debrid=self._is_debrid_cdn_url(orig_url),
-                    exclude_routes=tried_routes,
-                    allow_direct_fallback=("direct" not in tried_routes),
+                    exclude_routes=cap_tried_routes,
+                    allow_direct_fallback=("direct" not in cap_tried_routes),
                 )
-                if cand.route_id not in tried_routes:
+                if cand.route_id not in cap_tried_routes and (not cand.is_direct or "direct" not in cap_tried_routes):
                     next_route = cand
             except NoHealthyProxyError:
                 next_route = None
@@ -2492,6 +2683,9 @@ class Bridge:
             )
 
             def _reopen_rotated(nr: RouteSpec = next_route, nep: tuple[str, str, str] | None = next_ep) -> bool:
+                from .web_capture import should_use_hidden_first
+
+                rot_hidden = (not skip_preintercept) and should_use_hidden_first(orig_url)
                 if hasattr(self.window, "open_capture_window"):
                     try:
                         self.window.open_capture_window(
@@ -2499,7 +2693,7 @@ class Bridge:
                             save_dir=save_dir,
                             grabbed_id=grabbed_id,
                             replace_download_id=replace_dl_id,
-                            hidden_first=False,
+                            hidden_first=rot_hidden,
                             unwrap_mode=False,
                             skip_preintercept=skip_preintercept,
                             route_spec=nr,
@@ -2515,7 +2709,7 @@ class Bridge:
                         save_dir=save_dir,
                         grabbed_id=grabbed_id,
                         replace_download_id=replace_dl_id,
-                        hidden_first=False,
+                        hidden_first=rot_hidden,
                         unwrap_mode=False,
                         skip_preintercept=skip_preintercept,
                         route_spec=nr,

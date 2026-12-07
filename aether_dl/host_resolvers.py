@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import copy
 import html as html_lib
 import http.cookiejar
@@ -146,39 +147,70 @@ def _redact_proxy_error(text: str, proxy_url: str | None = None) -> str:
     return redacted
 
 
+_RESOLVER_LOCAL_ADDRESS: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "aether_resolver_local_address", default=None
+)
+
+
 def _make_resolver_client(
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
     target_url: str = "",
     **kwargs: Any,
 ) -> httpx.Client:
-    """Create an httpx.Client using `proxy_url` (delegating to net_utils.make_http_client when present)."""
+    """Create an httpx.Client using `proxy_url` or `local_address` (delegating to net_utils.make_http_client when present)."""
+    eff_local = local_address if local_address is not None else _RESOLVER_LOCAL_ADDRESS.get()
     fn = getattr(_net_utils, "make_http_client", None)
     if callable(fn) and getattr(_net_utils, "httpx", None) is httpx:
+        if eff_local:
+            return fn(proxy_url=proxy_url, local_address=eff_local, target_url=target_url, **kwargs)
         return fn(proxy_url=proxy_url, target_url=target_url, **kwargs)
     if target_url and _is_loopback_url(target_url):
         kwargs["proxy"] = None
         kwargs["trust_env"] = False
         return httpx.Client(**kwargs)
     norm_proxy = _normalize_proxy_url(proxy_url)
+    clean_local = str(eff_local or "").strip()
     if norm_proxy:
         kwargs["proxy"] = norm_proxy
+        kwargs["trust_env"] = False
+    elif clean_local and kwargs.get("transport") is None:
+        t_kw: dict[str, Any] = {"local_address": clean_local, "trust_env": False}
+        for tk in ("verify", "cert", "http1", "http2", "limits"):
+            if tk in kwargs and kwargs[tk] is not None:
+                t_kw[tk] = kwargs[tk]
+        kwargs["transport"] = httpx.HTTPTransport(**t_kw)
+        kwargs["proxy"] = None
         kwargs["trust_env"] = False
     return httpx.Client(**kwargs)
 
 
-def _call_probe_http(url: str, *, proxy_url: str | None = None, **kwargs: Any) -> dict[str, Any]:
-    """Invoke module-level `probe_http` forwarding `proxy_url` safely across mocks and net_utils versions."""
+def _call_probe_http(
+    url: str,
+    *,
+    proxy_url: str | None = None,
+    local_address: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Invoke module-level `probe_http` forwarding `proxy_url` / `local_address` safely across mocks and net_utils versions."""
     norm_proxy = _normalize_proxy_url(proxy_url)
-    if norm_proxy:
+    eff_local = str((local_address if local_address is not None else _RESOLVER_LOCAL_ADDRESS.get()) or "").strip() or None
+    if norm_proxy or eff_local:
+        extra_kw: dict[str, Any] = {}
+        if norm_proxy:
+            extra_kw["proxy_url"] = norm_proxy
+        if eff_local:
+            extra_kw["local_address"] = eff_local
         try:
-            return probe_http(url, proxy_url=norm_proxy, **kwargs)  # type: ignore[call-arg]
+            return probe_http(url, **extra_kw, **kwargs)  # type: ignore[call-arg]
         except TypeError as exc:
-            if "proxy_url" not in str(exc):
+            if "proxy_url" not in str(exc) and "local_address" not in str(exc):
                 raise
             if kwargs.get("client") is None:
                 with _make_resolver_client(
                     proxy_url=norm_proxy,
+                    local_address=eff_local,
                     target_url=url,
                     follow_redirects=True,
                     timeout=httpx.Timeout(12.0, connect=8.0),
@@ -856,7 +888,11 @@ def _resolve_mediafire(
 
                     if len(eager_entries) > 1:
                         with ThreadPoolExecutor(max_workers=min(4, len(eager_entries))) as pool:
-                            items.extend(pool.map(_resolve_folder_entry, eager_entries))
+                            futs = [
+                                pool.submit(contextvars.copy_context().run, _resolve_folder_entry, ent)
+                                for ent in eager_entries
+                            ]
+                            items.extend(f.result() for f in futs)
                     elif eager_entries:
                         items.append(_resolve_folder_entry(eager_entries[0]))
 
@@ -2270,7 +2306,9 @@ def _resolve_bunkr_cyberdrop(
 
                 batch = item_pages[:20]
                 with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
-                    for it in pool.map(_resolve_page, batch):
+                    futs_b = [pool.submit(contextvars.copy_context().run, _resolve_page, pg) for pg in batch]
+                    for f_b in futs_b:
+                        it = f_b.result()
                         if it is not None:
                             resolved_items.append(it)
                 if resolved_items:
@@ -2927,10 +2965,38 @@ def resolve_file_host(
     debrid_api_key: str = "",
     cookies: Any = None,
     proxy_url: str | None = None,
+    local_address: str | None = None,
     proxy_bypass_debrid: bool = True,
     raise_on_cooldown: bool = False,
 ) -> list[GrabbedItem] | None:
     """Resolve a known file-hosting URL into direct GrabbedItem(s), or None if not matched."""
+    token = _RESOLVER_LOCAL_ADDRESS.set(str(local_address).strip() if local_address else None)
+    try:
+        return _resolve_file_host_inner(
+            url,
+            debrid_provider=debrid_provider,
+            debrid_api_key=debrid_api_key,
+            cookies=cookies,
+            proxy_url=proxy_url,
+            local_address=local_address,
+            proxy_bypass_debrid=proxy_bypass_debrid,
+            raise_on_cooldown=raise_on_cooldown,
+        )
+    finally:
+        _RESOLVER_LOCAL_ADDRESS.reset(token)
+
+
+def _resolve_file_host_inner(
+    url: str,
+    *,
+    debrid_provider: str = "none",
+    debrid_api_key: str = "",
+    cookies: Any = None,
+    proxy_url: str | None = None,
+    local_address: str | None = None,
+    proxy_bypass_debrid: bool = True,
+    raise_on_cooldown: bool = False,
+) -> list[GrabbedItem] | None:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     has_debrid = bool(debrid_provider and debrid_provider != "none" and debrid_api_key.strip())
@@ -2941,9 +3007,17 @@ def resolve_file_host(
             mega_kw: dict[str, Any] = {}
             if proxy_url:
                 mega_kw["proxy_url"] = proxy_url
+            if local_address:
+                mega_kw["local_address"] = local_address
             if raise_on_cooldown:
                 mega_kw["raise_on_cooldown"] = True
-            return resolve_mega_url(url, **mega_kw)
+            try:
+                return resolve_mega_url(url, **mega_kw)
+            except TypeError as texc:
+                if "local_address" not in str(texc):
+                    raise
+                mega_kw.pop("local_address", None)
+                return resolve_mega_url(url, **mega_kw)
         except MegaQuotaExceeded as exc:
             if has_debrid:
                 deb_mega = _call_unrestrict_debrid(

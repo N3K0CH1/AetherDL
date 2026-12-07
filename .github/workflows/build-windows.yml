@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       upload_to_release:
-        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v1.7.1)"
+        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v1.7.2)"
         required: false
         default: ""
         type: string
@@ -143,6 +143,10 @@ jobs:
               assert any(n.endswith("aether_dl/ui/i18n.js") for n in names), "ui/i18n.js missing in portable zip"
               assert any(n.endswith("/LICENSE") or n == "LICENSE" for n in names), "LICENSE missing in portable zip"
               assert any(n.endswith("/NOTICE") or n == "NOTICE" for n in names), "NOTICE missing in portable zip"
+              assert any("zstandard" in n and n.endswith(".pyd") for n in names), "zstandard .pyd missing in portable zip"
+              assert any("Cryptodome" in n and n.endswith((".pyd", ".dll")) for n in names), "Cryptodome native binary missing in portable zip"
+              assert any("bcj" in n and n.endswith(".pyd") for n in names), "bcj .pyd missing in portable zip"
+              assert any("py7zr" in n for n in names), "py7zr package/metadata missing in portable zip"
 
           sha_lines = [ln.strip() for ln in pathlib.Path("dist/SHA256SUMS-windows.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
           assert len(sha_lines) >= 2, f"Expected >=2 entries in SHA256SUMS-windows.txt, got {sha_lines}"

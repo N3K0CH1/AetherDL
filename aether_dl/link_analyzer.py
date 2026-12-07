@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import ftplib
 import html as html_lib
 import itertools
@@ -150,37 +151,68 @@ def _call_analyze_torrent_source(
     return analyze_torrent_source(url_or_path, **kw)
 
 
+_ANALYZER_LOCAL_ADDRESS: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "aether_analyzer_local_address", default=None
+)
+
+
 def _make_analyzer_client(
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
     target_url: str = "",
     **kwargs: Any,
 ) -> httpx.Client:
+    eff_local = local_address if local_address is not None else _ANALYZER_LOCAL_ADDRESS.get()
     fn = getattr(_net_utils, "make_http_client", None)
     if callable(fn) and getattr(_net_utils, "httpx", None) is httpx:
+        if eff_local:
+            return fn(proxy_url=proxy_url, local_address=eff_local, target_url=target_url, **kwargs)
         return fn(proxy_url=proxy_url, target_url=target_url, **kwargs)
     if target_url and _is_loopback_url(target_url):
         kwargs["proxy"] = None
         kwargs["trust_env"] = False
         return httpx.Client(**kwargs)
     norm_proxy = _normalize_proxy_url(proxy_url)
+    clean_local = str(eff_local or "").strip()
     if norm_proxy:
         kwargs["proxy"] = norm_proxy
+        kwargs["trust_env"] = False
+    elif clean_local and kwargs.get("transport") is None:
+        t_kw: dict[str, Any] = {"local_address": clean_local, "trust_env": False}
+        for tk in ("verify", "cert", "http1", "http2", "limits"):
+            if tk in kwargs and kwargs[tk] is not None:
+                t_kw[tk] = kwargs[tk]
+        kwargs["transport"] = httpx.HTTPTransport(**t_kw)
+        kwargs["proxy"] = None
         kwargs["trust_env"] = False
     return httpx.Client(**kwargs)
 
 
-def _call_probe_http(url: str, *, proxy_url: str | None = None, **kwargs: Any) -> dict[str, Any]:
+def _call_probe_http(
+    url: str,
+    *,
+    proxy_url: str | None = None,
+    local_address: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
     norm_proxy = _normalize_proxy_url(proxy_url)
-    if norm_proxy:
+    eff_local = str((local_address if local_address is not None else _ANALYZER_LOCAL_ADDRESS.get()) or "").strip() or None
+    if norm_proxy or eff_local:
+        extra_kw: dict[str, Any] = {}
+        if norm_proxy:
+            extra_kw["proxy_url"] = norm_proxy
+        if eff_local:
+            extra_kw["local_address"] = eff_local
         try:
-            return probe_http(url, proxy_url=norm_proxy, **kwargs)  # type: ignore[call-arg]
+            return probe_http(url, **extra_kw, **kwargs)  # type: ignore[call-arg]
         except TypeError as exc:
-            if "proxy_url" not in str(exc):
+            if "proxy_url" not in str(exc) and "local_address" not in str(exc):
                 raise
             if kwargs.get("client") is None:
                 with _make_analyzer_client(
                     proxy_url=norm_proxy,
+                    local_address=eff_local,
                     target_url=url,
                     follow_redirects=True,
                     timeout=httpx.Timeout(12.0, connect=8.0),
@@ -1367,6 +1399,7 @@ def _ydl_extract(
     cookie_opts: dict[str, str],
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     logger = _SilentYdlLogger()
     ydl_opts: dict[str, Any] = {
@@ -1384,8 +1417,11 @@ def _ydl_extract(
     if ff_bin:
         ydl_opts["ffmpeg_location"] = ff_bin
     norm_proxy = _normalize_proxy_url(proxy_url)
+    eff_local = str((local_address if local_address is not None else _ANALYZER_LOCAL_ADDRESS.get()) or "").strip()
     if norm_proxy and not _is_loopback_url(url):
         ydl_opts["proxy"] = norm_proxy
+    elif eff_local and not _is_loopback_url(url):
+        ydl_opts["source_address"] = eff_local
     if cookie_opts:
         ydl_opts.update(cookie_opts)
     try:
@@ -1747,20 +1783,26 @@ def analyze_url(
     debrid_api_key: str = "",
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
     proxy_bypass_debrid: bool = True,
 ) -> list[GrabbedItem]:
     """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, Magnet/.torrent, File Hosts, Media, Webpage) into GrabbedItems."""
-    results = _analyze_url_impl(
-        url,
-        deep_page_scan=deep_page_scan,
-        default_quality=default_quality,
-        cookies_browser=cookies_browser,
-        cookies_file=cookies_file,
-        debrid_provider=debrid_provider,
-        debrid_api_key=debrid_api_key,
-        proxy_url=proxy_url,
-        proxy_bypass_debrid=proxy_bypass_debrid,
-    )
+    token = _ANALYZER_LOCAL_ADDRESS.set(str(local_address).strip() if local_address else None)
+    try:
+        results = _analyze_url_impl(
+            url,
+            deep_page_scan=deep_page_scan,
+            default_quality=default_quality,
+            cookies_browser=cookies_browser,
+            cookies_file=cookies_file,
+            debrid_provider=debrid_provider,
+            debrid_api_key=debrid_api_key,
+            proxy_url=proxy_url,
+            local_address=local_address,
+            proxy_bypass_debrid=proxy_bypass_debrid,
+        )
+    finally:
+        _ANALYZER_LOCAL_ADDRESS.reset(token)
     for it in results:
         if not it.speed_tier:
             is_deb = it.status != "error" and (
@@ -1820,9 +1862,11 @@ def _analyze_url_impl(
     debrid_api_key: str = "",
     *,
     proxy_url: str | None = None,
+    local_address: str | None = None,
     proxy_bypass_debrid: bool = True,
 ) -> list[GrabbedItem]:
     p_kw = {"proxy_url": proxy_url} if proxy_url else {}
+    la_kw = {"local_address": local_address} if local_address else {}
     deb_proxy = proxy_url if not proxy_bypass_debrid else None
     low = url.lower()
     if low.startswith("data:"):
@@ -1907,7 +1951,12 @@ def _analyze_url_impl(
 
     host_orig = (parsed_orig.hostname or "").lower()
     if host_orig in ("mega.nz", "mega.co.nz") or host_orig.endswith((".mega.nz", ".mega.co.nz")):
-        return resolve_mega_url(url, **p_kw)
+        try:
+            return resolve_mega_url(url, **p_kw, **la_kw)
+        except TypeError as exc:
+            if "local_address" not in str(exc):
+                raise
+            return resolve_mega_url(url, **p_kw)
 
     # Fast-path direct known video/audio hosts before eagerly parsing HTTP cookie jars (yt-dlp uses ydl_cookie_opts),
     # except outbound redirectors such as l.facebook.com / l.instagram.com / out.reddit.com which must unwrap first.
@@ -1948,7 +1997,7 @@ def _analyze_url_impl(
 
     # 1. Dedicated file host resolvers (MEGA, MediaFire, Google Drive, GoFile, Pixeldrain, Yandex, pCloud, Debrid, etc.)
     try:
-        rfh_kw = {**p_kw, **({"proxy_bypass_debrid": False} if not proxy_bypass_debrid else {})}
+        rfh_kw = {**p_kw, **la_kw, **({"proxy_bypass_debrid": False} if not proxy_bypass_debrid else {})}
         try:
             host_items = resolve_file_host(
                 url,
@@ -1958,7 +2007,7 @@ def _analyze_url_impl(
                 **rfh_kw,
             )
         except TypeError as exc:
-            if "proxy_bypass_debrid" not in str(exc):
+            if "proxy_bypass_debrid" not in str(exc) and "local_address" not in str(exc):
                 raise
             host_items = resolve_file_host(
                 url,

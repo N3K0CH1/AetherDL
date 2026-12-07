@@ -612,6 +612,56 @@ class Database:
                     self._conn.execute("DELETE FROM downloads WHERE status = 'completed';")
             return ids
 
+    def has_setting(self, key: str) -> bool:
+        """Return True if `key` has been explicitly persisted in the `settings` table."""
+        clean_k = str(key or "").strip()
+        if not clean_k:
+            return False
+        with self._lock:
+            if self._closed:
+                return False
+            row = self._conn.execute(
+                "SELECT 1 FROM settings WHERE key = ? LIMIT 1;",
+                (clean_k,),
+            ).fetchone()
+        return row is not None
+
+    def get_meta_flag(self, key: str) -> bool:
+        """Read an internal boolean metadata flag (not overwritten by `save_settings`)."""
+        clean_k = f"_meta_{str(key or '').strip()}"
+        if clean_k == "_meta_":
+            return False
+        with self._lock:
+            if self._closed:
+                return False
+            row = self._conn.execute(
+                "SELECT value FROM settings WHERE key = ? LIMIT 1;",
+                (clean_k,),
+            ).fetchone()
+        if row is None:
+            return False
+        try:
+            return bool(json.loads(row["value"]))
+        except Exception:
+            return str(row["value"]).strip().lower() in ("1", "true", "yes")
+
+    def set_meta_flag(self, key: str, value: bool) -> None:
+        """Persist an internal boolean metadata flag in `settings`."""
+        clean_k = f"_meta_{str(key or '').strip()}"
+        if clean_k == "_meta_":
+            return
+        with self._lock:
+            if self._closed:
+                return
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                    """,
+                    (clean_k, json.dumps(bool(value))),
+                )
+
     def load_settings(self) -> AppSettings:
         with self._lock:
             if self._closed:
@@ -788,7 +838,9 @@ class Database:
                 return
             with self._conn:
                 if route_id is None:
-                    self._conn.execute("DELETE FROM host_cooldowns WHERE route_id != 'direct';")
+                    self._conn.execute(
+                        "DELETE FROM host_cooldowns WHERE route_id NOT IN ('direct', 'direct_ipv4', 'direct_ipv6');"
+                    )
                 else:
                     rk = str(route_id or "").strip()
                     if not rk or rk == "direct":

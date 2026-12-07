@@ -25,7 +25,7 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from .net_utils import make_http_client, normalize_proxy_url
-from .platform_utils import find_binary
+from .platform_utils import _host_path, find_binary
 from .proxy_manager import _acquire_socks_http_relay, redact_proxy_secrets
 
 
@@ -72,10 +72,18 @@ MANAGED_PACKAGES: list[dict[str, str]] = [
         "name": "httpcore",
         "role": "Low-Level HTTP/1.1 & Connection Transport",
     },
+    {
+        "name": "zstandard",
+        "role": "High-Speed Zstandard (.tar.zst / .tzst) Archive Decompression",
+    },
+    {
+        "name": "py7zr",
+        "role": "Pure-Python 7z / 7zAES Archive Extraction Fallback",
+    },
 ]
 
 MANAGED_PACKAGE_NAMES = {pkg["name"] for pkg in MANAGED_PACKAGES}
-BINARY_ONLY_OPTIONAL_PACKAGES = frozenset({"deno"})
+BINARY_ONLY_OPTIONAL_PACKAGES = frozenset({"deno", "py7zr"})
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 
@@ -193,9 +201,9 @@ def _detect_system_deno_version() -> str | None:
         win_cands: list[Path] = []
         meipass = str(getattr(sys, "_MEIPASS", "") or "").strip()
         if meipass:
-            win_cands.append(Path(meipass) / "bin" / "deno.exe")
-            win_cands.append(Path(meipass) / "deno.exe")
-        exe_parent = Path(sys.executable).parent
+            win_cands.append(_host_path(meipass) / "bin" / "deno.exe")
+            win_cands.append(_host_path(meipass) / "deno.exe")
+        exe_parent = _host_path(sys.executable).parent
         win_cands.extend(
             [
                 exe_parent / "deno.exe",
@@ -203,9 +211,9 @@ def _detect_system_deno_version() -> str | None:
                 exe_parent / "bin" / "deno.exe",
             ]
         )
-        user_profile = (os.environ.get("USERPROFILE") or str(Path.home())).strip()
+        user_profile = (os.environ.get("USERPROFILE") or os.path.expanduser("~")).strip()
         if user_profile:
-            win_cands.append(Path(user_profile) / ".deno" / "bin" / "deno.exe")
+            win_cands.append(_host_path(user_profile) / ".deno" / "bin" / "deno.exe")
         for cand in win_cands:
             if cand.is_file():
                 deno_bin = str(cand)

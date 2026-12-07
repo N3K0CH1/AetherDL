@@ -16,8 +16,15 @@ import sys
 import threading
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PosixPath
 from typing import Any
+
+
+def _host_path(raw: str | Path) -> Path:
+    """Instantiate a concrete Path safely even when `os.name == 'nt'` is simulated on POSIX."""
+    if os.name == "nt" and "nt" not in sys.builtin_module_names:
+        return PosixPath(raw)
+    return Path(raw)
 
 IS_WINDOWS: bool = sys.platform == "win32"
 _INIT_IS_WINDOWS: bool = IS_WINDOWS
@@ -30,6 +37,8 @@ FOLDERID_DOWNLOADS = "{374DE290-123F-4565-9164-39C4925E467B}"
 
 _JS_RUNTIMES_LOCK = threading.Lock()
 _JS_RUNTIMES_CACHE: tuple[float, tuple[bool, str, str], dict[str, dict[str, str]]] | None = None
+_BSDTAR_LOCK = threading.Lock()
+_BSDTAR_PROBE_CACHE: dict[str, bool] = {}
 
 
 def _bind_win32(fn: Any, argtypes: list[Any], restype: Any) -> Any:
@@ -151,20 +160,20 @@ def data_home() -> Path:
     if _on_windows():
         raw_local = (os.environ.get("LOCALAPPDATA") or "").strip()
         if raw_local:
-            p = Path(os.path.expandvars(raw_local)).expanduser()
+            p = _host_path(os.path.expandvars(raw_local)).expanduser()
             if p.is_absolute() or (len(str(p)) >= 2 and str(p)[1] == ":") or str(p).startswith("\\\\"):
                 return p
         userprofile = (os.environ.get("USERPROFILE") or "").strip()
         if userprofile:
-            return Path(userprofile) / "AppData" / "Local"
-        return Path.home() / "AppData" / "Local"
+            return _host_path(userprofile) / "AppData" / "Local"
+        return _host_path(os.path.expanduser("~")) / "AppData" / "Local"
 
     raw = (os.environ.get("XDG_DATA_HOME") or "").strip()
     if raw:
-        p = Path(os.path.expandvars(raw)).expanduser()
+        p = _host_path(os.path.expandvars(raw)).expanduser()
         if p.is_absolute():
             return p
-    return Path.home() / ".local" / "share"
+    return _host_path(os.path.expanduser("~")) / ".local" / "share"
 
 
 def xdg_download_dir() -> Path:
@@ -298,29 +307,125 @@ def search_prefixes() -> list[str]:
     return prefixes
 
 
+_WIN_REG_CACHE_LOCK = threading.Lock()
+_WIN_REG_TOOLS_CACHE: tuple[float, tuple[Any, ...], list[Path]] | None = None
+
+
+def _windows_registry_tool_dirs() -> list[Path]:
+    """Discover 7-Zip and WinRAR install directories registered in the Windows Registry."""
+    global _WIN_REG_TOOLS_CACHE
+    if not _on_windows():
+        return []
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return []
+
+    cache_key = (
+        id(winreg),
+        os.environ.get("SystemRoot", ""),
+        os.environ.get("ProgramFiles", ""),
+        os.environ.get("ProgramFiles(x86)", ""),
+    )
+    now_mono = time.monotonic()
+    with _WIN_REG_CACHE_LOCK:
+        if (
+            _WIN_REG_TOOLS_CACHE is not None
+            and _WIN_REG_TOOLS_CACHE[1] == cache_key
+            and (now_mono - _WIN_REG_TOOLS_CACHE[0]) < 30.0
+        ):
+            return list(_WIN_REG_TOOLS_CACHE[2])
+
+    found: list[Path] = []
+    seen: set[str] = set()
+    hives = [
+        getattr(winreg, "HKEY_LOCAL_MACHINE", None),
+        getattr(winreg, "HKEY_CURRENT_USER", None),
+    ]
+    view_flags = [
+        getattr(winreg, "KEY_READ", 0x20019) | getattr(winreg, "KEY_WOW64_64KEY", 0x0100),
+        getattr(winreg, "KEY_READ", 0x20019) | getattr(winreg, "KEY_WOW64_32KEY", 0x0200),
+        getattr(winreg, "KEY_READ", 0x20019),
+    ]
+    probes: tuple[tuple[str, tuple[str, ...], bool], ...] = (
+        (r"SOFTWARE\7-Zip", ("Path64", "Path"), False),
+        (r"SOFTWARE\7-Zip-Zstandard", ("Path64", "Path"), False),
+        (r"SOFTWARE\WinRAR", ("exe64", "exe32"), True),
+        (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\7zFM.exe", ("Path", ""), False),
+        (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WinRAR.exe", ("Path", ""), False),
+    )
+
+    def _record_dir(raw_val: str, is_file_hint: bool) -> None:
+        cleaned = str(raw_val or "").strip().strip('"')
+        if not cleaned:
+            return
+        cand = _host_path(os.path.expandvars(cleaned))
+        if is_file_hint or cand.suffix.lower() == ".exe":
+            cand = cand.parent
+        key_low = str(cand).lower().rstrip("\\/")
+        if key_low and key_low not in seen:
+            seen.add(key_low)
+            found.append(cand)
+
+    for hive in hives:
+        if hive is None:
+            continue
+        for subkey, value_names, is_file_val in probes:
+            for access in view_flags:
+                try:
+                    with winreg.OpenKey(hive, subkey, 0, access) as key:
+                        for vname in value_names:
+                            try:
+                                val, _ = winreg.QueryValueEx(key, vname)
+                                if isinstance(val, str) and val.strip():
+                                    if not is_file_val and vname == "Path" and ";" in val:
+                                        for part in val.split(";"):
+                                            if part.strip():
+                                                _record_dir(part, False)
+                                    else:
+                                        _record_dir(val, is_file_val or not vname)
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+
+    with _WIN_REG_CACHE_LOCK:
+        _WIN_REG_TOOLS_CACHE = (time.monotonic(), cache_key, list(found))
+    return found
+
+
 def _windows_binary_search_dirs() -> list[Path]:
-    """Ordered search directories for bundled, per-user, and package-manager tools on Windows."""
+    """Ordered search directories for bundled, per-user, registry, and package-manager tools on Windows."""
     dirs: list[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        mp = Path(meipass)
+        mp = _host_path(meipass)
         dirs.extend([mp / "bin", mp])
-    exe_parent = Path(sys.executable).parent
+    exe_parent = _host_path(sys.executable).parent
     dirs.extend([exe_parent / "bin", exe_parent, exe_parent / "Scripts"])
     local_data = data_home()
     dirs.append(local_data / "aether-dl" / "bin")
 
-    pf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
-    pf86 = Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)")
-    prog_data = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
-    user_home = Path(os.environ.get("USERPROFILE") or str(Path.home()))
+    pf = _host_path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    pf86 = _host_path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)")
+    prog_data = _host_path(os.environ.get("ProgramData") or r"C:\ProgramData")
+    user_home = _host_path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
 
+    dirs.extend(_windows_registry_tool_dirs())
     dirs.extend(
         [
             pf / "7-Zip",
             pf86 / "7-Zip",
+            local_data / "Programs" / "7-Zip",
+            pf / "7-Zip-Zstandard",
+            pf86 / "7-Zip-Zstandard",
+            user_home / "scoop" / "apps" / "7zip" / "current",
+            pf / "PeaZip" / "res" / "bin" / "7z",
+            pf86 / "PeaZip" / "res" / "bin" / "7z",
             pf / "WinRAR",
             pf86 / "WinRAR",
+            local_data / "Programs" / "WinRAR",
+            user_home / "scoop" / "apps" / "winrar" / "current",
             pf / "qBittorrent",
             pf86 / "qBittorrent",
             pf / "Transmission",
@@ -382,7 +487,7 @@ def find_binary(name: str) -> str | None:
     if found:
         return found
     extra_bins = [
-        str(Path(sys.executable).parent / name),
+        str(_host_path(sys.executable).parent / name),
         *[f"{p}/bin/{name}" for p in search_prefixes()],
         f"/snap/bin/{name}",
         f"/var/lib/flatpak/exports/bin/{name}",
@@ -405,6 +510,8 @@ def find_tool(*names: str) -> str | None:
 
 
 def find_7z() -> str | None:
+    if _on_windows():
+        return find_tool("7z", "7zz", "7za", "7zr", "7zip", "NanaZipC")
     return find_tool("7z", "7zz", "7za", "7zr", "7zip")
 
 
@@ -412,6 +519,59 @@ def find_unrar() -> str | None:
     if _on_windows():
         return find_tool("UnRAR", "unrar", "Rar", "rar")
     return find_tool("unrar", "unrar-free", "rar")
+
+
+def _is_libarchive_tar_binary(bin_path: str) -> bool:
+    """Verify whether a `tar` executable is libarchive `bsdtar` (such as Windows 10/11 `System32\\tar.exe`)."""
+    norm = str(bin_path or "").strip()
+    if not norm or not os.path.isfile(norm):
+        return False
+    with _BSDTAR_LOCK:
+        cached = _BSDTAR_PROBE_CACHE.get(norm)
+    if cached is not None:
+        return cached
+    is_bsd = False
+    try:
+        res = subprocess.run(
+            [norm, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=3.0,
+            check=False,
+            **popen_hidden_kwargs(),
+        )
+        ver_txt = (res.stdout or b"").decode("utf-8", errors="ignore").lower()
+        is_bsd = res.returncode == 0 and ("bsdtar" in ver_txt or "libarchive" in ver_txt)
+    except Exception:  # noqa: BLE001
+        is_bsd = False
+    with _BSDTAR_LOCK:
+        _BSDTAR_PROBE_CACHE[norm] = is_bsd
+    return is_bsd
+
+
+def find_bsdtar() -> str | None:
+    """Locate `bsdtar` (including Windows 10/11 built-in `System32\\tar.exe` backed by libarchive)."""
+    direct = find_binary("bsdtar")
+    if direct:
+        return direct
+    if _on_windows():
+        sys_root = (
+            os.environ.get("SystemRoot")
+            or os.environ.get("WINDIR")
+            or r"C:\Windows"
+        ).strip()
+        candidates: list[str] = []
+        if sys_root:
+            sys32_tar = os.path.join(sys_root, "System32", "tar.exe")
+            candidates.append(sys32_tar)
+        which_tar = find_binary("tar")
+        if which_tar and which_tar not in candidates:
+            candidates.append(which_tar)
+        for cand in candidates:
+            if _is_executable_file(cand, windows=True) and _is_libarchive_tar_binary(cand):
+                return cand
+    return None
 
 
 def has_ffmpeg() -> bool:
@@ -435,21 +595,21 @@ def detect_js_runtimes(force_refresh: bool = False) -> dict[str, dict[str, str]]
 
     runtimes: dict[str, dict[str, str]] = {}
     if win:
-        userprofile = Path(os.environ.get("USERPROFILE") or str(Path.home()))
-        appdata = Path(os.environ.get("APPDATA") or (userprofile / "AppData" / "Roaming"))
+        userprofile = _host_path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
+        appdata = _host_path(os.environ.get("APPDATA") or (userprofile / "AppData" / "Roaming"))
         localappdata = data_home()
-        pf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+        pf = _host_path(os.environ.get("ProgramFiles") or r"C:\Program Files")
         meipass = getattr(sys, "_MEIPASS", None)
         bin_dirs: list[Path] = []
         if meipass:
-            bin_dirs.extend([Path(meipass) / "bin", Path(meipass)])
+            bin_dirs.extend([_host_path(meipass) / "bin", _host_path(meipass)])
         bin_dirs.extend(
             [
-                Path(sys.executable).parent,
-                Path(sys.executable).parent / "Scripts",
-                Path(sys.executable).parent / "bin",
-                Path(sys.prefix) / "Scripts",
-                Path(sys.prefix) / "bin",
+                _host_path(sys.executable).parent,
+                _host_path(sys.executable).parent / "Scripts",
+                _host_path(sys.executable).parent / "bin",
+                _host_path(sys.prefix) / "Scripts",
+                _host_path(sys.prefix) / "bin",
                 localappdata / "aether-dl" / "bin",
                 userprofile / ".deno" / "bin",
                 userprofile / ".bun" / "bin",
@@ -478,10 +638,10 @@ def detect_js_runtimes(force_refresh: bool = False) -> dict[str, dict[str, str]]
             if found:
                 runtimes[runtime_name] = {"path": found}
     else:
-        home = Path.home()
+        home = _host_path(os.path.expanduser("~"))
         bin_dirs = [
-            Path(sys.executable).parent,
-            Path(sys.prefix) / "bin",
+            _host_path(sys.executable).parent,
+            _host_path(sys.prefix) / "bin",
             home / ".deno" / "bin",
             home / ".bun" / "bin",
             home / ".volta" / "bin",

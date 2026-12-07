@@ -194,7 +194,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.version_label">Version</span>
-                  <span class="version-badge" id="menu-version-badge">Version 1.7.1</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.7.2</span>
                 </div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.developer">Developer</span>
@@ -759,6 +759,9 @@
                         <button type="button" class="menu-pill proxy-preset-pill" data-proxy-preset="tor_local" data-i18n="proxy.preset.tor">+ Local Tor 9050</button>
                         <button type="button" class="menu-pill proxy-preset-pill" data-proxy-preset="socks5_local" data-i18n="proxy.preset.socks5">+ Local SOCKS5 1080</button>
                         <button type="button" class="menu-pill proxy-preset-pill" data-proxy-preset="mullvad_wg" data-i18n="proxy.preset.mullvad">+ Mullvad WireGuard</button>
+                        <button type="button" class="menu-pill proxy-preset-pill" data-proxy-preset="clash_local" data-i18n="proxy.preset.clash">+ Clash 7890</button>
+                        <button type="button" class="menu-pill proxy-preset-pill" data-proxy-preset="v2ray_local" data-i18n="proxy.preset.v2ray">+ v2rayN 10808</button>
+                        <button type="button" class="menu-pill proxy-preset-pill" data-proxy-preset="warp_local" data-i18n="proxy.preset.warp">+ WARP 40000</button>
                       </div>
                     </div>
                     <textarea
@@ -772,12 +775,28 @@
                     ></textarea>
                     <div class="proxy-bulk-actions">
                       <button type="button" class="glass-btn primary compact-btn" id="btn-proxy-add" data-i18n="proxy.btn_add">Add Proxies</button>
+                      <button type="button" class="glass-btn subtle compact-btn" id="btn-proxy-discover-local" data-i18n="proxy.btn_scan_local">Scan Local</button>
                       <button type="button" class="glass-btn subtle compact-btn" id="btn-proxy-test-all" data-i18n="proxy.btn_test_all">Test All</button>
                       <button type="button" class="glass-btn subtle compact-btn hidden" id="btn-proxy-clear" data-i18n="proxy.btn_clear">Clear All</button>
                     </div>
                   </div>
 
                   <div class="proxy-list" id="proxy-list"></div>
+
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title" data-i18n="proxy.dual_stack.title">Automatic Dual-Stack Direct Failover (IPv4 / IPv6)</div>
+                      <div class="switch-sub" data-i18n="proxy.dual_stack.sub">Switch automatically between your IPv4 and IPv6 addresses when dual-stack hosts (MEGA, GoFile, Pixeldrain) hit per-IP limits</div>
+                    </div>
+                    <input type="checkbox" id="set-dual-stack-failover" class="glass-switch" checked />
+                  </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title" data-i18n="proxy.auto_discover.title">Auto-Detect Local VPN &amp; System Proxies</div>
+                      <div class="switch-sub" data-i18n="proxy.auto_discover.sub">Automatically discover active local SOCKS5/VPN listeners (Mullvad, Clash, v2rayN, WARP, Tor) and OS proxy settings</div>
+                    </div>
+                    <input type="checkbox" id="set-auto-discover-proxies" class="glass-switch" checked />
+                  </label>
 
                   <label class="switch-row">
                     <div>
@@ -1092,7 +1111,7 @@
             </div>
             <div class="telemetry-right">
               <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
-              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.7.1</span>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.7.2</span>
             </div>
           </footer>
         </main>

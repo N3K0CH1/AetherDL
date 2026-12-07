@@ -35,7 +35,7 @@ Multi-chunk HTTP (up to 32 chunks with End-Game Tail Bisection), 4K media, BitTo
   <img src="docs/screenshots/hero-dark.png" alt="AetherDL Downloads view with the docked Transfer Inspector, multi-chunk progress, proxy route chip and live throughput sparkline" width="100%" />
 </picture>
 
-<sub>This screenshot follows your GitHub theme: <strong>Dark Obsidian</strong> 🌙 in dark mode and <strong>Light Pearl</strong> ☀️ in light mode. Unified Liquid Glass UI on GTK4 + WebKitGTK 6.0 &amp; Windows Edge WebView2, <strong>v1.7.1</strong>.</sub>
+<sub>This screenshot follows your GitHub theme: <strong>Dark Obsidian</strong> 🌙 in dark mode and <strong>Light Pearl</strong> ☀️ in light mode. Unified Liquid Glass UI on GTK4 + WebKitGTK 6.0 &amp; Windows Edge WebView2, <strong>v1.7.2</strong>.</sub>
 
 </div>
 
@@ -50,19 +50,19 @@ Multi-chunk HTTP (up to 32 chunks with End-Game Tail Bisection), 4K media, BitTo
 > **One command, per-user install.** Puts AetherDL in `~/.local/share/aether-dl` with its own Python `.venv`, checks your GTK4 + WebKitGTK 6.0 bindings, and registers desktop + `magnet:` / `.torrent` handlers.
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.1/AetherDL-1.7.1-linux-installer.run && chmod +x AetherDL-1.7.1-linux-installer.run && ./AetherDL-1.7.1-linux-installer.run
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.2/AetherDL-1.7.2-linux-installer.run && chmod +x AetherDL-1.7.2-linux-installer.run && ./AetherDL-1.7.2-linux-installer.run
 ```
 
 ### 🪟 Windows 10 / 11 (x64 — No Admin / UAC Required)
 
 > **Standalone native installer or portable ZIP.** Bundles Python, all download engines, and the frameless **Edge WebView2** shell with Windows 11 DWM rounded corners, Start Menu integration, single-instance CLI forwarding, and `magnet:` / `.torrent` associations.
 
-- **Installer (`.exe`):** [**`AetherDL-1.7.1-windows-x64-setup.exe`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.1/AetherDL-1.7.1-windows-x64-setup.exe) *(installs per-user to `%LOCALAPPDATA%\Programs\AetherDL`, preserves `%LOCALAPPDATA%\aether-dl\aether.db` & downloads on upgrade/uninstall)*
-- **Portable (`.zip`):** [**`AetherDL-1.7.1-windows-x64-portable.zip`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.1/AetherDL-1.7.1-windows-x64-portable.zip) *(extract anywhere and run `AetherDL.exe`)*
+- **Installer (`.exe`):** [**`AetherDL-1.7.2-windows-x64-setup.exe`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.2/AetherDL-1.7.2-windows-x64-setup.exe) *(installs per-user to `%LOCALAPPDATA%\Programs\AetherDL`, preserves `%LOCALAPPDATA%\aether-dl\aether.db` & downloads on upgrade/uninstall)*
+- **Portable (`.zip`):** [**`AetherDL-1.7.2-windows-x64-portable.zip`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.2/AetherDL-1.7.2-windows-x64-portable.zip) *(extract anywhere and run `AetherDL.exe`)*
 
 ```powershell
 # PowerShell one-liner to download & launch the Windows installer:
-Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.1/AetherDL-1.7.1-windows-x64-setup.exe" -OutFile "AetherDL-1.7.1-windows-x64-setup.exe"; .\AetherDL-1.7.1-windows-x64-setup.exe
+Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.2/AetherDL-1.7.2-windows-x64-setup.exe" -OutFile "AetherDL-1.7.2-windows-x64-setup.exe"; .\AetherDL-1.7.2-windows-x64-setup.exe
 ```
 
 <table>
@@ -94,9 +94,9 @@ App launcher / Start Menu entry, single-instance CLI, and `magnet:` / `.torrent`
 <br />
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.1/AetherDL-1.7.1-linux.tar.gz
-tar -xzf AetherDL-1.7.1-linux.tar.gz
-cd AetherDL-1.7.1-linux
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.2/AetherDL-1.7.2-linux.tar.gz
+tar -xzf AetherDL-1.7.2-linux.tar.gz
+cd AetherDL-1.7.2-linux
 ./install.sh            # ./install.sh --check only verifies system dependencies
 ```
 
@@ -109,15 +109,15 @@ cd AetherDL-1.7.1-linux
 
 **Linux:**
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.1/AetherDL-1.7.1-SHA256SUMS.txt
-sha256sum -c --ignore-missing AetherDL-1.7.1-SHA256SUMS.txt
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.2/AetherDL-1.7.2-SHA256SUMS.txt
+sha256sum -c --ignore-missing AetherDL-1.7.2-SHA256SUMS.txt
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.1/AetherDL-1.7.1-SHA256SUMS.txt" -OutFile "AetherDL-1.7.1-SHA256SUMS.txt"
-Get-Content .\AetherDL-1.7.1-SHA256SUMS.txt
-Get-FileHash .\AetherDL-1.7.1-windows-x64-setup.exe -Algorithm SHA256
+Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.7.2/AetherDL-1.7.2-SHA256SUMS.txt" -OutFile "AetherDL-1.7.2-SHA256SUMS.txt"
+Get-Content .\AetherDL-1.7.2-SHA256SUMS.txt
+Get-FileHash .\AetherDL-1.7.2-windows-x64-setup.exe -Algorithm SHA256
 ```
 
 </details>
@@ -304,7 +304,7 @@ AllDebrid • Real-Debrid • Debrid-Link • Premiumize • TorBox. These also 
 
 `Auto (OS locale)` • 🇬🇧 English • 🇩🇪 Deutsch • 🇪🇸 Español • 🇫🇷 Français • 🇵🇹 Português • 🇮🇹 Italiano • 🇷🇺 Русский • 🇵🇱 Polski • 🇹🇷 Türkçe • 🇯🇵 日本語 • 🇨🇳 简体中文 • 🇰🇷 한국어
 
-<sub>541 keys × 12 languages = 6,492 strings, every key and placeholder translated in all 12 • change it under Settings → Interface or from <code>Ctrl+K</code></sub>
+<sub>552 keys × 12 languages = 6,624 strings, every key and placeholder translated in all 12 • change it under Settings → Interface or from <code>Ctrl+K</code></sub>
 
 </div>
 
@@ -330,8 +330,10 @@ flowchart LR
 | **Auto-Rotate on Quota / Cooldown** *(recommended)* | Starts direct. When a host that limits by IP returns a cooldown, AetherDL switches to the next healthy proxy mid-download. |
 | **Always Use Proxy Pool** | Rotates through your proxies one after another and **never** falls back to a direct connection. If no proxy is healthy, the download waits. |
 
+- **Out-of-the-box Dual-Stack Direct Failover (`IPv4` ↔ `IPv6`):** Enabled by default even with zero proxies configured — when a dual-stack host (such as MEGA or 1Fichier) hits a per-IP quota on your primary address family, AetherDL automatically fails over to your alternate public IPv6/IPv4 address and resumes at the exact byte offset.
+- **Automatic Local VPN & System Proxy Discovery:** Passively detects running local SOCKS5 VPN listeners (verified via RFC 1928 handshake: **Mullvad WireGuard `10.64.0.1:1080`**, **Clash / Mihomo `7890`/`7891`**, **v2rayN / sing-box `10808`**, **Cloudflare WARP `40000`**, **Tor `9050`/`9150`**) and OS system proxies (Windows WinINET Registry, GNOME `gsettings`, `ALL_PROXY`/`HTTPS_PROXY`).
 - **Proxy formats:** `scheme://user:pass@host:port`, `host:port:user:pass` for bulk import, and gateway templates with `{session}` / `{rand}`.
-- **Presets:** `Local Tor (9050)` with stream isolation, `Local SOCKS5 (1080)`, `Mullvad WireGuard (1080)`.
+- **Presets:** `Local Tor (9050)` with stream isolation, `Local SOCKS5 (1080)`, `Mullvad WireGuard (1080)`, `Clash / Mihomo (7890)`, `v2rayN / sing-box (10808)`, `Cloudflare WARP (40000)`.
 - **Health checks** measure latency and exit IP. Dead proxies sit out for 120 s, then 300 s, then 900 s.
 - **Credentials are never shown in clear text:** proxy passwords and API keys are redacted in logs, the UI, RPC messages and the SQLite database.
 - **Debrid & localhost bypass** *(on by default)*: Debrid CDN streams and local BitTorrent RPC stay on the direct connection.
@@ -439,7 +441,7 @@ Debrid services such as Real-Debrid and AllDebrid **flag accounts used from many
 
 ## 🧪 Testing & Contributing
 
-AetherDL ships with a **331-test dual-OS regression suite that passes with zero warnings** on both **Ubuntu Linux** (`xvfb-run` GTK4 + WebKitGTK 6.0) and **Microsoft Windows** (`windows-latest`). It covers 1–32 chunk HTTP & Dynamic End-Game Tail Bisection, Stream-First splitting, 64-bit Win32 `OVERLAPPED` & POSIX `pwrite` random-access I/O, Windows Edge WebView2 frameless IPC & PyInstaller packaging, real local SOCKS5 and HTTP-CONNECT proxy servers, mid-file failover and MEGA AES-CTR crash-safe prefix truncation, BitTorrent engines across Linux & Windows, archive encryption detection, SQLite tombstone & transaction atomicity, resolvers and Debrid, the capture flow and ad shield, and 12-language workflow fuzzing across **JavaScriptCore 6.0** and headless **GTK4 + WebKitGTK 6.0**.
+AetherDL ships with a **347-test dual-OS regression suite that passes with zero warnings** on both **Ubuntu Linux** (`xvfb-run` GTK4 + WebKitGTK 6.0) and **Microsoft Windows** (`windows-latest`). It covers 1–32 chunk HTTP & Dynamic End-Game Tail Bisection, Stream-First splitting, 64-bit Win32 `OVERLAPPED` & POSIX `pwrite` random-access I/O, Windows Edge WebView2 frameless IPC & PyInstaller packaging, out-of-the-box Dual-Stack `IPv4` ↔ `IPv6` Direct Failover & RFC 1928 local VPN/proxy auto-discovery, real local SOCKS5 and HTTP-CONNECT proxy servers, mid-file failover and MEGA AES-CTR crash-safe prefix truncation, BitTorrent engines across Linux & Windows, cross-platform archive auto-extraction & encryption detection, SQLite tombstone & transaction atomicity, resolvers and Debrid, background-first Guided Capture Flow Assistant & CDP trusted clicks, and 12-language workflow fuzzing across **JavaScriptCore 6.0** and headless **GTK4 + WebKitGTK 6.0**.
 
 ```bash
 .venv/bin/python -W error -m compileall -q aether_dl tests

@@ -28,6 +28,7 @@ import sys
 import tarfile
 import threading
 import time
+import uuid
 import zipfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -67,8 +68,9 @@ from .net_utils import (
     probe_http,
     sanitize_filename,
 )
-from .platform_utils import detect_js_runtimes, find_7z, find_binary, find_unrar, has_ffmpeg
+from .platform_utils import detect_js_runtimes, find_7z, find_binary, find_bsdtar, find_unrar, has_ffmpeg
 from .proxy_manager import (
+    DUAL_STACK_DIRECT_IDS,
     NoHealthyProxyError,
     ProxyManager,
     RouteSpec,
@@ -92,8 +94,31 @@ try:
 except ImportError:  # pragma: no cover
     yt_dlp = None  # type: ignore[assignment]
 
+try:
+    import py7zr  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    py7zr = None  # type: ignore[assignment]
 
-ARCHIVE_SUFFIXES = (".zip", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".7z", ".rar")
+try:
+    import zstandard  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    zstandard = None  # type: ignore[assignment]
+
+
+ARCHIVE_SUFFIXES = (
+    ".zip",
+    ".tar.gz",
+    ".tgz",
+    ".tar.xz",
+    ".txz",
+    ".tar.bz2",
+    ".tbz2",
+    ".tar.zst",
+    ".tzst",
+    ".tar",
+    ".7z",
+    ".rar",
+)
 CHUNK_THRESHOLD_BYTES = 1024 * 1024  # 1 MiB
 QUOTA_FLUSH_BYTES = 32 * 1024 * 1024  # 32 MiB (also flushed every 5s and on pause/complete)
 COALESCE_WRITE_BYTES = 256 * 1024  # 256 KiB baseline coalesced writes
@@ -122,9 +147,14 @@ def _popen_session_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}
 
 _PART_RAR_RE = re.compile(r"^(?P<base>.+?)\.part(?P<num>\d+)\.rar$", re.IGNORECASE)
-_SPLIT_NUM_RE = re.compile(r"^(?P<base>.+?\.(?:7z|zip|rar|tar\.(?:gz|xz|bz2|zst)))\.(?P<num>\d{3})$", re.IGNORECASE)
+_SPLIT_NUM_RE = re.compile(
+    r"^(?P<base>.+?\.(?:7z|zip|rar|tgz|txz|tbz2|tzst|tar(?:\.(?:gz|xz|bz2|zst))?))\.(?P<num>\d{3})$",
+    re.IGNORECASE,
+)
 _OLD_RAR_VOL_RE = re.compile(r"^(?P<base>.+?)\.r(?P<num>\d{2})$", re.IGNORECASE)
 _KNOWN_MEDIA_EXTS = (".mp4", ".mkv", ".webm", ".mp3", ".flac", ".m4a", ".opus", ".ogg", ".wav", ".ts", ".mov", ".avi", ".flv")
+_TAR_FILTER_ERR: type[BaseException] = getattr(tarfile, "FilterError", ValueError)
+_TAR_COMPRESSION_ERR: type[BaseException] = getattr(tarfile, "CompressionError", tarfile.ReadError)
 
 
 class _InsufficientDiskSpaceError(RuntimeError):
@@ -1082,9 +1112,7 @@ def _unique_target_path(
             suffix = safe_name[-len(multi_ext) :]
             break
     else:
-        p = Path(safe_name)
-        stem = p.stem
-        suffix = p.suffix
+        stem, suffix = os.path.splitext(safe_name)
 
     counter = 1
     while True:
@@ -1109,7 +1137,7 @@ def _archive_stem(path: Path) -> str:
                     raw_stem = inner[: -len(multi_ext)]
                     break
             else:
-                raw_stem = Path(inner).stem
+                raw_stem = os.path.splitext(inner)[0]
         else:
             lower = name.lower()
             for multi_ext in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
@@ -1150,6 +1178,63 @@ def _has_unsafe_member_colon(member_name: str) -> bool:
     return any(":" in seg for seg in re.split(r"[\\/]+", member_name) if seg)
 
 
+_WIN_MEMBER_RESERVED_RE = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])$",
+    re.IGNORECASE,
+)
+
+
+def _win_long_fs_path(path_obj: Path, *, force: bool = False) -> str | Path:
+    """Enable `\\\\?\\` extended-length Win32 filesystem access when extracted paths approach MAX_PATH."""
+    if os.name != "nt" or "nt" not in sys.builtin_module_names:
+        return path_obj
+    raw = ntpath.abspath(os.fspath(path_obj))
+    if (not force and len(raw) < 235) or raw.startswith("\\\\?\\"):
+        return path_obj
+    if raw.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + raw[2:]
+    return "\\\\?\\" + raw
+
+
+def _sanitize_archive_member_for_windows(member_name: str) -> tuple[str, bool]:
+    """Sanitize Windows-hostile characters/trailing dots/reserved device names in validated relative member paths."""
+    if _has_unsafe_member_colon(member_name):
+        raise ValueError(f"Unsafe archive path: {member_name}")
+    raw = member_name.replace("\\", "/")
+    if raw.startswith("/"):
+        raise ValueError(f"Unsafe archive path: {member_name}")
+    is_dir = raw.endswith("/")
+    segs = [s for s in raw.split("/") if s and s != "."]
+    if not segs:
+        return "", is_dir
+    out_segs: list[str] = []
+    changed = "\\" in member_name
+    for seg in segs:
+        if seg == "..":
+            raise ValueError(f"Unsafe archive path: {member_name}")
+        cleaned = re.sub(r'[<>"|?*\x00-\x1f]+', "_", seg).rstrip(" .")
+        if not cleaned:
+            cleaned = "_"
+        stem0 = cleaned.split(".", 1)[0].rstrip(" ")
+        if stem0 and _WIN_MEMBER_RESERVED_RE.fullmatch(stem0):
+            cleaned = f"_{cleaned}"
+        if cleaned != seg:
+            changed = True
+        out_segs.append(cleaned)
+    return "/".join(out_segs), changed
+
+
+def _open_with_win_lock_retry(opener: Callable[[], Any]) -> Any:
+    """Retry opening a newly-promoted archive file if Windows Defender/SmartScreen holds a brief sharing lock."""
+    for delay in (*_WIN_LOCK_RETRY_DELAYS, None):
+        try:
+            return opener()
+        except OSError as exc:
+            if delay is None or not _is_transient_win_lock_error(exc):
+                raise
+            time.sleep(delay)
+
+
 def _safe_extract_zip(
     archive_path: Path,
     dest_dir: Path,
@@ -1158,21 +1243,170 @@ def _safe_extract_zip(
 ) -> None:
     dest_resolved = dest_dir.resolve()
     pwd_bytes = password.encode("utf-8") if password else None
-    with zipfile.ZipFile(archive_path, "r") as zf:
+    is_win_mode = os.name == "nt" or sys.platform == "win32"
+    real_nt_fs = os.name == "nt" and "nt" in sys.builtin_module_names
+    with _open_with_win_lock_retry(lambda: zipfile.ZipFile(archive_path, "r")) as zf:
         infos = zf.infolist()
         total_uncompressed = 0
+        member_targets: list[tuple[zipfile.ZipInfo, Path, bool]] = []
         for member in infos:
-            if (os.name == "nt" or sys.platform == "win32") and _has_unsafe_member_colon(member.filename):
+            if is_win_mode and _has_unsafe_member_colon(member.filename):
                 raise ValueError(f"Unsafe zip path: {member.filename}")
-            target = (dest_dir / member.filename).resolve()
+            norm_raw = member.filename.replace("\\", "/")
+            raw_parts = [p for p in norm_raw.split("/") if p]
+            if norm_raw.startswith("/") or any(p == ".." for p in raw_parts):
+                raise ValueError(f"Unsafe zip path: {member.filename}")
+            rel_path = member.filename
+            needs_manual_write = False
+            if is_win_mode:
+                san_rel, was_changed = _sanitize_archive_member_for_windows(member.filename)
+                if san_rel:
+                    rel_path = san_rel
+                    needs_manual_write = was_changed
+            target = (dest_dir / rel_path).resolve()
             if not target.is_relative_to(dest_resolved):
                 raise ValueError(f"Unsafe zip path: {member.filename}")
+            if real_nt_fs and len(os.fspath(target)) >= 235:
+                needs_manual_write = True
             total_uncompressed += max(0, int(member.file_size))
+            member_targets.append((member, target, needs_manual_write))
         _ensure_disk_space(dest_dir, total_uncompressed)
-        for member in infos:
+        for member, target, manual_write in member_targets:
             if cancel_check is not None and cancel_check():
                 raise _DownloadCancelled()
-            zf.extract(member, dest_dir, pwd=pwd_bytes)
+            if not manual_write:
+                zf.extract(member, dest_dir, pwd=pwd_bytes)
+                continue
+            if member.is_dir():
+                os.makedirs(_win_long_fs_path(target), exist_ok=True)
+                continue
+            os.makedirs(_win_long_fs_path(target.parent), exist_ok=True)
+            with zf.open(member, "r", pwd=pwd_bytes) as src_fp, open(_win_long_fs_path(target), "wb") as dst_fp:
+                shutil.copyfileobj(src_fp, dst_fp, length=256 * 1024)
+
+
+def _sanitize_tar_symlink_target_for_windows(linkname: str) -> tuple[str, bool]:
+    """Sanitize non-parent segments of a relative symlink target on Windows while preserving `..` traversal checks."""
+    if _has_unsafe_member_colon(linkname):
+        raise ValueError(f"Unsafe tar link target: {linkname}")
+    raw = linkname.replace("\\", "/")
+    if raw.startswith("/"):
+        raise ValueError(f"Unsafe tar link target: {linkname}")
+    changed = "\\" in linkname
+    out_segs: list[str] = []
+    for seg in raw.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            out_segs.append("..")
+            continue
+        cleaned = re.sub(r'[<>"|?*\x00-\x1f]+', "_", seg).rstrip(" .")
+        if not cleaned:
+            cleaned = "_"
+        stem0 = cleaned.split(".", 1)[0].rstrip(" ")
+        if stem0 and _WIN_MEMBER_RESERVED_RE.fullmatch(stem0):
+            cleaned = f"_{cleaned}"
+        if cleaned != seg:
+            changed = True
+        out_segs.append(cleaned)
+    return "/".join(out_segs), changed
+
+
+def _validate_and_unpack_tar_handle(
+    tf: tarfile.TarFile,
+    dest_dir: Path,
+    dest_resolved: Path,
+    *,
+    streaming: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+) -> None:
+    is_win_mode = os.name == "nt" or sys.platform == "win32"
+    real_nt_fs = os.name == "nt" and "nt" in sys.builtin_module_names
+    use_filter = hasattr(tarfile, "data_filter")
+
+    def _validate_tar_member(member: tarfile.TarInfo) -> Path:
+        if is_win_mode and _has_unsafe_member_colon(member.name):
+            raise ValueError(f"Unsafe tar path: {member.name}")
+        norm_raw = member.name.replace("\\", "/")
+        if norm_raw.startswith("/") or any(p == ".." for p in norm_raw.split("/") if p):
+            raise ValueError(f"Unsafe tar path: {member.name}")
+        eff_name = member.name
+        if is_win_mode:
+            san_rel, changed = _sanitize_archive_member_for_windows(member.name)
+            if san_rel:
+                eff_name = san_rel
+                if changed:
+                    member.name = san_rel + ("/" if (member.isdir() and norm_raw.endswith("/")) else "")
+            elif all(not s or s == "." for s in norm_raw.split("/")):
+                eff_name = "."
+        target = (dest_dir / eff_name).resolve()
+        if not target.is_relative_to(dest_resolved):
+            raise ValueError(f"Unsafe tar path: {member.name}")
+        if member.isdev() or member.isfifo():
+            raise ValueError(f"Unsafe tar special file: {member.name}")
+        if member.issym() or member.islnk():
+            if is_win_mode and _has_unsafe_member_colon(member.linkname):
+                raise ValueError(f"Unsafe tar link target: {member.name} -> {member.linkname}")
+            ln_raw = member.linkname.replace("\\", "/")
+            if ln_raw.startswith("/"):
+                raise ValueError(f"Unsafe tar link target: {member.name} -> {member.linkname}")
+            eff_ln = member.linkname
+            if member.islnk():
+                if any(p == ".." for p in ln_raw.split("/") if p):
+                    raise ValueError(f"Unsafe tar link target: {member.name} -> {member.linkname}")
+                if is_win_mode:
+                    san_ln, ln_changed = _sanitize_archive_member_for_windows(member.linkname)
+                    if san_ln:
+                        eff_ln = san_ln
+                        if ln_changed:
+                            member.linkname = san_ln
+                link_base = dest_dir
+            else:
+                if is_win_mode:
+                    san_ln, ln_changed = _sanitize_tar_symlink_target_for_windows(member.linkname)
+                    if san_ln:
+                        eff_ln = san_ln
+                        if ln_changed:
+                            member.linkname = san_ln
+                link_base = target.parent
+            link_target = (link_base / eff_ln).resolve()
+            if not link_target.is_relative_to(dest_resolved):
+                raise ValueError(f"Unsafe tar link target: {member.name} -> {member.linkname}")
+        return target
+
+    if streaming:
+        for member in tf:
+            if cancel_check is not None and cancel_check():
+                raise _DownloadCancelled()
+            target = _validate_tar_member(member)
+            _ensure_disk_space(dest_dir, max(0, int(member.size)))
+            extract_dest: Path | str = (
+                _win_long_fs_path(dest_dir, force=True) if (real_nt_fs and len(os.fspath(target)) >= 235) else dest_dir
+            )
+            if use_filter:
+                tf.extract(member, extract_dest, filter="data")
+            else:
+                tf.extract(member, extract_dest)
+        return
+
+    members = tf.getmembers()
+    total_uncompressed = 0
+    for member in members:
+        _validate_tar_member(member)
+        total_uncompressed += max(0, int(member.size))
+    _ensure_disk_space(dest_dir, total_uncompressed)
+    for member in members:
+        if cancel_check is not None and cancel_check():
+            raise _DownloadCancelled()
+        # Re-validate immediately before extraction in case an earlier member materialized a directory symlink
+        target = _validate_tar_member(member)
+        extract_dest = (
+            _win_long_fs_path(dest_dir, force=True) if (real_nt_fs and len(os.fspath(target)) >= 235) else dest_dir
+        )
+        if use_filter:
+            tf.extract(member, extract_dest, filter="data")
+        else:
+            tf.extract(member, extract_dest)
 
 
 def _safe_extract_tar(
@@ -1181,32 +1415,92 @@ def _safe_extract_tar(
     cancel_check: Callable[[], bool] | None = None,
 ) -> None:
     dest_resolved = dest_dir.resolve()
-    with tarfile.open(archive_path, "r:*") as tf:
-        members = tf.getmembers()
+    low_name = archive_path.name.lower()
+    is_zst = low_name.endswith((".tar.zst", ".tzst"))
+    try:
+        with _open_with_win_lock_retry(lambda: tarfile.open(archive_path, "r:*")) as tf:
+            _validate_and_unpack_tar_handle(
+                tf,
+                dest_dir,
+                dest_resolved,
+                streaming=False,
+                cancel_check=cancel_check,
+            )
+            return
+    except tarfile.ReadError:
+        if not is_zst or zstandard is None:
+            raise
+
+    with _open_with_win_lock_retry(lambda: open(archive_path, "rb")) as raw_fp:
+        dctx = zstandard.ZstdDecompressor()
+        with dctx.stream_reader(raw_fp) as zst_stream:
+            with tarfile.open(fileobj=zst_stream, mode="r|") as tf_stream:
+                _validate_and_unpack_tar_handle(
+                    tf_stream,
+                    dest_dir,
+                    dest_resolved,
+                    streaming=True,
+                    cancel_check=cancel_check,
+                )
+
+
+def _safe_extract_py7zr(
+    archive_path: Path,
+    dest_dir: Path,
+    password: str = "",
+    cancel_check: Callable[[], bool] | None = None,
+) -> None:
+    """Pure-Python `.7z` (including 7zAES password-protected) extractor fallback via `py7zr`."""
+    if py7zr is None:
+        raise RuntimeError("py7zr not installed")
+    dest_resolved = dest_dir.resolve()
+    is_win_mode = os.name == "nt" or sys.platform == "win32"
+    real_nt_fs = os.name == "nt" and "nt" in sys.builtin_module_names
+    pw_arg = password if password else None
+    with _open_with_win_lock_retry(lambda: py7zr.SevenZipFile(archive_path, mode="r", password=pw_arg)) as szf:
+        if cancel_check is not None and cancel_check():
+            raise _DownloadCancelled()
+        if hasattr(szf, "needs_password") and szf.needs_password() and not pw_arg:
+            raise _ArchivePasswordError(
+                "Archive is password-protected (add passwords in Settings → Archive Passwords)"
+            )
+        infos = szf.list()
         total_uncompressed = 0
-        for member in members:
-            if (os.name == "nt" or sys.platform == "win32") and _has_unsafe_member_colon(member.name):
-                raise ValueError(f"Unsafe tar path: {member.name}")
-            target = (dest_dir / member.name).resolve()
+        max_target_len = 0
+        for info in infos:
+            fname = str(getattr(info, "filename", "") or "")
+            if bool(getattr(info, "is_symlink", False)):
+                raise ValueError(f"Unsafe 7z symlink: {fname}")
+            if is_win_mode and _has_unsafe_member_colon(fname):
+                raise ValueError(f"Unsafe 7z path: {fname}")
+            norm_raw = fname.replace("\\", "/")
+            if norm_raw.startswith("/") or any(p == ".." for p in norm_raw.split("/") if p):
+                raise ValueError(f"Unsafe 7z path: {fname}")
+            eff_rel = fname
+            if is_win_mode:
+                san_rel, _was_changed = _sanitize_archive_member_for_windows(fname)
+                if san_rel:
+                    eff_rel = san_rel
+            target = (dest_dir / eff_rel).resolve()
             if not target.is_relative_to(dest_resolved):
-                raise ValueError(f"Unsafe tar path: {member.name}")
-            if member.isdev() or member.isfifo():
-                raise ValueError(f"Unsafe tar special file: {member.name}")
-            if member.issym() or member.islnk():
-                link_base = target.parent if member.issym() else dest_dir
-                link_target = (link_base / member.linkname).resolve()
-                if not link_target.is_relative_to(dest_resolved):
-                    raise ValueError(f"Unsafe tar link target: {member.name} -> {member.linkname}")
-            total_uncompressed += max(0, int(member.size))
+                raise ValueError(f"Unsafe 7z path: {fname}")
+            max_target_len = max(max_target_len, len(os.fspath(target)))
+            total_uncompressed += max(0, int(getattr(info, "uncompressed", 0) or 0))
+        for f_entry in getattr(szf, "files", ()) or ():
+            raw_fn = str(getattr(f_entry, "filename", "") or "")
+            if bool(getattr(f_entry, "is_symlink", False)):
+                raise ValueError(f"Unsafe 7z symlink: {raw_fn}")
+            if is_win_mode and raw_fn:
+                san_fn, fn_changed = _sanitize_archive_member_for_windows(raw_fn)
+                if fn_changed and san_fn:
+                    f_entry.filename = san_fn
         _ensure_disk_space(dest_dir, total_uncompressed)
-        use_filter = hasattr(tarfile, "data_filter")
-        for member in members:
-            if cancel_check is not None and cancel_check():
-                raise _DownloadCancelled()
-            if use_filter:
-                tf.extract(member, dest_dir, filter="data")
-            else:
-                tf.extract(member, dest_dir)
+        if cancel_check is not None and cancel_check():
+            raise _DownloadCancelled()
+        extract_target: Path | str = (
+            _win_long_fs_path(dest_dir, force=True) if (real_nt_fs and max_target_len >= 235) else dest_dir
+        )
+        szf.extractall(path=extract_target)
 
 
 def _run_extractor_cmd(
@@ -1261,7 +1555,16 @@ def extract_archive(
         # Continuation volume (.part2.rar, .7z.002, .r00, etc.) — extracted via volume 1
         return None
 
-    dest_dir = archive_path.parent / _archive_stem(archive_path)
+    stem_dir_name = _archive_stem(archive_path)
+    dest_dir = archive_path.parent / stem_dir_name
+    if dest_dir.exists() and not dest_dir.is_dir():
+        idx_c = 1
+        while True:
+            alt_dest = archive_path.parent / (f"{stem_dir_name}_extracted" if idx_c == 1 else f"{stem_dir_name}_extracted_{idx_c}")
+            if not alt_dest.exists() or alt_dest.is_dir():
+                dest_dir = alt_dest
+                break
+            idx_c += 1
     dest_existed = dest_dir.exists()
 
     def _cleanup_failed_dest() -> None:
@@ -1280,14 +1583,64 @@ def extract_archive(
 
     _abort_if_cancelled()
 
-    if lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2")):
+    sevenz = find_7z()
+    bsdtar_bin = find_binary("bsdtar") or find_bsdtar()
+
+    if lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst", ".tar")):
         dest_dir.mkdir(parents=True, exist_ok=True)
         try:
             _safe_extract_tar(archive_path, dest_dir, cancel_check=cancel_check)
-        except Exception:
+            return dest_dir
+        except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError, _TAR_FILTER_ERR):
             _cleanup_failed_dest()
             raise
-        return dest_dir
+        except Exception as tar_exc:
+            # For .tar.zst/.tzst ONLY when Python lacks zstd codec (ReadError/CompressionError), fall back to bsdtar or 7z
+            if (
+                lower.endswith((".tar.zst", ".tzst"))
+                and isinstance(tar_exc, (tarfile.ReadError, _TAR_COMPRESSION_ERR))
+                and (bsdtar_bin or sevenz)
+            ):
+                if bsdtar_bin:
+                    _abort_if_cancelled()
+                    _reset_dest_for_attempt()
+                    try:
+                        _run_extractor_cmd(
+                            [bsdtar_bin, "-xf", _norm_cli_path(archive_path), "-C", _norm_cli_path(dest_dir)],
+                            register_proc=register_proc,
+                            unregister_proc=unregister_proc,
+                        )
+                        return dest_dir
+                    except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError, _TAR_FILTER_ERR):
+                        _cleanup_failed_dest()
+                        raise
+                    except Exception:
+                        _abort_if_cancelled()
+                if sevenz:
+                    _abort_if_cancelled()
+                    _reset_dest_for_attempt()
+                    try:
+                        _run_extractor_cmd(
+                            [sevenz, "x", "-y", f"-o{_norm_cli_path(dest_dir)}", _norm_cli_path(archive_path)],
+                            register_proc=register_proc,
+                            unregister_proc=unregister_proc,
+                        )
+                        inner_tars = [p for p in dest_dir.iterdir() if p.is_file() and p.name.lower().endswith(".tar")]
+                        if len(inner_tars) == 1:
+                            inner_t = inner_tars[0]
+                            _safe_extract_tar(inner_t, dest_dir, cancel_check=cancel_check)
+                            try:
+                                _safe_unlink(inner_t)
+                            except OSError:
+                                pass
+                        return dest_dir
+                    except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError, _TAR_FILTER_ERR):
+                        _cleanup_failed_dest()
+                        raise
+                    except Exception:
+                        _abort_if_cancelled()
+            _cleanup_failed_dest()
+            raise tar_exc
 
     clean_pwds: list[str] = []
     seen_pwds: set[str] = set()
@@ -1304,8 +1657,6 @@ def extract_archive(
         )
 
     candidates = (clean_pwds + [""]) if is_encrypted else ([""] + clean_pwds)
-    sevenz = find_7z()
-    bsdtar_bin = find_binary("bsdtar")
     last_exc: Exception | None = None
 
     def _run_7z(pw: str) -> None:
@@ -1475,10 +1826,17 @@ def extract_archive(
         raise _password_failure_error()
 
     is_split_rar_num = bool(re.search(r"\.rar\.\d{3}$", lower))
-    is_split_tar_num = bool(re.search(r"\.tar\.(?:gz|xz|bz2|zst)\.\d{3}$", lower))
+    is_split_tar_num = bool(
+        re.search(r"\.(?:tgz|txz|tbz2|tzst|tar(?:\.(?:gz|xz|bz2|zst))?)\.\d{3}$", lower)
+    )
 
     if lower.endswith(".rar") or is_split_rar_num:
         unrar = find_unrar()
+        if is_encrypted and not unrar and not sevenz:
+            _cleanup_failed_dest()
+            raise RuntimeError(
+                "Encrypted RAR archives require 7-Zip or WinRAR (Windows tar.exe / bsdtar cannot decrypt RAR)"
+            )
         if unrar or sevenz or bsdtar_bin:
             for pw in candidates:
                 if unrar and pw != "-":
@@ -1518,11 +1876,11 @@ def extract_archive(
                         if _is_non_password_fatal(exc):
                             _cleanup_failed_dest()
                             raise
-                if bsdtar_bin and (pw or not is_encrypted):
+                if bsdtar_bin and not is_encrypted and not pw:
                     _abort_if_cancelled()
                     _reset_dest_for_attempt()
                     try:
-                        _run_bsdtar(pw)
+                        _run_bsdtar("")
                         return dest_dir
                     except Exception as exc:
                         _abort_if_cancelled()
@@ -1531,27 +1889,25 @@ def extract_archive(
                             _cleanup_failed_dest()
                             raise
             raise _password_failure_error()
+        raise RuntimeError(
+            "No RAR extractor available (install 7-Zip, WinRAR, or ensure Windows System32\\tar.exe / libarchive bsdtar is available)"
+        )
 
-    if lower.endswith(".7z") or _SPLIT_NUM_RE.match(name):
-        if sevenz or (bsdtar_bin and lower.endswith(".7z")):
+    m_split_num = _SPLIT_NUM_RE.match(name)
+    if lower.endswith(".7z") or m_split_num:
+        has_py7zr = py7zr is not None
+        if lower.endswith(".7z") and is_encrypted and not sevenz and not has_py7zr:
+            _cleanup_failed_dest()
+            raise RuntimeError(
+                "Encrypted 7z archives require 7-Zip or py7zr (Windows tar.exe / bsdtar cannot decrypt 7z)"
+            )
+        if lower.endswith(".7z") and (sevenz or has_py7zr or bsdtar_bin):
             for pw in candidates:
                 if sevenz:
                     _abort_if_cancelled()
                     _reset_dest_for_attempt()
                     try:
                         _run_7z(pw)
-                        # If 7z reassembled a split .tar.*.001 into a single tar archive inside dest_dir, unpack it too
-                        if is_split_tar_num:
-                            inner_files = [p for p in dest_dir.iterdir() if p.is_file()]
-                            if len(inner_files) == 1 and inner_files[0].name.lower().endswith(
-                                (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar")
-                            ):
-                                reassembled = inner_files[0]
-                                _safe_extract_tar(reassembled, dest_dir, cancel_check=cancel_check)
-                                try:
-                                    _safe_unlink(reassembled)
-                                except OSError:
-                                    pass
                         return dest_dir
                     except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
                         _cleanup_failed_dest()
@@ -1562,11 +1918,26 @@ def extract_archive(
                         if _is_non_password_fatal(exc):
                             _cleanup_failed_dest()
                             raise
-                if bsdtar_bin and lower.endswith(".7z") and (pw or not is_encrypted):
+                if has_py7zr:
                     _abort_if_cancelled()
                     _reset_dest_for_attempt()
                     try:
-                        _run_bsdtar(pw)
+                        _safe_extract_py7zr(archive_path, dest_dir, password=pw, cancel_check=cancel_check)
+                        return dest_dir
+                    except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
+                        _cleanup_failed_dest()
+                        raise
+                    except Exception as p7_exc:
+                        _abort_if_cancelled()
+                        last_exc = p7_exc
+                        if _is_non_password_fatal(p7_exc):
+                            _cleanup_failed_dest()
+                            raise
+                if bsdtar_bin and not is_encrypted and not pw:
+                    _abort_if_cancelled()
+                    _reset_dest_for_attempt()
+                    try:
+                        _run_bsdtar("")
                         return dest_dir
                     except Exception as exc:
                         _abort_if_cancelled()
@@ -1575,6 +1946,177 @@ def extract_archive(
                             _cleanup_failed_dest()
                             raise
             raise _password_failure_error()
+
+        if m_split_num:
+            if sevenz:
+                for pw in candidates:
+                    _abort_if_cancelled()
+                    _reset_dest_for_attempt()
+                    try:
+                        _run_7z(pw)
+                        if is_split_tar_num:
+                            inner_files = [p for p in dest_dir.iterdir() if p.is_file()]
+                            if len(inner_files) == 1 and inner_files[0].name.lower().endswith(
+                                (".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst", ".tar")
+                            ):
+                                reassembled = inner_files[0]
+                                _safe_extract_tar(reassembled, dest_dir, cancel_check=cancel_check)
+                                try:
+                                    _safe_unlink(reassembled)
+                                except OSError:
+                                    pass
+                        return dest_dir
+                    except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError, _TAR_FILTER_ERR):
+                        _cleanup_failed_dest()
+                        raise
+                    except Exception as exc:
+                        _abort_if_cancelled()
+                        last_exc = exc
+                        if _is_non_password_fatal(exc):
+                            _cleanup_failed_dest()
+                            raise
+                raise _password_failure_error()
+
+            # Pure-Python contiguous .001/.002/... byte-split volume reassembly fallback when 7-Zip is absent
+            base_inner = m_split_num.group("base")
+            if not base_inner.lower().endswith(".rar"):
+                vols: list[Path] = []
+                vol_idx = 1
+                total_vol_bytes = 0
+                while True:
+                    cand_v = archive_path.parent / f"{base_inner}.{vol_idx:03d}"
+                    if not cand_v.is_file():
+                        if Path(f"{cand_v}.aetherpart").exists() or any(
+                            (archive_path.parent / f"{base_inner}.{later_idx:03d}").exists()
+                            for later_idx in range(vol_idx + 1, vol_idx + 16)
+                        ):
+                            _cleanup_failed_dest()
+                            raise RuntimeError(f"Missing split archive volume: {cand_v.name}")
+                        break
+                    vols.append(cand_v)
+                    total_vol_bytes += cand_v.stat().st_size
+                    vol_idx += 1
+                if vols:
+                    _ensure_disk_space(archive_path.parent, total_vol_bytes)
+                    joined_tmp = archive_path.parent / (
+                        f".__aether_joined_{uuid.uuid4().hex[:8]}_{sanitize_filename(base_inner, 'joined.bin', unquote_name=False)}"
+                    )
+                    try:
+                        with open(_win_long_fs_path(joined_tmp), "wb") as out_fp:
+                            for vp in vols:
+                                if cancel_check is not None and cancel_check():
+                                    raise _DownloadCancelled()
+                                with open(_win_long_fs_path(vp), "rb") as in_fp:
+                                    while True:
+                                        if cancel_check is not None and cancel_check():
+                                            raise _DownloadCancelled()
+                                        blk = in_fp.read(512 * 1024)
+                                        if not blk:
+                                            break
+                                        out_fp.write(blk)
+                        if not is_encrypted and detect_archive_file_encryption(joined_tmp) is True:
+                            is_encrypted = True
+                            if not clean_pwds:
+                                raise _ArchivePasswordError(
+                                    "Archive is password-protected (add passwords in Settings → Archive Passwords)"
+                                )
+                            candidates = clean_pwds + [""]
+                        joined_low = base_inner.lower()
+                        if joined_low.endswith(".zip"):
+                            for pw in candidates:
+                                _abort_if_cancelled()
+                                _reset_dest_for_attempt()
+                                try:
+                                    _safe_extract_zip(joined_tmp, dest_dir, password=pw, cancel_check=cancel_check)
+                                    break
+                                except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
+                                    raise
+                                except Exception as z_exc:
+                                    last_exc = z_exc
+                                    if bsdtar_bin and (pw or not is_encrypted):
+                                        _reset_dest_for_attempt()
+                                        try:
+                                            _run_extractor_cmd(
+                                                (
+                                                    [bsdtar_bin, "--passphrase", pw, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)]
+                                                    if pw
+                                                    else [bsdtar_bin, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)]
+                                                ),
+                                                register_proc=register_proc,
+                                                unregister_proc=unregister_proc,
+                                            )
+                                            break
+                                        except Exception as b_exc:
+                                            last_exc = b_exc
+                            else:
+                                raise _password_failure_error()
+                        elif joined_low.endswith(
+                            (".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst", ".tar")
+                        ):
+                            _reset_dest_for_attempt()
+                            try:
+                                _safe_extract_tar(joined_tmp, dest_dir, cancel_check=cancel_check)
+                            except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError, _TAR_FILTER_ERR):
+                                raise
+                            except (tarfile.ReadError, _TAR_COMPRESSION_ERR):
+                                if joined_low.endswith((".tar.zst", ".tzst")) and bsdtar_bin:
+                                    _reset_dest_for_attempt()
+                                    _run_extractor_cmd(
+                                        [bsdtar_bin, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)],
+                                        register_proc=register_proc,
+                                        unregister_proc=unregister_proc,
+                                    )
+                                else:
+                                    raise
+                        elif joined_low.endswith(".7z"):
+                            if is_encrypted and not has_py7zr:
+                                raise RuntimeError(
+                                    "Encrypted split 7z archives require 7-Zip or py7zr (Windows tar.exe / bsdtar cannot decrypt 7z)"
+                                )
+                            if not has_py7zr and not bsdtar_bin:
+                                raise RuntimeError("No 7-Zip / py7zr / bsdtar extractor available for split 7z archive")
+                            for pw in candidates:
+                                _abort_if_cancelled()
+                                if has_py7zr:
+                                    _reset_dest_for_attempt()
+                                    try:
+                                        _safe_extract_py7zr(joined_tmp, dest_dir, password=pw, cancel_check=cancel_check)
+                                        break
+                                    except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
+                                        raise
+                                    except Exception as p7_exc:
+                                        last_exc = p7_exc
+                                if bsdtar_bin and not is_encrypted and not pw:
+                                    _reset_dest_for_attempt()
+                                    try:
+                                        _run_extractor_cmd(
+                                            [bsdtar_bin, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)],
+                                            register_proc=register_proc,
+                                            unregister_proc=unregister_proc,
+                                        )
+                                        break
+                                    except Exception as b_exc:
+                                        last_exc = b_exc
+                            else:
+                                raise _password_failure_error()
+                        else:
+                            raise RuntimeError("No 7-Zip / bsdtar extractor available for split archive")
+                    except Exception:
+                        try:
+                            _safe_unlink(joined_tmp)
+                        except OSError:
+                            pass
+                        _cleanup_failed_dest()
+                        raise
+                    try:
+                        _safe_unlink(joined_tmp)
+                    except OSError:
+                        pass
+                    return dest_dir
+
+        raise RuntimeError(
+            "No 7z archive extractor available (install 7-Zip or ensure Windows System32\\tar.exe / py7zr is available)"
+        )
 
     return None
 
@@ -2143,6 +2685,7 @@ class DownloadManager:
                 bool(getattr(prev, "proxy_capture_affinity", True)),
                 str(getattr(prev, "proxy_hosts_filter", "") or ""),
                 bool(getattr(prev, "quota_auto_resume", True)),
+                bool(getattr(prev, "dual_stack_failover", True)),
             )
             self.settings = settings
             self._limiter.set_limit_kbps(settings.speed_limit_kbps)
@@ -2152,6 +2695,7 @@ class DownloadManager:
                 bool(getattr(settings, "proxy_capture_affinity", True)),
                 str(getattr(settings, "proxy_hosts_filter", "") or ""),
                 bool(getattr(settings, "quota_auto_resume", True)),
+                bool(getattr(settings, "dual_stack_failover", True)),
             )
         if prev_proxy_sig != new_proxy_sig:
             self._refresh_quota_paused_items()
@@ -2212,6 +2756,8 @@ class DownloadManager:
             ).strip().lower()
             eff_hk = "" if (is_deb and bypass_debrid) else raw_hk
 
+            eff_target_url = self._target_url_for_item(it)
+
             if reconcile_routes:
                 low_u = (it.url or "").lower()
                 if low_u.startswith("data:"):
@@ -2225,14 +2771,79 @@ class DownloadManager:
 
                 cur_rid = str(it.route_id or "direct").strip() or "direct"
                 cur_lbl = str(it.route_label or "")
+                ds_enabled = bool(getattr(self.settings, "dual_stack_failover", True))
                 if (
                     eff_eng in ("data", "ftp", "torrent")
                     or (it.url and is_loopback_url(it.url))
                     or (is_deb and bypass_debrid)
-                    or mode not in ("auto_rotate", "always_proxy")
-                    or not ProxyManager._matches_hosts_filter(hosts_filter, eff_hk, it.url)
+                    or (
+                        mode in ("auto_rotate", "always_proxy")
+                        and not ProxyManager._matches_hosts_filter(hosts_filter, eff_hk, it.url)
+                    )
                 ):
                     target_rid, target_lbl = "direct", ""
+                elif mode not in ("auto_rotate", "always_proxy"):
+                    if (
+                        ds_enabled
+                        and eff_hk
+                        and is_ip_scoped_quota_host(eff_hk, it.url)
+                        and self.quotas.get_active_cooldown(eff_hk, "direct") > ts
+                    ):
+                        try:
+                            rt = self.proxies.select_route(
+                                self.settings,
+                                host_key=eff_hk,
+                                url=it.url,
+                                target_url=eff_target_url,
+                                is_debrid=is_deb,
+                                preferred_route_id=cur_rid if cur_rid in DUAL_STACK_DIRECT_IDS else "",
+                                allow_dns_lookup=False,
+                            )
+                        except NoHealthyProxyError:
+                            rt = RouteSpec.direct()
+                        target_rid = rt.route_id
+                        target_lbl = "" if rt.route_id == "direct" else rt.label
+                    else:
+                        target_rid, target_lbl = "direct", ""
+                elif cur_rid in DUAL_STACK_DIRECT_IDS:
+                    ds_cands = (
+                        self.proxies._dual_stack_route_ids(
+                            self.settings,
+                            eff_hk,
+                            it.url,
+                            target_url=eff_target_url,
+                            now=ts,
+                            allow_dns_lookup=False,
+                        )
+                        if (mode == "auto_rotate" and ds_enabled and eff_hk)
+                        else []
+                    )
+                    if (
+                        cur_rid in ds_cands
+                        and self.quotas.get_active_cooldown(eff_hk, "direct") > ts
+                        and self.quotas.get_active_cooldown(eff_hk, cur_rid) <= ts
+                        and not live_labels
+                    ):
+                        rt_ds = ProxyManager._mint_dual_stack_route(cur_rid)
+                        target_rid, target_lbl = rt_ds.route_id, rt_ds.label
+                    else:
+                        try:
+                            rt = self.proxies.select_route(
+                                self.settings,
+                                host_key=eff_hk,
+                                url=it.url,
+                                target_url=eff_target_url,
+                                is_debrid=is_deb,
+                                allow_dns_lookup=False,
+                            )
+                        except NoHealthyProxyError:
+                            rt = RouteSpec.direct()
+                        target_rid = rt.route_id
+                        target_lbl = (
+                            ""
+                            if rt.route_id == "direct"
+                            else re.sub(r"[\x00-\x1f\x7f]+", " ", str(rt.label or "")).strip()[:80]
+                        )
                 elif cur_rid != "direct":
                     pid = base_proxy_id(cur_rid)
                     keep = pid in live_labels
@@ -2252,14 +2863,16 @@ class DownloadManager:
                                 self.settings,
                                 host_key=eff_hk,
                                 url=it.url,
+                                target_url=eff_target_url,
                                 is_debrid=is_deb,
+                                allow_dns_lookup=False,
                             )
                         except NoHealthyProxyError:
                             rt = RouteSpec.direct()
                         target_rid = rt.route_id
                         target_lbl = (
                             ""
-                            if rt.is_direct
+                            if rt.route_id == "direct"
                             else re.sub(r"[\x00-\x1f\x7f]+", " ", str(rt.label or "")).strip()[:80]
                         )
                 elif mode == "always_proxy" or (
@@ -2273,14 +2886,16 @@ class DownloadManager:
                             self.settings,
                             host_key=eff_hk,
                             url=it.url,
+                            target_url=eff_target_url,
                             is_debrid=is_deb,
+                            allow_dns_lookup=False,
                         )
                     except NoHealthyProxyError:
                         rt = RouteSpec.direct()
                     target_rid = rt.route_id
                     target_lbl = (
                         ""
-                        if rt.is_direct
+                        if rt.route_id == "direct"
                         else re.sub(r"[\x00-\x1f\x7f]+", " ", str(rt.label or "")).strip()[:80]
                     )
                 else:
@@ -2297,7 +2912,9 @@ class DownloadManager:
                         self.settings,
                         raw_hk,
                         url=it.url,
+                        target_url=eff_target_url,
                         is_debrid=is_deb,
+                        allow_dns_lookup=False,
                     )
                     if not cands:
                         # Under always_proxy with 0 healthy proxies, keep active quota timer paused rather than
@@ -2345,8 +2962,57 @@ class DownloadManager:
             self.db.upsert_downloads_batch(changed)
         return changed
 
+    @staticmethod
+    def _target_url_for_item(it: DownloadItem) -> str:
+        hk = str(getattr(it, "host_key", "") or "").strip().lower()
+        raw_u = str(getattr(it, "url", "") or "").strip()
+        if getattr(it, "engine", "") == "mega" or hk == "mega" or parse_mega_url(raw_u) is not None:
+            return ""
+        res = str(getattr(it, "resolved_url", "") or "").strip()
+        if res and res.startswith(("http://", "https://")) and not is_loopback_url(res):
+            return res
+        return ""
+
+    def _prewarm_dual_stack_for_paused(self) -> None:
+        """Warm target dual-stack DNS cache OUTSIDE `self._lock` for quota-paused & direct-cooled queued items."""
+        now_ts = time.time()
+        with self._lock:
+            if self._reconnect_pending or not bool(getattr(self.settings, "dual_stack_failover", True)):
+                return
+            targets: list[tuple[str, str]] = []
+            for it in self._items.values():
+                if not it.url:
+                    continue
+                hk = (
+                    it.host_key
+                    or host_key_from_url(it.url)
+                    or host_key_from_url(it.resolved_url or "")
+                ).strip().lower()
+                if (it.status == "paused" and it.quota_reset_at > 0.0) or (
+                    it.status == "queued" and hk and self.quotas.get_active_cooldown(hk, "direct") > now_ts
+                ):
+                    eff_u = self._target_url_for_item(it) or it.url
+                    targets.append((eff_u, hk))
+        if not targets:
+            return
+        fam_fn = getattr(self.proxies, "detect_local_ip_families", None)
+        ds_fn = getattr(self.proxies, "resolve_target_dual_stack_order", None)
+        if not callable(fam_fn) or not callable(ds_fn):
+            return
+        if not fam_fn().get("dual_stack"):
+            return
+        seen: set[tuple[str, str]] = set()
+        for u, hk in targets:
+            if (u, hk) not in seen:
+                seen.add((u, hk))
+                try:
+                    ds_fn(u, hk, allow_dns_lookup=True)
+                except Exception:
+                    pass
+
     def reconcile_proxy_routes(self, *, emit: bool = True) -> int:
         """Reconcile non-active item proxy badges (`Via:`) and refresh/wake eligible quota-paused downloads."""
+        self._prewarm_dual_stack_for_paused()
         with self._lock:
             changed = self._reconcile_proxy_routes_locked(reconcile_routes=True)
         if changed and emit:
@@ -2355,6 +3021,7 @@ class DownloadManager:
 
     def _refresh_quota_paused_items(self) -> int:
         """Internal settings-change reconciliation hook (keeps `reconcile_proxy_routes()` single-dispatch from bridge)."""
+        self._prewarm_dual_stack_for_paused()
         with self._lock:
             changed = self._reconcile_proxy_routes_locked(reconcile_routes=True)
         if changed:
@@ -3270,7 +3937,9 @@ class DownloadManager:
             self.settings,
             eff_hk,
             url=item.url,
+            target_url=self._target_url_for_item(item),
             is_debrid=self._is_debrid_item(item),
+            allow_dns_lookup=False,
         )
         if not cands:
             now = time.time()
@@ -3823,6 +4492,8 @@ class DownloadManager:
     def _scheduler_loop(self) -> None:
         last_sample = time.monotonic()
         last_quota_recheck = 0.0
+        last_ds_prewarm = time.monotonic()
+        startup_prewarm_pending = bool(self._items)
         last_proxy_gen = self.proxies.state_generation()
         while not self._stop_manager.is_set():
             started_any = False
@@ -3830,6 +4501,11 @@ class DownloadManager:
             has_active = False
             graph_draining = False
             try:
+                now_pre_mono = time.monotonic()
+                if startup_prewarm_pending or (now_pre_mono - last_ds_prewarm) >= 1.0:
+                    startup_prewarm_pending = False
+                    last_ds_prewarm = now_pre_mono
+                    self._prewarm_dual_stack_for_paused()
                 with self._lock:
                     finished = [did for did, t in self._active_threads.items() if not t.is_alive()]
                     for did in finished:
@@ -3944,6 +4620,29 @@ class DownloadManager:
             time.sleep(0.25)
 
     @staticmethod
+    def _is_target_addr_family_error(exc: BaseException) -> bool:
+        cur: BaseException | None = exc
+        visited: set[int] = set()
+        while cur is not None and id(cur) not in visited:
+            visited.add(id(cur))
+            if isinstance(cur, socket.gaierror):
+                return True
+            cur = cur.__cause__ or cur.__context__
+        msg_low = str(exc or "").lower()
+        return any(
+            marker in msg_low
+            for marker in (
+                "address family for hostname not supported",
+                "address family not supported",
+                "no address associated with hostname",
+                "name or service not known",
+                "nodename nor servname provided",
+                "getaddrinfo failed",
+                "no data record of requested type",
+            )
+        )
+
+    @staticmethod
     def _is_proxy_transport_error(exc: Exception, *, made_progress: bool) -> bool:
         if isinstance(exc, httpx.ProxyError):
             return True
@@ -3974,10 +4673,13 @@ class DownloadManager:
         *,
         cookie_jar: Any,
         proxy_url: str | None,
+        local_address: str | None = None,
         fallback_host_key: str = "",
     ) -> list[Any] | None:
         bypass_debrid = bool(getattr(self.settings, "proxy_bypass_debrid", True))
         extra_deb_kw: dict[str, Any] = {} if bypass_debrid else {"proxy_bypass_debrid": False}
+        if local_address:
+            extra_deb_kw["local_address"] = local_address
         try:
             try:
                 return resolve_file_host(
@@ -3992,7 +4694,7 @@ class DownloadManager:
             except TypeError as texc:
                 if "unexpected keyword argument" not in str(texc):
                     raise
-                if extra_deb_kw and "proxy_bypass_debrid" in str(texc):
+                if extra_deb_kw and ("proxy_bypass_debrid" in str(texc) or "local_address" in str(texc)):
                     try:
                         return resolve_file_host(
                             target_url,
@@ -4123,6 +4825,7 @@ class DownloadManager:
                         )
                         bytes_before = int(it_cur.downloaded_bytes or 0)
                         cur_fname = it_cur.filename
+                        cur_target_url = self._target_url_for_item(it_cur)
 
                     sticky_pref = route_hops == 0 and is_captured
                     pref_rid = (
@@ -4136,9 +4839,11 @@ class DownloadManager:
                             self.settings,
                             host_key=eff_hk,
                             url=raw_url,
+                            target_url=cur_target_url,
                             is_debrid=is_debrid_item,
                             exclude_routes=tried_routes,
                             preferred_route_id=pref_rid,
+                            allow_direct_fallback=(False if "direct" in tried_routes else None),
                             sticky_preferred=sticky_pref,
                         )
                     except NoHealthyProxyError as nhp_exc:
@@ -4160,6 +4865,7 @@ class DownloadManager:
                                 self.settings,
                                 eff_hk,
                                 url=raw_url,
+                                target_url=cur_target_url,
                                 is_debrid=is_debrid_item,
                             )
                             if cands:
@@ -4177,7 +4883,7 @@ class DownloadManager:
                                     )
                                     return
                         raise
-                    new_label = "" if current_route.is_direct else current_route.label
+                    new_label = "" if current_route.route_id == "direct" else current_route.label
 
                     route_changed = False
                     with self._lock:
@@ -4190,7 +4896,9 @@ class DownloadManager:
                     if route_changed:
                         self._emit_update(force=True)
                     if route_hops > 0 and current_route.route_id != prev_route_id and self._on_toast:
-                        disp_target = "Direct connection" if current_route.is_direct else (new_label or current_route.redacted_url)
+                        disp_target = new_label or (
+                            "Direct connection" if current_route.is_direct else current_route.redacted_url
+                        )
                         try:
                             self._on_toast(
                                 "Switched Network Route",
@@ -4201,11 +4909,11 @@ class DownloadManager:
                             pass
 
                     try:
-                        p_kw: dict[str, Any] = (
-                            {"proxy_url": current_route.proxy_url}
-                            if current_route.proxy_url is not None
-                            else {}
-                        )
+                        p_kw: dict[str, Any] = {}
+                        if current_route.proxy_url is not None:
+                            p_kw["proxy_url"] = current_route.proxy_url
+                        if getattr(current_route, "local_address", ""):
+                            p_kw["local_address"] = current_route.local_address
                         if engine == "mega":
                             try:
                                 final_path = self._download_mega(
@@ -4250,7 +4958,7 @@ class DownloadManager:
                                     ) from pexc
                                 raise
 
-                        if not current_route.is_direct:
+                        if current_route.route_id != "direct":
                             self.proxies.report_route_success(current_route.route_id)
                         break
 
@@ -4305,11 +5013,18 @@ class DownloadManager:
                         if worker_should_stop():
                             raise _DownloadPaused()
 
+                        non_ip_locked = (q_hk in ("mega", "pixeldrain")) or (engine == "mega")
+                        post_hop_target_url = (
+                            ""
+                            if (not non_ip_locked and not is_captured and (is_file_host(raw_url) or is_debrid_item))
+                            else cur_target_url
+                        )
                         can_hop = route_hops <= MAX_ROUTE_FAILOVER_HOPS and self.proxies.has_alternate_route(
                             self.settings,
                             q_hk,
                             tried_routes,
                             url=raw_url,
+                            target_url=post_hop_target_url,
                             is_debrid=is_debrid_item,
                         )
                         if not can_hop and is_rot_circuit and base_pid not in tried_routes:
@@ -4328,7 +5043,6 @@ class DownloadManager:
 
                         if can_hop:
                             # Prepare item state for seamless failover to next route
-                            non_ip_locked = (q_hk in ("mega", "pixeldrain")) or (engine == "mega")
                             if not non_ip_locked:
                                 stale_part: Path | None = None
                                 with self._lock:
@@ -4375,8 +5089,12 @@ class DownloadManager:
                             if worker_should_stop():
                                 raise _DownloadPaused()
                             if rec_res.get("ok"):
-                                self.quotas.clear_cooldown(q_hk, route_id="direct")
-                                tried_routes.discard("direct")
+                                inv_fn = getattr(self.proxies, "invalidate_local_ip_cache", None)
+                                if callable(inv_fn):
+                                    inv_fn()
+                                for d_rid in ("direct", *DUAL_STACK_DIRECT_IDS):
+                                    self.quotas.clear_cooldown(q_hk, route_id=d_rid)
+                                    tried_routes.discard(d_rid)
                                 non_ip_locked = (q_hk in ("mega", "pixeldrain")) or (engine == "mega")
                                 if not non_ip_locked:
                                     stale_part_r: Path | None = None
@@ -4425,28 +5143,39 @@ class DownloadManager:
                             it_after = self._items.get(download_id)
                             bytes_now = int(it_after.downloaded_bytes or 0) if it_after else bytes_before
                         made_progress = bytes_now > bytes_before
-                        if not current_route.is_direct and self._is_proxy_transport_error(
+                        if current_route.route_id != "direct" and self._is_proxy_transport_error(
                             t_exc, made_progress=made_progress
                         ):
-                            self.proxies.report_route_failure(
-                                current_route.route_id,
-                                self._redact_err(t_exc, current_route.password),
+                            is_ds_addr_err = (
+                                current_route.route_id in DUAL_STACK_DIRECT_IDS
+                                and self._is_target_addr_family_error(t_exc)
                             )
+                            if not is_ds_addr_err:
+                                self.proxies.report_route_failure(
+                                    current_route.route_id,
+                                    self._redact_err(t_exc, current_route.password),
+                                )
                             base_pid = base_proxy_id(current_route.route_id)
                             tried_routes.add(current_route.route_id)
                             tried_routes.add(base_pid)
                             route_hops += 1
 
+                            post_err_target_url = (
+                                ""
+                                if (not made_progress and not is_captured and is_file_host(raw_url))
+                                else cur_target_url
+                            )
                             has_proxy_alt = route_hops <= MAX_ROUTE_FAILOVER_HOPS and self.proxies.has_alternate_route(
                                 self.settings,
                                 eff_hk,
                                 tried_routes,
                                 url=raw_url,
+                                target_url=post_err_target_url,
                                 is_debrid=is_debrid_item,
                             )
                             cur_mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
                             direct_untried_ok = (
-                                cur_mode == "auto_rotate"
+                                cur_mode in ("off", "auto_rotate")
                                 and "direct" not in tried_routes
                                 and (not eff_hk or self.quotas.get_active_cooldown(eff_hk, "direct") <= time.time())
                             )
@@ -4844,6 +5573,7 @@ class DownloadManager:
         cancel_ev: threading.Event,
         *,
         proxy_url: str | None = None,
+        local_address: str | None = None,
     ) -> Path:
         with self._lock:
             item = self._items.get(download_id)
@@ -4913,10 +5643,12 @@ class DownloadManager:
         if not resolved_url or resolved_url == orig_url or parse_mega_url(resolved_url) is not None:
             try:
                 try:
+                    rm_kw = {"local_address": local_address} if local_address else {}
                     resolved_items = resolve_mega_url(
                         orig_url,
                         proxy_url=proxy_url,
                         raise_on_cooldown=True,
+                        **rm_kw,
                     )
                 except TypeError as texc:
                     if "unexpected keyword argument" not in str(texc):
@@ -5084,12 +5816,14 @@ class DownloadManager:
                 "on_chunks_update": on_chunks_update,
             }
             try:
+                sm_kw = {"local_address": local_address} if local_address else {}
                 stream_mega_file(
                     orig_url,
                     resolved_url,
                     part_path,
                     proxy_url=proxy_url,
                     throttle=self._limiter,
+                    **sm_kw,
                     **mega_kwargs,
                 )
             except TypeError as texc:
@@ -5765,6 +6499,7 @@ class DownloadManager:
         cancel_ev: threading.Event,
         *,
         proxy_url: str | None = None,
+        local_address: str | None = None,
     ) -> Path:
         with self._lock:
             item = self._items.get(download_id)
@@ -5822,6 +6557,7 @@ class DownloadManager:
                             orig_url,
                             cookie_jar=cookie_jar,
                             proxy_url=proxy_url,
+                            local_address=local_address,
                         )
                         or []
                     )
@@ -5932,7 +6668,7 @@ class DownloadManager:
             except httpx.ProxyError:
                 raise
             except (httpx.ConnectError, httpx.ConnectTimeout):
-                if proxy_url:
+                if proxy_url or local_address:
                     raise
             except RuntimeError:
                 raise
@@ -6079,6 +6815,7 @@ class DownloadManager:
                             orig_url,
                             cookie_jar=cookie_jar,
                             proxy_url=proxy_url,
+                            local_address=local_address,
                             fallback_host_key=host_key,
                         )
                         or []
@@ -6166,6 +6903,7 @@ class DownloadManager:
                         cookies=cookie_jar,
                         expect_file=expect_file,
                         proxy_url=proxy_url,
+                        local_address=local_address,
                     )
                     break
                 except _DownshiftToSingleStream as ds_exc:
@@ -6320,6 +7058,7 @@ class DownloadManager:
                     expect_file=expect_file,
                     refresh_url_cb=_refresh_expired_host_url,
                     proxy_url=proxy_url,
+                    local_address=local_address,
                 )
 
         http_ok = False
@@ -6344,6 +7083,7 @@ class DownloadManager:
                     refresh_url_cb=_refresh_expired_host_url,
                     prefer_cffi_first=(quality_label == "Captured"),
                     proxy_url=proxy_url,
+                    local_address=local_address,
                 )
                 if handoff is not None:
                     mode = handoff[0]
@@ -6367,6 +7107,7 @@ class DownloadManager:
                             refresh_url_cb=_refresh_expired_host_url,
                             prefer_cffi_first=(quality_label == "Captured"),
                             proxy_url=proxy_url,
+                            local_address=local_address,
                         )
             else:
                 self._run_single_stream_http(
@@ -6384,6 +7125,7 @@ class DownloadManager:
                     refresh_url_cb=_refresh_expired_host_url,
                     prefer_cffi_first=(quality_label == "Captured"),
                     proxy_url=proxy_url,
+                    local_address=local_address,
                 )
             http_ok = True
         finally:
@@ -6544,6 +7286,7 @@ class DownloadManager:
         cookies: Any = None,
         expect_file: bool = False,
         proxy_url: str | None = None,
+        local_address: str | None = None,
     ) -> None:
         num_chunks = max(1, min(MAX_CHUNKS_PER_DOWNLOAD, int(num_chunks or 1)))
         if cancel_ev.is_set():
@@ -6725,6 +7468,7 @@ class DownloadManager:
                 try:
                     with make_http_client(
                         proxy_url=proxy_url,
+                        local_address=local_address,
                         target_url=url,
                         follow_redirects=True,
                         timeout=httpx.Timeout(30.0, connect=10.0),
@@ -7045,7 +7789,7 @@ class DownloadManager:
                                         was_self_ok_c = worker_id in ever_healthy
                                     if (
                                         isinstance(c_exc, (httpx.ConnectError, httpx.ConnectTimeout))
-                                        and proxy_url
+                                        and (proxy_url or local_address)
                                         and not has_any_healthy
                                     ):
                                         abort_ev.set()
@@ -7244,6 +7988,7 @@ class DownloadManager:
         refresh_url_cb: Callable[[], tuple[str, dict[str, str]] | None] | None = None,
         prefer_cffi_first: bool = False,
         proxy_url: str | None = None,
+        local_address: str | None = None,
     ) -> tuple[Any, ...] | None:
         """Stream-First dynamic multi-chunk engine:
         1. Opens Connection 0 with ONE virgin GET from byte 0 (zero HEAD / pre-flight probes,
@@ -7260,6 +8005,7 @@ class DownloadManager:
         burst_429_retries = 0
         url_refreshed = False
         cd_applied = [False]
+        initial_existing = part_path.stat().st_size if (part_path.exists() and supports_range) else 0
         fallback_host = host_key or (urlparse(url).hostname or "").lower() or "http"
 
         raw_hdrs0, eff_cookies = merge_cookie_header_into_jar(
@@ -7268,6 +8014,7 @@ class DownloadManager:
 
         with make_http_client(
             proxy_url=proxy_url,
+            local_address=local_address,
             target_url=url,
             follow_redirects=True,
             timeout=httpx.Timeout(30.0, connect=10.0),
@@ -7333,6 +8080,7 @@ class DownloadManager:
                                     cd_applied,
                                     cookies=cookies,
                                     proxy_url=proxy_url,
+                                    local_address=local_address,
                                 )
                             finally:
                                 if quota_buf[0] > 0 and host_key:
@@ -7603,6 +8351,7 @@ class DownloadManager:
                                     if cli_w is None:
                                         cli_w = make_http_client(
                                             proxy_url=proxy_url,
+                                            local_address=local_address,
                                             target_url=stream_url,
                                             follow_redirects=True,
                                             timeout=httpx.Timeout(30.0, connect=10.0),
@@ -7861,6 +8610,7 @@ class DownloadManager:
                             try:
                                 with make_http_client(
                                     proxy_url=proxy_url,
+                                    local_address=local_address,
                                     target_url=stream_url,
                                     follow_redirects=True,
                                     timeout=httpx.Timeout(12.0, connect=5.0),
@@ -8416,7 +9166,7 @@ class DownloadManager:
                 ):
                     raise
                 except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
-                    if proxy_url:
+                    if proxy_url or local_address:
                         raise c_exc
                     attempt += 1
                     if should_stop() or attempt > MAX_CHUNK_RETRIES:
@@ -8541,11 +9291,26 @@ class DownloadManager:
         cd_applied: list[bool],
         cookies: Any = None,
         proxy_url: str | None = None,
+        local_address: str | None = None,
     ) -> tuple[bool, Path]:
+        clean_local = str(local_address or "").strip()
+        norm_cffi_proxy = normalize_proxy_url(proxy_url)
         try:
+            import curl_cffi  # type: ignore[import-not-found]
             from curl_cffi import requests as curl_requests  # type: ignore[import-not-found]
         except Exception:
             return False, part_path
+        cffi_curl_opts: dict[Any, Any] = {}
+        if clean_local and not norm_cffi_proxy and not is_loopback_url(url):
+            curl_opt_cls = getattr(curl_cffi, "CurlOpt", None)
+            ipres_opt = getattr(curl_opt_cls, "IPRESOLVE", None) if curl_opt_cls is not None else None
+            if ipres_opt is None:
+                return False, part_path
+            cffi_curl_opts[ipres_opt] = 2 if ":" in clean_local else 1
+            if clean_local not in ("0.0.0.0", "::"):
+                iface_opt = getattr(curl_opt_cls, "INTERFACE", None)
+                if iface_opt is not None:
+                    cffi_curl_opts[iface_opt] = clean_local
         try:
             with curl_requests.Session(impersonate="chrome") as sess:
                 cffi_cookies: Any = None
@@ -8609,12 +9374,26 @@ class DownloadManager:
                 get_kwargs: dict[str, Any] = {"headers": req_headers, "stream": True, "timeout": 30}
                 if cffi_cookies:
                     get_kwargs["cookies"] = cffi_cookies
-                norm_cffi_proxy = normalize_proxy_url(proxy_url)
+                applied_setopt = False
+                if cffi_curl_opts:
+                    sess_curl = getattr(sess, "curl", None)
+                    setopt_fn = getattr(sess_curl, "setopt", None)
+                    if callable(setopt_fn):
+                        for opt_k, opt_v in cffi_curl_opts.items():
+                            setopt_fn(opt_k, opt_v)
+                        applied_setopt = True
+                    get_kwargs["curl_options"] = dict(cffi_curl_opts)
                 if norm_cffi_proxy and not is_loopback_url(url):
                     get_kwargs["proxies"] = {"http": norm_cffi_proxy, "https": norm_cffi_proxy}
-                elif is_loopback_url(url):
+                elif is_loopback_url(url) or clean_local:
                     get_kwargs["proxies"] = {"http": None, "https": None}
-                resp = sess.get(url, **get_kwargs)
+                try:
+                    resp = sess.get(url, **get_kwargs)
+                except TypeError as cffi_te:
+                    if not cffi_curl_opts or "curl_options" not in str(cffi_te) or not applied_setopt:
+                        return False, part_path
+                    get_kwargs.pop("curl_options", None)
+                    resp = sess.get(url, **get_kwargs)
                 stream_started = False
                 try:
                     if resp.status_code >= 400:
@@ -8728,12 +9507,14 @@ class DownloadManager:
         refresh_url_cb: Callable[[], tuple[str, dict[str, str]] | None] | None = None,
         prefer_cffi_first: bool = False,
         proxy_url: str | None = None,
+        local_address: str | None = None,
     ) -> None:
         part_path.parent.mkdir(parents=True, exist_ok=True)
         attempt = 0
         burst_429_retries = 0
         url_refreshed = False
         cd_applied = [False]
+        initial_existing = part_path.stat().st_size if (part_path.exists() and supports_range) else 0
         fallback_host = host_key or (urlparse(url).hostname or "").lower() or "http"
         _init_h, eff_cookies = merge_cookie_header_into_jar(
             self._http_headers(url, extra_headers), cookies, url
@@ -8741,6 +9522,7 @@ class DownloadManager:
 
         with make_http_client(
             proxy_url=proxy_url,
+            local_address=local_address,
             target_url=url,
             follow_redirects=True,
             timeout=httpx.Timeout(30.0, connect=10.0),
@@ -8843,6 +9625,7 @@ class DownloadManager:
                                 cd_applied,
                                 cookies=cookies,
                                 proxy_url=proxy_url,
+                                local_address=local_address,
                             )
                             if cffi_ok:
                                 break
@@ -8867,6 +9650,7 @@ class DownloadManager:
                                 cd_applied,
                                 cookies=cookies,
                                 proxy_url=proxy_url,
+                                local_address=local_address,
                             )
                             if cffi_ok:
                                 break
@@ -9003,7 +9787,7 @@ class DownloadManager:
                 ):
                     raise
                 except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
-                    if proxy_url and existing == 0:
+                    if (proxy_url or local_address) and existing <= initial_existing:
                         raise c_exc
                     attempt += 1
                     if should_stop() or attempt > MAX_CHUNK_RETRIES:
@@ -9039,6 +9823,7 @@ class DownloadManager:
         cancel_ev: threading.Event,
         *,
         proxy_url: str | None = None,
+        local_address: str | None = None,
     ) -> Path:
         if yt_dlp is None:
             raise RuntimeError("yt-dlp is not installed")
@@ -9274,8 +10059,11 @@ class DownloadManager:
         if cookie_opts:
             ydl_opts.update(cookie_opts)
         norm_ydl_proxy = normalize_proxy_url(proxy_url)
+        clean_ydl_local = str(local_address or "").strip()
         if norm_ydl_proxy and not is_loopback_url(url):
             ydl_opts["proxy"] = norm_ydl_proxy
+        elif clean_ydl_local and not is_loopback_url(url):
+            ydl_opts["source_address"] = clean_ydl_local
 
         def run_ydl(opts: dict[str, Any]) -> None:
             with ydl_state_lock:

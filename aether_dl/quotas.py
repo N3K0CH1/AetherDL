@@ -436,6 +436,7 @@ class QuotaTracker:
             if remaining > 0 and pct < 100.0 and soft > 0:
                 pct = 100.0
 
+            direct_route_ids = ("direct", "direct_ipv4", "direct_ipv6")
             direct_rc = next((rc for rc in route_cds if rc["route_id"] == "direct"), None)
             direct_reset = float(direct_rc["reset_at"]) if direct_rc else 0.0
             direct_rem = int(direct_rc["remaining_seconds"]) if direct_rc else 0
@@ -451,11 +452,13 @@ class QuotaTracker:
             proxy_cooling = sum(
                 1
                 for rc in route_cds
-                if rc["route_id"] != "direct"
+                if rc["route_id"] not in direct_route_ids
                 and ("#" in str(rc["route_id"]) or str(rc["route_id"]) not in circuit_bases)
             )
-            has_direct_cooling = direct_rc is not None or (not route_cds and remaining > 0)
-            route_cooling = proxy_cooling + (1 if has_direct_cooling else 0)
+            direct_family_cooling = sum(1 for rc in route_cds if rc["route_id"] in direct_route_ids)
+            if direct_family_cooling == 0 and not route_cds and remaining > 0:
+                direct_family_cooling = 1
+            route_cooling = proxy_cooling + direct_family_cooling
             active_route_cooldowns += route_cooling
             earliest_reset = min((float(rc["reset_at"]) for rc in route_cds), default=(reset_at if remaining > 0 else 0.0))
 

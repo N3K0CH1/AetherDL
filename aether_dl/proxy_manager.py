@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import ipaddress
 import os
 import re
@@ -14,6 +15,7 @@ import select
 import socket
 import socketserver
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -34,6 +36,9 @@ SUPPORTED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
 SOCKS_DEFAULT_PORTS = (1080, 9050, 9150)
 TOR_ISOLATE_PORTS = (9050, 9150)
 QUARANTINE_BACKOFF_SECONDS = (120.0, 300.0, 900.0)
+
+DUAL_STACK_DIRECT_IDS: tuple[str, str] = ("direct_ipv4", "direct_ipv6")
+_RFC2606_NON_PUBLIC_SUFFIXES: tuple[str, ...] = (".test", ".example", ".invalid", ".localhost", ".local")
 
 PROXY_PRESETS: dict[str, dict[str, Any]] = {
     "tor_local": {
@@ -66,7 +71,49 @@ PROXY_PRESETS: dict[str, dict[str, Any]] = {
         "tor_isolate": False,
         "priority": 5,
     },
+    "clash_local": {
+        "label": "Clash / Mihomo (7890)",
+        "scheme": "socks5h",
+        "host": "127.0.0.1",
+        "port": 7890,
+        "username": "",
+        "password": "",
+        "tor_isolate": False,
+        "priority": 7,
+    },
+    "v2ray_local": {
+        "label": "v2rayN / Xray (10808)",
+        "scheme": "socks5h",
+        "host": "127.0.0.1",
+        "port": 10808,
+        "username": "",
+        "password": "",
+        "tor_isolate": False,
+        "priority": 7,
+    },
+    "warp_local": {
+        "label": "Cloudflare WARP Proxy (40000)",
+        "scheme": "socks5h",
+        "host": "127.0.0.1",
+        "port": 40000,
+        "username": "",
+        "password": "",
+        "tor_isolate": False,
+        "priority": 5,
+    },
 }
+
+_LOCAL_SOCKS5_DISCOVERY_PROBES: tuple[tuple[str, str, str, int, bool, int, float], ...] = (
+    # (auto_id, label, host, port, tor_isolate, priority, timeout_s)
+    ("auto_mullvad_1080", "[Auto] Mullvad WireGuard (1080)", "10.64.0.1", 1080, False, 8, 0.12),
+    ("auto_v2ray_10808", "[Auto] v2rayN / Xray (10808)", "127.0.0.1", 10808, False, 7, 0.08),
+    ("auto_clash_7890", "[Auto] Clash / Mihomo (7890)", "127.0.0.1", 7890, False, 7, 0.08),
+    ("auto_clash_7891", "[Auto] Clash SOCKS5 (7891)", "127.0.0.1", 7891, False, 6, 0.08),
+    ("auto_warp_40000", "[Auto] Cloudflare WARP Proxy (40000)", "127.0.0.1", 40000, False, 5, 0.08),
+    ("auto_socks_1080", "[Auto] Local SOCKS5 (1080)", "127.0.0.1", 1080, False, 5, 0.08),
+    ("auto_tor_9150", "[Auto] Tor Browser (9150)", "127.0.0.1", 9150, True, 2, 0.08),
+    ("auto_tor_9050", "[Auto] Local Tor (9050)", "127.0.0.1", 9050, True, 1, 0.08),
+)
 
 _URL_AUTH_RE = re.compile(r"\b((?:https?|socks5h?|socks4a?|ftp)://)([^/\s]+)@", re.IGNORECASE)
 _BARE_AUTH_RE = re.compile(r"(?<![A-Za-z0-9._:/-])([^/\s:@]+:[^/\s]+)@(?=[A-Za-z0-9.\[-])")
@@ -144,7 +191,7 @@ def redact_proxy_secrets(text: str, extra_secrets: list[str] | None = None) -> s
 
 @dataclass
 class RouteSpec:
-    """Resolved network route for HTTP engines, resolvers, yt-dlp, and browser capture."""
+    """Resolved network route for HTTP engines, resolvers, yt-dlp, MEGA, and browser capture."""
 
     route_id: str
     label: str
@@ -156,6 +203,7 @@ class RouteSpec:
     port: int = 0
     username: str = field(default="", repr=False)
     password: str = field(default="", repr=False)
+    local_address: str = ""
 
     @classmethod
     def direct(cls) -> "RouteSpec":
@@ -165,6 +213,28 @@ class RouteSpec:
             proxy_url=None,
             redacted_url="direct",
             is_direct=True,
+        )
+
+    @classmethod
+    def direct_ipv4(cls, addr: str = "0.0.0.0") -> "RouteSpec":
+        return cls(
+            route_id="direct_ipv4",
+            label="Direct (IPv4)",
+            proxy_url=None,
+            redacted_url="direct://0.0.0.0",
+            is_direct=True,
+            local_address=addr or "0.0.0.0",
+        )
+
+    @classmethod
+    def direct_ipv6(cls, addr: str = "::") -> "RouteSpec":
+        return cls(
+            route_id="direct_ipv6",
+            label="Direct (IPv6)",
+            proxy_url=None,
+            redacted_url="direct://[::]",
+            is_direct=True,
+            local_address=addr or "::",
         )
 
     def to_ui_dict(self) -> dict[str, Any]:
@@ -177,7 +247,200 @@ class RouteSpec:
             "scheme": self.scheme,
             "host": self.host,
             "port": self.port,
+            "local_address": self.local_address,
         }
+
+
+def _is_usable_global_ipv6(addr_str: str) -> bool:
+    """Return True if `addr_str` is a routable global unicast IPv6 address (excluding loopback, link-local, ULA, 6to4, Teredo)."""
+    clean = str(addr_str or "").strip().strip("[]").split("%", 1)[0]
+    if not clean:
+        return False
+    try:
+        ip = ipaddress.IPv6Address(clean)
+    except ValueError:
+        return False
+    if (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_multicast
+        or ip.is_private
+        or ip.ipv4_mapped is not None
+        or ip.sixtofour is not None
+        or ip.teredo is not None
+    ):
+        return False
+    return bool(ip.is_global)
+
+
+def _probe_socks5_noauth_handshake(host: str, port: int, timeout: float = 0.08) -> int | None:
+    """Perform a non-destructive RFC 1928 SOCKS5 greeting (`0x05 0x01 0x00 -> 0x05 0x00`).
+    Returns round-trip latency in ms if a genuine unauthenticated SOCKS5 listener responds; otherwise None."""
+    t0 = time.perf_counter()
+    eff_to = max(0.02, float(timeout))
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((host, int(port)), timeout=eff_to)
+        sock.settimeout(eff_to)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        sock.sendall(b"\x05\x01\x00")
+        resp = bytearray()
+        while len(resp) < 2:
+            chunk = sock.recv(2 - len(resp))
+            if not chunk:
+                return None
+            resp.extend(chunk)
+        if resp[0] == 0x05 and resp[1] == 0x00:
+            return max(1, int(round((time.perf_counter() - t0) * 1000)))
+        return None
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _probe_tcp_reachable(host: str, port: int, timeout: float = 0.10) -> int | None:
+    """Verify TCP reachability of an OS-configured system proxy endpoint, returning latency in ms or None."""
+    t0 = time.perf_counter()
+    eff_to = max(0.02, float(timeout))
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((host, int(port)), timeout=eff_to)
+        return max(1, int(round((time.perf_counter() - t0) * 1000)))
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _parse_wininet_proxy_server(raw_server: str) -> list[dict[str, Any]]:
+    """Parse Windows WinINET `ProxyServer` value (`host:port`, `scheme://host:port`, or `http=...;https=...;socks=...`)."""
+    txt = str(raw_server or "").strip()
+    if not txt:
+        return []
+    candidates: list[tuple[str, str]] = []
+    if "=" in txt and "://" not in txt.split("=", 1)[0]:
+        mapping: dict[str, str] = {}
+        for part in re.split(r"[;\s]+", txt):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            k_low = k.strip().lower()
+            v_clean = v.strip()
+            if k_low and v_clean:
+                mapping[k_low] = v_clean
+        # Prefer socks first (remote DNS), then https, then http
+        for key, default_scheme in (("socks", "socks5h"), ("socks5", "socks5h"), ("https", "http"), ("http", "http")):
+            if key in mapping:
+                candidates.append((default_scheme, mapping[key]))
+    else:
+        candidates.append(("http", txt))
+
+    parsed_list: list[dict[str, Any]] = []
+    seen_hp: set[tuple[str, str, int]] = set()
+    for def_scheme, spec_val in candidates:
+        line = spec_val if "://" in spec_val else f"{def_scheme}://{spec_val}"
+        item = parse_proxy_line(line)
+        if item is None:
+            continue
+        norm_s = "socks5h" if item["scheme"].lower() == "socks5" else item["scheme"].lower()
+        key = (norm_s, item["host"].lower(), int(item["port"]))
+        if key in seen_hp:
+            continue
+        seen_hp.add(key)
+        item["scheme"] = norm_s
+        parsed_list.append(item)
+    return parsed_list
+
+
+def _detect_os_system_proxies() -> list[dict[str, Any]]:
+    """Inspect active OS system proxy configurations (environment variables, Windows WinINET Registry, GNOME Gio)."""
+    found: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int, str]] = set()
+
+    def _add_candidate(item: dict[str, Any] | None, source_label: str) -> None:
+        if item is None:
+            return
+        norm_s = "socks5h" if str(item["scheme"]).lower() == "socks5" else str(item["scheme"]).lower()
+        host = str(item["host"]).lower()
+        port = int(item["port"] or 0)
+        user = str(item.get("username") or "")
+        if norm_s not in SUPPORTED_PROXY_SCHEMES or not host or port <= 0:
+            return
+        dkey = (norm_s, host, port, user)
+        if dkey in seen:
+            return
+        seen.add(dkey)
+        digest = hashlib.sha1(f"{norm_s}://{user}@{host}:{port}".encode("utf-8")).hexdigest()[:8]
+        entry = dict(item)
+        entry["id"] = f"auto_sys_{digest}"
+        entry["scheme"] = norm_s
+        entry["label"] = f"[Auto] {source_label} ({_format_host_for_url(host)}:{port})"
+        entry["priority"] = 6
+        found.append(entry)
+
+    # 1. Process Environment Variables (ALL_PROXY, HTTPS_PROXY, HTTP_PROXY)
+    for env_name in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        raw_env = (os.environ.get(env_name) or "").strip()
+        if raw_env:
+            _add_candidate(parse_proxy_line(raw_env), "System Env Proxy")
+
+    # 2. Windows WinINET Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`)
+    if os.name == "nt" or sys.platform == "win32":
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ) as key:
+                enabled_val, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                if int(enabled_val or 0) == 1:
+                    srv_val, _ = winreg.QueryValueEx(key, "ProxyServer")
+                    for win_item in _parse_wininet_proxy_server(str(srv_val or "")):
+                        _add_candidate(win_item, "Windows System Proxy")
+        except Exception:
+            pass
+    else:
+        # 3. Linux GNOME Desktop Proxy via Gio.Settings (zero subprocess spawn overhead)
+        try:
+            import gi
+
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio
+
+            src = Gio.SettingsSchemaSource.get_default()
+            if src is not None and src.lookup("org.gnome.system.proxy", True) is not None:
+                g_proxy = Gio.Settings.new("org.gnome.system.proxy")
+                if str(g_proxy.get_string("mode") or "").lower() == "manual":
+                    for child_schema, scheme_name, lbl in (
+                        ("org.gnome.system.proxy.socks", "socks5h", "System SOCKS Proxy"),
+                        ("org.gnome.system.proxy.https", "http", "System HTTPS Proxy"),
+                        ("org.gnome.system.proxy.http", "http", "System HTTP Proxy"),
+                    ):
+                        if src.lookup(child_schema, True) is None:
+                            continue
+                        sub = Gio.Settings.new(child_schema)
+                        gh = str(sub.get_string("host") or "").strip()
+                        gp = int(sub.get_int("port") or 0)
+                        if gh and 1 <= gp <= 65535:
+                            _add_candidate(parse_proxy_line(f"{scheme_name}://{_format_host_for_url(gh)}:{gp}"), lbl)
+        except Exception:
+            pass
+
+    return found
 
 
 def _parse_host_port(hostport: str) -> tuple[str, int] | None:
@@ -996,6 +1259,9 @@ class ProxyManager:
 
         self._relay_lock = threading.Lock()
         self._relays: dict[tuple[str, int, str, str, bool], LocalSocksHttpRelay] = {}
+        self._ds_lock = threading.Lock()
+        self._local_ip_cache: tuple[float, dict[str, Any]] | None = None
+        self._target_ds_cache: dict[str, tuple[float, tuple[str, ...]]] = {}
 
     def state_generation(self, *, now: float | None = None) -> int:
         """Return monotonic generation counter reflecting pool CRUD and quarantine expiry/state transitions."""
@@ -1118,6 +1384,7 @@ class ProxyManager:
             "quarantined_until": q_until if is_quarantined else 0.0,
             "quarantine_remaining": max(0, int(round(q_until - ts))) if is_quarantined else 0,
             "healthy": bool(enabled and not is_quarantined),
+            "auto_discovered": pid.startswith("auto_"),
         }
 
     # ── CRUD Operations ────────────────────────────────────────────────
@@ -1169,8 +1436,38 @@ class ProxyManager:
                 dkey = self._dedup_key(item)
                 if dkey in existing:
                     cur = existing[dkey]
+                    cur_id = str(cur.get("id") or "")
+                    if cur_id.startswith("auto_"):
+                        # Promote ephemeral auto-discovered listener into a permanent user-saved proxy
+                        item["created_at"] = now + (idx * 0.0001)
+                        item["last_ip"] = cur.get("last_ip") or ""
+                        item["last_latency_ms"] = cur.get("last_latency_ms")
+                        item["last_ok_at"] = float(cur.get("last_ok_at") or 0.0)
+                        self.db.delete_proxy(cur_id)
+                        self._failure_counts.pop(cur_id, None)
+                        self._quarantined_until.pop(cur_id, None)
+                        self._last_used_mono.pop(cur_id, None)
+                        if hasattr(self.quotas, "clear_route_cooldowns"):
+                            self.quotas.clear_route_cooldowns(cur_id)
+                        self.db.upsert_proxy(item)
+                        existing[dkey] = item
+                        self._state_gen += 1
+                        added_or_matched.append(self._to_ui_proxy(item, now=now))
+                        continue
                     added_or_matched.append(self._to_ui_proxy(cur, now=now))
                     continue
+                # Also prune any cross-scheme auto_* row sharing the exact same (host, port) (e.g. mixed HTTP/SOCKS5)
+                item_hp = (str(item["host"]).lower(), int(item["port"]))
+                for ex_k, ex_row in list(existing.items()):
+                    ex_id = str(ex_row.get("id") or "")
+                    if ex_id.startswith("auto_") and (str(ex_row["host"]).lower(), int(ex_row["port"])) == item_hp:
+                        self.db.delete_proxy(ex_id)
+                        self._failure_counts.pop(ex_id, None)
+                        self._quarantined_until.pop(ex_id, None)
+                        self._last_used_mono.pop(ex_id, None)
+                        if hasattr(self.quotas, "clear_route_cooldowns"):
+                            self.quotas.clear_route_cooldowns(ex_id)
+                        existing.pop(ex_k, None)
                 item["created_at"] = now + (idx * 0.0001)
                 self.db.upsert_proxy(item)
                 existing[dkey] = item
@@ -1185,21 +1482,41 @@ class ProxyManager:
             raise ValueError(f"Unknown proxy preset: {preset_id}")
         with self._lock:
             for cur in self.db.list_proxies():
+                cur_id = str(cur["id"])
                 cur_s = "socks5h" if cur["scheme"].lower() == "socks5" else cur["scheme"].lower()
+                same_hp = cur["host"].lower() == spec["host"].lower() and int(cur["port"]) == int(spec["port"])
                 if (
-                    cur_s == spec["scheme"]
-                    and cur["host"].lower() == spec["host"].lower()
-                    and int(cur["port"]) == int(spec["port"])
+                    same_hp
                     and not cur["username"]
                     and not cur["password"]
+                    and (cur_s == spec["scheme"] or cur_id.startswith("auto_"))
                 ):
+                    if cur_id.startswith("auto_"):
+                        # Promote auto-discovered row into a permanent preset entry so stopping the daemon won't delete it
+                        promoted = dict(cur)
+                        promoted["id"] = uuid.uuid4().hex[:12]
+                        promoted["label"] = spec["label"]
+                        promoted["scheme"] = spec["scheme"]
+                        promoted["enabled"] = True
+                        promoted["tor_isolate"] = bool(spec["tor_isolate"])
+                        promoted["priority"] = int(spec.get("priority", 0))
+                        promoted["last_error"] = ""
+                        self.db.delete_proxy(cur_id)
+                        self._failure_counts.pop(cur_id, None)
+                        self._quarantined_until.pop(cur_id, None)
+                        self._last_used_mono.pop(cur_id, None)
+                        if hasattr(self.quotas, "clear_route_cooldowns"):
+                            self.quotas.clear_route_cooldowns(cur_id)
+                        self.db.upsert_proxy(promoted)
+                        self._state_gen += 1
+                        return self._to_ui_proxy(promoted)
                     if not cur["enabled"] or bool(cur["tor_isolate"]) != bool(spec["tor_isolate"]) or cur.get("last_error"):
                         cur["enabled"] = True
                         cur["tor_isolate"] = bool(spec["tor_isolate"])
                         cur["last_error"] = ""
                         self.db.upsert_proxy(cur)
                         self._state_gen += 1
-                    self.clear_quarantine(str(cur["id"]))
+                    self.clear_quarantine(cur_id)
                     return self._to_ui_proxy(cur)
 
             entry = {
@@ -1424,6 +1741,336 @@ class ProxyManager:
         secrets = [str(p["password"]) for p in self.db.list_proxies() if p.get("password")]
         return redact_proxy_secrets(text, secrets)
 
+    # ── Dual-Stack Direct Failover & Local VPN / Proxy Auto-Discovery ──
+
+    def detect_local_ip_families(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Detect routable local IPv4 and global unicast IPv6 connectivity via zero-packet kernel UDP route lookup."""
+        now_mono = time.monotonic()
+        with self._ds_lock:
+            if not force_refresh and self._local_ip_cache is not None and (now_mono - self._local_ip_cache[0]) < 60.0:
+                return dict(self._local_ip_cache[1])
+
+        ipv4_addr = ""
+        ipv6_addr = ""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s4:
+                s4.connect(("1.1.1.1", 80))
+                cand4 = str(s4.getsockname()[0] or "").strip()
+                ip4 = ipaddress.IPv4Address(cand4)
+                if not ip4.is_loopback and not ip4.is_unspecified and not ip4.is_link_local:
+                    ipv4_addr = cand4
+        except OSError:
+            ipv4_addr = ""
+        except ValueError:
+            ipv4_addr = ""
+
+        if hasattr(socket, "AF_INET6"):
+            try:
+                with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s6:
+                    s6.connect(("2606:4700:4700::1111", 80))
+                    cand6 = str(s6.getsockname()[0] or "").strip()
+                    if _is_usable_global_ipv6(cand6):
+                        ipv6_addr = cand6.split("%", 1)[0]
+            except OSError:
+                ipv6_addr = ""
+
+        info = {
+            "has_ipv4": bool(ipv4_addr),
+            "has_ipv6": bool(ipv6_addr),
+            "dual_stack": bool(ipv4_addr and ipv6_addr),
+            "ipv4": ipv4_addr,
+            "ipv6": ipv6_addr,
+        }
+        with self._ds_lock:
+            self._local_ip_cache = (time.monotonic(), info)
+        return dict(info)
+
+    def invalidate_local_ip_cache(self) -> None:
+        """Clear cached local IPv4/IPv6 detection (e.g. after router/VPN reconnect)."""
+        with self._ds_lock:
+            self._local_ip_cache = None
+
+    def resolve_target_dual_stack_order(
+        self,
+        url: str,
+        host_key: str = "",
+        *,
+        allow_dns_lookup: bool = True,
+    ) -> tuple[str, ...]:
+        """Return ordered alternate direct route IDs (`('direct_ipv6', 'direct_ipv4')` or reversed)
+        ONLY when the target origin resolves to both public IPv4 and global IPv6 addresses."""
+        clean_url = str(url or "").strip()
+        if not clean_url or is_loopback_url(clean_url):
+            return ()
+        eff_hk = (host_key or host_key_from_url(clean_url) or "").strip().lower()
+        try:
+            parsed = urlparse(clean_url)
+            raw_host = (parsed.hostname or "").strip().lower().rstrip(".")
+        except ValueError:
+            return ()
+        if not raw_host:
+            return ()
+        if raw_host == "localhost" or any(raw_host.endswith(suf) for suf in _RFC2606_NON_PUBLIC_SUFFIXES):
+            return ()
+        try:
+            ip_lit = ipaddress.ip_address(raw_host.strip("[]"))
+            # An IP-literal URL pins a single IP family already, so dual-stack switching cannot reach it
+            if ip_lit:
+                return ()
+        except ValueError:
+            pass
+
+        probe_host = "g.api.mega.co.nz" if (eff_hk == "mega" and raw_host in ("mega.nz", "mega.co.nz", "mega.io")) else raw_host
+        now_mono = time.monotonic()
+        with self._ds_lock:
+            cached = self._target_ds_cache.get(probe_host)
+            if cached is not None and ((now_mono - cached[0]) < 300.0 or not allow_dns_lookup):
+                return cached[1]
+        if not allow_dns_lookup:
+            return ()
+
+        order: tuple[str, ...] = ()
+        try:
+            infos = socket.getaddrinfo(probe_host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            has_v4 = False
+            has_v6 = False
+            first_fam: int | None = None
+            for fam, _stype, _proto, _canon, sockaddr in infos:
+                addr = str(sockaddr[0] or "")
+                if fam == socket.AF_INET:
+                    try:
+                        ip4 = ipaddress.IPv4Address(addr)
+                        if not ip4.is_loopback and not ip4.is_unspecified:
+                            has_v4 = True
+                            if first_fam is None:
+                                first_fam = socket.AF_INET
+                    except ValueError:
+                        pass
+                elif hasattr(socket, "AF_INET6") and fam == socket.AF_INET6:
+                    if _is_usable_global_ipv6(addr):
+                        has_v6 = True
+                        if first_fam is None:
+                            first_fam = socket.AF_INET6
+            if has_v4 and has_v6:
+                if hasattr(socket, "AF_INET6") and first_fam == socket.AF_INET6:
+                    # OS defaulted to IPv6 on plain 'direct', so only the alternate IPv4 family is a distinct route
+                    order = ("direct_ipv4",)
+                else:
+                    order = ("direct_ipv6",)
+        except OSError:
+            order = ()
+
+        with self._ds_lock:
+            if len(self._target_ds_cache) >= 256:
+                self._target_ds_cache.pop(next(iter(self._target_ds_cache)), None)
+            self._target_ds_cache[probe_host] = (time.monotonic(), order)
+        return order
+
+    @staticmethod
+    def _mint_dual_stack_route(route_id: str) -> RouteSpec:
+        if route_id == "direct_ipv4":
+            return RouteSpec.direct_ipv4()
+        if route_id == "direct_ipv6":
+            return RouteSpec.direct_ipv6()
+        return RouteSpec.direct()
+
+    def _dual_stack_route_ids(
+        self,
+        settings: AppSettings,
+        eff_hk: str,
+        url: str,
+        *,
+        target_url: str = "",
+        now: float | None = None,
+        allow_dns_lookup: bool = True,
+    ) -> list[str]:
+        if not bool(getattr(settings, "dual_stack_failover", True)):
+            return []
+        ds_url = str(target_url or url or "").strip()
+        if not ds_url or is_loopback_url(ds_url) or (url and is_loopback_url(url)):
+            return []
+        if not is_ip_scoped_quota_host(eff_hk, url):
+            return []
+        mode = str(getattr(settings, "proxy_mode", "off") or "off").strip().lower()
+        if mode in ("auto_rotate", "always_proxy") and not self._matches_hosts_filter(
+            getattr(settings, "proxy_hosts_filter", ""), eff_hk, url
+        ):
+            return []
+        fam_info = self.detect_local_ip_families()
+        if not fam_info.get("dual_stack"):
+            return []
+        order = self.resolve_target_dual_stack_order(ds_url, eff_hk, allow_dns_lookup=allow_dns_lookup)
+        if not order:
+            return []
+        ts = time.time() if now is None else now
+        return [rid for rid in order if self.get_quarantine_remaining(rid, now=ts) <= 0.0]
+
+    def discover_local_proxies(self, *, timeout: float = 0.10) -> list[dict[str, Any]]:
+        """Passively detect active local VPN/SOCKS5 listeners (verified via RFC 1928 handshake) and OS system proxies."""
+        now = time.time()
+        discovered: list[dict[str, Any]] = []
+
+        def _check_socks_spec(spec: tuple[str, str, str, int, bool, int, float]) -> dict[str, Any] | None:
+            auto_id, label, host, port, tor_iso, prio, spec_to = spec
+            eff_to = min(max(0.02, float(timeout)), spec_to) if timeout < spec_to else spec_to
+            lat_ms = _probe_socks5_noauth_handshake(host, port, timeout=eff_to)
+            if lat_ms is None:
+                return None
+            return {
+                "id": auto_id,
+                "label": label,
+                "scheme": "socks5h",
+                "host": host,
+                "port": int(port),
+                "username": "",
+                "password": "",
+                "enabled": True,
+                "tor_isolate": bool(tor_iso),
+                "priority": int(prio),
+                "last_ip": "",
+                "last_latency_ms": lat_ms,
+                "last_ok_at": now,
+                "last_error": "",
+                "created_at": now,
+            }
+
+        os_candidates = _detect_os_system_proxies()
+
+        def _check_os_spec(item: dict[str, Any]) -> dict[str, Any] | None:
+            scheme = str(item.get("scheme") or "http").lower()
+            host = str(item.get("host") or "")
+            port = int(item.get("port") or 0)
+            has_auth = bool(item.get("username") or item.get("password"))
+            eff_to = max(0.05, float(timeout)) if _is_loopback_host(host) else max(0.50, float(timeout))
+            if scheme in ("socks5", "socks5h") and not has_auth:
+                lat_ms = _probe_socks5_noauth_handshake(host, port, timeout=eff_to)
+            else:
+                lat_ms = _probe_tcp_reachable(host, port, timeout=eff_to)
+            if lat_ms is None:
+                return None
+            out = dict(item)
+            out["last_latency_ms"] = lat_ms
+            out["last_ok_at"] = now
+            out["last_error"] = ""
+            out["created_at"] = now
+            return out
+
+        total_tasks = len(_LOCAL_SOCKS5_DISCOVERY_PROBES) + len(os_candidates)
+        if total_tasks == 0:
+            return []
+        with ThreadPoolExecutor(max_workers=min(8, total_tasks), thread_name_prefix="aether-local-proxy") as pool:
+            socks_futs = [pool.submit(_check_socks_spec, sp) for sp in _LOCAL_SOCKS5_DISCOVERY_PROBES]
+            os_futs = [pool.submit(_check_os_spec, oc) for oc in os_candidates]
+            seen_host_ports: set[tuple[str, int]] = set()
+            for fut in (*socks_futs, *os_futs):
+                try:
+                    res = fut.result()
+                except Exception:
+                    res = None
+                if res is None:
+                    continue
+                hp_key = (str(res["host"]).lower(), int(res["port"]))
+                if hp_key in seen_host_ports:
+                    continue
+                seen_host_ports.add(hp_key)
+                discovered.append(res)
+        return discovered
+
+    def sync_auto_discovered_proxies(self, *, enabled: bool = True, timeout: float = 0.10) -> dict[str, Any]:
+        """Synchronize `auto_*` local VPN & OS system proxies into the pool without duplicating manual user entries."""
+        if not enabled:
+            removed_cnt = 0
+            to_close_hp: list[tuple[str, int]] = []
+            with self._lock:
+                for cur in self.db.list_proxies():
+                    cid = str(cur["id"])
+                    if cid.startswith("auto_"):
+                        if self.db.delete_proxy(cid):
+                            removed_cnt += 1
+                        self._failure_counts.pop(cid, None)
+                        self._quarantined_until.pop(cid, None)
+                        self._last_used_mono.pop(cid, None)
+                        if hasattr(self.quotas, "clear_route_cooldowns"):
+                            self.quotas.clear_route_cooldowns(cid)
+                        to_close_hp.append((str(cur["host"]), int(cur["port"])))
+                if removed_cnt:
+                    self._state_gen += 1
+            for h, p in to_close_hp:
+                self._close_relays_for_host_port(h, p)
+            return {"discovered": [], "added": 0, "removed": removed_cnt, "active_auto": 0}
+
+        live_found = self.discover_local_proxies(timeout=timeout)
+        found_by_id = {str(item["id"]): item for item in live_found}
+        added_cnt = 0
+        removed_cnt = 0
+        active_auto = 0
+        to_close_stale: list[tuple[str, int]] = []
+        now = time.time()
+
+        with self._lock:
+            existing_rows = self.db.list_proxies()
+            manual_host_ports: set[tuple[str, int]] = set()
+            existing_auto: dict[str, dict[str, Any]] = {}
+            for row in existing_rows:
+                rid = str(row["id"])
+                hp = (str(row["host"]).lower(), int(row["port"]))
+                if rid.startswith("auto_"):
+                    existing_auto[rid] = row
+                else:
+                    manual_host_ports.add(hp)
+
+            # Prune stale auto-discovered entries whose local listener is no longer running (or now added manually)
+            for aid, old_row in existing_auto.items():
+                old_hp = (str(old_row["host"]).lower(), int(old_row["port"]))
+                if aid not in found_by_id or old_hp in manual_host_ports:
+                    if self.db.delete_proxy(aid):
+                        removed_cnt += 1
+                    self._failure_counts.pop(aid, None)
+                    self._quarantined_until.pop(aid, None)
+                    self._last_used_mono.pop(aid, None)
+                    if hasattr(self.quotas, "clear_route_cooldowns"):
+                        self.quotas.clear_route_cooldowns(aid)
+                    to_close_stale.append((str(old_row["host"]), int(old_row["port"])))
+
+            # Upsert live discovered proxies (respecting user's enabled=False toggle on existing auto_* entries)
+            for idx, item in enumerate(live_found):
+                aid = str(item["id"])
+                hp = (str(item["host"]).lower(), int(item["port"]))
+                if hp in manual_host_ports:
+                    continue
+                prev = existing_auto.get(aid)
+                if prev is not None:
+                    merged = dict(prev)
+                    merged["label"] = item["label"]
+                    merged["last_latency_ms"] = item["last_latency_ms"]
+                    merged["last_ok_at"] = now
+                    merged["last_error"] = ""
+                    self._failure_counts.pop(aid, None)
+                    self._quarantined_until.pop(aid, None)
+                    self.db.upsert_proxy(merged)
+                    if merged.get("enabled", True):
+                        active_auto += 1
+                else:
+                    new_entry = dict(item)
+                    new_entry["created_at"] = now + (idx * 0.0001)
+                    self.db.upsert_proxy(new_entry)
+                    added_cnt += 1
+                    active_auto += 1
+
+            if added_cnt or removed_cnt or live_found:
+                self._state_gen += 1
+
+        for h, p in to_close_stale:
+            self._close_relays_for_host_port(h, p)
+
+        ui_discovered = [self._to_ui_proxy(r, now=now) for r in self.db.list_proxies() if str(r["id"]).startswith("auto_")]
+        return {
+            "discovered": ui_discovered,
+            "added": added_cnt,
+            "removed": removed_cnt,
+            "active_auto": active_auto,
+        }
+
     # ── Route Selection & Failover ─────────────────────────────────────
 
     @staticmethod
@@ -1507,11 +2154,13 @@ class ProxyManager:
         *,
         host_key: str = "",
         url: str = "",
+        target_url: str = "",
         is_debrid: bool = False,
         exclude_routes: Iterable[str] | None = None,
         preferred_route_id: str = "",
         allow_direct_fallback: bool | None = None,
         sticky_preferred: bool = False,
+        allow_dns_lookup: bool = True,
     ) -> RouteSpec:
         """Choose the optimal direct or proxy route honoring bypasses, cooldowns, affinity, and quarantine."""
         if url and is_loopback_url(url):
@@ -1520,17 +2169,35 @@ class ProxyManager:
             return RouteSpec.direct()
 
         mode = str(getattr(settings, "proxy_mode", "off") or "off").strip().lower()
-        if mode not in ("auto_rotate", "always_proxy"):
-            return RouteSpec.direct()
-
         eff_allow_direct = (mode != "always_proxy") if allow_direct_fallback is None else bool(allow_direct_fallback)
         eff_hk = (host_key or (host_key_from_url(url) if url else "") or "").strip().lower()
-        if not self._matches_hosts_filter(getattr(settings, "proxy_hosts_filter", ""), eff_hk, url):
-            return RouteSpec.direct()
-
         excluded = {str(r).strip() for r in (exclude_routes or ()) if str(r).strip()}
         pref = str(preferred_route_id or "").strip()
         now = time.time()
+
+        if mode not in ("auto_rotate", "always_proxy"):
+            if "direct" not in excluded and (
+                not eff_hk or self.quotas.get_active_cooldown(eff_hk, "direct") <= now
+            ):
+                return RouteSpec.direct()
+            ds_off_ids = self._dual_stack_route_ids(
+                settings, eff_hk, url, target_url=target_url, now=now, allow_dns_lookup=allow_dns_lookup
+            )
+            if pref in ds_off_ids and pref not in excluded and (
+                not eff_hk or self.quotas.get_active_cooldown(eff_hk, pref) <= now
+            ):
+                return self._mint_dual_stack_route(pref)
+            for ds_id in ds_off_ids:
+                if ds_id not in excluded and (
+                    not eff_hk or self.quotas.get_active_cooldown(eff_hk, ds_id) <= now
+                ):
+                    return self._mint_dual_stack_route(ds_id)
+            if eff_allow_direct:
+                return RouteSpec.direct()
+            raise NoHealthyProxyError("No healthy non-cooled-down direct route available")
+
+        if not self._matches_hosts_filter(getattr(settings, "proxy_hosts_filter", ""), eff_hk, url):
+            return RouteSpec.direct()
 
         # Sticky capture route affinity: reuse the exact healthy exit IP that minted an IP-bound CDN link,
         # even on global-quota hosts or when a sibling download later set a host cooldown on that route.
@@ -1539,6 +2206,9 @@ class ProxyManager:
                 if pref == "direct":
                     if mode == "auto_rotate":
                         return RouteSpec.direct()
+                elif pref in DUAL_STACK_DIRECT_IDS:
+                    if mode == "auto_rotate" and self.get_quarantine_remaining(pref, now=now) <= 0.0:
+                        return self._mint_dual_stack_route(pref)
                 else:
                     healthy_sticky = self._get_healthy_proxies(now=now)
                     pref_pid = base_proxy_id(pref)
@@ -1560,6 +2230,14 @@ class ProxyManager:
         if mode == "auto_rotate" and not is_ip_scoped_quota_host(eff_hk, url):
             return RouteSpec.direct()
 
+        ds_auto_ids = (
+            self._dual_stack_route_ids(
+                settings, eff_hk, url, target_url=target_url, now=now, allow_dns_lookup=allow_dns_lookup
+            )
+            if mode == "auto_rotate"
+            else []
+        )
+
         with self._lock:
             healthy = self._get_healthy_proxies(now=now)
 
@@ -1570,6 +2248,13 @@ class ProxyManager:
                         not eff_hk or self.quotas.get_active_cooldown(eff_hk, "direct") <= now
                     ):
                         return RouteSpec.direct()
+                elif pref in DUAL_STACK_DIRECT_IDS:
+                    if (
+                        mode == "auto_rotate"
+                        and pref in ds_auto_ids
+                        and (not eff_hk or self.quotas.get_active_cooldown(eff_hk, pref) <= now)
+                    ):
+                        return self._mint_dual_stack_route(pref)
                 else:
                     pref_pid = base_proxy_id(pref)
                     pref_tok = pref.split("#", 1)[1] if "#" in pref else ""
@@ -1613,6 +2298,12 @@ class ProxyManager:
                         self._last_used_mono[str(p["id"])] = time.monotonic()
                         return spec
 
+                for ds_id in ds_auto_ids:
+                    if ds_id not in excluded and (
+                        not eff_hk or self.quotas.get_active_cooldown(eff_hk, ds_id) <= now
+                    ):
+                        return self._mint_dual_stack_route(ds_id)
+
                 if eff_allow_direct:
                     return RouteSpec.direct()
                 raise NoHealthyProxyError("No healthy non-cooled-down proxy route available")
@@ -1645,7 +2336,9 @@ class ProxyManager:
         host_key: str = "",
         *,
         url: str = "",
+        target_url: str = "",
         is_debrid: bool = False,
+        allow_dns_lookup: bool = True,
     ) -> list[str]:
         """Return ordered candidate base route IDs applicable for (settings, host_key, url)."""
         if url and is_loopback_url(url):
@@ -1653,16 +2346,23 @@ class ProxyManager:
         if is_debrid and bool(getattr(settings, "proxy_bypass_debrid", True)):
             return ["direct"]
         mode = str(getattr(settings, "proxy_mode", "off") or "off").strip().lower()
-        if mode not in ("auto_rotate", "always_proxy"):
-            return ["direct"]
         eff_hk = (host_key or (host_key_from_url(url) if url else "") or "").strip().lower()
+        now = time.time()
+        if mode not in ("auto_rotate", "always_proxy"):
+            ds_off = self._dual_stack_route_ids(
+                settings, eff_hk, url, target_url=target_url, now=now, allow_dns_lookup=allow_dns_lookup
+            )
+            return ["direct", *ds_off]
         if mode == "auto_rotate" and not is_ip_scoped_quota_host(eff_hk, url):
             return ["direct"]
         if not self._matches_hosts_filter(getattr(settings, "proxy_hosts_filter", ""), eff_hk, url):
             return ["direct"]
-        healthy_ids = [str(p["id"]) for p in self._get_healthy_proxies()]
+        healthy_ids = [str(p["id"]) for p in self._get_healthy_proxies(now=now)]
         if mode == "auto_rotate":
-            return ["direct", *healthy_ids]
+            ds_auto = self._dual_stack_route_ids(
+                settings, eff_hk, url, target_url=target_url, now=now, allow_dns_lookup=allow_dns_lookup
+            )
+            return ["direct", *healthy_ids, *ds_auto]
         return healthy_ids
 
     def has_alternate_route(
@@ -1672,6 +2372,7 @@ class ProxyManager:
         tried_routes: Iterable[str] | None = None,
         *,
         url: str = "",
+        target_url: str = "",
         is_debrid: bool = False,
     ) -> bool:
         """Return True if at least one untried, healthy, non-cooled-down route remains."""
@@ -1685,9 +2386,16 @@ class ProxyManager:
         now = time.time()
 
         if mode not in ("auto_rotate", "always_proxy"):
-            return "direct" not in tried and (
+            if "direct" not in tried and (
                 not eff_hk or self.quotas.get_active_cooldown(eff_hk, "direct") <= now
-            )
+            ):
+                return True
+            for ds_id in self._dual_stack_route_ids(settings, eff_hk, url, target_url=target_url, now=now):
+                if ds_id not in tried and (
+                    not eff_hk or self.quotas.get_active_cooldown(eff_hk, ds_id) <= now
+                ):
+                    return True
+            return False
         if mode == "auto_rotate" and not is_ip_scoped_quota_host(eff_hk, url):
             return False
         if not self._matches_hosts_filter(getattr(settings, "proxy_hosts_filter", ""), eff_hk, url):
@@ -1706,6 +2414,13 @@ class ProxyManager:
             )
             if spec is not None:
                 return True
+
+        if mode == "auto_rotate":
+            for ds_id in self._dual_stack_route_ids(settings, eff_hk, url, target_url=target_url, now=now):
+                if ds_id not in tried and (
+                    not eff_hk or self.quotas.get_active_cooldown(eff_hk, ds_id) <= now
+                ):
+                    return True
         return False
 
     # ── Chromium Relay Endpoint Management ─────────────────────────────
@@ -1869,12 +2584,18 @@ class ProxyManager:
                 quarantined += 1
             else:
                 healthy += 1
+        auto_cnt = sum(1 for r in all_rows if str(r["id"]).startswith("auto_"))
+        ds_info = self.detect_local_ip_families()
         return {
             "mode": str(getattr(settings, "proxy_mode", "off") or "off"),
             "total_proxies": total,
             "enabled_proxies": enabled,
             "healthy_proxies": healthy,
             "quarantined_proxies": quarantined,
+            "auto_discovered_proxies": auto_cnt,
+            "dual_stack_available": bool(ds_info.get("dual_stack")),
+            "dual_stack_failover": bool(getattr(settings, "dual_stack_failover", True)),
+            "auto_discover_local_proxies": bool(getattr(settings, "auto_discover_local_proxies", True)),
         }
 
     def shutdown(self) -> None:

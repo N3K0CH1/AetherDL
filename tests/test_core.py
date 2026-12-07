@@ -141,7 +141,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.7.1")
+        self.assertEqual(APP_VERSION, "1.7.2")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -700,7 +700,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.7.1")
+                self.assertEqual(init_data["app"]["version"], "1.7.2")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -2046,10 +2046,11 @@ class AetherCoreTests(unittest.TestCase):
             self.assertEqual(items[0].status, "error")
             self.assertTrue(items[0].can_open_browser)
 
-        # 4. Ad URL filter vs real CDN, and Cloudflare opens visibly (never hidden_first)
+        # 4. Ad URL filter vs real CDN, and background-first Flow Assistant vs shortener/sign-in gates
         self.assertTrue(is_known_ad_url("https://go-ef07.ucaydv87.shop/?1a94b06=ff10d0fc"))
         self.assertFalse(is_known_ad_url("https://cdn-eu1.b-cdn.net/files/archive.rar"))
-        self.assertFalse(should_use_hidden_first("https://buzzheavier.com/o8o4gv15b8qd", "Blocked by Cloudflare anti-bot challenge"))
+        self.assertTrue(should_use_hidden_first("https://buzzheavier.com/o8o4gv15b8qd", "Blocked by Cloudflare anti-bot challenge"))
+        self.assertFalse(should_use_hidden_first("https://drive.google.com/file/d/1", "Sign-in required to access file"))
         self.assertFalse(should_use_hidden_first("https://ouo.io/abc123", ""))
         self.assertTrue(should_use_hidden_first("https://plain-js-host.example/dl/file", "Could not locate download link"))
 
@@ -2694,12 +2695,12 @@ class AetherCoreTests(unittest.TestCase):
             self.assertEqual(info_none["best_browser"], "webkit")
             self.assertEqual(info_none["active_browser"], "webkit")
 
-        # 3. WebKitGTK hardening checks: no Chrome UA spoofing, Turnstile-aware CMP script, strict host visible-first
+        # 3. WebKitGTK hardening checks: no Chrome UA spoofing, Turnstile-aware CMP script, background-first Flow Assistant
         init_src = inspect.getsource(AetherCaptureWindow.__init__)
         self.assertNotIn("set_user_agent(", init_src)
         self.assertIn("challenges.cloudflare.com", CMP_AUTO_REJECT_JS)
         self.assertIn("cf-turnstile", CMP_AUTO_REJECT_JS)
-        self.assertFalse(should_use_hidden_first("https://rapidgator.net/file/12345/archive.rar"))
+        self.assertTrue(should_use_hidden_first("https://rapidgator.net/file/12345/archive.rar"))
 
         # 4. Cookie matcher filters domain/path/secure/expiry accurately
         cookies = [

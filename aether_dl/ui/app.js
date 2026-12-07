@@ -47,7 +47,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.7.1",
+      version: "1.7.2",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
@@ -83,6 +83,8 @@
       proxy_bypass_debrid: true,
       proxy_capture_affinity: true,
       proxy_hosts_filter: "",
+      dual_stack_failover: true,
+      auto_discover_local_proxies: true,
       reconnect_enabled: false,
       reconnect_command: "",
       reconnect_wait_for_active: true,
@@ -100,6 +102,7 @@
     proxySummary: { mode: "off", total_proxies: 0, enabled_proxies: 0, healthy_proxies: 0 },
     testingProxyIds: new Set(),
     testingAllProxies: false,
+    scanningLocalProxies: false,
     reconnectingTest: false,
     clearProxiesConfirmUntil: 0,
     clearProxiesConfirmCount: 0,
@@ -1384,6 +1387,8 @@
     if ($("#set-capture-browser")) $("#set-capture-browser").value = state.settings.capture_browser || "auto";
     if ($("#set-capture-auto-advance")) $("#set-capture-auto-advance").checked = state.settings.capture_auto_advance !== false;
     if ($("#set-proxy-mode")) $("#set-proxy-mode").value = state.settings.proxy_mode || "off";
+    if ($("#set-dual-stack-failover")) $("#set-dual-stack-failover").checked = state.settings.dual_stack_failover !== false;
+    if ($("#set-auto-discover-proxies")) $("#set-auto-discover-proxies").checked = state.settings.auto_discover_local_proxies !== false;
     if ($("#set-proxy-bypass-debrid")) $("#set-proxy-bypass-debrid").checked = state.settings.proxy_bypass_debrid !== false;
     if ($("#set-proxy-capture-affinity")) $("#set-proxy-capture-affinity").checked = state.settings.proxy_capture_affinity !== false;
     setInputIfUnfocused("#set-proxy-hosts-filter", state.settings.proxy_hosts_filter || "");
@@ -1442,6 +1447,10 @@
         if (res && res.capture_browsers) {
           state.captureBrowsers = res.capture_browsers;
           syncCaptureBrowserUi();
+        }
+        if (res && res.settings && typeof res.settings === "object") {
+          Object.assign(state.settings, res.settings);
+          applyVisualSettings();
         }
         if (res && (res.proxies || res.proxy_summary)) {
           applyProxyPayload(res);
@@ -3691,10 +3700,14 @@
     }
   }
 
+  function isDirectRouteId(rid) {
+    return !rid || rid === "direct" || rid === "direct_ipv4" || rid === "direct_ipv6";
+  }
+
   // Proxy (non-direct) route cooldowns still ticking for a host.
   function activeProxyRouteCooldowns(h, nowSec) {
     const rcs = h && Array.isArray(h.route_cooldowns) ? h.route_cooldowns : [];
-    const rawLive = rcs.filter((rc) => rc && rc.route_id && rc.route_id !== "direct" && Number(rc.reset_at || 0) > nowSec);
+    const rawLive = rcs.filter((rc) => rc && rc.route_id && !isDirectRouteId(rc.route_id) && Number(rc.reset_at || 0) > nowSec);
     if (rawLive.length > 0 || (h && Array.isArray(h.route_cooldowns))) {
       const circuitBases = new Set();
       rawLive.forEach((rc) => {
@@ -3752,7 +3765,7 @@
     const directRem = directResetAt > nowSec ? Math.ceil(directResetAt - nowSec) : 0;
     const cooledStaticIds = new Set();
     routeCds.forEach((rc) => {
-      if (rc && rc.route_id && rc.route_id !== "direct" && Number(rc.reset_at || 0) > nowSec) {
+      if (rc && rc.route_id && !isDirectRouteId(rc.route_id) && Number(rc.reset_at || 0) > nowSec) {
         const rawRid = String(rc.route_id);
         if (!rawRid.includes("#")) {
           cooledStaticIds.add(rawRid);
@@ -4007,6 +4020,7 @@
     const badgeEl = $("#proxy-pool-badge");
     const clearBtn = $("#btn-proxy-clear");
     const testAllBtn = $("#btn-proxy-test-all");
+    const scanLocalBtn = $("#btn-proxy-discover-local");
     const proxies = Array.isArray(state.proxies) ? state.proxies : [];
     const ps = getProxySummary();
 
@@ -4038,6 +4052,12 @@
       testAllBtn.textContent = state.testingAllProxies
         ? t("proxy.btn_testing", "Testing…")
         : t("proxy.btn_test_all", "Test All");
+    }
+    if (scanLocalBtn) {
+      scanLocalBtn.disabled = !!state.scanningLocalProxies;
+      scanLocalBtn.textContent = state.scanningLocalProxies
+        ? t("proxy.btn_scanning", "Scanning…")
+        : t("proxy.btn_scan_local", "Scan Local");
     }
 
     if (!listEl) return;
@@ -4090,6 +4110,9 @@
         const torBadge = p.tor_isolate
           ? `<span class="chip chip-route">${esc(t("proxy.row.tor_isolate", "Tor Stream Isolation"))}</span>`
           : "";
+        const autoBadge = p.auto_discovered
+          ? `<span class="chip chip-route">${esc(t("proxy.row.auto_badge", "Auto-Detected"))}</span>`
+          : "";
 
         return `
           <div class="proxy-row${enabled ? "" : " is-disabled"}" data-proxy-id="${esc(p.id)}">
@@ -4101,6 +4124,7 @@
               </div>
               <div class="proxy-meta-line">
                 <span class="proxy-endpoint-sub" title="${esc(endpointClean)}">${esc(endpointClean)}</span>
+                ${autoBadge}
                 ${torBadge}
               </div>
             </div>
@@ -4132,6 +4156,26 @@
         applyProxyPayload(res, { mode: "upsert" });
       })
       .catch((err) => showToast("Proxy Import Error", redactProxyDisplay(err.message), "error"));
+  }
+
+  function discoverLocalProxies() {
+    if (state.scanningLocalProxies) return;
+    state.scanningLocalProxies = true;
+    renderProxyList();
+    callBackend("proxies_discover_local", { notify: true })
+      .then((res) => {
+        state.scanningLocalProxies = false;
+        if (res && res.proxy_mode && state.settings.proxy_mode !== res.proxy_mode) {
+          state.settings.proxy_mode = res.proxy_mode;
+          applyVisualSettings();
+        }
+        applyProxyPayload(res || {});
+      })
+      .catch((err) => {
+        state.scanningLocalProxies = false;
+        renderProxyList();
+        showToast("Local Proxy Scan Failed", redactProxyDisplay(err.message), "error");
+      });
   }
 
   function testAllProxies() {
@@ -4248,6 +4292,7 @@
       { id: "cmd-open-dir", group: gTransfers, label: t("menu.file.open_dir", "Open Downloads Folder"), kbd: "Ctrl+O", keywords: "open downloads folder directory", run: () => runCommand("open-downloads-dir") },
       { id: "cmd-import-file", group: gTransfers, label: t("menu.file.import", "Import Links or .torrent…"), kbd: "Ctrl+I", keywords: "import torrent txt file links", run: () => runCommand("import-file") },
 
+      { id: "cmd-scan-local-proxies", group: gProxies, label: t("cmd.item.scan_local_proxies", "Scan Local VPN & System Proxies"), keywords: "scan discover local vpn proxy socks5 mullvad clash v2ray warp tor system", run: () => { switchView("settings"); setSettingsGroup("network"); discoverLocalProxies(); } },
       { id: "cmd-test-proxies", group: gProxies, label: t("cmd.item.test_proxies", "Test All Configured Proxies"), keywords: "test all proxy proxies health latency ip check", run: () => { switchView("settings"); setSettingsGroup("network"); testAllProxies(); } },
       { id: "cmd-proxy-auto", group: gProxies, label: t("proxy.mode.auto_rotate", "Auto-Rotate on Quota / Cooldown (Recommended)"), keywords: "proxy proxies auto rotate quota cooldown", current: state.settings.proxy_mode === "auto_rotate", run: () => updateSetting({ proxy_mode: "auto_rotate" }) },
       { id: "cmd-proxy-always", group: gProxies, label: t("proxy.mode.always_proxy", "Always Use Proxy Pool"), keywords: "proxy proxies always pool", current: state.settings.proxy_mode === "always_proxy", run: () => updateSetting({ proxy_mode: "always_proxy" }) },
@@ -6344,6 +6389,9 @@
         }
       });
     }
+    if ($("#btn-proxy-discover-local")) {
+      $("#btn-proxy-discover-local").addEventListener("click", discoverLocalProxies);
+    }
     if ($("#btn-proxy-test-all")) {
       $("#btn-proxy-test-all").addEventListener("click", testAllProxies);
     }
@@ -6407,6 +6455,16 @@
             .catch((err) => showToast("Proxy Remove Failed", redactProxyDisplay(err.message), "error"));
         }
       });
+    }
+    if ($("#set-dual-stack-failover")) {
+      $("#set-dual-stack-failover").addEventListener("change", (e) =>
+        updateSetting({ dual_stack_failover: e.target.checked })
+      );
+    }
+    if ($("#set-auto-discover-proxies")) {
+      $("#set-auto-discover-proxies").addEventListener("change", (e) =>
+        updateSetting({ auto_discover_local_proxies: e.target.checked })
+      );
     }
     if ($("#set-proxy-bypass-debrid")) {
       $("#set-proxy-bypass-debrid").addEventListener("change", (e) =>

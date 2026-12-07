@@ -16,7 +16,17 @@ from urllib.parse import quote, quote_plus, unquote, urlparse
 import httpx
 
 from .models import GrabbedItem
-from .net_utils import USER_AGENT, filename_from_url, infer_category, normalize_proxy_url, sanitize_filename
+from .net_utils import (
+    USER_AGENT,
+    extract_proxy_secret_variants,
+    filename_from_url,
+    infer_category,
+    normalize_proxy_url,
+    redact_proxy_error,
+    redact_secret_tokens,
+    safe_json,
+    sanitize_filename,
+)
 from .proxy_manager import redact_proxy_secrets
 
 _TORBOX_POLL_ATTEMPTS = 10
@@ -76,23 +86,12 @@ def _redact_secret(text: str, secret: str = "", *, proxy_url: str | None = None)
         return ""
     out = str(text)
     if secret:
-        out = out.replace(secret, "[REDACTED]")
-        q1 = quote(secret, safe="")
-        if q1 and q1 != secret:
-            out = out.replace(q1, "[REDACTED]")
-        q2 = quote_plus(secret)
-        if q2 and q2 not in (secret, q1):
-            out = out.replace(q2, "[REDACTED]")
-        uq = unquote(secret)
-        if uq and uq not in (secret, q1, q2):
-            out = out.replace(uq, "[REDACTED]")
-    extra_secrets: list[str] = []
-    if proxy_url:
-        pw = urlparse(proxy_url).password
-        if pw:
-            extra_secrets.append(pw)
-            extra_secrets.append(unquote(pw))
-    return redact_proxy_secrets(out, extra_secrets or None)
+        out = redact_secret_tokens(
+            out,
+            (secret, quote(secret, safe=""), quote_plus(secret), unquote(secret)),
+        )
+    out = redact_proxy_error(out, proxy_url)
+    return redact_proxy_secrets(out, extract_proxy_secret_variants(proxy_url) or None)
 
 
 def _make_debrid_client(*, timeout: float, proxy_url: str | None = None) -> httpx.Client:
@@ -209,7 +208,7 @@ def get_provider_domains(provider: str, api_key: str = "", *, proxy_url: str | N
                 if prov == "realdebrid":
                     r = client.get("https://api.real-debrid.com/rest/1.0/hosts/domains")
                     if r.status_code == 200:
-                        domains = _extract_domain_strings(r.json())
+                        domains = _extract_domain_strings(safe_json(r))
                 elif prov == "alldebrid":
                     r = client.get(
                         "https://api.alldebrid.com/v4/hosts/domains",
@@ -269,11 +268,8 @@ def is_debrid_supported_host(
 
 
 def _safe_json(resp: httpx.Response) -> dict[str, Any]:
-    try:
-        data = resp.json()
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    data = safe_json(resp)
+    return data if isinstance(data, dict) else {}
 
 
 def test_account(provider: str, api_key: str, *, proxy_url: str | None = None) -> dict[str, Any]:

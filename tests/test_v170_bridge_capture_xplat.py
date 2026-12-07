@@ -684,13 +684,23 @@ class DualOsWorkflowsTests(unittest.TestCase):
         """PyInstaller console=False requires stdin=subprocess.DEVNULL whenever stdout/stderr are redirected."""
         import ast
 
-        for rel in (
-            "aether_dl/bridge.py",
-            "aether_dl/web_capture.py",
-            "aether_dl/updater.py",
-            "aether_dl/link_analyzer.py",
-        ):
-            src = (ROOT / rel).read_text(encoding="utf-8")
+        checked_files = sorted(
+            {
+                ROOT / "aether_dl/bridge.py",
+                ROOT / "aether_dl/web_capture.py",
+                ROOT / "aether_dl/updater.py",
+                ROOT / "aether_dl/link_analyzer.py",
+                ROOT / "aether_dl/fs_io.py",
+                ROOT / "aether_dl/archives.py",
+                *(ROOT / "aether_dl/capture").glob("*.py"),
+                *(ROOT / "aether_dl/torrents").glob("*.py"),
+                *(ROOT / "aether_dl/engine").glob("*.py"),
+                *(ROOT / "aether_dl/resolvers").glob("*.py"),
+            }
+        )
+        for py_path in checked_files:
+            rel = str(py_path.relative_to(ROOT))
+            src = py_path.read_text(encoding="utf-8")
             tree = ast.parse(src, filename=rel)
             for node in ast.walk(tree):
                 if (

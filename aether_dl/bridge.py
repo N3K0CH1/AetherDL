@@ -147,6 +147,20 @@ QUALITY_LABELS = {
 }
 
 
+_RPC_ACTIONS: dict[str, Any] = {}
+
+
+def _rpc_action(*names: str) -> Any:
+    """Register a `Bridge` RPC action handler method in the O(1) `_RPC_ACTIONS` dispatch table."""
+
+    def _decorator(fn: Any) -> Any:
+        for action_name in names:
+            _RPC_ACTIONS[action_name] = fn
+        return fn
+
+    return _decorator
+
+
 class Bridge:
     """Dispatches frontend actions and pushes live events back to WebKit."""
 
@@ -441,13 +455,10 @@ class Bridge:
                     if mg is not None and mg.route_id:
                         pref_id = mg.route_id
             if not pref_id and replace_dl_id:
-                dl_lock = getattr(self.downloader, "_lock", None)
-                dl_items = getattr(self.downloader, "_items", None)
-                if dl_lock is not None and isinstance(dl_items, dict):
-                    with dl_lock:
-                        md = dl_items.get(replace_dl_id)
-                        if md is not None and getattr(md, "route_id", ""):
-                            pref_id = str(md.route_id)
+                get_item_fn = getattr(self.downloader, "get_item_dict", None)
+                md_dict = get_item_fn(replace_dl_id, for_ui=False) if callable(get_item_fn) else None
+                if isinstance(md_dict, dict) and md_dict.get("route_id"):
+                    pref_id = str(md_dict["route_id"])
 
             pm = self._proxy_mgr
             hk = host_key_from_url(url)
@@ -789,14 +800,14 @@ class Bridge:
                         err_hint = match_g.error
             matched_resolved_url = ""
             if replace_dl_id:
-                with self.downloader._lock:
-                    match_d = self.downloader._items.get(replace_dl_id)
-                    if match_d is not None:
-                        if not err_hint and match_d.error:
-                            err_hint = match_d.error
-                        if match_d.quality_label == "Captured":
-                            skip_preintercept = True
-                            matched_resolved_url = str(match_d.resolved_url or "")
+                get_item_fn = getattr(self.downloader, "get_item_dict", None)
+                match_d = get_item_fn(replace_dl_id, for_ui=False) if callable(get_item_fn) else None
+                if isinstance(match_d, dict):
+                    if not err_hint and match_d.get("error"):
+                        err_hint = str(match_d["error"])
+                    if match_d.get("quality_label") == "Captured":
+                        skip_preintercept = True
+                        matched_resolved_url = str(match_d.get("resolved_url") or "")
             if skip_preintercept:
                 mark_preintercept_bypass(cap_url)
                 if matched_resolved_url:
@@ -1140,827 +1151,866 @@ class Bridge:
                 return _assemble_and_reply()
         return _assemble_and_reply()
 
+    _RPC_ACTIONS = _RPC_ACTIONS
+
     def _execute_action(self, action: str, payload: dict[str, Any]) -> Any:
-        if action == "init":
-            return self._build_init_payload(reply_req_id=None)
+        """Dispatch an RPC action in O(1) via the `@_rpc_action` handler registry."""
+        handler = self._RPC_ACTIONS.get(action)
+        if handler is None:
+            raise ValueError(f"Unknown action: {action}")
+        return handler(self, payload)
 
-        if action == "grab_links":
-            raw_text = _validate_bounded_link_text(str(payload.get("text") or ""))
-            source = str(payload.get("source") or "manual")
-            count = self.grab_links_from_text(raw_text, source=source)
-            return {"count": count}
+    @_rpc_action('init')
+    def _rpc_init(self, payload: dict[str, Any]) -> Any:
+        return self._build_init_payload(reply_req_id=None)
 
-        if action == "grab_torrent_b64":
-            b64 = str(payload.get("data") or "")
-            fname = str(payload.get("filename") or "download.torrent")
-            raw = _decode_bounded_torrent_b64(b64)
-            count = self.grab_torrent_bytes(raw, fname)
-            return {"count": count}
+    @_rpc_action('grab_links')
+    def _rpc_grab_links(self, payload: dict[str, Any]) -> Any:
+        raw_text = _validate_bounded_link_text(str(payload.get("text") or ""))
+        source = str(payload.get("source") or "manual")
+        count = self.grab_links_from_text(raw_text, source=source)
+        return {"count": count}
 
-        if action == "instant_download":
-            raw_text = _validate_bounded_link_text(str(payload.get("text") or ""))
-            count = self.grab_links_from_text(raw_text, source="instant", instant=True)
-            return {"count": count}
+    @_rpc_action('grab_torrent_b64')
+    def _rpc_grab_torrent_b64(self, payload: dict[str, Any]) -> Any:
+        b64 = str(payload.get("data") or "")
+        fname = str(payload.get("filename") or "download.torrent")
+        raw = _decode_bounded_torrent_b64(b64)
+        count = self.grab_torrent_bytes(raw, fname)
+        return {"count": count}
 
-        if action == "grabber_start_selected":
-            ids = payload.get("ids")
-            started = self.start_grabbed_items(ids if isinstance(ids, list) else None)
-            return {"started": started}
+    @_rpc_action('instant_download')
+    def _rpc_instant_download(self, payload: dict[str, Any]) -> Any:
+        raw_text = _validate_bounded_link_text(str(payload.get("text") or ""))
+        count = self.grab_links_from_text(raw_text, source="instant", instant=True)
+        return {"count": count}
 
-        if action == "grabber_set_all_format":
-            fmt = str(payload.get("selected_format") or "best")
+    @_rpc_action('grabber_start_selected')
+    def _rpc_grabber_start_selected(self, payload: dict[str, Any]) -> Any:
+        ids = payload.get("ids")
+        started = self.start_grabbed_items(ids if isinstance(ids, list) else None)
+        return {"started": started}
+
+    @_rpc_action('grabber_set_all_format')
+    def _rpc_grabber_set_all_format(self, payload: dict[str, Any]) -> Any:
+        fmt = str(payload.get("selected_format") or "best")
+        with self._grab_lock:
+            for g in self._grabbed:
+                if g.engine == "ytdlp":
+                    self._apply_grabbed_format(g, fmt)
+        self._emit_grabber()
+        return {"ok": True}
+
+    @_rpc_action('grabber_set_all_dir')
+    def _rpc_grabber_set_all_dir(self, payload: dict[str, Any]) -> Any:
+        new_dir = str(payload.get("save_dir") or "").strip()
+        if new_dir:
             with self._grab_lock:
                 for g in self._grabbed:
-                    if g.engine == "ytdlp":
-                        self._apply_grabbed_format(g, fmt)
+                    g.save_dir = new_dir
             self._emit_grabber()
-            return {"ok": True}
+        return {"ok": True}
 
-        if action == "grabber_set_all_dir":
-            new_dir = str(payload.get("save_dir") or "").strip()
-            if new_dir:
-                with self._grab_lock:
-                    for g in self._grabbed:
-                        g.save_dir = new_dir
-                self._emit_grabber()
-            return {"ok": True}
-
-        if action == "grabber_set_package_dir":
-            pkg = str(payload.get("package_name") or "")
-            new_dir = str(payload.get("save_dir") or "").strip()
-            raw_ids = payload.get("ids")
-            id_set = {str(x) for x in raw_ids} if isinstance(raw_ids, list) else None
-            if new_dir and (pkg or id_set):
-                with self._grab_lock:
-                    for g in self._grabbed:
-                        if id_set is not None:
-                            if g.id in id_set:
-                                g.save_dir = new_dir
-                        elif (g.package_name or "Grabbed Links") == pkg:
-                            g.save_dir = new_dir
-                self._emit_grabber()
-            return {"ok": True}
-
-        if action == "grabber_toggle_package":
-            pkg = str(payload.get("package_name") or "")
-            selected = bool(payload.get("selected", True))
+    @_rpc_action('grabber_set_package_dir')
+    def _rpc_grabber_set_package_dir(self, payload: dict[str, Any]) -> Any:
+        pkg = str(payload.get("package_name") or "")
+        new_dir = str(payload.get("save_dir") or "").strip()
+        raw_ids = payload.get("ids")
+        id_set = {str(x) for x in raw_ids} if isinstance(raw_ids, list) else None
+        if new_dir and (pkg or id_set):
             with self._grab_lock:
                 for g in self._grabbed:
-                    if (g.package_name or "Grabbed Links") == pkg and g.status != "error":
+                    if id_set is not None:
+                        if g.id in id_set:
+                            g.save_dir = new_dir
+                    elif (g.package_name or "Grabbed Links") == pkg:
+                        g.save_dir = new_dir
+            self._emit_grabber()
+        return {"ok": True}
+
+    @_rpc_action('grabber_toggle_package')
+    def _rpc_grabber_toggle_package(self, payload: dict[str, Any]) -> Any:
+        pkg = str(payload.get("package_name") or "")
+        selected = bool(payload.get("selected", True))
+        with self._grab_lock:
+            for g in self._grabbed:
+                if (g.package_name or "Grabbed Links") == pkg and g.status != "error":
+                    g.selected = selected
+        self._emit_grabber()
+        return {"ok": True}
+
+    @_rpc_action('grabber_update_item')
+    def _rpc_grabber_update_item(self, payload: dict[str, Any]) -> Any:
+        item_id = str(payload.get("id") or "")
+        self._update_grabbed_item(item_id, payload)
+        return {"ok": True}
+
+    @_rpc_action('grabber_set_selected_batch')
+    def _rpc_grabber_set_selected_batch(self, payload: dict[str, Any]) -> Any:
+        raw_ids = payload.get("ids")
+        selected = bool(payload.get("selected", True))
+        id_set = {str(x) for x in raw_ids} if isinstance(raw_ids, list) else set()
+        if id_set:
+            with self._grab_lock:
+                for g in self._grabbed:
+                    if g.id in id_set and g.status != "error":
                         g.selected = selected
             self._emit_grabber()
-            return {"ok": True}
+        return {"ok": True}
 
-        if action == "grabber_update_item":
-            item_id = str(payload.get("id") or "")
-            self._update_grabbed_item(item_id, payload)
-            return {"ok": True}
+    @_rpc_action('grabber_remove')
+    def _rpc_grabber_remove(self, payload: dict[str, Any]) -> Any:
+        item_id = str(payload.get("id") or "")
+        with self._grab_lock:
+            self._grabbed = [g for g in self._grabbed if g.id != item_id]
+        self._emit_grabber()
+        return {"ok": True}
 
-        if action == "grabber_set_selected_batch":
-            raw_ids = payload.get("ids")
-            selected = bool(payload.get("selected", True))
-            id_set = {str(x) for x in raw_ids} if isinstance(raw_ids, list) else set()
+    @_rpc_action('grabber_remove_package')
+    def _rpc_grabber_remove_package(self, payload: dict[str, Any]) -> Any:
+        pkg = str(payload.get("package_name") or "")
+        raw_ids = payload.get("ids")
+        id_set = {str(x) for x in raw_ids} if isinstance(raw_ids, list) else None
+        if id_set is not None:
             if id_set:
                 with self._grab_lock:
-                    for g in self._grabbed:
-                        if g.id in id_set and g.status != "error":
-                            g.selected = selected
+                    self._grabbed = [g for g in self._grabbed if g.id not in id_set]
                 self._emit_grabber()
-            return {"ok": True}
-
-        if action == "grabber_remove":
-            item_id = str(payload.get("id") or "")
+        elif pkg:
             with self._grab_lock:
-                self._grabbed = [g for g in self._grabbed if g.id != item_id]
+                self._grabbed = [g for g in self._grabbed if (g.package_name or "Grabbed Links") != pkg]
             self._emit_grabber()
-            return {"ok": True}
+        return {"ok": True}
 
-        if action == "grabber_remove_package":
-            pkg = str(payload.get("package_name") or "")
-            raw_ids = payload.get("ids")
-            id_set = {str(x) for x in raw_ids} if isinstance(raw_ids, list) else None
-            if id_set is not None:
-                if id_set:
-                    with self._grab_lock:
-                        self._grabbed = [g for g in self._grabbed if g.id not in id_set]
-                    self._emit_grabber()
-            elif pkg:
-                with self._grab_lock:
-                    self._grabbed = [g for g in self._grabbed if (g.package_name or "Grabbed Links") != pkg]
-                self._emit_grabber()
-            return {"ok": True}
-
-        if action == "grabber_clear_errors":
-            with self._grab_lock:
-                before = len(self._grabbed)
-                self._grabbed = [g for g in self._grabbed if g.status != "error"]
-                removed = before - len(self._grabbed)
-            if removed:
-                self._emit_grabber()
-            return {"ok": True, "removed": removed}
-
-        if action == "grabber_retry_item":
-            item_id = str(payload.get("id") or "")
-            target_url = ""
-            save_dir_hint = ""
-            with self._grab_lock:
-                for idx, g in enumerate(self._grabbed):
-                    if g.id == item_id:
-                        if extract_urls(g.url):
-                            target_url = g.url
-                            save_dir_hint = g.save_dir
-                            self._grabbed.pop(idx)
-                        break
-            if target_url:
-                self._emit_grabber()
-                count = self.grab_links_from_text(
-                    target_url,
-                    source="retry",
-                    default_save_dir=save_dir_hint,
-                )
-                return {"ok": True, "count": count}
-            return {"ok": False, "count": 0}
-
-        if action == "grabber_retry_failed":
-            retry_entries: list[tuple[str, str]] = []
-            with self._grab_lock:
-                kept: list[GrabbedItem] = []
-                for g in self._grabbed:
-                    if g.status == "error" and g.url and extract_urls(g.url):
-                        retry_entries.append((g.url, g.save_dir))
-                    else:
-                        kept.append(g)
-                self._grabbed = kept
-            if retry_entries:
-                self._emit_grabber()
-                by_dir: dict[str, list[str]] = {}
-                for u, sdir in retry_entries:
-                    by_dir.setdefault(sdir or "", []).append(u)
-                total_retried = 0
-                for sdir, url_list in by_dir.items():
-                    total_retried += self.grab_links_from_text(
-                        "\n".join(url_list),
-                        source="retry_batch",
-                        default_save_dir=sdir,
-                    )
-                return {"ok": True, "count": total_retried}
-            return {"ok": True, "count": 0}
-
-        if action == "grabber_clear":
-            with self._grab_lock:
-                self._grab_generation += 1
-                self._grabbed.clear()
+    @_rpc_action('grabber_clear_errors')
+    def _rpc_grabber_clear_errors(self, payload: dict[str, Any]) -> Any:
+        with self._grab_lock:
+            before = len(self._grabbed)
+            self._grabbed = [g for g in self._grabbed if g.status != "error"]
+            removed = before - len(self._grabbed)
+        if removed:
             self._emit_grabber()
-            return {"ok": True}
+        return {"ok": True, "removed": removed}
 
-        if action == "grabber_sort_fastest":
-            with self._grab_lock:
-                self._grabbed.sort(
-                    key=lambda g: (
-                        1 if g.status == "error" else 0,
-                        classify_host_speed(
-                            g.url,
-                            is_debrid=(
-                                g.status != "error"
-                                and (
-                                    g.speed_tier == "debrid"
-                                    or g.package_name.startswith("Debrid (")
-                                    or any(f.get("label") == "Debrid Direct" for f in (g.formats or []))
-                                )
-                            ),
-                            engine=g.engine,
-                        )[0],
-                    )
-                )
+    @_rpc_action('grabber_retry_item')
+    def _rpc_grabber_retry_item(self, payload: dict[str, Any]) -> Any:
+        item_id = str(payload.get("id") or "")
+        target_url = ""
+        save_dir_hint = ""
+        with self._grab_lock:
+            for idx, g in enumerate(self._grabbed):
+                if g.id == item_id:
+                    if extract_urls(g.url):
+                        target_url = g.url
+                        save_dir_hint = g.save_dir
+                        self._grabbed.pop(idx)
+                    break
+        if target_url:
             self._emit_grabber()
-            return {"ok": True}
-
-        if action == "grabber_toggle_all":
-            selected = bool(payload.get("selected", True))
-            with self._grab_lock:
-                for g in self._grabbed:
-                    if g.status != "error":
-                        g.selected = selected
-            self._emit_grabber()
-            return {"ok": True}
-
-        if action == "download_pause":
-            self.downloader.pause(str(payload.get("id") or ""))
-            return {"ok": True}
-
-        if action == "download_resume":
-            self.downloader.resume(str(payload.get("id") or ""))
-            return {"ok": True}
-
-        if action == "download_retry":
-            self.downloader.retry(str(payload.get("id") or ""))
-            return {"ok": True}
-
-        if action == "download_move_top":
-            self.downloader.move_to_top(str(payload.get("id") or ""))
-            return {"ok": True}
-
-        if action == "download_force_start":
-            self.downloader.force_start(str(payload.get("id") or ""))
-            return {"ok": True}
-
-        if action == "torrent_stop_seeding":
-            self.downloader.stop_seeding(str(payload.get("id") or ""))
-            return {"ok": True}
-
-        if action == "download_compute_sha256":
-            did = str(payload.get("id") or "")
-            digest = self.downloader.compute_sha256(did)
-            return {"id": did, "sha256": digest}
-
-        if action == "download_redownload":
-            from .host_resolvers import is_file_host
-
-            did = str(payload.get("id") or "")
-            with self.downloader._lock:
-                src_obj = self.downloader._items.get(did)
-                if not src_obj:
-                    raise ValueError("Download item not found")
-                src = src_obj.to_dict(for_ui=False)
-                all_items = list(self.downloader._items.values())
-            if src["engine"] == "torrent":
-                src_ih = self.downloader._torrent_infohash_for_item(src_obj)
-                same_active = next(
-                    (
-                        d
-                        for d in all_items
-                        if d.engine == "torrent"
-                        and d.status in ("downloading", "seeding", "queued", "paused", "extracting")
-                        and (
-                            (src_ih and self.downloader._torrent_infohash_for_item(d) == src_ih)
-                            or d.url == src["url"]
-                            or (src.get("resolved_url") and d.resolved_url == src.get("resolved_url"))
-                        )
-                    ),
-                    None,
-                )
-                if same_active is not None:
-                    raise RuntimeError("This torrent is already active or paused in your Downloads queue — resume or remove it first.")
-            orig_q = str(src.get("quality_label") or "")
-            is_debrid_dl = orig_q == "Debrid Direct" or str(src.get("package_name") or "").startswith("Debrid (")
-            is_fhost = src["engine"] in ("http", "webkit") and is_file_host(src["url"])
-            should_reresolve = is_fhost or is_debrid_dl
-            if src["engine"] == "mega":
-                orig_res = str(src.get("resolved_url") or "")
-                resolved_url = orig_res if orig_res.startswith("mega-node://") else ""
-            else:
-                resolved_url = src["url"] if should_reresolve else (src.get("resolved_url") or src["url"])
-            re_engine = "http" if src["engine"] == "webkit" else src["engine"]
-            re_headers = {} if should_reresolve else dict(src.get("extra_headers") or {})
-            re_q = (
-                "Direct"
-                if (is_fhost and not is_debrid_dl and (orig_q == "Captured" or orig_q.endswith("Stream")))
-                else orig_q
+            count = self.grab_links_from_text(
+                target_url,
+                source="retry",
+                default_save_dir=save_dir_hint,
             )
-            new_dl = DownloadItem(
-                url=src["url"],
-                resolved_url=resolved_url,
-                filename=src["filename"],
-                package_name=src["package_name"],
-                save_dir=src["save_dir"] or self.settings.download_dir,
-                engine=re_engine,
-                format_id=src["format_id"],
-                quality_label=re_q,
-                category=src["category"],
-                thumbnail=src.get("thumbnail", ""),
-                total_bytes=int(src.get("total_bytes") or 0),
-                supports_range=False if should_reresolve else bool(src.get("supports_range", False)),
-                auto_extract=self.settings.auto_extract,
-                bitrate_kbps=int(src.get("bitrate_kbps") or 0),
-                is_live=bool(src.get("is_live", False)),
-                live_from_start=bool(src.get("live_from_start", False)),
-                container=str(src.get("container") or "auto"),
-                codec=str(src.get("codec") or "auto"),
-                ydl_format_spec=str(src.get("ydl_format_spec") or ""),
-                extra_headers=re_headers,
-                host_key="" if is_debrid_dl else str(src.get("host_key") or ""),
-                status="queued",
-            )
-            self.downloader.enqueue_items([new_dl])
-            return {"id": new_dl.id}
-
-        if action == "download_remove":
-            self.downloader.remove(
-                str(payload.get("id") or ""),
-                delete_file=bool(payload.get("delete_file", False)),
-            )
-            return {"ok": True}
-
-        if action == "download_start_all":
-            self.downloader.start_all()
-            return {"ok": True}
-
-        if action == "download_retry_failed":
-            count = self.downloader.retry_failed()
             return {"ok": True, "count": count}
+        return {"ok": False, "count": 0}
 
-        if action == "download_pause_all":
-            self.downloader.pause_all()
-            return {"ok": True}
+    @_rpc_action('grabber_retry_failed')
+    def _rpc_grabber_retry_failed(self, payload: dict[str, Any]) -> Any:
+        retry_entries: list[tuple[str, str]] = []
+        with self._grab_lock:
+            kept: list[GrabbedItem] = []
+            for g in self._grabbed:
+                if g.status == "error" and g.url and extract_urls(g.url):
+                    retry_entries.append((g.url, g.save_dir))
+                else:
+                    kept.append(g)
+            self._grabbed = kept
+        if retry_entries:
+            self._emit_grabber()
+            by_dir: dict[str, list[str]] = {}
+            for u, sdir in retry_entries:
+                by_dir.setdefault(sdir or "", []).append(u)
+            total_retried = 0
+            for sdir, url_list in by_dir.items():
+                total_retried += self.grab_links_from_text(
+                    "\n".join(url_list),
+                    source="retry_batch",
+                    default_save_dir=sdir,
+                )
+            return {"ok": True, "count": total_retried}
+        return {"ok": True, "count": 0}
 
-        if action == "download_clear_completed":
-            self.downloader.clear_completed()
-            return {"ok": True}
+    @_rpc_action('grabber_clear')
+    def _rpc_grabber_clear(self, payload: dict[str, Any]) -> Any:
+        with self._grab_lock:
+            self._grab_generation += 1
+            self._grabbed.clear()
+        self._emit_grabber()
+        return {"ok": True}
 
-        if action == "download_set_archive_password":
-            did = str(payload.get("id") or "")
-            pw = str(payload.get("password") or "")
-            save_to_list = bool(payload.get("save_to_list", True))
-            extract_now = bool(payload.get("extract_now", False))
-            res = self.downloader.set_archive_password(
-                did, pw, save_to_list=save_to_list, extract_now=extract_now
+    @_rpc_action('grabber_sort_fastest')
+    def _rpc_grabber_sort_fastest(self, payload: dict[str, Any]) -> Any:
+        with self._grab_lock:
+            self._grabbed.sort(
+                key=lambda g: (
+                    1 if g.status == "error" else 0,
+                    classify_host_speed(
+                        g.url,
+                        is_debrid=(
+                            g.status != "error"
+                            and (
+                                g.speed_tier == "debrid"
+                                or g.package_name.startswith("Debrid (")
+                                or any(f.get("label") == "Debrid Direct" for f in (g.formats or []))
+                            )
+                        ),
+                        engine=g.engine,
+                    )[0],
+                )
             )
-            if res.get("settings_updated"):
-                with self._settings_lock:
-                    self.settings = self.downloader.settings
-                    if hasattr(self.window, "settings"):
-                        self.window.settings = self.settings
-                    settings_dict = self.settings.to_dict()
-                self.emit_event(
-                    "settings_updated",
-                    {**settings_dict, **self._get_disk_usage()},
-                )
-            else:
-                with self._settings_lock:
-                    settings_dict = self.settings.to_dict()
-            return {**res, "settings": settings_dict}
+        self._emit_grabber()
+        return {"ok": True}
 
-        if action == "open_file":
-            raw_path = str(payload.get("path") or "").strip()
-            dl_id = str(payload.get("id") or "").strip()
-            item_obj: DownloadItem | None = None
-            if dl_id:
-                dl_lock = getattr(self.downloader, "_lock", None)
-                dl_items = getattr(self.downloader, "_items", None)
-                if dl_lock is not None and isinstance(dl_items, dict):
-                    with dl_lock:
-                        item_obj = dl_items.get(dl_id)
-            if not raw_path and item_obj is not None and item_obj.filename:
-                base_dir = Path(item_obj.save_dir or self.settings.download_dir)
-                raw_path = str(base_dir / item_obj.filename)
-            if not raw_path:
-                raise FileNotFoundError("File not found: empty path")
-            path = Path(raw_path)
-            if not path.exists() and path.suffix.lower() == ".torrent":
-                stripped = path.with_suffix("")
-                if stripped.exists():
-                    path = stripped
-            if not path.exists() and item_obj is not None and item_obj.filename:
-                alt = Path(item_obj.save_dir or self.settings.download_dir) / item_obj.filename
-                if alt.exists():
-                    path = alt
-                elif alt.suffix.lower() == ".torrent" and alt.with_suffix("").exists():
-                    path = alt.with_suffix("")
-            if path.exists():
-                if not open_path(path):
-                    raise RuntimeError("No application found to open this file")
-                return {"ok": True}
-            raise FileNotFoundError(f"File not found: {path}")
+    @_rpc_action('grabber_toggle_all')
+    def _rpc_grabber_toggle_all(self, payload: dict[str, Any]) -> Any:
+        selected = bool(payload.get("selected", True))
+        with self._grab_lock:
+            for g in self._grabbed:
+                if g.status != "error":
+                    g.selected = selected
+        self._emit_grabber()
+        return {"ok": True}
 
-        if action == "open_folder":
-            raw_path = str(payload.get("path") or "").strip()
-            dl_id = str(payload.get("id") or "").strip()
-            extra_fname = str(payload.get("filename") or "").strip()
-            item_obj = None
-            dl_lock = getattr(self.downloader, "_lock", None)
-            dl_items = getattr(self.downloader, "_items", None)
-            if dl_lock is not None and isinstance(dl_items, dict):
-                with dl_lock:
-                    if dl_id:
-                        item_obj = dl_items.get(dl_id)
-                    elif raw_path:
-                        cand_in = Path(raw_path)
-                        for d_it in dl_items.values():
-                            if not d_it.filename:
-                                continue
-                            d_base = Path(d_it.save_dir or self.settings.download_dir)
-                            d_target = d_base / d_it.filename
-                            if cand_in == d_target or (
-                                d_target.suffix.lower() == ".torrent" and cand_in == d_target.with_suffix("")
-                            ):
-                                item_obj = d_it
-                                break
-            if not raw_path and item_obj is not None:
-                base_dir = Path(item_obj.save_dir or self.settings.download_dir)
-                cand = base_dir / item_obj.filename if item_obj.filename else base_dir
-                if not cand.exists() and cand.suffix.lower() == ".torrent" and cand.with_suffix("").exists():
-                    cand = cand.with_suffix("")
-                raw_path = str(cand if cand.exists() else base_dir)
-            path = Path(raw_path or self.settings.download_dir)
-            if not path.exists() and path.suffix.lower() == ".torrent" and path.with_suffix("").exists():
-                path = path.with_suffix("")
-            if extra_fname and path.is_dir():
-                cand_f = path / extra_fname
-                if cand_f.exists():
-                    path = cand_f
-                elif cand_f.suffix.lower() == ".torrent" and cand_f.with_suffix("").exists():
-                    path = cand_f.with_suffix("")
-            if path.is_file():
-                if reveal_in_file_manager(path):
-                    return {"ok": True}
-                if open_path(path.parent):
-                    return {"ok": True}
-                raise RuntimeError("No file manager found to reveal this file")
-            is_item_dir = False
-            if path.is_dir():
-                if extra_fname:
-                    is_item_dir = True
-                elif item_obj is not None:
-                    item_save_dir = Path(item_obj.save_dir or self.settings.download_dir)
-                    try:
-                        is_item_dir = path.resolve() != item_save_dir.resolve()
-                    except OSError:
-                        is_item_dir = path != item_save_dir
-            if is_item_dir:
-                if reveal_in_file_manager(path):
-                    return {"ok": True}
-                if open_path(path.parent) or open_path(path):
-                    return {"ok": True}
-                raise RuntimeError("No file manager found to reveal this folder")
-            target = path if path.is_dir() else path.parent
-            if not target.exists():
-                target.mkdir(parents=True, exist_ok=True)
-            if not open_path(target):
-                raise RuntimeError("No file manager found to open this folder")
-            return {"ok": True}
+    @_rpc_action('download_pause')
+    def _rpc_download_pause(self, payload: dict[str, Any]) -> Any:
+        self.downloader.pause(str(payload.get("id") or ""))
+        return {"ok": True}
 
-        if action == "update_settings":
+    @_rpc_action('download_resume')
+    def _rpc_download_resume(self, payload: dict[str, Any]) -> Any:
+        self.downloader.resume(str(payload.get("id") or ""))
+        return {"ok": True}
+
+    @_rpc_action('download_retry')
+    def _rpc_download_retry(self, payload: dict[str, Any]) -> Any:
+        self.downloader.retry(str(payload.get("id") or ""))
+        return {"ok": True}
+
+    @_rpc_action('download_move_top')
+    def _rpc_download_move_top(self, payload: dict[str, Any]) -> Any:
+        self.downloader.move_to_top(str(payload.get("id") or ""))
+        return {"ok": True}
+
+    @_rpc_action('download_force_start')
+    def _rpc_download_force_start(self, payload: dict[str, Any]) -> Any:
+        self.downloader.force_start(str(payload.get("id") or ""))
+        return {"ok": True}
+
+    @_rpc_action('torrent_stop_seeding')
+    def _rpc_torrent_stop_seeding(self, payload: dict[str, Any]) -> Any:
+        self.downloader.stop_seeding(str(payload.get("id") or ""))
+        return {"ok": True}
+
+    @_rpc_action('download_compute_sha256')
+    def _rpc_download_compute_sha256(self, payload: dict[str, Any]) -> Any:
+        did = str(payload.get("id") or "")
+        digest = self.downloader.compute_sha256(did)
+        return {"id": did, "sha256": digest}
+
+    @_rpc_action('download_redownload')
+    def _rpc_download_redownload(self, payload: dict[str, Any]) -> Any:
+        from .host_resolvers import is_file_host
+
+        did = str(payload.get("id") or "")
+        src = self.downloader.get_redownload_source(did)
+        if not isinstance(src, dict):
+            raise ValueError("Download item not found")
+        orig_q = str(src.get("quality_label") or "")
+        is_debrid_dl = orig_q == "Debrid Direct" or str(src.get("package_name") or "").startswith("Debrid (")
+        is_fhost = src["engine"] in ("http", "webkit") and is_file_host(src["url"])
+        should_reresolve = is_fhost or is_debrid_dl
+        if src["engine"] == "mega":
+            orig_res = str(src.get("resolved_url") or "")
+            resolved_url = orig_res if orig_res.startswith("mega-node://") else ""
+        else:
+            resolved_url = src["url"] if should_reresolve else (src.get("resolved_url") or src["url"])
+        re_engine = "http" if src["engine"] == "webkit" else src["engine"]
+        re_headers = {} if should_reresolve else dict(src.get("extra_headers") or {})
+        re_q = (
+            "Direct"
+            if (is_fhost and not is_debrid_dl and (orig_q == "Captured" or orig_q.endswith("Stream")))
+            else orig_q
+        )
+        new_dl = DownloadItem(
+            url=src["url"],
+            resolved_url=resolved_url,
+            filename=src["filename"],
+            package_name=src["package_name"],
+            save_dir=src["save_dir"] or self.settings.download_dir,
+            engine=re_engine,
+            format_id=src["format_id"],
+            quality_label=re_q,
+            category=src["category"],
+            thumbnail=src.get("thumbnail", ""),
+            total_bytes=int(src.get("total_bytes") or 0),
+            supports_range=False if should_reresolve else bool(src.get("supports_range", False)),
+            auto_extract=self.settings.auto_extract,
+            bitrate_kbps=int(src.get("bitrate_kbps") or 0),
+            is_live=bool(src.get("is_live", False)),
+            live_from_start=bool(src.get("live_from_start", False)),
+            container=str(src.get("container") or "auto"),
+            codec=str(src.get("codec") or "auto"),
+            ydl_format_spec=str(src.get("ydl_format_spec") or ""),
+            extra_headers=re_headers,
+            host_key="" if is_debrid_dl else str(src.get("host_key") or ""),
+            status="queued",
+        )
+        self.downloader.enqueue_items([new_dl])
+        return {"id": new_dl.id}
+
+    @_rpc_action('download_remove')
+    def _rpc_download_remove(self, payload: dict[str, Any]) -> Any:
+        self.downloader.remove(
+            str(payload.get("id") or ""),
+            delete_file=bool(payload.get("delete_file", False)),
+        )
+        return {"ok": True}
+
+    @_rpc_action('download_start_all')
+    def _rpc_download_start_all(self, payload: dict[str, Any]) -> Any:
+        self.downloader.start_all()
+        return {"ok": True}
+
+    @_rpc_action('download_retry_failed')
+    def _rpc_download_retry_failed(self, payload: dict[str, Any]) -> Any:
+        count = self.downloader.retry_failed()
+        return {"ok": True, "count": count}
+
+    @_rpc_action('download_pause_all')
+    def _rpc_download_pause_all(self, payload: dict[str, Any]) -> Any:
+        self.downloader.pause_all()
+        return {"ok": True}
+
+    @_rpc_action('download_clear_completed')
+    def _rpc_download_clear_completed(self, payload: dict[str, Any]) -> Any:
+        self.downloader.clear_completed()
+        return {"ok": True}
+
+    @_rpc_action('download_set_archive_password')
+    def _rpc_download_set_archive_password(self, payload: dict[str, Any]) -> Any:
+        did = str(payload.get("id") or "")
+        pw = str(payload.get("password") or "")
+        save_to_list = bool(payload.get("save_to_list", True))
+        extract_now = bool(payload.get("extract_now", False))
+        res = self.downloader.set_archive_password(
+            did, pw, save_to_list=save_to_list, extract_now=extract_now
+        )
+        if res.get("settings_updated"):
             with self._settings_lock:
-                prev_clip_mon = bool(self.settings.clipboard_monitor)
-                prev_bt_pref = str(self.settings.torrent_engine or "auto")
-                prev_cap_pref = str(self.settings.capture_browser or "auto")
-                prev_debrid_prov = str(self.settings.debrid_provider or "none")
-                prev_debrid_key = str(self.settings.debrid_api_key or "")
-                prev_auto_discover = bool(getattr(self.settings, "auto_discover_local_proxies", True))
-                prev_proxy_sig = (
-                    self.settings.proxy_mode,
-                    self.settings.proxy_bypass_debrid,
-                    self.settings.proxy_capture_affinity,
-                    self.settings.proxy_hosts_filter,
-                    self.settings.reconnect_enabled,
-                    self.settings.reconnect_command,
-                    self.settings.reconnect_wait_for_active,
-                    bool(getattr(self.settings, "dual_stack_failover", True)),
-                    prev_auto_discover,
-                )
-                merged = self.settings.to_dict()
-                merged.update(payload)
-                new_settings = AppSettings.from_dict(merged)
-                if "proxy_mode" in payload:
-                    self._proxy_mode_explicitly_saved = True
-                    set_meta_fn = getattr(self.db, "set_meta_flag", None)
-                    if callable(set_meta_fn):
-                        set_meta_fn("proxy_mode_user_set", True)
-                theme_changed = new_settings.theme != self.settings.theme
-                debrid_changed = (
-                    str(new_settings.debrid_provider or "none") != prev_debrid_prov
-                    or str(new_settings.debrid_api_key or "") != prev_debrid_key
-                )
-                auto_discover_changed = (
-                    bool(getattr(new_settings, "auto_discover_local_proxies", True)) != prev_auto_discover
-                )
-                proxy_settings_changed = (
-                    new_settings.proxy_mode,
-                    new_settings.proxy_bypass_debrid,
-                    new_settings.proxy_capture_affinity,
-                    new_settings.proxy_hosts_filter,
-                    new_settings.reconnect_enabled,
-                    new_settings.reconnect_command,
-                    new_settings.reconnect_wait_for_active,
-                    bool(getattr(new_settings, "dual_stack_failover", True)),
-                    bool(getattr(new_settings, "auto_discover_local_proxies", True)),
-                ) != prev_proxy_sig or any(
-                    k in payload
-                    for k in (
-                        "proxy_mode",
-                        "proxy_bypass_debrid",
-                        "proxy_capture_affinity",
-                        "proxy_hosts_filter",
-                        "dual_stack_failover",
-                        "auto_discover_local_proxies",
-                    )
-                )
-                self.settings = new_settings
+                self.settings = self.downloader.settings
                 if hasattr(self.window, "settings"):
-                    self.window.settings = new_settings
-                self.db.save_settings(new_settings)
-                self.downloader.update_settings(new_settings)
-                if debrid_changed:
-                    invalidate_domain_cache()
-                settings_dict = new_settings.to_dict()
-                self.emit_event("settings_updated", {**settings_dict, **self._get_disk_usage()})
-            if theme_changed and hasattr(self.window, "set_theme_bg"):
-                self._run_on_ui(lambda: self.window.set_theme_bg(new_settings.theme))
-            if new_settings.clipboard_monitor != prev_clip_mon and hasattr(self.window, "set_clipboard_monitor"):
-                self._run_on_ui(lambda: self.window.set_clipboard_monitor(bool(new_settings.clipboard_monitor)))
-            if not prev_clip_mon and new_settings.clipboard_monitor and hasattr(self.window, "seed_clipboard_monitor"):
-                self._run_on_ui(self.window.seed_clipboard_monitor)
-            result_payload: dict[str, Any] = {
-                "settings": settings_dict,
-                **self._get_disk_usage(),
-            }
-            if auto_discover_changed:
-                disc_res = self._run_local_proxy_discovery(notify_toast=False)
-                result_payload["settings"] = self.settings.to_dict()
-                result_payload["proxies"] = disc_res["proxies"]
-                result_payload["proxy_summary"] = disc_res["summary"]
-                if proxy_settings_changed and not (
-                    disc_res.get("added") or disc_res.get("removed") or disc_res.get("auto_promoted_mode")
-                ):
-                    px_snap = self._emit_proxies_updated()
-                    result_payload["proxy_summary"] = px_snap["summary"]
-                    self._reconcile_all_proxy_routes()
-            elif proxy_settings_changed:
+                    self.window.settings = self.settings
+                settings_dict = self.settings.to_dict()
+            self.emit_event(
+                "settings_updated",
+                {**settings_dict, **self._get_disk_usage()},
+            )
+        else:
+            with self._settings_lock:
+                settings_dict = self.settings.to_dict()
+        return {**res, "settings": settings_dict}
+
+    @_rpc_action('open_file')
+    def _rpc_open_file(self, payload: dict[str, Any]) -> Any:
+        raw_path = str(payload.get("path") or "").strip()
+        dl_id = str(payload.get("id") or "").strip()
+        find_fn = getattr(self.downloader, "find_item_dict_by_id_or_path", None)
+        item_dict: dict[str, Any] | None = (
+            find_fn(download_id=dl_id, default_dir=self.settings.download_dir)
+            if (dl_id and callable(find_fn))
+            else None
+        )
+        if not isinstance(item_dict, dict):
+            item_dict = None
+        item_fname = str((item_dict or {}).get("filename") or "")
+        item_sdir = str((item_dict or {}).get("save_dir") or self.settings.download_dir)
+        if not raw_path and item_fname:
+            raw_path = str(Path(item_sdir) / item_fname)
+        if not raw_path:
+            raise FileNotFoundError("File not found: empty path")
+        path = Path(raw_path)
+        if not path.exists() and path.suffix.lower() == ".torrent":
+            stripped = path.with_suffix("")
+            if stripped.exists():
+                path = stripped
+        if not path.exists() and item_fname:
+            alt = Path(item_sdir) / item_fname
+            if alt.exists():
+                path = alt
+            elif alt.suffix.lower() == ".torrent" and alt.with_suffix("").exists():
+                path = alt.with_suffix("")
+        if path.exists():
+            if not open_path(path):
+                raise RuntimeError("No application found to open this file")
+            return {"ok": True}
+        raise FileNotFoundError(f"File not found: {path}")
+
+    @_rpc_action('open_folder')
+    def _rpc_open_folder(self, payload: dict[str, Any]) -> Any:
+        raw_path = str(payload.get("path") or "").strip()
+        dl_id = str(payload.get("id") or "").strip()
+        extra_fname = str(payload.get("filename") or "").strip()
+        find_fn = getattr(self.downloader, "find_item_dict_by_id_or_path", None)
+        item_dict = (
+            find_fn(
+                download_id=dl_id,
+                raw_path=raw_path,
+                default_dir=self.settings.download_dir,
+            )
+            if callable(find_fn)
+            else None
+        )
+        if not isinstance(item_dict, dict):
+            item_dict = None
+        item_fname = str((item_dict or {}).get("filename") or "")
+        item_sdir = str((item_dict or {}).get("save_dir") or self.settings.download_dir)
+        if not raw_path and item_dict is not None:
+            base_dir = Path(item_sdir)
+            cand = base_dir / item_fname if item_fname else base_dir
+            if not cand.exists() and cand.suffix.lower() == ".torrent" and cand.with_suffix("").exists():
+                cand = cand.with_suffix("")
+            raw_path = str(cand if cand.exists() else base_dir)
+        path = Path(raw_path or self.settings.download_dir)
+        if not path.exists() and path.suffix.lower() == ".torrent" and path.with_suffix("").exists():
+            path = path.with_suffix("")
+        if extra_fname and path.is_dir():
+            cand_f = path / extra_fname
+            if cand_f.exists():
+                path = cand_f
+            elif cand_f.suffix.lower() == ".torrent" and cand_f.with_suffix("").exists():
+                path = cand_f.with_suffix("")
+        if path.is_file():
+            if reveal_in_file_manager(path):
+                return {"ok": True}
+            if open_path(path.parent):
+                return {"ok": True}
+            raise RuntimeError("No file manager found to reveal this file")
+        is_item_dir = False
+        if path.is_dir():
+            if extra_fname:
+                is_item_dir = True
+            elif item_dict is not None:
+                item_save_dir = Path(item_sdir)
+                try:
+                    is_item_dir = path.resolve() != item_save_dir.resolve()
+                except OSError:
+                    is_item_dir = path != item_save_dir
+        if is_item_dir:
+            if reveal_in_file_manager(path):
+                return {"ok": True}
+            if open_path(path.parent) or open_path(path):
+                return {"ok": True}
+            raise RuntimeError("No file manager found to reveal this folder")
+        target = path if path.is_dir() else path.parent
+        if not target.exists():
+            target.mkdir(parents=True, exist_ok=True)
+        if not open_path(target):
+            raise RuntimeError("No file manager found to open this folder")
+        return {"ok": True}
+
+    @_rpc_action('update_settings')
+    def _rpc_update_settings(self, payload: dict[str, Any]) -> Any:
+        with self._settings_lock:
+            prev_clip_mon = bool(self.settings.clipboard_monitor)
+            prev_bt_pref = str(self.settings.torrent_engine or "auto")
+            prev_cap_pref = str(self.settings.capture_browser or "auto")
+            prev_debrid_prov = str(self.settings.debrid_provider or "none")
+            prev_debrid_key = str(self.settings.debrid_api_key or "")
+            prev_auto_discover = bool(getattr(self.settings, "auto_discover_local_proxies", True))
+            prev_proxy_sig = (
+                self.settings.proxy_mode,
+                self.settings.proxy_bypass_debrid,
+                self.settings.proxy_capture_affinity,
+                self.settings.proxy_hosts_filter,
+                self.settings.reconnect_enabled,
+                self.settings.reconnect_command,
+                self.settings.reconnect_wait_for_active,
+                bool(getattr(self.settings, "dual_stack_failover", True)),
+                prev_auto_discover,
+            )
+            merged = self.settings.to_dict()
+            merged.update(payload)
+            new_settings = AppSettings.from_dict(merged)
+            if "proxy_mode" in payload:
+                self._proxy_mode_explicitly_saved = True
+                set_meta_fn = getattr(self.db, "set_meta_flag", None)
+                if callable(set_meta_fn):
+                    set_meta_fn("proxy_mode_user_set", True)
+            theme_changed = new_settings.theme != self.settings.theme
+            debrid_changed = (
+                str(new_settings.debrid_provider or "none") != prev_debrid_prov
+                or str(new_settings.debrid_api_key or "") != prev_debrid_key
+            )
+            auto_discover_changed = (
+                bool(getattr(new_settings, "auto_discover_local_proxies", True)) != prev_auto_discover
+            )
+            proxy_settings_changed = (
+                new_settings.proxy_mode,
+                new_settings.proxy_bypass_debrid,
+                new_settings.proxy_capture_affinity,
+                new_settings.proxy_hosts_filter,
+                new_settings.reconnect_enabled,
+                new_settings.reconnect_command,
+                new_settings.reconnect_wait_for_active,
+                bool(getattr(new_settings, "dual_stack_failover", True)),
+                bool(getattr(new_settings, "auto_discover_local_proxies", True)),
+            ) != prev_proxy_sig or any(
+                k in payload
+                for k in (
+                    "proxy_mode",
+                    "proxy_bypass_debrid",
+                    "proxy_capture_affinity",
+                    "proxy_hosts_filter",
+                    "dual_stack_failover",
+                    "auto_discover_local_proxies",
+                )
+            )
+            self.settings = new_settings
+            if hasattr(self.window, "settings"):
+                self.window.settings = new_settings
+            self.db.save_settings(new_settings)
+            self.downloader.update_settings(new_settings)
+            if debrid_changed:
+                invalidate_domain_cache()
+            settings_dict = new_settings.to_dict()
+            self.emit_event("settings_updated", {**settings_dict, **self._get_disk_usage()})
+        if theme_changed and hasattr(self.window, "set_theme_bg"):
+            self._run_on_ui(lambda: self.window.set_theme_bg(new_settings.theme))
+        if new_settings.clipboard_monitor != prev_clip_mon and hasattr(self.window, "set_clipboard_monitor"):
+            self._run_on_ui(lambda: self.window.set_clipboard_monitor(bool(new_settings.clipboard_monitor)))
+        if not prev_clip_mon and new_settings.clipboard_monitor and hasattr(self.window, "seed_clipboard_monitor"):
+            self._run_on_ui(self.window.seed_clipboard_monitor)
+        result_payload: dict[str, Any] = {
+            "settings": settings_dict,
+            **self._get_disk_usage(),
+        }
+        if auto_discover_changed:
+            disc_res = self._run_local_proxy_discovery(notify_toast=False)
+            result_payload["settings"] = self.settings.to_dict()
+            result_payload["proxies"] = disc_res["proxies"]
+            result_payload["proxy_summary"] = disc_res["summary"]
+            if proxy_settings_changed and not (
+                disc_res.get("added") or disc_res.get("removed") or disc_res.get("auto_promoted_mode")
+            ):
                 px_snap = self._emit_proxies_updated()
                 result_payload["proxy_summary"] = px_snap["summary"]
                 self._reconcile_all_proxy_routes()
-            bt_changed = "torrent_engine" in payload or new_settings.torrent_engine != prev_bt_pref
-            cap_changed = "capture_browser" in payload or new_settings.capture_browser != prev_cap_pref
-            if bt_changed:
-                bt_info = detect_torrent_engines(new_settings.torrent_engine)
-                running_bt = getattr(getattr(self.downloader, "torrent_rpc", None), "engine_id", "")
-                desired_bt = bt_info.get("active_engine") or ""
-                if (
-                    new_settings.torrent_engine != prev_bt_pref
-                    and running_bt
-                    and desired_bt
-                    and running_bt != desired_bt
-                ):
-                    bt_info["running_engine"] = running_bt
-                    self.emit_event(
-                        "toast",
-                        {
-                            "type": "info",
-                            "title": "BitTorrent Engine Switch Deferred",
-                            "message": f"Will switch from {running_bt} to {desired_bt} once active torrents finish or pause.",
-                        },
-                    )
-                result_payload["torrent_engines"] = bt_info
-                result_payload["engines"] = get_engine_status(new_settings.torrent_engine, bt_info=bt_info)
-            if cap_changed:
-                result_payload["capture_browsers"] = detect_capture_browsers(new_settings.capture_browser)
-            return result_payload
-
-        if action == "cookies_test":
-            res = prepare_cookies(
-                str(payload.get("source") or self.settings.cookies_browser),
-                str(payload.get("file") if payload.get("file") is not None else self.settings.cookies_file),
-                force=True,
-            )
-            return {"ok": res.ok, "count": res.count, "message": res.message}
-
-        if action == "cookies_browsers":
-            return {"browsers": installed_browsers()}
-
-        if action == "quotas_get":
-            return self.downloader.quotas.get_snapshot()
-
-        if action == "quotas_clear_cooldown":
-            host_key = str(payload.get("host_key") or "").strip().lower()
-            route_id = payload.get("route_id")
-            if host_key:
-                if route_id is not None:
-                    try:
-                        self.downloader.clear_host_cooldown(host_key, route_id=str(route_id))
-                    except TypeError:
-                        self.downloader.clear_host_cooldown(host_key)
-                else:
-                    self.downloader.clear_host_cooldown(host_key)
-                self._emit_downloads_update()
-            return self.downloader.quotas.get_snapshot()
-
-        if action == "quotas_reset_usage":
-            host_key = str(payload.get("host_key") or "").strip().lower()
-            if host_key:
-                self.downloader.quotas.reset_usage(host_key)
-                self._emit_downloads_update()
-            return self.downloader.quotas.get_snapshot()
-
-        if action == "proxy_list":
-            pm = self._proxy_mgr
-            return {
-                "proxies": pm.list_proxies(for_ui=True),
-                "summary": pm.get_summary(self.settings),
-            }
-
-        if action == "proxy_add":
-            pm = self._proxy_mgr
-            added = pm.add_proxies(str(payload.get("text") or ""))
-            snap = self._emit_proxies_updated()
+        elif proxy_settings_changed:
+            px_snap = self._emit_proxies_updated()
+            result_payload["proxy_summary"] = px_snap["summary"]
             self._reconcile_all_proxy_routes()
-            return {
-                "proxies": snap["proxies"],
-                "added": added,
-                "summary": snap["summary"],
-            }
-
-        if action == "proxy_add_preset":
-            pm = self._proxy_mgr
-            preset_entry = pm.add_preset(str(payload.get("preset") or ""))
-            snap = self._emit_proxies_updated()
-            self._reconcile_all_proxy_routes()
-            return {
-                "proxies": snap["proxies"],
-                "added": [preset_entry],
-                "summary": snap["summary"],
-            }
-
-        if action == "proxy_update":
-            pm = self._proxy_mgr
-            pm.update_proxy(str(payload.get("id") or ""), dict(payload.get("patch") or {}))
-            snap = self._emit_proxies_updated()
-            self._reconcile_all_proxy_routes()
-            return {
-                "proxies": snap["proxies"],
-                "summary": snap["summary"],
-            }
-
-        if action == "proxy_remove":
-            pm = self._proxy_mgr
-            pm.remove_proxy(str(payload.get("id") or ""))
-            snap = self._emit_proxies_updated()
-            self._reconcile_all_proxy_routes()
-            return {
-                "proxies": snap["proxies"],
-                "summary": snap["summary"],
-            }
-
-        if action == "proxy_clear":
-            pm = self._proxy_mgr
-            pm.clear_proxies()
-            snap = self._emit_proxies_updated()
-            self._reconcile_all_proxy_routes()
-            return {
-                "proxies": [],
-                "summary": snap["summary"],
-            }
-
-        if action in ("proxies_discover_local", "proxy_discover_local"):
-            return self._run_local_proxy_discovery(notify_toast=bool(payload.get("notify", True)))
-
-        if action == "proxy_test":
-            pm = self._proxy_mgr
-            pid = str(payload.get("id") or "").strip()
-            results = [pm.test_proxy(pid)] if pid else pm.test_all_proxies()
-            snap = self._emit_proxies_updated()
-            self._reconcile_all_proxy_routes()
-            return {
-                "proxies": snap["proxies"],
-                "results": results,
-                "summary": snap["summary"],
-            }
-
-        if action == "reconnect_test":
-            test_fn = getattr(self.downloader, "test_reconnect", None)
-            if callable(test_fn):
-                res = test_fn()
-                if isinstance(res, dict):
-                    if "message" in res and isinstance(res["message"], str):
-                        res = {**res, "message": self._redact_bridge_error(res["message"])}
-                    return res
-            return {
-                "ok": False,
-                "old_ip": "",
-                "new_ip": "",
-                "message": "Reconnect engine unavailable",
-            }
-
-        if action == "debrid_test":
-            provider = str(payload.get("provider") or self.settings.debrid_provider)
-            api_key = str(payload.get("api_key") if payload.get("api_key") is not None else self.settings.debrid_api_key)
+        bt_changed = "torrent_engine" in payload or new_settings.torrent_engine != prev_bt_pref
+        cap_changed = "capture_browser" in payload or new_settings.capture_browser != prev_cap_pref
+        if bt_changed:
+            bt_info = detect_torrent_engines(new_settings.torrent_engine)
+            running_bt = getattr(getattr(self.downloader, "torrent_rpc", None), "engine_id", "")
+            desired_bt = bt_info.get("active_engine") or ""
             if (
-                not bool(getattr(self.settings, "proxy_bypass_debrid", True))
-                and str(getattr(self.settings, "proxy_mode", "off") or "off") != "off"
+                new_settings.torrent_engine != prev_bt_pref
+                and running_bt
+                and desired_bt
+                and running_bt != desired_bt
             ):
+                bt_info["running_engine"] = running_bt
+                self.emit_event(
+                    "toast",
+                    {
+                        "type": "info",
+                        "title": "BitTorrent Engine Switch Deferred",
+                        "message": f"Will switch from {running_bt} to {desired_bt} once active torrents finish or pause.",
+                    },
+                )
+            result_payload["torrent_engines"] = bt_info
+            result_payload["engines"] = get_engine_status(new_settings.torrent_engine, bt_info=bt_info)
+        if cap_changed:
+            result_payload["capture_browsers"] = detect_capture_browsers(new_settings.capture_browser)
+        return result_payload
+
+    @_rpc_action('cookies_test')
+    def _rpc_cookies_test(self, payload: dict[str, Any]) -> Any:
+        res = prepare_cookies(
+            str(payload.get("source") or self.settings.cookies_browser),
+            str(payload.get("file") if payload.get("file") is not None else self.settings.cookies_file),
+            force=True,
+        )
+        return {"ok": res.ok, "count": res.count, "message": res.message}
+
+    @_rpc_action('cookies_browsers')
+    def _rpc_cookies_browsers(self, payload: dict[str, Any]) -> Any:
+        return {"browsers": installed_browsers()}
+
+    @_rpc_action('quotas_get')
+    def _rpc_quotas_get(self, payload: dict[str, Any]) -> Any:
+        return self.downloader.quotas.get_snapshot()
+
+    @_rpc_action('quotas_clear_cooldown')
+    def _rpc_quotas_clear_cooldown(self, payload: dict[str, Any]) -> Any:
+        host_key = str(payload.get("host_key") or "").strip().lower()
+        route_id = payload.get("route_id")
+        if host_key:
+            if route_id is not None:
                 try:
-                    rt = self._proxy_mgr.select_route(self.settings, is_debrid=True)
-                except NoHealthyProxyError as exc:
-                    return {"ok": False, "message": self._redact_bridge_error(str(exc))}
-                if rt.proxy_url:
-                    return test_debrid_account(provider, api_key, proxy_url=rt.proxy_url)
-            return test_debrid_account(provider, api_key)
-
-        if action == "open_external_url":
-            ext_url = str(payload.get("url") or "").strip()
-            if not ext_url.lower().startswith(("http://", "https://")):
-                raise ValueError("Only http:// or https:// URLs can be opened in browser")
-            if sys.platform == "win32":
-                startfile = getattr(os, "startfile", None)
-                if callable(startfile):
-                    try:
-                        startfile(ext_url)
-                        return {"ok": True}
-                    except OSError:
-                        pass
-                if webbrowser.open(ext_url):
-                    return {"ok": True}
-                raise RuntimeError("No browser launcher available on Windows")
-            opener = shutil.which("xdg-open") or shutil.which("gio")
-            if not opener:
-                raise RuntimeError("No browser launcher found (xdg-open missing)")
-            cmd = [opener, "open", ext_url] if Path(opener).name == "gio" else [opener, ext_url]
-            subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            return {"ok": True}
-
-        if action == "get_legal_doc":
-            doc_name = str(payload.get("name") or "").strip().upper()
-            if doc_name not in ("LICENSE", "NOTICE"):
-                raise ValueError("Only LICENSE or NOTICE documents can be viewed")
-            candidates = [Path(__file__).resolve().parent.parent / doc_name]
-            meipass = str(getattr(sys, "_MEIPASS", "") or "").strip()
-            if meipass:
-                candidates.append(Path(meipass) / doc_name)
-            candidates.append(Path(sys.executable).resolve().parent / doc_name)
-            doc_path = next((c for c in candidates if c.is_file()), None)
-            if doc_path is None:
-                raise FileNotFoundError(f"{doc_name} file not found in installation directory")
-            return {
-                "name": doc_name,
-                "content": doc_path.read_text(encoding="utf-8", errors="replace"),
-            }
-
-        if action == "get_engines":
-            bt_info = detect_torrent_engines(self.settings.torrent_engine, force_refresh=True)
-            return {
-                "engines": get_engine_status(self.settings.torrent_engine, bt_info=bt_info),
-                "torrent_engines": bt_info,
-                "capture_browsers": detect_capture_browsers(self.settings.capture_browser),
-            }
-
-        if action == "get_installed_packages":
-            return {"installed_packages": get_installed_versions()}
-
-        if action == "check_updates":
-            pypi_route, _ = self._select_pypi_route_and_pip_proxy(need_pip_proxy=False)
-            res = (
-                check_package_updates(proxy_url=pypi_route.proxy_url)
-                if pypi_route.proxy_url
-                else check_package_updates()
-            )
-            self.emit_event("updates_checked", res)
-            return res
-
-        if action == "update_packages":
-            names = payload.get("names")
-            if not isinstance(names, list):
-                single = payload.get("name")
-                names = [single] if single else []
-            clean_names = [str(n) for n in names]
-            pypi_route, pip_px = self._select_pypi_route_and_pip_proxy(need_pip_proxy=True)
-            if pypi_route.proxy_url:
-                res = update_packages(
-                    clean_names,
-                    proxy_url=pypi_route.proxy_url,
-                    pip_proxy_url=pip_px,
-                )
+                    self.downloader.clear_host_cooldown(host_key, route_id=str(route_id))
+                except TypeError:
+                    self.downloader.clear_host_cooldown(host_key)
             else:
-                res = update_packages(clean_names)
+                self.downloader.clear_host_cooldown(host_key)
+            self._emit_downloads_update()
+        return self.downloader.quotas.get_snapshot()
+
+    @_rpc_action('quotas_reset_usage')
+    def _rpc_quotas_reset_usage(self, payload: dict[str, Any]) -> Any:
+        host_key = str(payload.get("host_key") or "").strip().lower()
+        if host_key:
+            self.downloader.quotas.reset_usage(host_key)
+            self._emit_downloads_update()
+        return self.downloader.quotas.get_snapshot()
+
+    @_rpc_action('proxy_list')
+    def _rpc_proxy_list(self, payload: dict[str, Any]) -> Any:
+        pm = self._proxy_mgr
+        return {
+            "proxies": pm.list_proxies(for_ui=True),
+            "summary": pm.get_summary(self.settings),
+        }
+
+    @_rpc_action('proxy_add')
+    def _rpc_proxy_add(self, payload: dict[str, Any]) -> Any:
+        pm = self._proxy_mgr
+        added = pm.add_proxies(str(payload.get("text") or ""))
+        snap = self._emit_proxies_updated()
+        self._reconcile_all_proxy_routes()
+        return {
+            "proxies": snap["proxies"],
+            "added": added,
+            "summary": snap["summary"],
+        }
+
+    @_rpc_action('proxy_add_preset')
+    def _rpc_proxy_add_preset(self, payload: dict[str, Any]) -> Any:
+        pm = self._proxy_mgr
+        preset_entry = pm.add_preset(str(payload.get("preset") or ""))
+        snap = self._emit_proxies_updated()
+        self._reconcile_all_proxy_routes()
+        return {
+            "proxies": snap["proxies"],
+            "added": [preset_entry],
+            "summary": snap["summary"],
+        }
+
+    @_rpc_action('proxy_update')
+    def _rpc_proxy_update(self, payload: dict[str, Any]) -> Any:
+        pm = self._proxy_mgr
+        pm.update_proxy(str(payload.get("id") or ""), dict(payload.get("patch") or {}))
+        snap = self._emit_proxies_updated()
+        self._reconcile_all_proxy_routes()
+        return {
+            "proxies": snap["proxies"],
+            "summary": snap["summary"],
+        }
+
+    @_rpc_action('proxy_remove')
+    def _rpc_proxy_remove(self, payload: dict[str, Any]) -> Any:
+        pm = self._proxy_mgr
+        pm.remove_proxy(str(payload.get("id") or ""))
+        snap = self._emit_proxies_updated()
+        self._reconcile_all_proxy_routes()
+        return {
+            "proxies": snap["proxies"],
+            "summary": snap["summary"],
+        }
+
+    @_rpc_action('proxy_clear')
+    def _rpc_proxy_clear(self, payload: dict[str, Any]) -> Any:
+        pm = self._proxy_mgr
+        pm.clear_proxies()
+        snap = self._emit_proxies_updated()
+        self._reconcile_all_proxy_routes()
+        return {
+            "proxies": [],
+            "summary": snap["summary"],
+        }
+
+    @_rpc_action('proxies_discover_local', 'proxy_discover_local')
+    def _rpc_proxies_discover_local(self, payload: dict[str, Any]) -> Any:
+        return self._run_local_proxy_discovery(notify_toast=bool(payload.get("notify", True)))
+
+    @_rpc_action('proxy_test')
+    def _rpc_proxy_test(self, payload: dict[str, Any]) -> Any:
+        pm = self._proxy_mgr
+        pid = str(payload.get("id") or "").strip()
+        results = [pm.test_proxy(pid)] if pid else pm.test_all_proxies()
+        snap = self._emit_proxies_updated()
+        self._reconcile_all_proxy_routes()
+        return {
+            "proxies": snap["proxies"],
+            "results": results,
+            "summary": snap["summary"],
+        }
+
+    @_rpc_action('reconnect_test')
+    def _rpc_reconnect_test(self, payload: dict[str, Any]) -> Any:
+        test_fn = getattr(self.downloader, "test_reconnect", None)
+        if callable(test_fn):
+            res = test_fn()
             if isinstance(res, dict):
-                if res.get("error"):
-                    res = {**res, "error": self._redact_bridge_error(str(res["error"]), extra_route=pypi_route)}
-                if res.get("output_tail"):
-                    res = {**res, "output_tail": self._redact_bridge_error(str(res["output_tail"]), extra_route=pypi_route)}
-            if isinstance(res.get("packages"), list):
-                self.emit_event("updates_checked", res)
-            if res.get("ok"):
-                updated_list = ", ".join(res.get("updated_names") or [])
-                restart_needed = bool(res.get("restart_recommended", True))
-                toast_msg = (
-                    f"Updated {updated_list}. Restart AetherDL to load new versions."
-                    if restart_needed
-                    else f"{updated_list} is already up to date (no restart needed)."
-                )
-                self.emit_event(
-                    "toast",
-                    {
-                        "type": "success",
-                        "title": "Packages Updated" if restart_needed else "Packages Up to Date",
-                        "message": toast_msg,
-                    },
-                )
-            else:
-                self.emit_event(
-                    "toast",
-                    {
-                        "type": "error",
-                        "title": "Package Update Failed",
-                        "message": str(res.get("error") or "pip update failed"),
-                    },
-                )
-            return res
+                if "message" in res and isinstance(res["message"], str):
+                    res = {**res, "message": self._redact_bridge_error(res["message"])}
+                return res
+        return {
+            "ok": False,
+            "old_ip": "",
+            "new_ip": "",
+            "message": "Reconnect engine unavailable",
+        }
 
-        raise ValueError(f"Unknown action: {action}")
+    @_rpc_action('debrid_test')
+    def _rpc_debrid_test(self, payload: dict[str, Any]) -> Any:
+        provider = str(payload.get("provider") or self.settings.debrid_provider)
+        api_key = str(payload.get("api_key") if payload.get("api_key") is not None else self.settings.debrid_api_key)
+        if (
+            not bool(getattr(self.settings, "proxy_bypass_debrid", True))
+            and str(getattr(self.settings, "proxy_mode", "off") or "off") != "off"
+        ):
+            try:
+                rt = self._proxy_mgr.select_route(self.settings, is_debrid=True)
+            except NoHealthyProxyError as exc:
+                return {"ok": False, "message": self._redact_bridge_error(str(exc))}
+            if rt.proxy_url:
+                return test_debrid_account(provider, api_key, proxy_url=rt.proxy_url)
+        return test_debrid_account(provider, api_key)
+
+    @_rpc_action('open_external_url')
+    def _rpc_open_external_url(self, payload: dict[str, Any]) -> Any:
+        ext_url = str(payload.get("url") or "").strip()
+        if not ext_url.lower().startswith(("http://", "https://")):
+            raise ValueError("Only http:// or https:// URLs can be opened in browser")
+        if sys.platform == "win32":
+            startfile = getattr(os, "startfile", None)
+            if callable(startfile):
+                try:
+                    startfile(ext_url)
+                    return {"ok": True}
+                except OSError:
+                    pass
+            if webbrowser.open(ext_url):
+                return {"ok": True}
+            raise RuntimeError("No browser launcher available on Windows")
+        opener = shutil.which("xdg-open") or shutil.which("gio")
+        if not opener:
+            raise RuntimeError("No browser launcher found (xdg-open missing)")
+        cmd = [opener, "open", ext_url] if Path(opener).name == "gio" else [opener, ext_url]
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return {"ok": True}
+
+    @_rpc_action('get_legal_doc')
+    def _rpc_get_legal_doc(self, payload: dict[str, Any]) -> Any:
+        doc_name = str(payload.get("name") or "").strip().upper()
+        if doc_name not in ("LICENSE", "NOTICE"):
+            raise ValueError("Only LICENSE or NOTICE documents can be viewed")
+        candidates = [Path(__file__).resolve().parent.parent / doc_name]
+        meipass = str(getattr(sys, "_MEIPASS", "") or "").strip()
+        if meipass:
+            candidates.append(Path(meipass) / doc_name)
+        candidates.append(Path(sys.executable).resolve().parent / doc_name)
+        doc_path = next((c for c in candidates if c.is_file()), None)
+        if doc_path is None:
+            raise FileNotFoundError(f"{doc_name} file not found in installation directory")
+        return {
+            "name": doc_name,
+            "content": doc_path.read_text(encoding="utf-8", errors="replace"),
+        }
+
+    @_rpc_action('get_engines')
+    def _rpc_get_engines(self, payload: dict[str, Any]) -> Any:
+        bt_info = detect_torrent_engines(self.settings.torrent_engine, force_refresh=True)
+        return {
+            "engines": get_engine_status(self.settings.torrent_engine, bt_info=bt_info),
+            "torrent_engines": bt_info,
+            "capture_browsers": detect_capture_browsers(self.settings.capture_browser),
+        }
+
+    @_rpc_action('get_installed_packages')
+    def _rpc_get_installed_packages(self, payload: dict[str, Any]) -> Any:
+        return {"installed_packages": get_installed_versions()}
+
+    @_rpc_action('check_updates')
+    def _rpc_check_updates(self, payload: dict[str, Any]) -> Any:
+        pypi_route, _ = self._select_pypi_route_and_pip_proxy(need_pip_proxy=False)
+        res = (
+            check_package_updates(proxy_url=pypi_route.proxy_url)
+            if pypi_route.proxy_url
+            else check_package_updates()
+        )
+        self.emit_event("updates_checked", res)
+        return res
+
+    @_rpc_action('update_packages')
+    def _rpc_update_packages(self, payload: dict[str, Any]) -> Any:
+        names = payload.get("names")
+        if not isinstance(names, list):
+            single = payload.get("name")
+            names = [single] if single else []
+        clean_names = [str(n) for n in names]
+        pypi_route, pip_px = self._select_pypi_route_and_pip_proxy(need_pip_proxy=True)
+        if pypi_route.proxy_url:
+            res = update_packages(
+                clean_names,
+                proxy_url=pypi_route.proxy_url,
+                pip_proxy_url=pip_px,
+            )
+        else:
+            res = update_packages(clean_names)
+        if isinstance(res, dict):
+            if res.get("error"):
+                res = {**res, "error": self._redact_bridge_error(str(res["error"]), extra_route=pypi_route)}
+            if res.get("output_tail"):
+                res = {**res, "output_tail": self._redact_bridge_error(str(res["output_tail"]), extra_route=pypi_route)}
+        if isinstance(res.get("packages"), list):
+            self.emit_event("updates_checked", res)
+        if res.get("ok"):
+            updated_list = ", ".join(res.get("updated_names") or [])
+            restart_needed = bool(res.get("restart_recommended", True))
+            toast_msg = (
+                f"Updated {updated_list}. Restart AetherDL to load new versions."
+                if restart_needed
+                else f"{updated_list} is already up to date (no restart needed)."
+            )
+            self.emit_event(
+                "toast",
+                {
+                    "type": "success",
+                    "title": "Packages Updated" if restart_needed else "Packages Up to Date",
+                    "message": toast_msg,
+                },
+            )
+        else:
+            self.emit_event(
+                "toast",
+                {
+                    "type": "error",
+                    "title": "Package Update Failed",
+                    "message": str(res.get("error") or "pip update failed"),
+                },
+            )
+        return res
 
     def grab_torrent_bytes(self, raw_bytes: bytes, source_name: str = "download.torrent") -> int:
         """Analyze a dropped or selected .torrent binary file into LinkGrabber."""
@@ -2746,21 +2796,14 @@ class Bridge:
                     earliest_ts = self.downloader.quotas.get_earliest_cooldown(eff_hk, cand_ids) or reset_ts
                 except Exception:
                     earliest_ts = reset_ts
-            dl_lock = getattr(self.downloader, "_lock", None)
-            dl_items = getattr(self.downloader, "_items", None)
-            if dl_lock is not None and isinstance(dl_items, dict):
-                with dl_lock:
-                    md = dl_items.get(replace_dl_id)
-                    if md is not None:
-                        if not md.host_key and eff_hk:
-                            md.host_key = eff_hk
-                        if earliest_ts > 0.0:
-                            md.quota_reset_at = earliest_ts
-                        md.error = clean_msg
-                        try:
-                            self.db.upsert_download(md)
-                        except Exception:
-                            pass
+            rec_cd_fn = getattr(self.downloader, "record_capture_cooldown", None)
+            if callable(rec_cd_fn):
+                rec_cd_fn(
+                    replace_dl_id,
+                    host_key=eff_hk,
+                    quota_reset_at=earliest_ts,
+                    error=clean_msg,
+                )
         self._emit_downloads_update()
 
         cm = getattr(self.window, "capture_manager", None)

@@ -21,6 +21,7 @@ ROOT_DIR = Path(SPECPATH).resolve()
 
 bundled_datas = [
     (str(ROOT_DIR / "aether_dl" / "ui"), "aether_dl/ui"),
+    (str(ROOT_DIR / "aether_dl" / "capture" / "js"), "aether_dl/capture/js"),
     (str(ROOT_DIR / "assets" / "icons"), "assets/icons"),
     (str(ROOT_DIR / "LICENSE"), "."),
     (str(ROOT_DIR / "NOTICE"), "."),
@@ -108,6 +109,12 @@ hidden_imports = [
     "aether_dl.bridge",
     "aether_dl.database",
     "aether_dl.downloader",
+    "aether_dl.fs_io",
+    "aether_dl.archives",
+    "aether_dl.engine",
+    "aether_dl.capture",
+    "aether_dl.torrents",
+    "aether_dl.resolvers",
     "aether_dl.mega_engine",
     "aether_dl.torrent_engine",
     "aether_dl.web_capture",

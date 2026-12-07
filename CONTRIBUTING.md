@@ -33,25 +33,37 @@ bash -n run.sh install-desktop.sh scripts/build-release.sh
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-If you modified `aether_dl/ui/app.js`, also validate JavaScript syntax with WebKit's JavaScriptCore (or `node --check aether_dl/ui/app.js`):
+If you modified any JavaScript files under `aether_dl/ui/` or `aether_dl/capture/js/`, also validate JavaScript syntax across all standalone scripts with WebKit's JavaScriptCore (or `node --check`):
 
 ```bash
 .venv/bin/python -c '
-import gi
+import pathlib, gi
 gi.require_version("JavaScriptCore", "6.0")
 from gi.repository import JavaScriptCore as JSC
-src = open("aether_dl/ui/app.js", encoding="utf-8").read()
-res, ex = JSC.Context().check_syntax(src, len(src.encode()), JSC.CheckSyntaxMode.SCRIPT, "app.js", 1)
-assert int(res) == 0 and ex is None, (res, ex)
+ctx = JSC.Context()
+for p in sorted(list(pathlib.Path("aether_dl/ui").rglob("*.js")) + list(pathlib.Path("aether_dl/capture/js").rglob("*.js"))):
+    src = p.read_text(encoding="utf-8")
+    res, ex = ctx.check_syntax(src, len(src.encode()), JSC.CheckSyntaxMode.SCRIPT, p.as_posix(), 1)
+    assert int(res) == 0 and ex is None, (p, res, ex)
 print("JavaScriptCore syntax OK")
 '
 ```
 
+## Modular Codebase Layout
+
+- `aether_dl/engine/` — Core `DownloadManager` scheduler, 1–32 chunk HTTP & Stream-First engines, `ChunkPoolCoordinator`, protocol adapters, archive/WebKit stream coordination, and safe-gated IP reconnect (`aether_dl/downloader.py` re-export facade).
+- `aether_dl/torrents/` — Pure-Python BitTorrent v1/v2 bencode/magnet parser, DHT bootstrap, and all 5 isolated BitTorrent backends (`aether_dl/torrent_engine.py` facade).
+- `aether_dl/resolvers/` — 30+ cloud-share, file-hoster, code-forge, and Debrid resolvers (`aether_dl/host_resolvers.py` facade).
+- `aether_dl/capture/` & `aether_dl/capture/js/` — Guided Browser Capture managers (Chromium/Edge CDP & WebKitGTK 6.0) and standalone linted JS/CSS scripts (`aether_dl/web_capture.py` facade).
+- `aether_dl/fs_io.py` & `aether_dl/archives.py` — Shared Win32 `OVERLAPPED` / POSIX `pwrite` I/O, process-tree termination, encryption header detection, and multi-format archive extraction.
+- `aether_dl/bridge.py` — Table-driven `@_rpc_action` RPC bridge between WebView UI and Python backend.
+- `aether_dl/ui/` — Modular Liquid Glass frontend (`js/*.js`, `app.js`, `css/*.css`, `styles.css`, `i18n/*.js`, `i18n.js`).
+
 ## Guidelines
 
-- Keep changes focused, clean, and covered by regression tests in `tests/test_core.py`.
-- Avoid blocking the GTK main thread in `app_window.py` or `bridge.py`.
-- Test both **Dark Obsidian** and **Light Pearl** themes when changing UI styles in `aether_dl/ui/styles.css`.
+- Keep changes focused, modular, and covered by regression tests in `tests/`.
+- Avoid blocking the GTK/WebView main thread in `app_window.py`, `win_window.py`, or `bridge.py`, and use public `DownloadManager` APIs rather than reaching into internal locks or maps.
+- Test both **Dark Obsidian** and **Light Pearl** themes when changing UI styles in `aether_dl/ui/css/*.css` or `aether_dl/ui/styles.css`.
 - Never commit API keys, cookies, or personal download histories.
 
 ## Licensing

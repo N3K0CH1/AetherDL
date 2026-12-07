@@ -16,15 +16,10 @@ import sys
 import threading
 import time
 import uuid
-from pathlib import Path, PosixPath
+from pathlib import Path
 from typing import Any
 
-
-def _host_path(raw: str | Path) -> Path:
-    """Instantiate a concrete Path safely even when `os.name == 'nt'` is simulated on POSIX."""
-    if os.name == "nt" and "nt" not in sys.builtin_module_names:
-        return PosixPath(raw)
-    return Path(raw)
+from .fs_io import _WinOverlapped, _bind_win32, _host_path, _kill_process_tree, _safe_which
 
 IS_WINDOWS: bool = sys.platform == "win32"
 _INIT_IS_WINDOWS: bool = IS_WINDOWS
@@ -41,34 +36,12 @@ _BSDTAR_LOCK = threading.Lock()
 _BSDTAR_PROBE_CACHE: dict[str, bool] = {}
 
 
-def _bind_win32(fn: Any, argtypes: list[Any], restype: Any) -> Any:
-    """Assign explicit 64-bit-safe `.argtypes` and `.restype` onto a Win32 ctypes callable (mock-safe)."""
-    try:
-        fn.argtypes = argtypes
-        fn.restype = restype
-    except (AttributeError, TypeError):
-        pass
-    return fn
-
-
 class _GUID(ctypes.Structure):
     _fields_ = [
         ("Data1", ctypes.c_uint32),
         ("Data2", ctypes.c_uint16),
         ("Data3", ctypes.c_uint16),
         ("Data4", ctypes.c_ubyte * 8),
-    ]
-
-
-class _WinOverlapped(ctypes.Structure):
-    """Process-wide Win32 OVERLAPPED struct shared by `downloader` and `mega_engine` `WriteFile`/`ReadFile`."""
-
-    _fields_ = [
-        ("Internal", ctypes.c_size_t),
-        ("InternalHigh", ctypes.c_size_t),
-        ("Offset", ctypes.c_uint32),
-        ("OffsetHigh", ctypes.c_uint32),
-        ("hEvent", ctypes.c_void_p),
     ]
 
 
@@ -88,67 +61,8 @@ def popen_hidden_kwargs() -> dict[str, Any]:
 
 def terminate_process_tree(proc: subprocess.Popen[Any] | None, timeout: float = 2.0) -> None:
     """Terminate `proc` and all of its descendants cleanly on Windows (`taskkill /T`) and POSIX (`killpg`)."""
-    if proc is None or proc.poll() is not None:
-        return
     wait_s = max(0.2, float(timeout))
-    if _on_windows():
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=max(0.5, wait_s),
-                check=False,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            proc.wait(timeout=wait_s)
-        except Exception:  # noqa: BLE001
-            pass
-        return
-
-    killpg = getattr(os, "killpg", None)
-    sigterm = getattr(signal, "SIGTERM", 15)
-    sigkill = getattr(signal, "SIGKILL", 9)
-    try:
-        if callable(killpg):
-            killpg(proc.pid, sigterm)
-        else:
-            proc.terminate()
-    except ProcessLookupError:
-        return
-    except Exception:  # noqa: BLE001
-        try:
-            proc.terminate()
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        proc.wait(timeout=wait_s)
-        return
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        if callable(killpg):
-            killpg(proc.pid, sigkill)
-        else:
-            proc.kill()
-    except Exception:  # noqa: BLE001
-        try:
-            proc.kill()
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        proc.wait(timeout=0.5)
-    except Exception:  # noqa: BLE001
-        pass
+    _kill_process_tree(proc, term_timeout=wait_s, kill_timeout=max(0.5, wait_s), force_windows=_on_windows())
 
 
 def data_home() -> Path:
@@ -308,7 +222,7 @@ def search_prefixes() -> list[str]:
 
 
 _WIN_REG_CACHE_LOCK = threading.Lock()
-_WIN_REG_TOOLS_CACHE: tuple[float, tuple[Any, ...], list[Path]] | None = None
+_WIN_REG_TOOLS_CACHE: tuple[float, tuple[Any, ...], tuple[Any, ...], list[Path]] | None = None
 
 
 def _windows_registry_tool_dirs() -> list[Path]:
@@ -321,8 +235,14 @@ def _windows_registry_tool_dirs() -> list[Path]:
     except ImportError:
         return []
 
+    open_key_fn = getattr(winreg, "OpenKey", None)
+    query_val_fn = getattr(winreg, "QueryValueEx", None)
+    # Keep live object references alongside IDs so GC can never cause an ABA `id(winreg)` cache hit
+    cache_refs = (winreg, open_key_fn, query_val_fn)
     cache_key = (
         id(winreg),
+        id(open_key_fn),
+        id(query_val_fn),
         os.environ.get("SystemRoot", ""),
         os.environ.get("ProgramFiles", ""),
         os.environ.get("ProgramFiles(x86)", ""),
@@ -331,10 +251,10 @@ def _windows_registry_tool_dirs() -> list[Path]:
     with _WIN_REG_CACHE_LOCK:
         if (
             _WIN_REG_TOOLS_CACHE is not None
-            and _WIN_REG_TOOLS_CACHE[1] == cache_key
+            and _WIN_REG_TOOLS_CACHE[2] == cache_key
             and (now_mono - _WIN_REG_TOOLS_CACHE[0]) < 30.0
         ):
-            return list(_WIN_REG_TOOLS_CACHE[2])
+            return list(_WIN_REG_TOOLS_CACHE[3])
 
     found: list[Path] = []
     seen: set[str] = set()
@@ -390,7 +310,7 @@ def _windows_registry_tool_dirs() -> list[Path]:
                     continue
 
     with _WIN_REG_CACHE_LOCK:
-        _WIN_REG_TOOLS_CACHE = (time.monotonic(), cache_key, list(found))
+        _WIN_REG_TOOLS_CACHE = (time.monotonic(), cache_refs, cache_key, list(found))
     return found
 
 
@@ -443,8 +363,8 @@ def _is_executable_file(path: str | Path, *, windows: bool) -> bool:
     p = str(path)
     if not os.path.isfile(p):
         return False
-    if windows and p.lower().endswith((".exe", ".cmd", ".bat", ".com")):
-        return True
+    if windows:
+        return p.lower().endswith((".exe", ".cmd", ".bat", ".com"))
     return os.access(p, os.X_OK)
 
 
@@ -475,7 +395,7 @@ def find_binary(name: str) -> str | None:
             found_exe = _safe_which(f"{name}.exe")
             if found_exe:
                 return found_exe
-        names = [name] if has_ext else [f"{name}.exe", name]
+        names = [name] if has_ext else [f"{name}.exe", f"{name}.cmd", f"{name}.bat", f"{name}.com"]
         for bdir in _windows_binary_search_dirs():
             for nm in names:
                 cand = bdir / nm

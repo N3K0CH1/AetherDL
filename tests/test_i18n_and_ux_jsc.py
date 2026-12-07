@@ -30,6 +30,7 @@ from tests.test_frontend_jsc import (  # noqa: E402
 )
 
 ROOT = Path(__file__).resolve().parent.parent
+from tests.ui_bundle import read_ui_app_js, read_ui_i18n_js, read_ui_styles_css  # noqa: E402
 I18N_JS_PATH = ROOT / "aether_dl" / "ui" / "i18n.js"
 
 EXPECTED_12_LANGS = ("en", "de", "es", "fr", "pt", "it", "ru", "pl", "tr", "ja", "zh", "ko")
@@ -89,8 +90,8 @@ class I18nAndUxJscTests(unittest.TestCase):
                 else:
                     default_init[k] = v
         _eval(f"globalThis.__IPC_MOCK_RESPONSES__.init = {json.dumps(default_init)};", "mock_init")
-        _eval(I18N_JS_PATH.read_text(encoding="utf-8"), "i18n.js")
-        _eval(APP_JS_PATH.read_text(encoding="utf-8"), "app.js")
+        _eval(read_ui_i18n_js(), "i18n.js")
+        _eval(read_ui_app_js(), "app.js")
         _eval('document.dispatchEvent(new Event("DOMContentLoaded"));', "DOMContentLoaded")
         return ctx
 
@@ -110,7 +111,7 @@ class I18nAndUxJscTests(unittest.TestCase):
 
         ctx = JSC.Context()
         ctx.evaluate("globalThis.navigator = { language: 'de-AT', languages: ['de-AT', 'en-US'] };", -1)
-        ctx.evaluate(I18N_JS_PATH.read_text(encoding="utf-8"), -1)
+        ctx.evaluate(read_ui_i18n_js(), -1)
         self.assertIsNone(ctx.get_exception())
 
         snap = self._eval_json(
@@ -170,7 +171,7 @@ class I18nAndUxJscTests(unittest.TestCase):
         html_keys = set(
             re.findall(r'data-i18n(?:-(?:placeholder|title|aria))?="([^"]+)"', INDEX_HTML_PATH.read_text("utf-8"))
         )
-        js_keys = set(re.findall(r'\bt\(\s*"([a-z0-9_.]+)"', APP_JS_PATH.read_text("utf-8")))
+        js_keys = set(re.findall(r'\bt\(\s*"([a-z0-9_.]+)"', read_ui_app_js()))
         self.assertEqual(html_keys - en_keys, set())
         self.assertEqual(js_keys - en_keys, set())
 
@@ -520,7 +521,7 @@ class I18nAndUxJscTests(unittest.TestCase):
 
     def test_wcag_aa_contrast_and_reduced_motion_rules(self) -> None:
         """Verify styles.css reduced-motion coverage and WCAG AA contrast tokens for Dark Obsidian & Light Pearl."""
-        css = STYLES_CSS_PATH.read_text(encoding="utf-8")
+        css = read_ui_styles_css()
         self.assertIn(".cmd-palette-card,", css)
         self.assertIn(".proxy-health-dot.testing,", css)
         self.assertIn("--cta-gradient: linear-gradient(135deg, #0369a1, #4338ca);", css)

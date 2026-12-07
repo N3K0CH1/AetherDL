@@ -7,9 +7,12 @@
 
 from __future__ import annotations
 
+from tests.ui_bundle import read_ui_app_js, read_ui_styles_css
+
 import base64
 import hashlib
 import http.server
+import inspect
 import os
 import socketserver
 import sys
@@ -141,7 +144,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.7.2")
+        self.assertEqual(APP_VERSION, "1.8.0")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -700,7 +703,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.7.2")
+                self.assertEqual(init_data["app"]["version"], "1.8.0")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -2276,7 +2279,7 @@ class AetherCoreTests(unittest.TestCase):
             self.assertTrue(inst.post.call_args_list[1][0][0].endswith("/api/v2/torrents/pause"))
 
     def test_v121_about_modal_uses_actual_app_logo(self) -> None:
-        app_js = (Path(__file__).resolve().parents[1] / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        app_js = read_ui_app_js()
         about_idx = app_js.index("function openAboutModal()")
         about_block = app_js[about_idx : about_idx + 1200]
         self.assertIn("assets/icons/128.png", about_block)
@@ -3714,8 +3717,7 @@ class AetherCoreTests(unittest.TestCase):
         from aether_dl.models import AppSettings, DownloadItem
 
         # 1. MKV container selection must pass merge_output_format="mkv" to yt-dlp (never forced to mp4)
-        dl_src = Path(__file__).resolve().parent.parent / "aether_dl" / "downloader.py"
-        dl_text = dl_src.read_text(encoding="utf-8")
+        dl_text = inspect.getsource(DownloadManager._download_ytdlp)
         self.assertIn('container if container in ("mp4", "webm", "mkv") else "mp4"', dl_text)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -3800,8 +3802,8 @@ class AetherCoreTests(unittest.TestCase):
 
         # 5. Frontend QC regression checks (scoped filter pills, no setTimeout paste race, settings grid alignment, Paused filter)
         ui_dir = Path(__file__).resolve().parent.parent / "aether_dl" / "ui"
-        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
-        styles_css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        app_js = read_ui_app_js()
+        styles_css = read_ui_styles_css()
         index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
 
         self.assertIn('$$("#view-downloads .filter-pill")', app_js)
@@ -3974,8 +3976,8 @@ class AetherCoreTests(unittest.TestCase):
 
         # 9. Frontend v1.3.1 regression checks
         ui_dir = Path(__file__).resolve().parent.parent / "aether_dl" / "ui"
-        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
-        styles_css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        app_js = read_ui_app_js()
+        styles_css = read_ui_styles_css()
         index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
 
         self.assertIn('id="btn-grabber-toggle-sel"', index_html)
@@ -4152,8 +4154,8 @@ class AetherCoreTests(unittest.TestCase):
         )
 
         ui_dir = repo_root / "aether_dl" / "ui"
-        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
-        styles_css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        app_js = read_ui_app_js()
+        styles_css = read_ui_styles_css()
         index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
 
         self.assertIn('id="dl-sort"', index_html)
@@ -4436,8 +4438,8 @@ class AetherCoreTests(unittest.TestCase):
 
         repo_root = Path(__file__).resolve().parent.parent
         index_html = (repo_root / "aether_dl" / "ui" / "index.html").read_text(encoding="utf-8")
-        app_js = (repo_root / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
-        styles_css = (repo_root / "aether_dl" / "ui" / "styles.css").read_text(encoding="utf-8")
+        app_js = read_ui_app_js()
+        styles_css = read_ui_styles_css()
         self.assertIn('id="set-archive-pw-input"', index_html)
         self.assertIn('id="archive-pw-list"', index_html)
         self.assertIn("archive_passwords", app_js)
@@ -4452,11 +4454,11 @@ class AetherCoreTests(unittest.TestCase):
         """Verify lock-chip empty collapse, multi-line textarea paste, auto_extract enable on in-progress password set, empty dest cleanup, and safe HEAD-without-Accept-Ranges probing."""
         repo_root = Path(__file__).resolve().parent.parent
         index_html = (repo_root / "aether_dl" / "ui" / "index.html").read_text(encoding="utf-8")
-        styles_css = (repo_root / "aether_dl" / "ui" / "styles.css").read_text(encoding="utf-8")
+        styles_css = read_ui_styles_css()
         self.assertIn('[data-role="lock-chip-wrap"]:empty', styles_css)
         self.assertIn('<textarea id="set-archive-pw-input"', index_html)
         self.assertIn(".settings-col", styles_css)
-        app_js = (repo_root / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        app_js = read_ui_app_js()
         self.assertIn("function layoutSettingsMasonry(", app_js)
 
         # 1. set_archive_password enables auto_extract for in-progress downloads even when global auto_extract is False
@@ -5583,8 +5585,8 @@ class AetherCoreTests(unittest.TestCase):
 
         # 10. Frontend & packaging sanity checks
         root = Path(__file__).resolve().parents[1]
-        app_js = (root / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
-        styles_css = (root / "aether_dl" / "ui" / "styles.css").read_text(encoding="utf-8")
+        app_js = read_ui_app_js()
+        styles_css = read_ui_styles_css()
         build_sh = (root / "scripts" / "build-release.sh").read_text(encoding="utf-8")
         self.assertIn("ResizeObserver", app_js)
         self.assertIn("buildChunkStripHtml", app_js)

@@ -47,6 +47,7 @@ from tests.test_frontend_jsc import (  # noqa: E402
     _parse_index_html_tree,
 )
 from tests.test_i18n_and_ux_jsc import EXPECTED_12_LANGS, I18N_JS_PATH  # noqa: E402
+from tests.ui_bundle import read_ui_app_js, read_ui_i18n_js, read_ui_styles_css  # noqa: E402
 
 # Wrap the harness innerHTML setter so every HTML string written by app.js is captured for validation.
 _HTML_CAPTURE_JS = r"""
@@ -248,7 +249,7 @@ class UiFuzzAndWorkflowJscTests(unittest.TestCase):
             "proxy_test": [],
         }
         self._ev(ctx, "".join(f"globalThis.__IPC_MOCK_RESPONSES__[{json.dumps(k)}] = {json.dumps(v)};" for k, v in mocks.items()), "mocks")
-        self._ev(ctx, I18N_JS_PATH.read_text(encoding="utf-8"), "i18n.js")
+        self._ev(ctx, read_ui_i18n_js(), "i18n.js")
         if adversarial:
             self._ev(
                 ctx,
@@ -257,7 +258,7 @@ class UiFuzzAndWorkflowJscTests(unittest.TestCase):
                 % json.dumps(ADVERSARIAL_SUFFIX),
                 "adversarial_translations",
             )
-        self._ev(ctx, APP_JS_PATH.read_text(encoding="utf-8"), "app.js")
+        self._ev(ctx, read_ui_app_js(), "app.js")
         self._ev(ctx, 'document.dispatchEvent(new Event("DOMContentLoaded"));', "DOMContentLoaded")
         return ctx
 
@@ -617,7 +618,7 @@ class UiFuzzAndWorkflowJscTests(unittest.TestCase):
         self.assertEqual(snap["megaRoutes"], "", "global-cap hosts must not show route pills")
 
     def test_omnibar_placeholder_never_soft_wraps_mid_bracket(self) -> None:
-        css = STYLES_CSS_PATH.read_text(encoding="utf-8")
+        css = read_ui_styles_css()
         for selector in (r"#omnibar-input:placeholder-shown", r"#omnibar-input::placeholder"):
             m = re.search(rf"{selector}\s*\{{([^}}]*)\}}", css)
             self.assertIsNotNone(m, selector)

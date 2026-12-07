@@ -31,7 +31,7 @@ body:
     attributes:
       label: AetherDL version
       description: Shown in **Help → About AetherDL**.
-      placeholder: "e.g. 1.7.2"
+      placeholder: "e.g. 1.8.0"
     validations:
       required: true
 

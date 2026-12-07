@@ -34,6 +34,7 @@ from .models import GrabbedItem
 from .quotas import host_key_from_url
 from . import torrent_engine as _torrent_engine
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
+from .fs_io import _safe_which
 from .net_utils import (
     ALL_DOWNLOAD_EXTS,
     ARCHIVE_EXTS,
@@ -43,23 +44,22 @@ from .net_utils import (
     SOFTWARE_EXTS,
     USER_AGENT,
     VIDEO_EXTS,
+    callable_accepts_kwarg,
     detect_captcha_or_challenge,
     extract_probe_info,
+    extract_proxy_secret_variants as _extract_proxy_secret_variants,
     filename_from_url,
     infer_category,
     is_direct_extension,
+    is_loopback_url as _is_loopback_url,
+    normalize_proxy_url as _normalize_proxy_url,
     origin_referer,
     parse_content_disposition,
     probe_http,
+    redact_proxy_error as _redact_proxy_error,
     sanitize_filename,
 )
 from .platform_utils import detect_js_runtimes, find_7z, find_binary, find_unrar
-
-def _safe_which(cmd: str) -> str | None:
-    try:
-        return shutil.which(cmd)
-    except AttributeError:
-        return None
 
 try:
     import yt_dlp
@@ -73,65 +73,6 @@ _extract_probe_info = extract_probe_info
 _filename_from_url = filename_from_url
 _is_direct_extension = is_direct_extension
 
-_PROXY_CRED_RE = re.compile(
-    r"((?:https?|socks5h?|socks4a?)://)([^\s'\"<>/?#]+:[^\s'\"<>/?#]*)@",
-    re.IGNORECASE,
-)
-
-
-def _normalize_proxy_url(proxy_url: str | None) -> str | None:
-    fn = getattr(_net_utils, "normalize_proxy_url", None)
-    if callable(fn):
-        return fn(proxy_url)
-    clean = (proxy_url or "").strip()
-    if not clean:
-        return None
-    if clean.lower().startswith("socks5://"):
-        return "socks5h://" + clean[len("socks5://") :]
-    return clean
-
-
-def _is_loopback_url(url: str) -> bool:
-    fn = getattr(_net_utils, "is_loopback_url", None)
-    if callable(fn):
-        return bool(fn(url))
-    host = (urlparse(url or "").hostname or "").strip("[]").lower()
-    return host in ("127.0.0.1", "::1", "localhost")
-
-
-def _extract_proxy_secret_variants(proxy_url: str | None) -> list[str]:
-    if not proxy_url:
-        return []
-    raw = proxy_url.strip()
-    cands: list[str] = []
-    try:
-        pw = urlparse(raw).password
-        if pw:
-            cands.append(pw)
-    except Exception:
-        pass
-    m_auth = re.match(r"^(?:[a-zA-Z0-9+.-]+://)?([^/?#\s]+)@[^/?#@\s]+", raw)
-    if m_auth and ":" in m_auth.group(1):
-        _, _, raw_pw = m_auth.group(1).partition(":")
-        if raw_pw:
-            cands.append(raw_pw)
-    out: list[str] = []
-    for c in cands:
-        for variant in (c, unquote(c), quote(unquote(c), safe="")):
-            if variant and variant not in out:
-                out.append(variant)
-    out.sort(key=len, reverse=True)
-    return out
-
-
-def _redact_proxy_error(text: str, proxy_url: str | None = None) -> str:
-    if not text:
-        return text
-    redacted = _PROXY_CRED_RE.sub(r"\1[REDACTED]@", str(text))
-    for secret in _extract_proxy_secret_variants(proxy_url):
-        redacted = redacted.replace(secret, "[REDACTED]")
-    return redacted
-
 
 def _call_analyze_torrent_source(
     url_or_path: str,
@@ -142,12 +83,8 @@ def _call_analyze_torrent_source(
     kw: dict[str, Any] = {}
     if raw_bytes is not None:
         kw["raw_bytes"] = raw_bytes
-    if proxy_url:
-        try:
-            return analyze_torrent_source(url_or_path, proxy_url=proxy_url, **kw)
-        except TypeError as exc:
-            if "proxy_url" not in str(exc):
-                raise
+    if proxy_url and callable_accepts_kwarg(analyze_torrent_source, "proxy_url"):
+        return analyze_torrent_source(url_or_path, proxy_url=proxy_url, **kw)
     return analyze_torrent_source(url_or_path, **kw)
 
 
@@ -200,15 +137,11 @@ def _call_probe_http(
     eff_local = str((local_address if local_address is not None else _ANALYZER_LOCAL_ADDRESS.get()) or "").strip() or None
     if norm_proxy or eff_local:
         extra_kw: dict[str, Any] = {}
-        if norm_proxy:
+        if norm_proxy and callable_accepts_kwarg(probe_http, "proxy_url"):
             extra_kw["proxy_url"] = norm_proxy
-        if eff_local:
+        if eff_local and callable_accepts_kwarg(probe_http, "local_address"):
             extra_kw["local_address"] = eff_local
-        try:
-            return probe_http(url, **extra_kw, **kwargs)  # type: ignore[call-arg]
-        except TypeError as exc:
-            if "proxy_url" not in str(exc) and "local_address" not in str(exc):
-                raise
+        if (norm_proxy and "proxy_url" not in extra_kw) or (eff_local and "local_address" not in extra_kw):
             if kwargs.get("client") is None:
                 with _make_analyzer_client(
                     proxy_url=norm_proxy,
@@ -218,6 +151,7 @@ def _call_probe_http(
                     timeout=httpx.Timeout(12.0, connect=8.0),
                 ) as tmp_cli:
                     return probe_http(url, **{**kwargs, "client": tmp_cli})
+        return probe_http(url, **extra_kw, **kwargs)  # type: ignore[call-arg]
     return probe_http(url, **kwargs)
 
 # Note: keep ']' allowed inside URLs temporarily so [01-10] bracket patterns can be expanded!

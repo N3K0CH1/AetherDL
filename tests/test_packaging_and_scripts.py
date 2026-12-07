@@ -120,12 +120,13 @@ class PackagingAndScriptsTests(unittest.TestCase):
         ):
             self.assertIn(needle, notice_text)
 
-        for py_file in sorted((ROOT / "aether_dl").glob("*.py")):
+        for py_file in sorted((ROOT / "aether_dl").rglob("*.py")):
             head = py_file.read_text(encoding="utf-8")[:400]
-            self.assertIn("SPDX-License-Identifier: GPL-3.0-or-later", head, py_file.name)
-            self.assertIn("NOTICE", head, py_file.name)
+            self.assertIn("SPDX-License-Identifier: GPL-3.0-or-later", head, str(py_file.relative_to(ROOT)))
+            self.assertIn("NOTICE", head, str(py_file.relative_to(ROOT)))
 
-        app_js = (ROOT / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        from tests.ui_bundle import read_ui_app_js
+        app_js = read_ui_app_js()
         self.assertIn("ABSOLUTELY NO WARRANTY", app_js)
         self.assertIn("View License (GPL-3.0)", app_js)
         self.assertIn("View Notice &amp; Terms", app_js)

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       upload_to_release:
-        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v1.7.2)"
+        description: "Upload built artifacts to GitHub Release (leave empty to skip, or enter 'true' / tag name e.g. v1.8.0)"
         required: false
         default: ""
         type: string
@@ -141,6 +141,11 @@ jobs:
               assert any(n.endswith("AetherDL.exe") for n in names), "AetherDL.exe missing in portable zip"
               assert any(n.endswith("aether_dl/ui/index.html") for n in names), "ui/index.html missing in portable zip"
               assert any(n.endswith("aether_dl/ui/i18n.js") for n in names), "ui/i18n.js missing in portable zip"
+              assert any(n.endswith("aether_dl/ui/i18n/en.js") for n in names), "ui/i18n/en.js missing in portable zip"
+              assert any(n.endswith("aether_dl/ui/js/core_state.js") for n in names), "ui/js/core_state.js missing in portable zip"
+              assert any(n.endswith("aether_dl/ui/css/tokens_shell.css") for n in names), "ui/css/tokens_shell.css missing in portable zip"
+              assert any(n.endswith("aether_dl/capture/js/flow_assistant_probe.js") for n in names), "capture/js/flow_assistant_probe.js missing in portable zip"
+              assert any(n.endswith("aether_dl/capture/js/webview2_shim.js") for n in names), "capture/js/webview2_shim.js missing in portable zip"
               assert any(n.endswith("/LICENSE") or n == "LICENSE" for n in names), "LICENSE missing in portable zip"
               assert any(n.endswith("/NOTICE") or n == "NOTICE" for n in names), "NOTICE missing in portable zip"
               assert any("zstandard" in n and n.endswith(".pyd") for n in names), "zstandard .pyd missing in portable zip"

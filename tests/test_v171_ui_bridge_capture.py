@@ -57,6 +57,7 @@ INDEX_HTML_PATH = UI_DIR / "index.html"
 STYLES_CSS_PATH = UI_DIR / "styles.css"
 APP_JS_PATH = UI_DIR / "app.js"
 I18N_JS_PATH = UI_DIR / "i18n.js"
+from tests.ui_bundle import load_ui_i18n_translations_dict, read_ui_app_js, read_ui_i18n_js, read_ui_styles_css  # noqa: E402
 
 ALL_12_LANGS = ("en", "de", "es", "fr", "pt", "it", "ru", "pl", "tr", "ja", "zh", "ko")
 
@@ -95,19 +96,14 @@ class _StubWindow:
 
 
 def _load_i18n_translations() -> dict[str, dict[str, str]]:
-    src = I18N_JS_PATH.read_text(encoding="utf-8")
-    start_marker = "  const TRANSLATIONS = "
-    end_marker = ";\n\n  let currentSetting = "
-    start_idx = src.index(start_marker) + len(start_marker)
-    end_idx = src.index(end_marker, start_idx)
-    return json.loads(src[start_idx:end_idx])
+    return load_ui_i18n_translations_dict()
 
 
 class V171CssAndLocalizationStaticTests(unittest.TestCase):
     """Static verification of WebView2 + WebKitGTK CSS parity, slider geometry, backdrop-filter, and 12-lang keys."""
 
     def test_windows11_and_linux_typography_stack(self) -> None:
-        css = STYLES_CSS_PATH.read_text(encoding="utf-8")
+        css = read_ui_styles_css()
         m_sans = re.search(r"--font-sans\s*:\s*([^;]+);", css)
         self.assertIsNotNone(m_sans)
         sans_val = m_sans.group(1)  # type: ignore[union-attr]
@@ -133,7 +129,7 @@ class V171CssAndLocalizationStaticTests(unittest.TestCase):
             self.assertIn(expected_mono, mono_val)
 
     def test_glass_range_slider_track_and_thumb_vertical_centering_for_chromium_webview2(self) -> None:
-        css = STYLES_CSS_PATH.read_text(encoding="utf-8")
+        css = read_ui_styles_css()
         m_track = re.search(r"\.glass-range::-webkit-slider-runnable-track\s*\{([^}]+)\}", css)
         self.assertIsNotNone(m_track, "Missing .glass-range::-webkit-slider-runnable-track rule for Chromium/WebView2")
         track_body = m_track.group(1)  # type: ignore[union-attr]
@@ -158,7 +154,7 @@ class V171CssAndLocalizationStaticTests(unittest.TestCase):
         self.assertIn(".glass-range::-moz-range-thumb", css)
 
     def test_every_backdrop_filter_rule_has_matching_webkit_backdrop_filter(self) -> None:
-        css = re.sub(r"/\*.*?\*/", "", STYLES_CSS_PATH.read_text(encoding="utf-8"), flags=re.DOTALL)
+        css = re.sub(r"/\*.*?\*/", "", read_ui_styles_css(), flags=re.DOTALL)
         checked_blocks = 0
         for block_match in re.finditer(r"([^{}]+)\{([^{}]+)\}", css):
             sel = block_match.group(1).strip()
@@ -173,7 +169,7 @@ class V171CssAndLocalizationStaticTests(unittest.TestCase):
         self.assertGreaterEqual(checked_blocks, 8)
 
     def test_maximized_border_radius_close_hit_target_and_overlay_z_index_hierarchy(self) -> None:
-        css = re.sub(r"/\*.*?\*/", "", STYLES_CSS_PATH.read_text(encoding="utf-8"), flags=re.DOTALL)
+        css = re.sub(r"/\*.*?\*/", "", read_ui_styles_css(), flags=re.DOTALL)
         self.assertRegex(
             css,
             r"html\.is-maximized\s+\.window-shell\s*,\s*html\.is-fullscreen\s+\.window-shell\s*,\s*html\.is-tiled\s+\.window-shell\s*\{[^}]*border-radius\s*:\s*0\s*;",
@@ -269,8 +265,8 @@ class V171JscFrontendTests(unittest.TestCase):
                     init_data[k] = v
 
         _ev(f"globalThis.__IPC_MOCK_RESPONSES__.init = {json.dumps(init_data)};", "init_mock")
-        _ev(I18N_JS_PATH.read_text(encoding="utf-8"), "i18n.js")
-        _ev(APP_JS_PATH.read_text(encoding="utf-8"), "app.js")
+        _ev(read_ui_i18n_js(), "i18n.js")
+        _ev(read_ui_app_js(), "app.js")
         _ev('document.dispatchEvent(new Event("DOMContentLoaded"));', "DOMContentLoaded")
         return ctx
 

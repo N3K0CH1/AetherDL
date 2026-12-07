@@ -819,7 +819,10 @@ class TorrentEnginesReliabilityTests(unittest.TestCase):
         dht_call = next(c for c in scgi_calls if c[0] == "dht.mode.set")
         self.assertEqual(dht_call[1], ("", "off"))
 
-        src = (Path(__file__).resolve().parent.parent / "aether_dl" / "torrent_engine.py").read_text(encoding="utf-8")
+        import inspect
+        from aether_dl.torrent_engine import Aria2RpcManager, RtorrentSessionManager
+
+        src = inspect.getsource(Aria2RpcManager) + "\n" + inspect.getsource(RtorrentSessionManager)
         self.assertIn('"--rpc-save-upload-metadata=false"', src)
         self.assertIn('[rt_bin, "-n", "-D", "-o", f"import={rc_path}"]', src)
         self.assertIn("dht.mode.set = {'on' if enable_dht else 'off'}", src)

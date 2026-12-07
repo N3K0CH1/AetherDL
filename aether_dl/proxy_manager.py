@@ -169,6 +169,8 @@ def redact_proxy_secrets(text: str, extra_secrets: list[str] | None = None) -> s
     out = _BARE_AUTH_RE.sub("[REDACTED]@", out)
     out = _COLON_FOUR_TUPLE_RE.sub(r"\1:\2:[REDACTED]", out)
     if extra_secrets:
+        from .net_utils import redact_secret_tokens
+
         candidates: set[str] = set()
         for raw_sec in extra_secrets:
             sec = str(raw_sec or "")
@@ -184,8 +186,7 @@ def redact_proxy_secrets(text: str, extra_secrets: list[str] | None = None) -> s
             q2 = quote_plus(sec)
             if q2:
                 candidates.add(q2)
-        for token in sorted(candidates, key=len, reverse=True):
-            out = out.replace(token, "[REDACTED]")
+        out = redact_secret_tokens(out, candidates)
     return out
 
 

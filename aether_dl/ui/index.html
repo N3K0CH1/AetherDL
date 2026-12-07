@@ -5,6 +5,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AetherDL</title>
+  <link rel="stylesheet" href="css/tokens_shell.css" />
+  <link rel="stylesheet" href="css/views_cards.css" />
+  <link rel="stylesheet" href="css/modals_telemetry_polish.css" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -194,7 +197,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.version_label">Version</span>
-                  <span class="version-badge" id="menu-version-badge">Version 1.7.2</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.8.0</span>
                 </div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.developer">Developer</span>
@@ -1111,7 +1114,7 @@
             </div>
             <div class="telemetry-right">
               <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
-              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.7.2</span>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.8.0</span>
             </div>
           </footer>
         </main>
@@ -1192,7 +1195,17 @@
     <div class="toast-stack" id="toast-stack"></div>
   </div><!-- /.window-shell -->
 
+  <script src="i18n/en.js"></script>
+  <script src="i18n/de_es_fr.js"></script>
+  <script src="i18n/pt_it_ru.js"></script>
+  <script src="i18n/pl_tr.js"></script>
+  <script src="i18n/ja_zh_ko.js"></script>
   <script src="i18n.js"></script>
+  <script src="js/core_state.js"></script>
+  <script src="js/popovers_settings_telemetry.js"></script>
+  <script src="js/views_inspector.js"></script>
+  <script src="js/modals_proxies_palette.js"></script>
+  <script src="js/commands_events.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

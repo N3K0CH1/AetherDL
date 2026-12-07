@@ -1551,8 +1551,9 @@ class TestV172LocalProxyAutoDiscoveryAndUiParity(unittest.TestCase):
         from tests.test_frontend_jsc import _JSC_DOM_HARNESS, _parse_index_html_tree
 
         ctx = JSC.Context.new()
-        i18n_src = (REPO_ROOT / "aether_dl" / "ui" / "i18n.js").read_text(encoding="utf-8")
-        app_src = (REPO_ROOT / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        from tests.ui_bundle import read_ui_app_js, read_ui_i18n_js
+        i18n_src = read_ui_i18n_js()
+        app_src = read_ui_app_js()
 
         # Syntax-check both JS bundles in JavaScriptCore 6.0
         res_i18n, exc_i18n = ctx.check_syntax(i18n_src, -1, JSC.CheckSyntaxMode.SCRIPT, "i18n.js", 1)

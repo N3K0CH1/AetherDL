@@ -6,9 +6,9 @@ AetherDL handles proxy credentials, Debrid API keys, browser cookies, private-tr
 
 | Version | Supported |
 | :--- | :---: |
-| **1.7.x** (latest) | ✅ Security fixes & patch releases |
-| 1.6.x | ⚠️ Critical fixes only |
-| < 1.6 | ❌ Please upgrade to the [latest release](https://github.com/N3K0CH1/AetherDL/releases/latest) |
+| **1.8.x** (latest) | ✅ Security fixes & patch releases |
+| 1.7.x | ⚠️ Critical fixes only |
+| < 1.7 | ❌ Please upgrade to the [latest release](https://github.com/N3K0CH1/AetherDL/releases/latest) |
 
 To upgrade AetherDL, run the latest Linux `.run` installer or Windows `setup.exe` installer. Both upgrade in place and keep your downloads, settings and database. On Linux/source installs, the in-app **Package & Engine Updater** (Tools → Package & Engine Updater…) also keeps `yt-dlp` and the other Python engine packages up to date.
 

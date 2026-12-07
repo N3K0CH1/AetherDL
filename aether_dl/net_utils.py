@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import http.cookiejar
+import inspect
 import ipaddress
 import mimetypes
 import os
@@ -14,8 +15,8 @@ import re
 import socket
 import threading
 from pathlib import Path, PurePosixPath
-from typing import Any
-from urllib.parse import unquote, urlparse
+from typing import Any, Callable
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 
@@ -705,3 +706,98 @@ def detect_captcha_or_challenge(html_text: str, status_code: int = 200) -> str |
         if "downloadbutton" not in lower:
             return "Requires CAPTCHA verification in a web browser."
     return None
+
+
+_PROXY_CRED_RE = re.compile(
+    r"((?:https?|socks5h?|socks4a?)://)([^\s'\"<>/?#]+:[^\s'\"<>/?#]*)@",
+    re.IGNORECASE,
+)
+
+
+def extract_proxy_secret_variants(proxy_url: str | None) -> list[str]:
+    """Return raw, unquoted, and percent-encoded variants of any password embedded in `proxy_url`."""
+    if not proxy_url:
+        return []
+    raw = proxy_url.strip()
+    cands: list[str] = []
+    try:
+        pw = urlparse(raw).password
+        if pw:
+            cands.append(pw)
+    except Exception:
+        pass
+    m_auth = re.match(r"^(?:[a-zA-Z0-9+.-]+://)?([^/?#\s]+)@[^/?#@\s]+", raw)
+    if m_auth and ":" in m_auth.group(1):
+        _, _, raw_pw = m_auth.group(1).partition(":")
+        if raw_pw:
+            cands.append(raw_pw)
+    out: list[str] = []
+    for c in cands:
+        for variant in (c, unquote(c), quote(unquote(c), safe="")):
+            if variant and variant not in out:
+                out.append(variant)
+    out.sort(key=len, reverse=True)
+    return out
+
+
+_REDACT_SENTINEL = "\x00\x01\x02\x01\x00"
+
+
+def redact_secret_tokens(text: str, tokens: Any) -> str:
+    """Replace candidate secret tokens in a single regex pass without ever self-corrupting `[REDACTED]`."""
+    if not text:
+        return text
+    unique = sorted(
+        {
+            str(t)
+            for t in (tokens or ())
+            if t and not any(ch in str(t) for ch in ("\x00", "\x01", "\x02"))
+        },
+        key=len,
+        reverse=True,
+    )
+    if not unique:
+        return str(text)
+    guarded = str(text).replace("[REDACTED]", _REDACT_SENTINEL)
+    pattern = re.compile("|".join(re.escape(tok) for tok in unique))
+    guarded = pattern.sub(_REDACT_SENTINEL, guarded)
+    return guarded.replace(_REDACT_SENTINEL, "[REDACTED]")
+
+
+def redact_proxy_error(text: str, proxy_url: str | None = None) -> str:
+    """Scrub embedded proxy `user:pass@` URLs and secret variants from diagnostic error text."""
+    if not text:
+        return text
+    redacted = _PROXY_CRED_RE.sub(r"\1[REDACTED]@", str(text))
+    return redact_secret_tokens(redacted, extract_proxy_secret_variants(proxy_url))
+
+
+def safe_json(resp: Any) -> Any:
+    """Decode `resp.json()` safely, returning `{}` on invalid/non-JSON payloads."""
+    try:
+        return resp.json()
+    except Exception:
+        return {}
+
+
+def callable_accepts_kwarg(fn: Callable[..., Any], kw_name: str) -> bool:
+    """Return True if `fn` accepts keyword argument `kw_name` (or `**kwargs`), avoiding blind `TypeError` catches."""
+    target: Any = fn
+    if getattr(type(target), "__module__", "").startswith("unittest.mock"):
+        se = getattr(target, "side_effect", None)
+        wraps = getattr(target, "_mock_wraps", None)
+        if callable(se) and not (isinstance(se, type) and issubclass(se, BaseException)):
+            target = se
+        elif callable(wraps):
+            target = wraps
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return True
+    if kw_name in sig.parameters:
+        param = sig.parameters[kw_name]
+        return param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())

@@ -22,12 +22,28 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import httpx
 
 from . import net_utils as _net_utils
+from .fs_io import (
+    _O_BINARY,
+    _WIN_GET_OV_ARGTYPES,
+    _WIN_IO_ARGTYPES,
+    _WIN_LOCK_RETRY_DELAYS,
+    _WinOverlapped,
+    _is_transient_win_lock_error,
+    _pwrite_all,
+    _safe_replace,
+    _safe_unlink,
+    _win32_last_error,
+)
 from .models import GrabbedItem
 from .net_utils import (
     USER_AGENT,
     apply_stream_tcp_nodelay,
     configure_client_tcp_nodelay,
+    extract_proxy_secret_variants as _extract_proxy_secret_variants,
     infer_category,
+    is_loopback_url as _is_loopback_url,
+    normalize_proxy_url as _normalize_proxy_url,
+    redact_proxy_error as _redact_proxy_error,
     sanitize_filename,
 )
 
@@ -63,68 +79,7 @@ MEGA_STREAM_CHUNK_THROTTLED = 64 * 1024  # 64 KiB responsive slices under speed 
 MEGA_STREAM_CHUNK_BASE = 256 * 1024  # 256 KiB initial high-throughput slice
 MEGA_STREAM_CHUNK_MID = 512 * 1024  # 512 KiB mid-scale slice
 MEGA_STREAM_CHUNK_MAX = 1024 * 1024  # 1 MiB peak high-throughput slice
-_O_BINARY: int = getattr(os, "O_BINARY", 0)
-_WIN_LOCK_RETRY_DELAYS: tuple[float, ...] = (0.02, 0.04, 0.08, 0.15, 0.25)
 _MEGA_FALLBACK_IO_LOCK = threading.Lock()
-_PROXY_CRED_RE = re.compile(
-    r"((?:https?|socks5h?|socks4a?)://)([^\s'\"<>/?#]+:[^\s'\"<>/?#]*)@",
-    re.IGNORECASE,
-)
-
-
-def _normalize_proxy_url(proxy_url: str | None) -> str | None:
-    """Normalize proxy URL, auto-upgrading socks5:// -> socks5h:// for remote DNS resolution."""
-    fn = getattr(_net_utils, "normalize_proxy_url", None)
-    if callable(fn):
-        return fn(proxy_url)
-    clean = (proxy_url or "").strip()
-    if not clean:
-        return None
-    if clean.lower().startswith("socks5://"):
-        return "socks5h://" + clean[len("socks5://") :]
-    return clean
-
-
-def _is_loopback_url(url: str) -> bool:
-    fn = getattr(_net_utils, "is_loopback_url", None)
-    if callable(fn):
-        return bool(fn(url))
-    host = (urlparse(url or "").hostname or "").strip("[]").lower()
-    return host in ("127.0.0.1", "::1", "localhost")
-
-
-def _extract_proxy_secret_variants(proxy_url: str | None) -> list[str]:
-    if not proxy_url:
-        return []
-    raw = proxy_url.strip()
-    cands: list[str] = []
-    try:
-        pw = urlparse(raw).password
-        if pw:
-            cands.append(pw)
-    except Exception:
-        pass
-    m_auth = re.match(r"^(?:[a-zA-Z0-9+.-]+://)?([^/?#\s]+)@[^/?#@\s]+", raw)
-    if m_auth and ":" in m_auth.group(1):
-        _, _, raw_pw = m_auth.group(1).partition(":")
-        if raw_pw:
-            cands.append(raw_pw)
-    out: list[str] = []
-    for c in cands:
-        for variant in (c, unquote(c), quote(unquote(c), safe="")):
-            if variant and variant not in out:
-                out.append(variant)
-    out.sort(key=len, reverse=True)
-    return out
-
-
-def _redact_proxy_error(text: str, proxy_url: str | None = None) -> str:
-    if not text:
-        return text
-    redacted = _PROXY_CRED_RE.sub(r"\1[REDACTED]@", str(text))
-    for secret in _extract_proxy_secret_variants(proxy_url):
-        redacted = redacted.replace(secret, "[REDACTED]")
-    return redacted
 
 
 def _sanitize_mega_exc(exc: Exception, proxy_url: str | None) -> Exception:
@@ -763,174 +718,6 @@ def parse_mega_time_left(headers: Any) -> int:
     """Parse X-MEGA-Time-Left / Retry-After cooldown header (seconds), falling back to 3600s."""
     wait_s, _ = parse_retry_after_header(headers)
     return wait_s
-
-
-from .platform_utils import _WinOverlapped
-
-_CFUNC_PTR_TYPE: Any = getattr(ctypes, "_CFuncPtr", ())
-_WIN_IO_ARGTYPES: tuple[Any, ...] = (
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    ctypes.c_uint32,
-    ctypes.POINTER(ctypes.c_uint32),
-    ctypes.POINTER(_WinOverlapped),
-)
-_WIN_GET_OV_ARGTYPES: tuple[Any, ...] = (
-    ctypes.c_void_p,
-    ctypes.POINTER(_WinOverlapped),
-    ctypes.POINTER(ctypes.c_uint32),
-    ctypes.c_int,
-)
-
-
-def _win32_last_error(kernel32: Any) -> int:
-    get_err = getattr(kernel32, "GetLastError", None)
-    if callable(get_err):
-        if isinstance(get_err, _CFUNC_PTR_TYPE) and getattr(get_err, "argtypes", None) is None:
-            get_err.argtypes = []
-            get_err.restype = ctypes.c_uint32
-        err_val = int(get_err() or 0)
-        if err_val:
-            return err_val
-    get_ct_err = getattr(ctypes, "get_last_error", None)
-    return int((get_ct_err() if callable(get_ct_err) else 0) or 0)
-
-
-def _is_transient_win_lock_error(exc: OSError) -> bool:
-    if isinstance(exc, PermissionError):
-        return True
-    winerr = getattr(exc, "winerror", None)
-    if winerr in (5, 32, 33):
-        return True
-    return os.name == "nt" and exc.errno in (errno.EACCES, errno.EBUSY)
-
-
-def _safe_replace(src: Path | str, dst: Path | str) -> None:
-    """Atomically replace `dst` with `src`, retrying transient Windows Defender/sharing locks."""
-    for _idx, delay in enumerate((*_WIN_LOCK_RETRY_DELAYS, None)):
-        try:
-            os.replace(src, dst)
-            return
-        except OSError as exc:
-            if delay is None or not _is_transient_win_lock_error(exc):
-                raise
-            time.sleep(delay)
-
-
-def _safe_unlink(path: Path | str, *, missing_ok: bool = True) -> None:
-    """Delete `path`, retrying transient Windows Defender/sharing locks."""
-    import sys as _sys
-    from pathlib import PosixPath
-
-    target: Path = (
-        path
-        if isinstance(path, Path)
-        else (PosixPath(path) if "nt" not in _sys.builtin_module_names else Path(path))
-    )
-    for delay in (*_WIN_LOCK_RETRY_DELAYS, None):
-        try:
-            target.unlink(missing_ok=missing_ok)
-            return
-        except OSError as exc:
-            if delay is None or not _is_transient_win_lock_error(exc):
-                raise
-            time.sleep(delay)
-
-
-def _pwrite_all(
-    fd: int,
-    data: bytes | bytearray | memoryview,
-    offset: int,
-    fallback_lock: threading.Lock | None = None,
-) -> int:
-    """Write all bytes at `offset` cleanly across POSIX (`pwrite`) and Windows (`WriteFile` OVERLAPPED)."""
-    view = memoryview(data)
-    total = len(view)
-    if total == 0:
-        return 0
-    written = 0
-    pwrite_fn = getattr(os, "pwrite", None) if os.name != "nt" else None
-    if callable(pwrite_fn):
-        while written < total:
-            n = pwrite_fn(fd, view[written:], offset + written)
-            if n <= 0:
-                raise OSError("Short pwrite returned 0 bytes")
-            written += n
-        return written
-
-    if os.name == "nt":
-        msvcrt_mod = None
-        try:
-            import msvcrt as msvcrt_mod  # type: ignore[import-not-found]
-        except ImportError:
-            msvcrt_mod = None
-        windll_obj = getattr(ctypes, "windll", None)
-        kernel32 = getattr(windll_obj, "kernel32", None) if windll_obj is not None else None
-        get_osf = getattr(msvcrt_mod, "get_osfhandle", None) if msvcrt_mod is not None else None
-        write_file = getattr(kernel32, "WriteFile", None) if kernel32 is not None else None
-        if callable(get_osf) and callable(write_file):
-            os_handle: Any = None
-            try:
-                os_handle = get_osf(fd)
-            except (OSError, ValueError, TypeError):
-                os_handle = None
-            ptr_bits = ctypes.sizeof(ctypes.c_void_p) * 8
-            ptr_mask = (1 << ptr_bits) - 1
-            handle_val = (os_handle & ptr_mask) if (isinstance(os_handle, int) and not isinstance(os_handle, bool)) else 0
-            if handle_val not in (0, ptr_mask):
-                if isinstance(write_file, _CFUNC_PTR_TYPE) and tuple(getattr(write_file, "argtypes", ()) or ()) != _WIN_IO_ARGTYPES:
-                    write_file.argtypes = list(_WIN_IO_ARGTYPES)
-                    write_file.restype = ctypes.c_int
-                use_fallback = False
-                while written < total:
-                    cur_off = offset + written
-                    step = min(total - written, 0x40000000)
-                    chunk_bytes = bytes(view[written : written + step])
-                    ov = _WinOverlapped()
-                    ov.Offset = cur_off & 0xFFFFFFFF
-                    ov.OffsetHigh = (cur_off >> 32) & 0xFFFFFFFF
-                    n_written = ctypes.c_uint32(0)
-                    ok = write_file(
-                        handle_val,
-                        chunk_bytes,
-                        len(chunk_bytes),
-                        ctypes.pointer(n_written),
-                        ctypes.pointer(ov),
-                    )
-                    if not ok:
-                        win_err = _win32_last_error(kernel32)
-                        if win_err == 997:  # ERROR_IO_PENDING
-                            get_ov = getattr(kernel32, "GetOverlappedResult", None)
-                            if callable(get_ov):
-                                if isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
-                                    get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
-                                    get_ov.restype = ctypes.c_int
-                                ok = get_ov(handle_val, ctypes.pointer(ov), ctypes.pointer(n_written), 1)
-                                if not ok:
-                                    win_err = _win32_last_error(kernel32)
-                        if not ok:
-                            if written == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
-                                use_fallback = True
-                                break
-                            if win_err == 112:  # ERROR_DISK_FULL
-                                raise OSError(errno.ENOSPC, "No space left on device")
-                            raise OSError(win_err or errno.EIO, f"Win32 WriteFile failed at offset {cur_off} (WinError {win_err})")
-                    step_n = int(n_written.value)
-                    if step_n <= 0:
-                        raise OSError("Short Win32 WriteFile returned 0 bytes")
-                    written += step_n
-                if not use_fallback:
-                    return written
-
-    eff_lock = fallback_lock if fallback_lock is not None else _MEGA_FALLBACK_IO_LOCK
-    with eff_lock:
-        os.lseek(fd, offset, os.SEEK_SET)
-        while written < total:
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError("Short write returned 0 bytes")
-            written += n
-    return written
 
 
 def _stream_mega_parallel(

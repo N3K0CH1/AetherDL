@@ -1,0 +1,1595 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+"""HTTP probing, adaptive concurrency caps, single-stream transfer & `curl_cffi` TLS fallback mixin."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+import httpx
+
+from ..fs_io import (
+    _DownloadCancelled,
+    _DownloadPaused,
+    _InsufficientDiskSpaceError,
+    _allocated_disk_bytes,
+    _safe_replace,
+    _safe_unlink,
+    _unique_target_path,
+)
+from ..host_resolvers import HostCooldownDetected
+from ..link_analyzer import normalize_share_url
+from ..mega_engine import parse_retry_after_header
+from ..models import DownloadItem
+from ..net_utils import (
+    USER_AGENT,
+    apply_stream_tcp_nodelay,
+    infer_category,
+    is_loopback_url,
+    merge_cookie_header_into_jar,
+    normalize_proxy_url,
+    origin_referer,
+    parse_content_disposition,
+    sanitize_filename,
+)
+from ..quotas import host_key_from_url
+from .constants import (
+    CHUNK_THRESHOLD_BYTES,
+    DEBRID_CDN_HINTS,
+    HOST_CAP_TTL_SECONDS,
+    HTTP_SLICE_BASE,
+    HTTP_SLICE_MAX,
+    HTTP_SLICE_MID,
+    HTTP_SLICE_THROTTLED,
+    MAX_CHUNK_RETRIES,
+    MAX_CHUNKS_PER_DOWNLOAD,
+    QUOTA_FLUSH_BYTES,
+    SINGLE_CONNECTION_HOSTS,
+    _DownshiftToSingleStream,
+    _HtmlResponseError,
+    _PermanentHttpError,
+    _QuotaCooldownError,
+    _host_matches_token,
+    _scrub_cookie_header,
+)
+from .hooks import (
+    _ensure_disk_space,
+    _get_o_binary,
+    is_file_host,
+    load_cookie_jar,
+    make_http_client,
+)
+from .limiter import SpeedMeter
+
+
+class _HttpSingleAndProbeMixin:
+    """HTTP header construction, host cap discovery, `_download_http` orchestrator, and single-stream runner."""
+
+    def _adaptive_http_slice_bytes(self, transferred_bytes: int = 0) -> int:
+        if self._limiter._rate_bps > 0 or int(getattr(self.settings, "speed_limit_kbps", 0) or 0) > 0:
+            return HTTP_SLICE_THROTTLED
+        if transferred_bytes >= 16 * 1024 * 1024:
+            return HTTP_SLICE_MAX
+        if transferred_bytes >= 2 * 1024 * 1024:
+            return HTTP_SLICE_MID
+        return HTTP_SLICE_BASE
+
+    def _iter_http_stream(
+        self,
+        resp: Any,
+        stop_check: Callable[[], bool] | None = None,
+        *,
+        initial_offset: int = 0,
+        first_slice_cap: int = 0,
+        remaining_fn: Callable[[], int] | None = None,
+    ) -> Iterator[bytes]:
+        """Yield adaptively scaled slices (64 KiB throttled; 256 KiB -> 512 KiB -> 1 MiB unlimited).
+
+        Honours `remaining_fn` dynamically so bisected straggler chunks never wait to buffer bytes
+        beyond their clamped `end` bound, and flushes slow streams every ~80ms for smooth progress.
+        """
+        transferred = max(0, int(initial_offset))
+        buf = bytearray()
+        first_yielded = False
+        last_yield_ts = time.monotonic()
+        try:
+            for chunk in resp.iter_bytes():
+                if not chunk:
+                    continue
+                if remaining_fn is not None:
+                    rem_budget = remaining_fn()
+                    if rem_budget <= 0:
+                        if buf:
+                            out = bytes(buf)
+                            buf.clear()
+                            yield out
+                        return
+                    if len(buf) + len(chunk) > rem_budget:
+                        keep_n = max(0, rem_budget - len(buf))
+                        if keep_n > 0:
+                            buf.extend(chunk[:keep_n])
+                        if buf:
+                            out = bytes(buf)
+                            buf.clear()
+                            yield out
+                        return
+                buf.extend(chunk)
+                while buf:
+                    target = self._adaptive_http_slice_bytes(transferred + len(buf))
+                    if not first_yielded and first_slice_cap > 0:
+                        target = min(target, first_slice_cap)
+                    if remaining_fn is not None:
+                        rem_now = remaining_fn()
+                        if rem_now <= 0:
+                            out = bytes(buf)
+                            buf.clear()
+                            yield out
+                            return
+                        target = min(target, rem_now)
+                    now_ts = time.monotonic()
+                    if (
+                        len(buf) < target
+                        and (now_ts - last_yield_ts) < 0.08
+                        and not (stop_check is not None and stop_check())
+                    ):
+                        break
+                    take = min(len(buf), target)
+                    out = bytes(buf[:take])
+                    del buf[:take]
+                    transferred += len(out)
+                    first_yielded = True
+                    last_yield_ts = now_ts
+                    yield out
+                    if stop_check is not None and stop_check():
+                        return
+        except Exception:
+            if buf:
+                out = bytes(buf)
+                buf.clear()
+                yield out
+            raise
+        if buf:
+            yield bytes(buf)
+
+    def _http_headers(self, url: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept-Encoding": "identity",
+        }
+        ref = origin_referer(url)
+        if ref:
+            headers["Referer"] = ref
+        if extra:
+            lower_map = {k.lower(): k for k in headers}
+            for k, v in extra.items():
+                prev = lower_map.get(k.lower())
+                if prev and prev != k:
+                    del headers[prev]
+                headers[k] = v
+                lower_map[k.lower()] = k
+        return headers
+
+    def _download_http(
+        self,
+        download_id: str,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+        *,
+        proxy_url: str | None = None,
+        local_address: str | None = None,
+    ) -> Path:
+        with self._lock:
+            item = self._items.get(download_id)
+            if item is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
+            orig_url = item.url
+            orig_filename = item.filename
+            raw_resolved = (item.resolved_url or "").strip()
+            is_unresolved = (not raw_resolved) or (raw_resolved == orig_url)
+            url = normalize_share_url(raw_resolved or orig_url)
+            extra_headers = dict(item.extra_headers or {})
+            save_dir = Path(item.save_dir)
+            save_dir.mkdir(parents=True, exist_ok=True)
+            reserved = self._reserved_filenames(save_dir, download_id)
+            part_candidate = save_dir / f"{item.filename}.aetherpart"
+            part_exists = part_candidate.exists()
+            resuming = part_exists and (bool(item.chunks) or item.downloaded_bytes > 0) and (
+                item.filename.lower() not in reserved
+            )
+            if resuming:
+                target_path = save_dir / item.filename
+            else:
+                if item.filename.lower() not in reserved and part_exists:
+                    try:
+                        if part_candidate.stat().st_size == 0:
+                            _safe_unlink(part_candidate)
+                    except OSError:
+                        pass
+                target_path = _unique_target_path(save_dir, item.filename, reserved=reserved)
+                item.filename = target_path.name
+                item.chunks = []
+                item.downloaded_bytes = 0
+                self.db.upsert_download(item)
+            part_path = Path(f"{target_path}.aetherpart")
+            self._active_part_paths[download_id] = part_path
+            desired_chunks = self.settings.chunks_per_download
+            quality_label = item.quality_label
+
+        def should_stop() -> bool:
+            return pause_ev.is_set() or cancel_ev.is_set() or self._stop_manager.is_set()
+
+        cookie_jar = load_cookie_jar(self.settings.cookies_browser, self.settings.cookies_file)
+
+        # Refresh host-specific direct URL & headers ONLY when unresolved (raw resolved_url empty or == orig_url);
+        # expired resolved URLs refresh on demand via _refresh_expired_host_url() on HTTP 403/410.
+        is_debrid = quality_label == "Debrid Direct"
+        skip_re_resolve = (is_debrid or quality_label == "Captured") and not is_unresolved
+        needs_re_resolve = is_file_host(orig_url) or (is_debrid and is_unresolved)
+        if not skip_re_resolve and needs_re_resolve and is_unresolved:
+            try:
+                resolved_list: list[Any] = []
+                if is_file_host(orig_url):
+                    resolved_list = (
+                        self._call_resolve_file_host(
+                            orig_url,
+                            cookie_jar=cookie_jar,
+                            proxy_url=proxy_url,
+                            local_address=local_address,
+                        )
+                        or []
+                    )
+                elif is_debrid:
+                    if not (
+                        self.settings.debrid_provider
+                        and self.settings.debrid_provider != "none"
+                        and (self.settings.debrid_api_key or "").strip()
+                    ):
+                        raise RuntimeError("Debrid provider is not configured — cannot re-resolve Debrid download link.")
+                    from ..debrid import unrestrict_link
+
+                    if proxy_url:
+                        try:
+                            deb_item = unrestrict_link(
+                                self.settings.debrid_provider,
+                                self.settings.debrid_api_key,
+                                orig_url,
+                                proxy_url=proxy_url,
+                            )
+                        except TypeError as texc:
+                            if "unexpected keyword argument" not in str(texc):
+                                raise
+                            deb_item = unrestrict_link(
+                                self.settings.debrid_provider,
+                                self.settings.debrid_api_key,
+                                orig_url,
+                            )
+                    else:
+                        deb_item = unrestrict_link(
+                            self.settings.debrid_provider,
+                            self.settings.debrid_api_key,
+                            orig_url,
+                        )
+                    if deb_item is None:
+                        raise RuntimeError("Debrid provider could not unrestrict this link.")
+                    resolved_list = [deb_item]
+                if resolved_list:
+                    first = next((x for x in resolved_list if x.filename == target_path.name), resolved_list[0])
+                    if first.status == "error":
+                        raise RuntimeError(first.error or "Failed to resolve host download link")
+                    if first.resolved_url:
+                        url = first.resolved_url
+                        extra_headers = dict(first.extra_headers or {})
+                        size_mismatch = False
+                        with self._lock:
+                            it_chk_sz = self._items.get(download_id)
+                            if (
+                                it_chk_sz is not None
+                                and first.size_bytes > 0
+                                and it_chk_sz.total_bytes > 0
+                                and first.size_bytes != it_chk_sz.total_bytes
+                            ):
+                                size_mismatch = True
+                        if size_mismatch:
+                            for stale_p in {part_path, self._active_part_paths.get(download_id)}:
+                                if stale_p is not None and stale_p.exists():
+                                    try:
+                                        _safe_unlink(stale_p)
+                                    except OSError:
+                                        pass
+                            resuming = False
+                        with self._lock:
+                            it = self._items.get(download_id)
+                            if it:
+                                it.resolved_url = url
+                                it.extra_headers = extra_headers
+                                if first.speed_tier == "debrid":
+                                    is_debrid = True
+                                    it.quality_label = "Debrid Direct"
+                                    it.host_key = ""
+                                elif first.host_key:
+                                    it.host_key = first.host_key
+                                if size_mismatch:
+                                    it.chunks = []
+                                    it.downloaded_bytes = 0
+                                    it.etag = ""
+                                    it.last_modified = ""
+                                    it.total_bytes = first.size_bytes
+                                elif first.size_bytes > 0 and it.total_bytes == 0:
+                                    it.total_bytes = first.size_bytes
+                                if (
+                                    not resuming
+                                    and first.filename
+                                    and (
+                                        "." not in orig_filename
+                                        or orig_filename.lower() == (urlparse(orig_url).hostname or "").lower()
+                                        or orig_filename.lower().endswith((".html", ".htm", ".php"))
+                                    )
+                                ):
+                                    res_now = self._reserved_filenames(save_dir, download_id)
+                                    new_tp = _unique_target_path(save_dir, first.filename, reserved=res_now)
+                                    it.filename = new_tp.name
+                                    it.category = infer_category(it.filename)
+                                    self._active_part_paths[download_id] = Path(f"{save_dir / it.filename}.aetherpart")
+                                if first.supports_range:
+                                    it.supports_range = True
+                                self.db.upsert_download(it)
+            except (_QuotaCooldownError, _PermanentHttpError, _InsufficientDiskSpaceError, _DownloadCancelled, _DownloadPaused):
+                raise
+            except HostCooldownDetected as hcd:
+                raise _QuotaCooldownError(
+                    hcd.wait_seconds,
+                    hcd.host_key or host_key_from_url(orig_url) or "http",
+                    hcd.message,
+                    exact=hcd.exact,
+                ) from hcd
+            except httpx.ProxyError:
+                raise
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if proxy_url or local_address:
+                    raise
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+
+        with self._lock:
+            item = self._items.get(download_id)
+            if item is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
+            url = normalize_share_url(item.resolved_url or item.url)
+            extra_headers = dict(item.extra_headers or {})
+            target_path = Path(item.save_dir) / item.filename
+            part_path = Path(f"{target_path}.aetherpart")
+            total_bytes = item.total_bytes
+            supports_range = item.supports_range
+            has_saved_chunks = bool(item.chunks) and part_path.exists()
+            quality_label = item.quality_label
+            is_debrid = quality_label == "Debrid Direct"
+            host_key = "" if is_debrid else (item.host_key or host_key_from_url(orig_url) or host_key_from_url(url))
+            if host_key and not item.host_key and not is_debrid:
+                item.host_key = host_key
+                self.db.upsert_download(item)
+
+        if total_bytes > 0:
+            existing_alloc = _allocated_disk_bytes(part_path) if part_path.exists() else 0
+            _ensure_disk_space(save_dir, total_bytes, already_allocated=existing_alloc)
+
+        eff_chunks = self._effective_chunks_for_item(
+            orig_url,
+            url,
+            host_key,
+            desired_chunks,
+            quality_label=quality_label,
+            supports_range=supports_range,
+        )
+        prem_mc = bool(getattr(self.settings, "premium_multi_chunk", False))
+        is_strict_host = (
+            not prem_mc
+            and not is_debrid
+            and (
+                (host_key or "").lower() in SINGLE_CONNECTION_HOSTS
+                or any(
+                    _host_matches_token((urlparse(u).hostname or "").lower(), tok)
+                    for u in (orig_url, url)
+                    for tok in SINGLE_CONNECTION_HOSTS
+                )
+            )
+        )
+        # Upgrade resumed single-stream Range downloads to multi-chunk if significant remaining bytes exist
+        if (
+            resuming
+            and not has_saved_chunks
+            and supports_range
+            and eff_chunks > 1
+            and not is_strict_host
+            and total_bytes >= CHUNK_THRESHOLD_BYTES
+            and part_path.exists()
+        ):
+            existing_single = part_path.stat().st_size
+            rem_single = total_bytes - existing_single
+            if 0 < existing_single < total_bytes and rem_single >= CHUNK_THRESHOLD_BYTES:
+                step_r = rem_single // eff_chunks
+                upgraded_chunks: list[dict[str, int]] = []
+                for idx in range(eff_chunks):
+                    c_start = 0 if idx == 0 else (existing_single + idx * step_r)
+                    c_end = (total_bytes - 1) if idx == eff_chunks - 1 else (existing_single + (idx + 1) * step_r - 1)
+                    c_cur = existing_single if idx == 0 else c_start
+                    upgraded_chunks.append({"id": idx, "start": c_start, "end": c_end, "current": c_cur})
+                with self._lock:
+                    it_up = self._items.get(download_id)
+                    if it_up:
+                        it_up.chunks = upgraded_chunks
+                        self.db.upsert_download(it_up)
+                has_saved_chunks = True
+
+        use_multi_chunk = (
+            eff_chunks > 1
+            and total_bytes >= CHUNK_THRESHOLD_BYTES
+            and (has_saved_chunks or (supports_range and not resuming and not is_strict_host))
+        )
+        # CRITICAL: If a preallocated multi-chunk .aetherpart is resuming in single-stream mode (e.g., eff_chunks dropped to 1),
+        # truncate on disk FIRST, then clear chunks in DB so SIGKILL between the two can NEVER expose zero-filled extents as 100%!
+        if not use_multi_chunk and has_saved_chunks:
+            keep_prefix = 0
+            with self._lock:
+                it_tr = self._items.get(download_id)
+                saved_chunks = list(it_tr.chunks) if (it_tr and it_tr.chunks) else []
+            if saved_chunks and part_path.exists():
+                for ch in sorted(saved_chunks, key=lambda c: c.get("start", 0)):
+                    if ch.get("start", 0) != keep_prefix:
+                        break
+                    cur = max(ch.get("start", 0), int(ch.get("current", 0)))
+                    keep_prefix = cur
+                    if cur <= int(ch.get("end", -1)):
+                        break
+                try:
+                    keep_prefix = min(keep_prefix, part_path.stat().st_size)
+                except OSError:
+                    keep_prefix = 0
+            if keep_prefix > 0 and part_path.exists():
+                try:
+                    os.truncate(part_path, keep_prefix)
+                except OSError:
+                    keep_prefix = 0
+                    try:
+                        _safe_unlink(part_path)
+                    except OSError:
+                        pass
+            else:
+                keep_prefix = 0
+                try:
+                    _safe_unlink(part_path)
+                except OSError:
+                    pass
+            with self._lock:
+                it_tr = self._items.get(download_id)
+                if it_tr:
+                    it_tr.chunks = []
+                    it_tr.downloaded_bytes = keep_prefix
+                    self.db.upsert_download(it_tr)
+            has_saved_chunks = False
+            resuming = keep_prefix > 0 and part_path.exists()
+
+        use_stream_first = (
+            not use_multi_chunk
+            and eff_chunks > 1
+            and not resuming
+            and (total_bytes == 0 or (total_bytes >= CHUNK_THRESHOLD_BYTES and (not supports_range or is_strict_host)))
+        )
+
+        expect_file = bool(
+            is_file_host(orig_url) or host_key or is_debrid or quality_label == "Captured"
+        ) and not target_path.name.lower().endswith((".html", ".htm", ".xhtml"))
+
+        def _refresh_expired_host_url() -> tuple[str, dict[str, str]] | None:
+            if not is_file_host(orig_url) and not is_debrid:
+                return None
+            try:
+                refreshed: list[Any] = []
+                if is_file_host(orig_url):
+                    refreshed = (
+                        self._call_resolve_file_host(
+                            orig_url,
+                            cookie_jar=cookie_jar,
+                            proxy_url=proxy_url,
+                            local_address=local_address,
+                            fallback_host_key=host_key,
+                        )
+                        or []
+                    )
+                elif (
+                    is_debrid
+                    and self.settings.debrid_provider
+                    and self.settings.debrid_provider != "none"
+                    and (self.settings.debrid_api_key or "").strip()
+                ):
+                    from ..debrid import unrestrict_link
+
+                    if proxy_url:
+                        try:
+                            deb_item = unrestrict_link(
+                                self.settings.debrid_provider,
+                                self.settings.debrid_api_key,
+                                orig_url,
+                                proxy_url=proxy_url,
+                            )
+                        except TypeError as texc:
+                            if "unexpected keyword argument" not in str(texc):
+                                raise
+                            deb_item = unrestrict_link(
+                                self.settings.debrid_provider,
+                                self.settings.debrid_api_key,
+                                orig_url,
+                            )
+                    else:
+                        deb_item = unrestrict_link(
+                            self.settings.debrid_provider,
+                            self.settings.debrid_api_key,
+                            orig_url,
+                        )
+                    if deb_item is not None:
+                        refreshed = [deb_item]
+                if not refreshed:
+                    return None
+                cand = next((x for x in refreshed if x.filename == target_path.name), refreshed[0])
+                new_hdrs = dict(cand.extra_headers or {})
+                if cand.status == "ready" and cand.resolved_url and (cand.resolved_url != url or new_hdrs != extra_headers):
+                    new_u = cand.resolved_url
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it:
+                            if new_u != url:
+                                it.etag = ""
+                                it.last_modified = ""
+                            it.resolved_url = new_u
+                            it.extra_headers = new_hdrs
+                            self.db.upsert_download(it)
+                    return new_u, new_hdrs
+            except _QuotaCooldownError:
+                raise
+            except Exception:
+                pass
+            return None
+
+        def _execute_multi_chunk_with_stepdown(
+            mc_url: str,
+            mc_headers: dict[str, str],
+            mc_part: Path,
+            mc_total: int,
+            mc_chunks: int,
+            mc_supports_range: bool,
+        ) -> None:
+            cur_chunks = mc_chunks
+            url_refreshed_mc = False
+            if_range_restarts = 0
+            fallback_single = False
+            single_preserve_range = mc_supports_range
+            while cur_chunks > 1:
+                try:
+                    self._run_multi_chunk_http(
+                        download_id,
+                        mc_url,
+                        mc_headers,
+                        mc_part,
+                        mc_total,
+                        cur_chunks,
+                        pause_ev,
+                        cancel_ev,
+                        should_stop,
+                        host_key=host_key,
+                        cookies=cookie_jar,
+                        expect_file=expect_file,
+                        proxy_url=proxy_url,
+                        local_address=local_address,
+                    )
+                    break
+                except _DownshiftToSingleStream as ds_exc:
+                    ds_status = int(getattr(ds_exc, "status_code", 0) or 0)
+                    preserve_range = bool(getattr(ds_exc, "preserve_range", True))
+                    if_range_mismatch = bool(getattr(ds_exc, "if_range_mismatch", False))
+                    single_preserve_range = preserve_range
+
+                    # Remote file changed since pause (If-Range returned 200 OK): unlink stale part BEFORE clearing DB
+                    if if_range_mismatch and if_range_restarts < 2:
+                        if_range_restarts += 1
+                        new_total = int(getattr(ds_exc, "new_total_bytes", 0) or 0)
+                        new_etag = str(getattr(ds_exc, "new_etag", "") or "")
+                        new_lm = str(getattr(ds_exc, "new_last_modified", "") or "")
+                        try:
+                            _safe_unlink(mc_part)
+                        except OSError:
+                            pass
+                        part_removed = not mc_part.exists()
+                        with self._lock:
+                            it = self._items.get(download_id)
+                            if it:
+                                it.chunks = []
+                                it.downloaded_bytes = 0
+                                it.etag = new_etag
+                                it.last_modified = new_lm
+                                if new_total > 0:
+                                    it.total_bytes = new_total
+                                else:
+                                    it.total_bytes = 0
+                                self.db.upsert_download(it)
+                        if new_total >= CHUNK_THRESHOLD_BYTES and part_removed:
+                            mc_total = new_total
+                            _ensure_disk_space(save_dir, mc_total)
+                            continue
+                        fallback_single = True
+                        single_preserve_range = (new_total > 0) and part_removed
+                        break
+
+                    # If 403/410 came from an expired temporary host URL, refresh once without stepping down or poisoning host caps
+                    if ds_status in (403, 410) and not url_refreshed_mc:
+                        refreshed_pair = _refresh_expired_host_url()
+                        if refreshed_pair:
+                            mc_url, mc_headers = refreshed_pair
+                            url_refreshed_mc = True
+                            continue
+                    if ds_status == 410:
+                        raise _PermanentHttpError("HTTP 410 Gone while downloading")
+
+                    # Preserve any contiguous completed prefix from chunk 0 so stepped-down or single-stream resumes cleanly
+                    keep_prefix = 0
+                    existing_chunks_valid = False
+                    has_non_prefix_progress = False
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it and preserve_range and it.chunks and mc_part.exists():
+                            try:
+                                part_sz_now = mc_part.stat().st_size
+                            except OSError:
+                                part_sz_now = -1
+                            existing_chunks_valid = self._chunks_valid_for_file(it.chunks, mc_total, part_sz_now)
+                            sorted_ch = sorted(it.chunks, key=lambda c: c.get("start", 0))
+                            for ch in sorted_ch:
+                                if ch.get("start", 0) != keep_prefix:
+                                    break
+                                cur = max(ch.get("start", 0), int(ch.get("current", 0)))
+                                keep_prefix = cur
+                                if cur <= int(ch.get("end", -1)):
+                                    break
+                            has_non_prefix_progress = any(
+                                int(ch.get("current", 0)) > int(ch.get("start", 0))
+                                and int(ch.get("start", 0)) >= keep_prefix
+                                for ch in sorted_ch
+                            )
+
+                    cap_keys = (host_key, (urlparse(mc_url).hostname or "").lower())
+                    next_chunks = max(1, cur_chunks // 2) if preserve_range else 1
+                    self._record_runtime_host_cap(cap_keys, next_chunks)
+
+                    if preserve_range and next_chunks > 1 and existing_chunks_valid and has_non_prefix_progress:
+                        # Keep existing preallocated multi/bisected chunks intact when non-contiguous upper chunks hold data
+                        cur_chunks = next_chunks
+                        self._sleep_interruptible(0.35, should_stop)
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_ev.is_set() or self._stop_manager.is_set():
+                            raise _DownloadPaused()
+                        continue
+
+                    remaining_bytes = max(0, mc_total - keep_prefix)
+                    if preserve_range and next_chunks > 1 and remaining_bytes >= CHUNK_THRESHOLD_BYTES:
+                        # Partition the remaining [keep_prefix, mc_total - 1] evenly across all `next_chunks` workers
+                        new_chunks: list[dict[str, int]] = []
+                        step = remaining_bytes // next_chunks
+                        for idx in range(next_chunks):
+                            c_start = 0 if idx == 0 else (keep_prefix + idx * step)
+                            c_end = (mc_total - 1) if idx == next_chunks - 1 else (keep_prefix + (idx + 1) * step - 1)
+                            c_cur = keep_prefix if idx == 0 else c_start
+                            new_chunks.append({"id": idx, "start": c_start, "end": c_end, "current": c_cur})
+                        with self._lock:
+                            it = self._items.get(download_id)
+                            if it:
+                                it.chunks = new_chunks
+                                it.downloaded_bytes = keep_prefix
+                                self.db.upsert_download(it)
+                        self._emit_update(force=True)
+                        cur_chunks = next_chunks
+                        self._sleep_interruptible(0.35, should_stop)
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_ev.is_set() or self._stop_manager.is_set():
+                            raise _DownloadPaused()
+                        continue
+
+                    if keep_prefix > 0 and mc_part.exists():
+                        try:
+                            keep_prefix = min(keep_prefix, mc_part.stat().st_size)
+                            if keep_prefix > 0:
+                                os.truncate(mc_part, keep_prefix)
+                        except OSError:
+                            keep_prefix = 0
+                    if keep_prefix == 0:
+                        try:
+                            _safe_unlink(mc_part)
+                        except OSError:
+                            pass
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it:
+                            it.chunks = []
+                            it.downloaded_bytes = keep_prefix
+                            if not preserve_range:
+                                it.supports_range = False
+                                it.etag = ""
+                                it.last_modified = ""
+                            self.db.upsert_download(it)
+                    fallback_single = True
+                    break
+
+            if fallback_single:
+                self._run_single_stream_http(
+                    download_id,
+                    mc_url,
+                    mc_headers,
+                    mc_part,
+                    single_preserve_range,
+                    pause_ev,
+                    cancel_ev,
+                    should_stop,
+                    host_key=host_key,
+                    cookies=cookie_jar,
+                    expect_file=expect_file,
+                    refresh_url_cb=_refresh_expired_host_url,
+                    proxy_url=proxy_url,
+                    local_address=local_address,
+                )
+
+        http_ok = False
+        try:
+            if use_multi_chunk:
+                _execute_multi_chunk_with_stepdown(url, extra_headers, part_path, total_bytes, eff_chunks, supports_range)
+            elif use_stream_first:
+                handoff = self._run_stream_first_dynamic_http(
+                    download_id,
+                    orig_url,
+                    url,
+                    extra_headers,
+                    save_dir,
+                    part_path,
+                    eff_chunks,
+                    pause_ev,
+                    cancel_ev,
+                    should_stop,
+                    host_key=host_key,
+                    cookies=cookie_jar,
+                    expect_file=expect_file,
+                    refresh_url_cb=_refresh_expired_host_url,
+                    prefer_cffi_first=(quality_label == "Captured"),
+                    proxy_url=proxy_url,
+                    local_address=local_address,
+                )
+                if handoff is not None:
+                    mode = handoff[0]
+                    if mode == "multi_chunk":
+                        _, h_url, h_headers, h_part, h_total, h_chunks = handoff
+                        _execute_multi_chunk_with_stepdown(h_url, h_headers, h_part, h_total, h_chunks, True)
+                    elif mode == "single_stream":
+                        _, h_url, h_headers, h_part, h_supports_range = handoff
+                        self._run_single_stream_http(
+                            download_id,
+                            h_url,
+                            h_headers,
+                            h_part,
+                            h_supports_range,
+                            pause_ev,
+                            cancel_ev,
+                            should_stop,
+                            host_key=host_key,
+                            cookies=cookie_jar,
+                            expect_file=expect_file,
+                            refresh_url_cb=_refresh_expired_host_url,
+                            prefer_cffi_first=(quality_label == "Captured"),
+                            proxy_url=proxy_url,
+                            local_address=local_address,
+                        )
+            else:
+                self._run_single_stream_http(
+                    download_id,
+                    url,
+                    extra_headers,
+                    part_path,
+                    supports_range,
+                    pause_ev,
+                    cancel_ev,
+                    should_stop,
+                    host_key=host_key,
+                    cookies=cookie_jar,
+                    expect_file=expect_file,
+                    refresh_url_cb=_refresh_expired_host_url,
+                    prefer_cffi_first=(quality_label == "Captured"),
+                    proxy_url=proxy_url,
+                    local_address=local_address,
+                )
+            http_ok = True
+        finally:
+            if not http_ok or should_stop():
+                cand_parts: list[Path] = [part_path]
+                with self._lock:
+                    it_chk = self._items.get(download_id)
+                    has_mc = bool(it_chk and it_chk.chunks)
+                    act_p = self._active_part_paths.get(download_id)
+                    if act_p is not None and act_p not in cand_parts:
+                        cand_parts.append(act_p)
+                    if it_chk is not None:
+                        lat_p = Path(it_chk.save_dir) / f"{it_chk.filename}.aetherpart"
+                        if lat_p not in cand_parts:
+                            cand_parts.append(lat_p)
+                if not has_mc:
+                    for cp in cand_parts:
+                        if cp.exists():
+                            try:
+                                if cp.stat().st_size == 0:
+                                    _safe_unlink(cp)
+                            except OSError:
+                                pass
+
+        if cancel_ev.is_set():
+            raise _DownloadCancelled()
+        if pause_ev.is_set() or self._stop_manager.is_set():
+            raise _DownloadPaused()
+
+        with self._lock:
+            latest = self._items.get(download_id)
+            if latest is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
+            target_path = Path(latest.save_dir) / latest.filename
+        renamed_part = Path(f"{target_path}.aetherpart")
+        src_part = renamed_part if renamed_part.exists() else part_path
+        if target_path.exists() and src_part.resolve() != target_path.resolve():
+            with self._lock:
+                if cancel_ev.is_set() or download_id not in self._items:
+                    raise _DownloadCancelled()
+                reserved = self._reserved_filenames(target_path.parent, download_id)
+                target_path = _unique_target_path(target_path.parent, target_path.name, reserved=reserved)
+                latest_r = self._items.get(download_id)
+                if latest_r:
+                    latest_r.filename = target_path.name
+        _safe_replace(src_part, target_path)
+        return target_path
+
+    def _record_runtime_host_cap(
+        self,
+        keys: tuple[str, ...],
+        max_chunks: int,
+        ttl: float = HOST_CAP_TTL_SECONDS,
+    ) -> None:
+        cap = max(1, int(max_chunks))
+        now = time.monotonic()
+        exp = now + max(1.0, float(ttl))
+        with self._lock:
+            for raw in keys:
+                k = (raw or "").strip().lower()
+                if not k:
+                    continue
+                prev = self._host_chunk_caps.get(k)
+                eff_cap = min(prev[0], cap) if (prev is not None and prev[1] > now) else cap
+                self._host_chunk_caps[k] = (eff_cap, exp)
+                if eff_cap <= 1:
+                    self._single_conn_hosts.add(k)
+                else:
+                    self._single_conn_hosts.discard(k)
+
+    def _get_runtime_host_cap(self, keys: tuple[str, ...]) -> int | None:
+        now = time.monotonic()
+        best: int | None = None
+        with self._lock:
+            for raw in keys:
+                k = (raw or "").strip().lower()
+                if not k:
+                    continue
+                entry = self._host_chunk_caps.get(k)
+                if entry is not None:
+                    cap, exp = entry
+                    if exp <= now:
+                        self._host_chunk_caps.pop(k, None)
+                        self._single_conn_hosts.discard(k)
+                    else:
+                        best = cap if best is None else min(best, cap)
+                elif k in self._single_conn_hosts:
+                    best = 1
+        return best
+
+    def _effective_chunks_for_item(
+        self,
+        orig_url: str,
+        resolved_url: str,
+        host_key: str,
+        desired_chunks: int,
+        *,
+        quality_label: str = "",
+        supports_range: bool = False,
+    ) -> int:
+        clamped_desired = max(1, min(MAX_CHUNKS_PER_DOWNLOAD, int(desired_chunks or 1)))
+        if clamped_desired <= 1:
+            return 1
+        if quality_label == "Debrid Direct":
+            return clamped_desired
+        low_res = (resolved_url or "").lower()
+        if any(hint in low_res for hint in DEBRID_CDN_HINTS):
+            return clamped_desired
+
+        hk = (host_key or "").lower()
+        doms = tuple(
+            d
+            for d in (
+                (urlparse(orig_url or "").hostname or "").lower(),
+                (urlparse(resolved_url or "").hostname or "").lower(),
+            )
+            if d
+        )
+        runtime_cap = self._get_runtime_host_cap((hk, *doms))
+        cap = clamped_desired if runtime_cap is None else min(clamped_desired, runtime_cap)
+        return max(1, cap)
+
+    def _sleep_interruptible(self, seconds: float, should_stop: Callable[[], bool]) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if should_stop():
+                return
+            time.sleep(0.08)
+
+    @staticmethod
+    def _chunks_valid_for_file(chunks: list[dict[str, int]], total_bytes: int, file_size: int) -> bool:
+        if not chunks or total_bytes <= 0 or file_size != total_bytes:
+            return False
+        ordered = sorted(chunks, key=lambda c: int(c.get("start", -1)))
+        expected = 0
+        for ch in ordered:
+            start = int(ch.get("start", -1))
+            end = int(ch.get("end", -1))
+            cur = int(ch.get("current", -1))
+            if start != expected or end < start or not (start <= cur <= end + 1):
+                return False
+            expected = end + 1
+        return expected == total_bytes
+
+    def _consume_single_stream_chunks(
+        self,
+        download_id: str,
+        chunk_iter: Any,
+        part_path: Path,
+        append_mode: bool,
+        written_start: int,
+        expected_total: int,
+        should_stop: Callable[[], bool],
+        host_key: str,
+        quota_buf: list[int],
+    ) -> int:
+        mode = "ab" if append_mode else "wb"
+        written = written_start
+        meter = SpeedMeter()
+        last_persist = time.monotonic()
+        last_ui_tick = 0.0
+        last_quota_flush = time.monotonic()
+        head_buf = bytearray()
+        enc_checked = written_start > 0
+        wbuf = bytearray()
+        last_flush = time.monotonic()
+
+        def _flush_ss(fp_obj: Any, force_ui: bool = False) -> None:
+            nonlocal written, last_flush, last_ui_tick, last_persist, last_quota_flush, enc_checked
+            n = len(wbuf)
+            if n > 0:
+                raw_bytes = bytes(wbuf)
+                wbuf.clear()
+                fp_obj.write(raw_bytes)
+                written += n
+                if not enc_checked:
+                    head_buf.extend(raw_bytes[: max(0, 8192 - len(head_buf))])
+                    if len(head_buf) >= 64:
+                        res_enc = self._check_incoming_archive_bytes(
+                            download_id, bytes(head_buf), total_bytes=expected_total
+                        )
+                        if res_enc is not None or len(head_buf) >= 8192:
+                            enc_checked = True
+            now = time.monotonic()
+            last_flush = now
+            if n > 0:
+                meter.record(n, now)
+                if host_key:
+                    quota_buf[0] += n
+                    if quota_buf[0] >= QUOTA_FLUSH_BYTES or (now - last_quota_flush) >= 5.0:
+                        self.quotas.record_transfer(host_key, quota_buf[0])
+                        quota_buf[0] = 0
+                        last_quota_flush = now
+            if not force_ui and (now - last_ui_tick) < 0.1:
+                return
+            last_ui_tick = now
+            bps = meter.sample(now)
+            eta = int((expected_total - written) / bps) if (expected_total > written and bps > 1) else 0
+            persist_ss: tuple[int, int, float, int] | None = None
+            with self._lock:
+                self._last_progress_ts[download_id] = now
+                it = self._items.get(download_id)
+                if it:
+                    it.downloaded_bytes = written
+                    if expected_total > 0:
+                        it.total_bytes = expected_total
+                    if it.status == "downloading" and not should_stop():
+                        it.speed_bps = bps
+                        it.eta_seconds = eta
+                        if now - last_persist >= 1.5:
+                            last_persist = now
+                            persist_ss = (it.total_bytes, written, bps, eta)
+            if persist_ss is not None:
+                self.db.update_download_progress(
+                    download_id,
+                    total_bytes=persist_ss[0],
+                    downloaded_bytes=persist_ss[1],
+                    speed_bps=persist_ss[2],
+                    eta_seconds=persist_ss[3],
+                )
+            self._emit_update()
+
+        with open(part_path, mode, buffering=1024 * 1024) as fp:
+            try:
+                for data in chunk_iter:
+                    if not data:
+                        continue
+                    if should_stop():
+                        _flush_ss(fp, force_ui=True)
+                        break
+                    self._limiter.consume(len(data), should_stop)
+                    if should_stop():
+                        _flush_ss(fp, force_ui=True)
+                        break
+                    wbuf.extend(data)
+                    if len(wbuf) >= self._limiter.effective_flush_bytes(written + len(wbuf)) or (time.monotonic() - last_flush) >= 0.1:
+                        _flush_ss(fp, force_ui=False)
+                _flush_ss(fp, force_ui=True)
+            finally:
+                if wbuf:
+                    _flush_ss(fp, force_ui=True)
+        return written
+
+    def _try_curl_cffi_stream(
+        self,
+        download_id: str,
+        url: str,
+        req_headers: dict[str, str],
+        part_path: Path,
+        existing: int,
+        should_stop: Callable[[], bool],
+        host_key: str,
+        expect_file: bool,
+        quota_buf: list[int],
+        cd_applied: list[bool],
+        cookies: Any = None,
+        proxy_url: str | None = None,
+        local_address: str | None = None,
+    ) -> tuple[bool, Path]:
+        clean_local = str(local_address or "").strip()
+        norm_cffi_proxy = normalize_proxy_url(proxy_url)
+        try:
+            import curl_cffi  # type: ignore[import-not-found]
+            from curl_cffi import requests as curl_requests  # type: ignore[import-not-found]
+        except Exception:
+            return False, part_path
+        cffi_curl_opts: dict[Any, Any] = {}
+        if clean_local and not norm_cffi_proxy and not is_loopback_url(url):
+            curl_opt_cls = getattr(curl_cffi, "CurlOpt", None)
+            ipres_opt = getattr(curl_opt_cls, "IPRESOLVE", None) if curl_opt_cls is not None else None
+            if ipres_opt is None:
+                return False, part_path
+            cffi_curl_opts[ipres_opt] = 2 if ":" in clean_local else 1
+            if clean_local not in ("0.0.0.0", "::"):
+                iface_opt = getattr(curl_opt_cls, "INTERFACE", None)
+                if iface_opt is not None:
+                    cffi_curl_opts[iface_opt] = clean_local
+        try:
+            with curl_requests.Session(impersonate="chrome") as sess:
+                cffi_cookies: Any = None
+                if isinstance(cookies, dict):
+                    cffi_cookies = cookies
+                elif cookies is not None:
+                    jar = getattr(cookies, "jar", cookies)
+                    now_ts = time.time()
+                    p_url = urlparse(url)
+                    u_https = p_url.scheme.lower() == "https"
+                    set_fn = getattr(getattr(sess, "cookies", None), "set", None)
+                    loaded_via_jar = False
+                    if callable(set_fn):
+                        try:
+                            for ck in jar:
+                                exp = getattr(ck, "expires", None)
+                                if exp is not None and exp < now_ts:
+                                    continue
+                                is_sec = bool(getattr(ck, "secure", False))
+                                if is_sec and not u_https:
+                                    continue
+                                dom_val = getattr(ck, "domain", "") or ""
+                                path_val = getattr(ck, "path", "/") or "/"
+                                try:
+                                    set_fn(ck.name, ck.value or "", domain=dom_val, path=path_val, secure=is_sec)
+                                except TypeError:
+                                    # Some curl_cffi versions or minimal shims omit `secure=` kwarg:
+                                    # already skipped secure cookies for non-HTTPS URLs above
+                                    set_fn(ck.name, ck.value or "", domain=dom_val, path=path_val)
+                            loaded_via_jar = True
+                        except Exception:
+                            loaded_via_jar = False
+                            clear_fn = getattr(getattr(sess, "cookies", None), "clear", None)
+                            if callable(clear_fn):
+                                try:
+                                    clear_fn()
+                                except Exception:
+                                    pass
+                    if not loaded_via_jar:
+                        try:
+                            u_host = (p_url.hostname or "").lower()
+                            u_path = p_url.path or "/"
+                            matched: dict[str, str] = {}
+                            for ck in jar:
+                                exp = getattr(ck, "expires", None)
+                                if exp is not None and exp < now_ts:
+                                    continue
+                                if getattr(ck, "secure", False) and not u_https:
+                                    continue
+                                cdom = (getattr(ck, "domain", "") or "").lower().lstrip(".")
+                                if not cdom or (u_host != cdom and not u_host.endswith("." + cdom)):
+                                    continue
+                                cpath = getattr(ck, "path", "/") or "/"
+                                if cpath != "/" and not (u_path == cpath or u_path.startswith(cpath.rstrip("/") + "/")):
+                                    continue
+                                matched[ck.name] = ck.value or ""
+                            if matched:
+                                cffi_cookies = matched
+                        except Exception:
+                            pass
+                get_kwargs: dict[str, Any] = {"headers": req_headers, "stream": True, "timeout": 30}
+                if cffi_cookies:
+                    get_kwargs["cookies"] = cffi_cookies
+                applied_setopt = False
+                if cffi_curl_opts:
+                    sess_curl = getattr(sess, "curl", None)
+                    setopt_fn = getattr(sess_curl, "setopt", None)
+                    if callable(setopt_fn):
+                        for opt_k, opt_v in cffi_curl_opts.items():
+                            setopt_fn(opt_k, opt_v)
+                        applied_setopt = True
+                    get_kwargs["curl_options"] = dict(cffi_curl_opts)
+                if norm_cffi_proxy and not is_loopback_url(url):
+                    get_kwargs["proxies"] = {"http": norm_cffi_proxy, "https": norm_cffi_proxy}
+                elif is_loopback_url(url) or clean_local:
+                    get_kwargs["proxies"] = {"http": None, "https": None}
+                try:
+                    resp = sess.get(url, **get_kwargs)
+                except TypeError as cffi_te:
+                    if not cffi_curl_opts or "curl_options" not in str(cffi_te) or not applied_setopt:
+                        return False, part_path
+                    get_kwargs.pop("curl_options", None)
+                    resp = sess.get(url, **get_kwargs)
+                stream_started = False
+                try:
+                    if resp.status_code >= 400:
+                        return False, part_path
+                    if expect_file:
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        cdisp = (resp.headers.get("content-disposition") or "").lower()
+                        if "text/html" in ctype and "attachment" not in cdisp:
+                            return False, part_path
+                    stream_started = True
+                    append_mode = False
+                    if resp.status_code == 206 and existing > 0:
+                        cr = resp.headers.get("content-range") or ""
+                        m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
+                        if m_cr and int(m_cr.group(1)) == existing:
+                            append_mode = True
+                    written = existing if append_mode else 0
+                    clen_raw = resp.headers.get("content-length") or ""
+                    stream_len = int(clen_raw) if str(clen_raw).isdigit() else 0
+                    # Unlink stale .aetherpart BEFORE updating validators/DB/Content-Disposition/disk check on 200 OK restart
+                    had_stale_part = (not append_mode) and part_path.exists()
+                    if had_stale_part:
+                        try:
+                            _safe_unlink(part_path)
+                        except OSError:
+                            pass
+                    resp_etag = (resp.headers.get("etag") or "").strip()
+                    resp_lm = (resp.headers.get("last-modified") or "").strip()
+                    ar_ok = "bytes" in (resp.headers.get("accept-ranges") or "").lower() or resp.status_code == 206
+                    with self._lock:
+                        it = self._items.get(download_id)
+                        if it:
+                            if ar_ok and not it.supports_range:
+                                it.supports_range = True
+                            if not append_mode and (existing > 0 or had_stale_part):
+                                it.downloaded_bytes = 0
+                                it.total_bytes = stream_len
+                                it.etag = resp_etag if (resp_etag and not resp_etag.startswith("W/")) else ""
+                                it.last_modified = resp_lm
+                                self.db.upsert_download(it)
+                            else:
+                                if resp_etag and not resp_etag.startswith("W/"):
+                                    it.etag = resp_etag
+                                if resp_lm:
+                                    it.last_modified = resp_lm
+                    raw_cd = resp.headers.get("content-disposition") or ""
+                    if not append_mode and raw_cd and not cd_applied[0]:
+                        cd_name = parse_content_disposition(raw_cd)
+                        if cd_name:
+                            cd_applied[0] = True
+                            with self._lock:
+                                it = self._items.get(download_id)
+                                if it and it.filename != cd_name:
+                                    reserved = self._reserved_filenames(part_path.parent, download_id)
+                                    it.filename = _unique_target_path(part_path.parent, cd_name, reserved=reserved).name
+                                    it.category = infer_category(it.filename)
+                                    part_path = Path(f"{part_path.parent / it.filename}.aetherpart")
+                                    self._active_part_paths[download_id] = part_path
+                                    self.db.upsert_download(it)
+                    expected_total = (written + stream_len) if (append_mode and stream_len > 0) else stream_len
+                    if expected_total > 0:
+                        _ensure_disk_space(part_path.parent, expected_total, already_allocated=written)
+                    final_written = self._consume_single_stream_chunks(
+                        download_id,
+                        resp.iter_content(chunk_size=262144),
+                        part_path,
+                        append_mode,
+                        written,
+                        expected_total,
+                        should_stop,
+                        host_key,
+                        quota_buf,
+                    )
+                    if expected_total > 0 and not should_stop() and final_written < expected_total:
+                        raise RuntimeError(
+                            f"Incomplete curl_cffi stream ({final_written} / {expected_total} bytes received)"
+                        )
+                    return True, part_path
+                finally:
+                    close_fn = getattr(resp, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+        except (_InsufficientDiskSpaceError, _DownloadCancelled, _DownloadPaused):
+            raise
+        except Exception as exc:
+            if locals().get("stream_started"):
+                if should_stop():
+                    return True, part_path
+                if isinstance(exc, RuntimeError):
+                    raise
+                raise RuntimeError(f"curl_cffi stream interrupted: {exc}") from exc
+            return False, part_path
+
+    def _run_single_stream_http(
+        self,
+        download_id: str,
+        url: str,
+        extra_headers: dict[str, str],
+        part_path: Path,
+        supports_range: bool,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+        should_stop: Callable[[], bool],
+        *,
+        host_key: str = "",
+        cookies: Any = None,
+        expect_file: bool = False,
+        refresh_url_cb: Callable[[], tuple[str, dict[str, str]] | None] | None = None,
+        prefer_cffi_first: bool = False,
+        proxy_url: str | None = None,
+        local_address: str | None = None,
+    ) -> None:
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        attempt = 0
+        burst_429_retries = 0
+        url_refreshed = False
+        cd_applied = [False]
+        initial_existing = part_path.stat().st_size if (part_path.exists() and supports_range) else 0
+        fallback_host = host_key or (urlparse(url).hostname or "").lower() or "http"
+        _init_h, eff_cookies = merge_cookie_header_into_jar(
+            self._http_headers(url, extra_headers), cookies, url
+        )
+
+        with make_http_client(
+            proxy_url=proxy_url,
+            local_address=local_address,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(30.0, connect=10.0),
+            cookies=eff_cookies,
+        ) as client:
+            while True:
+                if cancel_ev.is_set():
+                    raise _DownloadCancelled()
+                if pause_ev.is_set() or self._stop_manager.is_set():
+                    raise _DownloadPaused()
+
+                with self._lock:
+                    part_path = self._active_part_paths.get(download_id) or part_path
+                    it_meta = self._items.get(download_id)
+                    known_total = it_meta.total_bytes if it_meta else 0
+                    if_range_val = (it_meta.etag or it_meta.last_modified) if it_meta else ""
+                    has_chunks_meta = bool(it_meta and it_meta.chunks)
+                    if it_meta and it_meta.supports_range:
+                        supports_range = True
+                existing = part_path.stat().st_size if (part_path.exists() and supports_range and not has_chunks_meta) else 0
+                if known_total > 0 and existing == known_total and not has_chunks_meta:
+                    break
+                if known_total > 0 and existing > known_total:
+                    existing = 0
+
+                req_headers = self._http_headers(url, extra_headers)
+                if existing > 0:
+                    req_headers["Range"] = f"bytes={existing}-"
+                    if if_range_val:
+                        req_headers["If-Range"] = if_range_val
+                req_headers_no_ck, cur_cookies = merge_cookie_header_into_jar(req_headers, cookies, url)
+                if cur_cookies is not None and cur_cookies is not eff_cookies:
+                    try:
+                        client.cookies.update(cur_cookies)
+                    except Exception:
+                        pass
+
+                quota_buf = [0]
+
+                try:
+                    with client.stream("GET", url, headers=req_headers_no_ck) as resp:
+                        apply_stream_tcp_nodelay(resp)
+                        if resp.status_code == 416 and existing > 0:
+                            cr416 = resp.headers.get("content-range") or ""
+                            tot416 = int(cr416.rsplit("/", 1)[-1].strip()) if ("/" in cr416 and cr416.rsplit("/", 1)[-1].strip().isdigit()) else known_total
+                            if tot416 > 0 and existing == tot416:
+                                break
+                            if tot416 > 0 and existing > tot416:
+                                try:
+                                    _safe_unlink(part_path)
+                                except OSError:
+                                    pass
+                                with self._lock:
+                                    it_r = self._items.get(download_id)
+                                    if it_r:
+                                        it_r.downloaded_bytes = 0
+                                        it_r.total_bytes = tot416
+                                        it_r.etag = ""
+                                        it_r.last_modified = ""
+                                        self.db.upsert_download(it_r)
+                                continue
+                        if resp.status_code == 509:
+                            hdrs = dict(resp.headers)
+                            wait_s, exact_hdr = parse_retry_after_header(hdrs)
+                            raise _QuotaCooldownError(
+                                wait_s,
+                                fallback_host,
+                                f"Host quota / rate limit reached (HTTP {resp.status_code})",
+                                exact=exact_hdr,
+                            )
+                        if resp.status_code == 429:
+                            hdrs = dict(resp.headers)
+                            wait_s, exact_hdr = parse_retry_after_header(hdrs)
+                            if exact_hdr and wait_s < 60 and burst_429_retries < 2:
+                                burst_429_retries += 1
+                                self._sleep_interruptible(float(wait_s), should_stop)
+                                continue
+                            if not exact_hdr and burst_429_retries < 1 and str(getattr(self.settings, "proxy_mode", "off")) == "off":
+                                burst_429_retries += 1
+                                self._sleep_interruptible(3.0, should_stop)
+                                continue
+                            cd_wait = wait_s if exact_hdr else 300
+                            raise _QuotaCooldownError(
+                                cd_wait,
+                                fallback_host,
+                                "Host rate limit reached (HTTP 429)",
+                                exact=exact_hdr,
+                            )
+                        if resp.status_code == 403 and prefer_cffi_first:
+                            cffi_ok, part_path = self._try_curl_cffi_stream(
+                                download_id,
+                                url,
+                                req_headers,
+                                part_path,
+                                existing,
+                                should_stop,
+                                host_key,
+                                expect_file,
+                                quota_buf,
+                                cd_applied,
+                                cookies=cookies,
+                                proxy_url=proxy_url,
+                                local_address=local_address,
+                            )
+                            if cffi_ok:
+                                break
+                        # Refresh expired URLs & try curl_cffi TLS impersonation BEFORE ever wiping partial progress!
+                        if resp.status_code in (403, 410) and not url_refreshed and refresh_url_cb is not None:
+                            refreshed_pair = refresh_url_cb()
+                            if refreshed_pair:
+                                url, extra_headers = refreshed_pair
+                                url_refreshed = True
+                                continue
+                        if resp.status_code == 403 and not prefer_cffi_first:
+                            cffi_ok, part_path = self._try_curl_cffi_stream(
+                                download_id,
+                                url,
+                                req_headers,
+                                part_path,
+                                existing,
+                                should_stop,
+                                host_key,
+                                expect_file,
+                                quota_buf,
+                                cd_applied,
+                                cookies=cookies,
+                                proxy_url=proxy_url,
+                                local_address=local_address,
+                            )
+                            if cffi_ok:
+                                break
+                        if existing > 0 and "Range" in req_headers and resp.status_code in (403, 416, 503) and not should_stop():
+                            supports_range = False
+                            try:
+                                _safe_unlink(part_path)
+                            except OSError:
+                                pass
+                            with self._lock:
+                                it_r = self._items.get(download_id)
+                                if it_r:
+                                    it_r.supports_range = False
+                                    it_r.downloaded_bytes = 0
+                                    it_r.total_bytes = 0
+                                    it_r.etag = ""
+                                    it_r.last_modified = ""
+                                    self.db.upsert_download(it_r)
+                            continue
+                        if resp.status_code == 407 and proxy_url:
+                            raise httpx.ProxyError("HTTP 407 Proxy Authentication Required")
+                        if resp.status_code in (400, 401, 403, 404, 410, 451):
+                            raise _PermanentHttpError(f"HTTP {resp.status_code} while downloading")
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"HTTP {resp.status_code} while downloading")
+                        raw_cdisp = resp.headers.get("content-disposition") or ""
+                        if expect_file:
+                            ctype = (resp.headers.get("content-type") or "").lower()
+                            cdisp_low = raw_cdisp.lower()
+                            if "text/html" in ctype and "attachment" not in cdisp_low:
+                                raise _HtmlResponseError(
+                                    "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
+                                )
+                        append_mode = False
+                        cr_mismatch_total = 0
+                        if resp.status_code == 206 and existing > 0:
+                            cr = resp.headers.get("content-range") or ""
+                            m_cr = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr, re.IGNORECASE)
+                            if m_cr:
+                                cr_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
+                                if cr_tot > 0 and known_total > 0 and cr_tot != known_total:
+                                    cr_mismatch_total = cr_tot
+                                elif int(m_cr.group(1)) == existing:
+                                    append_mode = True
+                            if not append_mode:
+                                try:
+                                    _safe_unlink(part_path)
+                                except OSError:
+                                    pass
+                                with self._lock:
+                                    it_r = self._items.get(download_id)
+                                    if it_r:
+                                        it_r.downloaded_bytes = 0
+                                        it_r.total_bytes = cr_mismatch_total
+                                        it_r.etag = ""
+                                        it_r.last_modified = ""
+                                        self.db.upsert_download(it_r)
+                                continue
+                        written = existing if append_mode else 0
+                        clen_raw = resp.headers.get("content-length") or ""
+                        stream_len = int(clen_raw) if clen_raw.isdigit() else 0
+
+                        # CRITICAL: When restarting from byte 0 (200 OK / If-Range mismatch), unlink stale .aetherpart
+                        # BEFORE updating ETag/Last-Modified/total_bytes/DB, BEFORE Content-Disposition rename, and BEFORE _ensure_disk_space!
+                        had_stale_part = (not append_mode) and part_path.exists()
+                        if had_stale_part:
+                            try:
+                                _safe_unlink(part_path)
+                            except OSError:
+                                pass
+
+                        resp_etag = (resp.headers.get("etag") or "").strip()
+                        resp_lm = (resp.headers.get("last-modified") or "").strip()
+                        if "bytes" in (resp.headers.get("accept-ranges") or "").lower() or resp.status_code == 206:
+                            supports_range = True
+                        with self._lock:
+                            it_r = self._items.get(download_id)
+                            if it_r:
+                                if supports_range and not it_r.supports_range:
+                                    it_r.supports_range = True
+                                if not append_mode and (existing > 0 or had_stale_part):
+                                    it_r.downloaded_bytes = 0
+                                    it_r.total_bytes = stream_len
+                                    it_r.etag = resp_etag if (resp_etag and not resp_etag.startswith("W/")) else ""
+                                    it_r.last_modified = resp_lm
+                                    self.db.upsert_download(it_r)
+                                else:
+                                    if resp_etag and not resp_etag.startswith("W/"):
+                                        it_r.etag = resp_etag
+                                    if resp_lm:
+                                        it_r.last_modified = resp_lm
+
+                        if not append_mode and raw_cdisp and not cd_applied[0]:
+                            cd_name = parse_content_disposition(raw_cdisp)
+                            if cd_name:
+                                cd_applied[0] = True
+                                with self._lock:
+                                    it = self._items.get(download_id)
+                                    if it and it.filename != cd_name:
+                                        reserved = self._reserved_filenames(part_path.parent, download_id)
+                                        it.filename = _unique_target_path(part_path.parent, cd_name, reserved=reserved).name
+                                        it.category = infer_category(it.filename)
+                                        part_path = Path(f"{part_path.parent / it.filename}.aetherpart")
+                                        self._active_part_paths[download_id] = part_path
+                                        self.db.upsert_download(it)
+
+                        expected_total = (written + stream_len) if (append_mode and stream_len > 0) else stream_len
+                        if expected_total > 0:
+                            _ensure_disk_space(part_path.parent, expected_total, already_allocated=written)
+
+                        final_written = self._consume_single_stream_chunks(
+                            download_id,
+                            self._iter_http_stream(resp, should_stop, initial_offset=written),
+                            part_path,
+                            append_mode,
+                            written,
+                            expected_total,
+                            should_stop,
+                            host_key,
+                            quota_buf,
+                        )
+                        if expected_total > 0 and not should_stop() and final_written < expected_total:
+                            raise RuntimeError(
+                                f"Incomplete HTTP stream ({final_written} / {expected_total} bytes received)"
+                            )
+                    break
+                except (
+                    _QuotaCooldownError,
+                    _PermanentHttpError,
+                    _InsufficientDiskSpaceError,
+                    _DownloadCancelled,
+                    _DownloadPaused,
+                    httpx.ProxyError,
+                ):
+                    raise
+                except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
+                    if (proxy_url or local_address) and existing <= initial_existing:
+                        raise c_exc
+                    attempt += 1
+                    if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                        raise c_exc
+                    self._sleep_interruptible(float(attempt), should_stop)
+                except _HtmlResponseError:
+                    try:
+                        if part_path.exists() and part_path.stat().st_size == 0:
+                            _safe_unlink(part_path)
+                    except OSError:
+                        pass
+                    raise
+                except Exception as exc:
+                    attempt += 1
+                    if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                        raise exc
+                    self._sleep_interruptible(float(attempt), should_stop)
+                finally:
+                    if host_key and quota_buf[0] > 0:
+                        self.quotas.record_transfer(host_key, quota_buf[0])
+                        quota_buf[0] = 0
+
+        with self._lock:
+            it = self._items.get(download_id)
+            if it:
+                it.downloaded_bytes = part_path.stat().st_size if part_path.exists() else 0
+                self.db.upsert_download(it)

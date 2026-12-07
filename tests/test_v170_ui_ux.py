@@ -37,6 +37,7 @@ INDEX_HTML_PATH = UI_DIR / "index.html"
 STYLES_CSS_PATH = UI_DIR / "styles.css"
 APP_JS_PATH = UI_DIR / "app.js"
 I18N_JS_PATH = UI_DIR / "i18n.js"
+from tests.ui_bundle import list_ordered_ui_scripts, list_ordered_ui_stylesheets, load_ui_i18n_translations_dict, read_ui_app_js, read_ui_i18n_js, read_ui_styles_css  # noqa: E402
 
 EXPECTED_12_LANGS = ("en", "de", "es", "fr", "pt", "it", "ru", "pl", "tr", "ja", "zh", "ko")
 
@@ -123,18 +124,14 @@ class _HtmlAttrInspector(HTMLParser):
 
 
 def _extract_i18n_translations_json() -> dict[str, dict[str, str]]:
-    src = I18N_JS_PATH.read_text(encoding="utf-8")
-    start_marker = "  const TRANSLATIONS = "
-    start_idx = src.index(start_marker) + len(start_marker)
-    end_idx = src.index(";\n\n  let currentSetting = ", start_idx)
-    return json.loads(src[start_idx:end_idx])
+    return load_ui_i18n_translations_dict()
 
 
 class V170StaticAndAccessibilityTests(unittest.TestCase):
     """Cross-platform pure-Python UI/UX, contrast, reduced-motion, and i18n parity checks (runs on Linux & Windows)."""
 
     def test_spdx_headers_dom_invariants_and_32_chunk_markup(self) -> None:
-        for ui_file in (INDEX_HTML_PATH, STYLES_CSS_PATH, APP_JS_PATH, I18N_JS_PATH):
+        for ui_file in (INDEX_HTML_PATH, *list_ordered_ui_stylesheets(), *list_ordered_ui_scripts()):
             head = ui_file.read_text(encoding="utf-8")[:350]
             self.assertIn("SPDX-License-Identifier: GPL-3.0-or-later", head, ui_file.name)
             self.assertIn("Copyright (C) 2026 N3K0CH1", head, ui_file.name)
@@ -186,7 +183,7 @@ class V170StaticAndAccessibilityTests(unittest.TestCase):
             self.assertIn(cmd_name, inspector.data_cmds)
 
         # Verify About modal logo proximity & GPL-3.0 literal strings remain intact
-        app_js = APP_JS_PATH.read_text(encoding="utf-8")
+        app_js = read_ui_app_js()
         about_idx = app_js.index("function openAboutModal()")
         about_block = app_js[about_idx : about_idx + 1200]
         self.assertIn("assets/icons/128.png", about_block)
@@ -220,7 +217,7 @@ class V170StaticAndAccessibilityTests(unittest.TestCase):
                 )
 
     def test_specular_glass_optical_sheen_and_prefers_reduced_motion_css(self) -> None:
-        css = STYLES_CSS_PATH.read_text(encoding="utf-8")
+        css = read_ui_styles_css()
 
         # Top-edge specular refraction across all 4 card surfaces in Dark Obsidian & Light Pearl
         for selector in (".dl-card", ".grabber-pkg", ".quota-card", ".settings-card"):
@@ -333,8 +330,8 @@ class V170JscRuntimeTests(unittest.TestCase):
                     init_data[k] = v
 
         _ev(f"globalThis.__IPC_MOCK_RESPONSES__.init = {json.dumps(init_data)};", "init_mock")
-        _ev(I18N_JS_PATH.read_text(encoding="utf-8"), "i18n.js")
-        _ev(APP_JS_PATH.read_text(encoding="utf-8"), "app.js")
+        _ev(read_ui_i18n_js(), "i18n.js")
+        _ev(read_ui_app_js(), "app.js")
         _ev('document.dispatchEvent(new Event("DOMContentLoaded"));', "DOMContentLoaded")
         return ctx
 

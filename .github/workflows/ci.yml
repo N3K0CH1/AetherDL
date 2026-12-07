@@ -15,7 +15,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install PyGObject, GTK4, WebKitGTK 6.0 & FFmpeg
+      - name: Install PyGObject, GTK4, WebKitGTK 6.0, Xvfb & FFmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -25,6 +25,8 @@ jobs:
             gir1.2-gtk-4.0 \
             gir1.2-webkit-6.0 \
             gir1.2-javascriptcore-6.0 \
+            xvfb \
+            xauth \
             ffmpeg
 
       - name: Create venv and install Python dependencies
@@ -35,7 +37,7 @@ jobs:
 
       - name: Check Python bytecode & shell scripts
         run: |
-          .venv/bin/python -m compileall -q aether_dl tests
+          .venv/bin/python -W error -m compileall -q aether_dl tests
           bash -n run.sh install-desktop.sh scripts/build-release.sh
 
       - name: Verify frontend JS syntax (JavaScriptCore 6.0)
@@ -52,6 +54,12 @@ jobs:
               assert int(res) == 0 and ex is None
           '
 
-      - name: Run unit test suite
+      - name: Run unit test suite (headless Xvfb + GTK4/WebKitGTK 6.0)
+        env:
+          GDK_BACKEND: x11
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          .venv/bin/python -m unittest discover -s tests -v
+          xvfb-run -a .venv/bin/python -W default -m unittest discover -s tests -v

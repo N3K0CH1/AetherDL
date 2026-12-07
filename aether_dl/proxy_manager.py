@@ -20,7 +20,7 @@ from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote, quote_plus, unquote, urlparse
+from urllib.parse import quote, quote_plus, unquote, urlparse, urlsplit
 
 import httpx
 
@@ -533,13 +533,15 @@ def _pump_bidirectional(
             except OSError:
                 return
 
-    # Drain remaining half-closed direction while actively streaming, breaking on 200ms idle
+    # Drain the remaining half-closed direction until EOF or idle timeout. A client that half-closes
+    # (SHUT_WR) right after sending its request must still receive the COMPLETE response, even when the
+    # origin takes longer than a few hundred ms to answer or streams for longer than a few seconds.
     if len(open_readers) == 1:
         rem_src = open_readers[0]
         rem_dst = sock_b if rem_src is sock_a else sock_a
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            rdy, _, exc = select.select([rem_src], [], [rem_src], 0.2)
+        drain_idle = max(0.5, float(idle_timeout))
+        while True:
+            rdy, _, exc = select.select([rem_src], [], [rem_src], drain_idle)
             if exc or not rdy:
                 break
             try:
@@ -674,8 +676,18 @@ class LocalSocksHttpRelay:
             if method == "CONNECT":
                 hp = _parse_host_port(target)
                 if hp is None:
-                    # Fallback when port omitted on CONNECT
-                    t_host = target.strip().strip("[]")
+                    # Fallback when port omitted on CONNECT (bare hostname or bracketed/bare IPv6 literal)
+                    raw_t = target.strip()
+                    bare_t = raw_t.strip("[]")
+                    is_v6_literal = False
+                    try:
+                        is_v6_literal = isinstance(ipaddress.ip_address(bare_t), ipaddress.IPv6Address)
+                    except ValueError:
+                        is_v6_literal = False
+                    if not bare_t or (":" in bare_t and not is_v6_literal) or any(ch.isspace() for ch in bare_t):
+                        client_sock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                        return
+                    t_host = bare_t
                     t_port = 443
                 else:
                     t_host, t_port = hp
@@ -708,9 +720,17 @@ class LocalSocksHttpRelay:
                 return
 
             # Plain HTTP proxy request (e.g. GET http://example.com/path HTTP/1.1)
-            parsed = urlparse(target)
-            t_host = parsed.hostname or ""
-            t_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            is_absolute_form = bool(re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", target))
+            try:
+                parsed = urlsplit(target)
+                t_host = parsed.hostname or ""
+                t_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            except ValueError:
+                client_sock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                return
+            if not is_absolute_form:
+                t_host = ""
+                t_port = 80
             if not t_host:
                 # Check Host header if origin-form was sent
                 for hline in lines[1:]:
@@ -720,15 +740,25 @@ class LocalSocksHttpRelay:
                         if hp is not None:
                             t_host, t_port = hp
                         else:
-                            t_host = hval.strip("[]")
+                            bare_h = hval.strip("[]")
+                            is_v6_h = False
+                            try:
+                                is_v6_h = isinstance(ipaddress.ip_address(bare_h), ipaddress.IPv6Address)
+                            except ValueError:
+                                is_v6_h = False
+                            if bare_h and (":" not in bare_h or is_v6_h) and not any(ch.isspace() for ch in bare_h):
+                                t_host = bare_h
                         break
             if not t_host:
                 client_sock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                 return
 
-            origin_path = parsed.path or "/"
-            if parsed.query:
+            # urlsplit (not urlparse) keeps RFC 3986 ';' path parameters (e.g. ';jsessionid=...') intact
+            origin_path = (parsed.path or "/") if is_absolute_form else (target if target.startswith("/") else "/")
+            if is_absolute_form and parsed.query:
                 origin_path = f"{origin_path}?{parsed.query}"
+            default_port = 443 if (is_absolute_form and parsed.scheme.lower() == "https") else 80
+            host_hdr_val = _format_host_for_url(t_host) + ("" if int(t_port) == default_port else f":{int(t_port)}")
 
             try:
                 upstream_sock = connect_via_socks5(
@@ -753,15 +783,25 @@ class LocalSocksHttpRelay:
 
             out_lines = [f"{method} {origin_path} {http_ver}"]
             has_conn_hdr = False
+            has_host_hdr = False
             for hline in lines[1:]:
                 low_h = hline.lower()
-                if low_h.startswith(("proxy-connection:", "proxy-authorization:")):
+                if low_h.startswith(("proxy-connection:", "proxy-authorization:", "proxy-authenticate:", "keep-alive:")):
                     continue
                 if low_h.startswith("connection:"):
-                    out_lines.append("Connection: close")
+                    if not has_conn_hdr:
+                        out_lines.append("Connection: close")
                     has_conn_hdr = True
                     continue
+                if low_h.startswith("host:"):
+                    # RFC 9112 §3.2.2: absolute-form authority overrides any client-sent Host header
+                    if not has_host_hdr:
+                        out_lines.append(f"Host: {host_hdr_val}" if is_absolute_form else hline)
+                    has_host_hdr = True
+                    continue
                 out_lines.append(hline)
+            if not has_host_hdr:
+                out_lines.insert(1, f"Host: {host_hdr_val}")
             if not has_conn_hdr:
                 out_lines.append("Connection: close")
             rebuilt = ("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1") + initial_body
@@ -932,9 +972,21 @@ class ProxyManager:
         self._quarantined_until: dict[str, float] = {}
         self._last_used_mono: dict[str, float] = {}
         self._rr_index: int = 0
+        self._state_gen: int = 0
 
         self._relay_lock = threading.Lock()
         self._relays: dict[tuple[str, int, str, str, bool], LocalSocksHttpRelay] = {}
+
+    def state_generation(self, *, now: float | None = None) -> int:
+        """Return monotonic generation counter reflecting pool CRUD and quarantine expiry/state transitions."""
+        ts = time.time() if now is None else now
+        with self._lock:
+            expired = [pid for pid, until in self._quarantined_until.items() if 0.0 < until <= ts]
+            if expired:
+                for pid in expired:
+                    self._quarantined_until.pop(pid, None)
+                self._state_gen += 1
+            return self._state_gen
 
     @staticmethod
     def _is_rotating_proxy(proxy: dict[str, Any]) -> bool:
@@ -1010,6 +1062,7 @@ class ProxyManager:
             q_until = float(self._quarantined_until.get(pid, 0.0))
             if q_until > 0.0 and q_until <= ts:
                 self._quarantined_until.pop(pid, None)
+                self._state_gen += 1
                 q_until = 0.0
         is_quarantined = q_until > ts
         enabled = bool(proxy.get("enabled", True))
@@ -1101,6 +1154,7 @@ class ProxyManager:
                 item["created_at"] = now + (idx * 0.0001)
                 self.db.upsert_proxy(item)
                 existing[dkey] = item
+                self._state_gen += 1
                 added_or_matched.append(self._to_ui_proxy(item, now=now))
         return added_or_matched
 
@@ -1119,10 +1173,12 @@ class ProxyManager:
                     and not cur["username"]
                     and not cur["password"]
                 ):
-                    if not cur["enabled"] or bool(cur["tor_isolate"]) != bool(spec["tor_isolate"]):
+                    if not cur["enabled"] or bool(cur["tor_isolate"]) != bool(spec["tor_isolate"]) or cur.get("last_error"):
                         cur["enabled"] = True
                         cur["tor_isolate"] = bool(spec["tor_isolate"])
+                        cur["last_error"] = ""
                         self.db.upsert_proxy(cur)
+                        self._state_gen += 1
                     self.clear_quarantine(str(cur["id"]))
                     return self._to_ui_proxy(cur)
 
@@ -1144,6 +1200,7 @@ class ProxyManager:
                 "created_at": time.time(),
             }
             self.db.upsert_proxy(entry)
+            self._state_gen += 1
             return self._to_ui_proxy(entry)
 
     def update_proxy(self, proxy_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
@@ -1155,6 +1212,7 @@ class ProxyManager:
             if target is None:
                 return None
 
+            was_enabled = bool(target.get("enabled", True))
             old_host = str(target["host"])
             old_port = int(target["port"])
             endpoint_changed = False
@@ -1203,7 +1261,18 @@ class ProxyManager:
                     bool(target["tor_isolate"]),
                 )
 
-            if endpoint_changed or bool(patch.get("enabled")):
+            enabled_turned_on = (not was_enabled and bool(target["enabled"])) or bool(patch.get("enabled"))
+            if endpoint_changed:
+                target["last_error"] = ""
+                target["last_ip"] = ""
+                target["last_latency_ms"] = None
+                target["last_ok_at"] = 0.0
+                if hasattr(self.quotas, "clear_route_cooldowns"):
+                    self.quotas.clear_route_cooldowns(pid)
+            elif enabled_turned_on:
+                target["last_error"] = ""
+
+            if endpoint_changed or enabled_turned_on:
                 self.clear_quarantine(pid)
             if endpoint_changed or not target["enabled"]:
                 self._close_relays_for_host_port(old_host, old_port)
@@ -1211,6 +1280,7 @@ class ProxyManager:
                     self._close_relays_for_host_port(str(target["host"]), int(target["port"]))
 
             self.db.upsert_proxy(target)
+            self._state_gen += 1
             return self._to_ui_proxy(target)
 
     def remove_proxy(self, proxy_id: str) -> bool:
@@ -1223,6 +1293,10 @@ class ProxyManager:
             self._failure_counts.pop(pid, None)
             self._quarantined_until.pop(pid, None)
             self._last_used_mono.pop(pid, None)
+            if removed or target is not None:
+                self._state_gen += 1
+                if hasattr(self.quotas, "clear_route_cooldowns"):
+                    self.quotas.clear_route_cooldowns(pid)
         if target is not None:
             self._close_relays_for_host_port(str(target["host"]), int(target["port"]))
         return removed
@@ -1233,6 +1307,9 @@ class ProxyManager:
             self._failure_counts.clear()
             self._quarantined_until.clear()
             self._last_used_mono.clear()
+            self._state_gen += 1
+            if hasattr(self.quotas, "clear_route_cooldowns"):
+                self.quotas.clear_route_cooldowns(None)
         self._close_all_relays()
         _shutdown_global_relays()
         return count
@@ -1249,6 +1326,7 @@ class ProxyManager:
             if until <= ts:
                 if until > 0.0:
                     self._quarantined_until.pop(pid, None)
+                    self._state_gen += 1
                 return 0.0
             return until - ts
 
@@ -1258,12 +1336,16 @@ class ProxyManager:
     def clear_quarantine(self, proxy_id: str | None = None) -> None:
         with self._lock:
             if proxy_id is None:
+                if self._failure_counts or self._quarantined_until:
+                    self._state_gen += 1
                 self._failure_counts.clear()
                 self._quarantined_until.clear()
             else:
                 pid = base_proxy_id(proxy_id)
-                self._failure_counts.pop(pid, None)
-                self._quarantined_until.pop(pid, None)
+                had_f = self._failure_counts.pop(pid, None) is not None
+                had_q = self._quarantined_until.pop(pid, None) is not None
+                if had_f or had_q:
+                    self._state_gen += 1
 
     def report_route_failure(self, route_id: str, error: str = "") -> float:
         """Record a transport/connect failure for route_id with 120s -> 300s -> 900s quarantine backoff."""
@@ -1277,6 +1359,7 @@ class ProxyManager:
             backoff = QUARANTINE_BACKOFF_SECONDS[min(strikes - 1, len(QUARANTINE_BACKOFF_SECONDS) - 1)]
             until = now + backoff
             self._quarantined_until[pid] = until
+            self._state_gen += 1
 
             target = next((p for p in self.db.list_proxies() if str(p["id"]) == pid), None)
             if target is not None and error:
@@ -1298,10 +1381,14 @@ class ProxyManager:
             return
         now = time.time()
         with self._lock:
-            self._failure_counts.pop(pid, None)
-            self._quarantined_until.pop(pid, None)
+            had_f = self._failure_counts.pop(pid, None) is not None
+            had_q = self._quarantined_until.pop(pid, None) is not None
+            if had_f or had_q:
+                self._state_gen += 1
             target = next((p for p in self.db.list_proxies() if str(p["id"]) == pid), None)
             if target is not None:
+                if target.get("last_error") or exit_ip or latency_ms is not None:
+                    self._state_gen += 1
                 target["last_ok_at"] = now
                 target["last_error"] = ""
                 if exit_ip:
@@ -1365,6 +1452,8 @@ class ProxyManager:
         pid = str(proxy["id"])
         if pid in excluded:
             return None
+        if not ignore_cooldown and host_key and self.quotas.get_active_cooldown(host_key, pid) > now:
+            return None
         if self._is_rotating_proxy(proxy):
             if fixed_token:
                 cand_id = f"{pid}#{fixed_token}"
@@ -1387,8 +1476,6 @@ class ProxyManager:
                     return spec
             return None
 
-        if not ignore_cooldown and host_key and self.quotas.get_active_cooldown(host_key, pid) > now:
-            return None
         return self._mint_route_spec(proxy)
 
     def select_route(
@@ -1707,8 +1794,13 @@ class ProxyManager:
             with self._lock:
                 cur = next((p for p in self.db.list_proxies() if str(p["id"]) == pid), None)
                 if cur is not None:
-                    cur["last_error"] = err_msg
-                    self.db.upsert_proxy(cur)
+                    if bool(cur.get("enabled", True)):
+                        self.report_route_failure(pid, err_msg)
+                        cur = next((p for p in self.db.list_proxies() if str(p["id"]) == pid), cur)
+                    else:
+                        cur["last_error"] = err_msg
+                        self.db.upsert_proxy(cur)
+                        self._state_gen += 1
                     ui_p = self._to_ui_proxy(cur)
                 else:
                     ui_p = self._to_ui_proxy(target)

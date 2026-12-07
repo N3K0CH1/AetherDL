@@ -1948,11 +1948,23 @@ def _analyze_url_impl(
                         headers={"User-Agent": USER_AGENT},
                         cookies=cookie_jar,
                     ) as t_client:
-                        t_resp = t_client.get(probe["resolved_url"])
-                        if t_resp.status_code < 400 and len(t_resp.content) <= 10 * 1024 * 1024:
+                        # Stream with a hard 10 MiB cap: servers that omit/lie about Content-Length must
+                        # never make the analyzer buffer an arbitrarily large body in memory.
+                        torrent_cap = 10 * 1024 * 1024
+                        t_body = bytearray()
+                        t_ok = False
+                        with t_client.stream("GET", probe["resolved_url"]) as t_resp:
+                            if t_resp.status_code < 400:
+                                t_ok = True
+                                for t_part in t_resp.iter_bytes(chunk_size=65536):
+                                    t_body.extend(t_part)
+                                    if len(t_body) > torrent_cap:
+                                        t_ok = False
+                                        break
+                        if t_ok and t_body:
                             return _call_analyze_torrent_source(
                                 probe["resolved_url"],
-                                raw_bytes=t_resp.content,
+                                raw_bytes=bytes(t_body),
                                 proxy_url=proxy_url,
                             )
                 except Exception:

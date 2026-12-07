@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""JavaScriptCore 6.0 regression tests for v1.6.0 12-language i18n, Command Palette, Settings categories, and Proxy UI."""
+"""JavaScriptCore 6.0 regression tests for v1.6.x 12-language i18n, Command Palette, Settings categories, and Proxy UI."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ class I18nAndUxJscTests(unittest.TestCase):
         tree_json = json.dumps(_parse_index_html_tree())
         _eval(f"globalThis.__HYDRATE_HTML__({tree_json});", "hydrate_html")
         default_init: dict[str, Any] = {
-            "app": {"name": "AetherDL", "version": "1.6.0", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.6.1", "developer": "N3K0CH1", "tagline": ""},
             "settings": {
                 "language": "auto",
                 "theme": "dark",

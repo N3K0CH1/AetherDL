@@ -42,6 +42,48 @@ def _sanitize_route_label(label: str) -> str:
     return cleaned.strip()
 
 
+def _as_int(raw: Any, default: int = 0) -> int:
+    """Coerce a possibly-corrupted persisted value to int without ever raising (SQLite is loosely typed)."""
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        return int(raw)
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            return int(float(raw))
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+
+def _as_float(raw: Any, default: float = 0.0) -> float:
+    if raw is None or raw == "":
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return val if val == val and val not in (float("inf"), float("-inf")) else default
+
+
+def _clean_chunks(raw: Any) -> list[dict[str, int]]:
+    """Keep only well-formed {id,start,end,current} chunk dicts so a corrupted chunks_json can never crash resume."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, int]] = []
+    for idx, ch in enumerate(raw):
+        if not isinstance(ch, dict) or "start" not in ch or "end" not in ch:
+            return []
+        start = _as_int(ch.get("start"), -1)
+        end = _as_int(ch.get("end"), -1)
+        cur = _as_int(ch.get("current", start), start)
+        if start < 0 or end < start - 1:
+            return []
+        out.append({"id": _as_int(ch.get("id", idx), idx), "start": start, "end": end, "current": max(start, min(cur, end + 1))})
+    return out
+
+
 def default_download_dir() -> str:
     """Return the user's (possibly localized) Downloads directory or the home fallback."""
     from .platform_utils import xdg_download_dir
@@ -181,6 +223,11 @@ class DownloadItem:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DownloadItem":
         raw_headers = data.get("extra_headers") or {}
+        raw_chunks = data.get("chunks") or []
+        clean_chunks = _clean_chunks(raw_chunks)
+        # Corrupted chunk map next to a (possibly preallocated, zero-filled) .aetherpart: never trust the byte
+        # counter either, so resume restarts cleanly instead of mistaking zero-filled extents for real data.
+        chunks_corrupt = bool(raw_chunks) and not clean_chunks
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:12]),
             url=str(data.get("url", "")),
@@ -193,20 +240,20 @@ class DownloadItem:
             quality_label=str(data.get("quality_label", "Original")),
             category=str(data.get("category", "other")),
             thumbnail=str(data.get("thumbnail", "")),
-            total_bytes=int(data.get("total_bytes", 0) or 0),
-            downloaded_bytes=int(data.get("downloaded_bytes", 0) or 0),
-            speed_bps=float(data.get("speed_bps", 0.0) or 0.0),
-            eta_seconds=int(data.get("eta_seconds", 0) or 0),
+            total_bytes=max(0, _as_int(data.get("total_bytes", 0))),
+            downloaded_bytes=0 if chunks_corrupt else max(0, _as_int(data.get("downloaded_bytes", 0))),
+            speed_bps=max(0.0, _as_float(data.get("speed_bps", 0.0))),
+            eta_seconds=max(0, _as_int(data.get("eta_seconds", 0))),
             status=str(data.get("status", "queued")),
             error=str(data.get("error", "")),
-            chunks=list(data.get("chunks") or []),
+            chunks=clean_chunks,
             supports_range=bool(data.get("supports_range", False)),
-            created_at=float(data.get("created_at") or time.time()),
-            completed_at=data.get("completed_at"),
+            created_at=_as_float(data.get("created_at"), 0.0) or time.time(),
+            completed_at=(_as_float(data.get("completed_at"), 0.0) or None) if data.get("completed_at") is not None else None,
             auto_extract=bool(data.get("auto_extract", True)),
-            priority=int(data.get("priority", 0) or 0),
+            priority=_as_int(data.get("priority", 0)),
             sha256=str(data.get("sha256", "") or ""),
-            bitrate_kbps=int(data.get("bitrate_kbps", 0) or 0),
+            bitrate_kbps=max(0, _as_int(data.get("bitrate_kbps", 0))),
             is_live=bool(data.get("is_live", False)),
             live_from_start=bool(data.get("live_from_start", False)),
             container=str(data.get("container", "auto") or "auto"),
@@ -214,17 +261,17 @@ class DownloadItem:
             ydl_format_spec=str(data.get("ydl_format_spec", "") or ""),
             extra_headers={str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {},
             host_key=str(data.get("host_key", "") or ""),
-            quota_reset_at=float(data.get("quota_reset_at", 0.0) or 0.0),
-            seeders=int(data.get("seeders", 0) or 0),
-            peers=int(data.get("peers", 0) or 0),
-            upload_bps=float(data.get("upload_bps", 0.0) or 0.0),
-            share_ratio=float(data.get("share_ratio", 0.0) or 0.0),
+            quota_reset_at=max(0.0, _as_float(data.get("quota_reset_at", 0.0))),
+            seeders=max(0, _as_int(data.get("seeders", 0))),
+            peers=max(0, _as_int(data.get("peers", 0))),
+            upload_bps=max(0.0, _as_float(data.get("upload_bps", 0.0))),
+            share_ratio=max(0.0, _as_float(data.get("share_ratio", 0.0))),
             torrent_gid=str(data.get("torrent_gid", "") or ""),
             etag=str(data.get("etag", "") or ""),
             last_modified=str(data.get("last_modified", "") or ""),
             password_protected=bool(data.get("password_protected", False)),
-            uploaded_bytes=int(data.get("uploaded_bytes", 0) or 0),
-            seeding_elapsed_secs=float(data.get("seeding_elapsed_secs", 0.0) or 0.0),
+            uploaded_bytes=max(0, _as_int(data.get("uploaded_bytes", 0))),
+            seeding_elapsed_secs=max(0.0, _as_float(data.get("seeding_elapsed_secs", 0.0))),
             route_id=(eff_rid := (str(data.get("route_id") or "direct").strip() or "direct")),
             route_label="" if eff_rid == "direct" else _sanitize_route_label(str(data.get("route_label", "") or "")),
         )

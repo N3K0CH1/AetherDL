@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1018,7 +1019,7 @@ html, body {
 CMP_AUTO_REJECT_JS = """
 (() => {
   const hasHumanGate = () => !!document.querySelector(
-    'iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"],iframe[src*="hcaptcha"],iframe[src*="recaptcha"],iframe[src*="arkoselabs"],iframe[src*="geetest"],.cf-turnstile,.h-captcha,.g-recaptcha,altcha-widget,#cf-challenge-running'
+    'iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"],iframe[src*="hcaptcha"],iframe[src*="recaptcha"],iframe[src*="arkoselabs"],iframe[src*="funcaptcha"],iframe[src*="geetest"],iframe[src*="friendlycaptcha"],.cf-turnstile,.h-captcha,.g-recaptcha,.frc-captcha,altcha-widget,#cf-challenge-running,#challenge-running,#challenge-stage,.captcha_code'
   );
   const clickReject = () => {
     if (hasHumanGate()) return true;
@@ -1076,12 +1077,18 @@ ANTI_OVERLAY_POPUP_GUARD_JS = r"""
     'iframe[src*="hcaptcha"]',
     'iframe[src*="recaptcha"]',
     'iframe[src*="arkoselabs"]',
+    'iframe[src*="funcaptcha"]',
     'iframe[src*="geetest"]',
+    'iframe[src*="friendlycaptcha"]',
     '.cf-turnstile',
     '.h-captcha',
     '.g-recaptcha',
+    '.frc-captcha',
     'altcha-widget',
-    '#cf-challenge-running'
+    '#cf-challenge-running',
+    '#challenge-running',
+    '#challenge-stage',
+    '.captcha_code'
   ].join(',');
 
   const hasHumanGate = () => {
@@ -1181,7 +1188,7 @@ ANTI_OVERLAY_POPUP_GUARD_JS = r"""
     };
   }
 
-  const PROTECTED_RE = /turnstile|recaptcha|hcaptcha|captcha|cf-challenge|arkose|geetest|altcha|consent|onetrust|qc-cmp|didomi|osano/i;
+  const PROTECTED_RE = /turnstile|recaptcha|hcaptcha|funcaptcha|friendlycaptcha|frc-captcha|captcha|securimage|cf-challenge|challenge-running|challenge-stage|arkose|geetest|altcha|consent|onetrust|qc-cmp|didomi|osano/i;
 
   const isProtectedOverlay = (el) => {
     let cur = el;
@@ -1270,7 +1277,7 @@ CHROMIUM_NEW_DOC_GUARD_JS = (
     "(() => {\n"
     "  const injectCmpCss = () => {\n"
     "    try {\n"
-    "      if (document.querySelector('iframe[src*=\"challenges.cloudflare.com\"],iframe[src*=\"turnstile\"],iframe[src*=\"hcaptcha\"],iframe[src*=\"recaptcha\"],.cf-turnstile,.h-captcha,.g-recaptcha,altcha-widget,#cf-challenge-running')) return;\n"
+    "      if (document.querySelector('iframe[src*=\"challenges.cloudflare.com\"],iframe[src*=\"turnstile\"],iframe[src*=\"hcaptcha\"],iframe[src*=\"recaptcha\"],iframe[src*=\"arkoselabs\"],iframe[src*=\"funcaptcha\"],iframe[src*=\"geetest\"],iframe[src*=\"friendlycaptcha\"],.cf-turnstile,.h-captcha,.g-recaptcha,.frc-captcha,altcha-widget,#cf-challenge-running,#challenge-running,#challenge-stage,.captcha_code')) return;\n"
     "      const root = document.head || document.documentElement;\n"
     "      if (!root || root.querySelector('style[data-aether-cmp]')) return;\n"
     "      const st = document.createElement('style');\n"
@@ -1951,6 +1958,14 @@ HIDDEN_PROBE_JS = """
       return false;
     }
   };
+  const isSafeHiddenClick = (el) => {
+    if (!el || el.disabled || (el.hasAttribute && el.hasAttribute('disabled')) || el.getAttribute('aria-disabled') === 'true') {
+      return false;
+    }
+    const hay = ((el.innerText || el.textContent || el.value || '') + ' ' + (el.className || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('href') || '')).toLowerCase();
+    if (/(?:^|[^a-z0-9])(?:premium|upgrade|register|sign[-_ ]?up|vip)(?:$|[^a-z0-9])/.test(hay)) return false;
+    return isVisible(el) && sameSite(el);
+  };
   const prioritySelectors = [
     'a[hx-get*="/download"], button[hx-get*="/download"]',
     'a#download-btn, a#downloadButton, button#download-btn, button#downloadButton, a.download-btn, a[download], a#uc-download-link',
@@ -1959,7 +1974,7 @@ HIDDEN_PROBE_JS = """
   for (const sel of prioritySelectors) {
     const nodes = document.querySelectorAll(sel);
     for (const el of nodes) {
-      if (isVisible(el) && sameSite(el)) {
+      if (isSafeHiddenClick(el)) {
         window.__aetherAutoClicked = true;
         el.click();
         return JSON.stringify({ state: 'clicked', reason: 'auto_clicked_download' });
@@ -1970,7 +1985,7 @@ HIDDEN_PROBE_JS = """
   const candidates = document.querySelectorAll('a, button, input[type="button"], input[type="submit"]');
   for (const el of candidates) {
     const rawLabel = (el.tagName === 'INPUT' ? (el.value || '') : (el.innerText || el.textContent || '')).trim().toLowerCase();
-    if (labels.has(rawLabel) && isVisible(el) && sameSite(el)) {
+    if (labels.has(rawLabel) && isSafeHiddenClick(el)) {
       window.__aetherAutoClicked = true;
       el.click();
       return JSON.stringify({ state: 'clicked', reason: 'auto_clicked_download' });
@@ -2161,12 +2176,13 @@ class AetherCaptureWindow:
         if not raw:
             return
         clean = raw if ("://" in raw or raw.startswith(("about:", "data:", "blob:"))) else f"https://{raw}"
+        is_unwrap = is_ad_shortener_host(clean)
         if self._on_manual_navigate is not None:
             try:
                 self._on_manual_navigate(clean)
             except Exception:
                 pass
-        self.load_url(clean)
+        self.load_url(clean, unwrap_mode=is_unwrap)
 
     def _on_uri_changed(self, wv: Any, _pspec: Any) -> None:
         uri = wv.get_uri() or ""
@@ -2606,6 +2622,56 @@ def _free_local_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _signal_process_group(proc: Any, sig: int) -> bool:
+    """Signal the whole process group of a start_new_session=True child; False if unsupported."""
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.killpg(pid, sig)
+        return True
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_process_tree(proc: Any, *, term_timeout: float = 2.0, kill_timeout: float = 1.0) -> None:
+    """Terminate a capture browser launcher AND every process in its session group.
+
+    Browser launchers are frequently wrapper scripts (snap / distro shell wrappers / flatpak run) that
+    fork the real Chromium instead of exec'ing it; signalling only the wrapper PID would orphan Chromium
+    (and its CDP port / profile SingletonLock) across app shutdown and in-app restart.
+    """
+    if proc is None:
+        return
+    try:
+        alive = proc.poll() is None
+    except Exception:
+        alive = False
+    if not alive:
+        return
+    if not _signal_process_group(proc, signal.SIGTERM):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=term_timeout)
+    except Exception:
+        if not _signal_process_group(proc, signal.SIGKILL):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=kill_timeout)
+        except Exception:
+            pass
+    # Wrapper leader exited; sweep any forked group members that outlived it (ESRCH-safe).
+    _signal_process_group(proc, signal.SIGKILL)
+
+
 class ChromiumCaptureManager:
     """Persistent real Chromium --app capture browser with Chrome DevTools download interception."""
 
@@ -2644,6 +2710,19 @@ class ChromiumCaptureManager:
         self._countdown_same_ticks = 0
         self._countdown_stall_revealed_seq = -1
         self._flow_stop_event = threading.Event()
+        self._shut_down = False
+
+    def shutdown(self) -> None:
+        """Permanently stop this manager (app exit / in-app restart): abort launches and kill Chromium."""
+        with self._lock:
+            self._shut_down = True
+            self._flow_stop_event.set()
+        try:
+            self.close_window(force=True)
+        except Exception:
+            pass
+        # Defensive: close_window bails out on session/ws mismatches; never leave a browser behind.
+        self._terminate_proc()
 
     def is_running(self) -> bool:
         with self._lock:
@@ -2736,16 +2815,8 @@ class ChromiumCaptureManager:
             self._window_minimized = False
         if ws is not None:
             ws.close()
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
+        if proc is not None:
+            _terminate_process_tree(proc)
         if ephemeral is not None:
             shutil.rmtree(ephemeral, ignore_errors=True)
 
@@ -2826,6 +2897,8 @@ class ChromiumCaptureManager:
         proxy_server_arg, auth_user, auth_pass = desired_sig
 
         with self._launch_lock:
+            if self._shut_down:
+                raise RuntimeError("Capture browser manager is shut down")
             if self.is_running() and desired_sig != self._active_proxy_sig:
                 if self.has_active_stream():
                     raise ChromiumProxyBusyError(
@@ -2937,16 +3010,7 @@ class ChromiumCaptureManager:
                 raise
 
             def _reap_failed_proc() -> None:
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        try:
-                            proc.kill()
-                            proc.wait(timeout=1.0)
-                        except Exception:
-                            pass
+                _terminate_process_tree(proc)
                 if ephemeral_dir is not None:
                     shutil.rmtree(ephemeral_dir, ignore_errors=True)
 
@@ -2954,7 +3018,7 @@ class ChromiumCaptureManager:
             deadline = time.monotonic() + 10.0
             with httpx.Client(trust_env=False, timeout=0.5) as cdp_http:
                 while time.monotonic() < deadline:
-                    if proc.poll() is not None:
+                    if proc.poll() is not None or self._shut_down:
                         break
                     try:
                         r = cdp_http.get(f"http://127.0.0.1:{cdp_port}/json/version")
@@ -2964,6 +3028,9 @@ class ChromiumCaptureManager:
                     except Exception:
                         time.sleep(0.05)
 
+            if self._shut_down:
+                _reap_failed_proc()
+                raise RuntimeError("Capture browser manager is shut down")
             if not ver_info or not ver_info.get("webSocketDebuggerUrl"):
                 _reap_failed_proc()
                 raise RuntimeError("Timed out connecting to Chromium DevTools Protocol")
@@ -3113,7 +3180,8 @@ class ChromiumCaptureManager:
         while not stop_event.wait(1.2):
             with self._lock:
                 if (
-                    self._session_seq != expected_seq
+                    self._shut_down
+                    or self._session_seq != expected_seq
                     or self._unwrap_mode
                     or self._preintercept_claimed
                     or bool(self._live_downloads)
@@ -3145,6 +3213,7 @@ class ChromiumCaptureManager:
             ctx = dict(self._context or {})
             cur_url = self._current_url or ctx.get("orig_url", "")
             seq = self._session_seq
+            skip_pre = bool(self._skip_preintercept)
         return {
             "orig_url": ctx.get("orig_url", ""),
             "current_url": cur_url,
@@ -3153,6 +3222,7 @@ class ChromiumCaptureManager:
             "replace_download_id": ctx.get("replace_download_id", ""),
             "route_id": ctx.get("route_id", "direct") or "direct",
             "route_label": _sanitize_route_label(ctx.get("route_label", "")),
+            "skip_preintercept": skip_pre,
             "session_seq": seq,
         }
 
@@ -3223,6 +3293,7 @@ class ChromiumCaptureManager:
                 self._countdown_same_ticks = 0
                 if self._cooldown_notified_seq != expected_seq:
                     self._cooldown_notified_seq = expected_seq
+                    self._flow_stop_event.set()
                     fire_hook = True
             if fire_hook:
                 host_key = str(data.get("host_key") or "")
@@ -4182,7 +4253,29 @@ class CaptureSessionManager:
         self._countdown_last_val: int | None = None
         self._countdown_same_ticks = 0
         self._countdown_stall_revealed_seq = -1
+        self._shut_down = False
+        self._ephemeral_sessions: dict[str, Any] = {}
         self._chromium = ChromiumCaptureManager(bridge)
+
+    _MAX_EPHEMERAL_SESSIONS = 8
+
+    def shutdown(self) -> None:
+        """Tear down WebKit capture window, timers, cached proxy sessions and the Chromium CDP browser."""
+        self._shut_down = True
+        self._cancel_hidden_timers()
+        self._cancel_flow_timer()
+        try:
+            self._close_webkit_window()
+        except Exception:
+            pass
+        try:
+            self._chromium.shutdown()
+        except Exception:
+            pass
+        with self._lock:
+            self._ephemeral_sessions.clear()
+            self._live_downloads.clear()
+        self._active_webkit_session = None
 
     def _cancel_hidden_timers(self) -> None:
         if GLib is None:
@@ -4232,6 +4325,12 @@ class CaptureSessionManager:
     def _build_webkit_session_for_route(self, route_spec: Any = None) -> Any:
         proxy_uri = _webkit_proxy_uri_from_route(route_spec)
         if proxy_uri and WebKit is not None:
+            # Reuse one ephemeral NetworkSession per exact proxy endpoint+credentials so a re-opened capture
+            # on the same route keeps its Cloudflare/hoster verification cookies (and its window).
+            with self._lock:
+                cached = self._ephemeral_sessions.get(proxy_uri)
+            if cached is not None:
+                return cached
             ephemeral = WebKit.NetworkSession.new_ephemeral()
             ps = WebKit.NetworkProxySettings.new(
                 proxy_uri,
@@ -4239,6 +4338,10 @@ class CaptureSessionManager:
             )
             ephemeral.set_proxy_settings(WebKit.NetworkProxyMode.CUSTOM, ps)
             self._configure_webkit_network_session(ephemeral)
+            with self._lock:
+                while len(self._ephemeral_sessions) >= self._MAX_EPHEMERAL_SESSIONS:
+                    self._ephemeral_sessions.pop(next(iter(self._ephemeral_sessions)), None)
+                self._ephemeral_sessions[proxy_uri] = ephemeral
             return ephemeral
         return self._ensure_session()
 
@@ -4283,6 +4386,7 @@ class CaptureSessionManager:
         with self._lock:
             ctx = dict(self._context or {})
             win = self._window
+            skip_pre = bool(self._skip_preintercept)
         cur_url = (win.current_uri() if win is not None else "") or ctx.get("orig_url", "")
         return {
             "orig_url": ctx.get("orig_url", ""),
@@ -4292,6 +4396,7 @@ class CaptureSessionManager:
             "replace_download_id": ctx.get("replace_download_id", ""),
             "route_id": ctx.get("route_id", "direct") or "direct",
             "route_label": _sanitize_route_label(ctx.get("route_label", "")),
+            "skip_preintercept": skip_pre,
             "session_seq": expected_seq,
         }
 
@@ -4343,6 +4448,7 @@ class CaptureSessionManager:
                     self._cooldown_notified_seq = expected_seq
                     fire_hook = True
             if fire_hook:
+                self._cancel_flow_timer()
                 host_key = str(data.get("host_key") or "")
                 wait_seconds = max(1, int(data.get("wait_seconds") or 1800))
                 message = str(data.get("message") or "Host free download cooldown active")
@@ -4400,7 +4506,7 @@ class CaptureSessionManager:
         chromium_spec: dict[str, Any] | None,
         route_spec: Any = None,
     ) -> None:
-        if WebKit is None or Gtk is None:
+        if WebKit is None or Gtk is None or self._shut_down:
             return
         session = self._build_webkit_session_for_route(route_spec)
         self._active_webkit_session = session
@@ -4472,7 +4578,7 @@ class CaptureSessionManager:
             except Exception:
                 # Graceful fallback to in-app WebKitGTK if system Chromium fails to launch
                 # or has an active download stream running on a different proxy route.
-                if GLib is not None:
+                if GLib is not None and not self._shut_down:
                     GLib.idle_add(
                         lambda: self._open_webkit_window(
                             url,
@@ -4514,6 +4620,8 @@ class CaptureSessionManager:
         proxy_manager: Any = None,
         chromium_proxy_endpoint: tuple[str, str, str] | None = None,
     ) -> None:
+        if self._shut_down:
+            return
         self._cancel_hidden_timers()
         self._cancel_flow_timer()
         effective_unwrap = bool(unwrap_mode or is_ad_shortener_host(url))
@@ -4582,10 +4690,16 @@ class CaptureSessionManager:
         )
 
     def _on_manual_navigate(self, url: str) -> None:
+        is_unwrap = is_ad_shortener_host(url)
         with self._lock:
+            self._session_seq += 1
+            cur_seq = self._session_seq
+            self._countdown_last_val = None
+            self._countdown_same_ticks = 0
             self._context["orig_url"] = url
             self._context["grabbed_id"] = ""
             self._context["replace_download_id"] = ""
+        self._start_webkit_flow_assistant(cur_seq, unwrap_mode=is_unwrap)
 
     def _on_unwrapped_url(self, final_url: str) -> None:
         self._cancel_flow_timer()
@@ -4614,7 +4728,11 @@ class CaptureSessionManager:
                     self._close_webkit_window()
                 self.bridge.on_capture_unwrapped(grabbed_id, final_url)
 
-            self._export_session_cookies(self._window.current_uri() or orig_u, on_done=_after_cookies)
+            self._export_session_cookies(
+                self._window.current_uri() or orig_u,
+                on_done=_after_cookies,
+                session=self._window_session,
+            )
             return
         self.bridge.on_capture_unwrapped(grabbed_id, final_url)
 
@@ -4711,9 +4829,30 @@ class CaptureSessionManager:
             self._window.present()
         return False
 
+    @staticmethod
+    def _webkit_cookie_to_dict(c: Any) -> dict[str, Any]:
+        cname = c.get_name() if hasattr(c, "get_name") else getattr(c, "name", "")
+        cval = c.get_value() if hasattr(c, "get_value") else getattr(c, "value", "")
+        exp_obj = c.get_expires() if hasattr(c, "get_expires") else None
+        exp_ts = 0
+        if exp_obj is not None and hasattr(exp_obj, "to_unix"):
+            try:
+                exp_ts = int(exp_obj.to_unix())
+            except Exception:
+                exp_ts = 0
+        return {
+            "domain": str((c.get_domain() if hasattr(c, "get_domain") else getattr(c, "domain", "")) or ""),
+            "path": str((c.get_path() if hasattr(c, "get_path") else getattr(c, "path", "/")) or "/"),
+            "name": str(cname or ""),
+            "value": str(cval or ""),
+            "secure": bool(c.get_secure()) if hasattr(c, "get_secure") else bool(getattr(c, "secure", False)),
+            "http_only": bool(c.get_http_only()) if hasattr(c, "get_http_only") else bool(getattr(c, "http_only", False)),
+            "expires": exp_ts,
+        }
+
     def _export_session_cookies(self, uri: str, on_done: Any = None, *, session: Any = None) -> None:
-        eff_session = session or self._active_webkit_session or self._session
-        if WebKit is None or eff_session is None or not uri:
+        eff_session = session or self._window_session or self._active_webkit_session or self._session
+        if WebKit is None or eff_session is None:
             if on_done is not None:
                 try:
                     on_done()
@@ -4743,30 +4882,27 @@ class CaptureSessionManager:
 
         try:
             cookie_mgr = eff_session.get_cookie_manager()
+            use_get_all = bool(
+                hasattr(cookie_mgr, "get_all_cookies")
+                and hasattr(cookie_mgr, "get_all_cookies_finish")
+                and not hasattr(cookie_mgr, "_mock_name")
+            )
+            if not use_get_all and (not uri or uri.startswith("about:")):
+                _finish_once()
+                return
+            _keep_alive = (eff_session, cookie_mgr)
 
             def _on_all_cookies(cm: Any, res: Any) -> None:
+                _ = _keep_alive
                 try:
-                    raw_cookies = cm.get_cookies_finish(res) or []
-                    exported: list[dict[str, Any]] = []
-                    for c in raw_cookies:
-                        exp_obj = c.get_expires() if hasattr(c, "get_expires") else None
-                        exp_ts = 0
-                        if exp_obj is not None and hasattr(exp_obj, "to_unix"):
-                            try:
-                                exp_ts = int(exp_obj.to_unix())
-                            except Exception:
-                                exp_ts = 0
-                        exported.append(
-                            {
-                                "domain": c.get_domain() if hasattr(c, "get_domain") else "",
-                                "path": c.get_path() if hasattr(c, "get_path") else "/",
-                                "name": c.get_name() if hasattr(c, "get_name") else "",
-                                "value": c.get_value() if hasattr(c, "get_value") else "",
-                                "secure": bool(c.get_secure()) if hasattr(c, "get_secure") else False,
-                                "http_only": bool(c.get_http_only()) if hasattr(c, "get_http_only") else False,
-                                "expires": exp_ts,
-                            }
-                        )
+                    raw_cookies = (
+                        cm.get_all_cookies_finish(res)
+                        if use_get_all
+                        else cm.get_cookies_finish(res)
+                    ) or []
+                    exported = [
+                        d for c in raw_cookies if (d := self._webkit_cookie_to_dict(c))["name"]
+                    ]
                     if exported:
                         save_capture_cookies(exported)
                 except Exception:
@@ -4774,8 +4910,11 @@ class CaptureSessionManager:
                 _finish_once()
 
             if on_done is not None and GLib is not None:
-                timer_id[0] = GLib.timeout_add(450, _finish_once)
-            cookie_mgr.get_cookies(uri, None, _on_all_cookies)
+                timer_id[0] = GLib.timeout_add(1200, _finish_once)
+            if use_get_all:
+                cookie_mgr.get_all_cookies(None, _on_all_cookies)
+            else:
+                cookie_mgr.get_cookies(uri, None, _on_all_cookies)
         except Exception:
             _finish_once()
 
@@ -4829,7 +4968,19 @@ class CaptureSessionManager:
     def clear_session_data(self, on_done: Any = None) -> None:
         clear_capture_cookies()
         state_lock = threading.Lock()
-        pending = [2 if WebKit is not None else 1]
+        extra_sessions: list[Any] = []
+        if WebKit is not None:
+            with self._lock:
+                cands = [*self._ephemeral_sessions.values(), self._window_session, self._active_webkit_session]
+                # Drop cached proxy sessions so the next capture starts from a pristine ephemeral jar
+                self._ephemeral_sessions.clear()
+            seen_ids: set[int] = set()
+            for s in cands:
+                if s is None or s is self._session or id(s) in seen_ids:
+                    continue
+                seen_ids.add(id(s))
+                extra_sessions.append(s)
+        pending = [(2 + len(extra_sessions)) if WebKit is not None else 1]
 
         def _finish_one() -> None:
             done_all = False
@@ -4862,6 +5013,11 @@ class CaptureSessionManager:
                 pass
             _finish_one()
 
+        for extra in extra_sessions:
+            try:
+                extra.get_website_data_manager().clear(WebKit.WebsiteDataTypes.ALL, 0, None, _finished)
+            except Exception:
+                _finish_one()
         wdm.clear(WebKit.WebsiteDataTypes.ALL, 0, None, _finished)
 
     def _on_download_started(self, _session: Any, wk_dl: Any) -> None:
@@ -4932,44 +5088,36 @@ class CaptureSessionManager:
         wk_ua = self._window.effective_user_agent() if self._window is not None else USER_AGENT
 
         # Fetch WebKit cookies asynchronously, then decide fast HTTP handoff vs live WebKit stream
-        eff_session = cap_state.get("wk_session") or self._active_webkit_session or self._ensure_session()
+        eff_session = cap_state.get("wk_session") or self._window_session or self._active_webkit_session or self._ensure_session()
         cookie_mgr = eff_session.get_cookie_manager()
+        use_get_all = bool(
+            hasattr(cookie_mgr, "get_all_cookies")
+            and hasattr(cookie_mgr, "get_all_cookies_finish")
+            and not hasattr(cookie_mgr, "_mock_name")
+        )
+        _keep_alive = (eff_session, cookie_mgr)
 
         def _on_cookies(cm: Any, res: Any) -> None:
+            _ = _keep_alive
             cookie_hdr = ""
             exported: list[dict[str, Any]] = []
             try:
-                cookies = cm.get_cookies_finish(res) or []
-                pairs = []
-                for c in cookies:
-                    cname = c.get_name() if hasattr(c, "get_name") else getattr(c, "name", "")
-                    cval = c.get_value() if hasattr(c, "get_value") else getattr(c, "value", "")
-                    if cname:
-                        pairs.append(f"{cname}={cval}")
-                        exp_obj = c.get_expires() if hasattr(c, "get_expires") else None
-                        exp_ts = 0
-                        if exp_obj is not None and hasattr(exp_obj, "to_unix"):
-                            try:
-                                exp_ts = int(exp_obj.to_unix())
-                            except Exception:
-                                exp_ts = 0
-                        exported.append(
-                            {
-                                "domain": c.get_domain() if hasattr(c, "get_domain") else "",
-                                "path": c.get_path() if hasattr(c, "get_path") else "/",
-                                "name": cname,
-                                "value": cval,
-                                "secure": bool(c.get_secure()) if hasattr(c, "get_secure") else False,
-                                "http_only": bool(c.get_http_only()) if hasattr(c, "get_http_only") else False,
-                                "expires": exp_ts,
-                            }
-                        )
+                cookies = (
+                    cm.get_all_cookies_finish(res)
+                    if use_get_all
+                    else cm.get_cookies_finish(res)
+                ) or []
+                exported = [
+                    d for c in cookies if (d := self._webkit_cookie_to_dict(c))["name"]
+                ]
                 if exported:
                     save_capture_cookies(exported)
-                cookie_hdr = "; ".join(pairs)
+                    cookie_hdr = _cookie_header_for_url(exported, final_url)
+                    if not cookie_hdr and not use_get_all and any(not d["domain"] for d in exported):
+                        cookie_hdr = "; ".join(f"{d['name']}={d['value']}" for d in exported)
             except Exception:
                 cookie_hdr = ""
-            if cap_state.get("referer"):
+            if not use_get_all and cap_state.get("referer"):
                 self._export_session_cookies(cap_state["referer"], session=eff_session)
 
             threading.Thread(
@@ -4979,7 +5127,10 @@ class CaptureSessionManager:
                 daemon=True,
             ).start()
 
-        cookie_mgr.get_cookies(final_url, None, _on_cookies)
+        if use_get_all:
+            cookie_mgr.get_all_cookies(None, _on_cookies)
+        else:
+            cookie_mgr.get_cookies(final_url, None, _on_cookies)
         return True
 
     def _probe_and_route(

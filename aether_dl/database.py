@@ -35,6 +35,7 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
+        self._deleted_download_ids: dict[str, None] = {}
         self._last_quota_prune: float = 0.0
         self._last_cooldown_prune: float = 0.0
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -431,21 +432,44 @@ class Database:
             "" if eff_rid == "direct" else _sanitize_route_label(str(item.route_label or "")),
         )
 
-    def upsert_download(self, item: DownloadItem) -> None:
+    def _mark_download_deleted_locked(self, download_id: str) -> None:
+        if not download_id:
+            return
+        self._deleted_download_ids.pop(download_id, None)
+        self._deleted_download_ids[download_id] = None
+        while len(self._deleted_download_ids) > 4096:
+            self._deleted_download_ids.pop(next(iter(self._deleted_download_ids)), None)
+
+    def upsert_download(self, item: DownloadItem, *, allow_resurrect: bool = False) -> None:
         params = self._download_row_params(item)
         with self._lock:
             if self._closed:
                 return
+            if allow_resurrect:
+                self._deleted_download_ids.pop(item.id, None)
+            elif item.id in self._deleted_download_ids:
+                return
             with self._conn:
                 self._conn.execute(self._UPSERT_DOWNLOAD_SQL, params)
 
-    def upsert_downloads_batch(self, items: list[DownloadItem]) -> None:
+    def upsert_downloads_batch(self, items: list[DownloadItem], *, allow_resurrect: bool = False) -> None:
         """Persist multiple DownloadItems inside a single atomic SQLite transaction."""
         if not items:
             return
-        rows = [self._download_row_params(it) for it in items]
         with self._lock:
             if self._closed:
+                return
+            if allow_resurrect:
+                for it in items:
+                    self._deleted_download_ids.pop(it.id, None)
+                rows = [self._download_row_params(it) for it in items]
+            else:
+                rows = [
+                    self._download_row_params(it)
+                    for it in items
+                    if it.id not in self._deleted_download_ids
+                ]
+            if not rows:
                 return
             with self._conn:
                 self._conn.executemany(self._UPSERT_DOWNLOAD_SQL, rows)
@@ -556,6 +580,7 @@ class Database:
         with self._lock:
             if self._closed:
                 return
+            self._mark_download_deleted_locked(download_id)
             with self._conn:
                 self._conn.execute("DELETE FROM downloads WHERE id = ?;", (download_id,))
 
@@ -568,6 +593,8 @@ class Database:
                     "SELECT id FROM downloads WHERE status = 'completed';"
                 ).fetchall()
                 ids = [str(r["id"]) for r in rows]
+                for did in ids:
+                    self._mark_download_deleted_locked(did)
                 if ids:
                     self._conn.execute("DELETE FROM downloads WHERE status = 'completed';")
             return ids
@@ -729,10 +756,41 @@ class Database:
                     )
                 else:
                     rk = str(route_id or "direct").strip() or "direct"
-                    self._conn.execute(
-                        "DELETE FROM host_cooldowns WHERE host_key = ? AND route_id = ?;",
-                        (str(host_key), rk),
-                    )
+                    if rk != "direct" and "#" not in rk:
+                        esc = rk.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                        self._conn.execute(
+                            "DELETE FROM host_cooldowns WHERE host_key = ? AND (route_id = ? OR route_id LIKE ? ESCAPE '\\');",
+                            (str(host_key), rk, f"{esc}#%"),
+                        )
+                    else:
+                        self._conn.execute(
+                            "DELETE FROM host_cooldowns WHERE host_key = ? AND route_id = ?;",
+                            (str(host_key), rk),
+                        )
+
+    def clear_route_cooldowns(self, route_id: str | None = None) -> None:
+        """Delete active cooldowns across all hosts for a removed/re-pointed proxy route (or all non-direct routes)."""
+        with self._lock:
+            if self._closed:
+                return
+            with self._conn:
+                if route_id is None:
+                    self._conn.execute("DELETE FROM host_cooldowns WHERE route_id != 'direct';")
+                else:
+                    rk = str(route_id or "").strip()
+                    if not rk or rk == "direct":
+                        return
+                    if "#" not in rk:
+                        esc = rk.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                        self._conn.execute(
+                            "DELETE FROM host_cooldowns WHERE route_id = ? OR route_id LIKE ? ESCAPE '\\';",
+                            (rk, f"{esc}#%"),
+                        )
+                    else:
+                        self._conn.execute(
+                            "DELETE FROM host_cooldowns WHERE route_id = ?;",
+                            (rk,),
+                        )
 
     def reset_host_quota_bytes(self, host: str) -> None:
         with self._lock:

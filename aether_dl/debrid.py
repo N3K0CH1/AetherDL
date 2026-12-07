@@ -377,7 +377,8 @@ def unrestrict_link(provider: str, api_key: str, url: str, *, proxy_url: str | N
         if resp.status_code == 429:
             hdrs = getattr(resp, "headers", None) or {}
             ra = (hdrs.get("retry-after") or "").strip()
-            wait_s = min(4.0, max(0.8, float(ra))) if ra.isdigit() else 1.5
+            ra_val = _safe_float(ra, 0.0)
+            wait_s = min(4.0, max(0.8, ra_val)) if ra_val > 0 else 1.5
             time.sleep(wait_s)
             resp = call()
         return resp

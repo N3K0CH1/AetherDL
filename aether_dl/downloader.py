@@ -1283,6 +1283,7 @@ class DownloadManager:
         self._active_part_paths: dict[str, Path] = {}
         self._cancelled_parts: dict[str, Path] = {}
         self._ytdlp_stems: dict[str, tuple[Path, str]] = {}
+        self._cancelled_ytdlp_stems: dict[str, tuple[Path, str]] = {}
         self._last_progress_ts: dict[str, float] = {}
         self._webkit_cancels: dict[str, Callable[[], None]] = {}
         self._webkit_last_persist: dict[str, float] = {}
@@ -1293,6 +1294,10 @@ class DownloadManager:
         self.proxies = ProxyManager(db, self.quotas)
         self._reconnect_lock = threading.Lock()
         self._reconnect_pending = False
+        self._reconnect_waiters: set[str] = set()
+        self._reconnect_success_gen: int = 0
+        self._last_reconnect_ok: dict[str, Any] = {}
+        self._reconnect_proc: subprocess.Popen[bytes] | None = None
         self._last_auto_reconnect_mono: float = 0.0
         self._ip_probe_url: str = "https://api.ipify.org?format=json"
         self._reconnect_poll_attempts: int = 6
@@ -1781,8 +1786,25 @@ class DownloadManager:
 
     def update_settings(self, settings: AppSettings) -> None:
         with self._lock:
+            prev = self.settings
+            prev_proxy_sig = (
+                str(getattr(prev, "proxy_mode", "off") or "off"),
+                bool(getattr(prev, "proxy_bypass_debrid", True)),
+                bool(getattr(prev, "proxy_capture_affinity", True)),
+                str(getattr(prev, "proxy_hosts_filter", "") or ""),
+                bool(getattr(prev, "quota_auto_resume", True)),
+            )
             self.settings = settings
             self._limiter.set_limit_kbps(settings.speed_limit_kbps)
+            new_proxy_sig = (
+                str(getattr(settings, "proxy_mode", "off") or "off"),
+                bool(getattr(settings, "proxy_bypass_debrid", True)),
+                bool(getattr(settings, "proxy_capture_affinity", True)),
+                str(getattr(settings, "proxy_hosts_filter", "") or ""),
+                bool(getattr(settings, "quota_auto_resume", True)),
+            )
+        if prev_proxy_sig != new_proxy_sig:
+            self._refresh_quota_paused_items()
         self._sync_torrent_backend()
         with self._backend_lock:
             rpc = self.torrent_rpc
@@ -1803,6 +1825,191 @@ class DownloadManager:
                 max_peers=settings.torrent_max_peers,
                 sequential=settings.torrent_sequential,
             )
+
+    def _reconcile_proxy_routes_locked(
+        self,
+        *,
+        now_wall: float | None = None,
+        reconcile_routes: bool = True,
+    ) -> list[DownloadItem]:
+        """Reconcile non-running item route badges and refresh/wake quota-paused items (caller holds `_lock`)."""
+        ts = time.time() if now_wall is None else now_wall
+        mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
+        hosts_filter = str(getattr(self.settings, "proxy_hosts_filter", "") or "")
+        bypass_debrid = bool(getattr(self.settings, "proxy_bypass_debrid", True))
+        auto_resume = bool(getattr(self.settings, "quota_auto_resume", True))
+
+        live_labels: dict[str, str] = {}
+        if reconcile_routes and mode in ("auto_rotate", "always_proxy"):
+            try:
+                for p in self.proxies.list_proxies(for_ui=True):
+                    if isinstance(p, dict) and p.get("id") and bool(p.get("healthy", p.get("enabled", True))):
+                        clean_l = re.sub(r"[\x00-\x1f\x7f]+", " ", str(p.get("label") or "")).strip()[:80]
+                        live_labels[str(p["id"])] = clean_l
+            except Exception:
+                live_labels = {}
+
+        changed: list[DownloadItem] = []
+        for it in self._items.values():
+            if it.status not in ("queued", "paused", "failed"):
+                continue
+            item_changed = False
+            is_deb = self._is_debrid_item(it)
+            raw_hk = (
+                it.host_key
+                or host_key_from_url(it.url)
+                or host_key_from_url(it.resolved_url or "")
+            ).strip().lower()
+            eff_hk = "" if (is_deb and bypass_debrid) else raw_hk
+
+            if reconcile_routes:
+                low_u = (it.url or "").lower()
+                if low_u.startswith("data:"):
+                    eff_eng = "data"
+                elif low_u.startswith(("ftp://", "ftps://")):
+                    eff_eng = "ftp"
+                elif low_u.startswith("magnet:"):
+                    eff_eng = "torrent"
+                else:
+                    eff_eng = it.engine
+
+                cur_rid = str(it.route_id or "direct").strip() or "direct"
+                cur_lbl = str(it.route_label or "")
+                if (
+                    eff_eng in ("data", "ftp", "torrent")
+                    or (it.url and is_loopback_url(it.url))
+                    or (is_deb and bypass_debrid)
+                    or mode not in ("auto_rotate", "always_proxy")
+                    or not ProxyManager._matches_hosts_filter(hosts_filter, eff_hk, it.url)
+                ):
+                    target_rid, target_lbl = "direct", ""
+                elif cur_rid != "direct":
+                    pid = base_proxy_id(cur_rid)
+                    keep = pid in live_labels
+                    if (
+                        keep
+                        and mode == "auto_rotate"
+                        and it.quality_label != "Captured"
+                        and not is_ip_scoped_quota_host(eff_hk, it.url)
+                    ):
+                        keep = False
+                    if keep:
+                        target_rid = cur_rid
+                        target_lbl = live_labels[pid] or cur_lbl
+                    else:
+                        try:
+                            rt = self.proxies.select_route(
+                                self.settings,
+                                host_key=eff_hk,
+                                url=it.url,
+                                is_debrid=is_deb,
+                            )
+                        except NoHealthyProxyError:
+                            rt = RouteSpec.direct()
+                        target_rid = rt.route_id
+                        target_lbl = (
+                            ""
+                            if rt.is_direct
+                            else re.sub(r"[\x00-\x1f\x7f]+", " ", str(rt.label or "")).strip()[:80]
+                        )
+                elif mode == "always_proxy" or (
+                    mode == "auto_rotate"
+                    and eff_hk
+                    and is_ip_scoped_quota_host(eff_hk, it.url)
+                    and self.quotas.get_active_cooldown(eff_hk, "direct") > ts
+                ):
+                    try:
+                        rt = self.proxies.select_route(
+                            self.settings,
+                            host_key=eff_hk,
+                            url=it.url,
+                            is_debrid=is_deb,
+                        )
+                    except NoHealthyProxyError:
+                        rt = RouteSpec.direct()
+                    target_rid = rt.route_id
+                    target_lbl = (
+                        ""
+                        if rt.is_direct
+                        else re.sub(r"[\x00-\x1f\x7f]+", " ", str(rt.label or "")).strip()[:80]
+                    )
+                else:
+                    target_rid, target_lbl = "direct", ""
+
+                if it.route_id != target_rid or it.route_label != target_lbl:
+                    it.route_id = target_rid
+                    it.route_label = target_lbl
+                    item_changed = True
+
+            if it.status == "paused" and it.quota_reset_at > 0.0 and it.engine != "webkit":
+                if raw_hk:
+                    cands = self.proxies.candidate_route_ids(
+                        self.settings,
+                        raw_hk,
+                        url=it.url,
+                        is_debrid=is_deb,
+                    )
+                    if not cands:
+                        # Under always_proxy with 0 healthy proxies, keep active quota timer paused rather than
+                        # falsely seeing 0.0 cooldown and waking into an immediate NoHealthyProxyError failure.
+                        if 0.0 < it.quota_reset_at <= ts and auto_resume and not self._reconnect_pending:
+                            it.status = "queued"
+                            it.quota_reset_at = 0.0
+                            it.error = ""
+                            it.speed_bps = 0.0
+                            it.upload_bps = 0.0
+                            it.eta_seconds = 0
+                            item_changed = True
+                    else:
+                        cur_cd = self.quotas.get_earliest_cooldown(raw_hk, cands)
+                        if cur_cd <= ts:
+                            if "direct" in cands and self.quotas.get_active_cooldown(raw_hk, "direct") <= ts:
+                                self.quotas.clear_cooldown(raw_hk, route_id="direct")
+                            if auto_resume and not self._reconnect_pending:
+                                it.status = "queued"
+                                it.quota_reset_at = 0.0
+                                it.error = ""
+                                it.speed_bps = 0.0
+                                it.upload_bps = 0.0
+                                it.eta_seconds = 0
+                                item_changed = True
+                            elif it.quota_reset_at > ts:
+                                it.quota_reset_at = ts
+                                item_changed = True
+                        elif abs(cur_cd - float(it.quota_reset_at)) > 0.5:
+                            it.quota_reset_at = cur_cd
+                            item_changed = True
+                elif 0.0 < it.quota_reset_at <= ts and auto_resume and not self._reconnect_pending:
+                    it.status = "queued"
+                    it.quota_reset_at = 0.0
+                    it.error = ""
+                    it.speed_bps = 0.0
+                    it.upload_bps = 0.0
+                    it.eta_seconds = 0
+                    item_changed = True
+
+            if item_changed:
+                changed.append(it)
+
+        if changed:
+            self.db.upsert_downloads_batch(changed)
+        return changed
+
+    def reconcile_proxy_routes(self, *, emit: bool = True) -> int:
+        """Reconcile non-active item proxy badges (`Via:`) and refresh/wake eligible quota-paused downloads."""
+        with self._lock:
+            changed = self._reconcile_proxy_routes_locked(reconcile_routes=True)
+        if changed and emit:
+            self._emit_update(force=True)
+        return len(changed)
+
+    def _refresh_quota_paused_items(self) -> int:
+        """Internal settings-change reconciliation hook (keeps `reconcile_proxy_routes()` single-dispatch from bridge)."""
+        with self._lock:
+            changed = self._reconcile_proxy_routes_locked(reconcile_routes=True)
+        if changed:
+            self._emit_update(force=True)
+        return len(changed)
 
     def _record_zero_if_idle(self) -> None:
         """Append an immediate 0.0 throughput sample when all active transfers stop."""
@@ -1939,7 +2146,7 @@ class DownloadManager:
                 to_persist.append(item)
                 added.append(item)
             if to_persist:
-                self.db.upsert_downloads_batch(to_persist)
+                self.db.upsert_downloads_batch(to_persist, allow_resurrect=True)
         self._emit_update(force=True)
         return added
 
@@ -2113,7 +2320,7 @@ class DownloadManager:
                         updated_paused.append(it)
             to_persist = resumed + updated_paused
             if to_persist:
-                self.db.upsert_downloads_batch(to_persist)
+                self.db.upsert_downloads_batch(to_persist, allow_resurrect=True)
         self._emit_update(force=True)
         return len(resumed)
 
@@ -2196,6 +2403,8 @@ class DownloadManager:
             self._item_passwords.pop(download_id, None)
             wk_cancel = self._webkit_cancels.pop(download_id, None)
             ytdlp_stem_info = self._ytdlp_stems.pop(download_id, None)
+            if ytdlp_stem_info is not None and has_live_worker:
+                self._cancelled_ytdlp_stems[download_id] = ytdlp_stem_info
             self._last_progress_ts.pop(download_id, None)
             torrent_gid = item.torrent_gid
             torrent_file_ref = (
@@ -2274,11 +2483,22 @@ class DownloadManager:
         self._emit_update(force=True)
 
     def start_all(self) -> None:
+        now_wall = time.time()
         with self._lock:
             claimed_hashes: set[str] = set()
             changed: list[DownloadItem] = []
+            auto_resume = bool(getattr(self.settings, "quota_auto_resume", True))
             for item in self._items.values():
                 if (item.status in ("failed", "paused")) and item.engine != "webkit":
+                    if item.status == "paused" and item.quota_reset_at > 0.0 and item.host_key and auto_resume:
+                        # Keep quota-paused items paused (with a fresh countdown) while EVERY candidate route is still
+                        # cooling down; the scheduler auto-resumes them exactly when the earliest route frees up.
+                        cd = self._earliest_item_cooldown(item)
+                        if cd > now_wall:
+                            if abs(cd - float(item.quota_reset_at)) > 0.5:
+                                item.quota_reset_at = cd
+                                changed.append(item)
+                            continue
                     is_dup, ih = self._has_active_torrent_infohash(item, extra_active=claimed_hashes)
                     if is_dup:
                         continue
@@ -2287,6 +2507,9 @@ class DownloadManager:
                     item.status = "queued"
                     item.error = ""
                     item.quota_reset_at = 0.0
+                    item.speed_bps = 0.0
+                    item.upload_bps = 0.0
+                    item.eta_seconds = 0
                     changed.append(item)
             if changed:
                 self.db.upsert_downloads_batch(changed)
@@ -2382,7 +2605,7 @@ class DownloadManager:
             self._webkit_cancels[item.id] = cancel_cb
             self._webkit_last_persist[item.id] = time.monotonic()
             self._last_progress_ts[item.id] = time.monotonic()
-            self.db.upsert_download(item)
+            self.db.upsert_download(item, allow_resurrect=True)
         self._emit_update(force=True)
         return item
 
@@ -2670,6 +2893,9 @@ class DownloadManager:
                 pass
         with self._backend_lock:
             self.torrent_rpc.shutdown()
+        rec_proc = self._reconnect_proc
+        if rec_proc is not None:
+            self._kill_process_tree(rec_proc)
         self.proxies.shutdown()
 
     def _redact_err(self, text: Any, extra_pw: str = "") -> str:
@@ -2689,15 +2915,23 @@ class DownloadManager:
         return any(hint in low_res for hint in DEBRID_CDN_HINTS)
 
     def _earliest_item_cooldown(self, item: DownloadItem) -> float:
-        if not item.host_key:
+        eff_hk = (
+            item.host_key
+            or host_key_from_url(item.url)
+            or host_key_from_url(item.resolved_url or "")
+        ).strip().lower()
+        if not eff_hk:
             return 0.0
         cands = self.proxies.candidate_route_ids(
             self.settings,
-            item.host_key,
+            eff_hk,
             url=item.url,
             is_debrid=self._is_debrid_item(item),
         )
-        return self.quotas.get_earliest_cooldown(item.host_key, cands)
+        if not cands:
+            now = time.time()
+            return float(item.quota_reset_at) if float(item.quota_reset_at or 0.0) > now else 0.0
+        return self.quotas.get_earliest_cooldown(eff_hk, cands)
 
     def _adaptive_http_slice_bytes(self, transferred_bytes: int = 0) -> int:
         if self._limiter._rate_bps > 0 or int(getattr(self.settings, "speed_limit_kbps", 0) or 0) > 0:
@@ -2786,6 +3020,41 @@ class DownloadManager:
             return True
         return bool(item.supports_range)
 
+    @staticmethod
+    def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+        """Terminate a start_new_session subprocess group (SIGTERM -> SIGKILL) and reap it without hanging."""
+        try:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+        except Exception:
+            pass
+        for stream in (proc.stdout, proc.stderr, proc.stdin):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
     def _try_safe_reconnect(
         self,
         *,
@@ -2795,230 +3064,338 @@ class DownloadManager:
         manual_test: bool = False,
         probe_url: str | None = None,
     ) -> dict[str, Any]:
-        """Coordinate VPN / router reconnect safely without breaking active transfers."""
-        with self._reconnect_lock:
-            cmd = str(getattr(self.settings, "reconnect_command", "") or "").strip()
-            if not cmd:
-                return {
-                    "ok": False,
-                    "old_ip": "",
-                    "new_ip": "",
-                    "message": "No reconnect command configured",
-                }
-            if not manual_test and not bool(getattr(self.settings, "reconnect_enabled", False)):
-                return {
-                    "ok": False,
-                    "old_ip": "",
-                    "new_ip": "",
-                    "message": "Reconnect fallback is disabled",
-                }
+        """Coordinate VPN / router reconnect safely without breaking active transfers.
 
-            if manual_test:
-                with self._lock:
-                    busy = any(
-                        it.status in ("downloading", "extracting")
-                        or (
-                            did in self._active_threads
-                            and self._active_threads[did].is_alive()
-                            and it.status != "seeding"
-                        )
-                        for did, it in self._items.items()
-                    )
-                if busy:
+        Concurrency contract:
+        - Workers waiting for the reconnect lock register as `_reconnect_waiters` so the lock holder never waits
+          for (or pauses) a sibling that is itself blocked on this lock (classic wait-for-all deadlock).
+        - Lock acquisition and the reconnect subprocess are interruptible via pause/cancel/shutdown.
+        - A waiter whose sibling already rotated the public IP successfully reuses that result instead of
+          running the command again (and instead of being rejected by the 60s minimum interval).
+        """
+        user_stop = should_stop
+
+        def stop_fn() -> bool:
+            if self._stop_manager.is_set():
+                return True
+            return bool(user_stop()) if user_stop is not None else False
+
+        entry_success_gen = self._reconnect_success_gen
+        waiter_id = str(trigger_download_id or "")
+        if waiter_id:
+            with self._lock:
+                self._reconnect_waiters.add(waiter_id)
+        try:
+            while not self._reconnect_lock.acquire(timeout=0.2):
+                if stop_fn():
                     return {
                         "ok": False,
                         "old_ip": "",
                         "new_ip": "",
-                        "message": "Cannot test reconnect while downloads or extractions are active",
+                        "message": "Reconnect cancelled",
                     }
-
-            now_mono = time.monotonic()
+        finally:
+            if waiter_id:
+                with self._lock:
+                    self._reconnect_waiters.discard(waiter_id)
+        try:
             if (
                 not manual_test
-                and self._last_auto_reconnect_mono > 0.0
-                and (now_mono - self._last_auto_reconnect_mono) < RECONNECT_MIN_INTERVAL_SECONDS
+                and self._reconnect_success_gen != entry_success_gen
+                and self._last_reconnect_ok.get("ok")
             ):
+                last = dict(self._last_reconnect_ok)
+                return {
+                    "ok": True,
+                    "old_ip": str(last.get("old_ip") or ""),
+                    "new_ip": str(last.get("new_ip") or ""),
+                    "message": "Public IP was already rotated by a concurrent reconnect",
+                }
+            return self._try_safe_reconnect_locked(
+                trigger_download_id=waiter_id,
+                host_key=host_key,
+                stop_fn=stop_fn,
+                manual_test=manual_test,
+                probe_url=probe_url,
+            )
+        finally:
+            self._reconnect_lock.release()
+
+    def _try_safe_reconnect_locked(
+        self,
+        *,
+        trigger_download_id: str,
+        host_key: str,
+        stop_fn: Callable[[], bool],
+        manual_test: bool,
+        probe_url: str | None,
+    ) -> dict[str, Any]:
+        cmd = str(getattr(self.settings, "reconnect_command", "") or "").strip()
+        if not cmd:
+            return {
+                "ok": False,
+                "old_ip": "",
+                "new_ip": "",
+                "message": "No reconnect command configured",
+            }
+        if not manual_test and (
+            not bool(getattr(self.settings, "reconnect_enabled", False))
+            or str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower() == "always_proxy"
+        ):
+            return {
+                "ok": False,
+                "old_ip": "",
+                "new_ip": "",
+                "message": (
+                    "Reconnect skipped in Always Proxy mode"
+                    if str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower() == "always_proxy"
+                    else "Reconnect fallback is disabled"
+                ),
+            }
+
+        if manual_test:
+            with self._lock:
+                busy = any(
+                    it.status in ("downloading", "extracting")
+                    or (
+                        did in self._active_threads
+                        and self._active_threads[did].is_alive()
+                        and it.status != "seeding"
+                    )
+                    for did, it in self._items.items()
+                )
+            if busy:
                 return {
                     "ok": False,
                     "old_ip": "",
                     "new_ip": "",
-                    "message": "Reconnect skipped (minimum 60s interval between automatic reconnects)",
+                    "message": "Cannot test reconnect while downloads or extractions are active",
                 }
 
-            stop_fn = should_stop or self._stop_manager.is_set
-            temporarily_paused: list[str] = []
-            self._reconnect_pending = True
-            try:
-                if not manual_test:
-                    wait_all = bool(getattr(self.settings, "reconnect_wait_for_active", True))
-                    while not stop_fn() and not self._stop_manager.is_set():
-                        non_resumable_ids: list[str] = []
-                        resumable_ids: list[str] = []
-                        with self._lock:
-                            for did, it in self._items.items():
-                                if did == trigger_download_id:
-                                    continue
-                                is_live_worker = (
-                                    did in self._active_threads
-                                    and self._active_threads[did].is_alive()
-                                    and it.status != "seeding"
-                                )
-                                if it.status not in ("downloading", "extracting") and not is_live_worker:
-                                    continue
-                                if self._is_item_resumable_across_reconnect(it):
-                                    resumable_ids.append(did)
-                                else:
-                                    non_resumable_ids.append(did)
+        now_mono = time.monotonic()
+        if (
+            not manual_test
+            and self._last_auto_reconnect_mono > 0.0
+            and (now_mono - self._last_auto_reconnect_mono) < RECONNECT_MIN_INTERVAL_SECONDS
+        ):
+            return {
+                "ok": False,
+                "old_ip": "",
+                "new_ip": "",
+                "message": "Reconnect skipped (minimum 60s interval between automatic reconnects)",
+            }
 
-                        if wait_all:
-                            if not non_resumable_ids and not resumable_ids:
-                                break
-                            time.sleep(0.1)
-                            continue
-
-                        if non_resumable_ids:
-                            time.sleep(0.1)
-                            continue
-
-                        if resumable_ids:
-                            for rid in resumable_ids:
-                                if rid not in temporarily_paused:
-                                    temporarily_paused.append(rid)
-                                self.pause(rid)
-                            unwind_deadline = time.monotonic() + 3.0
-                            while time.monotonic() < unwind_deadline and not stop_fn():
-                                with self._lock:
-                                    still_running = any(
-                                        (t := self._active_threads.get(rid)) is not None and t.is_alive()
-                                        for rid in resumable_ids
-                                    )
-                                if not still_running:
-                                    break
-                                time.sleep(0.05)
-                        break
-
-                    if stop_fn() or self._stop_manager.is_set():
-                        return {
-                            "ok": False,
-                            "old_ip": "",
-                            "new_ip": "",
-                            "message": "Reconnect cancelled",
-                        }
-
-                old_ip = self._probe_direct_ip(probe_url=probe_url)
-                if not manual_test:
-                    self._last_auto_reconnect_mono = time.monotonic()
-
-                proc = subprocess.Popen(
-                    ["/bin/sh", "-c", cmd],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,
-                )
-                try:
-                    out_b, err_b = proc.communicate(timeout=60.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except Exception:
-                        proc.kill()
-                    proc.wait()
-                    return {
-                        "ok": False,
-                        "old_ip": old_ip,
-                        "new_ip": "",
-                        "message": "Reconnect command timed out after 60s",
-                    }
-
-                if proc.returncode != 0:
-                    raw_tail = (err_b or out_b or b"").decode("utf-8", errors="replace").strip()
-                    clean_tail = self._redact_err(raw_tail)[:200]
-                    detail = f": {clean_tail}" if clean_tail else ""
-                    return {
-                        "ok": False,
-                        "old_ip": old_ip,
-                        "new_ip": "",
-                        "message": f"Reconnect command exited with code {proc.returncode}{detail}",
-                    }
-
-                new_ip = ""
-                polls = max(1, int(self._reconnect_poll_attempts))
-                for p_idx in range(polls):
-                    if stop_fn() or self._stop_manager.is_set():
-                        break
-                    cand_ip = self._probe_direct_ip(probe_url=probe_url)
-                    if cand_ip:
-                        new_ip = cand_ip
-                        if new_ip != old_ip:
-                            break
-                    if p_idx + 1 < polls:
-                        self._sleep_interruptible(float(self._reconnect_poll_interval), stop_fn)
-
-                if new_ip and new_ip != old_ip:
-                    # Clear 'direct' cooldowns on IP-scoped hosts and wake any quota-paused sibling transfers
-                    cleared_hosts: set[str] = set()
-                    for rc in self.db.get_all_host_route_cooldowns():
-                        if rc["route_id"] == "direct" and is_ip_scoped_quota_host(str(rc["host_key"])):
-                            cleared_hosts.add(str(rc["host_key"]))
-                    if host_key and is_ip_scoped_quota_host(host_key):
-                        cleared_hosts.add(host_key)
-                    for ch_hk in cleared_hosts:
-                        self.quotas.clear_cooldown(ch_hk, route_id="direct")
-
-                    woken: list[DownloadItem] = []
+        temporarily_paused: list[str] = []
+        self._reconnect_pending = True
+        try:
+            if not manual_test:
+                wait_all = bool(getattr(self.settings, "reconnect_wait_for_active", True))
+                while not stop_fn():
+                    non_resumable_ids: list[str] = []
+                    resumable_ids: list[str] = []
                     with self._lock:
+                        waiters = set(self._reconnect_waiters)
                         for did, it in self._items.items():
-                            if (
-                                did != trigger_download_id
-                                and it.status == "paused"
-                                and it.quota_reset_at > 0.0
-                                and it.host_key in cleared_hosts
-                            ):
-                                it.status = "queued"
-                                it.quota_reset_at = 0.0
-                                it.error = ""
-                                woken.append(it)
-                        if woken:
-                            self.db.upsert_downloads_batch(woken)
+                            # Never wait for (or pause) a sibling worker that is itself blocked on this lock!
+                            if did == trigger_download_id or did in waiters:
+                                continue
+                            is_live_worker = (
+                                did in self._active_threads
+                                and self._active_threads[did].is_alive()
+                                and it.status != "seeding"
+                            )
+                            if it.status not in ("downloading", "extracting") and not is_live_worker:
+                                continue
+                            if self._is_item_resumable_across_reconnect(it):
+                                resumable_ids.append(did)
+                            else:
+                                non_resumable_ids.append(did)
 
-                    msg = f"Reconnected successfully ({old_ip or 'offline'} -> {new_ip})"
-                    if self._on_toast:
-                        try:
-                            self._on_toast("IP Reconnected", msg, "success")
-                        except Exception:
-                            pass
+                    if wait_all:
+                        if not non_resumable_ids and not resumable_ids:
+                            break
+                        time.sleep(0.1)
+                        continue
+
+                    if non_resumable_ids:
+                        time.sleep(0.1)
+                        continue
+
+                    if resumable_ids:
+                        for rid in resumable_ids:
+                            if rid not in temporarily_paused:
+                                temporarily_paused.append(rid)
+                            self.pause(rid)
+                        unwind_deadline = time.monotonic() + 3.0
+                        while time.monotonic() < unwind_deadline and not stop_fn():
+                            with self._lock:
+                                still_running = any(
+                                    (t := self._active_threads.get(rid)) is not None and t.is_alive()
+                                    for rid in resumable_ids
+                                )
+                            if not still_running:
+                                break
+                            time.sleep(0.05)
+                    break
+
+                if stop_fn():
                     return {
-                        "ok": True,
-                        "old_ip": old_ip,
-                        "new_ip": new_ip,
-                        "message": msg,
+                        "ok": False,
+                        "old_ip": "",
+                        "new_ip": "",
+                        "message": "Reconnect cancelled",
                     }
 
-                fail_msg = (
-                    f"Public IP did not change after reconnect ({new_ip})"
-                    if new_ip
-                    else "Could not verify new public IP after reconnect"
-                )
+            old_ip = self._probe_direct_ip(probe_url=probe_url)
+            if not manual_test:
+                self._last_auto_reconnect_mono = time.monotonic()
+            if stop_fn():
                 return {
                     "ok": False,
                     "old_ip": old_ip,
-                    "new_ip": new_ip,
-                    "message": fail_msg,
+                    "new_ip": "",
+                    "message": "Reconnect cancelled",
                 }
+
+            proc = subprocess.Popen(
+                ["/bin/sh", "-c", cmd],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            self._reconnect_proc = proc
+            out_b: bytes = b""
+            err_b: bytes = b""
+            cancelled = False
+            timed_out = False
+            cmd_deadline = time.monotonic() + 60.0
+            try:
+                while True:
+                    try:
+                        out_b, err_b = proc.communicate(timeout=0.25)
+                        break
+                    except subprocess.TimeoutExpired:
+                        # Pause/cancel/shutdown must interrupt a hung VPN/router script within ~250ms
+                        if stop_fn():
+                            cancelled = True
+                            break
+                        if time.monotonic() >= cmd_deadline:
+                            timed_out = True
+                            break
             finally:
-                self._reconnect_pending = False
-                if temporarily_paused:
-                    resumed_items: list[DownloadItem] = []
-                    with self._lock:
-                        for pid in temporarily_paused:
-                            it_p = self._items.get(pid)
-                            if it_p is not None and it_p.status == "paused":
-                                it_p.status = "queued"
-                                resumed_items.append(it_p)
-                        if resumed_items:
-                            self.db.upsert_downloads_batch(resumed_items)
-                self._emit_update(force=True)
+                if cancelled or timed_out:
+                    self._kill_process_tree(proc)
+                if self._reconnect_proc is proc:
+                    self._reconnect_proc = None
+
+            if cancelled:
+                return {
+                    "ok": False,
+                    "old_ip": old_ip,
+                    "new_ip": "",
+                    "message": "Reconnect cancelled",
+                }
+            if timed_out:
+                return {
+                    "ok": False,
+                    "old_ip": old_ip,
+                    "new_ip": "",
+                    "message": "Reconnect command timed out after 60s",
+                }
+
+            if proc.returncode != 0:
+                raw_tail = (err_b or out_b or b"").decode("utf-8", errors="replace").strip()
+                clean_tail = self._redact_err(raw_tail)[:200]
+                detail = f": {clean_tail}" if clean_tail else ""
+                return {
+                    "ok": False,
+                    "old_ip": old_ip,
+                    "new_ip": "",
+                    "message": f"Reconnect command exited with code {proc.returncode}{detail}",
+                }
+
+            new_ip = ""
+            polls = max(1, int(self._reconnect_poll_attempts))
+            for p_idx in range(polls):
+                if stop_fn():
+                    break
+                cand_ip = self._probe_direct_ip(probe_url=probe_url)
+                if cand_ip:
+                    new_ip = cand_ip
+                    if new_ip != old_ip:
+                        break
+                if p_idx + 1 < polls:
+                    self._sleep_interruptible(float(self._reconnect_poll_interval), stop_fn)
+
+            if new_ip and new_ip != old_ip:
+                # Clear 'direct' cooldowns on IP-scoped hosts and wake any quota-paused sibling transfers
+                cleared_hosts: set[str] = set()
+                for rc in self.db.get_all_host_route_cooldowns():
+                    if rc["route_id"] == "direct" and is_ip_scoped_quota_host(str(rc["host_key"])):
+                        cleared_hosts.add(str(rc["host_key"]))
+                if host_key and is_ip_scoped_quota_host(host_key):
+                    cleared_hosts.add(host_key)
+                for ch_hk in cleared_hosts:
+                    self.quotas.clear_cooldown(ch_hk, route_id="direct")
+
+                woken: list[DownloadItem] = []
+                with self._lock:
+                    for did, it in self._items.items():
+                        if (
+                            did != trigger_download_id
+                            and it.status == "paused"
+                            and it.quota_reset_at > 0.0
+                            and it.host_key in cleared_hosts
+                        ):
+                            it.status = "queued"
+                            it.quota_reset_at = 0.0
+                            it.error = ""
+                            woken.append(it)
+                    if woken:
+                        self.db.upsert_downloads_batch(woken)
+
+                msg = f"Reconnected successfully ({old_ip or 'offline'} -> {new_ip})"
+                result_ok = {
+                    "ok": True,
+                    "old_ip": old_ip,
+                    "new_ip": new_ip,
+                    "message": msg,
+                }
+                if not manual_test:
+                    self._last_reconnect_ok = dict(result_ok)
+                    self._reconnect_success_gen += 1
+                if self._on_toast:
+                    try:
+                        self._on_toast("IP Reconnected", msg, "success")
+                    except Exception:
+                        pass
+                return result_ok
+
+            fail_msg = (
+                f"Public IP did not change after reconnect ({new_ip})"
+                if new_ip
+                else "Could not verify new public IP after reconnect"
+            )
+            return {
+                "ok": False,
+                "old_ip": old_ip,
+                "new_ip": new_ip,
+                "message": fail_msg,
+            }
+        finally:
+            self._reconnect_pending = False
+            if temporarily_paused:
+                resumed_items: list[DownloadItem] = []
+                with self._lock:
+                    for pid in temporarily_paused:
+                        it_p = self._items.get(pid)
+                        if it_p is not None and it_p.status == "paused":
+                            it_p.status = "queued"
+                            resumed_items.append(it_p)
+                    if resumed_items:
+                        self.db.upsert_downloads_batch(resumed_items)
+            self._emit_update(force=True)
 
     def test_reconnect(self, *, probe_url: str | None = None) -> dict[str, Any]:
         """Run a safe interactive test of the configured reconnect command when idle."""
@@ -3026,8 +3403,11 @@ class DownloadManager:
 
     def _scheduler_loop(self) -> None:
         last_sample = time.monotonic()
+        last_quota_recheck = 0.0
+        last_proxy_gen = self.proxies.state_generation()
         while not self._stop_manager.is_set():
             started_any = False
+            reconciled_any = False
             has_active = False
             graph_draining = False
             try:
@@ -3038,28 +3418,34 @@ class DownloadManager:
                         self._pause_flags.pop(did, None)
                         self._cancel_flags.pop(did, None)
 
-                    # Auto-resume quota-paused downloads once their earliest candidate route timer expires
+                    # Reconcile proxy route changes/quarantine expiries and auto-resume eligible quota-paused items
                     now_wall = time.time()
-                    if self.settings.quota_auto_resume and not self._reconnect_pending:
-                        resumed_q: list[DownloadItem] = []
-                        for qitem in self._items.values():
-                            if qitem.status == "paused" and 0.0 < qitem.quota_reset_at <= now_wall:
-                                if qitem.host_key:
-                                    # Never clobber a newer active cooldown if ALL candidate routes are still cooling down
-                                    cur_cd = self._earliest_item_cooldown(qitem)
-                                    if cur_cd > now_wall:
-                                        qitem.quota_reset_at = cur_cd
-                                        resumed_q.append(qitem)
-                                        continue
-                                    if self.quotas.get_active_cooldown(qitem.host_key, "direct") <= now_wall:
-                                        self.quotas.clear_cooldown(qitem.host_key, route_id="direct")
-                                qitem.status = "queued"
-                                qitem.quota_reset_at = 0.0
-                                qitem.error = ""
-                                resumed_q.append(qitem)
+                    now_mono = time.monotonic()
+                    cur_proxy_gen = self.proxies.state_generation(now=now_wall)
+                    proxy_gen_changed = cur_proxy_gen != last_proxy_gen
+                    if proxy_gen_changed:
+                        last_proxy_gen = cur_proxy_gen
+
+                    has_expired_timer = any(
+                        it.status == "paused" and 0.0 < it.quota_reset_at <= now_wall
+                        for it in self._items.values()
+                    )
+                    has_any_quota_paused = has_expired_timer or any(
+                        it.status == "paused" and it.quota_reset_at > 0.0
+                        for it in self._items.values()
+                    )
+                    if proxy_gen_changed or has_expired_timer or (
+                        has_any_quota_paused and (now_mono - last_quota_recheck) >= 1.0
+                    ):
+                        last_quota_recheck = now_mono
+                        changed_q = self._reconcile_proxy_routes_locked(
+                            now_wall=now_wall,
+                            reconcile_routes=proxy_gen_changed,
+                        )
+                        if changed_q:
+                            reconciled_any = True
+                            if any(it.status == "queued" for it in changed_q):
                                 started_any = True
-                        if resumed_q:
-                            self.db.upsert_downloads_batch(resumed_q)
 
                     # Count only active downloads (not seeding torrents or post-download extractions) against slots
                     active_count = sum(
@@ -3131,8 +3517,8 @@ class DownloadManager:
                         )
                         graph_draining = any(v > 0.0 for v in self._speed_history)
 
-                if started_any or has_active or graph_draining:
-                    self._emit_update(force=started_any)
+                if started_any or reconciled_any or has_active or graph_draining:
+                    self._emit_update(force=started_any or reconciled_any)
             except Exception:
                 # Never allow a transient SQLite/runtime error to kill the scheduler thread
                 pass
@@ -3257,6 +3643,7 @@ class DownloadManager:
             engine = item.engine
             raw_url = item.url
             initial_route_id = str(item.route_id or "direct").strip() or "direct"
+            worker_save_dir = str(item.save_dir or "")
 
         # Auto-detect protocol if legacy row had engine='http'
         low_url = raw_url.lower()
@@ -3272,10 +3659,12 @@ class DownloadManager:
 
         supports_proxy_routing = engine in ("mega", "ytdlp") or engine not in ("data", "ftp", "torrent")
         tried_routes: set[str] = set()
+        rotating_earliest_cooldown: dict[tuple[str, str], tuple[float, float, bool, str]] = {}
         route_hops = 0
         reconnect_attempts = 0
         last_quota_state: tuple[_QuotaCooldownError, str, float, str] | None = None
         current_route = RouteSpec.direct()
+        final_path: Path | None = None
 
         try:
             if not supports_proxy_routing:
@@ -3461,9 +3850,38 @@ class DownloadManager:
                         )
                         last_quota_state = (qexc, q_hk, reset_ts, clean_qmsg)
                         tried_routes.add(current_route.route_id)
-                        if not current_route.is_direct and "#" not in current_route.route_id:
-                            tried_routes.add(base_proxy_id(current_route.route_id))
                         route_hops += 1
+
+                        base_pid = base_proxy_id(current_route.route_id)
+                        is_rot_circuit = not current_route.is_direct and "#" in current_route.route_id
+                        if not current_route.is_direct and not is_rot_circuit:
+                            tried_routes.add(base_pid)
+                        elif is_rot_circuit:
+                            prev_rot = rotating_earliest_cooldown.get((q_hk, base_pid))
+                            if prev_rot is None or reset_ts < prev_rot[0]:
+                                rotating_earliest_cooldown[(q_hk, base_pid)] = (
+                                    reset_ts,
+                                    float(qexc.wait_seconds),
+                                    bool(qexc.exact),
+                                    clean_qmsg,
+                                )
+                            rot_attempts = sum(
+                                1 for r in tried_routes if r == base_pid or r.startswith(f"{base_pid}#")
+                            )
+                            max_rot = max(1, int(getattr(self.proxies, "max_rotating_attempts_per_proxy", 4) or 4))
+                            if rot_attempts >= max_rot or route_hops > MAX_ROUTE_FAILOVER_HOPS:
+                                tried_routes.add(base_pid)
+                                min_reset, min_wait, min_exact, min_msg = rotating_earliest_cooldown[(q_hk, base_pid)]
+                                rem_wait = max(5.0, min(min_wait, max(5.0, min_reset - time.time())))
+                                base_reset_ts = self.quotas.set_cooldown(
+                                    q_hk,
+                                    rem_wait,
+                                    reason=min_msg,
+                                    exact=min_exact,
+                                    route_id=base_pid,
+                                )
+                                reset_ts = base_reset_ts
+                                last_quota_state = (qexc, q_hk, base_reset_ts, min_msg)
 
                         if worker_should_stop():
                             raise _DownloadPaused()
@@ -3475,6 +3893,20 @@ class DownloadManager:
                             url=raw_url,
                             is_debrid=is_debrid_item,
                         )
+                        if not can_hop and is_rot_circuit and base_pid not in tried_routes:
+                            tried_routes.add(base_pid)
+                            min_reset, min_wait, min_exact, min_msg = rotating_earliest_cooldown[(q_hk, base_pid)]
+                            rem_wait = max(5.0, min(min_wait, max(5.0, min_reset - time.time())))
+                            base_reset_ts = self.quotas.set_cooldown(
+                                q_hk,
+                                rem_wait,
+                                reason=min_msg,
+                                exact=min_exact,
+                                route_id=base_pid,
+                            )
+                            reset_ts = base_reset_ts
+                            last_quota_state = (qexc, q_hk, base_reset_ts, min_msg)
+
                         if can_hop:
                             # Prepare item state for seamless failover to next route
                             non_ip_locked = (q_hk in ("mega", "pixeldrain")) or (engine == "mega")
@@ -3504,9 +3936,11 @@ class DownloadManager:
                                         pass
                             continue
 
-                        # All proxy routes exhausted -> try Safe-Gated Reconnect if enabled & IP-scoped
+                        # All proxy routes exhausted -> try Safe-Gated Reconnect if enabled, IP-scoped, & NOT always_proxy
+                        cur_proxy_mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
                         if (
                             reconnect_attempts < 1
+                            and cur_proxy_mode != "always_proxy"
                             and bool(getattr(self.settings, "reconnect_enabled", False))
                             and bool(str(getattr(self.settings, "reconnect_command", "") or "").strip())
                             and is_ip_scoped_quota_host(q_hk, raw_url)
@@ -3625,6 +4059,8 @@ class DownloadManager:
                         raise
 
             if cancel_ev.is_set():
+                # remove(delete_file=True) may race the final .aetherpart -> target rename; never orphan the file
+                self._discard_cancelled_output(download_id, final_path, worker_save_dir)
                 return
             torrent_completed = engine == "torrent"
             if (pause_ev.is_set() or self._stop_manager.is_set()) and not torrent_completed:
@@ -3734,18 +4170,22 @@ class DownloadManager:
                     if self._stop_manager.is_set():
                         # Leave status='extracting' in DB so next startup's _recover_interrupted warns honestly
                         return
-                    if not cancel_ev.is_set():
-                        if isinstance(ext_exc, _ArchivePasswordError):
-                            with self._lock:
-                                it_pw = self._items.get(download_id)
-                                if it_pw:
-                                    it_pw.password_protected = True
-                                    self.db.upsert_download(it_pw)
-                        extract_warning = f"Download saved, but extraction failed: {str(ext_exc)[:220]}"
+                    if cancel_ev.is_set():
+                        raise _DownloadCancelled() from ext_exc
+                    if isinstance(ext_exc, _ArchivePasswordError):
+                        with self._lock:
+                            it_pw = self._items.get(download_id)
+                            if it_pw:
+                                it_pw.password_protected = True
+                                self.db.upsert_download(it_pw)
+                    extract_warning = f"Download saved, but extraction failed: {str(ext_exc)[:220]}"
                 finally:
                     if extract_set_key:
                         with self._lock:
                             self._extracting_sets.discard(extract_set_key)
+
+            if cancel_ev.is_set():
+                raise _DownloadCancelled()
 
             with self._lock:
                 item = self._items.get(download_id)
@@ -3822,18 +4262,44 @@ class DownloadManager:
             with self._lock:
                 item = self._items.get(download_id)
                 still_exists = item is not None
-                tracked_part = self._cancelled_parts.pop(download_id, None) or self._active_part_paths.pop(download_id, None)
+                tracked_parts: list[Path] = []
+                for cand_tp in (
+                    self._cancelled_parts.pop(download_id, None),
+                    self._active_part_paths.pop(download_id, None),
+                ):
+                    if cand_tp is not None and cand_tp not in tracked_parts:
+                        tracked_parts.append(cand_tp)
+                tracked_yd_stems: list[tuple[Path, str]] = []
+                for cand_ys in (
+                    self._cancelled_ytdlp_stems.pop(download_id, None),
+                    self._ytdlp_stems.pop(download_id, None),
+                ):
+                    if cand_ys is not None and cand_ys not in tracked_yd_stems:
+                        tracked_yd_stems.append(cand_ys)
                 if item is not None and item.status in ("downloading", "seeding") and self._pause_flags.get(download_id) is pause_ev:
                     item.status = "paused"
                     item.speed_bps = 0.0
                     item.upload_bps = 0.0
                     item.eta_seconds = 0
                     self.db.upsert_download(item)
-            if not still_exists and tracked_part and tracked_part.exists():
-                try:
-                    tracked_part.unlink()
-                except OSError:
-                    pass
+            if not still_exists:
+                # A Content-Disposition rename or postprocessor output may differ from initial item.filename: clean all
+                self._discard_cancelled_output(download_id, final_path, worker_save_dir)
+                for tracked_part in tracked_parts:
+                    if tracked_part.exists():
+                        try:
+                            tracked_part.unlink()
+                        except OSError:
+                            pass
+                for yd_dir, yd_stem in tracked_yd_stems:
+                    try:
+                        for p in yd_dir.iterdir():
+                            if p.is_file() and p.name.startswith(f"{yd_stem}.") and (
+                                p.name.endswith((".part", ".ytdl")) or ".f" in p.name[len(yd_stem) :]
+                            ):
+                                p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             self._record_zero_if_idle()
             self._emit_update(force=True)
             return
@@ -3877,6 +4343,36 @@ class DownloadManager:
                     pass
             self._record_zero_if_idle()
 
+    def _discard_cancelled_output(self, download_id: str, final_path: Path | None, save_dir: str) -> None:
+        """Delete a just-finished output file when the item was removed with delete_file=True mid-finalization."""
+        with self._lock:
+            del_req = download_id in self._delete_on_cancel
+            still_exists = download_id in self._items
+            if final_path is not None:
+                fp_low = final_path.name.lower()
+                fp_dir = str(final_path.parent)
+                owned_by_other = any(
+                    (it.filename or "").lower() == fp_low and str(Path(it.save_dir)) == fp_dir
+                    for it in self._items.values()
+                )
+            else:
+                owned_by_other = True
+        if not del_req or still_exists or owned_by_other or final_path is None:
+            return
+        try:
+            if not final_path.exists() or final_path.name in ("", ".", ".."):
+                return
+            root_res = Path(save_dir).resolve() if save_dir else final_path.parent.resolve()
+            tgt_res = final_path.resolve()
+            if tgt_res == root_res or not tgt_res.is_relative_to(root_res):
+                return
+            if final_path.is_dir():
+                shutil.rmtree(final_path, ignore_errors=True)
+            else:
+                final_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def _download_data_uri(
         self,
         download_id: str,
@@ -3884,7 +4380,9 @@ class DownloadManager:
         cancel_ev: threading.Event,
     ) -> Path:
         with self._lock:
-            item = self._items[download_id]
+            item = self._items.get(download_id)
+            if item is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
             url = item.url
             save_dir = Path(item.save_dir)
             reserved = self._reserved_filenames(save_dir, download_id)
@@ -3900,13 +4398,20 @@ class DownloadManager:
         is_b64 = ";base64" in header.lower()
         raw = base64.b64decode(unquote(payload)) if is_b64 else unquote(payload).encode("utf-8")
         _ensure_disk_space(save_dir, len(raw))
+        if cancel_ev.is_set():
+            raise _DownloadCancelled()
         target_path.write_bytes(raw)
         with self._lock:
             it = self._items.get(download_id)
-            if it:
-                it.total_bytes = len(raw)
-                it.downloaded_bytes = len(raw)
-                self.db.upsert_download(it)
+            if it is None or cancel_ev.is_set():
+                try:
+                    target_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise _DownloadCancelled()
+            it.total_bytes = len(raw)
+            it.downloaded_bytes = len(raw)
+            self.db.upsert_download(it)
         return target_path
 
     def _download_mega(
@@ -3918,7 +4423,9 @@ class DownloadManager:
         proxy_url: str | None = None,
     ) -> Path:
         with self._lock:
-            item = self._items[download_id]
+            item = self._items.get(download_id)
+            if item is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
             orig_url = item.url
             orig_filename = item.filename
             resolved_url = (item.resolved_url or "").strip()
@@ -4194,8 +4701,10 @@ class DownloadManager:
         if pause_ev.is_set() or self._stop_manager.is_set():
             raise _DownloadPaused()
         if part_path.exists():
-            if target_path.exists() and part_path.resolve() != target_path.resolve():
-                with self._lock:
+            with self._lock:
+                if cancel_ev.is_set() or download_id not in self._items:
+                    raise _DownloadCancelled()
+                if target_path.exists() and part_path.resolve() != target_path.resolve():
                     reserved = self._reserved_filenames(target_path.parent, download_id)
                     target_path = _unique_target_path(target_path.parent, target_path.name, reserved=reserved)
                     it_ren = self._items.get(download_id)
@@ -4220,7 +4729,9 @@ class DownloadManager:
             rpc = self.torrent_rpc
 
         with self._lock:
-            item = self._items[download_id]
+            item = self._items.get(download_id)
+            if item is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
             orig_url = item.url
             resolved_url = item.resolved_url or item.url
             save_dir = Path(item.save_dir)
@@ -4609,7 +5120,9 @@ class DownloadManager:
         cancel_ev: threading.Event,
     ) -> Path:
         with self._lock:
-            item = self._items[download_id]
+            item = self._items.get(download_id)
+            if item is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
             url = item.resolved_url or item.url
             save_dir = Path(item.save_dir)
             save_dir.mkdir(parents=True, exist_ok=True)
@@ -4785,12 +5298,15 @@ class DownloadManager:
 
         with self._lock:
             latest = self._items.get(download_id)
-            if latest:
-                target_path = Path(latest.save_dir) / latest.filename
+            if latest is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
+            target_path = Path(latest.save_dir) / latest.filename
         renamed_part = Path(f"{target_path}.aetherpart")
         src_part = renamed_part if renamed_part.exists() else part_path
         if target_path.exists() and src_part.resolve() != target_path.resolve():
             with self._lock:
+                if cancel_ev.is_set() or download_id not in self._items:
+                    raise _DownloadCancelled()
                 reserved = self._reserved_filenames(target_path.parent, download_id)
                 target_path = _unique_target_path(target_path.parent, target_path.name, reserved=reserved)
                 latest_r = self._items.get(download_id)
@@ -4826,7 +5342,9 @@ class DownloadManager:
         proxy_url: str | None = None,
     ) -> Path:
         with self._lock:
-            item = self._items[download_id]
+            item = self._items.get(download_id)
+            if item is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
             orig_url = item.url
             orig_filename = item.filename
             raw_resolved = (item.resolved_url or "").strip()
@@ -4997,7 +5515,9 @@ class DownloadManager:
                 pass
 
         with self._lock:
-            item = self._items[download_id]
+            item = self._items.get(download_id)
+            if item is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
             url = normalize_share_url(item.resolved_url or item.url)
             extra_headers = dict(item.extra_headers or {})
             target_path = Path(item.save_dir) / item.filename
@@ -5444,12 +5964,15 @@ class DownloadManager:
 
         with self._lock:
             latest = self._items.get(download_id)
-            if latest:
-                target_path = Path(latest.save_dir) / latest.filename
+            if latest is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
+            target_path = Path(latest.save_dir) / latest.filename
         renamed_part = Path(f"{target_path}.aetherpart")
         src_part = renamed_part if renamed_part.exists() else part_path
         if target_path.exists() and src_part.resolve() != target_path.resolve():
             with self._lock:
+                if cancel_ev.is_set() or download_id not in self._items:
+                    raise _DownloadCancelled()
                 reserved = self._reserved_filenames(target_path.parent, download_id)
                 target_path = _unique_target_path(target_path.parent, target_path.name, reserved=reserved)
                 latest_r = self._items.get(download_id)
@@ -5576,7 +6099,9 @@ class DownloadManager:
             raise _DownloadPaused()
 
         with self._lock:
-            item = self._items[download_id]
+            item = self._items.get(download_id)
+            if item is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
             saved_chunks = [dict(c) for c in item.chunks] if item.chunks else []
             if_range_val = item.etag or item.last_modified
 
@@ -7739,7 +8264,9 @@ class DownloadManager:
             raise RuntimeError("yt-dlp is not installed")
 
         with self._lock:
-            item = self._items[download_id]
+            item = self._items.get(download_id)
+            if item is None or cancel_ev.is_set():
+                raise _DownloadCancelled()
             url = item.url
             save_dir = Path(item.save_dir)
             save_dir.mkdir(parents=True, exist_ok=True)

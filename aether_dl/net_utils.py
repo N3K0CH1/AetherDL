@@ -10,6 +10,7 @@ import http.cookiejar
 import ipaddress
 import mimetypes
 import re
+import socket
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -150,7 +151,11 @@ def filename_from_url(url: str, content_type: str = "") -> str:
     parsed = urlparse(url)
     candidate = sanitize_filename(Path(unquote(parsed.path)).name, "", unquote_name=False)
     if not candidate or candidate in ("download", "uc"):
-        host = parsed.netloc.split(":")[0] or "download"
+        # Use .hostname (never .netloc) so embedded 'user:pass@' credentials or IPv6 brackets never become a filename
+        try:
+            host = (parsed.hostname or "").strip("[]").replace(":", "-") or "download"
+        except ValueError:
+            host = "download"
         ext = ""
         if content_type and not content_type.startswith("text/html"):
             ext = mimetypes.guess_extension(content_type.split(";")[0].strip()) or ""
@@ -193,13 +198,21 @@ def is_loopback_url(url: str) -> bool:
         return True
     try:
         ip = ipaddress.ip_address(host.strip("[]"))
-        if ip.is_loopback:
+        # 0.0.0.0 / :: connect to the local host on Linux, so they must bypass proxies like loopback
+        if ip.is_loopback or ip.is_unspecified:
             return True
         mapped = getattr(ip, "ipv4_mapped", None)
-        if mapped is not None and mapped.is_loopback:
+        if mapped is not None and (mapped.is_loopback or mapped.is_unspecified):
             return True
     except ValueError:
-        pass
+        # Legacy inet_aton shorthand forms accepted by getaddrinfo: '127.1', '0x7f.1', '2130706433'
+        if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}", host):
+            try:
+                packed = socket.inet_aton(host)
+                if packed[0] == 127 or packed == b"\x00\x00\x00\x00":
+                    return True
+            except OSError:
+                pass
     return False
 
 

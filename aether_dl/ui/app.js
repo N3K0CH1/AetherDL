@@ -47,7 +47,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.6.0",
+      version: "1.6.1",
       developer: "N3K0CH1",
       tagline: "",
       license: "GPL-3.0-or-later",
@@ -101,6 +101,7 @@
     testingAllProxies: false,
     reconnectingTest: false,
     clearProxiesConfirmUntil: 0,
+    clearProxiesConfirmCount: 0,
     cmdPaletteOpen: false,
     cmdPaletteQuery: "",
     cmdPaletteIndex: 0,
@@ -118,8 +119,10 @@
     grabberRenderDeferred: false,
     clearDoneConfirmUntil: 0,
     clearDoneConfirmBtnId: null,
+    clearDoneConfirmCount: 0,
     clearArchivePwConfirmUntil: 0,
     grabberClearConfirmUntil: 0,
+    grabberClearConfirmCount: 0,
     showArchivePasswords: false,
     removeConfirmId: null,
     removeConfirmTimer: null,
@@ -185,7 +188,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function formatFallback(template, vars) {
@@ -902,6 +906,8 @@
     renderTelemetry();
 
     if (langChanged && state.booted) {
+      // data-i18n DOM re-translation overwrites armed "Confirm…?" labels; disarm so state never desyncs from UI.
+      resetAllArmedConfirms();
       state.renderedDownloadIds = [];
       state.renderedHistorySig = "";
       state.renderedQuotaKeys = [];
@@ -1311,10 +1317,11 @@
     torbox: "TorBox",
   };
 
-  function getProxySummary() {
+  // strict=true: state.proxies is authoritative (just replaced/cleared) — never fall back to a stale summary.
+  function getProxySummary(strict = false) {
     const mode = state.settings.proxy_mode || "off";
     const list = Array.isArray(state.proxies) ? state.proxies : [];
-    const total = list.length || Number((state.proxySummary && state.proxySummary.total_proxies) || 0);
+    const total = list.length || (strict ? 0 : Number((state.proxySummary && state.proxySummary.total_proxies) || 0));
     let enabled = 0;
     let healthy = 0;
     if (list.length > 0) {
@@ -1323,11 +1330,11 @@
         if (isEn) {
           enabled++;
           const isQuarantined = !!p.quarantined || Number(p.quarantine_remaining || 0) > 0;
-          const ok = p.healthy !== undefined ? (!!p.healthy && !p.last_error) : (!p.last_error && !isQuarantined);
+          const ok = p.healthy !== undefined ? (!!p.healthy && !isQuarantined) : (!p.last_error && !isQuarantined);
           if (ok) healthy++;
         }
       });
-    } else if (state.proxySummary) {
+    } else if (state.proxySummary && !strict) {
       enabled = Number(state.proxySummary.enabled_proxies || 0);
       healthy = Number(state.proxySummary.healthy_proxies || 0);
     }
@@ -1384,7 +1391,7 @@
     const qBtn = $("#telemetry-quota-btn");
     if (qBtn) {
       const nowSec = Date.now() / 1000;
-      const activeCooldowns = ((state.quotas && state.quotas.hosts) || []).filter((h) => h.reset_at > nowSec).length;
+      const activeCooldowns = ((state.quotas && state.quotas.hosts) || []).filter((h) => hostCooldownResetAt(h, nowSec) > 0).length;
       qBtn.classList.toggle("hidden", activeCooldowns === 0);
       if (activeCooldowns > 0) {
         qBtn.textContent = window.AetherI18n
@@ -1707,6 +1714,7 @@
   function resetClearDoneConfirm() {
     state.clearDoneConfirmUntil = 0;
     state.clearDoneConfirmBtnId = null;
+    state.clearDoneConfirmCount = 0;
     const dlBtn = $("#btn-clear-completed");
     if (dlBtn) {
       dlBtn.textContent = t("dl.clear_done", "Clear Done");
@@ -1717,6 +1725,29 @@
       histBtn.textContent = t("history.clear", "Clear History");
       histBtn.classList.remove("btn-danger-outline");
     }
+  }
+
+  // Disarm every 2-click destructive confirmation (Escape, language switch). Returns true if any was armed.
+  function resetAllArmedConfirms() {
+    const hadDeleteConfirm = !!state.deleteConfirmId;
+    const armed =
+      !!state.clearDoneConfirmUntil ||
+      !!state.grabberClearConfirmUntil ||
+      !!state.clearArchivePwConfirmUntil ||
+      !!state.clearProxiesConfirmUntil ||
+      !!state.removeConfirmId ||
+      hadDeleteConfirm;
+    resetClearDoneConfirm();
+    resetGrabberClearConfirm();
+    resetClearArchivePwConfirm();
+    resetClearProxiesConfirm();
+    resetRemoveConfirm(true);
+    if (hadDeleteConfirm) {
+      clearDeleteConfirmTimer();
+      state.deleteConfirmId = null;
+      if (state.inspectedId) renderInspector(true);
+    }
+    return armed;
   }
 
   function handleClearCompletedClick(btnEl) {
@@ -1732,6 +1763,7 @@
     resetClearDoneConfirm();
     state.clearDoneConfirmUntil = now + 4000;
     state.clearDoneConfirmBtnId = btnId;
+    state.clearDoneConfirmCount = completedCount;
     if (btnEl) {
       btnEl.textContent = t("dl.confirm_remove_done", "Remove {count} from list?", { count: completedCount });
       btnEl.classList.add("btn-danger-outline");
@@ -1745,6 +1777,7 @@
 
   function resetGrabberClearConfirm() {
     state.grabberClearConfirmUntil = 0;
+    state.grabberClearConfirmCount = 0;
     const btn = $("#btn-grabber-clear");
     if (btn) {
       btn.textContent = t("grabber.clear", "Clear");
@@ -1767,6 +1800,7 @@
       return;
     }
     state.grabberClearConfirmUntil = now + 4000;
+    state.grabberClearConfirmCount = count;
     const btn = $("#btn-grabber-clear");
     if (btn) {
       btn.textContent = t("grabber.confirm_clear", "Confirm Clear ({count})?", { count });
@@ -1891,7 +1925,7 @@
     }
     const grabClearBtn = $("#btn-grabber-clear");
     if (grabClearBtn) grabClearBtn.classList.toggle("hidden", !hasGrabbed);
-    if (!hasGrabbed && state.grabberClearConfirmUntil) resetGrabberClearConfirm();
+    if (state.grabberClearConfirmUntil && state.grabbed.length !== state.grabberClearConfirmCount) resetGrabberClearConfirm();
 
     const startAllBtn = $("#btn-start-all");
     if (startAllBtn) startAllBtn.classList.toggle("hidden", pausedStartableN === 0);
@@ -1901,7 +1935,7 @@
     if (clearDoneBtn) clearDoneBtn.classList.toggle("hidden", completed === 0);
     const histClearBtn = $("#btn-history-clear");
     if (histClearBtn) histClearBtn.classList.toggle("hidden", completed === 0);
-    if (completed === 0 && state.clearDoneConfirmUntil) resetClearDoneConfirm();
+    if (state.clearDoneConfirmUntil && completed !== state.clearDoneConfirmCount) resetClearDoneConfirm();
 
     const pillCounts = {
       active: activeN,
@@ -1928,8 +1962,8 @@
 
     const nowSec = Date.now() / 1000;
     const quotaHosts = (state.quotas && state.quotas.hosts) || [];
-    const activeCooldowns = quotaHosts.filter((h) => h.reset_at > nowSec).length;
-    const usedHostsCount = quotaHosts.filter((h) => Number(h.used_bytes || 0) > 0 || h.reset_at > nowSec).length;
+    const activeCooldowns = quotaHosts.filter((h) => hostCooldownResetAt(h, nowSec) > 0).length;
+    const usedHostsCount = quotaHosts.filter((h) => Number(h.used_bytes || 0) > 0 || hostCooldownResetAt(h, nowSec) > 0).length;
     const qBadge = $("#badge-quotas");
     if (qBadge) {
       qBadge.textContent = activeCooldowns;
@@ -2713,6 +2747,19 @@
       : `<span class="chip status-failed">${esc(t("inspector.sha_mismatch", "✕ Checksum Mismatch"))}</span>`;
   }
 
+  function formatSwarmStats(item) {
+    return t(
+      "inspector.swarm_stats",
+      "Seeders: {seeders} • Peers: {peers} • ↑ {upload} • Ratio {ratio}",
+      {
+        seeders: item.seeders || 0,
+        peers: item.peers || 0,
+        upload: formatSpeed(item.upload_bps || 0),
+        ratio: Number(item.share_ratio || 0).toFixed(2),
+      }
+    );
+  }
+
   function buildInspectorChunksBlockHtml(item) {
     if (!item.chunks || item.chunks.length <= 1 || item.status === "completed" || item.status === "extracting") {
       return "";
@@ -2826,7 +2873,11 @@
       if (routeBlock && routeVal) {
         const hasProxyRoute = !!(item.route_label && String(item.route_label).trim() && (item.route_id || "direct") !== "direct");
         routeBlock.classList.toggle("hidden", !hasProxyRoute);
-        routeVal.innerHTML = hasProxyRoute ? routeChipHtml(item) : "";
+        const nextRouteHtml = hasProxyRoute ? routeChipHtml(item) : "";
+        if (routeVal.dataset.prevRoute !== nextRouteHtml) {
+          routeVal.dataset.prevRoute = nextRouteHtml;
+          routeVal.innerHTML = nextRouteHtml;
+        }
       }
       if (bytesEl) {
         bytesEl.textContent = `${formatBytes(item.downloaded_bytes)} / ${item.total_bytes > 0 ? formatBytes(item.total_bytes) : t("common.unknown", "Unknown")}`;
@@ -2852,7 +2903,7 @@
           : "";
       }
       if (swarmEl && item.engine === "torrent") {
-        swarmEl.textContent = `Seeders: ${item.seeders || 0} • Peers: ${item.peers || 0} • ↑ ${formatSpeed(item.upload_bps || 0)} • Ratio ${Number(item.share_ratio || 0).toFixed(2)}`;
+        swarmEl.textContent = formatSwarmStats(item);
       }
       if (inspPctEl) inspPctEl.textContent = pctText;
       if (inspTrackEl) {
@@ -2919,9 +2970,10 @@
          </div>`;
 
     const hasProxyRoute = !!(item.route_label && String(item.route_label).trim() && (item.route_id || "direct") !== "direct");
+    const initRouteHtml = hasProxyRoute ? routeChipHtml(item) : "";
     const routeBlock = `<div class="insp-block${hasProxyRoute ? "" : " hidden"}" id="insp-route-block">
            <div class="insp-label">${esc(t("inspector.route_label", "Assigned Route"))}</div>
-           <div class="insp-value" id="insp-route-val">${hasProxyRoute ? routeChipHtml(item) : ""}</div>
+           <div class="insp-value" id="insp-route-val" data-prev-route="${esc(initRouteHtml)}">${initRouteHtml}</div>
          </div>`;
 
     const lockBlock = `<div class="insp-block${needsArchivePassword(item) ? "" : " hidden"}" id="insp-lock-block">
@@ -2935,7 +2987,7 @@
     const torrentBlock = item.engine === "torrent"
       ? `<div class="insp-block">
            <div class="insp-label">${esc(t("inspector.swarm_title", "BitTorrent Swarm"))}</div>
-           <div class="insp-value" id="insp-swarm-val">Seeders: ${item.seeders || 0} • Peers: ${item.peers || 0} • ↑ ${esc(formatSpeed(item.upload_bps || 0))} • Ratio ${Number(item.share_ratio || 0).toFixed(2)}</div>
+           <div class="insp-value" id="insp-swarm-val">${esc(formatSwarmStats(item))}</div>
          </div>`
       : "";
 
@@ -2977,6 +3029,8 @@
       <div id="insp-chunks-slot">${chunksHtml}</div>
     `;
     bodyEl.scrollTop = prevScroll;
+    const initRouteValEl = $("#insp-route-val");
+    if (initRouteValEl) initRouteValEl.dataset.prevRoute = initRouteHtml;
 
     const controlsHtml = `
       <div class="insp-label">${esc(t("inspector.controls", "Transfer Controls"))}</div>
@@ -3335,16 +3389,65 @@
     }
   }
 
+  // Proxy (non-direct) route cooldowns still ticking for a host.
+  function activeProxyRouteCooldowns(h, nowSec) {
+    const rcs = h && Array.isArray(h.route_cooldowns) ? h.route_cooldowns : [];
+    const rawLive = rcs.filter((rc) => rc && rc.route_id && rc.route_id !== "direct" && Number(rc.reset_at || 0) > nowSec);
+    if (rawLive.length > 0 || (h && Array.isArray(h.route_cooldowns))) {
+      const circuitBases = new Set();
+      rawLive.forEach((rc) => {
+        const rid = String(rc.route_id);
+        const hashIdx = rid.indexOf("#");
+        if (hashIdx > 0) circuitBases.add(rid.slice(0, hashIdx));
+      });
+      return circuitBases.size > 0
+        ? rawLive.filter((rc) => {
+            const rid = String(rc.route_id);
+            return rid.includes("#") || !circuitBases.has(rid);
+          })
+        : rawLive;
+    }
+    const fallbackCnt = Number((h && h.proxy_cooling_count) || 0);
+    const earliest = Number((h && (h.earliest_reset_at || h.reset_at)) || 0);
+    if (fallbackCnt > 0 && earliest > nowSec) {
+      return Array.from({ length: fallbackCnt }, (_, i) => ({ route_id: `proxy_${i}`, reset_at: earliest }));
+    }
+    return [];
+  }
+
+  // Effective host cooldown deadline: host-level reset_at, else the earliest live per-route cooldown
+  // (Direct idle while proxy routes are cooling must still count as "Cooling Down" + allow Clear Cooldown).
+  function hostCooldownResetAt(h, nowSec) {
+    if (!h) return 0;
+    const own = Number(h.reset_at || 0);
+    if (own > nowSec) return own;
+    let best = 0;
+    (Array.isArray(h.route_cooldowns) ? h.route_cooldowns : []).forEach((rc) => {
+      const ra = Number((rc && rc.reset_at) || 0);
+      if (ra > nowSec && (best === 0 || ra < best)) best = ra;
+    });
+    if (best > 0) return best;
+    const earliest = Number(h.earliest_reset_at || 0);
+    return earliest > nowSec ? earliest : 0;
+  }
+
+  function hostCooldownRemaining(h, nowSec) {
+    const ra = hostCooldownResetAt(h, nowSec);
+    return ra > nowSec ? Math.ceil(ra - nowSec) : 0;
+  }
+
   function buildQuotaRoutesHtml(h, nowSec) {
     if (!h || h.quota_scope === "global") return "";
     const routeCds = Array.isArray(h.route_cooldowns) ? h.route_cooldowns : [];
     const ps = getProxySummary();
-    if (!routeCds.length || ps.total_proxies <= 0) return "";
+    const coolingProxyRoutes = activeProxyRouteCooldowns(h, nowSec);
+    if (!coolingProxyRoutes.length && (!routeCds.length || ps.total_proxies <= 0)) return "";
 
     const directEntry = routeCds.find((rc) => rc && (rc.route_id === "direct" || !rc.route_id));
-    const directRem = directEntry && Number(directEntry.reset_at || 0) > nowSec
-      ? Math.ceil(Number(directEntry.reset_at) - nowSec)
-      : 0;
+    const directResetAt = directEntry && Number(directEntry.reset_at || 0) > nowSec
+      ? Number(directEntry.reset_at)
+      : (Number(h.direct_reset_at || 0) > nowSec ? Number(h.direct_reset_at) : 0);
+    const directRem = directResetAt > nowSec ? Math.ceil(directResetAt - nowSec) : 0;
     const cooledStaticIds = new Set();
     routeCds.forEach((rc) => {
       if (rc && rc.route_id && rc.route_id !== "direct" && Number(rc.reset_at || 0) > nowSec) {
@@ -3366,9 +3469,9 @@
         const isEn = p.enabled !== false && p.enabled !== 0;
         if (!isEn) return;
         const isQuarantined = !!p.quarantined || Number(p.quarantine_remaining || 0) > 0;
-        const isHealthy = p.healthy !== undefined ? (!!p.healthy && !p.last_error) : (!p.last_error && !isQuarantined);
+        const isHealthy = p.healthy !== undefined ? (!!p.healthy && !isQuarantined) : (!p.last_error && !isQuarantined);
         if (!isHealthy) return;
-        if (p.rotating || p.tor_isolate || !cooledStaticIds.has(p.id)) {
+        if (!cooledStaticIds.has(p.id)) {
           readyProxies++;
         }
       });
@@ -3376,10 +3479,15 @@
       readyProxies = Math.max(0, ps.healthy_proxies - cooledStaticIds.size);
     }
     const directPill = directRem > 0
-      ? `<span class="chip status-quota-wait" data-route-direct-reset="${esc(directEntry.reset_at)}">${esc(t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(directRem) }))}</span>`
+      ? `<span class="chip status-quota-wait" data-route-direct-reset="${esc(directResetAt)}">${esc(t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(directRem) }))}</span>`
       : `<span class="chip status-completed">${esc(t("quotas.direct_ready", "Direct: Ready"))}</span>`;
-    const proxyPill = `<span class="chip chip-route">${esc(t("quotas.proxies_ready", "{count} proxies ready", { count: readyProxies }))}</span>`;
-    return `${directPill}${proxyPill}`;
+    const proxyPill = ps.total_proxies > 0
+      ? `<span class="chip chip-route">${esc(t("quotas.proxies_ready", "{count} proxies ready", { count: readyProxies }))}</span>`
+      : "";
+    const coolingPill = coolingProxyRoutes.length
+      ? `<span class="chip status-quota-wait" data-route-proxy-cooling="${coolingProxyRoutes.length}">${esc(t("quotas.proxies_cooling", "{count} proxy route(s) cooling", { count: coolingProxyRoutes.length }))}</span>`
+      : "";
+    return `${directPill}${proxyPill}${coolingPill}`;
   }
 
   function renderQuotasView() {
@@ -3388,8 +3496,8 @@
     const nowSec = Date.now() / 1000;
     const q = state.searchQuotas.trim().toLowerCase();
     const hosts = ((state.quotas && state.quotas.hosts) || []).filter((h) => {
-      const isCooling = h.reset_at > nowSec;
-      if (state.quotaFilter === "cooldown" && !isCooling) return false;
+      const isCooling = hostCooldownResetAt(h, nowSec) > 0;
+      if ((state.quotaFilter === "cooldown" || state.quotaFilter === "cooling") && !isCooling) return false;
       if (state.quotaFilter === "used" && Number(h.used_bytes || 0) <= 0 && !isCooling) return false;
       if (q && !String(h.label || "").toLowerCase().includes(q) && !String(h.host || "").toLowerCase().includes(q) && !String(h.note || "").toLowerCase().includes(q)) return false;
       return true;
@@ -3421,7 +3529,7 @@
       hosts.forEach((h) => {
         const card = container.querySelector(`.quota-tab-card[data-quota-host="${cssEsc(h.host)}"]`);
         if (!card) return;
-        const rem = h.reset_at > nowSec ? Math.ceil(h.reset_at - nowSec) : 0;
+        const rem = hostCooldownRemaining(h, nowSec);
         const limitBytes = Number(h.soft_limit_bytes || 0);
         const winHours = Math.max(1, Math.round(Number(h.window_seconds || 3600) / 3600));
         const pct = limitBytes > 0 ? Math.min(100, (h.used_bytes / limitBytes) * 100) : (rem > 0 ? 100 : (h.used_bytes > 0 ? 18 : 0));
@@ -3436,7 +3544,7 @@
         }
         const badgeSlot = card.querySelector('[data-qrole="badge"]');
         const nextBadge = rem > 0
-          ? `<span class="chip status-quota-wait" data-quota-reset="${esc(h.reset_at)}">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) }))}</span>`
+          ? `<span class="chip status-quota-wait" data-quota-reset="${esc(hostCooldownResetAt(h, nowSec))}">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) }))}</span>`
           : `<span class="chip status-completed">${esc(t("quotas.ready", "Ready"))}</span>`;
         if (badgeSlot && badgeSlot.dataset.prev !== nextBadge) {
           badgeSlot.dataset.prev = nextBadge;
@@ -3475,7 +3583,7 @@
 
     state.renderedQuotaKeys = nextKeys;
     container.innerHTML = hosts.map((h) => {
-      const rem = h.reset_at > nowSec ? Math.ceil(h.reset_at - nowSec) : 0;
+      const rem = hostCooldownRemaining(h, nowSec);
       const limitBytes = Number(h.soft_limit_bytes || 0);
       const winHours = Math.max(1, Math.round(Number(h.window_seconds || 3600) / 3600));
       const pct = limitBytes > 0 ? Math.min(100, (h.used_bytes / limitBytes) * 100) : (rem > 0 ? 100 : (h.used_bytes > 0 ? 18 : 0));
@@ -3483,7 +3591,7 @@
         ? `${formatBytes(h.used_bytes)} / ~${formatBytes(limitBytes)} (${winHours}h)`
         : t("quotas.transferred_win", "{size} transferred ({hours}h window)", { size: formatBytes(h.used_bytes), hours: winHours });
       const statusBadge = rem > 0
-        ? `<span class="chip status-quota-wait" data-quota-reset="${esc(h.reset_at)}">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) }))}</span>`
+        ? `<span class="chip status-quota-wait" data-quota-reset="${esc(hostCooldownResetAt(h, nowSec))}">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) }))}</span>`
         : `<span class="chip status-completed">${esc(t("quotas.ready", "Ready"))}</span>`;
       const scopeBadge = h.quota_scope === "global"
         ? `<span class="chip chip-global-cap" title="${esc(t("quotas.global_cap_tip", "Account or link-wide quota enforced by host — IP rotation cannot reset this cap"))}">${esc(t("quotas.global_cap", "Global Cap"))}</span>`
@@ -3520,6 +3628,7 @@
   // ---------------- Proxies & IP Rotation Controller ----------------
   function resetClearProxiesConfirm() {
     state.clearProxiesConfirmUntil = 0;
+    state.clearProxiesConfirmCount = 0;
     const btn = $("#btn-proxy-clear");
     if (btn) {
       btn.textContent = t("proxy.btn_clear", "Clear All");
@@ -3578,7 +3687,7 @@
     } else if (payload.summary && typeof payload.summary === "object") {
       state.proxySummary = payload.summary;
     } else {
-      state.proxySummary = getProxySummary();
+      state.proxySummary = getProxySummary(true);
     }
     renderProxyList();
     renderTelemetry();
@@ -3612,14 +3721,15 @@
       }
     }
 
-    if (!proxies.length && state.clearProxiesConfirmUntil) {
+    // Pool size changed while armed (add/preset/remove/backend event) → stale "Clear All (N)?" count; disarm.
+    if (state.clearProxiesConfirmUntil && proxies.length !== state.clearProxiesConfirmCount) {
       resetClearProxiesConfirm();
     }
     if (clearBtn) {
       clearBtn.classList.toggle("hidden", proxies.length === 0);
-      if (!state.clearProxiesConfirmUntil) {
-        clearBtn.textContent = t("proxy.btn_clear", "Clear All");
-      }
+      clearBtn.textContent = state.clearProxiesConfirmUntil
+        ? t("proxy.btn_clear_confirm", "Clear All ({count})?", { count: state.clearProxiesConfirmCount })
+        : t("proxy.btn_clear", "Clear All");
     }
     if (testAllBtn) {
       testAllBtn.disabled = proxies.length === 0 || state.testingAllProxies;
@@ -3670,7 +3780,9 @@
             ? `${lastIp} • ${Math.round(latMs)} ms`
             : lastIp
               ? lastIp
-              : `${Math.round(latMs)} ms`;
+              : latMs > 0
+                ? `${Math.round(latMs)} ms`
+                : t("quotas.ready", "Ready");
         }
 
         const torBadge = p.tor_isolate
@@ -5856,13 +5968,14 @@
           callBackend("proxy_clear", {})
             .then((res) => {
               state.proxies = [];
-              state.proxySummary = getProxySummary();
+              state.proxySummary = getProxySummary(true);
               applyProxyPayload(res || { proxies: [] });
             })
             .catch((err) => showToast("Clear Proxies Failed", redactProxyDisplay(err.message), "error"));
           return;
         }
         state.clearProxiesConfirmUntil = now + 4000;
+        state.clearProxiesConfirmCount = count;
         clearProxyBtn.textContent = t("proxy.btn_clear_confirm", "Clear All ({count})?", { count });
         clearProxyBtn.classList.add("btn-danger-outline");
         setTimeout(() => {
@@ -5896,6 +6009,7 @@
         if (rmBtn) {
           const pid = rmBtn.dataset.proxyRm;
           state.proxies = state.proxies.filter((x) => x.id !== pid);
+          state.proxySummary = getProxySummary(true);
           renderProxyList();
           renderTelemetry();
           callBackend("proxy_remove", { id: pid })
@@ -6405,7 +6519,7 @@
       const directRouteEls = $$("[data-route-direct-reset]");
       const nowSec = Date.now() / 1000;
       const quotaHosts = (state.quotas && state.quotas.hosts) || [];
-      const liveCooldowns = quotaHosts.filter((h) => h.reset_at > nowSec).length;
+      const liveCooldowns = quotaHosts.filter((h) => hostCooldownResetAt(h, nowSec) > 0).length;
       let liveRouteCds = 0;
       quotaHosts.forEach((h) => {
         if (Array.isArray(h.route_cooldowns)) {
@@ -6563,6 +6677,7 @@
           activeEl.blur();
           return;
         }
+        if (resetAllArmedConfirms()) return;
         if (state.inspectedId) {
           state.inspectedId = null;
           renderInspector(false);

@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""Comprehensive unit and real loopback integration tests for AetherDL v1.6.0 proxy core."""
+"""Comprehensive unit and real loopback integration tests for AetherDL v1.6.x proxy core."""
 
 from __future__ import annotations
 
@@ -360,7 +360,7 @@ class _LoopbackHttpProxyServer:
 class ProxyCoreTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.blob = b"AetherDL-v1.6.0-Proxy-Payload-" * 512
+        cls.blob = b"AetherDL-v1.6.x-Proxy-Payload-" * 512
 
         class _OriginHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002

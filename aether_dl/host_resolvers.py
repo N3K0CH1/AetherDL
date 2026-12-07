@@ -468,12 +468,11 @@ def _export_client_cookies(client: httpx.Client, target_url: str, *extra_hosts: 
     if not allowed_hosts:
         return ""
     now_ts = time.time()
-    pairs: list[str] = []
-    seen: set[str] = set()
+    matched: list[tuple[int, int, str, str]] = []
     try:
         for c in jar:
             cname = str(getattr(c, "name", "") or "")
-            if not cname or cname in seen:
+            if not cname:
                 continue
             dom = str(getattr(c, "domain", "") or "").lstrip(".").lower()
             if not dom:
@@ -491,10 +490,17 @@ def _export_client_cookies(client: httpx.Client, target_url: str, *extra_hosts: 
                     target_path == cpath or target_path.startswith(cpath.rstrip("/") + "/")
                 ):
                     continue
-            seen.add(cname)
-            pairs.append(f"{cname}={getattr(c, 'value', '')}")
+            matched.append((len(cpath), len(dom), cname, str(getattr(c, "value", "") or "")))
     except Exception:
         return ""
+    matched.sort(key=lambda item: (-item[0], -item[1]))
+    pairs: list[str] = []
+    seen: set[str] = set()
+    for _plen, _dlen, cname, cval in matched:
+        if cname in seen:
+            continue
+        seen.add(cname)
+        pairs.append(f"{cname}={cval}")
     return "; ".join(pairs)
 
 
@@ -1441,6 +1447,7 @@ def _resolve_github(url: str, *, proxy_url: str | None = None) -> list[GrabbedIt
             with _make_resolver_client(
                 proxy_url=proxy_url,
                 target_url=api_url,
+                follow_redirects=True,
                 timeout=httpx.Timeout(12.0, connect=6.0),
                 headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
             ) as client:
@@ -1800,27 +1807,38 @@ def _resolve_workupload(
             headers={"User-Agent": USER_AGENT},
             cookies=cookies,
         ) as client:
-            file_r = client.get(f"https://workupload.com/file/{fid}", headers=_browser_headers("https://workupload.com/"))
-            gate0 = detect_captcha_or_challenge(file_r.text, file_r.status_code)
+            direct_item, file_status, _file_eff, file_html = _fetch_html_or_direct(
+                client,
+                f"https://workupload.com/file/{fid}",
+                "Workupload",
+                headers=_browser_headers("https://workupload.com/"),
+            )
+            if direct_item is not None:
+                return [direct_item]
+            gate0 = detect_captcha_or_challenge(file_html, file_status)
             if gate0:
                 return [_make_error_item(url, "Workupload", gate0, can_open_browser=True)]
-            cd0 = _check_html_cooldown(file_r.text, "workupload", "Workupload", raise_on_cooldown=raise_on_cooldown)
+            cd0 = _check_html_cooldown(file_html, "workupload", "Workupload", raise_on_cooldown=raise_on_cooldown)
             if cd0:
                 return [_make_error_item(url, "Workupload", cd0, can_open_browser=True)]
-            if file_r.status_code == 404:
+            if file_status == 404:
                 return [_make_error_item(url, "Workupload", "Workupload file not found (HTTP 404).", can_open_browser=False)]
 
-            start_r = client.get(
+            direct_start, start_status, start_eff, start_html = _fetch_html_or_direct(
+                client,
                 f"https://workupload.com/start/{fid}",
+                "Workupload",
                 headers=_browser_headers(f"https://workupload.com/file/{fid}"),
             )
-            gate = detect_captcha_or_challenge(start_r.text, start_r.status_code)
+            if direct_start is not None:
+                return [direct_start]
+            gate = detect_captcha_or_challenge(start_html, start_status)
             if gate:
                 return [_make_error_item(url, "Workupload", gate, can_open_browser=True)]
 
             api_r = client.get(
                 f"https://workupload.com/api/file/getDownloadServer/{fid}",
-                headers={"Referer": str(start_r.url), "X-Requested-With": "XMLHttpRequest"},
+                headers={"Referer": start_eff, "X-Requested-With": "XMLHttpRequest"},
             )
             gate2 = detect_captcha_or_challenge(api_r.text, api_r.status_code)
             if gate2:
@@ -1838,8 +1856,8 @@ def _resolve_workupload(
             direct = str(((payload.get("data") or {}).get("url")) or "").strip()
             if not direct:
                 return [_make_error_item(url, "Workupload", "Workupload did not return a download server URL", can_open_browser=True)]
-            cookie_str = _scoped_cookie_header(client, direct, str(start_r.url), "workupload.com")
-            extra = {"Referer": str(start_r.url)}
+            cookie_str = _scoped_cookie_header(client, direct, start_eff, "workupload.com")
+            extra = {"Referer": start_eff}
             if cookie_str:
                 extra["Cookie"] = cookie_str
             info = _call_probe_http(direct, extra_headers=extra, cookies=cookies, client=client, proxy_url=proxy_url)

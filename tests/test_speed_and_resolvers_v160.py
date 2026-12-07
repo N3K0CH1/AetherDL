@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""v1.6.0 tests for MEGA proxy/509 exact prefix resume & adaptive chunks, HostCooldownDetected, yt-dlp proxy, and BitTorrent RPC/libtorrent tuning."""
+"""v1.6.x tests for MEGA proxy/509 exact prefix resume & adaptive chunks, HostCooldownDetected, yt-dlp proxy, and BitTorrent RPC/libtorrent tuning."""
 
 from __future__ import annotations
 

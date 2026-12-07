@@ -562,6 +562,8 @@ class _RawBencode:
 
 
 _MAX_BENCODE_DEPTH = 64
+MAX_MAGNET_TORRENT_BYTES = 10 * 1024 * 1024  # same 10 MB cap as local .torrent imports
+_REAL_HTTPX_CLIENT_CLS = httpx.Client
 
 
 def _bdecode_next(
@@ -1039,6 +1041,9 @@ def fetch_magnet_torrent_bytes(
         f"https://itorrents.org/torrent/{hex_hash}.torrent",
     )
     headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"}
+    # Hard wall-clock + size bounds: httpx timeouts are per-socket-operation, so a slow-drip or oversized
+    # (possibly proxy-injected) response could otherwise stall LinkGrabber or exhaust memory.
+    wall_deadline = time.monotonic() + max(0.5, float(timeout)) * 2.0
     try:
         with _make_torrent_http_client(
             proxy_url=proxy_url,
@@ -1049,10 +1054,32 @@ def fetch_magnet_torrent_bytes(
         ) as client:
             for cache_url in cache_urls:
                 try:
-                    resp = client.get(cache_url)
-                    if resp.status_code != 200 or not resp.content:
+                    if not isinstance(client, _REAL_HTTPX_CLIENT_CLS):
+                        # Minimal / shimmed clients without streaming: bounded post-hoc check only
+                        resp_l = client.get(cache_url)
+                        raw_l = resp_l.content if resp_l.status_code == 200 else b""
+                        if not raw_l or len(raw_l) > MAX_MAGNET_TORRENT_BYTES:
+                            continue
+                        meta_l = parse_torrent_bytes(raw_l)
+                        if str(meta_l.get("info_hash") or "").lower() == hex_hash.lower():
+                            return raw_l
                         continue
-                    raw = resp.content
+                    with client.stream("GET", cache_url) as resp:
+                        if resp.status_code != 200:
+                            continue
+                        clen_raw = (resp.headers.get("content-length") or "").strip()
+                        if clen_raw.isdigit() and int(clen_raw) > MAX_MAGNET_TORRENT_BYTES:
+                            continue
+                        buf = bytearray()
+                        oversized = False
+                        for piece in resp.iter_bytes():
+                            buf.extend(piece)
+                            if len(buf) > MAX_MAGNET_TORRENT_BYTES or time.monotonic() > wall_deadline:
+                                oversized = True
+                                break
+                        if oversized or not buf:
+                            continue
+                    raw = bytes(buf)
                     meta = parse_torrent_bytes(raw)
                     if str(meta.get("info_hash") or "").lower() == hex_hash.lower():
                         return raw
@@ -1849,6 +1876,7 @@ class LibtorrentSessionManager:
         self._max_peers = 100
         self._enable_dht = True
         self._seq_counter = 0
+        self._closed = False
         _register_daemon_atexit(self)
 
     @staticmethod
@@ -1935,6 +1963,8 @@ class LibtorrentSessionManager:
         lt = self._require_lt()
 
         with self._lock:
+            if self._closed:
+                raise RuntimeError("libtorrent session is shutting down")
             lport = max(1024, min(65535, int(listen_port)))
             peers_n = max(10, min(500, int(max_peers)))
             self._max_peers = peers_n
@@ -2377,6 +2407,7 @@ class LibtorrentSessionManager:
 
     def shutdown(self) -> None:
         with self._lock:
+            self._closed = True
             if self._ses is not None and self._enable_dht:
                 lt = _import_libtorrent()
                 dht_path = _lt_dht_state_path()

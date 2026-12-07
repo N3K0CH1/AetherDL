@@ -66,10 +66,11 @@ AetherDL is designed so that secrets stay local, traffic goes where you configur
 - Auth headers, `extra_headers` and `torrent-b64://` blobs are stripped from UI snapshots.
 
 ### 🛡️ Proxy isolation (`Always Use Proxy Pool`)
-- In **`Always Use Proxy Pool`** mode the route selector **never falls back to a direct connection**. If no healthy proxy is available, transfers wait (`NoHealthyProxyError`) instead of leaking your IP.
-- `socks5h://` resolves DNS remotely. Chromium capture sessions use `--proxy-server` together with a loopback-only bypass list. WebKitGTK uses `WebKit.NetworkProxySettings`. Authenticated SOCKS5 in Chromium goes through a loopback-only RFC 1928/1929 `LocalSocksHttpRelay`.
+- In **`Always Use Proxy Pool`** mode the route selector **never falls back to a direct connection** (including auto-reconnect public-IP probes, PyPI update checks and `pip` engine upgrades, which tunnel SOCKS5/Tor through `LocalSocksHttpRelay` and strip ambient proxy environment variables). If no healthy proxy is available, operations fail closed (`NoHealthyProxyError`) instead of leaking your IP.
+- `socks5h://` resolves DNS remotely. Chromium capture sessions use `--proxy-server` together with a loopback-only bypass list. WebKitGTK uses isolated ephemeral `WebKit.NetworkSession` instances with `WebKit.NetworkProxySettings`. Authenticated SOCKS5 in Chromium goes through a loopback-only RFC 1928/1929 `LocalSocksHttpRelay` that strips `Proxy-*` headers on plain-HTTP requests.
 - Captured CDN links stay pinned to the exit IP (or rotating `{session}` token) that created them.
 - Loopback BitTorrent RPC clients use `trust_env=False`, so environment proxy variables can never redirect local daemon traffic.
+- All credential-redaction, proxy-isolation, cookie-scoping (`0o600`/`0o700`), and XSS/attribute-escaping invariants across all 12 languages are continuously verified by the **245-test** zero-warning regression suite in CI.
 
 ### 🧲 Private tracker passkey isolation
 - Private `.torrent` / magnet downloads turn off DHT, PEX and LPD.

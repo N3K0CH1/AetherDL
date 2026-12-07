@@ -347,6 +347,10 @@ def _from_browser(key: str) -> CookieResult:
             fd = os.open(str(tmp_dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             os.close(fd)
             jar.save(str(tmp_dest), ignore_discard=True, ignore_expires=True)
+            try:
+                os.chmod(tmp_dest, 0o600)
+            except OSError:
+                pass
             _sanitize_netscape_file(tmp_dest)
             os.replace(tmp_dest, dest)
             tmp_dest = None
@@ -460,6 +464,10 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
         return {}
     runs_dir = _cache_dir() / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        runs_dir.chmod(0o700)
+    except OSError:
+        pass
     # Prune old per-run cookie copies (> 1 hour old)
     cutoff = time.time() - 3600
     try:

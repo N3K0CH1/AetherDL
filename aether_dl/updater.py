@@ -20,11 +20,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote, urlparse
 
 import httpx
 
+from .net_utils import make_http_client, normalize_proxy_url
 from .platform_utils import find_binary
-from .proxy_manager import redact_proxy_secrets
+from .proxy_manager import _acquire_socks_http_relay, redact_proxy_secrets
 
 
 MANAGED_PACKAGES: list[dict[str, str]] = [
@@ -318,7 +320,57 @@ def _select_compatible_simple_version(pkg_name: str, payload: dict[str, Any]) ->
     return best[1] if best is not None else ""
 
 
-def fetch_latest_pypi_version(pkg_name: str, client: httpx.Client | None = None) -> str:
+def _proxy_secret_list(
+    proxy_url: str | None = None,
+    pip_proxy_url: str | None = None,
+) -> list[str] | None:
+    secrets: list[str] = []
+    for raw in (proxy_url, pip_proxy_url):
+        if not raw:
+            continue
+        try:
+            pw = urlparse(str(raw).strip()).password
+            if pw:
+                secrets.append(pw)
+                uq = unquote(pw)
+                if uq and uq != pw:
+                    secrets.append(uq)
+        except Exception:
+            pass
+    return secrets or None
+
+
+def _resolve_pip_proxy_arg(
+    proxy_url: str | None = None,
+    pip_proxy_url: str | None = None,
+) -> str:
+    """Return an HTTP/HTTPS proxy URL suitable for `pip install --proxy`, tunneling SOCKS5 via LocalSocksHttpRelay."""
+    explicit = (pip_proxy_url or "").strip()
+    if explicit:
+        return explicit
+    norm = normalize_proxy_url(proxy_url)
+    if not norm:
+        return ""
+    parsed = urlparse(norm)
+    scheme = (parsed.scheme or "").lower()
+    if scheme in ("socks5", "socks5h") and parsed.hostname and parsed.port:
+        relay = _acquire_socks_http_relay(
+            socks_host=parsed.hostname,
+            socks_port=int(parsed.port),
+            username=unquote(parsed.username) if parsed.username is not None else "",
+            password=unquote(parsed.password) if parsed.password is not None else "",
+            remote_dns=(scheme != "socks5"),
+        )
+        return relay.proxy_url
+    return norm
+
+
+def fetch_latest_pypi_version(
+    pkg_name: str,
+    client: httpx.Client | None = None,
+    *,
+    proxy_url: str | None = None,
+) -> str:
     """Fetch the latest compatible stable version using lightweight PEP 691 Simple JSON (fallback: /pypi/<pkg>/json)."""
     simple_url = f"https://pypi.org/simple/{pkg_name}/"
     legacy_url = f"https://pypi.org/pypi/{pkg_name}/json"
@@ -340,22 +392,34 @@ def fetch_latest_pypi_version(pkg_name: str, client: httpx.Client | None = None)
     if client is not None:
         return _query(client)
 
-    with httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=True) as c:
+    with make_http_client(
+        proxy_url=proxy_url,
+        target_url="https://pypi.org/simple/",
+        timeout=httpx.Timeout(10.0, connect=5.0),
+        follow_redirects=True,
+    ) as c:
         return _query(c)
 
 
 def check_package_updates(
     fetch_fn: Callable[[str], str] | None = None,
+    *,
+    proxy_url: str | None = None,
 ) -> dict[str, Any]:
     """Compare installed managed packages against latest PyPI releases."""
     installed = get_installed_versions()
     results: list[dict[str, Any]] = []
+    extra_secrets = _proxy_secret_list(proxy_url)
 
     def check_one(pkg: dict[str, str], client: httpx.Client | None) -> dict[str, Any]:
         name = pkg["name"]
         current = installed.get(name)
         try:
-            latest = fetch_fn(name) if fetch_fn is not None else fetch_latest_pypi_version(name, client)
+            latest = (
+                fetch_fn(name)
+                if fetch_fn is not None
+                else fetch_latest_pypi_version(name, client, proxy_url=proxy_url)
+            )
             if current is None:
                 status = "not_installed"
                 update_avail = True
@@ -382,7 +446,7 @@ def check_package_updates(
                 "latest_version": None,
                 "update_available": False,
                 "status": "error",
-                "error": redact_proxy_secrets(str(exc))[:180],
+                "error": redact_proxy_secrets(str(exc), extra_secrets)[:180],
             }
 
     if fetch_fn is not None:
@@ -391,7 +455,12 @@ def check_package_updates(
             for fut in futures:
                 results.append(fut.result())
     else:
-        with httpx.Client(timeout=httpx.Timeout(8.0, connect=5.0), follow_redirects=True) as client:
+        with make_http_client(
+            proxy_url=proxy_url,
+            target_url="https://pypi.org/simple/",
+            timeout=httpx.Timeout(8.0, connect=5.0),
+            follow_redirects=True,
+        ) as client:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 futures = [pool.submit(check_one, pkg, client) for pkg in MANAGED_PACKAGES]
                 for fut in futures:
@@ -410,7 +479,12 @@ def check_package_updates(
 _update_lock = threading.Lock()
 
 
-def update_packages(package_names: list[str]) -> dict[str, Any]:
+def update_packages(
+    package_names: list[str],
+    *,
+    proxy_url: str | None = None,
+    pip_proxy_url: str | None = None,
+) -> dict[str, Any]:
     """Upgrade one or more whitelisted managed packages using pip inside sys.executable."""
     if not package_names:
         raise ValueError("No packages specified for update")
@@ -445,6 +519,8 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
         before_vers = get_installed_versions()
         core_names = [n for n in valid_names if n not in BINARY_ONLY_OPTIONAL_PACKAGES]
         opt_bin_names = [n for n in valid_names if n in BINARY_ONLY_OPTIONAL_PACKAGES]
+        eff_pip_proxy = _resolve_pip_proxy_arg(proxy_url, pip_proxy_url)
+        extra_secrets = _proxy_secret_list(proxy_url, eff_pip_proxy)
         base_pip = [
             sys.executable,
             "-m",
@@ -455,17 +531,24 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
             "--no-input",
             "--disable-pip-version-check",
         ]
+        pip_env: dict[str, str] | None = None
+        if eff_pip_proxy:
+            base_pip.extend(["--proxy", eff_pip_proxy])
+            pip_env = dict(os.environ)
+            for env_k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "PIP_PROXY"):
+                pip_env.pop(env_k, None)
         output_chunks: list[str] = []
         succeeded_names: list[str] = []
         optional_warnings: list[str] = []
 
         if core_names:
+            run_kw_core: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 180}
+            if pip_env is not None:
+                run_kw_core["env"] = pip_env
             try:
                 proc = subprocess.run(
                     [*base_pip, *core_names],
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
+                    **run_kw_core,
                 )
             except (subprocess.TimeoutExpired, OSError) as exc:
                 return {
@@ -473,13 +556,13 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
                     "updated_names": [],
                     "restart_recommended": False,
                     "output_tail": "",
-                    "error": redact_proxy_secrets(f"Package update failed: {exc}"),
+                    "error": redact_proxy_secrets(f"Package update failed: {exc}", extra_secrets),
                 }
             out_core = "\n".join(line for line in [proc.stdout.strip(), proc.stderr.strip()] if line)
             if out_core:
-                output_chunks.append(redact_proxy_secrets(out_core))
+                output_chunks.append(redact_proxy_secrets(out_core, extra_secrets))
             if proc.returncode != 0:
-                tail = redact_proxy_secrets("\n".join(out_core.splitlines()[-12:])) if out_core else ""
+                tail = redact_proxy_secrets("\n".join(out_core.splitlines()[-12:]), extra_secrets) if out_core else ""
                 return {
                     "ok": False,
                     "updated_names": [],
@@ -492,19 +575,20 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
         # Install binary-only optional packages (e.g. deno) separately with --only-binary=:all:
         # so an unavailable platform wheel never blocks yt-dlp/httpx updates.
         for opt_pkg in opt_bin_names:
+            run_kw_opt: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 120}
+            if pip_env is not None:
+                run_kw_opt["env"] = pip_env
             try:
                 proc_opt = subprocess.run(
                     [*base_pip, "--only-binary=:all:", opt_pkg],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
+                    **run_kw_opt,
                 )
             except (subprocess.TimeoutExpired, OSError) as exc:
-                optional_warnings.append(redact_proxy_secrets(f"{opt_pkg}: {exc}"))
+                optional_warnings.append(redact_proxy_secrets(f"{opt_pkg}: {exc}", extra_secrets))
                 continue
             out_opt = "\n".join(line for line in [proc_opt.stdout.strip(), proc_opt.stderr.strip()] if line)
             if out_opt:
-                output_chunks.append(redact_proxy_secrets(out_opt))
+                output_chunks.append(redact_proxy_secrets(out_opt, extra_secrets))
             if proc_opt.returncode == 0:
                 succeeded_names.append(opt_pkg)
             else:
@@ -514,7 +598,10 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
                 else:
                     last_err = next((ln.strip() for ln in reversed(out_opt.splitlines()) if ln.strip()), "")
                     optional_warnings.append(
-                        redact_proxy_secrets(f"{opt_pkg}: {last_err or f'pip exited with code {proc_opt.returncode}'}")
+                        redact_proxy_secrets(
+                            f"{opt_pkg}: {last_err or f'pip exited with code {proc_opt.returncode}'}",
+                            extra_secrets,
+                        )
                     )
 
         if "deno" in succeeded_names:
@@ -537,7 +624,7 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
                 "error": "; ".join(optional_warnings),
             }
 
-        check_res = check_package_updates()
+        check_res = check_package_updates(proxy_url=proxy_url)
         after_vers = {p["name"]: p.get("current_version") for p in check_res.get("packages") or []}
         actually_changed = any(after_vers.get(n) != before_vers.get(n) for n in succeeded_names)
         return {

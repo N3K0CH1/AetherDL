@@ -342,6 +342,11 @@ class QuotaTracker:
             self.db.clear_host_cooldown(host_key, route_id=route_id)
             self._invalidate_cache()
 
+    def clear_route_cooldowns(self, route_id: str | None = None) -> None:
+        if hasattr(self.db, "clear_route_cooldowns"):
+            self.db.clear_route_cooldowns(route_id=route_id)
+            self._invalidate_cache()
+
     def reset_usage(self, host_key: str) -> None:
         if host_key:
             self.db.reset_host_quota_bytes(host_key)
@@ -392,6 +397,7 @@ class QuotaTracker:
 
         hosts_out: list[dict[str, Any]] = []
         active_cooldowns = 0
+        active_route_cooldowns = 0
         next_reset_at = 0.0
 
         for hkey in all_keys:
@@ -427,6 +433,29 @@ class QuotaTracker:
             if remaining > 0 and pct < 100.0 and soft > 0:
                 pct = 100.0
 
+            direct_rc = next((rc for rc in route_cds if rc["route_id"] == "direct"), None)
+            direct_reset = float(direct_rc["reset_at"]) if direct_rc else 0.0
+            direct_rem = int(direct_rc["remaining_seconds"]) if direct_rc else 0
+            if direct_rc is None and not route_cds and remaining > 0:
+                # Legacy DB without per-route rows: host-level cooldown IS the direct route
+                direct_reset = reset_at
+                direct_rem = remaining
+            circuit_bases = {
+                str(rc["route_id"]).split("#", 1)[0]
+                for rc in route_cds
+                if "#" in str(rc["route_id"])
+            }
+            proxy_cooling = sum(
+                1
+                for rc in route_cds
+                if rc["route_id"] != "direct"
+                and ("#" in str(rc["route_id"]) or str(rc["route_id"]) not in circuit_bases)
+            )
+            has_direct_cooling = direct_rc is not None or (not route_cds and remaining > 0)
+            route_cooling = proxy_cooling + (1 if has_direct_cooling else 0)
+            active_route_cooldowns += route_cooling
+            earliest_reset = min((float(rc["reset_at"]) for rc in route_cds), default=(reset_at if remaining > 0 else 0.0))
+
             hosts_out.append(
                 {
                     "host": hkey,
@@ -443,6 +472,11 @@ class QuotaTracker:
                     "usage_scope": "Est. this device",
                     "quota_scope": str(meta.get("quota_scope", "ip")),
                     "route_cooldowns": route_cds,
+                    "direct_remaining_seconds": direct_rem,
+                    "direct_reset_at": direct_reset if direct_rem > 0 else 0.0,
+                    "proxy_cooling_count": proxy_cooling,
+                    "route_cooling_count": route_cooling,
+                    "earliest_reset_at": earliest_reset if route_cooling > 0 else 0.0,
                 }
             )
 
@@ -457,6 +491,7 @@ class QuotaTracker:
         result = {
             "hosts": hosts_out,
             "active_cooldowns": active_cooldowns,
+            "active_route_cooldowns": active_route_cooldowns,
             "next_reset_seconds": max(0, int(round(next_reset_at - now))) if next_reset_at > now else 0,
         }
         with self._cache_lock:

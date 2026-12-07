@@ -807,6 +807,28 @@ def _stream_mega_parallel(
                 on_chunks_update([], base_offset, total_size)
         raise
 
+    truncated_flag = [False]
+    finished_ok = [False]
+
+    def _truncate_to_prefix() -> int:
+        """Shrink a preallocated .aetherpart back to the contiguous decrypted prefix (zero-filled holes never survive)."""
+        prefix = base_offset
+        for ch in chunks:
+            if ch["start"] != prefix:
+                break
+            prefix = ch["current"]
+            if ch["current"] <= ch["end"]:
+                break
+        prefix = max(base_offset, min(prefix, total_size))
+        os.ftruncate(fd, prefix)
+        truncated_flag[0] = True
+        with cb_lock:
+            if on_chunks_update is not None:
+                on_chunks_update([], prefix, total_size)
+            else:
+                on_chunk(prefix, total_size)
+        return prefix
+
     try:
         lock = threading.Lock()
         abort_ev = threading.Event()
@@ -953,22 +975,6 @@ def _stream_mega_parallel(
                         errors.append(exc)
                         abort_ev.set()
 
-        def _truncate_to_prefix() -> int:
-            prefix = base_offset
-            for ch in chunks:
-                if ch["start"] != prefix:
-                    break
-                prefix = ch["current"]
-                if ch["current"] <= ch["end"]:
-                    break
-            os.ftruncate(fd, prefix)
-            with cb_lock:
-                if on_chunks_update is not None:
-                    on_chunks_update([], prefix, total_size)
-                else:
-                    on_chunk(prefix, total_size)
-            return prefix
-
         quota_err = next((e for e in errors if isinstance(e, MegaQuotaExceeded)), None)
         if quota_err is not None:
             _truncate_to_prefix()
@@ -997,6 +1003,7 @@ def _stream_mega_parallel(
         if final_done < total_size:
             _truncate_to_prefix()
             raise RuntimeError(f"Incomplete MEGA parallel stream ({final_done} / {total_size} bytes received)")
+        finished_ok[0] = True
         return True
     except (MegaQuotaExceeded, MegaPermanentError):
         raise
@@ -1006,6 +1013,14 @@ def _stream_mega_parallel(
             raise san from None
         raise
     finally:
+        # CRITICAL: any unexpected failure after preallocation (e.g. proxy client construction error,
+        # socksio missing, OSError) must NEVER leave a full-size zero-filled .aetherpart behind, otherwise
+        # the single-stream fallback / next route would see st_size == total_size and declare it complete!
+        if not finished_ok[0] and not truncated_flag[0]:
+            try:
+                _truncate_to_prefix()
+            except Exception:
+                pass
         os.close(fd)
 
 

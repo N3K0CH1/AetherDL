@@ -627,6 +627,11 @@ class AetherWindow(Gtk.ApplicationWindow):
         self.capture_manager.clear_session_data(on_done=callback)
 
     def _shutdown_resources(self) -> None:
+        """Release every child process, socket and DB handle (close + in-app restart before os.execv).
+
+        Each step is isolated so one failing subsystem can never skip the remaining teardown (which
+        would orphan aria2c / qbittorrent-nox / transmission-daemon / rtorrent / Chromium across restart).
+        """
         if self._resources_shut_down:
             return
         self._resources_shut_down = True
@@ -641,10 +646,34 @@ class AetherWindow(Gtk.ApplicationWindow):
             except Exception:
                 pass
             self._clip_handler_id = None
-        self.bridge.shutdown()
-        self.capture_manager.close_window(force=True)
-        self.downloader.shutdown()
-        self.db.close()
+
+        def _capture_teardown() -> None:
+            cm = self.capture_manager
+            fn = getattr(cm, "shutdown", None)
+            if callable(fn):
+                fn()
+            else:
+                cm.close_window(force=True)
+
+        for step in (
+            self.bridge.shutdown,
+            _capture_teardown,
+            self.downloader.shutdown,
+            self.db.close,
+        ):
+            try:
+                step()
+            except Exception as exc:  # noqa: BLE001 - keep tearing down the rest
+                try:
+                    print(f"AetherDL shutdown step failed: {redact_proxy_secrets(str(exc))}", file=sys.stderr)
+                except Exception:
+                    pass
+        if self._notif_ready and Notify is not None:
+            try:
+                Notify.uninit()
+            except Exception:
+                pass
+            self._notif_ready = False
 
     def restart_app(self) -> bool:
         """Request a clean GTK/D-Bus exit followed by re-exec in main.py."""
@@ -672,6 +701,19 @@ class AetherApplication(Gtk.Application):
         )
         self._window: AetherWindow | None = None
         self._restart_requested: bool = False
+        # Strong refs to every window ever created so main() can guarantee teardown before exit/os.execv
+        # even if the window was destroyed without a close-request (app.quit(), session logout, ...).
+        self._cleanup_windows: list[AetherWindow] = []
+
+    def shutdown_all_resources(self) -> None:
+        """Idempotently release child processes/sockets/DB of every window (safe to call repeatedly)."""
+        windows = list(self._cleanup_windows)
+        self._cleanup_windows.clear()
+        for win in windows:
+            try:
+                win._shutdown_resources()
+            except Exception:
+                pass
 
     def _on_window_destroy(self, *_args: object) -> None:
         self._window = None
@@ -680,6 +722,7 @@ class AetherApplication(Gtk.Application):
         if self._window is None:
             self._window = AetherWindow(self)
             self._window.connect("destroy", self._on_window_destroy)
+            self._cleanup_windows.append(self._window)
         self._window.present()
 
     def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:

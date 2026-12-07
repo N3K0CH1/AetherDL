@@ -474,11 +474,12 @@ trap cleanup EXIT
 # Avoid pipefail SIGPIPE when tar finishes reading before tail closes
 (set +o pipefail; tail -n +"$PAYLOAD_LINE" "$0" | tar -xz -C "$TMP_EXTRACT")
 PKG_SUBDIR="$(set +o pipefail; find "$TMP_EXTRACT" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-if [[ -z "${PKG_SUBDIR:-}" || ! -x "$PKG_SUBDIR/install.sh" ]]; then
+if [[ -z "${PKG_SUBDIR:-}" || ! -f "$PKG_SUBDIR/install.sh" ]]; then
   echo "ERROR: Extracted installer payload is incomplete." >&2
   exit 1
 fi
-"$PKG_SUBDIR/install.sh" "$@"
+# Invoke through bash so installs still work when $TMPDIR (/tmp) is mounted noexec
+bash "$PKG_SUBDIR/install.sh" "$@"
 exit 0
 __ARCHIVE_BELOW__
 HEADER_EOF

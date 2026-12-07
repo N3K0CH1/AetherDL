@@ -34,7 +34,7 @@ Multi-chunk HTTP, 4K media, BitTorrent, native MEGA and 30+ file hosters, with p
   <img src="docs/screenshots/hero-dark.png" alt="AetherDL Downloads view with the docked Transfer Inspector, multi-chunk progress, proxy route chip and live throughput sparkline" width="100%" />
 </picture>
 
-<sub>This screenshot follows your GitHub theme: <strong>Dark Obsidian</strong> 🌙 in dark mode and <strong>Light Pearl</strong> ☀️ in light mode. Native GTK4 + WebKitGTK 6.0, <strong>v1.6.0</strong>.</sub>
+<sub>This screenshot follows your GitHub theme: <strong>Dark Obsidian</strong> 🌙 in dark mode and <strong>Light Pearl</strong> ☀️ in light mode. Native GTK4 + WebKitGTK 6.0, <strong>v1.6.1</strong>.</sub>
 
 </div>
 
@@ -47,7 +47,7 @@ Multi-chunk HTTP, 4K media, BitTorrent, native MEGA and 30+ file hosters, with p
 > **One command, no `sudo`.** The installer puts AetherDL in `~/.local/share/aether-dl` with its own Python `.venv`, checks your GTK4 + WebKitGTK 6.0 bindings, and adds it to your app launcher.
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.6.0/AetherDL-1.6.0-linux-installer.run && chmod +x AetherDL-1.6.0-linux-installer.run && ./AetherDL-1.6.0-linux-installer.run
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.6.1/AetherDL-1.6.1-linux-installer.run && chmod +x AetherDL-1.6.1-linux-installer.run && ./AetherDL-1.6.1-linux-installer.run
 ```
 
 <table>
@@ -79,9 +79,9 @@ curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.6.0/AetherDL-
 <br />
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.6.0/AetherDL-1.6.0-linux.tar.gz
-tar -xzf AetherDL-1.6.0-linux.tar.gz
-cd AetherDL-1.6.0-linux
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.6.1/AetherDL-1.6.1-linux.tar.gz
+tar -xzf AetherDL-1.6.1-linux.tar.gz
+cd AetherDL-1.6.1-linux
 ./install.sh            # ./install.sh --check only verifies system dependencies
 ```
 
@@ -93,8 +93,8 @@ cd AetherDL-1.6.0-linux
 <br />
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.6.0/AetherDL-1.6.0-SHA256SUMS.txt
-sha256sum -c --ignore-missing AetherDL-1.6.0-SHA256SUMS.txt
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.6.1/AetherDL-1.6.1-SHA256SUMS.txt
+sha256sum -c --ignore-missing AetherDL-1.6.1-SHA256SUMS.txt
 ```
 
 </details>
@@ -410,7 +410,7 @@ Debrid services such as Real-Debrid and AllDebrid **flag accounts used from many
 
 ## 🧪 Testing & Contributing
 
-AetherDL ships with a **178-test regression suite that passes with zero warnings**. It covers the HTTP & Stream-First engines, real local SOCKS5 and HTTP-CONNECT proxy servers, failover mid-file, all 5 BitTorrent engines, MEGA crypto, archive encryption detection, SQLite atomicity, resolvers and Debrid, the capture flow and ad shield, and the frontend & i18n running in **JavaScriptCore 6.0**.
+AetherDL ships with a **245-test regression suite that passes with zero warnings**. It covers the HTTP & Stream-First engines, real local SOCKS5 and HTTP-CONNECT proxy servers, mid-file failover and MEGA AES-CTR crash-safe prefix truncation, all 5 BitTorrent engines, archive encryption detection, SQLite tombstone & transaction atomicity, resolvers and Debrid, the capture flow and ad shield, and multi-language workflow fuzzing across **JavaScriptCore 6.0** and headless **GTK4 + WebKitGTK 6.0**.
 
 ```bash
 .venv/bin/python -W error -m compileall -q aether_dl tests

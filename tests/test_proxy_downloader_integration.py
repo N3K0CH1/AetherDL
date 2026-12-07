@@ -220,11 +220,18 @@ class ProxyDownloaderIntegrationTests(unittest.TestCase):
                     self.end_headers()
                     pos = 0
                     step = 65536
+                    release_ev = getattr(cls, "steady_release_ev", None)
+                    mid_hold_done = False
+                    hold_threshold = min(393216, max(step, len(cls.http_blob) // 2))
                     while pos < len(cls.http_blob):
                         self.wfile.write(cls.http_blob[pos : pos + step])
                         self.wfile.flush()
                         pos += step
-                        time.sleep(0.045)
+                        if release_ev is not None and not mid_hold_done and pos >= hold_threshold:
+                            mid_hold_done = True
+                            release_ev.wait(timeout=10.0)
+                        else:
+                            time.sleep(0.045)
                     return
 
                 # 3. IP-bound token download endpoint
@@ -622,7 +629,9 @@ class ProxyDownloaderIntegrationTests(unittest.TestCase):
             ip_file = Path(tmp) / "current_ip.txt"
             ip_file.write_text("203.0.113.10", encoding="utf-8")
             script_ts_file = Path(tmp) / "reconnect_ran_at.txt"
+            release_ev = threading.Event()
             type(self).ip_state_file = str(ip_file)  # type: ignore[attr-defined]
+            type(self).steady_release_ev = release_ev  # type: ignore[attr-defined]
             try:
                 reconnect_cmd = (
                     f'"{sys.executable}" -c "import time, pathlib; '
@@ -678,6 +687,9 @@ class ProxyDownloaderIntegrationTests(unittest.TestCase):
                         host_key="1fichier",
                     )
                     mgr.enqueue_items([dl_quota])
+                    time.sleep(0.15)
+                    self.assertFalse(script_ts_file.exists())
+                    release_ev.set()
 
                     done_a = _wait_for_status(mgr, dl_non_resumable.id, ("completed", "failed", "paused"), timeout=15.0)
                     a_finished_mono = time.monotonic()
@@ -699,9 +711,12 @@ class ProxyDownloaderIntegrationTests(unittest.TestCase):
                         self.http_sha,
                     )
                 finally:
+                    release_ev.set()
                     mgr.shutdown()
                     db.close()
             finally:
+                release_ev.set()
+                type(self).steady_release_ev = None  # type: ignore[attr-defined]
                 type(self).ip_state_file = None  # type: ignore[attr-defined]
 
     def test_ytdlp_proxy_opt_and_earliest_route_quota_auto_resume(self) -> None:

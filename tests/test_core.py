@@ -285,7 +285,19 @@ class AetherCoreTests(unittest.TestCase):
         from aether_dl.models import GrabbedItem
         from aether_dl.platform_utils import detect_js_runtimes
 
-        self.assertIn("deno", detect_js_runtimes())
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as fake_bin_dir:
+            fake_deno = Path(fake_bin_dir) / "deno"
+            fake_deno.write_text("#!/bin/sh\necho deno 2.0.0\n", encoding="utf-8")
+            fake_deno.chmod(0o755)
+            orig_path = os.environ.get("PATH", "")
+            try:
+                with patch.dict(os.environ, {"PATH": f"{fake_bin_dir}{os.pathsep}{orig_path}"}):
+                    runtimes = detect_js_runtimes(force_refresh=True)
+                    self.assertIn("deno", runtimes)
+            finally:
+                detect_js_runtimes(force_refresh=True)
         self.assertTrue(is_media_host("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
         self.assertFalse(is_media_host("https://www.mediafire.com/file/abc/test.zip/file"))
 
@@ -721,12 +733,17 @@ class AetherCoreTests(unittest.TestCase):
                 return "9999.01.01"
             return installed.get(name) or "1.0.0"
 
+        missing_optional = sum(1 for v in installed.values() if v is None)
         res = check_package_updates(fetch_fn=fake_fetch)
-        self.assertEqual(res["updates_available"], 1)
+        self.assertEqual(res["updates_available"], 1 + missing_optional)
         yt_row = next(p for p in res["packages"] if p["name"] == "yt-dlp")
         self.assertTrue(yt_row["update_available"])
         self.assertEqual(yt_row["latest_version"], "9999.01.01")
         self.assertEqual(yt_row["status"], "update_available")
+        for row in res["packages"]:
+            if row["name"] != "yt-dlp" and installed.get(row["name"]) is not None:
+                self.assertFalse(row["update_available"], f"Unexpected update flag for {row['name']}")
+                self.assertEqual(row["status"], "up_to_date")
 
         with self.assertRaises(ValueError):
             update_packages(["not-a-managed-pkg"])

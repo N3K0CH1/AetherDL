@@ -1,0 +1,117 @@
+name: 🗂️ Broken Hoster / Resolver / Capture Recipe
+description: Report a file hoster, Debrid unlock, resolver or Guided Capture flow that stopped working, or request support for a new hoster.
+title: "[Hoster]: <hoster-domain> "
+labels: ["hoster", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        File hosters change their pages often. Reports like this help keep the 30+ resolvers working. 🛠️
+
+        > [!CAUTION]
+        > **Never post private links, premium account credentials, Debrid API keys, cookies, `cookies.txt` contents or session tokens.**
+        > Use a **public test file** if you can, or replace the file ID with `XXXX` (e.g. `https://example-host.com/file/XXXX/name.zip`). Maintainers will never ask for your password or API key.
+
+        AetherDL **never solves or bypasses CAPTCHAs** (Turnstile, hCaptcha, reCAPTCHA). Requests to automate human verification will be closed.
+
+  - type: input
+    id: hoster
+    attributes:
+      label: Hoster / site domain
+      placeholder: "e.g. gofile.io, pixeldrain.com, 1fichier.com, mediafire.com"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Report type
+      options:
+        - Existing hoster stopped working (regression)
+        - New hoster support request
+        - Debrid unlock fails for this hoster
+        - Guided Capture flow stalls or clicks the wrong element
+        - Wrong filename / size / quota detection
+        - Multi-chunk / resume doesn't work on this hoster
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: AetherDL version
+      description: Shown in **Help → About AetherDL**.
+      placeholder: "e.g. 1.6.0"
+    validations:
+      required: true
+
+  - type: input
+    id: last-working
+    attributes:
+      label: Last version where it worked (if a regression)
+      placeholder: "e.g. 1.5.0, or 'never worked'"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: path
+    attributes:
+      label: Download path used
+      multiple: true
+      options:
+        - Direct (built-in resolver)
+        - Debrid (AllDebrid / Real-Debrid / TorBox / Debrid-Link / Premiumize)
+        - Guided Browser Capture (Chromium CDP)
+        - Guided Browser Capture (WebKitGTK)
+        - Through a proxy (Auto-Rotate / Always Use Proxy Pool)
+        - Premium account cookies
+    validations:
+      required: true
+
+  - type: input
+    id: example-url
+    attributes:
+      label: Example URL (public or redacted)
+      description: A **public** test link, or a link with the file ID replaced by `XXXX`. Leave empty if you can't share one safely.
+      placeholder: "https://example-host.com/file/XXXX/ubuntu-24.04.iso"
+    validations:
+      required: false
+
+  - type: textarea
+    id: observed
+    attributes:
+      label: What happens?
+      description: Card status, error toast, the step where Guided Capture stops, the filename or size it detected, etc.
+      placeholder: |
+        - LinkGrabber shows "Unsupported page (HTML)" instead of the file
+        - Capture window waits on the 30s countdown and never clicks "Download"
+        - Quota cooldown shows "Global Cap", but the host limits by IP
+    validations:
+      required: true
+
+  - type: textarea
+    id: page-flow
+    attributes:
+      label: Page flow in a normal browser (optional but very helpful)
+      description: The steps a person goes through in Firefox or Chrome, e.g. "click Free Download → 60s countdown → 'Create Link' button → CDN redirect". Button labels and countdown lengths help a lot.
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Terminal output (REDACTED)
+      description: Run `aether-dl` from a terminal and paste the relevant lines. **Replace tokens, cookies, keys and private URLs with `REDACTED`.**
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Confirmation
+      options:
+        - label: I have not included private links, credentials, API keys, cookies or session tokens in this report.
+          required: true
+        - label: I understand that AetherDL does not automate CAPTCHA or human-verification challenges.
+          required: true

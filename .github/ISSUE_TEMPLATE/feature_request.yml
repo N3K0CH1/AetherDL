@@ -1,25 +1,85 @@
-name: Feature Request
-description: Suggest a new file hoster, engine capability, or UI/UX improvement.
-labels: ["enhancement"]
+name: ✨ Feature / UX Proposal
+description: Suggest a new capability, engine improvement, workflow or UI/UX polish for AetherDL.
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
 body:
-  - type: textarea
-    id: summary
+  - type: markdown
     attributes:
-      label: Feature Description
-      description: What would you like AetherDL to support or improve?
+      value: |
+        Thanks for sharing an idea! Clear proposals with a real use case are the easiest to prioritize. 💡
+
+        To request support for a **new or broken file hoster**, please use the **Broken Hoster / Site** form instead.
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched [existing issues](https://github.com/N3K0CH1/AetherDL/issues?q=is%3Aissue) and the [CHANGELOG](https://github.com/N3K0CH1/AetherDL/blob/main/CHANGELOG.md) and this isn't already requested or shipped.
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Download engines (HTTP / Stream-First / FTP / MEGA)
+        - Media (yt-dlp / FFmpeg)
+        - BitTorrent
+        - Proxy pool / Quota rotation / Reconnect
+        - Debrid providers
+        - Guided Browser Capture
+        - LinkGrabber / Deep Scan / Clipboard
+        - Archives / Integrity
+        - UI / UX / Themes / Accessibility
+        - Localization (new language or translation fix)
+        - Command Palette / Keyboard shortcuts
+        - CLI / Desktop integration / Packaging
+        - Other
     validations:
       required: true
+
   - type: textarea
-    id: usecase
+    id: problem
     attributes:
-      label: Use Case
-      description: How would this improve your download workflow?
+      label: Problem / motivation
+      description: What are you trying to do, and what makes it hard or impossible today?
+      placeholder: "I download large playlists every night and have to come back and start the next batch by hand..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior or UI you'd like. Mockups, sketches and examples are very welcome.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use today, or how other download managers (JDownloader, Motrix, aria2, qBittorrent...) handle this.
     validations:
       required: false
-  - type: textarea
-    id: examples
+
+  - type: dropdown
+    id: impact
     attributes:
-      label: Examples / Reference Links
-      description: Optional example URLs, hoster domains, or UI mockups.
+      label: How important is this to you?
+      options:
+        - Nice to have
+        - Would noticeably improve my workflow
+        - Blocking me from using AetherDL for a key task
     validations:
-      required: false
+      required: true
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I'd be willing to open a pull request for this (see CONTRIBUTING.md).
+          required: false

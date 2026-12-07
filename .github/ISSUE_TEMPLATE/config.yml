@@ -1,5 +1,14 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
-  - name: Latest Releases & Installers
+  - name: 🔒 Report a Security Vulnerability (private)
+    url: https://github.com/N3K0CH1/AetherDL/security/advisories/new
+    about: Report vulnerabilities privately through GitHub Private Vulnerability Reporting. Please do not open public issues for security problems.
+  - name: 📦 Latest Releases & Installers
     url: https://github.com/N3K0CH1/AetherDL/releases/latest
-    about: Download the latest single-file Linux installer (.run) or portable archive (.tar.gz).
+    about: Download the latest single-file Linux installer (.run), the portable .tar.gz archive and SHA-256 checksums.
+  - name: 📝 CHANGELOG
+    url: https://github.com/N3K0CH1/AetherDL/blob/main/CHANGELOG.md
+    about: Check whether your bug is already fixed or your idea already shipped in a recent release.
+  - name: 📖 README, FAQ & Distro Setup
+    url: https://github.com/N3K0CH1/AetherDL#faq
+    about: Answers about Stream-First multi-chunking, proxy/quota rotation, Debrid proxy bypass and per-distro GTK4 + WebKitGTK 6.0 packages.

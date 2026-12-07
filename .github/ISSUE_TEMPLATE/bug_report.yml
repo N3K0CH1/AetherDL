@@ -1,63 +1,186 @@
-name: Bug Report
-description: Report a crash, broken hoster, BitTorrent issue, or UI bug in AetherDL.
-labels: ["bug"]
+name: 🐞 Bug Report
+description: Report a crash, a broken download, a BitTorrent/proxy issue or a UI problem in AetherDL.
+title: "[Bug]: "
+labels: ["bug", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting an issue! Filling in your environment details helps reproduce and fix it quickly.
+        Thanks for helping make AetherDL better! 💜
+
+        > [!WARNING]
+        > **Remove secrets before you post.** Never paste proxy passwords, Debrid API keys, cookies, private-tracker passkeys, archive passwords or private download links. Replace them with `REDACTED`.
+        > If this is a **security vulnerability**, don't open a public issue. Use [Private Vulnerability Reporting](https://github.com/N3K0CH1/AetherDL/security/advisories/new) instead.
+
+        If a **specific file hoster, resolver or capture flow** broke, please use the **Broken Hoster / Site** form instead.
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched [existing issues](https://github.com/N3K0CH1/AetherDL/issues?q=is%3Aissue) and this is not a duplicate.
+          required: true
+        - label: I can reproduce this on the [latest release](https://github.com/N3K0CH1/AetherDL/releases/latest), or I explain below why I can't update.
+          required: true
+        - label: I removed all credentials, API keys, cookies, passkeys and private links from this report.
+          required: true
+
   - type: input
     id: version
     attributes:
-      label: AetherDL Version
-      placeholder: e.g. 1.3.2
+      label: AetherDL version
+      description: Shown in **Help → About AetherDL**.
+      placeholder: "e.g. 1.6.0"
     validations:
       required: true
+
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: Installation method
+      options:
+        - Single-file installer (.run)
+        - Portable archive (.tar.gz + install.sh)
+        - From source (git clone + ./run.sh)
+        - Other / distro package (please specify below)
+    validations:
+      required: true
+
   - type: input
     id: distro
     attributes:
-      label: Linux Distro & Desktop Environment
-      placeholder: e.g. Fedora 42 / GNOME (Wayland), Arch / KDE Plasma (Wayland), Ubuntu 24.04 (X11)
+      label: Linux distribution & version
+      placeholder: "e.g. Fedora 43, Ubuntu 24.04, Arch (rolling), openSUSE Tumbleweed, NixOS 25.11"
     validations:
       required: true
+
+  - type: dropdown
+    id: desktop
+    attributes:
+      label: Desktop environment / compositor
+      options:
+        - GNOME
+        - KDE Plasma
+        - Hyprland
+        - Sway
+        - COSMIC
+        - Cinnamon
+        - XFCE
+        - Other (please specify below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: session
+    attributes:
+      label: Display server
+      options:
+        - Wayland
+        - X11 / Xorg
+        - XWayland
+        - Not sure
+    validations:
+      required: true
+
   - type: dropdown
     id: engine
     attributes:
-      label: Affected Area / Engine
+      label: Affected area / engine
+      multiple: true
       options:
-        - HTTP / Multi-Chunk Engine
-        - LinkGrabber / File Hoster Resolver
-        - yt-dlp / Media Streams
-        - BitTorrent (libtorrent / qBittorrent / Transmission / rTorrent / aria2c)
-        - MEGA Engine
-        - Debrid Provider
-        - In-App Browser Verify & Capture
-        - UI / UX / Theme
-        - Installer / Packaging
+        - Multi-Chunk HTTP/HTTPS / Stream-First engine
+        - FTP / FTPS
+        - yt-dlp / Media (4K, livestream, audio extraction)
+        - "BitTorrent: libtorrent"
+        - "BitTorrent: qBittorrent (qbittorrent-nox)"
+        - "BitTorrent: Transmission"
+        - "BitTorrent: rTorrent"
+        - "BitTorrent: aria2c"
+        - Native MEGA engine
+        - Debrid provider (AllDebrid / Real-Debrid / TorBox / Debrid-Link / Premiumize)
+        - Proxy pool / Quota rotation / Reconnect
+        - Host Quotas & cooldown timers
+        - Guided Browser Capture (Chromium CDP / WebKitGTK)
+        - LinkGrabber / Deep Scan / Batch patterns
+        - Archive extraction / Archive Passwords
+        - UI / UX / Theme (Dark Obsidian / Light Pearl)
+        - Localization (i18n) / Command Palette
+        - Installer / Updater / Packaging
+        - Other
     validations:
       required: true
+
+  - type: dropdown
+    id: proxy-mode
+    attributes:
+      label: Proxy mode in use
+      options:
+        - Off (Direct Only)
+        - Auto-Rotate on Quota / Cooldown
+        - Always Use Proxy Pool
+        - Not relevant
+    validations:
+      required: false
+
   - type: textarea
     id: description
     attributes:
       label: What happened?
-      description: Describe the issue and what you expected to happen.
+      description: A clear description of the bug. Include any error toast text or the status shown on the download card.
+      placeholder: "When I resume a paused 4-chunk download over a SOCKS5 proxy, the card shows 'Incomplete chunk' and restarts from 0%."
     validations:
       required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+
   - type: textarea
     id: repro
     attributes:
-      label: Steps to Reproduce
+      label: Steps to reproduce
+      description: Minimal steps. Use a public test file (e.g. a Linux ISO) instead of a private link where you can.
       placeholder: |
-        1. Paste URL ...
-        2. Click ...
-        3. Observe error ...
+        1. Paste a link into the input bar and press Enter
+        2. In LinkGrabber, set chunks to 8 and click Start
+        3. Pause at ~40%, wait 1 minute, then Resume
+        4. Observe ...
     validations:
-      required: false
+      required: true
+
   - type: textarea
     id: logs
     attributes:
-      label: Terminal Output / Error Details
-      description: Paste any relevant error message (please remove API keys or personal cookies first).
+      label: Terminal output / logs (REDACTED)
+      description: Launch from a terminal with `aether-dl` (or `./run.sh` from source) and paste the relevant output. **Replace credentials, keys, cookies and private URLs with `REDACTED`.**
       render: shell
+    validations:
+      required: false
+
+  - type: textarea
+    id: deps
+    attributes:
+      label: Relevant dependency versions (optional)
+      description: Fill in whichever apply.
+      placeholder: |
+        Python: 3.13.1
+        yt-dlp: 2026.11.30
+        ffmpeg: 7.1
+        libtorrent / qbittorrent-nox / transmission / rtorrent / aria2c: ...
+        WebKitGTK: 2.50
+        Chromium (capture): ...
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots / recordings (optional)
+      description: Drag and drop images or videos. Please crop out personal paths and URLs.
     validations:
       required: false

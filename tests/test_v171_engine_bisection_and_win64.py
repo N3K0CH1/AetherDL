@@ -382,7 +382,9 @@ class DynamicBisectionFailureInjectionTests(unittest.TestCase):
                                 except OSError:
                                     return
                                 off += step
-                                if not bisect_seen.is_set() and off >= 131072:
+                                if not bisect_seen.is_set() and off == 262144:
+                                    bisect_seen.wait(timeout=5.0)
+                                elif not bisect_seen.is_set() and off > 262144:
                                     bisect_seen.wait(timeout=0.04)
                             return
 

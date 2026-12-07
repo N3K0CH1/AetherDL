@@ -7909,7 +7909,7 @@ class DownloadManager:
                                             break
                                         if need_probe_wait:
                                             waited_probe = True
-                                            probe_settled_ev.wait(timeout=0.05)
+                                            probe_settled_ev.wait(timeout=0.45 if os.name == "nt" else 0.05)
                                 _flush0()
                             except Exception as exc0:
                                 if wbuf0:

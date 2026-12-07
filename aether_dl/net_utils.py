@@ -9,8 +9,10 @@ from __future__ import annotations
 import http.cookiejar
 import ipaddress
 import mimetypes
+import os
 import re
 import socket
+import threading
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -334,6 +336,24 @@ def apply_stream_tcp_nodelay(resp: Any) -> None:
         pass
 
 
+_SSL_CTX_LOCK = threading.Lock()
+_SHARED_SSL_CTX: dict[bool, Any] = {}
+
+
+def _default_ssl_context(http2: bool = False) -> Any:
+    """Return a cached default TLS context so multi-chunk workers never re-load Windows/certifi CA stores."""
+    key = bool(http2)
+    cached = _SHARED_SSL_CTX.get(key)
+    if cached is not None:
+        return cached
+    with _SSL_CTX_LOCK:
+        cached = _SHARED_SSL_CTX.get(key)
+        if cached is None:
+            cached = httpx.create_ssl_context(http2=key)
+            _SHARED_SSL_CTX[key] = cached
+        return cached
+
+
 def make_http_client(
     *,
     proxy_url: str | None = None,
@@ -341,6 +361,11 @@ def make_http_client(
     **kwargs: Any,
 ) -> httpx.Client:
     """Construct an httpx.Client honoring loopback bypass, remote-DNS proxy normalization, and TCP_NODELAY."""
+    if "verify" not in kwargs and "SSL_CERT_FILE" not in os.environ and "SSL_CERT_DIR" not in os.environ:
+        try:
+            kwargs["verify"] = _default_ssl_context(bool(kwargs.get("http2", False)))
+        except Exception:
+            pass
     if target_url and is_loopback_url(target_url):
         kwargs["proxy"] = None
         kwargs["trust_env"] = False

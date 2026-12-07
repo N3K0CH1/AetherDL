@@ -9,7 +9,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/N3K0CH1/AetherDL?style=for-the-badge&color=38bdf8&labelColor=0f172a)](https://github.com/N3K0CH1/AetherDL/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/N3K0CH1/AetherDL/ci.yml?branch=main&style=for-the-badge&label=Tests&labelColor=0f172a)](https://github.com/N3K0CH1/AetherDL/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/github/license/N3K0CH1/AetherDL?style=for-the-badge&color=818cf8&labelColor=0f172a)](LICENSE)
+[![License: GPL v3](https://img.shields.io/github/license/N3K0CH1/AetherDL?style=for-the-badge&color=818cf8&labelColor=0f172a)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/Linux-GTK4%20%2B%20WebKitGTK%206.0-34d399?style=for-the-badge&labelColor=0f172a)](#desktop-environments--requirements)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-f472b6?style=for-the-badge&labelColor=0f172a)](#running-from-source)
 
@@ -199,7 +199,7 @@ AetherDL runs natively on **GNOME**, **KDE Plasma**, **Hyprland**, **Sway**, **C
 
 ## Testing & Contributing
 
-AetherDL ships with a 52-test automated regression suite covering the HTTP/multi-chunk engine, BitTorrent backends, MEGA crypto, password-protected archive detection/extraction, SQLite persistence, Debrid & file-host resolvers, web capture, and frontend integrity:
+AetherDL ships with a 130-test automated regression suite covering the HTTP/multi-chunk engine, BitTorrent backends, MEGA crypto, password-protected archive detection/extraction, SQLite persistence, Debrid & file-host resolvers, web capture, and frontend integrity:
 
 ```bash
 .venv/bin/python -m compileall -q aether_dl tests
@@ -215,4 +215,10 @@ Contributions, bug reports, and feature ideas are welcome — see [CONTRIBUTING.
 
 ## License
 
-Released under the [MIT License](LICENSE) — © N3K0CH1.
+AetherDL is free software released under the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`) — Copyright (C) 2026 N3K0CH1.
+
+**Additional Terms (GNU GPL v3.0 Section 5(d) & Section 7(b)/(c)):** Pursuant to Section 7 of GNU GPL v3.0 (detailed in [NOTICE](https://github.com/N3K0CH1/AetherDL/blob/main/NOTICE)):
+- **Section 7(b) — Preservation of Attribution:** All copies, redistributions, and modified or derivative works (in source or binary form, and within interactive user interfaces such as Help/About dialogs per Section 5(d)) must conspicuously preserve `Copyright (C) 2026 N3K0CH1` and attribution to `N3K0CH1` as the original author.
+- **Section 7(c) — Marking of Modified Versions:** The origin of this software must not be misrepresented, and any modified versions must be clearly and conspicuously marked as modified versions distinct from official releases by `N3K0CH1`.
+
+See [NOTICE](NOTICE) for full legal notices, third-party/contributor attribution, and prior-release licensing details.

@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
 """Distro-agnostic helpers: XDG paths, external tool discovery, opening files/folders."""
 
 from __future__ import annotations

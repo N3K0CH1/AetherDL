@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
 """Real JavaScriptCore 6.0 execution tests for aether_dl/ui/app.js + GTK4 app_window.py behavior tests."""
 
 from __future__ import annotations

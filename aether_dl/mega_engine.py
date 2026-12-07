@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
 """Native MEGA (mega.nz) link resolver & streaming AES-128-CTR decryptor with Range resume and HTTP 509 cooldown parsing."""
 
 from __future__ import annotations

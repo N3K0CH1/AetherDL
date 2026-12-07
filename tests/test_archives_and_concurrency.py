@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
 """Archive encryption detection, multi-part concurrency, multi-file torrent extraction, and DB recovery tests."""
 
 from __future__ import annotations

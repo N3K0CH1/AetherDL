@@ -1,0 +1,84 @@
+AetherDL — Legal Notices, Attribution & Additional Terms
+========================================================
+
+Copyright (C) 2026 N3K0CH1
+
+AetherDL is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version (SPDX-License-Identifier: GPL-3.0-or-later), subject to the additional
+terms set forth below under Section 7 of GNU GPL v3.0.
+
+AetherDL is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See the GNU General Public License in LICENSE for full
+details (Sections 15 and 16).
+
+--------------------------------------------------------------------------------
+Additional Terms (GNU GPL v3.0 Section 5(d) & Section 7(b)/(c))
+--------------------------------------------------------------------------------
+
+Pursuant to Section 7 of the GNU General Public License version 3.0, the
+following additional terms supplement the GNU GPL v3.0 for all material
+copyrighted by N3K0CH1 in AetherDL:
+
+1. Section 7(b) — Preservation of Attribution:
+   All copies, redistributions, and modified or derivative works (in source or
+   binary form, and within interactive user interfaces such as Help/About
+   dialogs per Section 5(d)) must conspicuously preserve:
+
+       Copyright (C) 2026 N3K0CH1
+
+   and attribution to N3K0CH1 as the original author of AetherDL.
+
+2. Section 7(c) — Marking of Modified Versions:
+   The origin of this software must not be misrepresented, and any modified
+   versions must be clearly and conspicuously marked as modified versions
+   distinct from official releases by N3K0CH1.
+
+--------------------------------------------------------------------------------
+Prior Releases
+--------------------------------------------------------------------------------
+
+Releases v1.0.0 through v1.5.0 were published under the MIT License and remain
+available under those terms for copies already distributed. Starting with the
+commits following v1.5.0, AetherDL is licensed under GNU GPL v3.0 or later
+with the additional terms stated above.
+
+--------------------------------------------------------------------------------
+Preserved MIT License Notice for External Contributions
+--------------------------------------------------------------------------------
+
+Certain portions of AetherDL — specifically the early archive encryption
+detection, Archive Passwords workflow, and multi-chunk probing/chunk-strip
+improvements contributed by @flychscake in Pull Requests #1 and #2 (git commits
+2d6ac430bfdd68d7002b5fc6e33063e1f2868fe7,
+75c232da9576711eebb112311e08129127d2a8b3,
+6ba85b50dc5ca611e878db56718ae14a7a5ca1f2, and cherry-picked changes in
+bef04fb) — were contributed under the MIT License. Pursuant to the MIT License,
+those portions are incorporated into AetherDL and redistributed as part of the
+combined work under GNU GPL v3.0 or later, while retaining their original MIT
+copyright and permission notice below (the Section 7 additional terms above
+apply solely to material copyrighted by N3K0CH1):
+
+    MIT License
+
+    Copyright (c) 2026 flychscake
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to
+    deal in the Software without restriction, including without limitation the
+    rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+    sell copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+    IN THE SOFTWARE.

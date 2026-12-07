@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 N3K0CH1
+ * Portions contributed by flychscake under the MIT License — see LICENSE and NOTICE.
+ * Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply to N3K0CH1's work — see NOTICE.
+ */
+
 /* ============================================================================
    AetherDL Frontend Controller & Native WebKitGTK6 Bridge
    ============================================================================ */
@@ -38,7 +45,14 @@
 
   // ---------------- Application State ----------------
   const state = {
-    app: { name: "AetherDL", version: "1.5.0", developer: "N3K0CH1", tagline: "" },
+    app: {
+      name: "AetherDL",
+      version: "1.5.0",
+      developer: "N3K0CH1",
+      tagline: "",
+      license: "GPL-3.0-or-later",
+      copyright: "Copyright (C) 2026 N3K0CH1",
+    },
     settings: {
       download_dir: "",
       max_concurrent: 3,
@@ -3270,7 +3284,33 @@
     setTimeout(() => patIn.focus(), 40);
   }
 
+  function openLegalDocModal(docName) {
+    const clean = String(docName || "").toUpperCase() === "NOTICE" ? "NOTICE" : "LICENSE";
+    const title = clean === "NOTICE" ? "Legal Notice & Additional Terms (GPL-3.0 §7)" : "GNU General Public License v3.0";
+    openModal(
+      title,
+      `<div class="about-legal-actions" style="margin-top:0">
+         <button type="button" class="glass-btn sm" id="btn-legal-back">← Back to About</button>
+       </div>
+       <pre class="legal-doc-pre" id="legal-doc-pre">Loading ${esc(clean)}…</pre>`
+    );
+    const backBtn = $("#btn-legal-back");
+    if (backBtn) backBtn.addEventListener("click", () => openAboutModal());
+    callBackend("get_legal_doc", { name: clean })
+      .then((res) => {
+        const pre = $("#legal-doc-pre");
+        if (pre) pre.textContent = (res && res.content) || `Unable to load ${clean}.`;
+      })
+      .catch((err) => {
+        const pre = $("#legal-doc-pre");
+        if (pre) pre.textContent = `Could not load ${clean}: ${err.message || err}`;
+      });
+  }
+
   function openAboutModal() {
+    const dev = state.app.developer || "N3K0CH1";
+    const copy = state.app.copyright || "Copyright (C) 2026 N3K0CH1";
+    const lic = state.app.license || "GPL-3.0-or-later";
     openModal(
       "About AetherDL",
       `<div class="about-hero">
@@ -3281,11 +3321,26 @@
          </div>
        </div>
        <div class="dev-showcase">
-         <span style="font-weight:600;color:var(--text-primary)">Developer</span>
-         <span class="dev-badge">${esc(state.app.developer || "N3K0CH1")}</span>
+         <span style="font-weight:600;color:var(--text-primary)">Original Author</span>
+         <span class="dev-badge">${esc(dev)}</span>
        </div>
-       <p>Powered by a multi-chunk HTTP/HTTPS &amp; FTP engine, native <strong>MEGA AES-CTR</strong> decryption, transparent host quota timers, <strong>BitTorrent (libtorrent-rasterbar / qBittorrent / Transmission / rTorrent / aria2c)</strong> magnet/.torrent transfers, 30+ file host resolvers with <strong>AllDebrid, Real-Debrid, Debrid-Link, Premiumize &amp; TorBox</strong> acceleration, Chromium/WebKit in-app verification capture, <strong>yt-dlp</strong> (1,000+ streaming platforms &amp; playlists), <strong>FFmpeg</strong> muxing, SHA-256 verification, and automatic archive extraction inside a native GTK4 + WebKitGTK 6.0 shell.</p>`
+       <p>Powered by a multi-chunk HTTP/HTTPS &amp; FTP engine, native <strong>MEGA AES-CTR</strong> decryption, transparent host quota timers, <strong>BitTorrent (libtorrent-rasterbar / qBittorrent / Transmission / rTorrent / aria2c)</strong> magnet/.torrent transfers, 30+ file host resolvers with <strong>AllDebrid, Real-Debrid, Debrid-Link, Premiumize &amp; TorBox</strong> acceleration, Chromium/WebKit in-app verification capture, <strong>yt-dlp</strong> (1,000+ streaming platforms &amp; playlists), <strong>FFmpeg</strong> muxing, SHA-256 verification, and automatic archive extraction inside a native GTK4 + WebKitGTK 6.0 shell.</p>
+       <div class="about-legal-box">
+         <div class="about-legal-head">
+           <strong>${esc(copy)}</strong>
+           <span class="chip">${esc(lic)}</span>
+         </div>
+         <p class="about-legal-copy">AetherDL is free software licensed under the <strong>GNU General Public License v3.0 or later</strong>, with Additional Terms under <strong>Section 5(d) &amp; Section 7(b)/(c)</strong> requiring preservation of attribution to <strong>${esc(dev)}</strong> and clear marking of modified versions (see <code>NOTICE</code>). This program comes with <strong>ABSOLUTELY NO WARRANTY</strong>; you may redistribute it under the terms of GNU GPL v3.0 or later.</p>
+         <div class="about-legal-actions">
+           <button type="button" class="glass-btn sm" id="btn-about-license">View License (GPL-3.0)</button>
+           <button type="button" class="glass-btn sm" id="btn-about-notice">View Notice &amp; Terms</button>
+         </div>
+       </div>`
     );
+    const licBtn = $("#btn-about-license");
+    const notBtn = $("#btn-about-notice");
+    if (licBtn) licBtn.addEventListener("click", () => openLegalDocModal("LICENSE"));
+    if (notBtn) notBtn.addEventListener("click", () => openLegalDocModal("NOTICE"));
   }
 
   function openShortcutsModal() {

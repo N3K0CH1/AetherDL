@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
 """Packaging & shell script tests executing the real installer REWRITE_SHEBANGS routine."""
 
 from __future__ import annotations
@@ -82,6 +86,62 @@ class PackagingAndScriptsTests(unittest.TestCase):
         self.assertGreater(idx_marker, 0)
         preceding = build_sh[max(0, idx_marker - 300) : idx_marker]
         self.assertIn("exit 0", preceding)
+        self.assertIn('cp "$ROOT_DIR/NOTICE" "$STAGE_DIR/"', build_sh)
+        self.assertIn('cp "$SRC_DIR/NOTICE" "$APP_NEW/"', build_sh)
+
+    def test_gpl3_license_notice_headers_and_legal_doc_bridge(self) -> None:
+        from aether_dl import APP_LICENSE, COPYRIGHT
+        from aether_dl.bridge import Bridge
+        from tests.helpers import managed_download_manager
+
+        class _StubWin:
+            def eval_js(self, _code: str) -> None:
+                pass
+
+            def send_notification(self, *_args: object, **_kwargs: object) -> None:
+                pass
+
+        self.assertEqual(APP_LICENSE, "GPL-3.0-or-later")
+        self.assertEqual(COPYRIGHT, "Copyright (C) 2026 N3K0CH1")
+
+        lic_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", lic_text)
+        self.assertIn("Version 3, 29 June 2007", lic_text)
+
+        notice_text = (ROOT / "NOTICE").read_text(encoding="utf-8")
+        for needle in (
+            "Copyright (C) 2026 N3K0CH1",
+            "Section 5(d)",
+            "Section 7(b)",
+            "Section 7(c)",
+            "flychscake",
+            "MIT License",
+        ):
+            self.assertIn(needle, notice_text)
+
+        for py_file in sorted((ROOT / "aether_dl").glob("*.py")):
+            head = py_file.read_text(encoding="utf-8")[:400]
+            self.assertIn("SPDX-License-Identifier: GPL-3.0-or-later", head, py_file.name)
+            self.assertIn("NOTICE", head, py_file.name)
+
+        app_js = (ROOT / "aether_dl" / "ui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("ABSOLUTELY NO WARRANTY", app_js)
+        self.assertIn("View License (GPL-3.0)", app_js)
+        self.assertIn("View Notice &amp; Terms", app_js)
+
+        with managed_download_manager() as (_tmp, db, settings, mgr):
+            bridge = Bridge(_StubWin(), db, mgr, settings)
+            lic_res = bridge._execute_action("get_legal_doc", {"name": "LICENSE"})
+            self.assertEqual(lic_res["name"], "LICENSE")
+            self.assertIn("GNU GENERAL PUBLIC LICENSE", lic_res["content"])
+
+            not_res = bridge._execute_action("get_legal_doc", {"name": "NOTICE"})
+            self.assertEqual(not_res["name"], "NOTICE")
+            self.assertIn("Section 7(b)", not_res["content"])
+
+            for bad in ("../README.md", "README.md", "", "aether.db"):
+                with self.assertRaises(ValueError):
+                    bridge._execute_action("get_legal_doc", {"name": bad})
 
 
 if __name__ == "__main__":

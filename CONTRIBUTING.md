@@ -53,3 +53,7 @@ print("JavaScriptCore syntax OK")
 - Avoid blocking the GTK main thread in `app_window.py` or `bridge.py`.
 - Test both **Dark Obsidian** and **Light Pearl** themes when changing UI styles in `aether_dl/ui/styles.css`.
 - Never commit API keys, cookies, or personal download histories.
+
+## Licensing
+
+AetherDL is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**, with Additional Terms under **Section 5(d) & Section 7(b)/(c)** detailed in [NOTICE](NOTICE). By submitting a pull request or other contribution to this repository, you agree that your contribution is licensed under GNU GPL v3.0 or later (consistent with [LICENSE](LICENSE) and [NOTICE](NOTICE)).

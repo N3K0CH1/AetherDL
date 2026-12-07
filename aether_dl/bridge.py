@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Portions contributed by flychscake under the MIT License — see LICENSE and NOTICE.
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply to N3K0CH1's work — see NOTICE.
+
 """RPC bridge between WebKitGTK 6.0 frontend and Python download backend."""
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ from urllib.parse import urlparse
 
 from gi.repository import GLib
 
-from . import APP_NAME, APP_VERSION, DEVELOPER, TAGLINE
+from . import APP_LICENSE, APP_NAME, APP_VERSION, COPYRIGHT, DEVELOPER, TAGLINE
 from .cookies import installed_browsers, prepare as prepare_cookies
 from .database import Database
 from .debrid import invalidate_domain_cache, is_debrid_only_host, test_account as test_debrid_account
@@ -416,6 +421,8 @@ class Bridge:
                             "version": APP_VERSION,
                             "developer": DEVELOPER,
                             "tagline": TAGLINE,
+                            "license": APP_LICENSE,
+                            "copyright": COPYRIGHT,
                         },
                         "settings": self.settings.to_dict(),
                         "grabbed": grabbed,
@@ -917,6 +924,18 @@ class Bridge:
             cmd = [opener, "open", ext_url] if Path(opener).name == "gio" else [opener, ext_url]
             subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             return {"ok": True}
+
+        if action == "get_legal_doc":
+            doc_name = str(payload.get("name") or "").strip().upper()
+            if doc_name not in ("LICENSE", "NOTICE"):
+                raise ValueError("Only LICENSE or NOTICE documents can be viewed")
+            doc_path = Path(__file__).resolve().parent.parent / doc_name
+            if not doc_path.is_file():
+                raise FileNotFoundError(f"{doc_name} file not found in installation directory")
+            return {
+                "name": doc_name,
+                "content": doc_path.read_text(encoding="utf-8", errors="replace"),
+            }
 
         if action == "get_engines":
             bt_info = detect_torrent_engines(self.settings.torrent_engine, force_refresh=True)

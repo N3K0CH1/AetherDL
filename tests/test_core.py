@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Portions contributed by flychscake under the MIT License — see LICENSE and NOTICE.
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply to N3K0CH1's work — see NOTICE.
+
 """Unit and integration tests for AetherDL core modules."""
 
 from __future__ import annotations

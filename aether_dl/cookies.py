@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
 """Browser / cookies.txt session handling for yt-dlp.
 
 Resolves native, Flatpak and Snap browser profile folders, extracts the cookies once,

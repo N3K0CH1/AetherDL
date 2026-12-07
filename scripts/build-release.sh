@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,6 +30,7 @@ cp "$ROOT_DIR/requirements.txt" "$STAGE_DIR/"
 cp "$ROOT_DIR/run.sh" "$STAGE_DIR/"
 cp "$ROOT_DIR/README.md" "$STAGE_DIR/"
 [[ -f "$ROOT_DIR/LICENSE" ]] && cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/"
+[[ -f "$ROOT_DIR/NOTICE" ]] && cp "$ROOT_DIR/NOTICE" "$STAGE_DIR/"
 find "$STAGE_DIR" -type d -name "__pycache__" -exec rm -rf {} +
 find "$STAGE_DIR" -type f -name "*.pyc" -delete
 
@@ -267,6 +271,7 @@ rm -rf "$APP_NEW" "$APP_OLD"
 mkdir -p "$APP_NEW"
 cp -R "$SRC_DIR/aether_dl" "$SRC_DIR/assets" "$SRC_DIR/requirements.txt" "$SRC_DIR/run.sh" "$SRC_DIR/README.md" "$APP_NEW/"
 [[ -f "$SRC_DIR/LICENSE" ]] && cp "$SRC_DIR/LICENSE" "$APP_NEW/"
+[[ -f "$SRC_DIR/NOTICE" ]] && cp "$SRC_DIR/NOTICE" "$APP_NEW/"
 chmod +x "$APP_NEW/run.sh"
 
 echo "==> Setting up Python virtual environment..."

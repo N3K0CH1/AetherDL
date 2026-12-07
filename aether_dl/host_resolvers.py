@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 N3K0CH1
+# Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
 """Dedicated file-hosting resolvers for MEGA, MediaFire, Google Drive, GoFile, Pixeldrain, Archive.org, Krakenfiles, Workupload, FuckingFast, 1Fichier, Filebin/Catbox/0x0.st/AnonDrop/Uguu, GitHub/GitLab/Codeberg, SourceForge, Buzzheavier, Bunkr/CyberDrop, Dropbox, HuggingFace, OneDrive, Yandex Disk, pCloud, SwissTransfer, Modrinth, Qiwi.gg, VikingFile, Send.cm, Box, Mail.ru Cloud, DataNodes, Nextcloud/OwnCloud, and Debrid multi-hoster unrestriction."""
 
 from __future__ import annotations

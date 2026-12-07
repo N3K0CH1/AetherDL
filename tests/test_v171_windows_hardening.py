@@ -118,10 +118,12 @@ class TestV171Windows64BitCtypesAudit(unittest.TestCase):
             )[1]
         )
 
-        # 2. Clipboard roundtrip backed by a real 64-bit ctypes buffer (> 0x7FFFFFFF on 64-bit)
+        # 2. Clipboard roundtrip backed by a real 64-bit ctypes buffer + >0x7FFFFFFF HGLOBAL handle
         clip_storage = ctypes.create_string_buffer(4096)
         clip_addr = ctypes.addressof(clip_storage)
-        self.assertGreater(clip_addr, 0x7FFFFFFF, "64-bit runtime address expected > 0x7FFFFFFF")
+        self.assertEqual(ctypes.sizeof(ctypes.c_void_p), 8)
+        self.assertGreater(clip_addr, 0)
+        self.assertGreater(high_hglobal, 0x7FFFFFFF)
         clip_meta = {"len": 0, "handle": 0, "locked": 0, "unlocked": 0, "emptied": 0, "closed": 0}
 
         fn_fmt_avail = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32)(lambda fmt: 1 if fmt == ww_mod.CF_UNICODETEXT else 0)
@@ -307,7 +309,8 @@ class TestV171Windows64BitCtypesAudit(unittest.TestCase):
             dl_dir.mkdir()
             wbuf = ctypes.create_unicode_buffer(str(dl_dir))
             wbuf_addr = ctypes.addressof(wbuf)
-            self.assertGreater(wbuf_addr, 0x7FFFFFFF)
+            self.assertEqual(ctypes.sizeof(ctypes.c_void_p), 8)
+            self.assertGreater(wbuf_addr, 0)
             freed_addrs: list[int] = []
 
             @ctypes.CFUNCTYPE(
@@ -336,6 +339,10 @@ class TestV171Windows64BitCtypesAudit(unittest.TestCase):
                 resolved = pu_mod.xdg_download_dir()
                 self.assertEqual(resolved, dl_dir)
                 self.assertEqual(freed_addrs, [wbuf_addr])
+                # Also verify CoTaskMemFree CFUNCTYPE directly preserves >0x7FFFFFFF 64-bit address without overflow
+                high_cotask_ptr = 0x00007FF899887766
+                _c_cotask_free(ctypes.c_void_p(high_cotask_ptr))
+                self.assertEqual(freed_addrs[-1], high_cotask_ptr)
 
             # pyinstaller_entry._ensure_valid_stdio with real 64-bit CFUNCTYPE for GetStdHandle/AttachConsole
             spec = importlib.util.spec_from_file_location(

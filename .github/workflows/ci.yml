@@ -44,10 +44,12 @@ jobs:
           import gi
           gi.require_version("JavaScriptCore", "6.0")
           from gi.repository import JavaScriptCore as JSC
-          src = open("aether_dl/ui/app.js", "r", encoding="utf-8").read()
-          res, ex = JSC.Context().check_syntax(src, len(src.encode("utf-8")), JSC.CheckSyntaxMode.SCRIPT, "app.js", 1)
-          print("JSC_SYNTAX_VERIFIED", int(res), ex)
-          assert int(res) == 0 and ex is None
+          ctx = JSC.Context()
+          for js_path in ("aether_dl/ui/i18n.js", "aether_dl/ui/app.js"):
+              src = open(js_path, "r", encoding="utf-8").read()
+              res, ex = ctx.check_syntax(src, len(src.encode("utf-8")), JSC.CheckSyntaxMode.SCRIPT, js_path, 1)
+              print("JSC_SYNTAX_VERIFIED", js_path, int(res), ex)
+              assert int(res) == 0 and ex is None
           '
 
       - name: Run unit test suite

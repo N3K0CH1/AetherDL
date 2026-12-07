@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -19,6 +20,26 @@ VALID_COOKIES_BROWSERS = ("none", "file", "firefox", "librewolf", "waterfox", "c
 VALID_TORRENT_ENGINES = ("auto", "libtorrent", "qbittorrent", "transmission", "rtorrent", "aria2c")
 VALID_CAPTURE_BROWSERS = ("auto", "chrome", "chromium", "brave", "vivaldi", "edge", "opera", "webkit")
 VALID_DEBRID_PROVIDERS = ("none", "realdebrid", "alldebrid", "torbox", "debridlink", "premiumize")
+VALID_LANGUAGES = ("auto", "en", "de", "es", "fr", "pt", "it", "ru", "pl", "tr", "ja", "zh", "ko")
+VALID_PROXY_MODES = ("off", "auto_rotate", "always_proxy")
+
+_URL_CREDS_RE = re.compile(r"\b((?:https?|socks5h?|socks4a?|ftp)://)([^/\s]+)@", re.IGNORECASE)
+_BARE_CREDS_RE = re.compile(r"(?<![A-Za-z0-9._:/-])([^/\s:@]+:[^/\s]+)@(?=[A-Za-z0-9.\[-])")
+_COLON_FOUR_CREDS_RE = re.compile(
+    r"\b((?:\d{1,3}\.){3}\d{1,3}|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}):(\d{2,5}):([^\s:]+):([^\s]+)"
+)
+_IPV6_COLON_CREDS_RE = re.compile(r"(\[[^\]]+\]):(\d{2,5}):([^\s:]+):([^\s]+)")
+
+
+def _sanitize_route_label(label: str) -> str:
+    """Ensure route_label never contains embedded proxy credentials."""
+    if not label:
+        return ""
+    cleaned = _URL_CREDS_RE.sub(r"\1", str(label))
+    cleaned = _BARE_CREDS_RE.sub("", cleaned)
+    cleaned = _IPV6_COLON_CREDS_RE.sub(r"\1:\2", cleaned)
+    cleaned = _COLON_FOUR_CREDS_RE.sub(r"\1:\2", cleaned)
+    return cleaned.strip()
 
 
 def default_download_dir() -> str:
@@ -100,11 +121,15 @@ class DownloadItem:
     password_protected: bool = False
     uploaded_bytes: int = 0
     seeding_elapsed_secs: float = 0.0
+    route_id: str = "direct"
+    route_label: str = ""
 
     def to_dict(self, *, for_ui: bool = False) -> dict[str, Any]:
         res_url = self.resolved_url
         if for_ui and res_url.startswith("torrent-b64://"):
             res_url = ""
+        eff_route_id = str(self.route_id or "direct").strip() or "direct"
+        eff_route_label = "" if eff_route_id == "direct" else _sanitize_route_label(self.route_label)
         return {
             "url": self.url,
             "filename": self.filename,
@@ -149,6 +174,8 @@ class DownloadItem:
             "password_protected": self.password_protected,
             "uploaded_bytes": self.uploaded_bytes,
             "seeding_elapsed_secs": self.seeding_elapsed_secs,
+            "route_id": eff_route_id,
+            "route_label": eff_route_label,
         }
 
     @classmethod
@@ -198,6 +225,8 @@ class DownloadItem:
             password_protected=bool(data.get("password_protected", False)),
             uploaded_bytes=int(data.get("uploaded_bytes", 0) or 0),
             seeding_elapsed_secs=float(data.get("seeding_elapsed_secs", 0.0) or 0.0),
+            route_id=(eff_rid := (str(data.get("route_id") or "direct").strip() or "direct")),
+            route_label="" if eff_rid == "direct" else _sanitize_route_label(str(data.get("route_label", "") or "")),
         )
 
 
@@ -241,9 +270,14 @@ class GrabbedItem:
     host_key: str = ""
     can_open_browser: bool = False
     speed_tier: str = ""  # debrid | fast | standard | throttled | ""
+    route_id: str = "direct"
+    route_label: str = ""
 
     def to_dict(self, *, for_ui: bool = False) -> dict[str, Any]:
         d = asdict(self)
+        eff_rid = str(self.route_id or "direct").strip() or "direct"
+        d["route_id"] = eff_rid
+        d["route_label"] = "" if eff_rid == "direct" else _sanitize_route_label(str(self.route_label or ""))
         if for_ui:
             if str(d.get("resolved_url") or "").startswith("torrent-b64://"):
                 d["resolved_url"] = ""
@@ -294,6 +328,8 @@ class GrabbedItem:
             host_key=str(data.get("host_key", "") or ""),
             can_open_browser=bool(data.get("can_open_browser", False)),
             speed_tier=str(data.get("speed_tier", "") or ""),
+            route_id=(eff_rid := (str(data.get("route_id") or "direct").strip() or "direct")),
+            route_label="" if eff_rid == "direct" else _sanitize_route_label(str(data.get("route_label", "") or "")),
         )
 
 
@@ -333,6 +369,15 @@ class AppSettings:
     torrent_sequential: bool = False
     show_speed_graph: bool = True
     notifications: bool = True
+    language: str = "auto"  # auto | en | de | es | fr | pt | it | ru | pl | tr | ja | zh | ko
+    proxy_mode: str = "off"  # off | auto_rotate | always_proxy
+    proxy_bypass_debrid: bool = True
+    proxy_capture_affinity: bool = True
+    proxy_hosts_filter: str = ""
+    capture_auto_advance: bool = True
+    reconnect_enabled: bool = False
+    reconnect_command: str = ""
+    reconnect_wait_for_active: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -403,6 +448,8 @@ class AppSettings:
         cb_cap = str(data.get("capture_browser", defaults.capture_browser) or defaults.capture_browser).lower()
         dp = str(data.get("debrid_provider", defaults.debrid_provider) or defaults.debrid_provider).lower()
         te = str(data.get("torrent_engine", defaults.torrent_engine) or defaults.torrent_engine).lower()
+        lang = str(data.get("language", defaults.language) or defaults.language).strip().lower()
+        pm = str(data.get("proxy_mode", defaults.proxy_mode) or defaults.proxy_mode).strip().lower()
         return cls(
             download_dir=str(data.get("download_dir") or defaults.download_dir),
             max_concurrent=_safe_int("max_concurrent", defaults.max_concurrent, 1, 10),
@@ -449,4 +496,13 @@ class AppSettings:
             torrent_sequential=_safe_bool("torrent_sequential", defaults.torrent_sequential),
             show_speed_graph=_safe_bool("show_speed_graph", defaults.show_speed_graph),
             notifications=_safe_bool("notifications", defaults.notifications),
+            language=lang if lang in VALID_LANGUAGES else defaults.language,
+            proxy_mode=pm if pm in VALID_PROXY_MODES else defaults.proxy_mode,
+            proxy_bypass_debrid=_safe_bool("proxy_bypass_debrid", defaults.proxy_bypass_debrid),
+            proxy_capture_affinity=_safe_bool("proxy_capture_affinity", defaults.proxy_capture_affinity),
+            proxy_hosts_filter=str(data.get("proxy_hosts_filter", defaults.proxy_hosts_filter) or "").strip(),
+            capture_auto_advance=_safe_bool("capture_auto_advance", defaults.capture_auto_advance),
+            reconnect_enabled=_safe_bool("reconnect_enabled", defaults.reconnect_enabled),
+            reconnect_command=str(data.get("reconnect_command", defaults.reconnect_command) or "").strip(),
+            reconnect_wait_for_active=_safe_bool("reconnect_wait_for_active", defaults.reconnect_wait_for_active),
         )

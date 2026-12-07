@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import ipaddress
 import json
 import os
@@ -20,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 import httpx
 
@@ -683,6 +684,171 @@ def _friendly_package_name(orig_url: str, final_url: str, host_key: str) -> str:
     return "Browser Capture"
 
 
+class ChromiumProxyBusyError(RuntimeError):
+    """Raised when Chromium has an active download stream on a different proxy route."""
+
+
+_CRED_IN_URL_RE = re.compile(r"(://)[^/@\s]+@")
+_BARE_CRED_IN_LABEL_RE = re.compile(r"(?<![A-Za-z0-9._-])[^/\s:@]+:[^/\s@]+@(?=[A-Za-z0-9.\[-])")
+
+
+def _sanitize_route_label(label: str) -> str:
+    """Ensure route_label never carries embedded user:pass@ credentials."""
+    if not label:
+        return ""
+    cleaned = _CRED_IN_URL_RE.sub(r"\1", str(label).strip())
+    return _BARE_CRED_IN_LABEL_RE.sub("", cleaned).strip()
+
+
+def _format_host_port(host: str, port: int) -> str:
+    clean_host = (host or "").strip()
+    if ":" in clean_host and not clean_host.startswith("["):
+        clean_host = f"[{clean_host}]"
+    return f"{clean_host}:{port}" if port > 0 else clean_host
+
+
+def _extract_route_meta(route_spec: Any) -> dict[str, Any]:
+    """Extract normalized, credential-safe metadata and raw proxy info from an optional RouteSpec."""
+    if route_spec is None or bool(getattr(route_spec, "is_direct", True)):
+        return {
+            "is_proxied": False,
+            "route_id": "direct",
+            "route_label": "",
+            "proxy_url": "",
+            "scheme": "",
+            "host": "",
+            "port": 0,
+            "username": "",
+            "password": "",
+        }
+    raw_proxy_url = str(getattr(route_spec, "proxy_url", "") or "").strip()
+    if not raw_proxy_url:
+        return {
+            "is_proxied": False,
+            "route_id": "direct",
+            "route_label": "",
+            "proxy_url": "",
+            "scheme": "",
+            "host": "",
+            "port": 0,
+            "username": "",
+            "password": "",
+        }
+    parsed = urlparse(raw_proxy_url)
+    scheme = (parsed.scheme or str(getattr(route_spec, "scheme", "") or "http")).lower()
+    host = parsed.hostname or str(getattr(route_spec, "host", "") or "").strip()
+    port = int(parsed.port or getattr(route_spec, "port", 0) or 0)
+    username = (
+        unquote(parsed.username)
+        if parsed.username is not None
+        else str(getattr(route_spec, "username", "") or "")
+    )
+    password = (
+        unquote(parsed.password)
+        if parsed.password is not None
+        else str(getattr(route_spec, "password", "") or "")
+    )
+    route_id = str(getattr(route_spec, "route_id", "") or "direct").strip() or "direct"
+    raw_label = str(getattr(route_spec, "label", "") or "")
+    return {
+        "is_proxied": bool(host and port > 0),
+        "route_id": route_id,
+        "route_label": _sanitize_route_label(raw_label),
+        "proxy_url": raw_proxy_url,
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "username": username,
+        "password": password,
+    }
+
+
+def _webkit_proxy_uri_from_route(route_spec: Any) -> str:
+    """Build a GIO/WebKitGTK 6.0 compatible proxy URI (normalizing socks5h/socks -> socks5)."""
+    meta = _extract_route_meta(route_spec)
+    if not meta["is_proxied"]:
+        return ""
+    scheme = meta["scheme"]
+    if scheme in ("socks5h", "socks"):
+        scheme = "socks5"
+    elif scheme not in ("http", "https", "socks5", "socks4", "socks4a"):
+        scheme = "http"
+    hp = _format_host_port(meta["host"], meta["port"])
+    user = meta["username"]
+    pw = meta["password"]
+    if user or pw:
+        auth = f"{quote(user, safe='')}:{quote(pw, safe='')}@"
+    else:
+        auth = ""
+    return f"{scheme}://{auth}{hp}"
+
+
+def _resolve_chromium_proxy_endpoint(
+    route_spec: Any,
+    *,
+    proxy_manager: Any = None,
+    chromium_proxy_endpoint: tuple[str, str, str] | None = None,
+) -> tuple[str, str, str]:
+    """Return (proxy_server_arg, auth_user, auth_pass) for Chromium CLI + CDP Fetch auth."""
+    if chromium_proxy_endpoint is not None:
+        srv, u, p = chromium_proxy_endpoint
+        return (str(srv or "").strip(), str(u or ""), str(p or ""))
+    meta = _extract_route_meta(route_spec)
+    if not meta["is_proxied"]:
+        return ("", "", "")
+    if proxy_manager is not None and hasattr(proxy_manager, "ensure_chromium_proxy_endpoint"):
+        ep = proxy_manager.ensure_chromium_proxy_endpoint(route_spec)
+        if isinstance(ep, tuple) and len(ep) == 3:
+            return (str(ep[0] or "").strip(), str(ep[1] or ""), str(ep[2] or ""))
+    scheme = meta["scheme"]
+    user = meta["username"]
+    pw = meta["password"]
+    if scheme in ("socks5", "socks5h", "socks") and (user or pw):
+        try:
+            from . import proxy_manager as _pm_mod  # type: ignore[attr-defined]
+
+            if hasattr(_pm_mod, "ensure_chromium_proxy_endpoint"):
+                ep = _pm_mod.ensure_chromium_proxy_endpoint(route_spec)
+                if isinstance(ep, tuple) and len(ep) == 3:
+                    return (str(ep[0] or "").strip(), str(ep[1] or ""), str(ep[2] or ""))
+        except Exception:
+            pass
+    cli_scheme = "socks5" if scheme in ("socks5", "socks5h", "socks") else (scheme if scheme in ("http", "https") else "http")
+    hp = _format_host_port(meta["host"], meta["port"])
+    return (f"{cli_scheme}://{hp}", user, pw)
+
+
+def _probe_with_optional_proxy(
+    url: str,
+    *,
+    extra_headers: dict[str, str] | None = None,
+    user_agent: str = USER_AGENT,
+    proxy_url: str = "",
+) -> dict[str, Any]:
+    """Call probe_http forwarding proxy_url when supported by probe_http."""
+    clean_proxy = (proxy_url or "").strip()
+    if clean_proxy:
+        try:
+            sig = inspect.signature(probe_http)
+            accepts_proxy = (
+                "proxy_url" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            accepts_proxy = True
+        if accepts_proxy:
+            try:
+                return probe_http(
+                    url,
+                    extra_headers=extra_headers,
+                    user_agent=user_agent,
+                    proxy_url=clean_proxy,
+                )
+            except TypeError:
+                pass
+    return probe_http(url, extra_headers=extra_headers, user_agent=user_agent)
+
+
 def _make_capture_download_item(
     cap_state: dict[str, Any],
     *,
@@ -697,23 +863,29 @@ def _make_capture_download_item(
 ) -> DownloadItem:
     orig_url = cap_state["orig_url"] or resolved_url
     hkey = host_key_from_url(orig_url) or host_key_from_url(resolved_url)
-    return DownloadItem(
-        url=orig_url,
-        resolved_url=resolved_url,
-        filename=filename,
-        package_name=_friendly_package_name(orig_url, resolved_url, hkey),
-        save_dir=str(cap_state["save_dir"]),
-        engine=engine,
-        format_id="best",
-        quality_label=quality_label,
-        category=infer_category(filename, cap_state.get("mime", "")),
-        total_bytes=int(size_bytes),
-        supports_range=supports_range,
-        auto_extract=auto_extract,
-        host_key=hkey,
-        extra_headers=extra_headers,
-        status="queued" if engine == "http" else "downloading",
-    )
+    dl_kwargs: dict[str, Any] = {
+        "url": orig_url,
+        "resolved_url": resolved_url,
+        "filename": filename,
+        "package_name": _friendly_package_name(orig_url, resolved_url, hkey),
+        "save_dir": str(cap_state["save_dir"]),
+        "engine": engine,
+        "format_id": "best",
+        "quality_label": quality_label,
+        "category": infer_category(filename, cap_state.get("mime", "")),
+        "total_bytes": int(size_bytes),
+        "supports_range": supports_range,
+        "auto_extract": auto_extract,
+        "host_key": hkey,
+        "extra_headers": extra_headers,
+        "status": "queued" if engine == "http" else "downloading",
+    }
+    fields = getattr(DownloadItem, "__dataclass_fields__", {})
+    if "route_id" in fields:
+        dl_kwargs["route_id"] = str(cap_state.get("route_id") or "direct") or "direct"
+    if "route_label" in fields:
+        dl_kwargs["route_label"] = _sanitize_route_label(str(cap_state.get("route_label") or ""))
+    return DownloadItem(**dl_kwargs)
 
 
 def _registrable_domain(hostname: str) -> str:
@@ -803,6 +975,30 @@ CONTENT_BLOCKER_RULES_JSON = json.dumps(
     ]
 )
 
+def _build_cdp_blocked_url_patterns() -> tuple[str, ...]:
+    patterns: list[str] = []
+    seen: set[str] = set()
+    extra_domains = (
+        "fundingchoicesmessages.google.com",
+        "quantcast.mgr.consensu.org",
+        "cdn.cookielaw.org",
+        "sdk.privacy-center.org",
+    )
+    for dom in (*_KNOWN_AD_DOMAIN_SUFFIXES, *extra_domains):
+        for pat in (f"*://*.{dom}/*", f"*://{dom}/*"):
+            if pat not in seen:
+                seen.add(pat)
+                patterns.append(pat)
+    return tuple(patterns)
+
+
+CDP_BLOCKED_AD_URL_PATTERNS: tuple[str, ...] = _build_cdp_blocked_url_patterns()
+
+HUMAN_GATE_BANNER_TEXT = (
+    "Human verification required — complete the check in the browser window; "
+    "AetherDL will capture the download automatically afterward"
+)
+
 CMP_HIDE_CSS = """
 .fc-consent-root,
 #qc-cmp2-container,
@@ -822,7 +1018,7 @@ html, body {
 CMP_AUTO_REJECT_JS = """
 (() => {
   const hasHumanGate = () => !!document.querySelector(
-    'iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"],iframe[src*="hcaptcha"],iframe[src*="recaptcha"],.cf-turnstile,.h-captcha,.g-recaptcha,#cf-challenge-running'
+    'iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"],iframe[src*="hcaptcha"],iframe[src*="recaptcha"],iframe[src*="arkoselabs"],iframe[src*="geetest"],.cf-turnstile,.h-captcha,.g-recaptcha,altcha-widget,#cf-challenge-running'
   );
   const clickReject = () => {
     if (hasHumanGate()) return true;
@@ -842,6 +1038,809 @@ CMP_AUTO_REJECT_JS = """
 })();
 """
 
+ANTI_OVERLAY_POPUP_GUARD_JS = r"""
+(() => {
+  if (window.__aetherOverlayGuardInstalled) return;
+  window.__aetherOverlayGuardInstalled = true;
+
+  const AD_DOMAINS = [
+    'popads.net', 'popcash.net', 'propellerads.com', 'exoclick.com',
+    'hilltopads.net', 'monetag.com', 'acscdn.com', 'onclickalgo.com',
+    'doubleclick.net', 'googlesyndication.com', 'adnxs.com',
+    'juicyads.com', 'trafficjunky.com'
+  ];
+  const AUTH_DOMAINS = [
+    'cloudflare.com', 'challenges.cloudflare.com', 'hcaptcha.com',
+    'recaptcha.net', 'ddos-guard.net', 'geetest.com', 'arkoselabs.com',
+    'friendlycaptcha.com', 'google.com', 'gstatic.com', 'googleapis.com',
+    'googleusercontent.com', 'microsoftonline.com', 'live.com'
+  ];
+  const CDN_DOMAINS = [
+    'drive.usercontent.google.com', 'objects.githubusercontent.com',
+    'real-debrid.com', 'rdeb.io', 'alldebrid.com', 'torbox.app',
+    'debrid-link.com', 'premiumize.me', 'energycdn.com', 'r2.dev',
+    'r2.cloudflarestorage.com', 'backblazeb2.com', 's3.amazonaws.com',
+    'b-cdn.net', 'fikper-cdn.net', 'fikper-cdn.com'
+  ];
+  const ALIAS_GROUPS = [
+    ['rg.to', 'rapidgator.net'],
+    ['ddl.to', 'ddownload.com'],
+    ['k2s.cc', 'keep2share.cc'],
+    ['send.cm', 'send.now'],
+    ['buzzheavier.com', 'bzzhr.co'],
+    ['katfile.com', 'katfile.cloud', 'katfile.online', 'katfile.biz', 'katfile.cc']
+  ];
+  const GATE_SEL = [
+    'iframe[src*="challenges.cloudflare.com"]',
+    'iframe[src*="turnstile"]',
+    'iframe[src*="hcaptcha"]',
+    'iframe[src*="recaptcha"]',
+    'iframe[src*="arkoselabs"]',
+    'iframe[src*="geetest"]',
+    '.cf-turnstile',
+    '.h-captcha',
+    '.g-recaptcha',
+    'altcha-widget',
+    '#cf-challenge-running'
+  ].join(',');
+
+  const hasHumanGate = () => {
+    try {
+      if (document.querySelector(GATE_SEL)) return true;
+      const imgs = document.querySelectorAll('img');
+      for (const im of imgs) {
+        if ((im.getAttribute('src') || '').toLowerCase().includes('captcha')) return true;
+      }
+      const inps = document.querySelectorAll('input');
+      for (const inp of inps) {
+        if ((inp.getAttribute('name') || '').toLowerCase().includes('captcha')) return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+
+  const matchesDomainList = (host, list) => {
+    const h = (host || '').toLowerCase();
+    return list.some((d) => h === d || h.endsWith('.' + d));
+  };
+
+  const isAdHost = (host) => {
+    const h = (host || '').toLowerCase();
+    if (!h) return false;
+    if (matchesDomainList(h, AD_DOMAINS)) return true;
+    return /(?:^|\.)[a-z0-9]{7,}\.(?:shop|click|top|buzz)$/i.test(h);
+  };
+
+  const regDomain = (host) => {
+    const h = (host || '').toLowerCase().replace(/\.$/, '');
+    if (!h || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return h;
+    const parts = h.split('.').filter(Boolean);
+    if (parts.length <= 2) return h;
+    const tail2 = parts.slice(-2).join('.');
+    if (['co.uk', 'org.uk', 'com.au', 'co.jp', 'com.br', 'com.sg', 'us.to'].includes(tail2) && parts.length >= 3) {
+      return parts.slice(-3).join('.');
+    }
+    return tail2;
+  };
+
+  const sameFamily = (a, b) => {
+    const ra = regDomain(a);
+    const rb = regDomain(b);
+    if (!ra || !rb || ra === rb) return true;
+    return ALIAS_GROUPS.some((g) => g.includes(ra) && g.includes(rb));
+  };
+
+  const resolveUrl = (raw, base) => {
+    const s = String(raw || '').trim();
+    if (typeof URL === 'function') {
+      return new URL(s, base);
+    }
+    let full = s;
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+      const bm = String(base || '').match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]+)(\/[^?#]*)?/);
+      if (!bm) throw new Error('Invalid base URL');
+      if (s.startsWith('//')) full = bm[1] + s;
+      else if (s.startsWith('/')) full = bm[1] + '//' + bm[2] + s;
+      else {
+        const dir = (bm[3] || '/').replace(/[^/]*$/, '');
+        full = bm[1] + '//' + bm[2] + dir + s;
+      }
+    }
+    const m = full.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/);
+    if (!m) throw new Error('Invalid URL');
+    const hostPort = m[2].replace(/^.*@/, '');
+    const hostname = hostPort.startsWith('[')
+      ? hostPort.slice(0, hostPort.indexOf(']') + 1)
+      : hostPort.split(':')[0];
+    const pathname = m[3] || '/';
+    const search = m[4] || '';
+    const hash = m[5] || '';
+    return { protocol: m[1].toLowerCase(), hostname: hostname.toLowerCase(), pathname, search, hash, href: full };
+  };
+
+  const origOpen = window.open;
+  if (typeof origOpen === 'function') {
+    window.open = function(url, target, features) {
+      try {
+        const raw = String(url || '').trim();
+        if (raw && !raw.startsWith('about:') && !raw.startsWith('blob:') && !raw.startsWith('data:')) {
+          const u = resolveUrl(raw, window.location.href);
+          const h = (u.hostname || '').toLowerCase();
+          if (isAdHost(h)) return null;
+          const p = (u.pathname || '').toLowerCase();
+          const allowCdn = matchesDomainList(h, CDN_DOMAINS) || /\/(?:dl|d|download)\b/.test(p);
+          const allowAuth = matchesDomainList(h, AUTH_DOMAINS);
+          if (h && !allowAuth && !allowCdn && !sameFamily(h, window.location.hostname)) {
+            return null;
+          }
+        }
+      } catch (_) {
+        return null;
+      }
+      return origOpen.call(window, url, target, features);
+    };
+  }
+
+  const PROTECTED_RE = /turnstile|recaptcha|hcaptcha|captcha|cf-challenge|arkose|geetest|altcha|consent|onetrust|qc-cmp|didomi|osano/i;
+
+  const isProtectedOverlay = (el) => {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const tag = (cur.tagName || '').toUpperCase();
+      if (tag === 'FORM' || tag === 'IFRAME') return true;
+      const meta = (cur.id || '') + ' ' + String(cur.className || '');
+      if (PROTECTED_RE.test(meta)) return true;
+      cur = cur.parentElement;
+    }
+    try {
+      if (el.querySelector('form, input, button, select, textarea, iframe, altcha-widget')) return true;
+    } catch (_) {}
+    return false;
+  };
+
+  const hasVisibleChildren = (el) => {
+    const txt = (el.innerText || el.textContent || '').trim();
+    if (txt.length > 0) return true;
+    const chs = el.children || [];
+    for (let i = 0; i < chs.length; i++) {
+      const ch = chs[i];
+      try {
+        const st = window.getComputedStyle(ch);
+        if (st && st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') >= 0.05) {
+          const r = ch.getBoundingClientRect();
+          if (r.width > 2 && r.height > 2) return true;
+        }
+      } catch (_) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const neutralizeOverlays = () => {
+    if (hasHumanGate()) return;
+    const vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 0;
+    const vh = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 0;
+    if (vw <= 0 || vh <= 0) return;
+    const nodes = document.querySelectorAll('a, div');
+    const limit = Math.min(nodes.length, 300);
+    for (let i = 0; i < limit; i++) {
+      const el = nodes[i];
+      if (!el || el.getAttribute('data-aether-overlay-neutralized') === '1') continue;
+      if (isProtectedOverlay(el)) continue;
+      let st;
+      try { st = window.getComputedStyle(el); } catch (_) { continue; }
+      if (!st || st.position !== 'fixed' || st.pointerEvents === 'none') continue;
+      if (st.display === 'none' || st.visibility === 'hidden') continue;
+      const z = parseInt(st.zIndex, 10);
+      if (!(z > 999)) continue;
+      const op = parseFloat(st.opacity === '' || st.opacity === undefined ? '1' : st.opacity);
+      if (!(op < 0.05)) continue;
+      if ((el.tagName || '').toUpperCase() === 'A') {
+        const href = (el.getAttribute('href') || '').trim();
+        if (href && !href.startsWith('#') && !href.toLowerCase().startsWith('javascript:')) {
+          try {
+            const u = resolveUrl(href, window.location.href);
+            if (!isAdHost(u.hostname) && sameFamily(u.hostname, window.location.hostname)) continue;
+          } catch (_) {}
+        }
+      }
+      let rect;
+      try { rect = el.getBoundingClientRect(); } catch (_) { continue; }
+      if (rect.width < vw * 0.85 || rect.height < vh * 0.85) continue;
+      if (hasVisibleChildren(el)) continue;
+      try {
+        el.style.setProperty('pointer-events', 'none', 'important');
+        el.setAttribute('data-aether-overlay-neutralized', '1');
+      } catch (_) {}
+    }
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', neutralizeOverlays, { once: true });
+  } else {
+    neutralizeOverlays();
+  }
+  setTimeout(neutralizeOverlays, 600);
+  setTimeout(neutralizeOverlays, 1800);
+})();
+"""
+
+CHROMIUM_NEW_DOC_GUARD_JS = (
+    "(() => {\n"
+    "  const injectCmpCss = () => {\n"
+    "    try {\n"
+    "      if (document.querySelector('iframe[src*=\"challenges.cloudflare.com\"],iframe[src*=\"turnstile\"],iframe[src*=\"hcaptcha\"],iframe[src*=\"recaptcha\"],.cf-turnstile,.h-captcha,.g-recaptcha,altcha-widget,#cf-challenge-running')) return;\n"
+    "      const root = document.head || document.documentElement;\n"
+    "      if (!root || root.querySelector('style[data-aether-cmp]')) return;\n"
+    "      const st = document.createElement('style');\n"
+    "      st.setAttribute('data-aether-cmp', '1');\n"
+    f"      st.textContent = {json.dumps(CMP_HIDE_CSS)};\n"
+    "      root.appendChild(st);\n"
+    "    } catch (_) {}\n"
+    "  };\n"
+    "  if (document.readyState === 'loading') {\n"
+    "    document.addEventListener('DOMContentLoaded', injectCmpCss, { once: true });\n"
+    "  } else {\n"
+    "    injectCmpCss();\n"
+    "  }\n"
+    "})();\n"
+    + CMP_AUTO_REJECT_JS
+    + "\n"
+    + ANTI_OVERLAY_POPUP_GUARD_JS
+)
+
+FLOW_ASSISTANT_PROBE_JS = r"""
+(() => {
+  const locHref = String((window.location && window.location.href) || '');
+  const locHost = String((window.location && window.location.hostname) || '').toLowerCase();
+  if (!locHost || locHref.startsWith('about:')) {
+    return JSON.stringify({ state: 'idle', reason: 'blank_page' });
+  }
+
+  // ---- Step A: Strict Human-Gate Check FIRST (NEVER solve, click, wait out, or bypass!) ----
+  const strictGateSelectors = [
+    'iframe[src*="challenges.cloudflare.com"]',
+    'iframe[src*="turnstile"]',
+    'iframe[src*="hcaptcha"]',
+    'iframe[src*="recaptcha"]',
+    'iframe[src*="arkoselabs"]',
+    'iframe[src*="funcaptcha"]',
+    'iframe[src*="geetest"]',
+    'iframe[src*="friendlycaptcha"]',
+    '.cf-turnstile',
+    '.h-captcha',
+    '.g-recaptcha',
+    '.frc-captcha',
+    'altcha-widget',
+    '#cf-challenge-running',
+    '#challenge-running',
+    '#challenge-stage',
+    '.captcha_code',
+    'input[type="password"]'
+  ].join(',');
+
+  if (document.querySelector(strictGateSelectors)) {
+    return JSON.stringify({ state: 'human_gate', reason: 'gate_selector' });
+  }
+  try {
+    if (document.querySelector('img[src*="captcha" i], input[name*="captcha" i]')) {
+      return JSON.stringify({ state: 'human_gate', reason: 'captcha_attr_selector' });
+    }
+  } catch (_) {}
+
+  const imgs = document.querySelectorAll('img');
+  for (let i = 0; i < imgs.length; i++) {
+    const im = imgs[i];
+    const meta = (
+      (im.getAttribute('src') || '') + ' ' +
+      (im.getAttribute('id') || '') + ' ' +
+      (im.getAttribute('class') || '') + ' ' +
+      (im.getAttribute('alt') || '')
+    ).toLowerCase();
+    if (meta.includes('captcha') || meta.includes('securimage')) {
+      return JSON.stringify({ state: 'human_gate', reason: 'captcha_image' });
+    }
+  }
+
+  const inputs = document.querySelectorAll('input');
+  for (let i = 0; i < inputs.length; i++) {
+    const inp = inputs[i];
+    const tp = (inp.getAttribute('type') || inp.type || '').toLowerCase();
+    if (tp === 'password') {
+      return JSON.stringify({ state: 'human_gate', reason: 'password_input' });
+    }
+    const nm = (inp.getAttribute('name') || '').toLowerCase();
+    const meta = (
+      nm + ' ' +
+      (inp.getAttribute('id') || '') + ' ' +
+      (inp.getAttribute('class') || '') + ' ' +
+      (inp.getAttribute('placeholder') || '')
+    ).toLowerCase();
+    if (meta.includes('captcha') || (tp !== 'hidden' && nm === 'code')) {
+      return JSON.stringify({ state: 'human_gate', reason: 'captcha_input' });
+    }
+  }
+
+  const getVisibleBodyText = () => {
+    if (!document.body) return '';
+    if (typeof document.body.innerText === 'string' && document.body.innerText.length > 0) {
+      return document.body.innerText.slice(0, 12000);
+    }
+    const out = [];
+    const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+    const walk = (node) => {
+      if (!node || out.join('').length > 12000) return;
+      if (node._isElement || node.nodeType === 1) {
+        if (skipTags.has((node.tagName || '').toUpperCase())) return;
+        if (node.hasAttribute && node.hasAttribute('hidden')) return;
+        if (typeof node._textContent === 'string' && node._textContent) {
+          out.push(node._textContent);
+        }
+        const ch = node.children || [];
+        for (let i = 0; i < ch.length; i++) walk(ch[i]);
+      }
+    };
+    walk(document.body);
+    const joined = out.join(' ');
+    return (joined || document.body.textContent || '').slice(0, 12000);
+  };
+
+  const bodyTextRaw = getVisibleBodyText();
+  const fullTextLow = ((document.title || '') + '\n' + bodyTextRaw).toLowerCase();
+  const gatePhrases = [
+    'verify you are human',
+    'are you a human',
+    'checking your browser',
+    'just a moment',
+    'complete the captcha',
+    'security check',
+    'solve the captcha',
+    'enter the captcha'
+  ];
+  for (let i = 0; i < gatePhrases.length; i++) {
+    if (fullTextLow.includes(gatePhrases[i])) {
+      return JSON.stringify({ state: 'human_gate', reason: gatePhrases[i] });
+    }
+  }
+
+  // ---- Helper: Host Identification ----
+  const regDomain = (host) => {
+    const h = (host || '').toLowerCase().replace(/\.$/, '');
+    if (!h || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return h;
+    const parts = h.split('.').filter(Boolean);
+    if (parts.length <= 2) return h;
+    const tail2 = parts.slice(-2).join('.');
+    if (['co.uk', 'org.uk', 'com.au', 'co.jp', 'com.br', 'com.sg', 'us.to'].includes(tail2) && parts.length >= 3) {
+      return parts.slice(-3).join('.');
+    }
+    return tail2;
+  };
+
+  const inferHostKey = (h) => {
+    if (h === '1fichier.com' || h.endsWith('.1fichier.com')) return '1fichier';
+    if (h === 'rapidgator.net' || h.endsWith('.rapidgator.net') || h === 'rg.to' || h.endsWith('.rg.to')) return 'rapidgator';
+    if (h === 'send.cm' || h.endsWith('.send.cm') || h === 'send.now' || h.endsWith('.send.now')) return 'sendcm';
+    if (h === 'datanodes.to' || h.endsWith('.datanodes.to')) return 'datanodes';
+    if (h === 'krakenfiles.com' || h.endsWith('.krakenfiles.com')) return 'krakenfiles';
+    if (h === 'workupload.com' || h.endsWith('.workupload.com')) return 'workupload';
+    if (h === 'buzzheavier.com' || h.endsWith('.buzzheavier.com') || h === 'bzzhr.co' || h.endsWith('.bzzhr.co')) return 'buzzheavier';
+    if (h === 'pixeldrain.com' || h.endsWith('.pixeldrain.com')) return 'pixeldrain';
+    if (h === 'mediafire.com' || h.endsWith('.mediafire.com')) return 'mediafire';
+    if (h === 'ddownload.com' || h.endsWith('.ddownload.com') || h === 'ddl.to' || h.endsWith('.ddl.to')) return 'ddownload';
+    if (/(?:^|\.)katfile\.[a-z]+$/.test(h)) return 'katfile';
+    if (/(?:^|\.)clicknupload\.[a-z]+$/.test(h)) return 'clicknupload';
+    const reg = regDomain(h);
+    return (reg.split('.')[0] || h);
+  };
+
+  const hostKey = inferHostKey(locHost);
+  const hasXfsOp1 = !!document.querySelector('form input[name="op"][value="download1"], input[name="op"][value="download1"]');
+  const hasXfsOp2 = !!document.querySelector('form input[name="op"][value="download2"], input[name="op"][value="download2"]');
+
+  // ---- Step B: Host Cooldown / Quota DOM Detection ----
+  const parseDurationSeconds = (segment) => {
+    const s = String(segment || '').toLowerCase();
+    const tryAgain = s.match(/(?:try\s+again\s+in|available\s+in|next\s+download\s+in)\s+([^.!?\n]{1,60})/i);
+    const target = tryAgain ? tryAgain[1] : s;
+    let total = 0;
+    let matched = false;
+    const hms = target.match(/\b(\d{1,2}):(\d{2}):(\d{2})\b/);
+    if (hms) {
+      return parseInt(hms[1], 10) * 3600 + parseInt(hms[2], 10) * 60 + parseInt(hms[3], 10);
+    }
+    const reUnit = /(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi;
+    let m;
+    while ((m = reUnit.exec(target)) !== null) {
+      const val = parseInt(m[1], 10);
+      const u = m[2].toLowerCase();
+      if (u.startsWith('h')) total += val * 3600;
+      else if (u.startsWith('m')) total += val * 60;
+      else total += val;
+      matched = true;
+    }
+    return matched ? total : 0;
+  };
+
+  const cooldownPatterns = [
+    /delay\s+between\s+free\s+downloads[^\n]{0,140}/i,
+    /reached\s+your\s+(?:hourly|daily)\s+downloads?\s+limit[^\n]{0,120}/i,
+    /you\s+have\s+to\s+wait\s+[^\n]{1,90}?(?:till|until)\s+(?:the\s+)?next\s+download/i,
+    /you\s+must\s+wait\s+(?:at\s+least\s+)?(\d+)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?)[^\n]{0,80}/i,
+    /wait\s+\d+\s*(?:hours?|hrs?|minutes?|mins?)[^\n]{0,60}?(?:between\s+downloads|to\s+download\s+for\s+free|before\s+downloading)/i,
+    /download\s+limit\s+exceeded[^\n]{0,100}/i,
+    /free\s+download\s+quota\s+exceeded[^\n]{0,100}/i
+  ];
+
+  for (let i = 0; i < cooldownPatterns.length; i++) {
+    const cm = bodyTextRaw.match(cooldownPatterns[i]);
+    if (cm) {
+      const snippet = cm[0].trim();
+      let waitSecs = parseDurationSeconds(snippet);
+      if (waitSecs <= 0) {
+        const idx = cm.index || 0;
+        const windowSlice = bodyTextRaw.slice(idx, idx + 220);
+        waitSecs = parseDurationSeconds(windowSlice);
+      }
+      if (hasXfsOp2 && waitSecs > 0 && waitSecs <= 120 && !/delay\s+between|hourly|daily|limit|between\s+downloads/i.test(snippet)) {
+        continue;
+      }
+      if (waitSecs <= 0) {
+        waitSecs = /daily/i.test(snippet) ? 21600 : (/hourly/i.test(snippet) ? 3600 : 1800);
+      }
+      return JSON.stringify({
+        state: 'cooldown',
+        host_key: hostKey,
+        wait_seconds: waitSecs,
+        message: snippet.slice(0, 200)
+      });
+    }
+  }
+
+  // ---- Step C: Safe Per-Hoster Non-CAPTCHA Step Recipes ----
+  const AD_DOMAINS = [
+    'popads.net', 'popcash.net', 'propellerads.com', 'exoclick.com',
+    'hilltopads.net', 'monetag.com', 'acscdn.com', 'onclickalgo.com',
+    'doubleclick.net', 'googlesyndication.com', 'adnxs.com',
+    'juicyads.com', 'trafficjunky.com'
+  ];
+  const CDN_DOMAINS = [
+    'drive.usercontent.google.com', 'objects.githubusercontent.com',
+    'real-debrid.com', 'rdeb.io', 'alldebrid.com', 'torbox.app',
+    'debrid-link.com', 'premiumize.me', 'energycdn.com', 'r2.dev',
+    'r2.cloudflarestorage.com', 'backblazeb2.com', 's3.amazonaws.com',
+    'b-cdn.net', 'fikper-cdn.net', 'fikper-cdn.com'
+  ];
+  const ALIAS_GROUPS = [
+    ['rg.to', 'rapidgator.net'],
+    ['ddl.to', 'ddownload.com'],
+    ['k2s.cc', 'keep2share.cc'],
+    ['send.cm', 'send.now'],
+    ['buzzheavier.com', 'bzzhr.co'],
+    ['katfile.com', 'katfile.cloud', 'katfile.online', 'katfile.biz', 'katfile.cc']
+  ];
+
+  const isAdHost = (h) => {
+    const low = (h || '').toLowerCase();
+    if (!low) return false;
+    if (AD_DOMAINS.some((d) => low === d || low.endsWith('.' + d))) return true;
+    return /(?:^|\.)[a-z0-9]{7,}\.(?:shop|click|top|buzz)$/i.test(low);
+  };
+
+  const sameFamily = (a, b) => {
+    const ra = regDomain(a);
+    const rb = regDomain(b);
+    if (!ra || !rb || ra === rb) return true;
+    return ALIAS_GROUPS.some((g) => g.includes(ra) && g.includes(rb));
+  };
+
+  const resolveUrl = (raw, base) => {
+    const s = String(raw || '').trim();
+    if (typeof URL === 'function') {
+      return new URL(s, base);
+    }
+    let full = s;
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+      const bm = String(base || '').match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]+)(\/[^?#]*)?/);
+      if (!bm) throw new Error('Invalid base URL');
+      if (s.startsWith('//')) full = bm[1] + s;
+      else if (s.startsWith('/')) full = bm[1] + '//' + bm[2] + s;
+      else {
+        const dir = (bm[3] || '/').replace(/[^/]*$/, '');
+        full = bm[1] + '//' + bm[2] + dir + s;
+      }
+    }
+    const m = full.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/);
+    if (!m) throw new Error('Invalid URL');
+    const hostPort = m[2].replace(/^.*@/, '');
+    const hostname = hostPort.startsWith('[')
+      ? hostPort.slice(0, hostPort.indexOf(']') + 1)
+      : hostPort.split(':')[0];
+    const pathname = m[3] || '/';
+    const search = m[4] || '';
+    const hash = m[5] || '';
+    return { protocol: m[1].toLowerCase(), hostname: hostname.toLowerCase(), pathname, search, hash, href: full };
+  };
+
+  const isAllowedDownloadUrl = (rawHref) => {
+    const clean = String(rawHref || '').trim();
+    if (!clean || clean === '#' || clean.toLowerCase().startsWith('javascript:')) return true;
+    try {
+      const u = resolveUrl(clean, locHref);
+      const scheme = (u.protocol || '').toLowerCase();
+      if (scheme !== 'http:' && scheme !== 'https:') return false;
+      const th = (u.hostname || '').toLowerCase();
+      if (!th || isAdHost(th)) return false;
+      if (sameFamily(th, locHost)) return true;
+      const pLow = (u.pathname || '').toLowerCase();
+      if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(th) && /^\/(?:d|dl|files|download)(?:\/|$)/.test(pLow)) {
+        return true;
+      }
+      if (CDN_DOMAINS.some((d) => th === d || th.endsWith('.' + d))) return true;
+      return false;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const isVisible = (el) => {
+    if (!el || (el.hasAttribute && el.hasAttribute('hidden'))) return false;
+    let cur = el;
+    while (cur && (cur.nodeType === 1 || cur._isElement)) {
+      try {
+        const st = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+        if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity === '' || st.opacity === undefined ? '1' : st.opacity) === 0)) {
+          return false;
+        }
+      } catch (_) {}
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+
+  const BANNED_SUBSTRINGS = [
+    'premium', 'high speed', 'high-speed', 'upgrade', 'sign up', 'signup'
+  ];
+  const BANNED_TOKEN_RE = /(?:^|[^a-z0-9])(?:premium|fast|high[-_ ]?speed|turbo|vip|pro|upgrade|register|sign[-_ ]?up|vpn)(?:$|[^a-z0-9])|(?:fast|turbo|vip|pro|vpn)[-_ ]?(?:download|dl|speed|access|member|account|plan|btn|link)/i;
+
+  const getElementLabel = (el) => {
+    if (!el) return '';
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'INPUT') return String(el.value || el.getAttribute('value') || '').trim();
+    return String(el.innerText || el.textContent || '').trim();
+  };
+
+  const isSafeFreeElement = (el) => {
+    if (!el || !isVisible(el)) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
+    if (el.disabled || (el.hasAttribute && el.hasAttribute('disabled')) || el.getAttribute('aria-disabled') === 'true') {
+      return false;
+    }
+    const label = getElementLabel(el);
+    const cls = String(el.className || el.getAttribute('class') || '');
+    const id = String(el.id || el.getAttribute('id') || '');
+    const rawHref = String(el.getAttribute('href') || el.getAttribute('hx-get') || el.getAttribute('formaction') || '').trim();
+    let hrefInspect = rawHref;
+    if (rawHref && !rawHref.startsWith('#') && !rawHref.toLowerCase().startsWith('javascript:')) {
+      try {
+        const u = resolveUrl(rawHref, locHref);
+        const p = u.pathname || '/';
+        const segs = p.split('/').filter(Boolean);
+        let pathForInspect = p;
+        if (segs.length >= 2) {
+          const lastSeg = segs[segs.length - 1];
+          if (/\.[a-z0-9]{1,8}$/i.test(lastSeg) && !/\.(?:html?|php|asp|aspx|jsp|cfm|cgi)$/i.test(lastSeg)) {
+            pathForInspect = '/' + segs.slice(0, -1).join('/') + '/';
+          }
+        }
+        const hostPrefix = sameFamily(u.hostname, locHost) ? '' : ((u.hostname || '') + ' ');
+        hrefInspect = hostPrefix + pathForInspect + (u.search || '') + (u.hash || '');
+      } catch (_) {}
+    }
+    const rawHay = (label + ' ' + cls + ' ' + id + ' ' + hrefInspect).replace(/([a-z])([A-Z])/g, '$1 $2');
+    const hay = rawHay.toLowerCase();
+    for (let i = 0; i < BANNED_SUBSTRINGS.length; i++) {
+      if (hay.includes(BANNED_SUBSTRINGS[i])) return false;
+    }
+    if (BANNED_TOKEN_RE.test(hay)) return false;
+    if (rawHref && !isAllowedDownloadUrl(rawHref)) return false;
+    const form = el.closest ? el.closest('form') : null;
+    if (form) {
+      const action = String(form.getAttribute('action') || '').trim();
+      if (action && !isAllowedDownloadUrl(action)) return false;
+    }
+    return true;
+  };
+
+  let sawAlreadyClicked = false;
+  const tryClickElement = (el, step) => {
+    if (!isSafeFreeElement(el)) return null;
+    if (el.getAttribute('data-aether-clicked') === '1') {
+      sawAlreadyClicked = true;
+      return null;
+    }
+    el.setAttribute('data-aether-clicked', '1');
+    el.click();
+    return JSON.stringify({ state: 'clicked', step: step });
+  };
+
+  const tryClickSelectors = (selectors, step, extraPred) => {
+    for (let s = 0; s < selectors.length; s++) {
+      const list = document.querySelectorAll(selectors[s]);
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i];
+        if (extraPred && !extraPred(el)) continue;
+        const res = tryClickElement(el, step);
+        if (res) return res;
+      }
+    }
+    return null;
+  };
+
+  const readCountdownSeconds = () => {
+    const cdNodes = document.querySelectorAll('#countdown, .countdown, #countdown_str, .seconds, .w-seconds, #dlw');
+    for (let i = 0; i < cdNodes.length; i++) {
+      const node = cdNodes[i];
+      if (!isVisible(node)) continue;
+      const t = (node.innerText || node.textContent || '').trim();
+      const m = t.match(/(\d{1,4})/);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (n > 0) return n;
+      }
+    }
+    return 0;
+  };
+
+  const isRapidgator = hostKey === 'rapidgator';
+  const is1Fichier = hostKey === '1fichier';
+  const isXfsHost = (
+    hasXfsOp1 ||
+    hasXfsOp2 ||
+    !!document.querySelector('a#dl_link') ||
+    [
+      'dailyuploads', 'katfile', 'usersdrive', 'sendcm',
+      'datanodes', 'uploady', 'clicknupload', 'ddownload', 'mexashare'
+    ].includes(hostKey)
+  );
+
+  // 1. Rapidgator (rapidgator.net, rg.to)
+  if (isRapidgator) {
+    const rgFinal = tryClickSelectors(
+      ['a.btn-download', 'a[href*="/download/"]'],
+      'rg_final_download',
+      (el) => {
+        const h = (el.getAttribute('href') || '').toLowerCase();
+        if (!h || h === '#') return false;
+        return !/\/download\/(?:index|captcha|wait|free|slow|fast|premium|limit|error)/.test(h);
+      }
+    );
+    if (rgFinal) return rgFinal;
+
+    const rgSecs = readCountdownSeconds();
+    if (rgSecs > 0) {
+      return JSON.stringify({ state: 'countdown', seconds: rgSecs, host_key: hostKey });
+    }
+
+    const rgSlow = tryClickSelectors(['a.act-link.btn-free', '#slow-download', 'a.btn-free'], 'rg_slow_download');
+    if (rgSlow) return rgSlow;
+
+    const rgFreeRe = /^(slow|free|regular)\s*(speed\s*)?download$/i;
+    const rgCands = document.querySelectorAll('a, button, input[type="button"], input[type="submit"]');
+    for (let i = 0; i < rgCands.length; i++) {
+      const el = rgCands[i];
+      if (rgFreeRe.test(getElementLabel(el))) {
+        const res = tryClickElement(el, 'rg_slow_label');
+        if (res) return res;
+      }
+    }
+  }
+
+  // 2. XFileSharing (XFS) Family
+  if (isXfsHost) {
+    const xfsFinal = tryClickSelectors(
+      ['a#dl_link', 'a.download-btn', 'a[href*="/d/"]'],
+      'xfs_final_link',
+      (el) => {
+        const href = (el.getAttribute('href') || '').trim();
+        return !!href && !href.startsWith('#');
+      }
+    );
+    if (xfsFinal) return xfsFinal;
+
+    if (hasXfsOp2) {
+      const op2Input = document.querySelector('form input[name="op"][value="download2"], input[name="op"][value="download2"]');
+      const op2Form = (op2Input && op2Input.closest) ? op2Input.closest('form') : document.querySelector('form');
+      const dlBtn = document.querySelector('#downloadbtn, button#downloadbtn, input#downloadbtn') ||
+        (op2Form ? op2Form.querySelector('button[type="submit"], input[type="submit"]') : null);
+      const cdSecs = readCountdownSeconds();
+      if (dlBtn && (dlBtn.disabled || (dlBtn.hasAttribute && dlBtn.hasAttribute('disabled')))) {
+        return JSON.stringify({ state: 'countdown', seconds: cdSecs, host_key: hostKey });
+      }
+      if (cdSecs > 0 && (!dlBtn || !isVisible(dlBtn))) {
+        return JSON.stringify({ state: 'countdown', seconds: cdSecs, host_key: hostKey });
+      }
+      if (dlBtn) {
+        const res = tryClickElement(dlBtn, 'xfs_download2');
+        if (res) return res;
+      }
+    }
+
+    if (hasXfsOp1) {
+      const xfsStep1 = tryClickSelectors(
+        ['input[name="method_free"]', 'button[name="method_free"]', '#method_free'],
+        'xfs_method_free'
+      );
+      if (xfsStep1) return xfsStep1;
+    }
+  }
+
+  // 3. 1Fichier (1fichier.com)
+  if (is1Fichier) {
+    const f1Final = tryClickSelectors(['a.ok.btn-general', 'a[href*="1fichier.com/c"]'], '1fichier_final');
+    if (f1Final) return f1Final;
+
+    const f1Secs = readCountdownSeconds();
+    const f1Submits = document.querySelectorAll('form.alc input[type="submit"], form.alc button[type="submit"], form input[type="submit"]');
+    for (let i = 0; i < f1Submits.length; i++) {
+      const el = f1Submits[i];
+      const val = getElementLabel(el).toLowerCase();
+      const inAlc = !!(el.closest && el.closest('form.alc'));
+      if (inAlc || val.includes('access to download') || val === 'download') {
+        if (el.disabled || (el.hasAttribute && el.hasAttribute('disabled'))) {
+          return JSON.stringify({ state: 'countdown', seconds: f1Secs, host_key: hostKey });
+        }
+        const res = tryClickElement(el, '1fichier_submit');
+        if (res) return res;
+      }
+    }
+  }
+
+  // 4. Workupload / Krakenfiles / Buzzheavier / Nitroflare / Turbobit
+  if (hostKey === 'workupload') {
+    const wu = tryClickSelectors(
+      ['#download a[href*="/download/"]', 'a.btn-prio[href*="/download/"]', 'a[href*="/download/"]', 'a[href*="/start/"]'],
+      'workupload_download'
+    );
+    if (wu) return wu;
+  } else if (hostKey === 'krakenfiles') {
+    const kf = tryClickSelectors(
+      ['form#dl-form button[type="submit"]', 'button.dl-free', 'a.dl-free', '#dl-form .submit-btn'],
+      'krakenfiles_download'
+    );
+    if (kf) return kf;
+  } else if (hostKey === 'buzzheavier') {
+    const bh = tryClickSelectors(
+      ['a[hx-get*="/download"]', 'button[hx-get*="/download"]', 'a.link-button[href*="/download"]'],
+      'buzzheavier_download'
+    );
+    if (bh) return bh;
+  } else if (locHost.includes('nitroflare.com')) {
+    const nfSecs = readCountdownSeconds();
+    if (nfSecs > 0) return JSON.stringify({ state: 'countdown', seconds: nfSecs, host_key: 'nitroflare' });
+    const nf = tryClickSelectors(
+      ['#slow-download', 'button#slow-download', 'a#slow-download', 'a#download'],
+      'nitroflare_free'
+    );
+    if (nf) return nf;
+  } else if (locHost.includes('turbobit.net') || locHost.includes('hitfile.net')) {
+    const tbSecs = readCountdownSeconds();
+    if (tbSecs > 0) return JSON.stringify({ state: 'countdown', seconds: tbSecs, host_key: 'turbobit' });
+    const tb = tryClickSelectors(
+      ['a#nopay-btn', 'a.nopay-btn', 'a[href*="/download/free/"]', 'a#download-file-link'],
+      'turbobit_free'
+    );
+    if (tb) return tb;
+  }
+
+  if (sawAlreadyClicked) {
+    return JSON.stringify({ state: 'already_clicked', reason: 'waiting_for_step' });
+  }
+  return JSON.stringify({ state: 'idle', reason: 'no_matching_step' });
+})();
+"""
+
 HIDDEN_PROBE_JS = """
 (() => {
   const gateSelector = [
@@ -849,14 +1848,57 @@ HIDDEN_PROBE_JS = """
     'iframe[src*="turnstile"]',
     'iframe[src*="hcaptcha"]',
     'iframe[src*="recaptcha"]',
+    'iframe[src*="arkoselabs"]',
+    'iframe[src*="funcaptcha"]',
+    'iframe[src*="geetest"]',
+    'iframe[src*="friendlycaptcha"]',
     '.cf-turnstile',
     '.h-captcha',
     '.g-recaptcha',
+    '.frc-captcha',
+    'altcha-widget',
     '#cf-challenge-running',
+    '.captcha_code',
     'input[type="password"]'
   ].join(',');
   if (document.querySelector(gateSelector)) {
     return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+  }
+  try {
+    if (document.querySelector('img[src*="captcha" i], input[name*="captcha" i]')) {
+      return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+    }
+  } catch (_) {}
+  const imgs = document.querySelectorAll('img');
+  for (let i = 0; i < imgs.length; i++) {
+    const im = imgs[i];
+    const meta = (
+      (im.getAttribute('src') || '') + ' ' +
+      (im.getAttribute('id') || '') + ' ' +
+      (im.getAttribute('class') || '') + ' ' +
+      (im.getAttribute('alt') || '')
+    ).toLowerCase();
+    if (meta.includes('captcha') || meta.includes('securimage')) {
+      return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+    }
+  }
+  const inputs = document.querySelectorAll('input');
+  for (let i = 0; i < inputs.length; i++) {
+    const inp = inputs[i];
+    const tp = (inp.getAttribute('type') || inp.type || '').toLowerCase();
+    if (tp === 'password') {
+      return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+    }
+    const nm = (inp.getAttribute('name') || '').toLowerCase();
+    const meta = (
+      nm + ' ' +
+      (inp.getAttribute('id') || '') + ' ' +
+      (inp.getAttribute('class') || '') + ' ' +
+      (inp.getAttribute('placeholder') || '')
+    ).toLowerCase();
+    if (meta.includes('captcha') || (tp !== 'hidden' && nm === 'code')) {
+      return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+    }
   }
   const txt = ((document.title || '') + '\\n' + (document.body ? (document.body.innerText || '') : '').slice(0, 8000)).toLowerCase();
   const gatePhrases = [
@@ -865,6 +1907,9 @@ HIDDEN_PROBE_JS = """
     'checking your browser',
     'just a moment',
     'complete the captcha',
+    'security check',
+    'solve the captcha',
+    'enter the captcha',
     'too many users have viewed',
     'download quota exceeded',
     'sign in with google',
@@ -1060,6 +2105,15 @@ class AetherCaptureWindow:
                     CMP_AUTO_REJECT_JS,
                     WebKit.UserContentInjectedFrames.TOP_FRAME,
                     WebKit.UserScriptInjectionTime.END,
+                    None,
+                    None,
+                )
+            )
+            ucm.add_script(
+                WebKit.UserScript(
+                    ANTI_OVERLAY_POPUP_GUARD_JS,
+                    WebKit.UserContentInjectedFrames.TOP_FRAME,
+                    WebKit.UserScriptInjectionTime.START,
                     None,
                     None,
                 )
@@ -1281,6 +2335,29 @@ class AetherCaptureWindow:
             self.webview.evaluate_javascript(HIDDEN_PROBE_JS, -1, None, None, None, _done)
         except Exception:
             on_result("")
+
+    def run_flow_probe(self, on_result: Any) -> None:
+        def _done(wv: Any, res: Any) -> None:
+            raw = ""
+            try:
+                val = wv.evaluate_javascript_finish(res)
+                if val is not None:
+                    raw = str(val.to_string() or "")
+            except Exception:
+                raw = ""
+            on_result(raw)
+
+        try:
+            self.webview.evaluate_javascript(FLOW_ASSISTANT_PROBE_JS, -1, None, None, None, _done)
+        except Exception:
+            on_result("")
+
+    def set_banner_text(self, text: str) -> None:
+        try:
+            if hasattr(self, "banner_lbl") and self.banner_lbl is not None:
+                self.banner_lbl.set_text(text)
+        except Exception:
+            pass
 
     def present(self) -> None:
         self.win.present()
@@ -1550,12 +2627,23 @@ class ChromiumCaptureManager:
         self._skip_preintercept = False
         self._preintercept_claimed = False
         self._allowed_page_targets: set[str] = set()
+        self._configured_targets: set[str] = set()
         self._ephemeral_profile_dir: Path | None = None
         self._recent_requests: dict[str, tuple[str, str]] = {}
         self._context: dict[str, str] = {}
         self._session_seq = 0
         self._live_downloads: dict[str, dict[str, Any]] = {}
         self._staging_dir = _chromium_capture_root() / "staging"
+        self._active_proxy_sig: tuple[str, str, str] = ("", "", "")
+        self._proxy_auth: tuple[str, str] = ("", "")
+        self._proxy_auth_attempted: dict[str, bool] = {}
+        self._window_minimized = False
+        self._human_gate_notified_seq = -1
+        self._cooldown_notified_seq = -1
+        self._countdown_last_val: int | None = None
+        self._countdown_same_ticks = 0
+        self._countdown_stall_revealed_seq = -1
+        self._flow_stop_event = threading.Event()
 
     def is_running(self) -> bool:
         with self._lock:
@@ -1566,10 +2654,72 @@ class ChromiumCaptureManager:
                 and not self._ws._closed
             )
 
+    def has_active_stream(self) -> bool:
+        with self._lock:
+            return any(
+                st.get("handoff_mode") in ("browser", "probing") and not st.get("cancelled")
+                for st in self._live_downloads.values()
+            )
+
+    def _resolve_proxy_manager(self, proxy_manager: Any = None) -> Any:
+        return (
+            proxy_manager
+            or getattr(self, "_proxy_mgr", None)
+            or getattr(self.bridge, "_proxy_mgr", None)
+            or getattr(self.bridge, "proxy_manager", None)
+            or getattr(getattr(self.bridge, "downloader", None), "proxies", None)
+            or getattr(getattr(self.bridge, "downloader", None), "proxy_manager", None)
+        )
+
+    def would_conflict_active_stream(
+        self,
+        route_spec: Any = None,
+        *,
+        proxy_manager: Any = None,
+        chromium_proxy_endpoint: tuple[str, str, str] | None = None,
+    ) -> bool:
+        eff_pm = self._resolve_proxy_manager(proxy_manager)
+        desired_sig = _resolve_chromium_proxy_endpoint(
+            route_spec,
+            proxy_manager=eff_pm,
+            chromium_proxy_endpoint=chromium_proxy_endpoint,
+        )
+        with self._lock:
+            return bool(
+                self.is_running()
+                and desired_sig != self._active_proxy_sig
+                and self.has_active_stream()
+            )
+
+    def _build_chromium_launch_args(
+        self,
+        launch_profile: Path,
+        cdp_port: int,
+        proxy_server_arg: str = "",
+    ) -> list[str]:
+        proxy_args: list[str] = []
+        if proxy_server_arg:
+            proxy_args = [
+                f"--proxy-server={proxy_server_arg}",
+                "--proxy-bypass-list=<-loopback>",
+            ]
+        return [
+            f"--user-data-dir={launch_profile}",
+            f"--remote-debugging-port={cdp_port}",
+            "--remote-debugging-address=127.0.0.1",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--window-size=1040,760",
+            *proxy_args,
+            *self._extra_args,
+            "--app=about:blank",
+        ]
+
     def _terminate_proc(self, expected_ws: _CdpWebSocket | None = None) -> None:
         with self._lock:
             if expected_ws is not None and self._ws is not expected_ws:
                 return
+            self._flow_stop_event.set()
             ws = self._ws
             proc = self._proc
             ephemeral = self._ephemeral_profile_dir
@@ -1579,6 +2729,11 @@ class ChromiumCaptureManager:
             self._primary_target_id = ""
             self._primary_session_id = ""
             self._allowed_page_targets.clear()
+            self._configured_targets.clear()
+            self._active_proxy_sig = ("", "", "")
+            self._proxy_auth = ("", "")
+            self._proxy_auth_attempted.clear()
+            self._window_minimized = False
         if ws is not None:
             ws.close()
         if proc is not None and proc.poll() is None:
@@ -1651,6 +2806,9 @@ class ChromiumCaptureManager:
         replace_download_id: str = "",
         unwrap_mode: bool = False,
         skip_preintercept: bool = False,
+        route_spec: Any = None,
+        proxy_manager: Any = None,
+        chromium_proxy_endpoint: tuple[str, str, str] | None = None,
     ) -> None:
         clean = url.strip()
         if clean and "://" not in clean and not clean.startswith(("about:", "data:", "blob:")):
@@ -1658,12 +2816,32 @@ class ChromiumCaptureManager:
         if not clean:
             raise ValueError("Empty URL")
 
+        eff_pm = self._resolve_proxy_manager(proxy_manager)
+        route_meta = _extract_route_meta(route_spec)
+        desired_sig = _resolve_chromium_proxy_endpoint(
+            route_spec,
+            proxy_manager=eff_pm,
+            chromium_proxy_endpoint=chromium_proxy_endpoint,
+        )
+        proxy_server_arg, auth_user, auth_pass = desired_sig
+
         with self._launch_lock:
+            if self.is_running() and desired_sig != self._active_proxy_sig:
+                if self.has_active_stream():
+                    raise ChromiumProxyBusyError(
+                        "Active Chromium download stream in progress on another proxy route"
+                    )
+                self._export_cookies()
+                self._terminate_proc()
+
             root = _chromium_capture_root()
             profile_dir = root / "profile"
             staging_dir = root / "staging"
             self._prune_stale_staging(staging_dir)
             with self._lock:
+                self._flow_stop_event.set()
+                self._flow_stop_event = threading.Event()
+                flow_stop = self._flow_stop_event
                 self._staging_dir = staging_dir
                 self._browser_short_name = str(browser_spec.get("short_name") or "Chrome")
                 self._context = {
@@ -1671,16 +2849,26 @@ class ChromiumCaptureManager:
                     "save_dir": save_dir or self.bridge.settings.download_dir,
                     "grabbed_id": grabbed_id,
                     "replace_download_id": replace_download_id,
+                    "route_id": route_meta["route_id"],
+                    "route_label": route_meta["route_label"],
+                    "proxy_url": route_meta["proxy_url"],
                 }
                 self._unwrap_mode = bool(unwrap_mode)
                 self._skip_preintercept = bool(skip_preintercept)
                 self._preintercept_claimed = False
                 self._session_seq += 1
+                cur_seq = self._session_seq
                 self._recent_requests.clear()
                 self._current_url = clean
+                self._proxy_auth = (auth_user, auth_pass)
+                self._proxy_auth_attempted.clear()
+                self._window_minimized = False
+                self._countdown_last_val = None
+                self._countdown_same_ticks = 0
 
             if self.is_running():
                 if self._navigate_existing(clean):
+                    self._start_flow_assistant(cur_seq, flow_stop)
                     return
                 self._terminate_proc()
 
@@ -1720,16 +2908,11 @@ class ChromiumCaptureManager:
                     pass
                 launch_profile = ephemeral_dir
 
-            chrome_args = [
-                f"--user-data-dir={launch_profile}",
-                f"--remote-debugging-port={cdp_port}",
-                "--remote-debugging-address=127.0.0.1",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--window-size=1040,760",
-                *self._extra_args,
-                "--app=about:blank",
-            ]
+            chrome_args = self._build_chromium_launch_args(
+                launch_profile,
+                cdp_port,
+                proxy_server_arg=proxy_server_arg,
+            )
             if browser_spec.get("kind") == "flatpak":
                 fp_id = str(browser_spec.get("flatpak_id") or "")
                 cmd = ["flatpak", "run", f"--filesystem={root}", fp_id, *chrome_args]
@@ -1804,6 +2987,7 @@ class ChromiumCaptureManager:
                 self._cdp_port = cdp_port
                 self._ephemeral_profile_dir = ephemeral_dir
                 self._user_agent = str(ver_info.get("User-Agent") or USER_AGENT)
+                self._active_proxy_sig = desired_sig
 
             try:
                 ws.call(
@@ -1813,11 +2997,12 @@ class ChromiumCaptureManager:
                 )
                 ws.call("Target.setDiscoverTargets", {"discover": True}, timeout=4.0)
                 try:
-                    ws.call(
-                        "Fetch.enable",
-                        {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]},
-                        timeout=4.0,
-                    )
+                    fetch_params: dict[str, Any] = {
+                        "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}],
+                    }
+                    if bool(auth_user or auth_pass):
+                        fetch_params["handleAuthRequests"] = True
+                    ws.call("Fetch.enable", fetch_params, timeout=4.0)
                 except Exception:
                     pass
                 t_res = ws.call("Target.getTargets", {}, timeout=3.0)
@@ -1831,22 +3016,251 @@ class ChromiumCaptureManager:
                     new_tid = str((created or {}).get("targetId") or "")
                     if new_tid:
                         self._bind_primary_target(new_tid)
+                self._start_flow_assistant(cur_seq, flow_stop)
             except Exception as exc:
                 self._terminate_proc()
                 raise RuntimeError(f"Failed initializing Chromium CDP capture: {exc}") from exc
 
-    def _bind_primary_target(self, target_id: str) -> None:
-        if not target_id or not self._ws:
+    def _configure_target_session(self, ws: Any, session_id: str) -> None:
+        if not ws or getattr(ws, "_closed", True) or not session_id:
             return
         try:
-            att = self._ws.call("Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=3.0)
+            ws.call("Network.enable", {}, timeout=2.5, session_id=session_id)
+        except Exception:
+            pass
+        try:
+            ws.call(
+                "Network.setBlockedURLs",
+                {"urls": list(CDP_BLOCKED_AD_URL_PATTERNS)},
+                timeout=2.5,
+                session_id=session_id,
+            )
+        except Exception:
+            pass
+        try:
+            ws.call("Page.enable", {}, timeout=2.5, session_id=session_id)
+        except Exception:
+            pass
+        try:
+            ws.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": CHROMIUM_NEW_DOC_GUARD_JS},
+                timeout=2.5,
+                session_id=session_id,
+            )
+        except Exception:
+            pass
+        try:
+            ws.call(
+                "Runtime.evaluate",
+                {"expression": CHROMIUM_NEW_DOC_GUARD_JS, "returnByValue": False},
+                timeout=2.0,
+                session_id=session_id,
+            )
+        except Exception:
+            pass
+
+    def _bind_primary_target(self, target_id: str) -> None:
+        with self._lock:
+            ws = self._ws
+        if not target_id or not ws:
+            return
+        try:
+            att = ws.call("Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=3.0)
             sid = str(att.get("sessionId") or "")
             with self._lock:
                 self._primary_target_id = target_id
                 self._primary_session_id = sid
+                if sid:
+                    self._configured_targets.add(target_id)
+            if sid:
+                self._configure_target_session(ws, sid)
         except Exception:
             with self._lock:
                 self._primary_target_id = target_id
+
+    def _bind_allowed_target(self, target_id: str) -> None:
+        with self._lock:
+            ws = self._ws
+        if not target_id or not ws:
+            return
+        try:
+            att = ws.call("Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=3.0)
+            sid = str(att.get("sessionId") or "")
+            if sid:
+                self._configure_target_session(ws, sid)
+        except Exception:
+            with self._lock:
+                self._configured_targets.discard(target_id)
+
+    def _is_auto_advance_enabled(self) -> bool:
+        val = getattr(getattr(self.bridge, "settings", None), "capture_auto_advance", True)
+        return val if isinstance(val, bool) else True
+
+    def _start_flow_assistant(self, expected_seq: int, stop_event: threading.Event) -> None:
+        with self._lock:
+            unwrap = self._unwrap_mode
+        if unwrap or not self._is_auto_advance_enabled():
+            return
+        threading.Thread(
+            target=self._flow_assistant_loop,
+            args=(expected_seq, stop_event),
+            name=f"aether-cdp-flow-{expected_seq}",
+            daemon=True,
+        ).start()
+
+    def _flow_assistant_loop(self, expected_seq: int, stop_event: threading.Event) -> None:
+        while not stop_event.wait(1.2):
+            with self._lock:
+                if (
+                    self._session_seq != expected_seq
+                    or self._unwrap_mode
+                    or self._preintercept_claimed
+                    or bool(self._live_downloads)
+                ):
+                    return
+                ws = self._ws
+                sid = self._primary_session_id
+            if ws is None or getattr(ws, "_closed", True) or not self.is_running():
+                return
+            if not sid:
+                continue
+            if not self._is_auto_advance_enabled():
+                return
+            try:
+                res = ws.call(
+                    "Runtime.evaluate",
+                    {"expression": FLOW_ASSISTANT_PROBE_JS, "returnByValue": True},
+                    timeout=2.0,
+                    session_id=sid,
+                )
+            except Exception:
+                continue
+            raw_val = ((res or {}).get("result") or {}).get("value") if isinstance(res, dict) else None
+            if isinstance(raw_val, str) and raw_val:
+                self._handle_flow_probe_result(raw_val, expected_seq)
+
+    def _build_cooldown_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            ctx = dict(self._context or {})
+            cur_url = self._current_url or ctx.get("orig_url", "")
+            seq = self._session_seq
+        return {
+            "orig_url": ctx.get("orig_url", ""),
+            "current_url": cur_url,
+            "save_dir": ctx.get("save_dir", ""),
+            "grabbed_id": ctx.get("grabbed_id", ""),
+            "replace_download_id": ctx.get("replace_download_id", ""),
+            "route_id": ctx.get("route_id", "direct") or "direct",
+            "route_label": _sanitize_route_label(ctx.get("route_label", "")),
+            "session_seq": seq,
+        }
+
+    def _is_window_hidden_or_minimized(self, ws: Any, target_id: str) -> bool:
+        with self._lock:
+            if self._window_minimized:
+                return True
+        if ws is None or getattr(ws, "_closed", True) or not target_id:
+            return False
+        try:
+            win_info = ws.call("Browser.getWindowForTarget", {"targetId": target_id}, timeout=1.5)
+            bounds = win_info.get("bounds") if isinstance(win_info, dict) else None
+            wstate = str((bounds or {}).get("windowState") or "").lower()
+            return wstate in ("minimized", "hidden")
+        except Exception:
+            return False
+
+    def _handle_flow_probe_result(self, raw_json: str, expected_seq: int) -> None:
+        try:
+            data = json.loads(raw_json) if raw_json else {}
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        state = str(data.get("state") or "")
+        with self._lock:
+            if (
+                self._session_seq != expected_seq
+                or self._preintercept_claimed
+                or bool(self._live_downloads)
+            ):
+                return
+            ws = self._ws
+            tid = self._primary_target_id
+            sid = self._primary_session_id
+
+        if state == "human_gate":
+            need_toast = False
+            need_restore = False
+            with self._lock:
+                self._countdown_last_val = None
+                self._countdown_same_ticks = 0
+                if self._human_gate_notified_seq != expected_seq:
+                    self._human_gate_notified_seq = expected_seq
+                    need_toast = True
+                    need_restore = True
+                elif self._window_minimized:
+                    need_restore = True
+                if need_restore:
+                    self._window_minimized = False
+            if need_restore and ws is not None:
+                self._restore_and_focus_window(ws, tid, sid)
+            if need_toast:
+                self.bridge.emit_event(
+                    "toast",
+                    {
+                        "type": "info",
+                        "title": "Human Verification Required",
+                        "message": HUMAN_GATE_BANNER_TEXT,
+                    },
+                )
+            return
+
+        if state == "cooldown":
+            fire_hook = False
+            with self._lock:
+                self._countdown_last_val = None
+                self._countdown_same_ticks = 0
+                if self._cooldown_notified_seq != expected_seq:
+                    self._cooldown_notified_seq = expected_seq
+                    fire_hook = True
+            if fire_hook:
+                host_key = str(data.get("host_key") or "")
+                wait_seconds = max(1, int(data.get("wait_seconds") or 1800))
+                message = str(data.get("message") or "Host free download cooldown active")
+                snap = self._build_cooldown_snapshot()
+                cb = getattr(self.bridge, "on_capture_cooldown", None)
+                if callable(cb):
+                    try:
+                        cb(snap, host_key, wait_seconds, message)
+                    except Exception:
+                        pass
+            return
+
+        if state == "countdown":
+            secs = max(0, int(data.get("seconds") or 0))
+            should_check_stall = False
+            with self._lock:
+                if self._countdown_last_val == secs:
+                    self._countdown_same_ticks += 1
+                else:
+                    self._countdown_last_val = secs
+                    self._countdown_same_ticks = 1
+                if (
+                    self._countdown_same_ticks >= 3
+                    and self._countdown_stall_revealed_seq != expected_seq
+                ):
+                    should_check_stall = True
+            if should_check_stall and ws is not None and self._is_window_hidden_or_minimized(ws, tid):
+                with self._lock:
+                    self._countdown_stall_revealed_seq = expected_seq
+                    self._window_minimized = False
+                self._restore_and_focus_window(ws, tid, sid)
+            return
+
+        with self._lock:
+            self._countdown_last_val = None
+            self._countdown_same_ticks = 0
 
     def _restore_and_focus_window(self, ws: Any, target_id: str, session_id: str) -> None:
         if target_id:
@@ -1969,17 +3383,30 @@ class ChromiumCaptureManager:
                     ):
                         with self._lock:
                             self._allowed_page_targets.discard(tid)
+                            self._configured_targets.discard(tid)
                         if ws is not None:
                             try:
                                 ws.send("Target.closeTarget", {"targetId": tid})
                             except Exception:
                                 pass
                     else:
+                        bind_allowed = False
                         with self._lock:
                             self._allowed_page_targets.add(tid)
+                            if tid not in self._configured_targets:
+                                self._configured_targets.add(tid)
+                                bind_allowed = True
+                        if bind_allowed:
+                            threading.Thread(target=self._bind_allowed_target, args=(tid,), daemon=True).start()
                 elif tid:
+                    bind_allowed = False
                     with self._lock:
                         self._allowed_page_targets.add(tid)
+                        if tid not in self._configured_targets:
+                            self._configured_targets.add(tid)
+                            bind_allowed = True
+                    if bind_allowed:
+                        threading.Thread(target=self._bind_allowed_target, args=(tid,), daemon=True).start()
                 return
             if turl:
                 with self._lock:
@@ -2001,6 +3428,45 @@ class ChromiumCaptureManager:
                         kwargs={"expected_session_seq": cur_seq},
                         daemon=True,
                     ).start()
+            return
+
+        if method == "Fetch.authRequired":
+            req_id = str(params.get("requestId") or "")
+            if not req_id:
+                return
+            challenge = params.get("authChallenge") if isinstance(params.get("authChallenge"), dict) else {}
+            source = str(challenge.get("source") or params.get("source") or "")
+            is_proxy = bool(
+                source.lower() == "proxy"
+                or challenge.get("isProxy") is True
+                or params.get("isProxy") is True
+            )
+            auth_resp: dict[str, str]
+            with self._lock:
+                ws = self._ws
+                auth_user, auth_pass = self._proxy_auth
+                has_creds = bool(auth_user or auth_pass)
+                if not is_proxy:
+                    auth_resp = {"response": "Default"}
+                elif has_creds and req_id not in self._proxy_auth_attempted:
+                    if len(self._proxy_auth_attempted) >= 256:
+                        self._proxy_auth_attempted.pop(next(iter(self._proxy_auth_attempted)))
+                    self._proxy_auth_attempted[req_id] = True
+                    auth_resp = {
+                        "response": "ProvideCredentials",
+                        "username": auth_user,
+                        "password": auth_pass,
+                    }
+                else:
+                    auth_resp = {"response": "CancelAuth"}
+            if ws is not None and not ws._closed:
+                try:
+                    ws.send(
+                        "Fetch.continueWithAuth",
+                        {"requestId": req_id, "authChallengeResponse": auth_resp},
+                    )
+                except Exception:
+                    pass
             return
 
         if method == "Fetch.requestPaused":
@@ -2051,6 +3517,7 @@ class ChromiumCaptureManager:
                 pre_snap: tuple[dict[str, str], str, str, int] | None = None
                 if intercept:
                     self._preintercept_claimed = True
+                    self._flow_stop_event.set()
                     pre_snap = (
                         dict(self._context or {}),
                         self._current_url,
@@ -2084,6 +3551,7 @@ class ChromiumCaptureManager:
             tid = str(params.get("targetId") or "")
             with self._lock:
                 self._allowed_page_targets.discard(tid)
+                self._configured_targets.discard(tid)
                 is_primary = bool(tid and tid == self._primary_target_id)
                 cur_seq = self._session_seq
                 if is_primary:
@@ -2105,6 +3573,7 @@ class ChromiumCaptureManager:
             if not guid or not dl_url:
                 return
             with self._lock:
+                self._flow_stop_event.set()
                 ctx = dict(self._context or {})
                 save_dir = Path(ctx.get("save_dir") or self.bridge.settings.download_dir)
                 orig_url = ctx.get("orig_url", "") or dl_url
@@ -2116,6 +3585,9 @@ class ChromiumCaptureManager:
                     "save_dir": save_dir,
                     "grabbed_id": ctx.get("grabbed_id", ""),
                     "replace_download_id": ctx.get("replace_download_id", ""),
+                    "route_id": ctx.get("route_id", "direct") or "direct",
+                    "route_label": ctx.get("route_label", ""),
+                    "proxy_url": ctx.get("proxy_url", ""),
                     "referer": referer,
                     "final_url": dl_url,
                     "filename": fname,
@@ -2318,6 +3790,9 @@ class ChromiumCaptureManager:
             wid = win_info.get("windowId")
             if wid is not None:
                 ws.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "minimized"}})
+                with self._lock:
+                    if expected_session_seq is None or self._session_seq == expected_session_seq:
+                        self._window_minimized = True
         except Exception:
             pass
 
@@ -2361,6 +3836,9 @@ class ChromiumCaptureManager:
             "orig_url": orig_url,
             "save_dir": save_dir,
             "mime": "",
+            "route_id": ctx.get("route_id", "direct") or "direct",
+            "route_label": ctx.get("route_label", ""),
+            "proxy_url": ctx.get("proxy_url", ""),
         }
         # Leave supports_range=False so Stream-First dynamic splitting starts with 1 virgin GET
         # (zero HEAD probes) and automatically scales to multi-chunk if the server proves HTTP 206.
@@ -2441,7 +3919,12 @@ class ChromiumCaptureManager:
         probe_info: dict[str, Any] | None = None
         if not keep_browser:
             try:
-                probe_info = probe_http(final_url, extra_headers=extra_headers, user_agent=self._user_agent)
+                probe_info = _probe_with_optional_proxy(
+                    final_url,
+                    extra_headers=extra_headers,
+                    user_agent=self._user_agent,
+                    proxy_url=str(cap_state.get("proxy_url") or ""),
+                )
             except Exception:
                 probe_info = None
 
@@ -2677,6 +4160,8 @@ class CaptureSessionManager:
         self.parent_window = parent_window
         self.bridge = bridge
         self._session: Any = None
+        self._window_session: Any = None
+        self._active_webkit_session: Any = None
         self._window: AetherCaptureWindow | None = None
         self._context: dict[str, str] = {}
         self._live_downloads: dict[str, dict[str, Any]] = {}
@@ -2684,9 +4169,19 @@ class CaptureSessionManager:
         self._hidden_mode = False
         self._use_chromium_on_reveal = False
         self._skip_preintercept = False
+        self._active_route_spec: Any = None
+        self._active_proxy_manager: Any = None
+        self._active_chromium_endpoint: tuple[str, str, str] | None = None
+        self._session_seq = 0
         self._chromium_launch_count = 0
         self._reveal_timer_id: int | None = None
         self._settle_timer_id: int | None = None
+        self._flow_timer_id: int | None = None
+        self._human_gate_notified_seq = -1
+        self._cooldown_notified_seq = -1
+        self._countdown_last_val: int | None = None
+        self._countdown_same_ticks = 0
+        self._countdown_stall_revealed_seq = -1
         self._chromium = ChromiumCaptureManager(bridge)
 
     def _cancel_hidden_timers(self) -> None:
@@ -2703,23 +4198,49 @@ class CaptureSessionManager:
                     pass
                 setattr(self, attr, None)
 
+    def _cancel_flow_timer(self) -> None:
+        tid = self._flow_timer_id
+        self._flow_timer_id = None
+        if tid is not None and GLib is not None:
+            try:
+                GLib.source_remove(tid)
+            except Exception:
+                pass
+
+    def _configure_webkit_network_session(self, session: Any) -> Any:
+        try:
+            if hasattr(session, "set_itp_enabled"):
+                session.set_itp_enabled(False)
+        except Exception:
+            pass
+        try:
+            cm = session.get_cookie_manager()
+            if cm is not None and hasattr(WebKit, "CookieAcceptPolicy"):
+                cm.set_accept_policy(WebKit.CookieAcceptPolicy.ALWAYS)
+        except Exception:
+            pass
+        session.connect("download-started", self._on_download_started)
+        return session
+
     def _ensure_session(self) -> Any:
         if self._session is None:
             data_dir, cache_dir = _session_dirs()
             self._session = WebKit.NetworkSession.new(data_dir, cache_dir)
-            try:
-                if hasattr(self._session, "set_itp_enabled"):
-                    self._session.set_itp_enabled(False)
-            except Exception:
-                pass
-            try:
-                cm = self._session.get_cookie_manager()
-                if cm is not None and hasattr(WebKit, "CookieAcceptPolicy"):
-                    cm.set_accept_policy(WebKit.CookieAcceptPolicy.ALWAYS)
-            except Exception:
-                pass
-            self._session.connect("download-started", self._on_download_started)
+            self._configure_webkit_network_session(self._session)
         return self._session
+
+    def _build_webkit_session_for_route(self, route_spec: Any = None) -> Any:
+        proxy_uri = _webkit_proxy_uri_from_route(route_spec)
+        if proxy_uri and WebKit is not None:
+            ephemeral = WebKit.NetworkSession.new_ephemeral()
+            ps = WebKit.NetworkProxySettings.new(
+                proxy_uri,
+                ["localhost", "127.0.0.1", "::1"],
+            )
+            ephemeral.set_proxy_settings(WebKit.NetworkProxyMode.CUSTOM, ps)
+            self._configure_webkit_network_session(ephemeral)
+            return ephemeral
+        return self._ensure_session()
 
     @property
     def _chromium_launching(self) -> bool:
@@ -2733,6 +4254,143 @@ class CaptureSessionManager:
             or self._chromium_launching
         )
 
+    def _is_auto_advance_enabled(self) -> bool:
+        val = getattr(getattr(self.bridge, "settings", None), "capture_auto_advance", True)
+        return val if isinstance(val, bool) else True
+
+    def _start_webkit_flow_assistant(self, expected_seq: int, *, unwrap_mode: bool = False) -> None:
+        self._cancel_flow_timer()
+        if unwrap_mode or GLib is None or not self._is_auto_advance_enabled():
+            return
+        self._flow_timer_id = GLib.timeout_add(
+            1200,
+            lambda seq=expected_seq: self._run_webkit_flow_tick(seq),
+        )
+
+    def _run_webkit_flow_tick(self, expected_seq: int) -> bool:
+        with self._lock:
+            if self._session_seq != expected_seq or bool(self._live_downloads):
+                self._flow_timer_id = None
+                return False
+            win = self._window
+        if win is None or getattr(win, "_unwrap_mode", False) or not self._is_auto_advance_enabled():
+            self._flow_timer_id = None
+            return False
+        win.run_flow_probe(lambda raw, seq=expected_seq: self._handle_webkit_flow_probe_result(raw, seq))
+        return True
+
+    def _build_webkit_cooldown_snapshot(self, expected_seq: int) -> dict[str, Any]:
+        with self._lock:
+            ctx = dict(self._context or {})
+            win = self._window
+        cur_url = (win.current_uri() if win is not None else "") or ctx.get("orig_url", "")
+        return {
+            "orig_url": ctx.get("orig_url", ""),
+            "current_url": cur_url,
+            "save_dir": ctx.get("save_dir", ""),
+            "grabbed_id": ctx.get("grabbed_id", ""),
+            "replace_download_id": ctx.get("replace_download_id", ""),
+            "route_id": ctx.get("route_id", "direct") or "direct",
+            "route_label": _sanitize_route_label(ctx.get("route_label", "")),
+            "session_seq": expected_seq,
+        }
+
+    def _handle_webkit_flow_probe_result(self, raw_json: str, expected_seq: int) -> None:
+        try:
+            data = json.loads(raw_json) if raw_json else {}
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        state = str(data.get("state") or "")
+        with self._lock:
+            if self._session_seq != expected_seq or bool(self._live_downloads):
+                return
+            win = self._window
+        if win is None:
+            return
+
+        if state == "human_gate":
+            need_toast = False
+            with self._lock:
+                self._countdown_last_val = None
+                self._countdown_same_ticks = 0
+                if self._human_gate_notified_seq != expected_seq:
+                    self._human_gate_notified_seq = expected_seq
+                    need_toast = True
+            win.set_banner_text(HUMAN_GATE_BANNER_TEXT)
+            if self._hidden_mode:
+                self._reveal_hidden_window()
+            elif need_toast or not win.is_visible():
+                win.present()
+            if need_toast:
+                self.bridge.emit_event(
+                    "toast",
+                    {
+                        "type": "info",
+                        "title": "Human Verification Required",
+                        "message": HUMAN_GATE_BANNER_TEXT,
+                    },
+                )
+            return
+
+        if state == "cooldown":
+            fire_hook = False
+            with self._lock:
+                self._countdown_last_val = None
+                self._countdown_same_ticks = 0
+                if self._cooldown_notified_seq != expected_seq:
+                    self._cooldown_notified_seq = expected_seq
+                    fire_hook = True
+            if fire_hook:
+                host_key = str(data.get("host_key") or "")
+                wait_seconds = max(1, int(data.get("wait_seconds") or 1800))
+                message = str(data.get("message") or "Host free download cooldown active")
+                win.set_banner_text(
+                    f"Host cooldown detected ({message}) — AetherDL is recording cooldown & checking alternate routes…"
+                )
+                snap = self._build_webkit_cooldown_snapshot(expected_seq)
+                cb = getattr(self.bridge, "on_capture_cooldown", None)
+                if callable(cb):
+                    try:
+                        cb(snap, host_key, wait_seconds, message)
+                    except Exception:
+                        pass
+            return
+
+        if state == "countdown":
+            secs = max(0, int(data.get("seconds") or 0))
+            if secs > 0:
+                win.set_banner_text(
+                    f"Host timer active ({secs}s remaining) — AetherDL will advance automatically…"
+                )
+            reveal_stall = False
+            with self._lock:
+                if self._countdown_last_val == secs:
+                    self._countdown_same_ticks += 1
+                else:
+                    self._countdown_last_val = secs
+                    self._countdown_same_ticks = 1
+                if (
+                    self._countdown_same_ticks >= 3
+                    and self._countdown_stall_revealed_seq != expected_seq
+                ):
+                    reveal_stall = True
+            if reveal_stall:
+                if self._hidden_mode:
+                    with self._lock:
+                        self._countdown_stall_revealed_seq = expected_seq
+                    self._reveal_hidden_window()
+                elif not win.is_visible():
+                    with self._lock:
+                        self._countdown_stall_revealed_seq = expected_seq
+                    win.present()
+            return
+
+        with self._lock:
+            self._countdown_last_val = None
+            self._countdown_same_ticks = 0
+
     def _open_webkit_window(
         self,
         url: str,
@@ -2740,19 +4398,33 @@ class CaptureSessionManager:
         effective_hidden: bool,
         effective_unwrap: bool,
         chromium_spec: dict[str, Any] | None,
+        route_spec: Any = None,
     ) -> None:
         if WebKit is None or Gtk is None:
             return
-        session = self._ensure_session()
+        session = self._build_webkit_session_for_route(route_spec)
+        self._active_webkit_session = session
+        if self._window is not None and self._window_session is not session:
+            old_win = self._window
+            self._window = None
+            self._window_session = None
+            try:
+                old_win.close()
+            except Exception:
+                pass
         if self._window is None:
-            self._window = AetherCaptureWindow(
+            win_holder: list[AetherCaptureWindow | None] = [None]
+            new_win = AetherCaptureWindow(
                 self.parent_window,
                 session,
-                on_close=self._on_window_closed,
+                on_close=lambda h=win_holder: self._on_window_closed(h[0]),
                 on_load_finished=self._on_capture_load_finished,
                 on_unwrapped_url=self._on_unwrapped_url,
                 on_manual_navigate=self._on_manual_navigate,
             )
+            win_holder[0] = new_win
+            self._window = new_win
+            self._window_session = session
         self._window.load_url(url, unwrap_mode=effective_unwrap)
         if effective_hidden and GLib is not None:
             self._hidden_mode = True
@@ -2762,6 +4434,9 @@ class CaptureSessionManager:
             self._hidden_mode = False
             self._use_chromium_on_reveal = False
             self._window.present()
+        with self._lock:
+            cur_seq = self._session_seq
+        self._start_webkit_flow_assistant(cur_seq, unwrap_mode=effective_unwrap)
 
     def _launch_chromium_async(
         self,
@@ -2773,6 +4448,9 @@ class CaptureSessionManager:
         replace_download_id: str,
         unwrap_mode: bool,
         skip_preintercept: bool = False,
+        route_spec: Any = None,
+        proxy_manager: Any = None,
+        chromium_proxy_endpoint: tuple[str, str, str] | None = None,
     ) -> None:
         with self._lock:
             self._chromium_launch_count += 1
@@ -2787,9 +4465,13 @@ class CaptureSessionManager:
                     replace_download_id=replace_download_id,
                     unwrap_mode=unwrap_mode,
                     skip_preintercept=skip_preintercept,
+                    route_spec=route_spec,
+                    proxy_manager=proxy_manager,
+                    chromium_proxy_endpoint=chromium_proxy_endpoint,
                 )
             except Exception:
                 # Graceful fallback to in-app WebKitGTK if system Chromium fails to launch
+                # or has an active download stream running on a different proxy route.
                 if GLib is not None:
                     GLib.idle_add(
                         lambda: self._open_webkit_window(
@@ -2797,6 +4479,7 @@ class CaptureSessionManager:
                             effective_hidden=False,
                             effective_unwrap=unwrap_mode,
                             chromium_spec=None,
+                            route_spec=route_spec,
                         )
                         or False
                     )
@@ -2827,28 +4510,53 @@ class CaptureSessionManager:
         hidden_first: bool = False,
         unwrap_mode: bool = False,
         skip_preintercept: bool = False,
+        route_spec: Any = None,
+        proxy_manager: Any = None,
+        chromium_proxy_endpoint: tuple[str, str, str] | None = None,
     ) -> None:
         self._cancel_hidden_timers()
+        self._cancel_flow_timer()
         effective_unwrap = bool(unwrap_mode or is_ad_shortener_host(url))
         effective_hidden = bool(hidden_first and not effective_unwrap and should_use_hidden_first(url))
         chromium_spec = self._active_chromium_spec()
         eff_save_dir = save_dir or self.bridge.settings.download_dir
         self._skip_preintercept = bool(skip_preintercept)
+        route_meta = _extract_route_meta(route_spec)
         with self._lock:
+            self._session_seq += 1
+            self._active_route_spec = route_spec
+            self._active_proxy_manager = proxy_manager
+            self._active_chromium_endpoint = chromium_proxy_endpoint
+            self._countdown_last_val = None
+            self._countdown_same_ticks = 0
             self._context = {
                 "orig_url": url,
                 "save_dir": eff_save_dir,
                 "grabbed_id": grabbed_id,
                 "replace_download_id": replace_download_id,
+                "route_id": route_meta["route_id"],
+                "route_label": route_meta["route_label"],
+                "proxy_url": route_meta["proxy_url"],
             }
 
-        if not effective_hidden and chromium_spec is not None:
+        chromium_busy_other_route = (
+            chromium_spec is not None
+            and self._chromium.would_conflict_active_stream(
+                route_spec,
+                proxy_manager=proxy_manager,
+                chromium_proxy_endpoint=chromium_proxy_endpoint,
+            )
+        )
+
+        if not effective_hidden and chromium_spec is not None and not chromium_busy_other_route:
             if self._window is not None:
+                old_win = self._window
+                self._window = None
+                self._window_session = None
                 try:
-                    self._window.close()
+                    old_win.close()
                 except Exception:
                     pass
-                self._window = None
             self._hidden_mode = False
             self._use_chromium_on_reveal = False
             self._launch_chromium_async(
@@ -2859,6 +4567,9 @@ class CaptureSessionManager:
                 replace_download_id=replace_download_id,
                 unwrap_mode=effective_unwrap,
                 skip_preintercept=skip_preintercept,
+                route_spec=route_spec,
+                proxy_manager=proxy_manager,
+                chromium_proxy_endpoint=chromium_proxy_endpoint,
             )
             return
 
@@ -2866,7 +4577,8 @@ class CaptureSessionManager:
             url,
             effective_hidden=effective_hidden,
             effective_unwrap=effective_unwrap,
-            chromium_spec=chromium_spec,
+            chromium_spec=None if chromium_busy_other_route else chromium_spec,
+            route_spec=route_spec,
         )
 
     def _on_manual_navigate(self, url: str) -> None:
@@ -2876,6 +4588,7 @@ class CaptureSessionManager:
             self._context["replace_download_id"] = ""
 
     def _on_unwrapped_url(self, final_url: str) -> None:
+        self._cancel_flow_timer()
         with self._lock:
             grabbed_id = self._context.get("grabbed_id", "")
             orig_u = self._context.get("orig_url", "")
@@ -2959,13 +4672,28 @@ class CaptureSessionManager:
                 (self._window.current_uri() if self._window is not None else "")
                 or self._context.get("orig_url", "")
             )
-            if chromium_spec is not None and url:
+            with self._lock:
+                r_spec = self._active_route_spec
+                r_pm = self._active_proxy_manager
+                r_ep = self._active_chromium_endpoint
+            if (
+                chromium_spec is not None
+                and url
+                and not self._chromium.would_conflict_active_stream(
+                    r_spec,
+                    proxy_manager=r_pm,
+                    chromium_proxy_endpoint=r_ep,
+                )
+            ):
+                self._cancel_flow_timer()
                 if self._window is not None:
+                    old_win = self._window
+                    self._window = None
+                    self._window_session = None
                     try:
-                        self._window.close()
+                        old_win.close()
                     except Exception:
                         pass
-                    self._window = None
                 self._launch_chromium_async(
                     url,
                     chromium_spec,
@@ -2974,14 +4702,18 @@ class CaptureSessionManager:
                     replace_download_id=self._context.get("replace_download_id", ""),
                     unwrap_mode=False,
                     skip_preintercept=self._skip_preintercept,
+                    route_spec=r_spec,
+                    proxy_manager=r_pm,
+                    chromium_proxy_endpoint=r_ep,
                 )
                 return False
         if self._window is not None:
             self._window.present()
         return False
 
-    def _export_session_cookies(self, uri: str, on_done: Any = None) -> None:
-        if WebKit is None or self._session is None or not uri:
+    def _export_session_cookies(self, uri: str, on_done: Any = None, *, session: Any = None) -> None:
+        eff_session = session or self._active_webkit_session or self._session
+        if WebKit is None or eff_session is None or not uri:
             if on_done is not None:
                 try:
                     on_done()
@@ -3010,7 +4742,7 @@ class CaptureSessionManager:
             return False
 
         try:
-            cookie_mgr = self._session.get_cookie_manager()
+            cookie_mgr = eff_session.get_cookie_manager()
 
             def _on_all_cookies(cm: Any, res: Any) -> None:
                 try:
@@ -3047,22 +4779,38 @@ class CaptureSessionManager:
         except Exception:
             _finish_once()
 
-    def _on_window_closed(self) -> None:
-        self._cancel_hidden_timers()
-        self._hidden_mode = False
-        if self._window is not None:
-            self._export_session_cookies(self._window.current_uri() or self._context.get("orig_url", ""))
+    def _on_window_closed(self, closed_window: Any = None) -> None:
+        if closed_window is not None and self._window is not closed_window:
+            return
+        win = self._window
+        sess = self._window_session
         self._window = None
+        self._window_session = None
+        self._cancel_hidden_timers()
+        self._cancel_flow_timer()
+        self._hidden_mode = False
+        if win is not None:
+            self._export_session_cookies(
+                win.current_uri() or self._context.get("orig_url", ""),
+                session=sess,
+            )
 
     def _close_webkit_window(self) -> None:
         """Close ONLY the WebKitGTK capture window without touching an unrelated Chromium session."""
+        win = self._window
+        sess = self._window_session
+        self._window = None
+        self._window_session = None
         self._cancel_hidden_timers()
+        self._cancel_flow_timer()
         self._hidden_mode = False
         self._use_chromium_on_reveal = False
-        if self._window is not None:
-            self._export_session_cookies(self._window.current_uri() or self._context.get("orig_url", ""))
-            self._window.close()
-            self._window = None
+        if win is not None:
+            self._export_session_cookies(
+                win.current_uri() or self._context.get("orig_url", ""),
+                session=sess,
+            )
+            win.close()
 
     def close_window(self, force: bool = False) -> None:
         self._close_webkit_window()
@@ -3118,6 +4866,7 @@ class CaptureSessionManager:
 
     def _on_download_started(self, _session: Any, wk_dl: Any) -> None:
         self._cancel_hidden_timers()
+        self._cancel_flow_timer()
         self._hidden_mode = False
         ctx = dict(self._context or {})
         cap_id = uuid.uuid4().hex[:10]
@@ -3125,10 +4874,14 @@ class CaptureSessionManager:
         cap_state: dict[str, Any] = {
             "id": cap_id,
             "wk_dl": wk_dl,
+            "wk_session": _session,
             "orig_url": ctx.get("orig_url", "") or referer,
             "save_dir": Path(ctx.get("save_dir") or self.bridge.settings.download_dir),
             "grabbed_id": ctx.get("grabbed_id", ""),
             "replace_download_id": ctx.get("replace_download_id", ""),
+            "route_id": ctx.get("route_id", "direct") or "direct",
+            "route_label": ctx.get("route_label", ""),
+            "proxy_url": ctx.get("proxy_url", ""),
             "referer": referer,
             "final_url": "",
             "filename": "",
@@ -3179,7 +4932,8 @@ class CaptureSessionManager:
         wk_ua = self._window.effective_user_agent() if self._window is not None else USER_AGENT
 
         # Fetch WebKit cookies asynchronously, then decide fast HTTP handoff vs live WebKit stream
-        cookie_mgr = self._ensure_session().get_cookie_manager()
+        eff_session = cap_state.get("wk_session") or self._active_webkit_session or self._ensure_session()
+        cookie_mgr = eff_session.get_cookie_manager()
 
         def _on_cookies(cm: Any, res: Any) -> None:
             cookie_hdr = ""
@@ -3216,7 +4970,7 @@ class CaptureSessionManager:
             except Exception:
                 cookie_hdr = ""
             if cap_state.get("referer"):
-                self._export_session_cookies(cap_state["referer"])
+                self._export_session_cookies(cap_state["referer"], session=eff_session)
 
             threading.Thread(
                 target=self._probe_and_route,
@@ -3250,7 +5004,12 @@ class CaptureSessionManager:
         probe_info: dict[str, Any] | None = None
         if not keep_browser:
             try:
-                probe_info = probe_http(final_url, extra_headers=extra_headers, user_agent=eff_ua)
+                probe_info = _probe_with_optional_proxy(
+                    final_url,
+                    extra_headers=extra_headers,
+                    user_agent=eff_ua,
+                    proxy_url=str(cap_state.get("proxy_url") or ""),
+                )
             except Exception:
                 probe_info = None
 
@@ -3408,6 +5167,8 @@ class CaptureSessionManager:
             return False
 
         GLib.idle_add(_finish_ui_switch)
+
+    _probe_and_handoff = _probe_and_route
 
     def _build_download_item(
         self,

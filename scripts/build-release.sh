@@ -485,4 +485,7 @@ HEADER_EOF
 cat "$TAR_PATH" >> "$RUN_PATH"
 chmod +x "$RUN_PATH"
 
-ls -lh "$TAR_PATH" "$RUN_PATH"
+SUMS_PATH="$DIST_DIR/AetherDL-${APP_VERSION}-SHA256SUMS.txt"
+(cd "$DIST_DIR" && sha256sum "$(basename "$RUN_PATH")" "$(basename "$TAR_PATH")" > "$(basename "$SUMS_PATH")")
+
+ls -lh "$TAR_PATH" "$RUN_PATH" "$SUMS_PATH"

@@ -510,7 +510,7 @@ class FrontendJscAndWindowTests(unittest.TestCase):
         tree_json = json.dumps(_parse_index_html_tree())
         _eval(f"globalThis.__HYDRATE_HTML__({tree_json});", "hydrate_html")
         default_init = {
-            "app": {"name": "AetherDL", "version": "1.5.0", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.6.0", "developer": "N3K0CH1", "tagline": ""},
             "settings": {"theme": "dark", "download_dir": "/tmp", "auto_extract": True},
             "downloads": [],
             "grabbed": [],

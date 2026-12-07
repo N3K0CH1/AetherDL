@@ -178,6 +178,98 @@ def origin_referer(url: str) -> str:
     return ""
 
 
+def is_loopback_url(url: str) -> bool:
+    """Return True if url targets localhost, 127.0.0.0/8, or ::1."""
+    if not url:
+        return False
+    try:
+        parsed = urlparse(str(url).strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+        if ip.is_loopback:
+            return True
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None and mapped.is_loopback:
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def normalize_proxy_url(proxy_url: str | None) -> str | None:
+    """Normalize proxy URL, auto-upgrading socks5:// -> socks5h:// for remote DNS resolution."""
+    if proxy_url is None:
+        return None
+    raw = str(proxy_url).strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low.startswith("socks5://"):
+        return "socks5h://" + raw[len("socks5://") :]
+    if low.startswith("socks5h://"):
+        return "socks5h://" + raw[len("socks5h://") :]
+    if low.startswith("http://"):
+        return "http://" + raw[len("http://") :]
+    if low.startswith("https://"):
+        return "https://" + raw[len("https://") :]
+    return raw
+
+
+def _client_uses_proxy(client: Any) -> bool:
+    """Return True if a real httpx.Client has any proxy transport mounted."""
+    mounts = getattr(client, "_mounts", None)
+    if not isinstance(mounts, dict):
+        return False
+    for transport in mounts.values():
+        if transport is None:
+            continue
+        pool_cls = type(getattr(transport, "_pool", None)).__name__
+        if "Proxy" in pool_cls:
+            return True
+    return bool(mounts)
+
+
+def _can_reuse_probe_client(client: Any, url: str, norm_proxy: str | None) -> bool:
+    if client is None:
+        return False
+    loopback = is_loopback_url(url)
+    if norm_proxy and loopback:
+        return False
+    if isinstance(client, httpx.Client):
+        has_proxy = _client_uses_proxy(client)
+        if loopback and has_proxy:
+            return False
+        if norm_proxy is not None and not has_proxy:
+            return False
+    return True
+
+
+def make_http_client(
+    *,
+    proxy_url: str | None = None,
+    target_url: str = "",
+    **kwargs: Any,
+) -> httpx.Client:
+    """Construct an httpx.Client honoring loopback bypass and remote-DNS proxy normalization."""
+    if target_url and is_loopback_url(target_url):
+        kwargs["proxy"] = None
+        kwargs["trust_env"] = False
+        return httpx.Client(**kwargs)
+    norm_proxy = normalize_proxy_url(proxy_url)
+    if norm_proxy is not None:
+        kwargs["proxy"] = norm_proxy
+        kwargs["trust_env"] = False
+        return httpx.Client(**kwargs)
+    return httpx.Client(**kwargs)
+
+
 def extract_probe_info(resp: httpx.Response) -> dict[str, Any]:
     """Normalize HTTP response headers into a probe metadata dictionary."""
     ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
@@ -323,6 +415,7 @@ def probe_http(
     user_agent: str | None = None,
     cookies: Any = None,
     client: httpx.Client | None = None,
+    proxy_url: str | None = None,
 ) -> dict[str, Any]:
     """Perform fast HEAD (with Range GET & Referer fallback) probe to inspect headers."""
     base_headers: dict[str, str] = {
@@ -423,10 +516,22 @@ def probe_http(
                 pass
         return head_info
 
-    if client is not None and merged_cookies is cookies and (cookies is None or getattr(client, "cookies", None) is cookies or getattr(getattr(client, "cookies", None), "jar", None) is cookies):
+    norm_proxy = normalize_proxy_url(proxy_url)
+    if (
+        _can_reuse_probe_client(client, url, norm_proxy)
+        and merged_cookies is cookies
+        and (
+            cookies is None
+            or getattr(client, "cookies", None) is cookies
+            or getattr(getattr(client, "cookies", None), "jar", None) is cookies
+        )
+    ):
+        assert client is not None
         return _run_probe(client, req_base_headers)
 
-    with httpx.Client(
+    with make_http_client(
+        proxy_url=norm_proxy,
+        target_url=url,
         follow_redirects=True,
         timeout=httpx.Timeout(12.0, connect=8.0),
         headers=req_base_headers,

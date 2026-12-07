@@ -5,7 +5,7 @@
 # AetherDL
 
 **A modern Liquid Glass universal download manager for Linux.**  
-*Multi-chunk HTTP/HTTPS & FTP • `yt-dlp` 4K/Audio • Multi-Backend BitTorrent • Native MEGA AES-CTR • 30+ File Hosters • 5 Debrid Providers • In-App Browser Capture*
+*Multi-chunk HTTP/HTTPS & FTP • `yt-dlp` 4K/Audio • Multi-Backend BitTorrent • Native MEGA AES-CTR • Unified Proxy Pool & Quota Rotation • 30+ File Hosters • 5 Debrid Providers • Guided Browser Capture • 12 Languages*
 
 [![Latest Release](https://img.shields.io/github/v/release/N3K0CH1/AetherDL?style=for-the-badge&color=38bdf8&labelColor=0f172a)](https://github.com/N3K0CH1/AetherDL/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/N3K0CH1/AetherDL/ci.yml?branch=main&style=for-the-badge&label=Tests&labelColor=0f172a)](https://github.com/N3K0CH1/AetherDL/actions/workflows/ci.yml)
@@ -23,7 +23,7 @@
   <img src="docs/screenshots/hero-dark.png" alt="AetherDL Downloads and Transfer Inspector" width="100%" />
 </picture>
 
-<sub>Adapts automatically to your GitHub theme — shown in <strong>Dark Obsidian</strong> or <strong>Light Pearl</strong>. Built natively on GTK4 + WebKitGTK 6.0 by <strong>N3K0CH1</strong> (v1.5.0).</sub>
+<sub>Adapts automatically to your GitHub theme — shown in <strong>Dark Obsidian</strong> or <strong>Light Pearl</strong>. Built natively on GTK4 + WebKitGTK 6.0 by <strong>N3K0CH1</strong> (v1.6.0).</sub>
 
 </div>
 
@@ -35,8 +35,10 @@
 - **1,000+ Media Sites (`yt-dlp` + `ffmpeg` + `deno`)** — Playlists, livestreams (live or DVR *"From Start"*), bidirectional **Container (`MKV`/`MP4`/`WEBM`) × Resolution (`4K`–`360p`) × Codec (`AV1`/`VP9`/`H.264`)** picker with live size/bitrate estimates, plus lossless **FLAC** and **MP3 320 kbps** audio extraction.
 - **Multi-Backend BitTorrent (`magnet:` & `.torrent`)** — Automatically detects and drives **libtorrent-rasterbar**, **qBittorrent (`qbittorrent-nox`)**, **Transmission**, **rTorrent**, or **aria2c** (or pick manually in Settings), with live seeders/peers/share-ratio telemetry, upload caps, target seed ratio & seed time, sequential piece mode, private-magnet protection, and Stop Seeding controls.
 - **Native MEGA (`mega.nz` / `mega.co.nz`)** — Pure client-side file & folder resolution with seekable **AES-128-CTR** decryption, byte-range resume, and server-reported `HTTP 509` / `X-MEGA-Time-Left` quota awareness.
-- **30+ File Hosters, 5 Debrid Providers & In-App Browser Capture** — Dedicated resolvers for 30+ popular hosters, optional multi-hoster unrestriction via **AllDebrid**, **Real-Debrid**, **Debrid-Link**, **Premiumize**, and **TorBox**, plus a built-in **Verify in App** capture browser (Chromium CDP or WebKitGTK 6.0) with ad/popup blocking and automatic handoff to the native multi-chunk engine.
-- **Transparent Host Quotas & Auto-Resume** — Dedicated **Host Quotas** view tracking rolling local byte usage across 16+ rate-limited hosts with exact server-reported cooldown countdowns and optional **Auto-Resume After Quota Reset**.
+- **Unified Proxy Pool, Per-Route Quota Failover & Safe Reconnect** — Manage `http://`, `https://`, `socks5://`, and `socks5h://` proxies (with `{session}`/`{rand}` rotating gateway templates, 1-click **Tor `IsolateSOCKSAuth`**, local SOCKS5, and Mullvad WireGuard presets, plus a built-in RFC 1928/1929 `LocalSocksHttpRelay` for authenticated SOCKS5 in Chromium). Automatic per-`(host, route)` cooldown tracking seamlessly rotates exit IPs mid-download on `HTTP 429`/`509` (resuming exact byte offsets on MEGA, Pixeldrain, and Range filehosters without interrupting sibling transfers), quarantines dead proxies, enforces zero-Direct-leak `Always Proxy` isolation, bypasses Debrid & loopback RPCs, and supports an optional **Safe-Gated Reconnect** fallback.
+- **30+ File Hosters, 5 Debrid Providers & Guided Browser Capture** — Dedicated resolvers for 30+ popular hosters, optional multi-hoster unrestriction via **AllDebrid**, **Real-Debrid**, **Debrid-Link**, **Premiumize**, and **TorBox**, plus a built-in **Verify in App** capture browser (Chromium CDP or WebKitGTK 6.0) with a **Guided Capture Flow Assistant** (automatic free-tier button/countdown progression, human CAPTCHA/Turnstile detection without interference, stall reveal, and sticky proxy-route affinity), Chromium CDP `Network.setBlockedURLs` ad/popunder/overlay shield, and zero-waste handoff to the native multi-chunk engine.
+- **Transparent Host Quotas & Per-Route Timers** — Dedicated **Host Quotas** view tracking rolling local byte usage across 17 rate-limited hosts with per-route (`Direct` + active proxies) and `Global Cap` cooldown pills, live countdowns, per-route clear controls, and **Auto-Resume After Quota Reset**.
+- **12-Language Live Localization & `Ctrl+K` Command Palette** — Instant zero-reload localization across **12 languages** (`Auto`, English, Deutsch, Español, Français, Português, Italiano, Русский, Polski, Türkçe, 日本語, 简体中文, 한국어), a bilingual **`Ctrl+K` Command Palette** for instant navigation, actions, theme, and language switching, grouped sidebar navigation, and a **Settings Category Filter Bar**.
 - **Smart LinkGrabber Workflow** — Paste links, drop `.torrent` or `.txt` files anywhere, pass links/files via CLI (`aether-dl <url>`), expand numbered batch patterns (`archive.part[01-10].rar`), or enable **Clipboard Watch** (Wayland & X11 aware). Skip staging anytime with **Download Now** (`Ctrl+Shift+Enter`) or **Auto-Start Direct Links**.
 - **Integrity, Archive Passwords & Automation** — Built-in **SHA-256** checksum verifier in the Transfer Inspector, zero-extra-request early encryption detection for password-protected `.zip` (including WinZip AES-256), `.rar` (RAR4/RAR5), and `.7z` archives with a saved **Archive Passwords** list and non-blocking password prompt modal, automatic extraction for `.zip`, `.tar.*`, `.7z`, `.rar`, and split archives (`.part1.rar`, `.7z.001`), native/Flatpak/Snap browser cookie import + custom `cookies.txt`, and a one-click **Package & Engine Updater**.
 - **Liquid Glass UI** — Frameless native window with translucent glass refraction, ambient aurora backdrop, **Dark Obsidian** & **Light Pearl** themes, 4 glow presets (**None**, Subtle, Vivid, Ultra Neon), **Comfortable / Compact** card density, live bandwidth sparkline, and `prefers-reduced-motion` support.
@@ -81,9 +83,9 @@ Grab the latest release from the [GitHub Releases](https://github.com/N3K0CH1/Ae
 ### Option A — Single-File Linux Installer (Recommended)
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.5.0/AetherDL-1.5.0-linux-installer.run
-chmod +x AetherDL-1.5.0-linux-installer.run
-./AetherDL-1.5.0-linux-installer.run
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.6.0/AetherDL-1.6.0-linux-installer.run
+chmod +x AetherDL-1.6.0-linux-installer.run
+./AetherDL-1.6.0-linux-installer.run
 ```
 
 - Installs cleanly into `~/.local/share/aether-dl/app` with an isolated Python `.venv` and atomic upgrade staging.
@@ -94,9 +96,9 @@ chmod +x AetherDL-1.5.0-linux-installer.run
 ### Option B — Portable Archive
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.5.0/AetherDL-1.5.0-linux.tar.gz
-tar -xzf AetherDL-1.5.0-linux.tar.gz
-cd AetherDL-1.5.0-linux
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.6.0/AetherDL-1.6.0-linux.tar.gz
+tar -xzf AetherDL-1.6.0-linux.tar.gz
+cd AetherDL-1.6.0-linux
 ./install.sh
 ```
 
@@ -104,8 +106,8 @@ cd AetherDL-1.5.0-linux
 <summary><strong>Verify Release Checksum (SHA-256)</strong></summary>
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.5.0/AetherDL-1.5.0-SHA256SUMS.txt
-sha256sum -c --ignore-missing AetherDL-1.5.0-SHA256SUMS.txt
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.6.0/AetherDL-1.6.0-SHA256SUMS.txt
+sha256sum -c --ignore-missing AetherDL-1.6.0-SHA256SUMS.txt
 ```
 
 </details>
@@ -178,7 +180,8 @@ AetherDL runs natively on **GNOME**, **KDE Plasma**, **Hyprland**, **Sway**, **C
 
 | Shortcut | Action |
 | :--- | :--- |
-| `/` | Focus search bar in active view |
+| `Ctrl+K` | Open Command Palette (instant search across views, actions, themes & languages) |
+| `/` or `Ctrl+F` | Focus search bar in active view |
 | `Ctrl+N` | Focus Omnibar |
 | `Enter` *(in Omnibar)* | Analyze links in LinkGrabber |
 | `Ctrl+Shift+Enter` *(in Omnibar)* | Instant Download Now (skip staging) |
@@ -199,7 +202,7 @@ AetherDL runs natively on **GNOME**, **KDE Plasma**, **Hyprland**, **Sway**, **C
 
 ## Testing & Contributing
 
-AetherDL ships with a 130-test automated regression suite covering the HTTP/multi-chunk engine, BitTorrent backends, MEGA crypto, password-protected archive detection/extraction, SQLite persistence, Debrid & file-host resolvers, web capture, and frontend integrity:
+AetherDL ships with a 178-test automated regression suite covering the HTTP/multi-chunk engine, unified proxy pool & mid-transfer failover, BitTorrent backends, MEGA crypto, password-protected archive detection/extraction, SQLite persistence, Debrid & file-host resolvers, guided browser capture, 12-language localization, and frontend integrity:
 
 ```bash
 .venv/bin/python -m compileall -q aether_dl tests

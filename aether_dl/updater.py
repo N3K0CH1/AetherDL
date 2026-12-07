@@ -24,6 +24,7 @@ from typing import Any, Callable
 import httpx
 
 from .platform_utils import find_binary
+from .proxy_manager import redact_proxy_secrets
 
 
 MANAGED_PACKAGES: list[dict[str, str]] = [
@@ -42,6 +43,12 @@ MANAGED_PACKAGES: list[dict[str, str]] = [
     {
         "name": "httpx",
         "role": "Multi-Chunk HTTP/HTTPS Download Engine",
+    },
+    {
+        "name": "socksio",
+        "pip_name": "socksio",
+        "import_name": "socksio",
+        "role": "SOCKS5 / SOCKS5h Proxy Protocol Engine",
     },
     {
         "name": "beautifulsoup4",
@@ -375,14 +382,20 @@ def check_package_updates(
                 "latest_version": None,
                 "update_available": False,
                 "status": "error",
-                "error": str(exc)[:180],
+                "error": redact_proxy_secrets(str(exc))[:180],
             }
 
-    with httpx.Client(timeout=httpx.Timeout(8.0, connect=5.0), follow_redirects=True) as client:
+    if fetch_fn is not None:
         with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(check_one, pkg, None if fetch_fn else client) for pkg in MANAGED_PACKAGES]
+            futures = [pool.submit(check_one, pkg, None) for pkg in MANAGED_PACKAGES]
             for fut in futures:
                 results.append(fut.result())
+    else:
+        with httpx.Client(timeout=httpx.Timeout(8.0, connect=5.0), follow_redirects=True) as client:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [pool.submit(check_one, pkg, client) for pkg in MANAGED_PACKAGES]
+                for fut in futures:
+                    results.append(fut.result())
 
     updates_count = sum(1 for r in results if r["update_available"])
     env_info = get_updater_environment()
@@ -460,13 +473,13 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
                     "updated_names": [],
                     "restart_recommended": False,
                     "output_tail": "",
-                    "error": f"Package update failed: {exc}",
+                    "error": redact_proxy_secrets(f"Package update failed: {exc}"),
                 }
             out_core = "\n".join(line for line in [proc.stdout.strip(), proc.stderr.strip()] if line)
             if out_core:
-                output_chunks.append(out_core)
+                output_chunks.append(redact_proxy_secrets(out_core))
             if proc.returncode != 0:
-                tail = "\n".join(out_core.splitlines()[-12:]) if out_core else ""
+                tail = redact_proxy_secrets("\n".join(out_core.splitlines()[-12:])) if out_core else ""
                 return {
                     "ok": False,
                     "updated_names": [],
@@ -487,11 +500,11 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
                     timeout=120,
                 )
             except (subprocess.TimeoutExpired, OSError) as exc:
-                optional_warnings.append(f"{opt_pkg}: {exc}")
+                optional_warnings.append(redact_proxy_secrets(f"{opt_pkg}: {exc}"))
                 continue
             out_opt = "\n".join(line for line in [proc_opt.stdout.strip(), proc_opt.stderr.strip()] if line)
             if out_opt:
-                output_chunks.append(out_opt)
+                output_chunks.append(redact_proxy_secrets(out_opt))
             if proc_opt.returncode == 0:
                 succeeded_names.append(opt_pkg)
             else:
@@ -500,7 +513,9 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
                     optional_warnings.append(f"{opt_pkg}: no prebuilt binary wheel available for this platform")
                 else:
                     last_err = next((ln.strip() for ln in reversed(out_opt.splitlines()) if ln.strip()), "")
-                    optional_warnings.append(f"{opt_pkg}: {last_err or f'pip exited with code {proc_opt.returncode}'}")
+                    optional_warnings.append(
+                        redact_proxy_secrets(f"{opt_pkg}: {last_err or f'pip exited with code {proc_opt.returncode}'}")
+                    )
 
         if "deno" in succeeded_names:
             try:

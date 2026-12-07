@@ -32,9 +32,11 @@ from .link_analyzer import (
     replace_media_ext,
     resolve_grabbed_media_selection,
 )
-from .models import AppSettings, DownloadItem, GrabbedItem
+from .models import AppSettings, DownloadItem, GrabbedItem, _sanitize_route_label
 from .net_utils import sanitize_filename
 from .platform_utils import open_path, reveal_in_folder
+from .proxy_manager import NoHealthyProxyError, ProxyManager, RouteSpec, redact_proxy_secrets
+from .quotas import host_key_from_url
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .updater import check_package_updates, get_installed_versions, update_packages
 from .web_capture import detect_capture_browsers, mark_preintercept_bypass
@@ -76,6 +78,10 @@ class Bridge:
         self._grab_lock = threading.RLock()
         self._dl_emit_lock = threading.Lock()
         self._settings_lock = threading.Lock()
+        self._proxy_mgr_lock = threading.Lock()
+        self._capture_rot_lock = threading.Lock()
+        self._lazy_proxy_mgr: ProxyManager | None = None
+        self._capture_rot_state: dict[str, tuple[set[str], int]] = {}
         self._grabbed: list[GrabbedItem] = []
         self._grab_generation = 0
         self._analyzing_count = 0
@@ -132,6 +138,139 @@ class Bridge:
         )
         GLib.idle_add(self.window.eval_js, js)
 
+    @property
+    def _proxy_mgr(self) -> ProxyManager:
+        dl = getattr(self, "downloader", None)
+        dl_pm = getattr(dl, "proxies", None) if dl is not None else None
+        if isinstance(dl_pm, ProxyManager):
+            return dl_pm
+        db_obj = getattr(self, "db", None)
+        if not isinstance(db_obj, Database) and dl_pm is not None:
+            return dl_pm  # type: ignore[return-value]
+        lock = getattr(self, "_proxy_mgr_lock", None)
+        if lock is not None:
+            with lock:
+                dl_pm2 = getattr(dl, "proxies", None) if dl is not None else None
+                if isinstance(dl_pm2, ProxyManager):
+                    return dl_pm2
+                if self._lazy_proxy_mgr is None:
+                    self._lazy_proxy_mgr = ProxyManager(self.db, self.downloader.quotas)
+                return self._lazy_proxy_mgr
+        if getattr(self, "_lazy_proxy_mgr", None) is None:
+            self._lazy_proxy_mgr = ProxyManager(self.db, self.downloader.quotas)
+        return self._lazy_proxy_mgr
+
+    @property
+    def proxy_manager(self) -> ProxyManager:
+        return self._proxy_mgr
+
+    def _redact_bridge_error(self, text: str, *, extra_route: RouteSpec | None = None) -> str:
+        if not text:
+            return ""
+        extra: list[str] = []
+        if extra_route is not None and extra_route.password:
+            extra.append(extra_route.password)
+        db_obj = getattr(self, "db", None)
+        if db_obj is not None and hasattr(db_obj, "list_proxies"):
+            try:
+                for p in db_obj.list_proxies():
+                    pw = p.get("password") if isinstance(p, dict) else None
+                    if pw:
+                        extra.append(str(pw))
+            except Exception:
+                pass
+        return redact_proxy_secrets(str(text), extra or None)
+
+    def _emit_proxies_updated(self) -> dict[str, Any]:
+        pm = self._proxy_mgr
+        payload = {
+            "proxies": pm.list_proxies(for_ui=True),
+            "summary": pm.get_summary(self.settings),
+        }
+        self.emit_event("proxies_updated", payload)
+        return payload
+
+    @staticmethod
+    def _is_debrid_cdn_url(url: str) -> bool:
+        host = (urlparse(url or "").hostname or "").lower()
+        if not host:
+            return False
+        return any(
+            host == dom or host.endswith(f".{dom}")
+            for dom in (
+                "real-debrid.com",
+                "rdeb.io",
+                "alldebrid.com",
+                "torbox.app",
+                "debrid-link.com",
+                "debrid.link",
+                "premiumize.me",
+                "energycdn.com",
+            )
+        )
+
+    def _select_capture_route(
+        self,
+        url: str,
+        *,
+        grabbed_id: str = "",
+        replace_dl_id: str = "",
+        exclude_routes: set[str] | None = None,
+        preferred_route_id: str = "",
+        reset_rotation_state: bool = False,
+    ) -> tuple[RouteSpec, tuple[str, str, str] | None]:
+        if not bool(getattr(self.settings, "proxy_capture_affinity", True)):
+            return RouteSpec.direct(), None
+        if str(getattr(self.settings, "proxy_mode", "off") or "off") == "off":
+            return RouteSpec.direct(), None
+
+        pref_id = str(preferred_route_id or "").strip()
+        if not pref_id and grabbed_id:
+            with self._grab_lock:
+                mg = next((g for g in self._grabbed if g.id == grabbed_id), None)
+                if mg is not None and mg.route_id:
+                    pref_id = mg.route_id
+        if not pref_id and replace_dl_id:
+            dl_lock = getattr(self.downloader, "_lock", None)
+            dl_items = getattr(self.downloader, "_items", None)
+            if dl_lock is not None and isinstance(dl_items, dict):
+                with dl_lock:
+                    md = dl_items.get(replace_dl_id)
+                    if md is not None and getattr(md, "route_id", ""):
+                        pref_id = str(md.route_id)
+
+        pm = self._proxy_mgr
+        hk = host_key_from_url(url)
+        route = pm.select_route(
+            self.settings,
+            host_key=hk,
+            url=url,
+            is_debrid=self._is_debrid_cdn_url(url),
+            exclude_routes=exclude_routes,
+            preferred_route_id=pref_id,
+        )
+        ep: tuple[str, str, str] | None = None
+        if not route.is_direct and route.proxy_url:
+            ep = pm.ensure_chromium_proxy_endpoint(route)
+
+        if grabbed_id:
+            with self._grab_lock:
+                mg = next((g for g in self._grabbed if g.id == grabbed_id), None)
+                if mg is not None:
+                    mg.route_id = route.route_id
+                    mg.route_label = "" if route.is_direct else _sanitize_route_label(route.label)
+
+        rot_key = grabbed_id or replace_dl_id or url
+        if rot_key and reset_rotation_state:
+            rot_lock = getattr(self, "_capture_rot_lock", None)
+            if rot_lock is not None:
+                with rot_lock:
+                    if len(self._capture_rot_state) >= 128:
+                        self._capture_rot_state.pop(next(iter(self._capture_rot_state)), None)
+                    self._capture_rot_state[rot_key] = ({route.route_id}, 0)
+
+        return route, ep
+
     def shutdown(self) -> None:
         """Stop accepting new UI events and shut down background link analysis workers."""
         self._shutting_down = True
@@ -139,6 +278,17 @@ class Bridge:
             if self._grab_emit_timer is not None:
                 self._grab_emit_timer.cancel()
                 self._grab_emit_timer = None
+        lazy_pm: ProxyManager | None = None
+        lock = getattr(self, "_proxy_mgr_lock", None)
+        if lock is not None:
+            with lock:
+                lazy_pm = self._lazy_proxy_mgr
+                self._lazy_proxy_mgr = None
+        if lazy_pm is not None:
+            try:
+                lazy_pm.shutdown()
+            except Exception:
+                pass
         try:
             self._analyzer_pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
@@ -229,20 +379,64 @@ class Bridge:
                 if matched_resolved_url:
                     mark_preintercept_bypass(matched_resolved_url)
             use_hidden = (not skip_preintercept) and hidden_req and should_use_hidden_first(cap_url, err_hint)
-            if hasattr(self.window, "open_capture_window"):
-                GLib.idle_add(
-                    lambda: self.window.open_capture_window(
+            unwrap_flag = bool(payload.get("unwrap_mode", False))
+            try:
+                route_spec, chromium_ep = self._select_capture_route(
+                    cap_url,
+                    grabbed_id=grabbed_id,
+                    replace_dl_id=replace_dl_id,
+                    reset_rotation_state=True,
+                )
+            except NoHealthyProxyError as exc:
+                self._reply(req_id, False, error=self._redact_bridge_error(str(exc)))
+                return
+            except Exception as exc:
+                self._reply(req_id, False, error=self._redact_bridge_error(str(exc)))
+                return
+            eff_save = str(payload.get("save_dir") or self.settings.download_dir)
+
+            def _open_cap() -> bool:
+                if hasattr(self.window, "open_capture_window"):
+                    try:
+                        self.window.open_capture_window(
+                            cap_url,
+                            save_dir=eff_save,
+                            grabbed_id=grabbed_id,
+                            replace_download_id=replace_dl_id,
+                            hidden_first=use_hidden,
+                            unwrap_mode=unwrap_flag,
+                            skip_preintercept=skip_preintercept,
+                            route_spec=route_spec,
+                            chromium_proxy_endpoint=chromium_ep,
+                        )
+                    except TypeError:
+                        self.window.open_capture_window(
+                            cap_url,
+                            save_dir=eff_save,
+                            grabbed_id=grabbed_id,
+                            replace_download_id=replace_dl_id,
+                            hidden_first=use_hidden,
+                            unwrap_mode=unwrap_flag,
+                            skip_preintercept=skip_preintercept,
+                        )
+                elif getattr(self.window, "capture_manager", None) is not None:
+                    self.window.capture_manager.open_url(
                         cap_url,
-                        save_dir=str(payload.get("save_dir") or self.settings.download_dir),
+                        save_dir=eff_save,
                         grabbed_id=grabbed_id,
                         replace_download_id=replace_dl_id,
                         hidden_first=use_hidden,
-                        unwrap_mode=bool(payload.get("unwrap_mode", False)),
+                        unwrap_mode=unwrap_flag,
                         skip_preintercept=skip_preintercept,
+                        route_spec=route_spec,
+                        proxy_manager=self._proxy_mgr,
+                        chromium_proxy_endpoint=chromium_ep,
                     )
-                    or False
-                )
-            self._reply(req_id, True, {"opened": True})
+                return False
+
+            if hasattr(self.window, "open_capture_window") or getattr(self.window, "capture_manager", None) is not None:
+                GLib.idle_add(_open_cap)
+            self._reply(req_id, True, {"opened": True, "route_id": route_spec.route_id})
             return
 
         if action == "capture_clear_session":
@@ -379,7 +573,7 @@ class Bridge:
             )
             self._reply(req_id, True, {"count": count, "instant": instant, "empty_clipboard": False})
         except Exception as exc:
-            self._reply(req_id, False, error=f"Paste & Grab failed: {exc}")
+            self._reply(req_id, False, error=self._redact_bridge_error(f"Paste & Grab failed: {exc}"))
 
     def _dispatch_worker(self, req_id: str | None, action: str, payload: dict[str, Any]) -> None:
         try:
@@ -389,7 +583,7 @@ class Bridge:
             res = self._execute_action(action, payload)
             self._reply(req_id, True, res)
         except Exception as exc:
-            self._reply(req_id, False, error=str(exc))
+            self._reply(req_id, False, error=self._redact_bridge_error(str(exc)))
 
     def _build_init_payload(self, reply_req_id: str | None = None) -> dict[str, Any]:
         bt_info = detect_torrent_engines(self.settings.torrent_engine)
@@ -397,6 +591,9 @@ class Bridge:
         capture_browsers = detect_capture_browsers(self.settings.capture_browser)
         installed_pkgs = get_installed_versions()
         disk_usage = self._get_disk_usage()
+        pm = self._proxy_mgr
+        proxies_ui = pm.list_proxies(for_ui=True)
+        proxy_summary = pm.get_summary(self.settings)
         vlock = getattr(self.window, "_view_lock", None)
 
         def _assemble_and_reply() -> dict[str, Any]:
@@ -425,6 +622,8 @@ class Bridge:
                             "copyright": COPYRIGHT,
                         },
                         "settings": self.settings.to_dict(),
+                        "proxies": proxies_ui,
+                        "proxy_summary": proxy_summary,
                         "grabbed": grabbed,
                         "analyzing_count": analyzing,
                         "engines": engines_info,
@@ -829,6 +1028,15 @@ class Bridge:
                 prev_cap_pref = str(self.settings.capture_browser or "auto")
                 prev_debrid_prov = str(self.settings.debrid_provider or "none")
                 prev_debrid_key = str(self.settings.debrid_api_key or "")
+                prev_proxy_sig = (
+                    self.settings.proxy_mode,
+                    self.settings.proxy_bypass_debrid,
+                    self.settings.proxy_capture_affinity,
+                    self.settings.proxy_hosts_filter,
+                    self.settings.reconnect_enabled,
+                    self.settings.reconnect_command,
+                    self.settings.reconnect_wait_for_active,
+                )
                 merged = self.settings.to_dict()
                 merged.update(payload)
                 new_settings = AppSettings.from_dict(merged)
@@ -836,6 +1044,23 @@ class Bridge:
                 debrid_changed = (
                     str(new_settings.debrid_provider or "none") != prev_debrid_prov
                     or str(new_settings.debrid_api_key or "") != prev_debrid_key
+                )
+                proxy_settings_changed = (
+                    new_settings.proxy_mode,
+                    new_settings.proxy_bypass_debrid,
+                    new_settings.proxy_capture_affinity,
+                    new_settings.proxy_hosts_filter,
+                    new_settings.reconnect_enabled,
+                    new_settings.reconnect_command,
+                    new_settings.reconnect_wait_for_active,
+                ) != prev_proxy_sig or any(
+                    k in payload
+                    for k in (
+                        "proxy_mode",
+                        "proxy_bypass_debrid",
+                        "proxy_capture_affinity",
+                        "proxy_hosts_filter",
+                    )
                 )
                 self.settings = new_settings
                 if hasattr(self.window, "settings"):
@@ -854,6 +1079,9 @@ class Bridge:
                 "settings": settings_dict,
                 **self._get_disk_usage(),
             }
+            if proxy_settings_changed:
+                px_snap = self._emit_proxies_updated()
+                result_payload["proxy_summary"] = px_snap["summary"]
             bt_changed = "torrent_engine" in payload or new_settings.torrent_engine != prev_bt_pref
             cap_changed = "capture_browser" in payload or new_settings.capture_browser != prev_cap_pref
             if bt_changed:
@@ -897,8 +1125,15 @@ class Bridge:
 
         if action == "quotas_clear_cooldown":
             host_key = str(payload.get("host_key") or "").strip().lower()
+            route_id = payload.get("route_id")
             if host_key:
-                self.downloader.clear_host_cooldown(host_key)
+                if route_id is not None:
+                    try:
+                        self.downloader.clear_host_cooldown(host_key, route_id=str(route_id))
+                    except TypeError:
+                        self.downloader.clear_host_cooldown(host_key)
+                else:
+                    self.downloader.clear_host_cooldown(host_key)
                 self._emit_downloads_update()
             return self.downloader.quotas.get_snapshot()
 
@@ -909,9 +1144,99 @@ class Bridge:
                 self._emit_downloads_update()
             return self.downloader.quotas.get_snapshot()
 
+        if action == "proxy_list":
+            pm = self._proxy_mgr
+            return {
+                "proxies": pm.list_proxies(for_ui=True),
+                "summary": pm.get_summary(self.settings),
+            }
+
+        if action == "proxy_add":
+            pm = self._proxy_mgr
+            added = pm.add_proxies(str(payload.get("text") or ""))
+            snap = self._emit_proxies_updated()
+            return {
+                "proxies": snap["proxies"],
+                "added": added,
+                "summary": snap["summary"],
+            }
+
+        if action == "proxy_add_preset":
+            pm = self._proxy_mgr
+            preset_entry = pm.add_preset(str(payload.get("preset") or ""))
+            snap = self._emit_proxies_updated()
+            return {
+                "proxies": snap["proxies"],
+                "added": [preset_entry],
+                "summary": snap["summary"],
+            }
+
+        if action == "proxy_update":
+            pm = self._proxy_mgr
+            pm.update_proxy(str(payload.get("id") or ""), dict(payload.get("patch") or {}))
+            snap = self._emit_proxies_updated()
+            return {
+                "proxies": snap["proxies"],
+                "summary": snap["summary"],
+            }
+
+        if action == "proxy_remove":
+            pm = self._proxy_mgr
+            pm.remove_proxy(str(payload.get("id") or ""))
+            snap = self._emit_proxies_updated()
+            return {
+                "proxies": snap["proxies"],
+                "summary": snap["summary"],
+            }
+
+        if action == "proxy_clear":
+            pm = self._proxy_mgr
+            pm.clear_proxies()
+            snap = self._emit_proxies_updated()
+            return {
+                "proxies": [],
+                "summary": snap["summary"],
+            }
+
+        if action == "proxy_test":
+            pm = self._proxy_mgr
+            pid = str(payload.get("id") or "").strip()
+            results = [pm.test_proxy(pid)] if pid else pm.test_all_proxies()
+            snap = self._emit_proxies_updated()
+            return {
+                "proxies": snap["proxies"],
+                "results": results,
+                "summary": snap["summary"],
+            }
+
+        if action == "reconnect_test":
+            test_fn = getattr(self.downloader, "test_reconnect", None)
+            if callable(test_fn):
+                res = test_fn()
+                if isinstance(res, dict):
+                    if "message" in res and isinstance(res["message"], str):
+                        res = {**res, "message": self._redact_bridge_error(res["message"])}
+                    return res
+            return {
+                "ok": False,
+                "old_ip": "",
+                "new_ip": "",
+                "message": "Reconnect engine unavailable",
+            }
+
         if action == "debrid_test":
             provider = str(payload.get("provider") or self.settings.debrid_provider)
             api_key = str(payload.get("api_key") if payload.get("api_key") is not None else self.settings.debrid_api_key)
+            if (
+                not bool(getattr(self.settings, "proxy_bypass_debrid", True))
+                and str(getattr(self.settings, "proxy_mode", "off") or "off") != "off"
+            ):
+                try:
+                    rt = self._proxy_mgr.select_route(self.settings, is_debrid=True)
+                except NoHealthyProxyError as exc:
+                    return {"ok": False, "message": self._redact_bridge_error(str(exc))}
+                if rt.proxy_url:
+                    return test_debrid_account(provider, api_key, proxy_url=rt.proxy_url)
             return test_debrid_account(provider, api_key)
 
         if action == "open_external_url":
@@ -1070,7 +1395,29 @@ class Bridge:
             direct_enqueue: list[DownloadItem] = []
             auto_started_direct = False
             staged_error_without_capture = False
+            selected_route = RouteSpec.direct()
+            no_healthy_proxy_exc: NoHealthyProxyError | None = None
+            bypass_debrid = bool(getattr(self.settings, "proxy_bypass_debrid", True))
             try:
+                if str(getattr(self.settings, "proxy_mode", "off") or "off") != "off":
+                    is_debrid_cand = bool(
+                        debrid_provider != "none"
+                        and debrid_api_key.strip()
+                        and is_debrid_only_host(target_url)
+                    )
+                    try:
+                        selected_route = self._proxy_mgr.select_route(
+                            self.settings,
+                            host_key=host_key_from_url(target_url),
+                            url=target_url,
+                            is_debrid=is_debrid_cand,
+                        )
+                    except NoHealthyProxyError as nhp_exc:
+                        if debrid_provider != "none" and debrid_api_key.strip() and bypass_debrid:
+                            no_healthy_proxy_exc = nhp_exc
+                            selected_route = RouteSpec.direct()
+                        else:
+                            raise
                 if cookies_browser != "none" and _url_needs_cookies(target_url):
                     should_check_cookies = False
                     with cookie_check_lock:
@@ -1088,21 +1435,80 @@ class Bridge:
                                     "message": ck.message + " Continuing without cookies.",
                                 },
                             )
-                found = analyze_url(
-                    target_url,
-                    deep_page_scan=deep_scan,
-                    default_quality=def_quality,
-                    cookies_browser=cookies_browser,
-                    cookies_file=cookies_file,
-                    debrid_provider=debrid_provider,
-                    debrid_api_key=debrid_api_key,
-                )
+                analyze_kwargs: dict[str, Any] = {
+                    "deep_page_scan": deep_scan,
+                    "default_quality": def_quality,
+                    "cookies_browser": cookies_browser,
+                    "cookies_file": cookies_file,
+                    "debrid_provider": debrid_provider,
+                    "debrid_api_key": debrid_api_key,
+                }
+                if selected_route.proxy_url:
+                    try:
+                        found = analyze_url(
+                            target_url,
+                            **analyze_kwargs,
+                            proxy_url=selected_route.proxy_url,
+                            proxy_bypass_debrid=bypass_debrid,
+                        )
+                    except TypeError:
+                        try:
+                            found = analyze_url(
+                                target_url,
+                                **analyze_kwargs,
+                                proxy_url=selected_route.proxy_url,
+                            )
+                        except TypeError:
+                            found = analyze_url(target_url, **analyze_kwargs)
+                else:
+                    try:
+                        found = analyze_url(
+                            target_url,
+                            **analyze_kwargs,
+                            proxy_bypass_debrid=bypass_debrid,
+                        )
+                    except TypeError:
+                        found = analyze_url(target_url, **analyze_kwargs)
+                if no_healthy_proxy_exc is not None:
+                    has_debrid_item = any(
+                        it.speed_tier == "debrid"
+                        or it.package_name.startswith("Debrid (")
+                        or any(f.get("label") == "Debrid Direct" for f in (it.formats or []))
+                        for it in found
+                    )
+                    if not has_debrid_item:
+                        raise no_healthy_proxy_exc
+                    nhp_err_msg = self._redact_bridge_error(str(no_healthy_proxy_exc), extra_route=selected_route)[:280]
+                else:
+                    nhp_err_msg = ""
                 with self._grab_lock:
                     if self._grab_generation != grab_gen:
                         return
                 for item in found:
                     if not item.save_dir:
                         item.save_dir = target_save_dir
+                    item_is_debrid = (
+                        item.speed_tier == "debrid"
+                        or item.package_name.startswith("Debrid (")
+                        or any(f.get("label") == "Debrid Direct" for f in (item.formats or []))
+                    )
+                    if item_is_debrid and bypass_debrid:
+                        item.route_id = "direct"
+                        item.route_label = ""
+                    elif no_healthy_proxy_exc is not None:
+                        item.status = "error"
+                        item.selected = False
+                        item.resolved_url = item.url
+                        item.route_id = "direct"
+                        item.route_label = ""
+                        item.error = nhp_err_msg
+                    else:
+                        item.route_id = selected_route.route_id
+                        item.route_label = (
+                            "" if selected_route.is_direct else _sanitize_route_label(selected_route.label)
+                        )
+                    if item.error:
+                        item.error = self._redact_bridge_error(item.error, extra_route=selected_route)
 
                 ready_items = [it for it in found if it.status != "error"]
                 error_items = [it for it in found if it.status == "error"]
@@ -1145,6 +1551,8 @@ class Bridge:
                                 if prev_err is not None:
                                     prev_err.error = item.error
                                     prev_err.can_open_browser = item.can_open_browser
+                                    prev_err.route_id = item.route_id
+                                    prev_err.route_label = item.route_label
                                     if len(error_items) == 1 and item is error_items[0]:
                                         gate_item = prev_err
                                     continue
@@ -1160,7 +1568,8 @@ class Bridge:
                         if new_items:
                             self._grabbed = new_items + self._grabbed
                 will_auto_open = (
-                    not getattr(self, "_shutting_down", False)
+                    no_healthy_proxy_exc is None
+                    and not getattr(self, "_shutting_down", False)
                     and source not in ("clipboard", "retry_batch")
                     and len(urls) == 1
                     and len(error_items) == 1
@@ -1181,6 +1590,7 @@ class Bridge:
                 elif instant and error_items and not direct_enqueue:
                     staged_error_without_capture = True
             except Exception as exc:
+                redacted_exc = self._redact_bridge_error(f"Analysis failed: {exc}", extra_route=selected_route)[:280]
                 err_item = GrabbedItem(
                     url=target_url,
                     resolved_url=target_url,
@@ -1191,7 +1601,9 @@ class Bridge:
                     selected=False,
                     status="error",
                     can_open_browser=target_url.lower().startswith(("http://", "https://")),
-                    error=f"Analysis failed: {exc}"[:280],
+                    error=redacted_exc,
+                    route_id=selected_route.route_id,
+                    route_label="" if selected_route.is_direct else _sanitize_route_label(selected_route.label),
                 )
                 with self._grab_lock:
                     if self._grab_generation == grab_gen:
@@ -1199,6 +1611,8 @@ class Bridge:
                         if prev_err is not None:
                             prev_err.error = err_item.error
                             prev_err.can_open_browser = err_item.can_open_browser
+                            prev_err.route_id = err_item.route_id
+                            prev_err.route_label = err_item.route_label
                         else:
                             self._grabbed.insert(0, err_item)
                 if instant:
@@ -1343,6 +1757,17 @@ class Bridge:
             ext_hint = Path(g.filename).suffix.lstrip(".").lower()
             if ext_hint in ("mp4", "webm", "mkv"):
                 eff_container = ext_hint
+        bypass_debrid = bool(getattr(self.settings, "proxy_bypass_debrid", True))
+        eff_route_id = (
+            "direct"
+            if (is_debrid and bypass_debrid)
+            else (str(getattr(g, "route_id", "direct") or "direct").strip() or "direct")
+        )
+        eff_route_label = (
+            ""
+            if eff_route_id == "direct"
+            else _sanitize_route_label(str(getattr(g, "route_label", "") or ""))
+        )
         return DownloadItem(
             url=g.url,
             resolved_url=g.resolved_url if g.engine == "mega" else (g.resolved_url or g.url),
@@ -1366,6 +1791,8 @@ class Bridge:
             ydl_format_spec=g.resolved_format_spec,
             extra_headers=dict(g.extra_headers or {}),
             host_key="" if is_debrid else g.host_key,
+            route_id=eff_route_id,
+            route_label=eff_route_label,
         )
 
     def _update_grabbed_item(self, item_id: str, payload: dict[str, Any]) -> None:
@@ -1429,12 +1856,234 @@ class Bridge:
 
         cm = getattr(self.window, "capture_manager", None)
         if cm is not None and not cm.is_window_open():
+            try:
+                route_spec, chromium_ep = self._select_capture_route(
+                    url,
+                    grabbed_id=grabbed_id,
+                    reset_rotation_state=True,
+                )
+            except NoHealthyProxyError as exc:
+                self.emit_event(
+                    "toast",
+                    {
+                        "type": "warning",
+                        "title": "Capture Proxy Unavailable",
+                        "message": self._redact_bridge_error(str(exc)),
+                    },
+                )
+                return
             cm.open_url(
                 url,
                 save_dir=save_dir,
                 grabbed_id=grabbed_id,
                 hidden_first=should_use_hidden_first(url, error_text),
+                route_spec=route_spec,
+                proxy_manager=self._proxy_mgr,
+                chromium_proxy_endpoint=chromium_ep,
             )
+
+    def on_capture_cooldown(
+        self,
+        session_snapshot: dict[str, Any],
+        host_key: str,
+        wait_seconds: int,
+        message: str,
+    ) -> None:
+        """Record per-route host cooldown from capture browser and auto-rotate up to 3 proxy routes."""
+        if getattr(self, "_shutting_down", False):
+            return
+        snap = session_snapshot if isinstance(session_snapshot, dict) else {}
+        orig_url = str(snap.get("orig_url") or snap.get("current_url") or "").strip()
+        save_dir = str(snap.get("save_dir") or self.settings.download_dir)
+        grabbed_id = str(snap.get("grabbed_id") or "")
+        replace_dl_id = str(snap.get("replace_download_id") or "")
+        route_id = str(snap.get("route_id") or "direct").strip() or "direct"
+        eff_hk = (host_key or host_key_from_url(orig_url) or "").strip().lower()
+        wait_s = max(1, int(wait_seconds or 1800))
+        clean_msg = self._redact_bridge_error(str(message or "Host free download cooldown active"))[:220]
+
+        reset_ts = 0.0
+        if eff_hk:
+            try:
+                reset_ts = self.downloader.quotas.set_cooldown(
+                    eff_hk,
+                    wait_s,
+                    reason=clean_msg,
+                    exact=True,
+                    route_id=route_id,
+                )
+            except TypeError:
+                reset_ts = self.downloader.quotas.set_cooldown(
+                    eff_hk,
+                    wait_s,
+                    reason=clean_msg,
+                    exact=True,
+                )
+
+        rot_key = grabbed_id or replace_dl_id or orig_url or eff_hk
+        tried_routes: set[str]
+        rot_count = 0
+        with self._capture_rot_lock:
+            prev_tried, prev_count = self._capture_rot_state.get(rot_key, (set(), 0))
+            tried_routes = set(prev_tried)
+            tried_routes.add(route_id)
+            rot_count = int(prev_count)
+            if len(self._capture_rot_state) >= 128 and rot_key not in self._capture_rot_state:
+                self._capture_rot_state.pop(next(iter(self._capture_rot_state)), None)
+            self._capture_rot_state[rot_key] = (tried_routes, rot_count)
+
+        pm = self._proxy_mgr
+        next_route: RouteSpec | None = None
+        can_rotate = (
+            rot_count < 3
+            and bool(orig_url)
+            and bool(getattr(self.settings, "proxy_capture_affinity", True))
+            and str(getattr(self.settings, "proxy_mode", "off") or "off") != "off"
+            and pm.has_alternate_route(
+                self.settings,
+                eff_hk,
+                tried_routes,
+                url=orig_url,
+                is_debrid=self._is_debrid_cdn_url(orig_url),
+            )
+        )
+        if can_rotate:
+            try:
+                cand = pm.select_route(
+                    self.settings,
+                    host_key=eff_hk,
+                    url=orig_url,
+                    is_debrid=self._is_debrid_cdn_url(orig_url),
+                    exclude_routes=tried_routes,
+                    allow_direct_fallback=("direct" not in tried_routes),
+                )
+                if cand.route_id not in tried_routes:
+                    next_route = cand
+            except NoHealthyProxyError:
+                next_route = None
+
+        if next_route is not None:
+            with self._capture_rot_lock:
+                cur_tried, cur_cnt = self._capture_rot_state.get(rot_key, (tried_routes, rot_count))
+                updated_tried = set(cur_tried)
+                updated_tried.add(next_route.route_id)
+                self._capture_rot_state[rot_key] = (updated_tried, int(cur_cnt) + 1)
+
+            next_ep = (
+                pm.ensure_chromium_proxy_endpoint(next_route)
+                if (not next_route.is_direct and next_route.proxy_url)
+                else None
+            )
+            next_label = (
+                "Direct"
+                if next_route.is_direct
+                else (_sanitize_route_label(next_route.label) or _sanitize_route_label(next_route.redacted_url) or "Proxy")
+            )
+            if grabbed_id:
+                with self._grab_lock:
+                    mg = next((g for g in self._grabbed if g.id == grabbed_id), None)
+                    if mg is not None:
+                        mg.route_id = next_route.route_id
+                        mg.route_label = "" if next_route.is_direct else _sanitize_route_label(next_route.label)
+                self._emit_grabber(immediate=True)
+            self._emit_downloads_update()
+            self.emit_event(
+                "toast",
+                {
+                    "type": "info",
+                    "title": "Rotating Capture Proxy",
+                    "message": f"{(eff_hk or 'HOST').upper()} cooldown — switching browser capture to {next_label}",
+                },
+            )
+
+            def _reopen_rotated(nr: RouteSpec = next_route, nep: tuple[str, str, str] | None = next_ep) -> bool:
+                if hasattr(self.window, "open_capture_window"):
+                    try:
+                        self.window.open_capture_window(
+                            orig_url,
+                            save_dir=save_dir,
+                            grabbed_id=grabbed_id,
+                            replace_download_id=replace_dl_id,
+                            hidden_first=False,
+                            unwrap_mode=False,
+                            route_spec=nr,
+                            chromium_proxy_endpoint=nep,
+                        )
+                        return False
+                    except TypeError:
+                        pass
+                cm = getattr(self.window, "capture_manager", None)
+                if cm is not None:
+                    cm.open_url(
+                        orig_url,
+                        save_dir=save_dir,
+                        grabbed_id=grabbed_id,
+                        replace_download_id=replace_dl_id,
+                        hidden_first=False,
+                        unwrap_mode=False,
+                        route_spec=nr,
+                        proxy_manager=pm,
+                        chromium_proxy_endpoint=nep,
+                    )
+                return False
+
+            GLib.idle_add(_reopen_rotated)
+            return
+
+        with self._capture_rot_lock:
+            self._capture_rot_state.pop(rot_key, None)
+
+        if grabbed_id:
+            with self._grab_lock:
+                mg = next((g for g in self._grabbed if g.id == grabbed_id), None)
+                if mg is not None:
+                    mg.status = "error"
+                    mg.selected = False
+                    mg.error = f"{(eff_hk or 'Host').capitalize()} cooldown: {clean_msg}"
+            self._emit_grabber(immediate=True)
+        if replace_dl_id:
+            earliest_ts = reset_ts
+            if eff_hk and hasattr(self.downloader, "quotas") and hasattr(self.downloader.quotas, "get_earliest_cooldown"):
+                try:
+                    cand_ids = pm.candidate_route_ids(
+                        self.settings,
+                        eff_hk,
+                        url=orig_url,
+                        is_debrid=self._is_debrid_cdn_url(orig_url),
+                    )
+                    earliest_ts = self.downloader.quotas.get_earliest_cooldown(eff_hk, cand_ids) or reset_ts
+                except Exception:
+                    earliest_ts = reset_ts
+            dl_lock = getattr(self.downloader, "_lock", None)
+            dl_items = getattr(self.downloader, "_items", None)
+            if dl_lock is not None and isinstance(dl_items, dict):
+                with dl_lock:
+                    md = dl_items.get(replace_dl_id)
+                    if md is not None:
+                        if not md.host_key and eff_hk:
+                            md.host_key = eff_hk
+                        if earliest_ts > 0.0:
+                            md.quota_reset_at = earliest_ts
+                        md.error = clean_msg
+                        try:
+                            self.db.upsert_download(md)
+                        except Exception:
+                            pass
+        self._emit_downloads_update()
+
+        cm = getattr(self.window, "capture_manager", None)
+        if cm is not None:
+            GLib.idle_add(lambda: (cm.close_window(force=False), False)[1])
+
+        wait_disp = f"{max(1, round(wait_s / 60))}m" if wait_s >= 60 else f"{wait_s}s"
+        self.emit_event(
+            "toast",
+            {
+                "type": "warning",
+                "title": f"{(eff_hk or 'Host').upper()} Cooldown Active",
+                "message": f"{clean_msg} ({wait_disp}) — no alternate proxy route available.",
+            },
+        )
 
     def on_capture_unwrapped(self, grabbed_id: str, final_url: str) -> None:
         """Replace an interactive ad-shortener card with the newly unwrapped destination URL."""
@@ -1463,6 +2112,12 @@ class Bridge:
 
     def on_capture_completed(self, grabbed_id: str = "", replace_download_id: str = "") -> None:
         """Clean up superseded error card / failed download after in-app capture succeeds."""
+        rot_lock = getattr(self, "_capture_rot_lock", None)
+        if rot_lock is not None:
+            with rot_lock:
+                for rk in (grabbed_id, replace_download_id):
+                    if rk:
+                        self._capture_rot_state.pop(rk, None)
         if grabbed_id:
             with self._grab_lock:
                 self._grabbed = [g for g in self._grabbed if g.id != grabbed_id]

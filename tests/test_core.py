@@ -140,7 +140,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.5.0")
+        self.assertEqual(APP_VERSION, "1.6.0")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -693,7 +693,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.5.0")
+                self.assertEqual(init_data["app"]["version"], "1.6.0")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -2825,7 +2825,8 @@ class AetherCoreTests(unittest.TestCase):
             p_src = Path(mv_tmp) / "src.part"
             p_dst = Path(mv_tmp) / "final.bin"
             p_src.write_bytes(b"PAYLOAD123")
-            dm = DownloadManager(Database(Path(mv_tmp) / "t.db"), AppSettings(download_dir=mv_tmp))
+            db_mv = Database(Path(mv_tmp) / "t.db")
+            dm = DownloadManager(db_mv, AppSettings(download_dir=mv_tmp))
             try:
                 it = DownloadItem(url="https://x/f", resolved_url="https://x/f", filename="final.bin", save_dir=mv_tmp, engine="webkit", status="downloading")
                 reg = dm.register_webkit_download(it, lambda: None)
@@ -2835,6 +2836,7 @@ class AetherCoreTests(unittest.TestCase):
                 self.assertEqual(dm.get_snapshot()["downloads"][0]["status"], "completed")
             finally:
                 dm.shutdown()
+                db_mv.close()
 
     def test_v125_single_use_browser_stream_handoff_and_audit_fixes(self) -> None:
         import threading

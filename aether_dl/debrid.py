@@ -11,12 +11,13 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, quote_plus, urlparse
+from urllib.parse import quote, quote_plus, unquote, urlparse
 
 import httpx
 
 from .models import GrabbedItem
-from .net_utils import USER_AGENT, filename_from_url, infer_category, sanitize_filename
+from .net_utils import USER_AGENT, filename_from_url, infer_category, normalize_proxy_url, sanitize_filename
+from .proxy_manager import redact_proxy_secrets
 
 _TORBOX_POLL_ATTEMPTS = 10
 _TORBOX_POLL_INTERVAL = 0.5
@@ -70,17 +71,45 @@ def is_debrid_only_host(url: str) -> bool:
     return any(host == dom or host.endswith(f".{dom}") for dom in DEBRID_ONLY_DOMAINS)
 
 
-def _redact_secret(text: str, secret: str) -> str:
-    if not secret or not text:
-        return text
-    out = text.replace(secret, "[REDACTED]")
-    q1 = quote(secret, safe="")
-    if q1 and q1 != secret:
-        out = out.replace(q1, "[REDACTED]")
-    q2 = quote_plus(secret)
-    if q2 and q2 not in (secret, q1):
-        out = out.replace(q2, "[REDACTED]")
-    return out
+def _redact_secret(text: str, secret: str = "", *, proxy_url: str | None = None) -> str:
+    if not text:
+        return ""
+    out = str(text)
+    if secret:
+        out = out.replace(secret, "[REDACTED]")
+        q1 = quote(secret, safe="")
+        if q1 and q1 != secret:
+            out = out.replace(q1, "[REDACTED]")
+        q2 = quote_plus(secret)
+        if q2 and q2 not in (secret, q1):
+            out = out.replace(q2, "[REDACTED]")
+        uq = unquote(secret)
+        if uq and uq not in (secret, q1, q2):
+            out = out.replace(uq, "[REDACTED]")
+    extra_secrets: list[str] = []
+    if proxy_url:
+        pw = urlparse(proxy_url).password
+        if pw:
+            extra_secrets.append(pw)
+            extra_secrets.append(unquote(pw))
+    return redact_proxy_secrets(out, extra_secrets or None)
+
+
+def _make_debrid_client(*, timeout: float, proxy_url: str | None = None) -> httpx.Client:
+    """Create an httpx.Client with trust_env=False so ambient HTTP_PROXY env vars never trigger Debrid IP bans."""
+    norm_proxy = normalize_proxy_url(proxy_url) if proxy_url else None
+    if norm_proxy:
+        return httpx.Client(
+            timeout=timeout,
+            headers={"User-Agent": USER_AGENT},
+            proxy=norm_proxy,
+            trust_env=False,
+        )
+    return httpx.Client(
+        timeout=timeout,
+        headers={"User-Agent": USER_AGENT},
+        trust_env=False,
+    )
 
 
 _DOMAINS_LOCK = threading.Lock()
@@ -140,7 +169,7 @@ def _extract_domain_strings(items: Any) -> set[str]:
     return out
 
 
-def get_provider_domains(provider: str, api_key: str = "") -> frozenset[str]:
+def get_provider_domains(provider: str, api_key: str = "", *, proxy_url: str | None = None) -> frozenset[str]:
     """Return cached set of hoster domains supported by the configured Debrid provider (1h TTL, single-flight)."""
     prov = (provider or "none").strip().lower()
     key = (api_key or "").strip()
@@ -176,7 +205,7 @@ def get_provider_domains(provider: str, api_key: str = "") -> frozenset[str]:
 
         domains: set[str] = set()
         try:
-            with httpx.Client(timeout=4.0, headers={"User-Agent": USER_AGENT}) as client:
+            with _make_debrid_client(timeout=4.0, proxy_url=proxy_url) as client:
                 if prov == "realdebrid":
                     r = client.get("https://api.real-debrid.com/rest/1.0/hosts/domains")
                     if r.status_code == 200:
@@ -220,11 +249,17 @@ def get_provider_domains(provider: str, api_key: str = "") -> frozenset[str]:
         return frozen
 
 
-def is_debrid_supported_host(url: str, provider: str, api_key: str = "") -> bool | None:
+def is_debrid_supported_host(
+    url: str,
+    provider: str,
+    api_key: str = "",
+    *,
+    proxy_url: str | None = None,
+) -> bool | None:
     """Return True if url's host is in the provider's supported domain list, False if not, or None if list unavailable."""
     if is_debrid_only_host(url):
         return True
-    doms = get_provider_domains(provider, api_key)
+    doms = get_provider_domains(provider, api_key, proxy_url=proxy_url)
     if not doms:
         return None
     host = (urlparse(url).hostname or "").lower().lstrip(".")
@@ -241,7 +276,7 @@ def _safe_json(resp: httpx.Response) -> dict[str, Any]:
         return {}
 
 
-def test_account(provider: str, api_key: str) -> dict[str, Any]:
+def test_account(provider: str, api_key: str, *, proxy_url: str | None = None) -> dict[str, Any]:
     """Verify a Real-Debrid / AllDebrid / Debrid-Link / Premiumize / TorBox API token."""
     prov = (provider or "none").lower()
     key = (api_key or "").strip()
@@ -249,7 +284,7 @@ def test_account(provider: str, api_key: str) -> dict[str, Any]:
         return {"ok": False, "message": "Select a provider and enter an API key."}
 
     try:
-        with httpx.Client(timeout=12.0, headers={"User-Agent": USER_AGENT}) as client:
+        with _make_debrid_client(timeout=12.0, proxy_url=proxy_url) as client:
             if prov == "realdebrid":
                 r = client.get(
                     "https://api.real-debrid.com/rest/1.0/user",
@@ -271,7 +306,7 @@ def test_account(provider: str, api_key: str) -> dict[str, Any]:
                 d = _safe_json(r)
                 if r.status_code != 200 or d.get("status") != "success":
                     err = (d.get("error") or {}).get("message") or f"HTTP {r.status_code}"
-                    return {"ok": False, "message": str(err)}
+                    return {"ok": False, "message": _redact_secret(str(err), key, proxy_url=proxy_url)}
                 user_obj = (d.get("data") or {}).get("user") or {}
                 user = user_obj.get("username") or "user"
                 prem = "Premium" if user_obj.get("isPremium") else "Free"
@@ -284,7 +319,8 @@ def test_account(provider: str, api_key: str) -> dict[str, Any]:
                 )
                 d = _safe_json(r)
                 if r.status_code != 200 or not d.get("success"):
-                    return {"ok": False, "message": str(d.get("detail") or f"Invalid TorBox key (HTTP {r.status_code})")}
+                    msg = str(d.get("detail") or f"Invalid TorBox key (HTTP {r.status_code})")
+                    return {"ok": False, "message": _redact_secret(msg, key, proxy_url=proxy_url)}
                 user_obj = d.get("data") or {}
                 email = user_obj.get("email") or "TorBox user"
                 return {"ok": True, "username": email, "message": f"Connected as {email}"}
@@ -297,7 +333,7 @@ def test_account(provider: str, api_key: str) -> dict[str, Any]:
                 d = _safe_json(r)
                 if r.status_code != 200 or not d.get("success"):
                     err = d.get("error") or f"HTTP {r.status_code}"
-                    return {"ok": False, "message": f"Debrid-Link rejected key ({err})."}
+                    return {"ok": False, "message": _redact_secret(f"Debrid-Link rejected key ({err}).", key, proxy_url=proxy_url)}
                 val = d.get("value") or {}
                 user = str(val.get("username") or val.get("email") or "user")
                 is_prem = bool(val.get("premium") or _safe_int(val.get("accountType")) == 1 or _safe_int(val.get("premiumLeft")) > 0)
@@ -312,18 +348,18 @@ def test_account(provider: str, api_key: str) -> dict[str, Any]:
                 d = _safe_json(r)
                 if r.status_code != 200 or d.get("status") != "success":
                     err = d.get("message") or f"HTTP {r.status_code}"
-                    return {"ok": False, "message": f"Premiumize rejected key ({err})."}
+                    return {"ok": False, "message": _redact_secret(f"Premiumize rejected key ({err}).", key, proxy_url=proxy_url)}
                 cid = str(d.get("customer_id") or "user")
                 prem_until = _safe_float(d.get("premium_until"))
                 tier = "Premium" if prem_until > time.time() else "Free"
                 return {"ok": True, "username": cid, "message": f"Connected as {cid} ({tier})"}
     except Exception as exc:
-        return {"ok": False, "message": f"Debrid check failed: {_redact_secret(str(exc), key)}"}
+        return {"ok": False, "message": f"Debrid check failed: {_redact_secret(str(exc), key, proxy_url=proxy_url)}"}
 
     return {"ok": False, "message": f"Unknown provider: {provider}"}
 
 
-def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None:
+def unrestrict_link(provider: str, api_key: str, url: str, *, proxy_url: str | None = None) -> GrabbedItem | None:
     """Resolve a host link through an authenticated Debrid provider."""
     prov = (provider or "none").lower()
     key = (api_key or "").strip()
@@ -347,7 +383,7 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
         return resp
 
     try:
-        with httpx.Client(timeout=18.0, headers={"User-Agent": USER_AGENT}) as client:
+        with _make_debrid_client(timeout=18.0, proxy_url=proxy_url) as client:
             if prov == "realdebrid":
                 r = _req_with_429_retry(
                     client,
@@ -552,7 +588,7 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
             selected=False,
             can_open_browser=True,
             status="error",
-            error=_redact_secret(str(exc), key),
+            error=_redact_secret(str(exc), key, proxy_url=proxy_url),
         )
 
     final_name = fname or filename_from_url(direct)

@@ -34,6 +34,7 @@ from .bridge import Bridge
 from .database import Database
 from .downloader import DownloadManager
 from .link_analyzer import extract_urls
+from .proxy_manager import NoHealthyProxyError, redact_proxy_secrets
 from .web_capture import CaptureSessionManager
 
 
@@ -577,7 +578,38 @@ class AetherWindow(Gtk.ApplicationWindow):
         hidden_first: bool = False,
         unwrap_mode: bool = False,
         skip_preintercept: bool = False,
+        route_spec: Any = None,
+        chromium_proxy_endpoint: tuple[str, str, str] | None = None,
     ) -> None:
+        eff_route = route_spec
+        eff_ep = chromium_proxy_endpoint
+        pm = getattr(self.bridge, "_proxy_mgr", None)
+        try:
+            if eff_route is None and hasattr(self.bridge, "_select_capture_route"):
+                eff_route, eff_ep = self.bridge._select_capture_route(
+                    url,
+                    grabbed_id=grabbed_id,
+                    replace_dl_id=replace_download_id,
+                )
+            elif eff_route is not None and eff_ep is None and pm is not None:
+                if not getattr(eff_route, "is_direct", True) and getattr(eff_route, "proxy_url", None):
+                    eff_ep = pm.ensure_chromium_proxy_endpoint(eff_route)
+        except NoHealthyProxyError as exc:
+            msg = (
+                self.bridge._redact_bridge_error(str(exc))
+                if hasattr(self.bridge, "_redact_bridge_error")
+                else redact_proxy_secrets(str(exc))
+            )
+            if hasattr(self.bridge, "emit_event"):
+                self.bridge.emit_event(
+                    "toast",
+                    {
+                        "type": "warning",
+                        "title": "Capture Proxy Unavailable",
+                        "message": msg,
+                    },
+                )
+            return
         self.capture_manager.open_url(
             url,
             save_dir=save_dir or self.settings.download_dir,
@@ -586,6 +618,9 @@ class AetherWindow(Gtk.ApplicationWindow):
             hidden_first=hidden_first,
             unwrap_mode=unwrap_mode,
             skip_preintercept=skip_preintercept,
+            route_spec=eff_route,
+            proxy_manager=pm,
+            chromium_proxy_endpoint=eff_ep,
         )
 
     def clear_capture_session(self, callback: Callable[[], None] | None = None) -> None:

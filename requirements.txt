@@ -3,6 +3,7 @@
 yt-dlp
 yt-dlp-ejs
 httpx
+socksio
 beautifulsoup4
 lxml
 cryptography

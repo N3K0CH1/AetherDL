@@ -26,8 +26,8 @@
           <path d="M12 3v12m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
           <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round"/>
         </svg>
-        <h2>Drop Any Link, Magnet, Playlist, .torrent, or .txt List</h2>
-        <p>HTTP/FTP, MEGA, BitTorrent (magnet/.torrent), YouTube &amp; 1,000+ media sites, and 30+ file hosts</p>
+        <h2 data-i18n="drop.title">Drop Any Link, Magnet, Playlist, .torrent, or .txt List</h2>
+        <p data-i18n="drop.subtitle">HTTP/FTP, MEGA, BitTorrent (magnet/.torrent), YouTube &amp; 1,000+ media sites, and 30+ file hosts</p>
       </div>
     </div>
 
@@ -35,7 +35,7 @@
       <!-- Unified Top Liquid Glass Title & Menu Bar -->
       <header class="menubar glass-surface" data-drag-region="true">
         <div class="menubar-left" data-drag-region="true">
-          <div class="menu-brand" data-drag-region="true" title="AetherDL — Universal Download Manager">
+          <div class="menu-brand" data-drag-region="true" title="AetherDL — Universal Download Manager" data-i18n-title="app.brand_tooltip">
             <div class="brand-prism-mini">
               <img src="../../assets/icons/64.png" alt="AetherDL" class="brand-logo-img" />
             </div>
@@ -45,52 +45,52 @@
           <nav class="menu-items" role="menubar">
             <!-- File Menu -->
             <div class="menu-root" data-menu="file">
-              <button class="menu-trigger" type="button">File</button>
+              <button class="menu-trigger" type="button" data-i18n="menu.file">File</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="focus-omnibar">
-                  <span>Add Links</span><kbd>Ctrl+N</kbd>
+                  <span data-i18n="menu.file.add_links">Add Links</span><kbd>Ctrl+N</kbd>
                 </button>
                 <button class="menu-action" data-cmd="paste-grab">
-                  <span>Paste &amp; Analyze Clipboard</span><kbd>Ctrl+Shift+V</kbd>
+                  <span data-i18n="menu.file.paste_grab">Paste &amp; Analyze Clipboard</span><kbd>Ctrl+Shift+V</kbd>
                 </button>
                 <button class="menu-action" data-cmd="import-file">
-                  <span>Import Links or .torrent…</span><kbd>Ctrl+I</kbd>
+                  <span data-i18n="menu.file.import">Import Links or .torrent…</span><kbd>Ctrl+I</kbd>
                 </button>
                 <button class="menu-action" data-cmd="open-downloads-dir">
-                  <span>Open Downloads Folder</span><kbd>Ctrl+O</kbd>
+                  <span data-i18n="menu.file.open_dir">Open Downloads Folder</span><kbd>Ctrl+O</kbd>
                 </button>
                 <button class="menu-action" data-cmd="open-settings">
-                  <span>Settings</span><kbd>Ctrl+,</kbd>
+                  <span data-i18n="menu.file.settings">Settings</span><kbd>Ctrl+,</kbd>
                 </button>
                 <div class="menu-sep"></div>
                 <button class="menu-action danger" data-cmd="quit">
-                  <span>Quit AetherDL</span><kbd>Ctrl+Q</kbd>
+                  <span data-i18n="menu.file.quit">Quit AetherDL</span><kbd>Ctrl+Q</kbd>
                 </button>
               </div>
             </div>
 
             <!-- Downloads Menu -->
             <div class="menu-root" data-menu="downloads">
-              <button class="menu-trigger" type="button">Downloads</button>
+              <button class="menu-trigger" type="button" data-i18n="menu.downloads">Downloads</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="start-all">
-                  <span>Start / Resume All</span><kbd>F5</kbd>
+                  <span data-i18n="menu.downloads.start_all">Start / Resume All</span><kbd>F5</kbd>
                 </button>
                 <button class="menu-action" data-cmd="pause-all">
-                  <span>Pause All</span><kbd>F6</kbd>
+                  <span data-i18n="menu.downloads.pause_all">Pause All</span><kbd>F6</kbd>
                 </button>
                 <button class="menu-action" data-cmd="clear-completed">
-                  <span>Clear Completed</span>
+                  <span data-i18n="menu.downloads.clear_completed">Clear Completed</span>
                 </button>
                 <div class="menu-sep"></div>
                 <button class="menu-action" data-cmd="toggle-auto-extract">
-                  <span>Auto-Extract Archives</span>
+                  <span data-i18n="menu.downloads.auto_extract">Auto-Extract Archives</span>
                   <span class="menu-check" id="menu-check-extract">✓</span>
                 </button>
                 <div class="menu-sep"></div>
-                <div class="menu-label">Speed Limit</div>
+                <div class="menu-label" data-i18n="menu.downloads.speed_limit">Speed Limit</div>
                 <div class="menu-speed-grid">
-                  <button class="menu-pill" data-speed="0">Unlimited</button>
+                  <button class="menu-pill" data-speed="0" data-i18n="common.unlimited">Unlimited</button>
                   <button class="menu-pill" data-speed="20480">20 MB/s</button>
                   <button class="menu-pill" data-speed="10240">10 MB/s</button>
                   <button class="menu-pill" data-speed="5120">5 MB/s</button>
@@ -101,97 +101,101 @@
 
             <!-- LinkGrabber Menu -->
             <div class="menu-root" data-menu="grabber">
-              <button class="menu-trigger" type="button">LinkGrabber</button>
+              <button class="menu-trigger" type="button" data-i18n="menu.grabber">LinkGrabber</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="toggle-clipboard">
-                  <span>Clipboard Monitor</span>
+                  <span data-i18n="menu.grabber.clipboard">Clipboard Monitor</span>
                   <span style="display:flex;align-items:center;gap:8px"><kbd>Ctrl+M</kbd><span class="menu-check" id="menu-check-clip">✓</span></span>
                 </button>
                 <button class="menu-action" data-cmd="toggle-deep-scan">
-                  <span>Deep Webpage Link Scan</span>
+                  <span data-i18n="menu.grabber.deep_scan">Deep Webpage Link Scan</span>
                   <span class="menu-check" id="menu-check-deep">✓</span>
                 </button>
                 <button class="menu-action" data-cmd="toggle-auto-direct">
-                  <span>Auto-Start Direct Links</span>
+                  <span data-i18n="menu.grabber.auto_direct">Auto-Start Direct Links</span>
                   <span class="menu-check" id="menu-check-autodirect">✓</span>
                 </button>
                 <div class="menu-sep"></div>
                 <button class="menu-action" data-cmd="grabber-start-selected">
-                  <span>Send Selected to Downloads</span><kbd>Ctrl+Enter</kbd>
+                  <span data-i18n="menu.grabber.start_selected">Send Selected to Downloads</span><kbd>Ctrl+Enter</kbd>
                 </button>
                 <button class="menu-action danger" data-cmd="grabber-clear">
-                  <span>Clear LinkGrabber</span>
+                  <span data-i18n="menu.grabber.clear">Clear LinkGrabber</span>
                 </button>
               </div>
             </div>
 
             <!-- Tools Menu -->
             <div class="menu-root" data-menu="tools">
-              <button class="menu-trigger" type="button">Tools</button>
+              <button class="menu-trigger" type="button" data-i18n="menu.tools">Tools</button>
               <div class="menu-dropdown glass-surface">
+                <button class="menu-action" data-cmd="open-cmd-palette">
+                  <span data-i18n="menu.tools.cmd_palette">Command Palette…</span><kbd>Ctrl+K</kbd>
+                </button>
+                <div class="menu-sep"></div>
                 <button class="menu-action" data-cmd="open-capture-prompt">
-                  <span>Built-in Browser Capture…</span>
+                  <span data-i18n="menu.tools.capture">Built-in Browser Capture…</span>
                 </button>
                 <button class="menu-action" data-cmd="open-quotas">
-                  <span>Host Quotas &amp; Limits</span>
+                  <span data-i18n="menu.tools.quotas">Host Quotas &amp; Limits</span>
                 </button>
                 <button class="menu-action" data-cmd="open-batch-gen">
-                  <span>Batch Link Pattern Generator…</span><kbd>Ctrl+B</kbd>
+                  <span data-i18n="menu.tools.batch_gen">Batch Link Pattern Generator…</span><kbd>Ctrl+B</kbd>
                 </button>
                 <button class="menu-action" data-cmd="open-updater">
-                  <span>Package &amp; Engine Updater…</span>
+                  <span data-i18n="menu.tools.updater">Package &amp; Engine Updater…</span>
                 </button>
                 <button class="menu-action" data-cmd="open-engines">
-                  <span>Inspect Active Engines…</span>
+                  <span data-i18n="menu.tools.engines">Inspect Active Engines…</span>
                 </button>
               </div>
             </div>
 
             <!-- View Menu -->
             <div class="menu-root" data-menu="view">
-              <button class="menu-trigger" type="button">View</button>
+              <button class="menu-trigger" type="button" data-i18n="menu.view">View</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="toggle-theme">
-                  <span>Switch Dark / Light Theme</span><kbd>Ctrl+T</kbd>
+                  <span data-i18n="menu.view.toggle_theme">Switch Dark / Light Theme</span><kbd>Ctrl+T</kbd>
                 </button>
                 <button class="menu-action" data-cmd="toggle-speed-graph">
-                  <span>Show Live Speed Graph</span>
+                  <span data-i18n="menu.view.speed_graph">Show Live Speed Graph</span>
                   <span class="menu-check" id="menu-check-graph">✓</span>
                 </button>
                 <div class="menu-sep"></div>
-                <div class="menu-label">Glow Intensity</div>
+                <div class="menu-label" data-i18n="menu.view.glow">Glow Intensity</div>
                 <div class="menu-speed-grid">
-                  <button class="menu-pill" data-glow-opt="none">None</button>
-                  <button class="menu-pill" data-glow-opt="subtle">Subtle</button>
-                  <button class="menu-pill" data-glow-opt="vivid">Vivid</button>
-                  <button class="menu-pill" data-glow-opt="ultra">Ultra</button>
+                  <button class="menu-pill" data-glow-opt="none" data-i18n="glow.none">None</button>
+                  <button class="menu-pill" data-glow-opt="subtle" data-i18n="glow.subtle">Subtle</button>
+                  <button class="menu-pill" data-glow-opt="vivid" data-i18n="glow.vivid">Vivid</button>
+                  <button class="menu-pill" data-glow-opt="ultra" data-i18n="glow.ultra">Ultra</button>
                 </div>
                 <div class="menu-sep"></div>
-                <div class="menu-label">Card Density</div>
+                <div class="menu-label" data-i18n="menu.view.density">Card Density</div>
                 <div class="menu-speed-grid">
-                  <button class="menu-pill" data-density-opt="comfortable">Comfortable</button>
-                  <button class="menu-pill" data-density-opt="compact">Compact</button>
+                  <button class="menu-pill" data-density-opt="comfortable" data-i18n="density.comfortable">Comfortable</button>
+                  <button class="menu-pill" data-density-opt="compact" data-i18n="density.compact">Compact</button>
                 </div>
               </div>
             </div>
 
             <!-- Help Menu -->
             <div class="menu-root" data-menu="help">
-              <button class="menu-trigger" type="button">Help</button>
+              <button class="menu-trigger" type="button" data-i18n="menu.help">Help</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="open-shortcuts">
-                  <span>Keyboard Shortcuts</span><kbd>?</kbd>
+                  <span data-i18n="menu.help.shortcuts">Keyboard Shortcuts</span><kbd>?</kbd>
                 </button>
                 <button class="menu-action" data-cmd="open-about">
-                  <span>About AetherDL</span>
+                  <span data-i18n="menu.help.about">About AetherDL</span>
                 </button>
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
-                  <span>Version</span>
-                  <span class="version-badge" id="menu-version-badge">Version 1.5.0</span>
+                  <span data-i18n="menu.help.version_label">Version</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.6.0</span>
                 </div>
                 <div class="menu-meta-row">
-                  <span>Developer</span>
+                  <span data-i18n="menu.help.developer">Developer</span>
                   <span class="dev-badge">N3K0CH1</span>
                 </div>
               </div>
@@ -199,28 +203,28 @@
           </nav>
         </div>
 
-        <div class="menubar-drag-spacer" id="menubar-drag-spacer" data-drag-region="true" title="Drag to move window • Double-click to maximize"></div>
+        <div class="menubar-drag-spacer" id="menubar-drag-spacer" data-drag-region="true" title="Drag to move window • Double-click to maximize" data-i18n-title="win.drag_hint"></div>
 
         <div class="menubar-right">
-          <button type="button" class="status-pill glass-pill" id="top-speed-pill" title="Aggregate active download speed — click to jump to active downloads" aria-label="View active downloads">
+          <button type="button" class="status-pill glass-pill" id="top-speed-pill" title="Aggregate active download speed — click to jump to active downloads" data-i18n-title="top.speed_pill_title" aria-label="View active downloads" data-i18n-aria="top.speed_pill_title">
             <span class="pulse-dot" id="top-active-dot"></span>
             <span id="top-speed-text">0 B/s</span>
             <span class="pill-sep">•</span>
-            <span id="top-active-text">Idle</span>
+            <span id="top-active-text" data-i18n="top.idle">Idle</span>
           </button>
-          <button type="button" class="icon-pill-btn glass-pill theme-toggle-btn" id="btn-top-theme" title="Toggle Dark / Light Theme (Ctrl+T)" aria-label="Toggle Dark / Light Theme">
-            <span id="theme-icon-slot"></span>
+          <button type="button" class="icon-pill-btn glass-pill theme-toggle-btn" id="btn-top-theme" title="Toggle Dark / Light Theme (Ctrl+T)" data-i18n-title="top.theme_toggle_title" aria-label="Toggle Dark / Light Theme" data-i18n-aria="top.theme_toggle_title">
+            <span id="theme-icon-slot"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></span>
             <span id="theme-label-text" class="sr-only">Dark</span>
           </button>
 
           <div class="window-controls">
-            <button class="win-btn" id="btn-win-min" title="Minimize" type="button">
+            <button class="win-btn" id="btn-win-min" title="Minimize" data-i18n-title="win.minimize" aria-label="Minimize" data-i18n-aria="win.minimize" type="button">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3.5 8.5h9" stroke-linecap="round"/></svg>
             </button>
-            <button class="win-btn" id="btn-win-max" title="Maximize" type="button">
+            <button class="win-btn" id="btn-win-max" title="Maximize" data-i18n-title="win.maximize" aria-label="Maximize" data-i18n-aria="win.maximize" type="button">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.5" y="3.5" width="9" height="9" rx="2"/></svg>
             </button>
-            <button class="win-btn close" id="btn-win-close" title="Close" type="button">
+            <button class="win-btn close" id="btn-win-close" title="Close" data-i18n-title="win.close" aria-label="Close" data-i18n-aria="win.close" type="button">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" stroke-linecap="round"/></svg>
             </button>
           </div>
@@ -231,105 +235,118 @@
       <div class="workspace">
         <!-- Floating Left Liquid Glass Sidebar -->
         <aside class="sidebar glass-surface">
+          <button type="button" class="sidebar-cmd-trigger glass-pill" id="btn-sidebar-cmd-palette" title="Open Command Palette — search actions, views, proxies &amp; languages (Ctrl+K)" data-i18n-title="cmd.trigger_title">
+            <svg class="cmd-trigger-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7"/>
+              <path d="m20 20-3.5-3.5" stroke-linecap="round"/>
+            </svg>
+            <span class="cmd-trigger-text" data-i18n="cmd.trigger_label">Command Palette</span>
+            <kbd class="cmd-trigger-kbd">Ctrl+K</kbd>
+          </button>
+
           <div class="sidebar-scroll">
-            <div class="sidebar-section-label">WORKSPACE</div>
-            <nav class="sidebar-nav">
-              <button class="nav-btn active" data-view="downloads">
+            <div class="sidebar-section-label" data-i18n="sidebar.section.transfers">TRANSFERS</div>
+            <nav class="sidebar-nav" aria-label="Transfers">
+              <button class="nav-btn active" data-view="downloads" type="button">
                 <span class="nav-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M12 3v12m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
                     <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round"/>
                   </svg>
                 </span>
-                <span class="nav-label">Downloads</span>
+                <span class="nav-label" data-i18n="nav.downloads">Downloads</span>
                 <span class="nav-badge" id="badge-downloads">0</span>
               </button>
 
-              <button class="nav-btn" data-view="grabber">
+              <button class="nav-btn" data-view="grabber" type="button">
                 <span class="nav-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke-linecap="round"/>
                     <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke-linecap="round"/>
                   </svg>
                 </span>
-                <span class="nav-label">LinkGrabber</span>
+                <span class="nav-label" data-i18n="nav.grabber">LinkGrabber</span>
                 <span class="nav-badge accent" id="badge-grabber">0</span>
               </button>
 
-              <button class="nav-btn" data-view="history">
+              <button class="nav-btn" data-view="history" type="button">
                 <span class="nav-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <circle cx="12" cy="12" r="9"/>
                     <path d="M12 7v5l3 2" stroke-linecap="round"/>
                   </svg>
                 </span>
-                <span class="nav-label">Completed</span>
+                <span class="nav-label" data-i18n="nav.history">Completed</span>
                 <span class="nav-badge" id="badge-history">0</span>
               </button>
+            </nav>
 
-              <button class="nav-btn" data-view="quotas">
+            <div class="sidebar-divider"></div>
+            <div class="sidebar-section-label" data-i18n="sidebar.section.system">SYSTEM</div>
+            <nav class="sidebar-nav" aria-label="System">
+              <button class="nav-btn" data-view="quotas" type="button">
                 <span class="nav-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M12 2a10 10 0 1 0 10 10H12V2Z" stroke-linejoin="round"/>
                     <path d="M21.2 8.2A10 10 0 0 0 15.8 2.8" stroke-linecap="round"/>
                   </svg>
                 </span>
-                <span class="nav-label">Host Quotas</span>
+                <span class="nav-label" data-i18n="nav.quotas">Host Quotas</span>
                 <span class="nav-badge quota-warn hidden" id="badge-quotas">0</span>
               </button>
 
-              <button class="nav-btn" data-view="settings">
+              <button class="nav-btn" data-view="settings" type="button">
                 <span class="nav-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <circle cx="12" cy="12" r="3"/>
                     <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
                   </svg>
                 </span>
-                <span class="nav-label">Settings</span>
+                <span class="nav-label" data-i18n="nav.settings">Settings</span>
               </button>
             </nav>
 
             <div class="sidebar-divider"></div>
-            <div class="sidebar-section-label">CATEGORIES</div>
+            <div class="sidebar-section-label" data-i18n="sidebar.section.categories">CATEGORIES</div>
             <div class="category-nav" id="category-nav">
-              <button class="cat-filter-btn active span-2" data-cat-filter="all">
+              <button class="cat-filter-btn active span-2" data-cat-filter="all" type="button">
                 <span class="cat-dot all"></span>
-                <span class="cat-label">All Types</span>
+                <span class="cat-label" data-i18n="cat.all">All Types</span>
                 <span class="cat-count" id="cat-count-all">0</span>
               </button>
-              <button class="cat-filter-btn" data-cat-filter="video">
+              <button class="cat-filter-btn" data-cat-filter="video" type="button">
                 <span class="cat-dot video"></span>
-                <span class="cat-label">Video</span>
+                <span class="cat-label" data-i18n="cat.video">Video</span>
                 <span class="cat-count" id="cat-count-video">0</span>
               </button>
-              <button class="cat-filter-btn" data-cat-filter="audio">
+              <button class="cat-filter-btn" data-cat-filter="audio" type="button">
                 <span class="cat-dot audio"></span>
-                <span class="cat-label">Audio</span>
+                <span class="cat-label" data-i18n="cat.audio">Audio</span>
                 <span class="cat-count" id="cat-count-audio">0</span>
               </button>
-              <button class="cat-filter-btn" data-cat-filter="archive">
+              <button class="cat-filter-btn" data-cat-filter="archive" type="button">
                 <span class="cat-dot archive"></span>
-                <span class="cat-label">Archives</span>
+                <span class="cat-label" data-i18n="cat.archive">Archives</span>
                 <span class="cat-count" id="cat-count-archive">0</span>
               </button>
-              <button class="cat-filter-btn" data-cat-filter="software">
+              <button class="cat-filter-btn" data-cat-filter="software" type="button">
                 <span class="cat-dot software"></span>
-                <span class="cat-label">Software</span>
+                <span class="cat-label" data-i18n="cat.software">Software</span>
                 <span class="cat-count" id="cat-count-software">0</span>
               </button>
-              <button class="cat-filter-btn" data-cat-filter="document">
+              <button class="cat-filter-btn" data-cat-filter="document" type="button">
                 <span class="cat-dot document"></span>
-                <span class="cat-label">Docs</span>
+                <span class="cat-label" data-i18n="cat.document">Docs</span>
                 <span class="cat-count" id="cat-count-document">0</span>
               </button>
-              <button class="cat-filter-btn" data-cat-filter="image">
+              <button class="cat-filter-btn" data-cat-filter="image" type="button">
                 <span class="cat-dot image"></span>
-                <span class="cat-label">Images</span>
+                <span class="cat-label" data-i18n="cat.image">Images</span>
                 <span class="cat-count" id="cat-count-image">0</span>
               </button>
-              <button class="cat-filter-btn span-2" data-cat-filter="other">
+              <button class="cat-filter-btn span-2" data-cat-filter="other" type="button">
                 <span class="cat-dot other"></span>
-                <span class="cat-label">Other</span>
+                <span class="cat-label" data-i18n="cat.other">Other</span>
                 <span class="cat-count" id="cat-count-other">0</span>
               </button>
             </div>
@@ -338,7 +355,7 @@
           <!-- Live Bandwidth Sparkline Widget -->
           <div class="speed-widget glass-card" id="speed-widget">
             <div class="speed-widget-head">
-              <span class="speed-widget-title">LIVE THROUGHPUT</span>
+              <span class="speed-widget-title" data-i18n="widget.live_throughput">LIVE THROUGHPUT</span>
               <span class="speed-widget-value" id="widget-speed-val">0 B/s</span>
             </div>
             <svg class="speed-sparkline" viewBox="0 0 220 62" preserveAspectRatio="none">
@@ -366,11 +383,11 @@
 
           <!-- Quick Status Toggles -->
           <div class="sidebar-footer">
-            <button type="button" class="quick-toggle-card glass-card" id="btn-quick-clipboard" title="Toggle Automatic Clipboard URL Capture (Ctrl+M)">
+            <button type="button" class="quick-toggle-card glass-card" id="btn-quick-clipboard" title="Toggle Automatic Clipboard URL Capture (Ctrl+M)" data-i18n-title="sidebar.clip_watch_title">
               <span class="toggle-indicator" id="clip-indicator"></span>
               <div class="toggle-text">
-                <div class="toggle-title">Clipboard Watch</div>
-                <div class="toggle-sub" id="clip-status-label">Active</div>
+                <div class="toggle-title" data-i18n="sidebar.clip_watch">Clipboard Watch</div>
+                <div class="toggle-sub" id="clip-status-label" data-i18n="sidebar.clip_active">Active</div>
               </div>
               <span class="mini-switch-pill" id="clip-switch-pill" aria-hidden="true"></span>
             </button>
@@ -392,36 +409,37 @@
               id="omnibar-input"
               rows="1"
               placeholder="Paste any URL, MEGA, magnet:, playlist, cloud share, FTP, or [01-10] pattern (or drop .torrent)…"
+              data-i18n-placeholder="omnibar.placeholder"
               spellcheck="false"
             ></textarea>
             <span class="analyzing-pill compact hidden" id="omnibar-analyzing-pill" title="Probing links in background">
               <span class="spinner-dot"></span>
-              <span id="omnibar-analyzing-text">Probing…</span>
+              <span id="omnibar-analyzing-text" data-i18n="omnibar.probing">Probing…</span>
             </span>
             <span class="omnibar-count-badge hidden" id="omnibar-line-count"></span>
-            <button class="icon-btn omnibar-clear-btn hidden" id="btn-omnibar-clear" title="Clear input" type="button">
+            <button class="icon-btn omnibar-clear-btn hidden" id="btn-omnibar-clear" title="Clear input" data-i18n-title="omnibar.clear_title" aria-label="Clear input" data-i18n-aria="omnibar.clear_title" type="button">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke-linecap="round"/></svg>
             </button>
             <div class="omnibar-utils">
-              <button class="icon-btn omnibar-util-btn" id="btn-omnibar-import" title="Import .txt link list or .torrent (Ctrl+I)" type="button" aria-label="Import Links or Torrent">
+              <button class="icon-btn omnibar-util-btn" id="btn-omnibar-import" title="Import .txt link list or .torrent (Ctrl+I)" data-i18n-title="omnibar.import_title" type="button" aria-label="Import Links or Torrent" data-i18n-aria="omnibar.import_title">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M12 18v-6m-3 3 3-3 3 3" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
-              <button class="icon-btn omnibar-util-btn" id="btn-omnibar-batch" title="Batch Link Pattern Generator (Ctrl+B)" type="button" aria-label="Batch Link Pattern Generator">
+              <button class="icon-btn omnibar-util-btn" id="btn-omnibar-batch" title="Batch Link Pattern Generator (Ctrl+B)" data-i18n-title="omnibar.batch_title" type="button" aria-label="Batch Link Pattern Generator" data-i18n-aria="omnibar.batch_title">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 17.5h7M17.5 14v7" stroke-linecap="round"/></svg>
               </button>
             </div>
             <div class="omnibar-actions">
-              <button class="glass-btn subtle" id="btn-paste-grab" title="Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)">
-                Paste &amp; Grab
+              <button class="glass-btn subtle" id="btn-paste-grab" title="Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)" type="button">
+                <span data-i18n="omnibar.paste_grab">Paste &amp; Grab</span>
               </button>
-              <button class="glass-btn subtle" id="btn-grab-links" title="Inspect &amp; pick formats in LinkGrabber (Enter)">
-                Grab Links
+              <button class="glass-btn subtle" id="btn-grab-links" title="Inspect &amp; pick formats in LinkGrabber (Enter)" type="button">
+                <span data-i18n="omnibar.grab_links">Grab Links</span>
               </button>
-              <button class="glass-btn primary glow-cta" id="btn-download-now" title="Start downloading immediately (Ctrl+Shift+Enter)">
+              <button class="glass-btn primary glow-cta" id="btn-download-now" title="Start downloading immediately (Ctrl+Shift+Enter)" type="button">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
                   <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
-                <span>Download Now</span>
+                <span data-i18n="omnibar.download_now">Download Now</span>
               </button>
             </div>
           </section>
@@ -431,28 +449,28 @@
             <div class="view-toolbar">
               <div class="toolbar-left">
                 <div class="filter-pills glass-surface">
-                  <button class="filter-pill active" data-filter="all">All</button>
-                  <button class="filter-pill" data-filter="active">Active<span class="pill-count hidden" id="dl-count-active"></span></button>
-                  <button class="filter-pill" data-filter="queued">Queued<span class="pill-count hidden" id="dl-count-queued"></span></button>
-                  <button class="filter-pill" data-filter="paused">Paused<span class="pill-count hidden" id="dl-count-paused"></span></button>
-                  <button class="filter-pill" data-filter="completed">Completed<span class="pill-count hidden" id="dl-count-completed"></span></button>
-                  <button class="filter-pill" data-filter="failed">Failed<span class="pill-count hidden" id="dl-count-failed"></span></button>
+                  <button class="filter-pill active" data-filter="all" type="button"><span data-i18n="dl.filter.all">All</span></button>
+                  <button class="filter-pill" data-filter="active" type="button"><span data-i18n="dl.filter.active">Active</span><span class="pill-count hidden" id="dl-count-active"></span></button>
+                  <button class="filter-pill" data-filter="queued" type="button"><span data-i18n="dl.filter.queued">Queued</span><span class="pill-count hidden" id="dl-count-queued"></span></button>
+                  <button class="filter-pill" data-filter="paused" type="button"><span data-i18n="dl.filter.paused">Paused</span><span class="pill-count hidden" id="dl-count-paused"></span></button>
+                  <button class="filter-pill" data-filter="completed" type="button"><span data-i18n="dl.filter.completed">Completed</span><span class="pill-count hidden" id="dl-count-completed"></span></button>
+                  <button class="filter-pill" data-filter="failed" type="button"><span data-i18n="dl.filter.failed">Failed</span><span class="pill-count hidden" id="dl-count-failed"></span></button>
                 </div>
                 <button class="active-cat-chip hidden" id="dl-active-cat-chip" type="button" title="Click to clear category filter"></button>
               </div>
               <div class="toolbar-right">
-                <input type="search" id="search-downloads" class="glass-input compact" placeholder="Search transfers…" />
+                <input type="search" id="search-downloads" class="glass-input compact" placeholder="Search transfers…" data-i18n-placeholder="dl.search_placeholder" />
                 <select class="glass-select" id="dl-sort" data-custom-select="true" data-compact="true" title="Sort transfers">
-                  <option value="queue">Queue Order</option>
-                  <option value="active">Active First</option>
-                  <option value="newest">Newest</option>
-                  <option value="name">Name A–Z</option>
-                  <option value="size">Largest</option>
+                  <option value="queue" data-i18n="dl.sort.queue">Queue Order</option>
+                  <option value="active" data-i18n="dl.sort.active">Active First</option>
+                  <option value="newest" data-i18n="dl.sort.newest">Newest</option>
+                  <option value="name" data-i18n="dl.sort.name">Name A–Z</option>
+                  <option value="size" data-i18n="dl.sort.size">Largest</option>
                 </select>
-                <button class="glass-btn subtle hidden" id="btn-retry-failed" title="Re-queue all failed transfers">Retry Failed</button>
-                <button class="glass-btn subtle" id="btn-start-all" title="Start or resume all transfers (F5)">Start All</button>
-                <button class="glass-btn subtle" id="btn-pause-all" title="Pause all active transfers (F6)">Pause All</button>
-                <button class="glass-btn subtle" id="btn-clear-completed">Clear Done</button>
+                <button class="glass-btn subtle hidden" id="btn-retry-failed" title="Re-queue all failed transfers" type="button" data-i18n="dl.retry_failed">Retry Failed</button>
+                <button class="glass-btn subtle" id="btn-start-all" title="Start or resume all transfers (F5)" type="button" data-i18n="dl.start_all">Start All</button>
+                <button class="glass-btn subtle" id="btn-pause-all" title="Pause all active transfers (F6)" type="button" data-i18n="dl.pause_all">Pause All</button>
+                <button class="glass-btn subtle" id="btn-clear-completed" type="button" data-i18n="dl.clear_done">Clear Done</button>
               </div>
             </div>
             <div class="cards-scroll" id="downloads-list"></div>
@@ -462,34 +480,34 @@
           <section class="view-pane" id="view-grabber">
             <div class="view-toolbar">
               <div class="toolbar-left">
-                <h2 class="view-heading">LinkGrabber Staging</h2>
+                <h2 class="view-heading" data-i18n="grabber.heading">LinkGrabber Staging</h2>
                 <span class="analyzing-pill hidden" id="analyzing-pill">
                   <span class="spinner-dot"></span>
-                  <span id="analyzing-text">Analyzing links…</span>
+                  <span id="analyzing-text" data-i18n="grabber.analyzing">Analyzing links…</span>
                 </span>
               </div>
               <div class="toolbar-right">
-                <input type="search" id="search-grabber" class="glass-input compact hidden" placeholder="Filter staged…" />
+                <input type="search" id="search-grabber" class="glass-input compact hidden" placeholder="Filter staged…" data-i18n-placeholder="grabber.search_placeholder" />
                 <select class="glass-select hidden" id="grabber-batch-format" data-custom-select="true" title="Set quality for all media links">
-                  <option value="">Batch Quality…</option>
-                  <option value="best">All: Best Quality</option>
-                  <option value="2160p">All: 4K (2160p)</option>
-                  <option value="1440p">All: 2K (1440p)</option>
-                  <option value="1080p">All: 1080p HD</option>
-                  <option value="720p">All: 720p HD</option>
-                  <option value="480p">All: SD (480p)</option>
-                  <option value="360p">All: 360p</option>
-                  <option value="audio_mp3">All: MP3 320k</option>
-                  <option value="audio_flac">All: FLAC Lossless</option>
+                  <option value="" data-i18n="grabber.batch_fmt.placeholder">Batch Quality…</option>
+                  <option value="best" data-i18n="grabber.batch_fmt.best">All: Best Quality</option>
+                  <option value="2160p" data-i18n="grabber.batch_fmt.2160p">All: 4K (2160p)</option>
+                  <option value="1440p" data-i18n="grabber.batch_fmt.1440p">All: 2K (1440p)</option>
+                  <option value="1080p" data-i18n="grabber.batch_fmt.1080p">All: 1080p HD</option>
+                  <option value="720p" data-i18n="grabber.batch_fmt.720p">All: 720p HD</option>
+                  <option value="480p" data-i18n="grabber.batch_fmt.480p">All: SD (480p)</option>
+                  <option value="360p" data-i18n="grabber.batch_fmt.360p">All: 360p</option>
+                  <option value="audio_mp3" data-i18n="grabber.batch_fmt.mp3">All: MP3 320k</option>
+                  <option value="audio_flac" data-i18n="grabber.batch_fmt.flac">All: FLAC Lossless</option>
                 </select>
-                <button class="glass-btn subtle hidden" id="btn-grabber-sort-fastest" title="Move Debrid &amp; fast uncapped mirrors to the top">Fastest First</button>
-                <button class="glass-btn subtle hidden" id="btn-grabber-batch-dir" title="Set destination folder for all staged items">Folder for All…</button>
-                <button class="glass-btn subtle hidden" id="btn-grabber-toggle-sel">Select All</button>
-                <button class="glass-btn subtle hidden" id="btn-grabber-retry-failed" title="Re-analyze all failed extraction cards" type="button">Retry Failed</button>
-                <button class="glass-btn subtle btn-danger-outline hidden" id="btn-grabber-clear-errors" title="Remove all failed extraction cards" type="button">Clear Errors</button>
-                <button class="glass-btn subtle hidden" id="btn-grabber-clear">Clear</button>
-                <button class="glass-btn primary glow-cta hidden" id="btn-grabber-start" disabled>
-                  <span>Start Selected (<span id="grabber-selected-count">0</span><span id="grabber-selected-size"></span>)</span>
+                <button class="glass-btn subtle hidden" id="btn-grabber-sort-fastest" title="Move Debrid &amp; fast uncapped mirrors to the top" type="button" data-i18n="grabber.fastest_first">Fastest First</button>
+                <button class="glass-btn subtle hidden" id="btn-grabber-batch-dir" title="Set destination folder for all staged items" type="button" data-i18n="grabber.folder_all">Folder for All…</button>
+                <button class="glass-btn subtle hidden" id="btn-grabber-toggle-sel" type="button" data-i18n="grabber.select_all">Select All</button>
+                <button class="glass-btn subtle hidden" id="btn-grabber-retry-failed" title="Re-analyze all failed extraction cards" type="button" data-i18n="dl.retry_failed">Retry Failed</button>
+                <button class="glass-btn subtle btn-danger-outline hidden" id="btn-grabber-clear-errors" title="Remove all failed extraction cards" type="button" data-i18n="grabber.clear_errors">Clear Errors</button>
+                <button class="glass-btn subtle hidden" id="btn-grabber-clear" type="button" data-i18n="grabber.clear">Clear</button>
+                <button class="glass-btn primary glow-cta hidden" id="btn-grabber-start" type="button" disabled>
+                  <span><span id="grabber-start-prefix" data-i18n="grabber.start_selected_prefix">Start Selected (</span><span id="grabber-selected-count">0</span><span id="grabber-selected-size"></span>)</span>
                 </button>
               </div>
             </div>
@@ -500,18 +518,18 @@
           <section class="view-pane" id="view-history">
             <div class="view-toolbar">
               <div class="toolbar-left">
-                <h2 class="view-heading">Completed Downloads</h2>
+                <h2 class="view-heading" data-i18n="history.heading">Completed Downloads</h2>
                 <button class="active-cat-chip hidden" id="hist-active-cat-chip" type="button" title="Click to clear category filter"></button>
               </div>
               <div class="toolbar-right">
-                <input type="search" id="search-history" class="glass-input compact" placeholder="Search completed…" />
+                <input type="search" id="search-history" class="glass-input compact" placeholder="Search completed…" data-i18n-placeholder="history.search_placeholder" />
                 <select class="glass-select" id="hist-sort" data-custom-select="true" data-compact="true" title="Sort completed">
-                  <option value="newest">Newest</option>
-                  <option value="name">Name A–Z</option>
-                  <option value="size">Largest</option>
+                  <option value="newest" data-i18n="dl.sort.newest">Newest</option>
+                  <option value="name" data-i18n="dl.sort.name">Name A–Z</option>
+                  <option value="size" data-i18n="dl.sort.size">Largest</option>
                 </select>
-                <button class="glass-btn subtle" id="btn-history-open-folder">Open Folder</button>
-                <button class="glass-btn subtle" id="btn-history-clear">Clear History</button>
+                <button class="glass-btn subtle" id="btn-history-open-folder" type="button" data-i18n="history.open_folder">Open Folder</button>
+                <button class="glass-btn subtle" id="btn-history-clear" type="button" data-i18n="history.clear">Clear History</button>
               </div>
             </div>
             <div class="cards-scroll" id="history-list"></div>
@@ -521,90 +539,146 @@
           <section class="view-pane" id="view-quotas">
             <div class="view-toolbar">
               <div class="filter-pills glass-surface">
-                <button class="filter-pill quota-filter-pill active" data-qfilter="all">All Hosts</button>
-                <button class="filter-pill quota-filter-pill" data-qfilter="cooldown">Cooling Down<span class="pill-count hidden" id="quota-count-cooldown"></span></button>
-                <button class="filter-pill quota-filter-pill" data-qfilter="used">With Usage<span class="pill-count hidden" id="quota-count-used"></span></button>
+                <button class="filter-pill quota-filter-pill active" data-qfilter="all" type="button"><span data-i18n="quotas.filter.all">All Hosts</span></button>
+                <button class="filter-pill quota-filter-pill" data-qfilter="cooldown" type="button"><span data-i18n="quotas.filter.cooldown">Cooling Down</span><span class="pill-count hidden" id="quota-count-cooldown"></span></button>
+                <button class="filter-pill quota-filter-pill" data-qfilter="used" type="button"><span data-i18n="quotas.filter.used">With Usage</span><span class="pill-count hidden" id="quota-count-used"></span></button>
               </div>
               <div class="toolbar-right">
-                <input type="search" id="search-quotas" class="glass-input compact" placeholder="Filter filehosts…" />
+                <input type="search" id="search-quotas" class="glass-input compact" placeholder="Filter filehosts…" data-i18n-placeholder="quotas.search_placeholder" />
                 <label class="quota-inline-switch" title="Automatically resume quota-paused downloads once timer expires">
                   <input type="checkbox" id="quotas-tab-auto-resume" class="glass-switch" />
-                  <span>Auto-Resume</span>
+                  <span data-i18n="quotas.auto_resume">Auto-Resume</span>
                 </label>
-                <button class="glass-btn subtle" id="btn-quotas-refresh" type="button">Refresh</button>
+                <button class="glass-btn subtle" id="btn-quotas-refresh" type="button" data-i18n="quotas.refresh">Refresh</button>
               </div>
             </div>
             <div class="cards-scroll">
               <div class="quotas-grid" id="quotas-list"></div>
-              <div class="quota-disclaimer" style="margin-top:12px">Local usage bars track bytes downloaded by this device inside each host's rolling window. Exact cooldown timers come directly from server rate-limit headers (such as MEGA HTTP 509 or HTTP 429 Retry-After).</div>
+              <div class="quota-disclaimer" style="margin-top:12px" data-i18n="quotas.disclaimer">Local usage bars track bytes downloaded by this device inside each host's rolling window. Exact cooldown timers come directly from server rate-limit headers (such as MEGA HTTP 509 or HTTP 429 Retry-After). IP-scoped hosts can rotate through your configured Proxy Pool automatically.</div>
             </div>
           </section>
 
           <!-- View: Settings -->
           <section class="view-pane" id="view-settings">
             <div class="view-toolbar">
-              <div class="filter-pills glass-surface">
-                <button class="filter-pill settings-filter-pill active" data-sgroup="all" type="button">All</button>
-                <button class="filter-pill settings-filter-pill" data-sgroup="general" type="button">General</button>
-                <button class="filter-pill settings-filter-pill" data-sgroup="browser" type="button">Browser &amp; Cookies</button>
-                <button class="filter-pill settings-filter-pill" data-sgroup="debrid" type="button">Debrid</button>
-                <button class="filter-pill settings-filter-pill" data-sgroup="torrent" type="button">BitTorrent</button>
-                <button class="filter-pill settings-filter-pill" data-sgroup="appearance" type="button">Appearance</button>
+              <div class="filter-pills glass-surface" id="settings-cat-bar">
+                <button class="filter-pill settings-filter-pill active" data-settings-cat="all" data-sgroup="all" type="button"><span data-i18n="settings.cat.all">All</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="interface" data-sgroup="appearance" type="button"><span data-i18n="settings.cat.interface">Interface</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="downloads" data-sgroup="general" type="button"><span data-i18n="settings.cat.downloads">Downloads &amp; Speed</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="network" data-sgroup="browser" type="button"><span data-i18n="settings.cat.network">Proxies &amp; Capture</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="media" data-sgroup="torrent" type="button"><span data-i18n="settings.cat.media">Media &amp; Torrents</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="integrations" data-sgroup="debrid" type="button"><span data-i18n="settings.cat.integrations">Integrations</span></button>
               </div>
             </div>
             <div class="settings-scroll">
               <div class="settings-grid">
+                <!-- Appearance & Interface -->
+                <div class="settings-card glass-surface" data-settings-cat="interface" data-settings-group="appearance">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2"/></svg></span>
+                    <span data-i18n="settings.appearance.title">Appearance &amp; Interface</span>
+                  </h3>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title" data-i18n="settings.language.title">Interface Language</div>
+                      <div class="switch-sub" data-i18n="settings.language.sub">Translates menus, controls, and status messages instantly</div>
+                    </div>
+                    <select id="set-language" class="glass-select" data-custom-select="true">
+                      <option value="auto" data-i18n="settings.language.auto">Auto (System Language)</option>
+                      <option value="en">English</option>
+                      <option value="de">Deutsch</option>
+                      <option value="es">Español</option>
+                      <option value="fr">Français</option>
+                      <option value="pt">Português</option>
+                      <option value="it">Italiano</option>
+                      <option value="ru">Русский</option>
+                      <option value="pl">Polski</option>
+                      <option value="tr">Türkçe</option>
+                      <option value="ja">日本語</option>
+                      <option value="zh">简体中文</option>
+                      <option value="ko">한국어</option>
+                    </select>
+                  </div>
+                  <div class="theme-picker-row">
+                    <button class="theme-preview-card" data-theme-pick="dark" type="button">
+                      <span class="preview-swatch dark"></span>
+                      <span data-i18n="settings.theme.dark">Dark Obsidian</span>
+                    </button>
+                    <button class="theme-preview-card" data-theme-pick="light" type="button">
+                      <span class="preview-swatch light"></span>
+                      <span data-i18n="settings.theme.light">Light Pearl</span>
+                    </button>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title" data-i18n="menu.view.glow">Glow Intensity</div>
+                      <div class="switch-sub" data-i18n="settings.glow.sub">Adjust ambient neon halo &amp; progress aura</div>
+                    </div>
+                    <select id="set-glow-intensity" class="glass-select" data-custom-select="true">
+                      <option value="none" data-i18n="glow.none">None</option>
+                      <option value="subtle" data-i18n="glow.subtle">Subtle</option>
+                      <option value="vivid" data-i18n="glow.vivid">Vivid</option>
+                      <option value="ultra" data-i18n="glow.ultra">Ultra</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title" data-i18n="menu.view.density">Card Density</div>
+                      <div class="switch-sub" data-i18n="settings.density.sub">Choose spacious cards or dense queue rows</div>
+                    </div>
+                    <select id="set-card-density" class="glass-select" data-custom-select="true">
+                      <option value="comfortable" data-i18n="density.comfortable">Comfortable</option>
+                      <option value="compact" data-i18n="density.compact">Compact</option>
+                    </select>
+                  </div>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title" data-i18n="settings.notifications.title">Desktop Notifications</div>
+                      <div class="switch-sub" data-i18n="settings.notifications.sub">Notify on completed or failed downloads</div>
+                    </div>
+                    <input type="checkbox" id="set-notifications" class="glass-switch" />
+                  </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title" data-i18n="settings.sparkline.title">Live Speed Sparkline</div>
+                      <div class="switch-sub" data-i18n="settings.sparkline.sub">Show real-time throughput graph in sidebar</div>
+                    </div>
+                    <input type="checkbox" id="set-show-graph" class="glass-switch" />
+                  </label>
+                </div>
+
                 <!-- Destination & Storage -->
-                <div class="settings-card glass-surface" data-settings-group="general">
+                <div class="settings-card glass-surface" data-settings-cat="downloads" data-settings-group="general">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg></span>
-                    <span>Storage &amp; Extraction</span>
+                    <span data-i18n="settings.storage.title">Storage &amp; Extraction</span>
                   </h3>
                   <div class="setting-row column">
-                    <label>Default Download Directory</label>
+                    <label data-i18n="settings.storage.dir_label">Default Download Directory</label>
                     <div class="input-with-btn">
                       <input type="text" id="set-download-dir" class="glass-input" readonly />
-                      <button class="glass-btn subtle" id="btn-browse-dir">Browse…</button>
+                      <button class="glass-btn subtle" id="btn-browse-dir" type="button" data-i18n="common.browse">Browse…</button>
                     </div>
                   </div>
                   <label class="switch-row">
                     <div>
-                      <div class="switch-title">Auto-Extract Archives</div>
-                      <div class="switch-sub">Automatically unpack .zip, .tar.*, .7z, and .rar files</div>
+                      <div class="switch-title" data-i18n="menu.downloads.auto_extract">Auto-Extract Archives</div>
+                      <div class="switch-sub" data-i18n="settings.storage.extract_sub">Automatically unpack .zip, .tar.*, .7z, and .rar files</div>
                     </div>
                     <input type="checkbox" id="set-auto-extract" class="glass-switch" />
                   </label>
                 </div>
 
-                <!-- Archive Passwords -->
-                <div class="settings-card glass-surface" data-settings-group="general">
-                  <h3 class="settings-card-title">
-                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
-                    <span>Archive Passwords</span>
-                    <button class="glass-btn subtle compact-btn pw-mask-toggle hidden" id="btn-toggle-archive-pw-mask" type="button" title="Reveal or mask saved passwords">Show</button>
-                    <span class="pw-count-badge" id="archive-pw-count">0 saved</span>
-                  </h3>
-                  <div class="setting-row column">
-                    <div class="switch-sub">Tried automatically when auto-extracting password-protected .zip, .rar, and .7z archives.</div>
-                    <div class="input-with-btn">
-                      <textarea id="set-archive-pw-input" rows="1" class="glass-input archive-pw-input" placeholder="Add archive password (or paste list)…" autocomplete="off" spellcheck="false"></textarea>
-                      <button class="glass-btn subtle" id="btn-add-archive-pw" type="button">Add</button>
-                      <button class="glass-btn subtle hidden" id="btn-clear-archive-pw" type="button">Clear</button>
-                    </div>
-                  </div>
-                  <div class="archive-pw-list" id="archive-pw-list"></div>
-                </div>
-
                 <!-- Speed & Parallelism -->
-                <div class="settings-card glass-surface" data-settings-group="general">
+                <div class="settings-card glass-surface" data-settings-cat="downloads" data-settings-group="general">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" stroke-linejoin="round"/></svg></span>
-                    <span>Speed &amp; Multi-Chunk Engine</span>
+                    <span data-i18n="settings.speed.title">Speed &amp; Multi-Chunk Engine</span>
                   </h3>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">Max Concurrent Downloads</div>
-                      <div class="switch-sub">Active queue slots running in parallel</div>
+                      <div class="switch-title" data-i18n="settings.speed.max_concurrent">Max Concurrent Downloads</div>
+                      <div class="switch-sub" data-i18n="settings.speed.max_concurrent_sub">Active queue slots running in parallel</div>
                     </div>
                     <div class="range-control">
                       <input type="range" id="set-max-concurrent" min="1" max="10" step="1" class="glass-range" />
@@ -613,8 +687,8 @@
                   </div>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">Parallel Chunks per File</div>
-                      <div class="switch-sub">Segmented HTTP connections — auto-probes each host mid-stream and scales smoothly</div>
+                      <div class="switch-title" data-i18n="settings.speed.chunks">Parallel Chunks per File</div>
+                      <div class="switch-sub" data-i18n="settings.speed.chunks_sub">Segmented HTTP connections — auto-probes each host mid-stream and scales smoothly</div>
                     </div>
                     <div class="range-control">
                       <input type="range" id="set-chunks" min="1" max="16" step="1" class="glass-range" />
@@ -623,104 +697,174 @@
                   </div>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">Global Speed Limit (KB/s)</div>
-                      <div class="switch-sub">0 = Unlimited bandwidth</div>
+                      <div class="switch-title" data-i18n="settings.speed.limit">Global Speed Limit (KB/s)</div>
+                      <div class="switch-sub" data-i18n="settings.speed.limit_sub">0 = Unlimited bandwidth</div>
                     </div>
                     <input type="number" id="set-speed-limit" min="0" step="256" class="glass-input narrow" />
                   </div>
                   <label class="switch-row">
                     <div>
-                      <div class="switch-title">Auto-Resume After Quota Reset</div>
-                      <div class="switch-sub">Automatically requeue host downloads once their quota cooldown expires</div>
+                      <div class="switch-title" data-i18n="settings.speed.quota_resume">Auto-Resume After Quota Reset</div>
+                      <div class="switch-sub" data-i18n="settings.speed.quota_resume_sub">Automatically requeue host downloads once their quota cooldown expires</div>
                     </div>
                     <input type="checkbox" id="set-quota-auto-resume" class="glass-switch" />
                   </label>
                 </div>
 
-                <!-- LinkGrabber & Media -->
-                <div class="settings-card glass-surface" data-settings-group="general">
+                <!-- Archive Passwords -->
+                <div class="settings-card glass-surface" data-settings-cat="downloads" data-settings-group="general">
                   <h3 class="settings-card-title">
-                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>
-                    <span>LinkGrabber &amp; Media</span>
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
+                    <span data-i18n="settings.pw.title">Archive Passwords</span>
+                    <button class="glass-btn subtle compact-btn pw-mask-toggle hidden" id="btn-toggle-archive-pw-mask" type="button" title="Reveal or mask saved passwords" data-i18n="common.show">Show</button>
+                    <span class="pw-count-badge" id="archive-pw-count">0 saved</span>
                   </h3>
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title">Automatic Clipboard Monitor</div>
-                      <div class="switch-sub">Capture copied links into LinkGrabber automatically</div>
+                  <div class="setting-row column">
+                    <div class="switch-sub" data-i18n="settings.pw.sub">Tried automatically when auto-extracting password-protected .zip, .rar, and .7z archives.</div>
+                    <div class="input-with-btn">
+                      <textarea id="set-archive-pw-input" rows="1" class="glass-input archive-pw-input" placeholder="Add archive password (or paste list)…" data-i18n-placeholder="settings.pw.placeholder" autocomplete="off" spellcheck="false"></textarea>
+                      <button class="glass-btn subtle" id="btn-add-archive-pw" type="button" data-i18n="common.add">Add</button>
+                      <button class="glass-btn subtle hidden" id="btn-clear-archive-pw" type="button" data-i18n="grabber.clear">Clear</button>
                     </div>
-                    <input type="checkbox" id="set-clipboard-monitor" class="glass-switch" />
-                  </label>
-                  <label class="switch-row">
+                  </div>
+                  <div class="archive-pw-list" id="archive-pw-list"></div>
+                </div>
+
+                <!-- Proxies & IP Rotation -->
+                <div class="settings-card glass-surface" data-settings-cat="network" data-settings-group="browser" id="settings-card-proxies">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Z"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></svg></span>
+                    <span data-i18n="proxy.card_title">Proxies &amp; IP Rotation</span>
+                    <span class="engine-mini-pill" id="proxy-pool-badge" data-i18n="proxy.badge.direct_only">Direct Only</span>
+                  </h3>
+                  <div class="setting-row column">
                     <div>
-                      <div class="switch-title">Deep Webpage Link Scan</div>
-                      <div class="switch-sub">Extract downloadable assets from release &amp; index pages</div>
+                      <div class="switch-title" data-i18n="proxy.mode_title">Proxy Routing Mode</div>
+                      <div class="switch-sub" data-i18n="proxy.mode_sub">Rotate exit IPs automatically when free-tier filehosters hit per-IP cooldowns</div>
                     </div>
-                    <input type="checkbox" id="set-deep-scan" class="glass-switch" />
-                  </label>
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title">Auto-Start Direct Links</div>
-                      <div class="switch-sub">Queue single direct files immediately without staging</div>
-                    </div>
-                    <input type="checkbox" id="set-auto-start-direct" class="glass-switch" />
-                  </label>
-                  <div class="setting-row">
-                    <div>
-                      <div class="switch-title">Default Media Quality</div>
-                      <div class="switch-sub">Preferred preset for yt-dlp streams</div>
-                    </div>
-                    <select id="set-default-quality" class="glass-select" data-custom-select="true">
-                      <option value="best">Best Quality (Auto)</option>
-                      <option value="2160p">4K Ultra HD (2160p)</option>
-                      <option value="1440p">2K QHD (1440p)</option>
-                      <option value="1080p">Full HD (1080p)</option>
-                      <option value="720p">HD (720p)</option>
-                      <option value="480p">SD (480p)</option>
-                      <option value="360p">360p</option>
-                      <option value="audio_mp3">Audio Only (MP3 320k)</option>
-                      <option value="audio_flac">Audio Only (FLAC)</option>
+                    <select id="set-proxy-mode" class="glass-select" data-custom-select="true">
+                      <option value="off" data-i18n="proxy.mode.off">Off (Direct Only)</option>
+                      <option value="auto_rotate" data-i18n="proxy.mode.auto_rotate">Auto-Rotate on Quota / Cooldown (Recommended)</option>
+                      <option value="always_proxy" data-i18n="proxy.mode.always_proxy">Always Use Proxy Pool</option>
                     </select>
                   </div>
+
+                  <div class="setting-row column">
+                    <div class="proxy-presets-head">
+                      <label data-i18n="proxy.presets_label">1-Click Presets &amp; Bulk Import</label>
+                      <div class="proxy-preset-pills">
+                        <button type="button" class="menu-pill proxy-preset-pill" data-proxy-preset="tor_local" data-i18n="proxy.preset.tor">+ Local Tor 9050</button>
+                        <button type="button" class="menu-pill proxy-preset-pill" data-proxy-preset="socks5_local" data-i18n="proxy.preset.socks5">+ Local SOCKS5 1080</button>
+                        <button type="button" class="menu-pill proxy-preset-pill" data-proxy-preset="mullvad_wg" data-i18n="proxy.preset.mullvad">+ Mullvad WireGuard</button>
+                      </div>
+                    </div>
+                    <textarea
+                      id="proxy-bulk-input"
+                      rows="2"
+                      class="glass-input proxy-bulk-input"
+                      placeholder="socks5h://127.0.0.1:9050, http://user:pass@host:port, host:port:user:pass, or {session} rotating gateway…"
+                      data-i18n-placeholder="proxy.bulk_placeholder"
+                      autocomplete="off"
+                      spellcheck="false"
+                    ></textarea>
+                    <div class="proxy-bulk-actions">
+                      <button type="button" class="glass-btn primary compact-btn" id="btn-proxy-add" data-i18n="proxy.btn_add">Add Proxies</button>
+                      <button type="button" class="glass-btn subtle compact-btn" id="btn-proxy-test-all" data-i18n="proxy.btn_test_all">Test All</button>
+                      <button type="button" class="glass-btn subtle compact-btn hidden" id="btn-proxy-clear" data-i18n="proxy.btn_clear">Clear All</button>
+                    </div>
+                  </div>
+
+                  <div class="proxy-list" id="proxy-list"></div>
+
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title" data-i18n="proxy.bypass_debrid.title">Bypass Proxies for Debrid &amp; Localhost</div>
+                      <div class="switch-sub" data-i18n="proxy.bypass_debrid.sub">Keep unlocked multi-gigabit Debrid CDN streams and local RPC daemons on direct path</div>
+                    </div>
+                    <input type="checkbox" id="set-proxy-bypass-debrid" class="glass-switch" checked />
+                  </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title" data-i18n="proxy.capture_affinity.title">Match Browser Capture to Assigned Proxy</div>
+                      <div class="switch-sub" data-i18n="proxy.capture_affinity.sub">Ensures IP-bound host cookies &amp; download tokens match the transfer's exit IP</div>
+                    </div>
+                    <input type="checkbox" id="set-proxy-capture-affinity" class="glass-switch" checked />
+                  </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title" data-i18n="proxy.flow_assist.title">Guided Capture Flow Assistant</div>
+                      <div class="switch-sub" data-i18n="proxy.flow_assist.sub">Blocks ad popups &amp; clicks routine free-tier steps; halts immediately and surfaces window for any human CAPTCHA check</div>
+                    </div>
+                    <input type="checkbox" id="set-capture-auto-advance" class="glass-switch" checked />
+                  </label>
+
+                  <details class="glass-details" id="proxy-advanced-details">
+                    <summary class="glass-details-summary">
+                      <span data-i18n="proxy.advanced_title">Advanced Routing &amp; Reconnect Fallback</span>
+                    </summary>
+                    <div class="glass-details-body">
+                      <div class="setting-row column">
+                        <label data-i18n="proxy.hosts_filter.label">Limit Proxy Rotation to Specific Hosts (Optional)</label>
+                        <input type="text" id="set-proxy-hosts-filter" class="glass-input" placeholder="Empty = all IP-limited filehosters (or e.g. 1fichier.com, rapidgator.net)" data-i18n-placeholder="proxy.hosts_filter.placeholder" spellcheck="false" />
+                      </div>
+                      <label class="switch-row">
+                        <div>
+                          <div class="switch-title" data-i18n="proxy.reconnect.enable">Enable VPN / Router Reconnect Fallback Command</div>
+                        </div>
+                        <input type="checkbox" id="set-reconnect-enabled" class="glass-switch" />
+                      </label>
+                      <label class="switch-row">
+                        <div>
+                          <div class="switch-title" data-i18n="proxy.reconnect.wait_active">Wait for active downloads before reconnecting</div>
+                        </div>
+                        <input type="checkbox" id="set-reconnect-wait-active" class="glass-switch" checked />
+                      </label>
+                      <div class="input-with-btn">
+                        <input type="text" id="set-reconnect-command" class="glass-input" placeholder="e.g. mullvad reconnect  or  nmcli con down vpn &amp;&amp; nmcli con up vpn" data-i18n-placeholder="proxy.reconnect.placeholder" spellcheck="false" />
+                        <button type="button" class="glass-btn subtle compact-btn" id="btn-reconnect-test" data-i18n="proxy.reconnect.test_btn">Test Reconnect</button>
+                      </div>
+                    </div>
+                  </details>
                 </div>
 
                 <!-- Browser Capture & Cookies -->
-                <div class="settings-card glass-surface" data-settings-group="browser">
+                <div class="settings-card glass-surface" data-settings-cat="network" data-settings-group="browser">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></span>
-                    <span>Browser Capture &amp; Cookies</span>
+                    <span data-i18n="settings.browser.title">Browser Capture &amp; Cookies</span>
                   </h3>
                   <label class="switch-row">
                     <div>
-                      <div class="switch-title">Auto-Open In-App Verification</div>
-                      <div class="switch-sub">Automatically open the verification browser when a Cloudflare/CAPTCHA link is grabbed (off by default — use Verify in App anytime)</div>
+                      <div class="switch-title" data-i18n="settings.browser.auto_open">Auto-Open In-App Verification</div>
+                      <div class="switch-sub" data-i18n="settings.browser.auto_open_sub">Automatically open the verification browser when a Cloudflare/CAPTCHA link is grabbed (off by default — use Verify in App anytime)</div>
                     </div>
                     <input type="checkbox" id="set-auto-open-capture" class="glass-switch" />
                   </label>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">Verification Browser</div>
-                      <div class="switch-sub" id="capture-browser-sub">Auto-selecting best available verification browser…</div>
+                      <div class="switch-title" data-i18n="settings.browser.verify_browser">Verification Browser</div>
+                      <div class="switch-sub" id="capture-browser-sub" data-i18n="settings.browser.selecting_sub">Auto-selecting best available verification browser…</div>
                     </div>
                     <select id="set-capture-browser" class="glass-select" data-custom-select="true">
-                      <option value="auto">Auto (Best Available)</option>
+                      <option value="auto" data-i18n="settings.browser.auto_best">Auto (Best Available)</option>
                       <option value="webkit">Built-in WebKitGTK 6.0</option>
                     </select>
                   </div>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">In-App Capture Session</div>
-                      <div class="switch-sub">Persistent Cloudflare &amp; host verification cookies (Chromium &amp; WebKit capture)</div>
+                      <div class="switch-title" data-i18n="settings.browser.session_title">In-App Capture Session</div>
+                      <div class="switch-sub" data-i18n="settings.browser.session_sub">Persistent Cloudflare &amp; host verification cookies (Chromium &amp; WebKit capture)</div>
                     </div>
-                    <button class="glass-btn subtle" id="btn-clear-capture-session" type="button">Clear Session</button>
+                    <button class="glass-btn subtle" id="btn-clear-capture-session" type="button" data-i18n="settings.browser.clear_session">Clear Session</button>
                   </div>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">Browser Session Cookies</div>
-                      <div class="switch-sub">Authenticate age-gated or private media downloads</div>
+                      <div class="switch-title" data-i18n="settings.browser.cookies_title">Browser Session Cookies</div>
+                      <div class="switch-sub" data-i18n="settings.browser.cookies_sub">Authenticate age-gated or private media downloads</div>
                     </div>
                     <select id="set-cookies-browser" class="glass-select" data-custom-select="true">
-                      <option value="none">None (Public)</option>
-                      <option value="file">cookies.txt file…</option>
+                      <option value="none" data-i18n="settings.browser.cookies_none">None (Public)</option>
+                      <option value="file" data-i18n="settings.browser.cookies_file_opt">cookies.txt file…</option>
                       <option value="firefox">Firefox</option>
                       <option value="librewolf">LibreWolf</option>
                       <option value="waterfox">Waterfox</option>
@@ -735,141 +879,95 @@
                   <div class="setting-row column hidden" id="cookies-file-row">
                     <label>cookies.txt (Netscape format)</label>
                     <div class="input-with-btn">
-                      <input type="text" id="set-cookies-file" class="glass-input" placeholder="No file selected" readonly />
-                      <button class="glass-btn subtle" id="btn-browse-cookies" type="button">Browse…</button>
+                      <input type="text" id="set-cookies-file" class="glass-input" placeholder="No file selected" data-i18n-placeholder="settings.browser.no_file" readonly />
+                      <button class="glass-btn subtle" id="btn-browse-cookies" type="button" data-i18n="common.browse">Browse…</button>
                     </div>
                   </div>
                   <div class="setting-row hidden" id="cookies-test-row">
                     <div>
-                      <div class="switch-title">Cookie Status</div>
-                      <div class="switch-sub" id="cookies-status">Not tested yet</div>
+                      <div class="switch-title" data-i18n="settings.browser.cookies_status">Cookie Status</div>
+                      <div class="switch-sub" id="cookies-status" data-i18n="settings.browser.not_tested">Not tested yet</div>
                     </div>
-                    <button class="glass-btn subtle" id="btn-test-cookies" type="button">Test Cookies</button>
+                    <button class="glass-btn subtle" id="btn-test-cookies" type="button" data-i18n="settings.browser.test_cookies">Test Cookies</button>
                   </div>
                 </div>
 
-                <!-- Debrid & Multi-Hoster -->
-                <div class="settings-card glass-surface" data-settings-group="debrid">
+                <!-- LinkGrabber & Media -->
+                <div class="settings-card glass-surface" data-settings-cat="media" data-settings-group="general">
                   <h3 class="settings-card-title">
-                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z" stroke-linejoin="round"/></svg></span>
-                    <span>Debrid &amp; Multi-Hoster</span>
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>
+                    <span data-i18n="settings.media.title">LinkGrabber &amp; Media</span>
                   </h3>
-                  <div class="setting-row">
-                    <div>
-                      <div class="switch-title">Debrid Provider</div>
-                      <div class="switch-sub">Unrestrict Rapidgator, Nitroflare, Turbobit &amp; gated links</div>
-                    </div>
-                    <select id="set-debrid-provider" class="glass-select" data-custom-select="true">
-                      <option value="none">None</option>
-                      <option value="alldebrid">AllDebrid (Best for Filehosters)</option>
-                      <option value="realdebrid">Real-Debrid</option>
-                      <option value="debridlink">Debrid-Link</option>
-                      <option value="premiumize">Premiumize</option>
-                      <option value="torbox">TorBox</option>
-                    </select>
-                  </div>
-                  <div class="setting-row column hidden" id="debrid-key-row">
-                    <label>API Token / Key</label>
-                    <div class="input-with-btn">
-                      <input type="password" id="set-debrid-api-key" class="glass-input" placeholder="Paste API key…" autocomplete="off" />
-                      <button class="glass-btn subtle" id="btn-toggle-debrid-key" type="button" title="Show or hide API key">Show</button>
-                      <button class="glass-btn subtle" id="btn-test-debrid" type="button">Test Key</button>
-                    </div>
-                    <div class="switch-sub" id="debrid-test-status">Enter key and click Test Key to verify account</div>
-                  </div>
                   <label class="switch-row">
                     <div>
-                      <div class="switch-title">Multi-Chunk for Premium Hoster Accounts</div>
-                      <div class="switch-sub">Allow browser-stream handoff probing for paid Rapidgator &amp; Nitroflare accounts in-app</div>
+                      <div class="switch-title" data-i18n="settings.media.clip_title">Automatic Clipboard Monitor</div>
+                      <div class="switch-sub" data-i18n="settings.media.clip_sub">Capture copied links into LinkGrabber automatically</div>
                     </div>
-                    <input type="checkbox" id="set-premium-multi-chunk" class="glass-switch" />
-                  </label>
-                </div>
-
-                <!-- Appearance & Glow -->
-                <div class="settings-card glass-surface" data-settings-group="appearance">
-                  <h3 class="settings-card-title">
-                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2"/></svg></span>
-                    <span>Appearance &amp; Glow</span>
-                  </h3>
-                  <div class="theme-picker-row">
-                    <button class="theme-preview-card" data-theme-pick="dark" type="button">
-                      <span class="preview-swatch dark"></span>
-                      <span>Dark Obsidian</span>
-                    </button>
-                    <button class="theme-preview-card" data-theme-pick="light" type="button">
-                      <span class="preview-swatch light"></span>
-                      <span>Light Pearl</span>
-                    </button>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <div class="switch-title">Glow Intensity</div>
-                      <div class="switch-sub">Adjust ambient neon halo &amp; progress aura</div>
-                    </div>
-                    <select id="set-glow-intensity" class="glass-select" data-custom-select="true">
-                      <option value="none">None</option>
-                      <option value="subtle">Subtle</option>
-                      <option value="vivid">Vivid</option>
-                      <option value="ultra">Ultra Neon</option>
-                    </select>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <div class="switch-title">Card Density</div>
-                      <div class="switch-sub">Choose spacious cards or dense queue rows</div>
-                    </div>
-                    <select id="set-card-density" class="glass-select" data-custom-select="true">
-                      <option value="comfortable">Comfortable</option>
-                      <option value="compact">Compact</option>
-                    </select>
-                  </div>
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title">Desktop Notifications</div>
-                      <div class="switch-sub">Notify on completed or failed downloads</div>
-                    </div>
-                    <input type="checkbox" id="set-notifications" class="glass-switch" />
+                    <input type="checkbox" id="set-clipboard-monitor" class="glass-switch" />
                   </label>
                   <label class="switch-row">
                     <div>
-                      <div class="switch-title">Live Speed Sparkline</div>
-                      <div class="switch-sub">Show real-time throughput graph in sidebar</div>
+                      <div class="switch-title" data-i18n="menu.grabber.deep_scan">Deep Webpage Link Scan</div>
+                      <div class="switch-sub" data-i18n="settings.media.deep_sub">Extract downloadable assets from release &amp; index pages</div>
                     </div>
-                    <input type="checkbox" id="set-show-graph" class="glass-switch" />
+                    <input type="checkbox" id="set-deep-scan" class="glass-switch" />
                   </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title" data-i18n="menu.grabber.auto_direct">Auto-Start Direct Links</div>
+                      <div class="switch-sub" data-i18n="settings.media.direct_sub">Queue single direct files immediately without staging</div>
+                    </div>
+                    <input type="checkbox" id="set-auto-start-direct" class="glass-switch" />
+                  </label>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title" data-i18n="settings.media.default_quality">Default Media Quality</div>
+                      <div class="switch-sub" data-i18n="settings.media.quality_sub">Preferred preset for yt-dlp streams</div>
+                    </div>
+                    <select id="set-default-quality" class="glass-select" data-custom-select="true">
+                      <option value="best" data-i18n="quality.best">Best Quality (Auto)</option>
+                      <option value="2160p" data-i18n="quality.2160p">4K Ultra HD (2160p)</option>
+                      <option value="1440p" data-i18n="quality.1440p">2K QHD (1440p)</option>
+                      <option value="1080p" data-i18n="quality.1080p">Full HD (1080p)</option>
+                      <option value="720p" data-i18n="quality.720p">HD (720p)</option>
+                      <option value="480p" data-i18n="quality.480p">SD (480p)</option>
+                      <option value="360p">360p</option>
+                      <option value="audio_mp3" data-i18n="quality.audio_mp3">Audio Only (MP3 320k)</option>
+                      <option value="audio_flac" data-i18n="quality.audio_flac">Audio Only (FLAC)</option>
+                    </select>
+                  </div>
                 </div>
 
                 <!-- BitTorrent Engine -->
-                <div class="settings-card glass-surface" data-settings-group="torrent">
+                <div class="settings-card glass-surface" data-settings-cat="media" data-settings-group="torrent">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8" stroke-linecap="round"/></svg></span>
-                    <span>BitTorrent Engine</span>
-                    <span class="engine-mini-pill" id="torrent-engine-badge">Checking…</span>
+                    <span data-i18n="settings.torrent.title">BitTorrent Engine</span>
+                    <span class="engine-mini-pill" id="torrent-engine-badge" data-i18n="settings.torrent.checking">Checking…</span>
                   </h3>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">BitTorrent Backend</div>
-                      <div class="switch-sub" id="torrent-engine-sub">Auto-selects the best installed engine on this machine</div>
+                      <div class="switch-title" data-i18n="settings.torrent.backend">BitTorrent Backend</div>
+                      <div class="switch-sub" id="torrent-engine-sub" data-i18n="settings.torrent.auto_sub">Auto-selects the best installed engine on this machine</div>
                     </div>
                     <select id="set-torrent-engine" class="glass-select" data-custom-select="true">
-                      <option value="auto">Auto (Best Available)</option>
+                      <option value="auto" data-i18n="settings.browser.auto_best">Auto (Best Available)</option>
                     </select>
                   </div>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">Upload Speed Limit (KB/s)</div>
-                      <div class="switch-sub">0 = Unlimited seeding bandwidth</div>
+                      <div class="switch-title" data-i18n="settings.torrent.upload_limit">Upload Speed Limit (KB/s)</div>
+                      <div class="switch-sub" data-i18n="settings.torrent.upload_limit_sub">0 = Unlimited seeding bandwidth</div>
                     </div>
                     <input type="number" id="set-torrent-upload-limit" min="0" step="64" class="glass-input narrow" />
                   </div>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">Target Seed Ratio</div>
-                      <div class="switch-sub">Stop seeding automatically after reaching ratio</div>
+                      <div class="switch-title" data-i18n="settings.torrent.seed_ratio">Target Seed Ratio</div>
+                      <div class="switch-sub" data-i18n="settings.torrent.seed_ratio_sub">Stop seeding automatically after reaching ratio</div>
                     </div>
                     <select id="set-torrent-seed-ratio" class="glass-select" data-custom-select="true">
-                      <option value="0">0.0 (Stop immediately)</option>
+                      <option value="0" data-i18n="settings.torrent.seed_stop_imm">0.0 (Stop immediately)</option>
                       <option value="0.5">0.5</option>
                       <option value="1">1.0</option>
                       <option value="2">2.0</option>
@@ -878,60 +976,98 @@
                   </div>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">Max Seed Time (minutes)</div>
-                      <div class="switch-sub">0 = Follow Target Seed Ratio only</div>
+                      <div class="switch-title" data-i18n="settings.torrent.seed_time">Max Seed Time (minutes)</div>
+                      <div class="switch-sub" data-i18n="settings.torrent.seed_time_sub">0 = Follow Target Seed Ratio only</div>
                     </div>
                     <input type="number" id="set-torrent-seed-time" min="0" step="15" class="glass-input narrow" />
                   </div>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">Max Peers per Torrent</div>
-                      <div class="switch-sub">Active swarm connections (10–500)</div>
+                      <div class="switch-title" data-i18n="settings.torrent.max_peers">Max Peers per Torrent</div>
+                      <div class="switch-sub" data-i18n="settings.torrent.max_peers_sub">Active swarm connections (10–500)</div>
                     </div>
                     <input type="number" id="set-torrent-max-peers" min="10" max="500" step="5" class="glass-input narrow" />
                   </div>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">BitTorrent Listen Port</div>
-                      <div class="switch-sub">Incoming TCP/DHT port (1024–65535)</div>
+                      <div class="switch-title" data-i18n="settings.torrent.port">BitTorrent Listen Port</div>
+                      <div class="switch-sub" data-i18n="settings.torrent.port_sub">Incoming TCP/DHT port (1024–65535)</div>
                     </div>
                     <input type="number" id="set-torrent-listen-port" min="1024" max="65535" step="1" class="glass-input narrow" />
                   </div>
                   <label class="switch-row">
                     <div>
-                      <div class="switch-title">Enable DHT, LPD &amp; Peer Exchange</div>
-                      <div class="switch-sub">Trackerless peer discovery for magnet links &amp; public swarms</div>
+                      <div class="switch-title" data-i18n="settings.torrent.dht">Enable DHT, LPD &amp; Peer Exchange</div>
+                      <div class="switch-sub" data-i18n="settings.torrent.dht_sub">Trackerless peer discovery for magnet links &amp; public swarms</div>
                     </div>
                     <input type="checkbox" id="set-torrent-enable-dht" class="glass-switch" />
                   </label>
                   <label class="switch-row">
                     <div>
-                      <div class="switch-title">Require Protocol Encryption</div>
-                      <div class="switch-sub">Encrypt BitTorrent peer handshakes and streams (RC4)</div>
+                      <div class="switch-title" data-i18n="settings.torrent.enc">Require Protocol Encryption</div>
+                      <div class="switch-sub" data-i18n="settings.torrent.enc_sub">Encrypt BitTorrent peer handshakes and streams (RC4)</div>
                     </div>
                     <input type="checkbox" id="set-torrent-require-encryption" class="glass-switch" />
                   </label>
                   <label class="switch-row">
                     <div>
-                      <div class="switch-title">Sequential Piece Download</div>
-                      <div class="switch-sub">Prioritize head &amp; tail pieces first for previewable media torrents</div>
+                      <div class="switch-title" data-i18n="settings.torrent.seq">Sequential Piece Download</div>
+                      <div class="switch-sub" data-i18n="settings.torrent.seq_sub">Prioritize head &amp; tail pieces first for previewable media torrents</div>
                     </div>
                     <input type="checkbox" id="set-torrent-sequential" class="glass-switch" />
                   </label>
                 </div>
 
-                <!-- Package & Engine Updates -->
-                <div class="settings-card glass-surface" data-settings-group="general">
+                <!-- Debrid & Multi-Hoster -->
+                <div class="settings-card glass-surface" data-settings-cat="integrations" data-settings-group="debrid">
                   <h3 class="settings-card-title">
-                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></span>
-                    <span>Package &amp; Engine Updates</span>
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z" stroke-linejoin="round"/></svg></span>
+                    <span data-i18n="settings.debrid.title">Debrid &amp; Multi-Hoster</span>
                   </h3>
                   <div class="setting-row">
                     <div>
-                      <div class="switch-title">Included Python Engines</div>
+                      <div class="switch-title" data-i18n="settings.debrid.provider">Debrid Provider</div>
+                      <div class="switch-sub" data-i18n="settings.debrid.sub">Unrestrict Rapidgator, Nitroflare, Turbobit &amp; gated links</div>
+                    </div>
+                    <select id="set-debrid-provider" class="glass-select" data-custom-select="true">
+                      <option value="none" data-i18n="settings.debrid.none">None</option>
+                      <option value="alldebrid" data-i18n="settings.debrid.alldebrid_best">AllDebrid (Best for Filehosters)</option>
+                      <option value="realdebrid">Real-Debrid</option>
+                      <option value="debridlink">Debrid-Link</option>
+                      <option value="premiumize">Premiumize</option>
+                      <option value="torbox">TorBox</option>
+                    </select>
+                  </div>
+                  <div class="setting-row column hidden" id="debrid-key-row">
+                    <label data-i18n="settings.debrid.key_label">API Token / Key</label>
+                    <div class="input-with-btn">
+                      <input type="password" id="set-debrid-api-key" class="glass-input" placeholder="Paste API key…" data-i18n-placeholder="settings.debrid.key_placeholder" autocomplete="off" />
+                      <button class="glass-btn subtle" id="btn-toggle-debrid-key" type="button" title="Show or hide API key" data-i18n="common.show">Show</button>
+                      <button class="glass-btn subtle" id="btn-test-debrid" type="button" data-i18n="settings.debrid.test_key">Test Key</button>
+                    </div>
+                    <div class="switch-sub" id="debrid-test-status" data-i18n="settings.debrid.enter_key_hint">Enter key and click Test Key to verify account</div>
+                  </div>
+                  <label class="switch-row">
+                    <div>
+                      <div class="switch-title" data-i18n="settings.debrid.premium_chunks">Multi-Chunk for Premium Hoster Accounts</div>
+                      <div class="switch-sub" data-i18n="settings.debrid.premium_chunks_sub">Allow browser-stream handoff probing for paid Rapidgator &amp; Nitroflare accounts in-app</div>
+                    </div>
+                    <input type="checkbox" id="set-premium-multi-chunk" class="glass-switch" />
+                  </label>
+                </div>
+
+                <!-- Package & Engine Updates -->
+                <div class="settings-card glass-surface" data-settings-cat="integrations" data-settings-group="general">
+                  <h3 class="settings-card-title">
+                    <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></span>
+                    <span data-i18n="settings.updater.title">Package &amp; Engine Updates</span>
+                  </h3>
+                  <div class="setting-row">
+                    <div>
+                      <div class="switch-title" data-i18n="settings.updater.included">Included Python Engines</div>
                       <div class="switch-sub" id="settings-pkg-summary">yt-dlp, yt-dlp-ejs, deno, cryptography, httpx, bs4, lxml</div>
                     </div>
-                    <button class="glass-btn primary glow-cta" id="btn-open-updater" type="button">Check for Updates</button>
+                    <button class="glass-btn primary glow-cta" id="btn-open-updater" type="button" data-i18n="settings.updater.check_btn">Check for Updates</button>
                   </div>
                 </div>
               </div>
@@ -946,12 +1082,14 @@
               <button class="telemetry-link telemetry-slots-btn" id="telemetry-slots" title="Click to configure Max Concurrent Downloads" type="button">Slots: 0 / 3</button>
               <span class="pill-sep">•</span>
               <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
+              <span class="pill-sep hidden" id="telemetry-proxy-sep">•</span>
+              <button class="telemetry-link telemetry-proxy hidden" id="telemetry-proxy-btn" title="Proxy routing active — click to configure Proxies &amp; Capture" type="button"></button>
               <span class="pill-sep hidden" id="telemetry-debrid-sep">•</span>
               <button class="telemetry-link telemetry-debrid hidden" id="telemetry-debrid-btn" title="Debrid active — click to configure" type="button"></button>
             </div>
             <div class="telemetry-right">
               <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
-              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.5.0</span>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.6.0</span>
             </div>
           </footer>
         </main>
@@ -963,10 +1101,10 @@
         <aside class="inspector-drawer glass-surface hidden" id="inspector-drawer">
           <div class="inspector-head">
             <div>
-              <div class="inspector-kicker">TRANSFER INSPECTOR</div>
+              <div class="inspector-kicker" data-i18n="inspector.kicker">TRANSFER INSPECTOR</div>
               <h3 id="insp-filename">File Details</h3>
             </div>
-            <button class="icon-btn" id="btn-close-inspector" title="Close" type="button">
+            <button class="icon-btn" id="btn-close-inspector" title="Close" data-i18n-title="win.close" aria-label="Close" data-i18n-aria="win.close" type="button">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"/></svg>
             </button>
           </div>
@@ -985,12 +1123,42 @@
     <!-- Custom Liquid Glass Context Menu -->
     <div id="context-menu" class="context-menu glass-surface hidden" role="menu"></div>
 
+    <!-- Command Palette (Ctrl+K) Spotlight Overlay -->
+    <div class="cmd-palette-backdrop hidden" id="cmd-palette-backdrop" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="cmd-palette-card glass-surface" id="cmd-palette-card">
+        <div class="cmd-palette-head">
+          <svg class="cmd-palette-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="7"/>
+            <path d="m20 20-3.5-3.5" stroke-linecap="round"/>
+          </svg>
+          <input
+            type="text"
+            id="cmd-palette-input"
+            class="cmd-palette-input"
+            placeholder="Search commands, views, proxy modes, or switch language…"
+            data-i18n-placeholder="cmd.placeholder"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" class="cmd-esc-btn" id="btn-cmd-palette-close" title="Close (Esc)">Esc</button>
+        </div>
+        <div class="cmd-palette-list" id="cmd-palette-list" role="listbox"></div>
+        <div class="cmd-palette-foot">
+          <span data-i18n="cmd.foot_nav">↑↓ Navigate</span>
+          <span>•</span>
+          <span data-i18n="cmd.foot_run">↵ Run</span>
+          <span>•</span>
+          <span data-i18n="cmd.foot_close">Esc Close</span>
+        </div>
+      </div>
+    </div>
+
     <!-- Modal Backdrop -->
     <div class="modal-backdrop hidden" id="modal-backdrop">
       <div class="modal-card glass-surface" id="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <div class="modal-head">
           <h3 id="modal-title">Modal</h3>
-          <button class="icon-btn" id="btn-close-modal" title="Close" type="button">
+          <button class="icon-btn" id="btn-close-modal" title="Close" data-i18n-title="win.close" aria-label="Close" data-i18n-aria="win.close" type="button">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round"/></svg>
           </button>
         </div>
@@ -1002,6 +1170,7 @@
     <div class="toast-stack" id="toast-stack"></div>
   </div><!-- /.window-shell -->
 
+  <script src="i18n.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -26,6 +26,7 @@ import tarfile
 import threading
 import time
 import zipfile
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
@@ -35,7 +36,7 @@ import httpx
 
 from .cookies import load_cookie_jar, ydl_cookie_opts
 from .database import Database
-from .host_resolvers import is_file_host, resolve_file_host
+from .host_resolvers import HostCooldownDetected, is_file_host, resolve_file_host
 from .link_analyzer import (
     _SilentYdlLogger,
     normalize_share_url,
@@ -53,13 +54,24 @@ from .models import AppSettings, DownloadItem
 from .net_utils import (
     USER_AGENT,
     infer_category,
+    is_loopback_url,
+    make_http_client,
     merge_cookie_header_into_jar,
+    normalize_proxy_url,
     origin_referer,
     parse_content_disposition,
+    probe_http,
     sanitize_filename,
 )
 from .platform_utils import detect_js_runtimes, find_7z, find_unrar, has_ffmpeg
-from .quotas import QuotaTracker, host_key_from_url
+from .proxy_manager import (
+    NoHealthyProxyError,
+    ProxyManager,
+    RouteSpec,
+    base_proxy_id,
+    redact_proxy_secrets,
+)
+from .quotas import QuotaTracker, host_key_from_url, is_ip_scoped_quota_host
 from .torrent_engine import (
     _normalize_infohash_hex,
     create_torrent_backend,
@@ -80,10 +92,16 @@ except ImportError:  # pragma: no cover
 ARCHIVE_SUFFIXES = (".zip", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".7z", ".rar")
 CHUNK_THRESHOLD_BYTES = 1024 * 1024  # 1 MiB
 QUOTA_FLUSH_BYTES = 32 * 1024 * 1024  # 32 MiB (also flushed every 5s and on pause/complete)
-COALESCE_WRITE_BYTES = 256 * 1024  # 256 KiB coalesced writes for high throughput
+COALESCE_WRITE_BYTES = 256 * 1024  # 256 KiB baseline coalesced writes
+HTTP_SLICE_THROTTLED = 64 * 1024  # 64 KiB responsive slices under speed limit
+HTTP_SLICE_BASE = 256 * 1024  # 256 KiB initial high-throughput slice
+HTTP_SLICE_MID = 512 * 1024  # 512 KiB mid-scale slice (>= 2 MiB)
+HTTP_SLICE_MAX = 1024 * 1024  # 1 MiB peak slice (>= 16 MiB)
 DYNAMIC_SPLIT_MIN_BYTES = 2 * 1024 * 1024  # 2 MiB min remaining chunk size for straggler bisection
 DISK_HEADROOM_BYTES = 64 * 1024 * 1024  # 64 MiB safety margin
 MAX_CHUNK_RETRIES = 3
+MAX_ROUTE_FAILOVER_HOPS = 8
+RECONNECT_MIN_INTERVAL_SECONDS = 60.0
 
 _PART_RAR_RE = re.compile(r"^(?P<base>.+?)\.part(?P<num>\d+)\.rar$", re.IGNORECASE)
 _SPLIT_NUM_RE = re.compile(r"^(?P<base>.+?\.(?:7z|zip|rar|tar\.(?:gz|xz|bz2|zst)))\.(?P<num>\d{3})$", re.IGNORECASE)
@@ -692,12 +710,16 @@ class TokenBucketLimiter:
             self._tokens = float(self._rate_bps)
             self._last = time.monotonic()
 
-    def effective_flush_bytes(self) -> int:
-        """Adaptive write coalescing threshold: 256 KiB unlimited, scaled smoothly when throttled."""
+    def effective_flush_bytes(self, transferred_bytes: int = 0) -> int:
+        """Adaptive write coalescing threshold: 256 KiB -> 512 KiB -> 1 MiB unlimited; responsive when throttled."""
         rate = self._rate_bps
         if rate <= 0:
-            return COALESCE_WRITE_BYTES
-        return max(16384, min(COALESCE_WRITE_BYTES, rate // 4))
+            if transferred_bytes >= 16 * 1024 * 1024:
+                return HTTP_SLICE_MAX
+            if transferred_bytes >= 2 * 1024 * 1024:
+                return HTTP_SLICE_MID
+            return HTTP_SLICE_BASE
+        return max(16384, min(HTTP_SLICE_THROTTLED, rate // 4))
 
     def consume(self, num_bytes: int, stop_check: Callable[[], bool]) -> None:
         if num_bytes <= 0 or self._rate_bps <= 0:
@@ -1268,6 +1290,13 @@ class DownloadManager:
 
         self._limiter = TokenBucketLimiter(settings.speed_limit_kbps)
         self.quotas = QuotaTracker(db)
+        self.proxies = ProxyManager(db, self.quotas)
+        self._reconnect_lock = threading.Lock()
+        self._reconnect_pending = False
+        self._last_auto_reconnect_mono: float = 0.0
+        self._ip_probe_url: str = "https://api.ipify.org?format=json"
+        self._reconnect_poll_attempts: int = 6
+        self._reconnect_poll_interval: float = 1.0
         self.torrent_rpc = create_torrent_backend(settings.torrent_engine)
         self._single_conn_hosts: set[str] = set()
         self._host_chunk_caps: dict[str, tuple[int, float]] = {}
@@ -1942,6 +1971,8 @@ class DownloadManager:
                 item.priority = max_prio + 1
                 item.error = ""
                 item.quota_reset_at = 0.0
+                if item.host_key and self._earliest_item_cooldown(item) > 0.0:
+                    self.quotas.clear_cooldown(item.host_key)
                 if download_id in self._active_threads and self._active_threads[download_id].is_alive():
                     # Previous worker is still unwinding from pause; queue with top priority so scheduler starts it immediately
                     item.status = "queued"
@@ -2058,29 +2089,35 @@ class DownloadManager:
             self._record_zero_if_idle()
             self._emit_update(force=True)
 
-    def clear_host_cooldown(self, host_key: str) -> int:
-        """Clear a host's quota cooldown and immediately re-queue any downloads paused by it."""
+    def clear_host_cooldown(self, host_key: str, route_id: str | None = None) -> int:
+        """Clear a host's quota cooldown (for one route or all routes) and re-queue eligible downloads."""
         if not host_key:
             return 0
-        self.quotas.clear_cooldown(host_key)
+        self.quotas.clear_cooldown(host_key, route_id=route_id)
         resumed: list[DownloadItem] = []
+        updated_paused: list[DownloadItem] = []
         with self._lock:
             for it in self._items.values():
                 if it.host_key == host_key and it.status == "paused" and it.quota_reset_at > 0.0:
-                    it.status = "queued"
-                    it.quota_reset_at = 0.0
-                    it.error = ""
-                    it.speed_bps = 0.0
-                    it.upload_bps = 0.0
-                    it.eta_seconds = 0
-                    resumed.append(it)
-            if resumed:
-                self.db.upsert_downloads_batch(resumed)
+                    rem_cd = 0.0 if route_id is None else self._earliest_item_cooldown(it)
+                    if rem_cd <= 0.0:
+                        it.status = "queued"
+                        it.quota_reset_at = 0.0
+                        it.error = ""
+                        it.speed_bps = 0.0
+                        it.upload_bps = 0.0
+                        it.eta_seconds = 0
+                        resumed.append(it)
+                    elif rem_cd != it.quota_reset_at:
+                        it.quota_reset_at = rem_cd
+                        updated_paused.append(it)
+            to_persist = resumed + updated_paused
+            if to_persist:
+                self.db.upsert_downloads_batch(to_persist)
         self._emit_update(force=True)
         return len(resumed)
 
     def resume(self, download_id: str) -> None:
-        clear_cd_host = ""
         emit = False
         with self._lock:
             item = self._items.get(download_id)
@@ -2093,8 +2130,8 @@ class DownloadManager:
                     item.error = "This torrent is already active in your download queue"
                     self.db.upsert_download(item)
                 else:
-                    if item.host_key and (item.quota_reset_at > 0.0 or self.quotas.get_active_cooldown(item.host_key) > 0.0):
-                        clear_cd_host = item.host_key
+                    if item.host_key and self._earliest_item_cooldown(item) > 0.0:
+                        self.quotas.clear_cooldown(item.host_key)
                     item.status = "queued"
                     item.error = ""
                     item.quota_reset_at = 0.0
@@ -2102,13 +2139,10 @@ class DownloadManager:
                     item.upload_bps = 0.0
                     item.eta_seconds = 0
                     self.db.upsert_download(item)
-        if clear_cd_host:
-            self.quotas.clear_cooldown(clear_cd_host)
         if emit:
             self._emit_update(force=True)
 
     def retry(self, download_id: str) -> None:
-        clear_cd_host = ""
         with self._lock:
             item = self._items.get(download_id)
             if not item or item.status in ("downloading", "extracting", "seeding"):
@@ -2118,8 +2152,8 @@ class DownloadManager:
                 item.error = "This torrent is already active in your download queue"
                 self.db.upsert_download(item)
             else:
-                if item.host_key and (item.quota_reset_at > 0.0 or self.quotas.get_active_cooldown(item.host_key) > 0.0):
-                    clear_cd_host = item.host_key
+                if item.host_key and self._earliest_item_cooldown(item) > 0.0:
+                    self.quotas.clear_cooldown(item.host_key)
                 was_failed = item.status == "failed"
                 item.status = "queued"
                 item.error = ""
@@ -2132,8 +2166,6 @@ class DownloadManager:
                     if not (part_cand.exists() and part_cand.stat().st_size > 0):
                         item.downloaded_bytes = 0
                 self.db.upsert_download(item)
-        if clear_cd_host:
-            self.quotas.clear_cooldown(clear_cd_host)
         self._emit_update(force=True)
 
     def remove(self, download_id: str, delete_file: bool = False) -> None:
@@ -2574,7 +2606,7 @@ class DownloadManager:
             item.status = "failed"
             item.speed_bps = 0.0
             item.eta_seconds = 0
-            item.error = str(error)[:300]
+            item.error = self._redact_err(error)[:300]
             self.db.upsert_download(item)
             if self._on_notify and self.settings.notifications:
                 self._on_notify("Download Failed", f"{item.filename}: {item.error}")
@@ -2638,6 +2670,359 @@ class DownloadManager:
                 pass
         with self._backend_lock:
             self.torrent_rpc.shutdown()
+        self.proxies.shutdown()
+
+    def _redact_err(self, text: Any, extra_pw: str = "") -> str:
+        raw = str(text or "")
+        if not raw:
+            return ""
+        step1 = redact_proxy_secrets(raw, [extra_pw] if extra_pw else None)
+        return self.proxies.redact_error(step1)
+
+    @staticmethod
+    def _is_debrid_item(item: DownloadItem) -> bool:
+        if item.quality_label == "Debrid Direct":
+            return True
+        if item.quality_label == "Captured" and str(item.route_id or "direct").strip() != "direct":
+            return False
+        low_res = (item.resolved_url or "").lower()
+        return any(hint in low_res for hint in DEBRID_CDN_HINTS)
+
+    def _earliest_item_cooldown(self, item: DownloadItem) -> float:
+        if not item.host_key:
+            return 0.0
+        cands = self.proxies.candidate_route_ids(
+            self.settings,
+            item.host_key,
+            url=item.url,
+            is_debrid=self._is_debrid_item(item),
+        )
+        return self.quotas.get_earliest_cooldown(item.host_key, cands)
+
+    def _adaptive_http_slice_bytes(self, transferred_bytes: int = 0) -> int:
+        if self._limiter._rate_bps > 0 or int(getattr(self.settings, "speed_limit_kbps", 0) or 0) > 0:
+            return HTTP_SLICE_THROTTLED
+        if transferred_bytes >= 16 * 1024 * 1024:
+            return HTTP_SLICE_MAX
+        if transferred_bytes >= 2 * 1024 * 1024:
+            return HTTP_SLICE_MID
+        return HTTP_SLICE_BASE
+
+    def _iter_http_stream(
+        self,
+        resp: Any,
+        stop_check: Callable[[], bool] | None = None,
+        *,
+        initial_offset: int = 0,
+        first_slice_cap: int = 0,
+    ) -> Iterator[bytes]:
+        """Yield adaptively scaled slices (64 KiB throttled; 256 KiB -> 512 KiB -> 1 MiB unlimited)."""
+        transferred = max(0, int(initial_offset))
+        buf = bytearray()
+        first_yielded = False
+        try:
+            for chunk in resp.iter_bytes():
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                while buf:
+                    target = self._adaptive_http_slice_bytes(transferred + len(buf))
+                    if not first_yielded and first_slice_cap > 0:
+                        target = min(target, first_slice_cap)
+                    if len(buf) < target and not (stop_check is not None and stop_check()):
+                        break
+                    take = min(len(buf), target)
+                    out = bytes(buf[:take])
+                    del buf[:take]
+                    transferred += len(out)
+                    first_yielded = True
+                    yield out
+                    if stop_check is not None and stop_check():
+                        return
+        except Exception:
+            if buf:
+                out = bytes(buf)
+                buf.clear()
+                yield out
+            raise
+        if buf:
+            yield bytes(buf)
+
+    def _probe_direct_ip(self, probe_url: str | None = None) -> str:
+        """Query current direct exit IP bypassing all proxies and environment proxy variables."""
+        target = str(probe_url or self._ip_probe_url or "https://api.ipify.org?format=json")
+        try:
+            with make_http_client(
+                proxy_url=None,
+                target_url="",
+                trust_env=False,
+                follow_redirects=True,
+                timeout=httpx.Timeout(6.0, connect=4.0),
+            ) as client:
+                resp = client.get(target, headers={"Accept": "application/json, text/plain;q=0.9"})
+            if resp.status_code >= 400:
+                return ""
+            try:
+                payload = resp.json()
+                if isinstance(payload, dict):
+                    raw_ip = payload.get("ip") or payload.get("origin") or payload.get("query") or ""
+                    clean_ip = str(raw_ip).split(",")[0].strip()[:64]
+                    if clean_ip:
+                        return clean_ip
+            except Exception:
+                pass
+            txt = resp.text.strip().splitlines()[0].strip() if resp.text else ""
+            return redact_proxy_secrets(txt)[:64]
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _is_item_resumable_across_reconnect(item: DownloadItem) -> bool:
+        if item.status == "extracting" or item.is_live:
+            return False
+        if item.engine in ("ytdlp", "webkit", "ftp", "data"):
+            return False
+        if item.engine == "torrent":
+            return True
+        return bool(item.supports_range)
+
+    def _try_safe_reconnect(
+        self,
+        *,
+        trigger_download_id: str = "",
+        host_key: str = "",
+        should_stop: Callable[[], bool] | None = None,
+        manual_test: bool = False,
+        probe_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Coordinate VPN / router reconnect safely without breaking active transfers."""
+        with self._reconnect_lock:
+            cmd = str(getattr(self.settings, "reconnect_command", "") or "").strip()
+            if not cmd:
+                return {
+                    "ok": False,
+                    "old_ip": "",
+                    "new_ip": "",
+                    "message": "No reconnect command configured",
+                }
+            if not manual_test and not bool(getattr(self.settings, "reconnect_enabled", False)):
+                return {
+                    "ok": False,
+                    "old_ip": "",
+                    "new_ip": "",
+                    "message": "Reconnect fallback is disabled",
+                }
+
+            if manual_test:
+                with self._lock:
+                    busy = any(
+                        it.status in ("downloading", "extracting")
+                        or (
+                            did in self._active_threads
+                            and self._active_threads[did].is_alive()
+                            and it.status != "seeding"
+                        )
+                        for did, it in self._items.items()
+                    )
+                if busy:
+                    return {
+                        "ok": False,
+                        "old_ip": "",
+                        "new_ip": "",
+                        "message": "Cannot test reconnect while downloads or extractions are active",
+                    }
+
+            now_mono = time.monotonic()
+            if (
+                not manual_test
+                and self._last_auto_reconnect_mono > 0.0
+                and (now_mono - self._last_auto_reconnect_mono) < RECONNECT_MIN_INTERVAL_SECONDS
+            ):
+                return {
+                    "ok": False,
+                    "old_ip": "",
+                    "new_ip": "",
+                    "message": "Reconnect skipped (minimum 60s interval between automatic reconnects)",
+                }
+
+            stop_fn = should_stop or self._stop_manager.is_set
+            temporarily_paused: list[str] = []
+            self._reconnect_pending = True
+            try:
+                if not manual_test:
+                    wait_all = bool(getattr(self.settings, "reconnect_wait_for_active", True))
+                    while not stop_fn() and not self._stop_manager.is_set():
+                        non_resumable_ids: list[str] = []
+                        resumable_ids: list[str] = []
+                        with self._lock:
+                            for did, it in self._items.items():
+                                if did == trigger_download_id:
+                                    continue
+                                is_live_worker = (
+                                    did in self._active_threads
+                                    and self._active_threads[did].is_alive()
+                                    and it.status != "seeding"
+                                )
+                                if it.status not in ("downloading", "extracting") and not is_live_worker:
+                                    continue
+                                if self._is_item_resumable_across_reconnect(it):
+                                    resumable_ids.append(did)
+                                else:
+                                    non_resumable_ids.append(did)
+
+                        if wait_all:
+                            if not non_resumable_ids and not resumable_ids:
+                                break
+                            time.sleep(0.1)
+                            continue
+
+                        if non_resumable_ids:
+                            time.sleep(0.1)
+                            continue
+
+                        if resumable_ids:
+                            for rid in resumable_ids:
+                                if rid not in temporarily_paused:
+                                    temporarily_paused.append(rid)
+                                self.pause(rid)
+                            unwind_deadline = time.monotonic() + 3.0
+                            while time.monotonic() < unwind_deadline and not stop_fn():
+                                with self._lock:
+                                    still_running = any(
+                                        (t := self._active_threads.get(rid)) is not None and t.is_alive()
+                                        for rid in resumable_ids
+                                    )
+                                if not still_running:
+                                    break
+                                time.sleep(0.05)
+                        break
+
+                    if stop_fn() or self._stop_manager.is_set():
+                        return {
+                            "ok": False,
+                            "old_ip": "",
+                            "new_ip": "",
+                            "message": "Reconnect cancelled",
+                        }
+
+                old_ip = self._probe_direct_ip(probe_url=probe_url)
+                if not manual_test:
+                    self._last_auto_reconnect_mono = time.monotonic()
+
+                proc = subprocess.Popen(
+                    ["/bin/sh", "-c", cmd],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                try:
+                    out_b, err_b = proc.communicate(timeout=60.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except Exception:
+                        proc.kill()
+                    proc.wait()
+                    return {
+                        "ok": False,
+                        "old_ip": old_ip,
+                        "new_ip": "",
+                        "message": "Reconnect command timed out after 60s",
+                    }
+
+                if proc.returncode != 0:
+                    raw_tail = (err_b or out_b or b"").decode("utf-8", errors="replace").strip()
+                    clean_tail = self._redact_err(raw_tail)[:200]
+                    detail = f": {clean_tail}" if clean_tail else ""
+                    return {
+                        "ok": False,
+                        "old_ip": old_ip,
+                        "new_ip": "",
+                        "message": f"Reconnect command exited with code {proc.returncode}{detail}",
+                    }
+
+                new_ip = ""
+                polls = max(1, int(self._reconnect_poll_attempts))
+                for p_idx in range(polls):
+                    if stop_fn() or self._stop_manager.is_set():
+                        break
+                    cand_ip = self._probe_direct_ip(probe_url=probe_url)
+                    if cand_ip:
+                        new_ip = cand_ip
+                        if new_ip != old_ip:
+                            break
+                    if p_idx + 1 < polls:
+                        self._sleep_interruptible(float(self._reconnect_poll_interval), stop_fn)
+
+                if new_ip and new_ip != old_ip:
+                    # Clear 'direct' cooldowns on IP-scoped hosts and wake any quota-paused sibling transfers
+                    cleared_hosts: set[str] = set()
+                    for rc in self.db.get_all_host_route_cooldowns():
+                        if rc["route_id"] == "direct" and is_ip_scoped_quota_host(str(rc["host_key"])):
+                            cleared_hosts.add(str(rc["host_key"]))
+                    if host_key and is_ip_scoped_quota_host(host_key):
+                        cleared_hosts.add(host_key)
+                    for ch_hk in cleared_hosts:
+                        self.quotas.clear_cooldown(ch_hk, route_id="direct")
+
+                    woken: list[DownloadItem] = []
+                    with self._lock:
+                        for did, it in self._items.items():
+                            if (
+                                did != trigger_download_id
+                                and it.status == "paused"
+                                and it.quota_reset_at > 0.0
+                                and it.host_key in cleared_hosts
+                            ):
+                                it.status = "queued"
+                                it.quota_reset_at = 0.0
+                                it.error = ""
+                                woken.append(it)
+                        if woken:
+                            self.db.upsert_downloads_batch(woken)
+
+                    msg = f"Reconnected successfully ({old_ip or 'offline'} -> {new_ip})"
+                    if self._on_toast:
+                        try:
+                            self._on_toast("IP Reconnected", msg, "success")
+                        except Exception:
+                            pass
+                    return {
+                        "ok": True,
+                        "old_ip": old_ip,
+                        "new_ip": new_ip,
+                        "message": msg,
+                    }
+
+                fail_msg = (
+                    f"Public IP did not change after reconnect ({new_ip})"
+                    if new_ip
+                    else "Could not verify new public IP after reconnect"
+                )
+                return {
+                    "ok": False,
+                    "old_ip": old_ip,
+                    "new_ip": new_ip,
+                    "message": fail_msg,
+                }
+            finally:
+                self._reconnect_pending = False
+                if temporarily_paused:
+                    resumed_items: list[DownloadItem] = []
+                    with self._lock:
+                        for pid in temporarily_paused:
+                            it_p = self._items.get(pid)
+                            if it_p is not None and it_p.status == "paused":
+                                it_p.status = "queued"
+                                resumed_items.append(it_p)
+                        if resumed_items:
+                            self.db.upsert_downloads_batch(resumed_items)
+                self._emit_update(force=True)
+
+    def test_reconnect(self, *, probe_url: str | None = None) -> dict[str, Any]:
+        """Run a safe interactive test of the configured reconnect command when idle."""
+        return self._try_safe_reconnect(manual_test=True, probe_url=probe_url)
 
     def _scheduler_loop(self) -> None:
         last_sample = time.monotonic()
@@ -2653,20 +3038,21 @@ class DownloadManager:
                         self._pause_flags.pop(did, None)
                         self._cancel_flags.pop(did, None)
 
-                    # Auto-resume quota-paused downloads once their cooldown timer expires
+                    # Auto-resume quota-paused downloads once their earliest candidate route timer expires
                     now_wall = time.time()
-                    if self.settings.quota_auto_resume:
+                    if self.settings.quota_auto_resume and not self._reconnect_pending:
                         resumed_q: list[DownloadItem] = []
                         for qitem in self._items.values():
                             if qitem.status == "paused" and 0.0 < qitem.quota_reset_at <= now_wall:
                                 if qitem.host_key:
-                                    # Never clobber a newer active cooldown recorded by another download
-                                    cur_cd = self.quotas.get_active_cooldown(qitem.host_key)
+                                    # Never clobber a newer active cooldown if ALL candidate routes are still cooling down
+                                    cur_cd = self._earliest_item_cooldown(qitem)
                                     if cur_cd > now_wall:
                                         qitem.quota_reset_at = cur_cd
                                         resumed_q.append(qitem)
                                         continue
-                                    self.quotas.clear_cooldown(qitem.host_key)
+                                    if self.quotas.get_active_cooldown(qitem.host_key, "direct") <= now_wall:
+                                        self.quotas.clear_cooldown(qitem.host_key, route_id="direct")
                                 qitem.status = "queued"
                                 qitem.quota_reset_at = 0.0
                                 qitem.error = ""
@@ -2682,14 +3068,14 @@ class DownloadManager:
                         if (it_a := self._items.get(did)) is not None and it_a.status not in ("seeding", "extracting")
                     )
                     slots = max(0, self.settings.max_concurrent - active_count)
-                    if slots > 0:
+                    if slots > 0 and not self._reconnect_pending:
                         queued = sorted(
                             (
                                 i
                                 for i in self._items.values()
                                 if i.status == "queued"
                                 and i.id not in self._active_threads
-                                and not (i.host_key and self.quotas.get_active_cooldown(i.host_key) > 0.0)
+                                and not (i.host_key and self._earliest_item_cooldown(i) > 0.0)
                             ),
                             key=lambda x: (-x.priority, x.created_at),
                         )
@@ -2752,6 +3138,112 @@ class DownloadManager:
                 pass
             time.sleep(0.25)
 
+    @staticmethod
+    def _is_proxy_transport_error(exc: Exception, *, made_progress: bool) -> bool:
+        if isinstance(exc, httpx.ProxyError):
+            return True
+        if made_progress:
+            return False
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            return True
+        msg_low = str(exc or "").lower()
+        return any(
+            marker in msg_low
+            for marker in (
+                "proxyerror",
+                "407 proxy",
+                "proxy authentication",
+                "unable to connect to proxy",
+                "socks5",
+                "socks",
+                "connection refused",
+                "[errno 111]",
+                "connect timeout",
+                "network error:",
+            )
+        )
+
+    def _call_resolve_file_host(
+        self,
+        target_url: str,
+        *,
+        cookie_jar: Any,
+        proxy_url: str | None,
+        fallback_host_key: str = "",
+    ) -> list[Any] | None:
+        bypass_debrid = bool(getattr(self.settings, "proxy_bypass_debrid", True))
+        extra_deb_kw: dict[str, Any] = {} if bypass_debrid else {"proxy_bypass_debrid": False}
+        try:
+            try:
+                return resolve_file_host(
+                    target_url,
+                    debrid_provider=self.settings.debrid_provider,
+                    debrid_api_key=self.settings.debrid_api_key,
+                    cookies=cookie_jar,
+                    proxy_url=proxy_url,
+                    raise_on_cooldown=True,
+                    **extra_deb_kw,
+                )
+            except TypeError as texc:
+                if "unexpected keyword argument" not in str(texc):
+                    raise
+                if extra_deb_kw and "proxy_bypass_debrid" in str(texc):
+                    try:
+                        return resolve_file_host(
+                            target_url,
+                            debrid_provider=self.settings.debrid_provider,
+                            debrid_api_key=self.settings.debrid_api_key,
+                            cookies=cookie_jar,
+                            proxy_url=proxy_url,
+                            raise_on_cooldown=True,
+                        )
+                    except TypeError as texc2:
+                        if "unexpected keyword argument" not in str(texc2):
+                            raise
+                return resolve_file_host(
+                    target_url,
+                    debrid_provider=self.settings.debrid_provider,
+                    debrid_api_key=self.settings.debrid_api_key,
+                    cookies=cookie_jar,
+                )
+        except HostCooldownDetected as hcd:
+            hk = hcd.host_key or fallback_host_key or host_key_from_url(target_url) or "http"
+            raise _QuotaCooldownError(hcd.wait_seconds, hk, hcd.message, exact=hcd.exact) from hcd
+
+    def _pause_item_on_quota(
+        self,
+        download_id: str,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+        q_hk: str,
+        reset_ts: float,
+        clean_msg: str,
+        raw_url: str,
+        is_debrid_item: bool,
+    ) -> None:
+        cand_ids = self.proxies.candidate_route_ids(
+            self.settings,
+            q_hk,
+            url=raw_url,
+            is_debrid=is_debrid_item,
+        )
+        earliest_ts = self.quotas.get_earliest_cooldown(q_hk, cand_ids) or reset_ts
+        with self._lock:
+            item = self._items.get(download_id)
+            if item and not cancel_ev.is_set() and self._pause_flags.get(download_id) is pause_ev:
+                item.status = "paused"
+                item.speed_bps = 0.0
+                item.upload_bps = 0.0
+                item.eta_seconds = 0
+                item.quota_reset_at = earliest_ts
+                if q_hk and not item.host_key:
+                    item.host_key = q_hk
+                item.error = clean_msg[:300]
+                self.db.upsert_download(item)
+                if self._on_notify and self.settings.notifications:
+                    self._on_notify("Host Quota Reached", f"{item.filename}: {item.error}")
+        self._emit_update(force=True)
+
     def _run_worker(
         self,
         download_id: str,
@@ -2764,6 +3256,7 @@ class DownloadManager:
                 return
             engine = item.engine
             raw_url = item.url
+            initial_route_id = str(item.route_id or "direct").strip() or "direct"
 
         # Auto-detect protocol if legacy row had engine='http'
         low_url = raw_url.lower()
@@ -2774,26 +3267,362 @@ class DownloadManager:
         elif low_url.startswith("magnet:"):
             engine = "torrent"
 
+        def worker_should_stop() -> bool:
+            return pause_ev.is_set() or cancel_ev.is_set() or self._stop_manager.is_set()
+
+        supports_proxy_routing = engine in ("mega", "ytdlp") or engine not in ("data", "ftp", "torrent")
+        tried_routes: set[str] = set()
+        route_hops = 0
+        reconnect_attempts = 0
+        last_quota_state: tuple[_QuotaCooldownError, str, float, str] | None = None
+        current_route = RouteSpec.direct()
+
         try:
-            if engine == "data":
-                final_path = self._download_data_uri(download_id, pause_ev, cancel_ev)
-            elif engine == "ftp":
-                final_path = self._download_ftp(download_id, pause_ev, cancel_ev)
-            elif engine == "mega":
-                final_path = self._download_mega(download_id, pause_ev, cancel_ev)
-            elif engine == "torrent":
-                final_path = self._download_torrent(download_id, pause_ev, cancel_ev)
-            elif engine == "ytdlp" and yt_dlp is not None:
-                final_path = self._download_ytdlp(download_id, pause_ev, cancel_ev)
+            if not supports_proxy_routing:
+                with self._lock:
+                    it_d = self._items.get(download_id)
+                    if it_d and (it_d.route_id != "direct" or it_d.route_label != ""):
+                        it_d.route_id = "direct"
+                        it_d.route_label = ""
+                        self.db.upsert_download(it_d)
+                if engine == "data":
+                    final_path = self._download_data_uri(download_id, pause_ev, cancel_ev)
+                elif engine == "ftp":
+                    final_path = self._download_ftp(download_id, pause_ev, cancel_ev)
+                else:
+                    final_path = self._download_torrent(download_id, pause_ev, cancel_ev)
             else:
-                try:
-                    final_path = self._download_http(download_id, pause_ev, cancel_ev)
-                except _PermanentHttpError as pexc:
-                    if engine == "webkit":
-                        raise RuntimeError(
-                            "Temporary browser download link expired — click 'Verify in App' to re-capture."
-                        ) from pexc
-                    raise
+                while True:
+                    if cancel_ev.is_set():
+                        raise _DownloadCancelled()
+                    if pause_ev.is_set() or self._stop_manager.is_set():
+                        raise _DownloadPaused()
+
+                    with self._lock:
+                        it_cur = self._items.get(download_id)
+                        if not it_cur:
+                            return
+                        is_debrid_item = self._is_debrid_item(it_cur)
+                        is_captured = it_cur.quality_label == "Captured"
+                        eff_hk = (
+                            ""
+                            if is_debrid_item
+                            else (
+                                it_cur.host_key
+                                or host_key_from_url(it_cur.url)
+                                or host_key_from_url(it_cur.resolved_url or "")
+                            )
+                        )
+                        bytes_before = int(it_cur.downloaded_bytes or 0)
+                        cur_fname = it_cur.filename
+
+                    sticky_pref = route_hops == 0 and is_captured
+                    pref_rid = (
+                        initial_route_id
+                        if (route_hops == 0 and (is_captured or initial_route_id != "direct"))
+                        else ""
+                    )
+                    prev_route_id = current_route.route_id
+                    try:
+                        current_route = self.proxies.select_route(
+                            self.settings,
+                            host_key=eff_hk,
+                            url=raw_url,
+                            is_debrid=is_debrid_item,
+                            exclude_routes=tried_routes,
+                            preferred_route_id=pref_rid,
+                            sticky_preferred=sticky_pref,
+                        )
+                    except NoHealthyProxyError as nhp_exc:
+                        if last_quota_state is not None:
+                            _lq_exc, lq_hk, lq_reset, lq_msg = last_quota_state
+                            self._pause_item_on_quota(
+                                download_id,
+                                pause_ev,
+                                cancel_ev,
+                                lq_hk,
+                                lq_reset,
+                                lq_msg,
+                                raw_url,
+                                is_debrid_item,
+                            )
+                            return
+                        if eff_hk:
+                            cands = self.proxies.candidate_route_ids(
+                                self.settings,
+                                eff_hk,
+                                url=raw_url,
+                                is_debrid=is_debrid_item,
+                            )
+                            if cands:
+                                earliest_cd = self.quotas.get_earliest_cooldown(eff_hk, cands)
+                                if earliest_cd > time.time():
+                                    self._pause_item_on_quota(
+                                        download_id,
+                                        pause_ev,
+                                        cancel_ev,
+                                        eff_hk,
+                                        earliest_cd,
+                                        self._redact_err(nhp_exc),
+                                        raw_url,
+                                        is_debrid_item,
+                                    )
+                                    return
+                        raise
+                    new_label = "" if current_route.is_direct else current_route.label
+
+                    route_changed = False
+                    with self._lock:
+                        it_upd = self._items.get(download_id)
+                        if it_upd and (it_upd.route_id != current_route.route_id or it_upd.route_label != new_label):
+                            it_upd.route_id = current_route.route_id
+                            it_upd.route_label = new_label
+                            self.db.upsert_download(it_upd)
+                            route_changed = True
+                    if route_changed:
+                        self._emit_update(force=True)
+                    if route_hops > 0 and current_route.route_id != prev_route_id and self._on_toast:
+                        disp_target = "Direct connection" if current_route.is_direct else (new_label or current_route.redacted_url)
+                        try:
+                            self._on_toast(
+                                "Switched Network Route",
+                                f"{cur_fname}: continuing via {self._redact_err(disp_target, current_route.password)}",
+                                "info",
+                            )
+                        except Exception:
+                            pass
+
+                    try:
+                        p_kw: dict[str, Any] = (
+                            {"proxy_url": current_route.proxy_url}
+                            if current_route.proxy_url is not None
+                            else {}
+                        )
+                        if engine == "mega":
+                            try:
+                                final_path = self._download_mega(
+                                    download_id,
+                                    pause_ev,
+                                    cancel_ev,
+                                    **p_kw,
+                                )
+                            except TypeError as texc:
+                                if not p_kw or "unexpected keyword argument" not in str(texc):
+                                    raise
+                                final_path = self._download_mega(download_id, pause_ev, cancel_ev)
+                        elif engine == "ytdlp" and yt_dlp is not None:
+                            try:
+                                final_path = self._download_ytdlp(
+                                    download_id,
+                                    pause_ev,
+                                    cancel_ev,
+                                    **p_kw,
+                                )
+                            except TypeError as texc:
+                                if not p_kw or "unexpected keyword argument" not in str(texc):
+                                    raise
+                                final_path = self._download_ytdlp(download_id, pause_ev, cancel_ev)
+                        else:
+                            try:
+                                try:
+                                    final_path = self._download_http(
+                                        download_id,
+                                        pause_ev,
+                                        cancel_ev,
+                                        **p_kw,
+                                    )
+                                except TypeError as texc:
+                                    if not p_kw or "unexpected keyword argument" not in str(texc):
+                                        raise
+                                    final_path = self._download_http(download_id, pause_ev, cancel_ev)
+                            except _PermanentHttpError as pexc:
+                                if engine == "webkit":
+                                    raise RuntimeError(
+                                        "Temporary browser download link expired — click 'Verify in App' to re-capture."
+                                    ) from pexc
+                                raise
+
+                        if not current_route.is_direct:
+                            self.proxies.report_route_success(current_route.route_id)
+                        break
+
+                    except (_DownloadCancelled, _DownloadPaused, _InsufficientDiskSpaceError):
+                        raise
+
+                    except _QuotaCooldownError as qexc:
+                        q_hk = (qexc.host_key or eff_hk or host_key_from_url(raw_url) or "http").strip().lower()
+                        clean_qmsg = self._redact_err(qexc, current_route.password)
+                        reset_ts = self.quotas.set_cooldown(
+                            q_hk,
+                            qexc.wait_seconds,
+                            reason=clean_qmsg,
+                            exact=qexc.exact,
+                            route_id=current_route.route_id,
+                        )
+                        last_quota_state = (qexc, q_hk, reset_ts, clean_qmsg)
+                        tried_routes.add(current_route.route_id)
+                        if not current_route.is_direct and "#" not in current_route.route_id:
+                            tried_routes.add(base_proxy_id(current_route.route_id))
+                        route_hops += 1
+
+                        if worker_should_stop():
+                            raise _DownloadPaused()
+
+                        can_hop = route_hops <= MAX_ROUTE_FAILOVER_HOPS and self.proxies.has_alternate_route(
+                            self.settings,
+                            q_hk,
+                            tried_routes,
+                            url=raw_url,
+                            is_debrid=is_debrid_item,
+                        )
+                        if can_hop:
+                            # Prepare item state for seamless failover to next route
+                            non_ip_locked = (q_hk in ("mega", "pixeldrain")) or (engine == "mega")
+                            if not non_ip_locked:
+                                stale_part: Path | None = None
+                                with self._lock:
+                                    it_rot = self._items.get(download_id)
+                                    if it_rot is not None:
+                                        if it_rot.resolved_url and not it_rot.resolved_url.startswith(("mega-node://", "torrent-")):
+                                            it_rot.etag = ""
+                                            it_rot.last_modified = ""
+                                            if it_rot.quality_label != "Captured" and (
+                                                is_file_host(raw_url) or is_debrid_item
+                                            ):
+                                                it_rot.resolved_url = ""
+                                        if not it_rot.supports_range:
+                                            stale_part = self._active_part_paths.get(download_id) or (
+                                                Path(it_rot.save_dir) / f"{it_rot.filename}.aetherpart"
+                                            )
+                                            it_rot.downloaded_bytes = 0
+                                            it_rot.chunks = []
+                                        self.db.upsert_download(it_rot)
+                                if stale_part is not None and stale_part.exists():
+                                    try:
+                                        stale_part.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                            continue
+
+                        # All proxy routes exhausted -> try Safe-Gated Reconnect if enabled & IP-scoped
+                        if (
+                            reconnect_attempts < 1
+                            and bool(getattr(self.settings, "reconnect_enabled", False))
+                            and bool(str(getattr(self.settings, "reconnect_command", "") or "").strip())
+                            and is_ip_scoped_quota_host(q_hk, raw_url)
+                        ):
+                            reconnect_attempts += 1
+                            rec_res = self._try_safe_reconnect(
+                                trigger_download_id=download_id,
+                                host_key=q_hk,
+                                should_stop=worker_should_stop,
+                            )
+                            if worker_should_stop():
+                                raise _DownloadPaused()
+                            if rec_res.get("ok"):
+                                self.quotas.clear_cooldown(q_hk, route_id="direct")
+                                tried_routes.discard("direct")
+                                non_ip_locked = (q_hk in ("mega", "pixeldrain")) or (engine == "mega")
+                                if not non_ip_locked:
+                                    stale_part_r: Path | None = None
+                                    with self._lock:
+                                        it_rc = self._items.get(download_id)
+                                        if it_rc is not None:
+                                            if it_rc.resolved_url and not it_rc.resolved_url.startswith(("mega-node://", "torrent-")):
+                                                it_rc.etag = ""
+                                                it_rc.last_modified = ""
+                                                if it_rc.quality_label != "Captured" and (
+                                                    is_file_host(raw_url) or is_debrid_item
+                                                ):
+                                                    it_rc.resolved_url = ""
+                                            if not it_rc.supports_range:
+                                                stale_part_r = self._active_part_paths.get(download_id) or (
+                                                    Path(it_rc.save_dir) / f"{it_rc.filename}.aetherpart"
+                                                )
+                                                it_rc.downloaded_bytes = 0
+                                                it_rc.chunks = []
+                                            self.db.upsert_download(it_rc)
+                                    if stale_part_r is not None and stale_part_r.exists():
+                                        try:
+                                            stale_part_r.unlink(missing_ok=True)
+                                        except OSError:
+                                            pass
+                                continue
+
+                        self._pause_item_on_quota(
+                            download_id,
+                            pause_ev,
+                            cancel_ev,
+                            q_hk,
+                            reset_ts,
+                            clean_qmsg,
+                            raw_url,
+                            is_debrid_item,
+                        )
+                        return
+
+                    except Exception as t_exc:
+                        if worker_should_stop():
+                            raise
+                        with self._lock:
+                            it_after = self._items.get(download_id)
+                            bytes_now = int(it_after.downloaded_bytes or 0) if it_after else bytes_before
+                        made_progress = bytes_now > bytes_before
+                        if not current_route.is_direct and self._is_proxy_transport_error(
+                            t_exc, made_progress=made_progress
+                        ):
+                            self.proxies.report_route_failure(
+                                current_route.route_id,
+                                self._redact_err(t_exc, current_route.password),
+                            )
+                            base_pid = base_proxy_id(current_route.route_id)
+                            tried_routes.add(current_route.route_id)
+                            tried_routes.add(base_pid)
+                            route_hops += 1
+
+                            has_proxy_alt = route_hops <= MAX_ROUTE_FAILOVER_HOPS and self.proxies.has_alternate_route(
+                                self.settings,
+                                eff_hk,
+                                tried_routes,
+                                url=raw_url,
+                                is_debrid=is_debrid_item,
+                            )
+                            cur_mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
+                            direct_untried_ok = (
+                                cur_mode == "auto_rotate"
+                                and "direct" not in tried_routes
+                                and (not eff_hk or self.quotas.get_active_cooldown(eff_hk, "direct") <= time.time())
+                            )
+                            if has_proxy_alt or (route_hops <= MAX_ROUTE_FAILOVER_HOPS and direct_untried_ok):
+                                with self._lock:
+                                    it_pf = self._items.get(download_id)
+                                    if (
+                                        it_pf is not None
+                                        and not made_progress
+                                        and it_pf.quality_label != "Captured"
+                                        and is_file_host(raw_url)
+                                        and it_pf.resolved_url
+                                        and not it_pf.resolved_url.startswith(("mega-node://", "torrent-"))
+                                    ):
+                                        it_pf.resolved_url = ""
+                                        self.db.upsert_download(it_pf)
+                                continue
+
+                            # If Direct earlier hit quota and the failover proxy was dead, pause on quota cleanly
+                            if last_quota_state is not None:
+                                _lq_exc, lq_hk, lq_reset, lq_msg = last_quota_state
+                                self._pause_item_on_quota(
+                                    download_id,
+                                    pause_ev,
+                                    cancel_ev,
+                                    lq_hk,
+                                    lq_reset,
+                                    lq_msg,
+                                    raw_url,
+                                    is_debrid_item,
+                                )
+                                return
+                        raise
 
             if cancel_ev.is_set():
                 return
@@ -2969,27 +3798,25 @@ class DownloadManager:
             self._emit_update(force=True)
 
         except _QuotaCooldownError as qexc:
+            q_hk = (qexc.host_key or host_key_from_url(raw_url) or "http").strip().lower()
+            clean_qmsg = self._redact_err(qexc, current_route.password)
             reset_ts = self.quotas.set_cooldown(
-                qexc.host_key,
+                q_hk,
                 qexc.wait_seconds,
-                reason=str(qexc),
+                reason=clean_qmsg,
                 exact=qexc.exact,
+                route_id=current_route.route_id,
             )
-            with self._lock:
-                item = self._items.get(download_id)
-                if item and not cancel_ev.is_set() and self._pause_flags.get(download_id) is pause_ev:
-                    item.status = "paused"
-                    item.speed_bps = 0.0
-                    item.upload_bps = 0.0
-                    item.eta_seconds = 0
-                    item.quota_reset_at = reset_ts
-                    if qexc.host_key and not item.host_key:
-                        item.host_key = qexc.host_key
-                    item.error = str(qexc)[:300]
-                    self.db.upsert_download(item)
-                    if self._on_notify and self.settings.notifications:
-                        self._on_notify("Host Quota Reached", f"{item.filename}: {item.error}")
-            self._emit_update(force=True)
+            self._pause_item_on_quota(
+                download_id,
+                pause_ev,
+                cancel_ev,
+                q_hk,
+                reset_ts,
+                clean_qmsg,
+                raw_url,
+                False,
+            )
 
         except _DownloadCancelled:
             with self._lock:
@@ -3027,7 +3854,7 @@ class DownloadManager:
                         item.speed_bps = 0.0
                         item.upload_bps = 0.0
                         item.eta_seconds = 0
-                        item.error = str(exc)[:300]
+                        item.error = self._redact_err(exc, current_route.password)[:300]
                         self.db.upsert_download(item)
                         if self._on_notify and self.settings.notifications:
                             self._on_notify("Download Failed", f"{item.filename}: {item.error}")
@@ -3087,6 +3914,8 @@ class DownloadManager:
         download_id: str,
         pause_ev: threading.Event,
         cancel_ev: threading.Event,
+        *,
+        proxy_url: str | None = None,
     ) -> Path:
         with self._lock:
             item = self._items[download_id]
@@ -3152,7 +3981,19 @@ class DownloadManager:
 
         # Resolve initial node metadata if resolved_url is empty or still points to a mega.nz share webpage
         if not resolved_url or resolved_url == orig_url or parse_mega_url(resolved_url) is not None:
-            resolved_items = resolve_mega_url(orig_url)
+            try:
+                try:
+                    resolved_items = resolve_mega_url(
+                        orig_url,
+                        proxy_url=proxy_url,
+                        raise_on_cooldown=True,
+                    )
+                except TypeError as texc:
+                    if "unexpected keyword argument" not in str(texc):
+                        raise
+                    resolved_items = resolve_mega_url(orig_url)
+            except MegaQuotaExceeded as exc:
+                raise _QuotaCooldownError(exc.wait_seconds, "mega", str(exc), exact=True) from exc
             if not resolved_items:
                 raise RuntimeError("Could not resolve MEGA download link")
             chosen = next((x for x in resolved_items if x.filename == target_path.name), resolved_items[0])
@@ -3301,20 +4142,35 @@ class DownloadManager:
 
         mega_ok = False
         try:
-            stream_mega_file(
-                orig_url,
-                resolved_url,
-                part_path,
-                consume_rate=self._limiter.consume,
-                should_stop=should_stop,
-                on_chunk=on_chunk,
-                max_chunks=desired_chunks,
-                expected_size=known_total,
-                expected_filename=target_path.name,
-                on_head_bytes=on_head_bytes,
-                preallocate_fn=_fast_preallocate,
-                on_chunks_update=on_chunks_update,
-            )
+            mega_kwargs: dict[str, Any] = {
+                "consume_rate": self._limiter.consume,
+                "should_stop": should_stop,
+                "on_chunk": on_chunk,
+                "max_chunks": desired_chunks,
+                "expected_size": known_total,
+                "expected_filename": target_path.name,
+                "on_head_bytes": on_head_bytes,
+                "preallocate_fn": _fast_preallocate,
+                "on_chunks_update": on_chunks_update,
+            }
+            try:
+                stream_mega_file(
+                    orig_url,
+                    resolved_url,
+                    part_path,
+                    proxy_url=proxy_url,
+                    throttle=self._limiter,
+                    **mega_kwargs,
+                )
+            except TypeError as texc:
+                if "unexpected keyword argument" not in str(texc):
+                    raise
+                stream_mega_file(
+                    orig_url,
+                    resolved_url,
+                    part_path,
+                    **mega_kwargs,
+                )
             mega_ok = True
         except MegaQuotaExceeded as exc:
             raise _QuotaCooldownError(exc.wait_seconds, "mega", str(exc), exact=True) from exc
@@ -3966,6 +4822,8 @@ class DownloadManager:
         download_id: str,
         pause_ev: threading.Event,
         cancel_ev: threading.Event,
+        *,
+        proxy_url: str | None = None,
     ) -> Path:
         with self._lock:
             item = self._items[download_id]
@@ -4012,15 +4870,17 @@ class DownloadManager:
         is_debrid = quality_label == "Debrid Direct"
         skip_re_resolve = (is_debrid or quality_label == "Captured") and not is_unresolved
         needs_re_resolve = is_file_host(orig_url) or (is_debrid and is_unresolved)
-        if not resuming and not skip_re_resolve and needs_re_resolve and is_unresolved:
+        if not skip_re_resolve and needs_re_resolve and is_unresolved:
             try:
                 resolved_list: list[Any] = []
                 if is_file_host(orig_url):
-                    resolved_list = resolve_file_host(
-                        orig_url,
-                        debrid_provider=self.settings.debrid_provider,
-                        debrid_api_key=self.settings.debrid_api_key,
-                        cookies=cookie_jar,
+                    resolved_list = (
+                        self._call_resolve_file_host(
+                            orig_url,
+                            cookie_jar=cookie_jar,
+                            proxy_url=proxy_url,
+                        )
+                        or []
                     )
                 elif is_debrid:
                     if not (
@@ -4031,11 +4891,28 @@ class DownloadManager:
                         raise RuntimeError("Debrid provider is not configured — cannot re-resolve Debrid download link.")
                     from .debrid import unrestrict_link
 
-                    deb_item = unrestrict_link(
-                        self.settings.debrid_provider,
-                        self.settings.debrid_api_key,
-                        orig_url,
-                    )
+                    if proxy_url:
+                        try:
+                            deb_item = unrestrict_link(
+                                self.settings.debrid_provider,
+                                self.settings.debrid_api_key,
+                                orig_url,
+                                proxy_url=proxy_url,
+                            )
+                        except TypeError as texc:
+                            if "unexpected keyword argument" not in str(texc):
+                                raise
+                            deb_item = unrestrict_link(
+                                self.settings.debrid_provider,
+                                self.settings.debrid_api_key,
+                                orig_url,
+                            )
+                    else:
+                        deb_item = unrestrict_link(
+                            self.settings.debrid_provider,
+                            self.settings.debrid_api_key,
+                            orig_url,
+                        )
                     if deb_item is None:
                         raise RuntimeError("Debrid provider could not unrestrict this link.")
                     resolved_list = [deb_item]
@@ -4046,6 +4923,24 @@ class DownloadManager:
                     if first.resolved_url:
                         url = first.resolved_url
                         extra_headers = dict(first.extra_headers or {})
+                        size_mismatch = False
+                        with self._lock:
+                            it_chk_sz = self._items.get(download_id)
+                            if (
+                                it_chk_sz is not None
+                                and first.size_bytes > 0
+                                and it_chk_sz.total_bytes > 0
+                                and first.size_bytes != it_chk_sz.total_bytes
+                            ):
+                                size_mismatch = True
+                        if size_mismatch:
+                            for stale_p in {part_path, self._active_part_paths.get(download_id)}:
+                                if stale_p is not None and stale_p.exists():
+                                    try:
+                                        stale_p.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                            resuming = False
                         with self._lock:
                             it = self._items.get(download_id)
                             if it:
@@ -4057,7 +4952,13 @@ class DownloadManager:
                                     it.host_key = ""
                                 elif first.host_key:
                                     it.host_key = first.host_key
-                                if first.size_bytes > 0 and it.total_bytes == 0:
+                                if size_mismatch:
+                                    it.chunks = []
+                                    it.downloaded_bytes = 0
+                                    it.etag = ""
+                                    it.last_modified = ""
+                                    it.total_bytes = first.size_bytes
+                                elif first.size_bytes > 0 and it.total_bytes == 0:
                                     it.total_bytes = first.size_bytes
                                 if (
                                     not resuming
@@ -4076,6 +4977,20 @@ class DownloadManager:
                                 if first.supports_range:
                                     it.supports_range = True
                                 self.db.upsert_download(it)
+            except (_QuotaCooldownError, _PermanentHttpError, _InsufficientDiskSpaceError, _DownloadCancelled, _DownloadPaused):
+                raise
+            except HostCooldownDetected as hcd:
+                raise _QuotaCooldownError(
+                    hcd.wait_seconds,
+                    hcd.host_key or host_key_from_url(orig_url) or "http",
+                    hcd.message,
+                    exact=hcd.exact,
+                ) from hcd
+            except httpx.ProxyError:
+                raise
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if proxy_url:
+                    raise
             except RuntimeError:
                 raise
             except Exception:
@@ -4214,11 +5129,14 @@ class DownloadManager:
             try:
                 refreshed: list[Any] = []
                 if is_file_host(orig_url):
-                    refreshed = resolve_file_host(
-                        orig_url,
-                        debrid_provider=self.settings.debrid_provider,
-                        debrid_api_key=self.settings.debrid_api_key,
-                        cookies=cookie_jar,
+                    refreshed = (
+                        self._call_resolve_file_host(
+                            orig_url,
+                            cookie_jar=cookie_jar,
+                            proxy_url=proxy_url,
+                            fallback_host_key=host_key,
+                        )
+                        or []
                     )
                 elif (
                     is_debrid
@@ -4228,11 +5146,28 @@ class DownloadManager:
                 ):
                     from .debrid import unrestrict_link
 
-                    deb_item = unrestrict_link(
-                        self.settings.debrid_provider,
-                        self.settings.debrid_api_key,
-                        orig_url,
-                    )
+                    if proxy_url:
+                        try:
+                            deb_item = unrestrict_link(
+                                self.settings.debrid_provider,
+                                self.settings.debrid_api_key,
+                                orig_url,
+                                proxy_url=proxy_url,
+                            )
+                        except TypeError as texc:
+                            if "unexpected keyword argument" not in str(texc):
+                                raise
+                            deb_item = unrestrict_link(
+                                self.settings.debrid_provider,
+                                self.settings.debrid_api_key,
+                                orig_url,
+                            )
+                    else:
+                        deb_item = unrestrict_link(
+                            self.settings.debrid_provider,
+                            self.settings.debrid_api_key,
+                            orig_url,
+                        )
                     if deb_item is not None:
                         refreshed = [deb_item]
                 if not refreshed:
@@ -4248,6 +5183,8 @@ class DownloadManager:
                             it.extra_headers = new_hdrs
                             self.db.upsert_download(it)
                     return new_u, new_hdrs
+            except _QuotaCooldownError:
+                raise
             except Exception:
                 pass
             return None
@@ -4280,6 +5217,7 @@ class DownloadManager:
                         host_key=host_key,
                         cookies=cookie_jar,
                         expect_file=expect_file,
+                        proxy_url=proxy_url,
                     )
                     break
                 except _DownshiftToSingleStream as ds_exc:
@@ -4410,6 +5348,7 @@ class DownloadManager:
                     cookies=cookie_jar,
                     expect_file=expect_file,
                     refresh_url_cb=_refresh_expired_host_url,
+                    proxy_url=proxy_url,
                 )
 
         http_ok = False
@@ -4433,6 +5372,7 @@ class DownloadManager:
                     expect_file=expect_file,
                     refresh_url_cb=_refresh_expired_host_url,
                     prefer_cffi_first=(quality_label == "Captured"),
+                    proxy_url=proxy_url,
                 )
                 if handoff is not None:
                     mode = handoff[0]
@@ -4455,6 +5395,7 @@ class DownloadManager:
                             expect_file=expect_file,
                             refresh_url_cb=_refresh_expired_host_url,
                             prefer_cffi_first=(quality_label == "Captured"),
+                            proxy_url=proxy_url,
                         )
             else:
                 self._run_single_stream_http(
@@ -4471,6 +5412,7 @@ class DownloadManager:
                     expect_file=expect_file,
                     refresh_url_cb=_refresh_expired_host_url,
                     prefer_cffi_first=(quality_label == "Captured"),
+                    proxy_url=proxy_url,
                 )
             http_ok = True
         finally:
@@ -4626,6 +5568,7 @@ class DownloadManager:
         host_key: str = "",
         cookies: Any = None,
         expect_file: bool = False,
+        proxy_url: str | None = None,
     ) -> None:
         if cancel_ev.is_set():
             raise _DownloadCancelled()
@@ -4751,7 +5694,9 @@ class DownloadManager:
             def download_chunk(worker_id: int) -> None:
                 chunk_idx: int | None = worker_id
                 try:
-                    with httpx.Client(
+                    with make_http_client(
+                        proxy_url=proxy_url,
+                        target_url=url,
                         follow_redirects=True,
                         timeout=httpx.Timeout(30.0, connect=10.0),
                         cookies=eff_cookies,
@@ -4846,20 +5791,39 @@ class DownloadManager:
                                                             downshift_meta["new_last_modified"] = new_lm
                                                     downshift_ev.set()
                                             return
+                                        if resp.status_code == 407 and proxy_url:
+                                            raise httpx.ProxyError("HTTP 407 Proxy Authentication Required")
                                         if resp.status_code in (400, 401, 404, 410, 451):
                                             raise _PermanentHttpError(f"HTTP {resp.status_code} on chunk {chunk_idx}")
                                         if resp.status_code not in (200, 206):
                                             raise RuntimeError(f"HTTP {resp.status_code} on chunk {chunk_idx}")
                                         if resp.status_code == 206:
                                             cr = resp.headers.get("content-range") or ""
-                                            m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
-                                            if m_cr and int(m_cr.group(1)) != pos:
-                                                with chunk_lock:
-                                                    if not downshift_ev.is_set():
-                                                        downshift_meta["status_code"] = 206
-                                                        downshift_meta["preserve_range"] = False
-                                                        downshift_ev.set()
-                                                return
+                                            m_cr = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr, re.IGNORECASE)
+                                            if m_cr:
+                                                cr_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
+                                                if cr_tot > 0 and total_bytes > 0 and cr_tot != total_bytes:
+                                                    with chunk_lock:
+                                                        if not downshift_ev.is_set():
+                                                            downshift_meta["status_code"] = 206
+                                                            downshift_meta["if_range_mismatch"] = True
+                                                            downshift_meta["preserve_range"] = True
+                                                            downshift_meta["new_total_bytes"] = cr_tot
+                                                            new_et = (resp.headers.get("etag") or "").strip()
+                                                            new_lm = (resp.headers.get("last-modified") or "").strip()
+                                                            if new_et and not new_et.startswith("W/"):
+                                                                downshift_meta["new_etag"] = new_et
+                                                            if new_lm:
+                                                                downshift_meta["new_last_modified"] = new_lm
+                                                            downshift_ev.set()
+                                                    return
+                                                if int(m_cr.group(1)) != pos:
+                                                    with chunk_lock:
+                                                        if not downshift_ev.is_set():
+                                                            downshift_meta["status_code"] = 206
+                                                            downshift_meta["preserve_range"] = False
+                                                            downshift_ev.set()
+                                                    return
                                         if expect_file:
                                             ctype = (resp.headers.get("content-type") or "").lower()
                                             cdisp = (resp.headers.get("content-disposition") or "").lower()
@@ -4923,46 +5887,56 @@ class DownloadManager:
                                                 _maybe_check_mc_tail()
                                             return pos > end
 
-                                        for data in resp.iter_bytes(chunk_size=None):
-                                            if not data:
-                                                continue
-                                            if chunk_stop():
-                                                _flush_mc()
-                                                return
-                                            if skip_bytes > 0:
-                                                if len(data) <= skip_bytes:
-                                                    skip_bytes -= len(data)
-                                                    continue
-                                                data = data[skip_bytes:]
-                                                skip_bytes = 0
-
-                                            with chunk_lock:
-                                                end = c["end"]
-                                            remaining = (end - (pos + len(wbuf))) + 1
-                                            if remaining <= 0:
-                                                _flush_mc()
-                                                break
-                                            if len(data) > remaining:
-                                                data = data[:remaining]
-                                            if not data:
-                                                _flush_mc()
-                                                break
-
-                                            self._limiter.consume(len(data), chunk_stop)
-                                            if chunk_stop():
-                                                _flush_mc()
-                                                return
-
-                                            wbuf.extend(data)
-                                            flush_thresh = self._limiter.effective_flush_bytes()
-                                            if (
-                                                len(wbuf) >= flush_thresh
-                                                or (time.monotonic() - last_flush) >= 0.1
-                                                or (pos + len(wbuf)) > end
+                                        try:
+                                            for data in self._iter_http_stream(
+                                                resp,
+                                                chunk_stop,
+                                                initial_offset=max(0, pos - c["start"]),
                                             ):
-                                                if _flush_mc():
+                                                if not data:
+                                                    continue
+                                                if chunk_stop():
+                                                    _flush_mc()
+                                                    return
+                                                if skip_bytes > 0:
+                                                    if len(data) <= skip_bytes:
+                                                        skip_bytes -= len(data)
+                                                        continue
+                                                    data = data[skip_bytes:]
+                                                    skip_bytes = 0
+
+                                                with chunk_lock:
+                                                    end = c["end"]
+                                                remaining = (end - (pos + len(wbuf))) + 1
+                                                if remaining <= 0:
+                                                    _flush_mc()
                                                     break
-                                        _flush_mc()
+                                                if len(data) > remaining:
+                                                    data = data[:remaining]
+                                                if not data:
+                                                    _flush_mc()
+                                                    break
+
+                                                self._limiter.consume(len(data), chunk_stop)
+                                                if chunk_stop():
+                                                    _flush_mc()
+                                                    return
+
+                                                wbuf.extend(data)
+                                                flush_thresh = self._limiter.effective_flush_bytes(
+                                                    max(0, pos - c["start"]) + len(wbuf)
+                                                )
+                                                if (
+                                                    len(wbuf) >= flush_thresh
+                                                    or (time.monotonic() - last_flush) >= 0.1
+                                                    or (pos + len(wbuf)) > end
+                                                ):
+                                                    if _flush_mc():
+                                                        break
+                                            _flush_mc()
+                                        finally:
+                                            if wbuf:
+                                                _flush_mc()
                                     with chunk_lock:
                                         end = c["end"]
                                     if pos <= end and not chunk_stop():
@@ -4973,9 +5947,24 @@ class DownloadManager:
                                         mc_tail_ready[0] = True
                                         _maybe_check_mc_tail()
                                     break
-                                except (_QuotaCooldownError, _HtmlResponseError, _PermanentHttpError, _InsufficientDiskSpaceError):
+                                except (
+                                    _QuotaCooldownError,
+                                    _HtmlResponseError,
+                                    _PermanentHttpError,
+                                    _InsufficientDiskSpaceError,
+                                    httpx.ProxyError,
+                                ):
                                     abort_ev.set()
                                     raise
+                                except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
+                                    if proxy_url and not ever_healthy:
+                                        abort_ev.set()
+                                        raise c_exc
+                                    attempt += 1
+                                    if chunk_stop() or attempt > MAX_CHUNK_RETRIES:
+                                        abort_ev.set()
+                                        raise c_exc
+                                    self._sleep_interruptible(float(attempt), chunk_stop)
                                 except Exception as exc:
                                     attempt += 1
                                     if chunk_stop() or attempt > MAX_CHUNK_RETRIES:
@@ -5072,9 +6061,9 @@ class DownloadManager:
                     it.downloaded_bytes = final_done
                     self.db.upsert_download(it)
 
-            # Prioritize quota cooldown errors over downshift so rate-limited hosts pause with timer instead of wiping progress
+            # Prioritize quota cooldown and proxy errors over downshift so rate-limited/dead routes fail over cleanly
             for werr in worker_errors:
-                if isinstance(werr, _QuotaCooldownError) and not cancel_ev.is_set():
+                if isinstance(werr, (_QuotaCooldownError, httpx.ProxyError)) and not cancel_ev.is_set():
                     raise werr
             if downshift_ev.is_set() and not cancel_ev.is_set() and not pause_ev.is_set() and not self._stop_manager.is_set():
                 ds = _DownshiftToSingleStream()
@@ -5118,6 +6107,7 @@ class DownloadManager:
         expect_file: bool = False,
         refresh_url_cb: Callable[[], tuple[str, dict[str, str]] | None] | None = None,
         prefer_cffi_first: bool = False,
+        proxy_url: str | None = None,
     ) -> tuple[Any, ...] | None:
         """Stream-First dynamic multi-chunk engine:
         1. Opens Connection 0 with ONE virgin GET from byte 0 (zero HEAD / pre-flight probes,
@@ -5139,7 +6129,9 @@ class DownloadManager:
             self._http_headers(url, extra_headers), cookies, url
         )
 
-        with httpx.Client(
+        with make_http_client(
+            proxy_url=proxy_url,
+            target_url=url,
             follow_redirects=True,
             timeout=httpx.Timeout(30.0, connect=10.0),
             cookies=eff_cookies,
@@ -5175,7 +6167,7 @@ class DownloadManager:
                                 burst_429_retries += 1
                                 self._sleep_interruptible(float(wait_s), should_stop)
                                 continue
-                            if not exact_hdr and burst_429_retries < 1:
+                            if not exact_hdr and burst_429_retries < 1 and str(getattr(self.settings, "proxy_mode", "off")) == "off":
                                 burst_429_retries += 1
                                 self._sleep_interruptible(3.0, should_stop)
                                 continue
@@ -5202,6 +6194,7 @@ class DownloadManager:
                                     quota_buf,
                                     cd_applied,
                                     cookies=cookies,
+                                    proxy_url=proxy_url,
                                 )
                             finally:
                                 if quota_buf[0] > 0 and host_key:
@@ -5235,6 +6228,8 @@ class DownloadManager:
                                 raise
                             if cffi_ok:
                                 return None
+                        if resp0.status_code == 407 and proxy_url:
+                            raise httpx.ProxyError("HTTP 407 Proxy Authentication Required")
                         if resp0.status_code in (400, 401, 403, 404, 410, 451):
                             raise _PermanentHttpError(f"HTTP {resp0.status_code} while downloading")
                         if resp0.status_code >= 400:
@@ -5368,7 +6363,9 @@ class DownloadManager:
                             c_idx = initial_chunk_idx
                             was_self_ok = initially_healthy or (worker_id == 0)
                             try:
-                                with httpx.Client(
+                                with make_http_client(
+                                    proxy_url=proxy_url,
+                                    target_url=stream_url,
                                     follow_redirects=True,
                                     timeout=httpx.Timeout(30.0, connect=10.0),
                                     cookies=stream_cookies,
@@ -5405,6 +6402,8 @@ class DownloadManager:
                                                             f"Host quota / rate limit reached (HTTP {r_w.status_code})",
                                                             exact=exact_hdr,
                                                         )
+                                                    if r_w.status_code == 407 and proxy_url:
+                                                        raise httpx.ProxyError("Proxy authentication required (HTTP 407)")
                                                     if r_w.status_code in (503, 429, 403, 502):
                                                         if was_self_ok and steal_retry_w < 2 and not worker_stop():
                                                             steal_retry_w += 1
@@ -5427,9 +6426,15 @@ class DownloadManager:
                                                     if r_w.status_code != 206:
                                                         raise RuntimeError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
                                                     cr_w = r_w.headers.get("content-range") or ""
-                                                    m_cr = re.match(r"bytes\s+(\d+)-", cr_w, re.IGNORECASE)
-                                                    if m_cr and int(m_cr.group(1)) != pos:
-                                                        raise RuntimeError(f"Content-Range mismatch on chunk {c_idx}")
+                                                    m_cr = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr_w, re.IGNORECASE)
+                                                    if m_cr:
+                                                        if int(m_cr.group(1)) != pos:
+                                                            raise RuntimeError(f"Content-Range mismatch on chunk {c_idx}")
+                                                        cr_w_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
+                                                        if cr_w_tot > 0 and total_bytes > 0 and cr_w_tot != total_bytes:
+                                                            raise RuntimeError(
+                                                                f"Content-Range total mismatch on chunk {c_idx} ({cr_w_tot} != {total_bytes})"
+                                                            )
                                                     if expect_file:
                                                         ct_w = (r_w.headers.get("content-type") or "").lower()
                                                         cd_w = (r_w.headers.get("content-disposition") or "").lower()
@@ -5474,36 +6479,46 @@ class DownloadManager:
                                                             end = c["end"]
                                                         return pos > end
 
-                                                    for data_w in r_w.iter_bytes(chunk_size=None):
-                                                        if not data_w:
-                                                            continue
-                                                        if worker_stop():
-                                                            _flush_w()
-                                                            return
-                                                        with state_lock:
-                                                            end = c["end"]
-                                                        rem_w = (end - (pos + len(wbuf_w))) + 1
-                                                        if rem_w <= 0:
-                                                            _flush_w()
-                                                            break
-                                                        if len(data_w) > rem_w:
-                                                            data_w = data_w[:rem_w]
-                                                        if not data_w:
-                                                            _flush_w()
-                                                            break
-                                                        self._limiter.consume(len(data_w), worker_stop)
-                                                        if worker_stop():
-                                                            _flush_w()
-                                                            return
-                                                        wbuf_w.extend(data_w)
-                                                        if (
-                                                            len(wbuf_w) >= self._limiter.effective_flush_bytes()
-                                                            or (time.monotonic() - last_flush_w) >= 0.1
-                                                            or (pos + len(wbuf_w)) > end
+                                                    try:
+                                                        for data_w in self._iter_http_stream(
+                                                            r_w,
+                                                            worker_stop,
+                                                            initial_offset=max(0, pos - c["start"]),
                                                         ):
-                                                            if _flush_w():
+                                                            if not data_w:
+                                                                continue
+                                                            if worker_stop():
+                                                                _flush_w()
+                                                                return
+                                                            with state_lock:
+                                                                end = c["end"]
+                                                            rem_w = (end - (pos + len(wbuf_w))) + 1
+                                                            if rem_w <= 0:
+                                                                _flush_w()
                                                                 break
-                                                    _flush_w()
+                                                            if len(data_w) > rem_w:
+                                                                data_w = data_w[:rem_w]
+                                                            if not data_w:
+                                                                _flush_w()
+                                                                break
+                                                            self._limiter.consume(len(data_w), worker_stop)
+                                                            if worker_stop():
+                                                                _flush_w()
+                                                                return
+                                                            wbuf_w.extend(data_w)
+                                                            if (
+                                                                len(wbuf_w) >= self._limiter.effective_flush_bytes(
+                                                                    max(0, pos - c["start"]) + len(wbuf_w)
+                                                                )
+                                                                or (time.monotonic() - last_flush_w) >= 0.1
+                                                                or (pos + len(wbuf_w)) > end
+                                                            ):
+                                                                if _flush_w():
+                                                                    break
+                                                        _flush_w()
+                                                    finally:
+                                                        if wbuf_w:
+                                                            _flush_w()
                                                 with state_lock:
                                                     end = c["end"]
                                                 if pos <= end and not worker_stop():
@@ -5514,7 +6529,13 @@ class DownloadManager:
                                                     tail_ready[0] = True
                                                     _check_tail_archive()
                                                 break
-                                            except (_QuotaCooldownError, _HtmlResponseError, _PermanentHttpError, _InsufficientDiskSpaceError) as fatal_w:
+                                            except (
+                                                _QuotaCooldownError,
+                                                _HtmlResponseError,
+                                                _PermanentHttpError,
+                                                _InsufficientDiskSpaceError,
+                                                httpx.ProxyError,
+                                            ) as fatal_w:
                                                 with state_lock:
                                                     worker_errors.append(fatal_w)
                                                 abort_ev.set()
@@ -5558,7 +6579,9 @@ class DownloadManager:
                             hdrs_p["Range"] = f"bytes={last_start}-{total_bytes - 1}"
                             assigned_tail_id: int | None = None
                             try:
-                                with httpx.Client(
+                                with make_http_client(
+                                    proxy_url=proxy_url,
+                                    target_url=stream_url,
                                     follow_redirects=True,
                                     timeout=httpx.Timeout(12.0, connect=5.0),
                                     cookies=stream_cookies,
@@ -5694,7 +6717,11 @@ class DownloadManager:
                                             return pos_p > end_p
 
                                         try:
-                                            for data_p in r_p.iter_bytes(chunk_size=None):
+                                            for data_p in self._iter_http_stream(
+                                                r_p,
+                                                worker_stop,
+                                                initial_offset=max(0, pos_p - last_start),
+                                            ):
                                                 if not data_p:
                                                     continue
                                                 if worker_stop():
@@ -5717,7 +6744,9 @@ class DownloadManager:
                                                     return
                                                 wbuf_p.extend(data_p)
                                                 if (
-                                                    len(wbuf_p) >= self._limiter.effective_flush_bytes()
+                                                    len(wbuf_p) >= self._limiter.effective_flush_bytes(
+                                                        max(0, pos_p - last_start) + len(wbuf_p)
+                                                    )
                                                     or (time.monotonic() - last_flush_p) >= 0.1
                                                     or (pos_p + len(wbuf_p)) > end_p
                                                 ):
@@ -5725,6 +6754,8 @@ class DownloadManager:
                                                         break
                                             _flush_p()
                                         finally:
+                                            if wbuf_p:
+                                                _flush_p()
                                             with state_lock:
                                                 healthy_workers.discard(tail_id)
 
@@ -5881,7 +6912,13 @@ class DownloadManager:
 
                         try:
                             try:
-                                for data0 in resp0.iter_bytes(chunk_size=None):
+                                first_cap0 = HTTP_SLICE_THROTTLED if (can_probe and total_bytes < 8 * 1024 * 1024) else 0
+                                for data0 in self._iter_http_stream(
+                                    resp0,
+                                    worker_stop,
+                                    initial_offset=0,
+                                    first_slice_cap=first_cap0,
+                                ):
                                     if not data0:
                                         continue
                                     if worker_stop():
@@ -5904,7 +6941,7 @@ class DownloadManager:
                                     need_probe_wait = can_probe and not waited_probe and total_bytes < 8 * 1024 * 1024 and (pos0 + len(wbuf0)) >= 65536
                                     if (
                                         need_probe_wait
-                                        or len(wbuf0) >= self._limiter.effective_flush_bytes()
+                                        or len(wbuf0) >= self._limiter.effective_flush_bytes(pos0 + len(wbuf0))
                                         or (time.monotonic() - last_flush0) >= 0.1
                                         or (pos0 + len(wbuf0)) > cur_end0
                                     ):
@@ -5915,6 +6952,8 @@ class DownloadManager:
                                             probe_settled_ev.wait(timeout=0.05)
                                 _flush0()
                             except Exception as exc0:
+                                if wbuf0:
+                                    _flush0()
                                 conn0_err = exc0
                             finally:
                                 # Close resp0 IMMEDIATELY so Connection 0 releases its server slot and stops
@@ -6011,11 +7050,20 @@ class DownloadManager:
                             raise _DownloadPaused()
 
                         for werr in worker_errors:
-                            if isinstance(werr, (_QuotaCooldownError, _InsufficientDiskSpaceError)):
+                            if isinstance(werr, (_QuotaCooldownError, _InsufficientDiskSpaceError, httpx.ProxyError)):
                                 raise werr
                         if worker_errors:
                             if multi_active[0] and total_bytes > 0 and not any(
-                                isinstance(e, (_QuotaCooldownError, _HtmlResponseError, _PermanentHttpError, _InsufficientDiskSpaceError))
+                                isinstance(
+                                    e,
+                                    (
+                                        _QuotaCooldownError,
+                                        _HtmlResponseError,
+                                        _PermanentHttpError,
+                                        _InsufficientDiskSpaceError,
+                                        httpx.ProxyError,
+                                    ),
+                                )
                                 for e in worker_errors
                             ):
                                 return (
@@ -6060,8 +7108,16 @@ class DownloadManager:
                     _HtmlResponseError,
                     _PermanentHttpError,
                     _InsufficientDiskSpaceError,
+                    httpx.ProxyError,
                 ):
                     raise
+                except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
+                    if proxy_url:
+                        raise c_exc
+                    attempt += 1
+                    if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                        raise c_exc
+                    self._sleep_interruptible(float(attempt * 1.5), should_stop)
                 except Exception as exc:
                     attempt += 1
                     if should_stop() or attempt > MAX_CHUNK_RETRIES:
@@ -6147,20 +7203,24 @@ class DownloadManager:
             self._emit_update()
 
         with open(part_path, mode, buffering=1024 * 1024) as fp:
-            for data in chunk_iter:
-                if not data:
-                    continue
-                if should_stop():
+            try:
+                for data in chunk_iter:
+                    if not data:
+                        continue
+                    if should_stop():
+                        _flush_ss(fp, force_ui=True)
+                        break
+                    self._limiter.consume(len(data), should_stop)
+                    if should_stop():
+                        _flush_ss(fp, force_ui=True)
+                        break
+                    wbuf.extend(data)
+                    if len(wbuf) >= self._limiter.effective_flush_bytes(written + len(wbuf)) or (time.monotonic() - last_flush) >= 0.1:
+                        _flush_ss(fp, force_ui=False)
+                _flush_ss(fp, force_ui=True)
+            finally:
+                if wbuf:
                     _flush_ss(fp, force_ui=True)
-                    break
-                self._limiter.consume(len(data), should_stop)
-                if should_stop():
-                    _flush_ss(fp, force_ui=True)
-                    break
-                wbuf.extend(data)
-                if len(wbuf) >= self._limiter.effective_flush_bytes() or (time.monotonic() - last_flush) >= 0.1:
-                    _flush_ss(fp, force_ui=False)
-            _flush_ss(fp, force_ui=True)
         return written
 
     def _try_curl_cffi_stream(
@@ -6176,6 +7236,7 @@ class DownloadManager:
         quota_buf: list[int],
         cd_applied: list[bool],
         cookies: Any = None,
+        proxy_url: str | None = None,
     ) -> tuple[bool, Path]:
         try:
             from curl_cffi import requests as curl_requests  # type: ignore[import-not-found]
@@ -6244,6 +7305,11 @@ class DownloadManager:
                 get_kwargs: dict[str, Any] = {"headers": req_headers, "stream": True, "timeout": 30}
                 if cffi_cookies:
                     get_kwargs["cookies"] = cffi_cookies
+                norm_cffi_proxy = normalize_proxy_url(proxy_url)
+                if norm_cffi_proxy and not is_loopback_url(url):
+                    get_kwargs["proxies"] = {"http": norm_cffi_proxy, "https": norm_cffi_proxy}
+                elif is_loopback_url(url):
+                    get_kwargs["proxies"] = {"http": None, "https": None}
                 resp = sess.get(url, **get_kwargs)
                 stream_started = False
                 try:
@@ -6357,6 +7423,7 @@ class DownloadManager:
         expect_file: bool = False,
         refresh_url_cb: Callable[[], tuple[str, dict[str, str]] | None] | None = None,
         prefer_cffi_first: bool = False,
+        proxy_url: str | None = None,
     ) -> None:
         part_path.parent.mkdir(parents=True, exist_ok=True)
         attempt = 0
@@ -6368,7 +7435,9 @@ class DownloadManager:
             self._http_headers(url, extra_headers), cookies, url
         )
 
-        with httpx.Client(
+        with make_http_client(
+            proxy_url=proxy_url,
+            target_url=url,
             follow_redirects=True,
             timeout=httpx.Timeout(30.0, connect=10.0),
             cookies=eff_cookies,
@@ -6444,7 +7513,7 @@ class DownloadManager:
                                 burst_429_retries += 1
                                 self._sleep_interruptible(float(wait_s), should_stop)
                                 continue
-                            if not exact_hdr and burst_429_retries < 1:
+                            if not exact_hdr and burst_429_retries < 1 and str(getattr(self.settings, "proxy_mode", "off")) == "off":
                                 burst_429_retries += 1
                                 self._sleep_interruptible(3.0, should_stop)
                                 continue
@@ -6468,6 +7537,7 @@ class DownloadManager:
                                 quota_buf,
                                 cd_applied,
                                 cookies=cookies,
+                                proxy_url=proxy_url,
                             )
                             if cffi_ok:
                                 break
@@ -6491,6 +7561,7 @@ class DownloadManager:
                                 quota_buf,
                                 cd_applied,
                                 cookies=cookies,
+                                proxy_url=proxy_url,
                             )
                             if cffi_ok:
                                 break
@@ -6510,6 +7581,8 @@ class DownloadManager:
                                     it_r.last_modified = ""
                                     self.db.upsert_download(it_r)
                             continue
+                        if resp.status_code == 407 and proxy_url:
+                            raise httpx.ProxyError("HTTP 407 Proxy Authentication Required")
                         if resp.status_code in (400, 401, 403, 404, 410, 451):
                             raise _PermanentHttpError(f"HTTP {resp.status_code} while downloading")
                         if resp.status_code >= 400:
@@ -6523,11 +7596,30 @@ class DownloadManager:
                                     "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
                                 )
                         append_mode = False
+                        cr_mismatch_total = 0
                         if resp.status_code == 206 and existing > 0:
                             cr = resp.headers.get("content-range") or ""
-                            m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
-                            if m_cr and int(m_cr.group(1)) == existing:
-                                append_mode = True
+                            m_cr = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr, re.IGNORECASE)
+                            if m_cr:
+                                cr_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
+                                if cr_tot > 0 and known_total > 0 and cr_tot != known_total:
+                                    cr_mismatch_total = cr_tot
+                                elif int(m_cr.group(1)) == existing:
+                                    append_mode = True
+                            if not append_mode:
+                                try:
+                                    part_path.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                with self._lock:
+                                    it_r = self._items.get(download_id)
+                                    if it_r:
+                                        it_r.downloaded_bytes = 0
+                                        it_r.total_bytes = cr_mismatch_total
+                                        it_r.etag = ""
+                                        it_r.last_modified = ""
+                                        self.db.upsert_download(it_r)
+                                continue
                         written = existing if append_mode else 0
                         clen_raw = resp.headers.get("content-length") or ""
                         stream_len = int(clen_raw) if clen_raw.isdigit() else 0
@@ -6582,7 +7674,7 @@ class DownloadManager:
 
                         final_written = self._consume_single_stream_chunks(
                             download_id,
-                            resp.iter_bytes(chunk_size=None),
+                            self._iter_http_stream(resp, should_stop, initial_offset=written),
                             part_path,
                             append_mode,
                             written,
@@ -6602,8 +7694,16 @@ class DownloadManager:
                     _InsufficientDiskSpaceError,
                     _DownloadCancelled,
                     _DownloadPaused,
+                    httpx.ProxyError,
                 ):
                     raise
+                except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
+                    if proxy_url and existing == 0:
+                        raise c_exc
+                    attempt += 1
+                    if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                        raise c_exc
+                    self._sleep_interruptible(float(attempt), should_stop)
                 except _HtmlResponseError:
                     try:
                         if part_path.exists() and part_path.stat().st_size == 0:
@@ -6632,6 +7732,8 @@ class DownloadManager:
         download_id: str,
         pause_ev: threading.Event,
         cancel_ev: threading.Event,
+        *,
+        proxy_url: str | None = None,
     ) -> Path:
         if yt_dlp is None:
             raise RuntimeError("yt-dlp is not installed")
@@ -6856,6 +7958,9 @@ class DownloadManager:
         cookie_opts = ydl_cookie_opts(cookies_browser, cookies_file)
         if cookie_opts:
             ydl_opts.update(cookie_opts)
+        norm_ydl_proxy = normalize_proxy_url(proxy_url)
+        if norm_ydl_proxy and not is_loopback_url(url):
+            ydl_opts["proxy"] = norm_ydl_proxy
 
         def run_ydl(opts: dict[str, Any]) -> None:
             with ydl_state_lock:

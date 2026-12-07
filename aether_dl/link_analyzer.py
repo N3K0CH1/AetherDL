@@ -17,14 +17,15 @@ import subprocess
 import threading
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
 
+from . import net_utils as _net_utils
 from .cookies import load_cookie_jar, ydl_cookie_opts
 from .debrid import is_debrid_only_host, is_debrid_supported_host, unrestrict_link
-from .host_resolvers import is_file_host, resolve_file_host
+from .host_resolvers import HostCooldownDetected, is_file_host, resolve_file_host
 from .mega_engine import resolve_mega_url
 from .models import GrabbedItem
 from .quotas import host_key_from_url
@@ -61,6 +62,122 @@ _probe_http = probe_http
 _extract_probe_info = extract_probe_info
 _filename_from_url = filename_from_url
 _is_direct_extension = is_direct_extension
+
+_PROXY_CRED_RE = re.compile(
+    r"((?:https?|socks5h?|socks4a?)://)([^\s'\"<>/?#]+:[^\s'\"<>/?#]*)@",
+    re.IGNORECASE,
+)
+
+
+def _normalize_proxy_url(proxy_url: str | None) -> str | None:
+    fn = getattr(_net_utils, "normalize_proxy_url", None)
+    if callable(fn):
+        return fn(proxy_url)
+    clean = (proxy_url or "").strip()
+    if not clean:
+        return None
+    if clean.lower().startswith("socks5://"):
+        return "socks5h://" + clean[len("socks5://") :]
+    return clean
+
+
+def _is_loopback_url(url: str) -> bool:
+    fn = getattr(_net_utils, "is_loopback_url", None)
+    if callable(fn):
+        return bool(fn(url))
+    host = (urlparse(url or "").hostname or "").strip("[]").lower()
+    return host in ("127.0.0.1", "::1", "localhost")
+
+
+def _extract_proxy_secret_variants(proxy_url: str | None) -> list[str]:
+    if not proxy_url:
+        return []
+    raw = proxy_url.strip()
+    cands: list[str] = []
+    try:
+        pw = urlparse(raw).password
+        if pw:
+            cands.append(pw)
+    except Exception:
+        pass
+    m_auth = re.match(r"^(?:[a-zA-Z0-9+.-]+://)?([^/?#\s]+)@[^/?#@\s]+", raw)
+    if m_auth and ":" in m_auth.group(1):
+        _, _, raw_pw = m_auth.group(1).partition(":")
+        if raw_pw:
+            cands.append(raw_pw)
+    out: list[str] = []
+    for c in cands:
+        for variant in (c, unquote(c), quote(unquote(c), safe="")):
+            if variant and variant not in out:
+                out.append(variant)
+    out.sort(key=len, reverse=True)
+    return out
+
+
+def _redact_proxy_error(text: str, proxy_url: str | None = None) -> str:
+    if not text:
+        return text
+    redacted = _PROXY_CRED_RE.sub(r"\1[REDACTED]@", str(text))
+    for secret in _extract_proxy_secret_variants(proxy_url):
+        redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
+
+
+def _call_analyze_torrent_source(
+    url_or_path: str,
+    *,
+    raw_bytes: bytes | None = None,
+    proxy_url: str | None = None,
+) -> list[GrabbedItem]:
+    kw: dict[str, Any] = {}
+    if raw_bytes is not None:
+        kw["raw_bytes"] = raw_bytes
+    if proxy_url:
+        try:
+            return analyze_torrent_source(url_or_path, proxy_url=proxy_url, **kw)
+        except TypeError as exc:
+            if "proxy_url" not in str(exc):
+                raise
+    return analyze_torrent_source(url_or_path, **kw)
+
+
+def _make_analyzer_client(
+    *,
+    proxy_url: str | None = None,
+    target_url: str = "",
+    **kwargs: Any,
+) -> httpx.Client:
+    fn = getattr(_net_utils, "make_http_client", None)
+    if callable(fn) and getattr(_net_utils, "httpx", None) is httpx:
+        return fn(proxy_url=proxy_url, target_url=target_url, **kwargs)
+    if target_url and _is_loopback_url(target_url):
+        kwargs["proxy"] = None
+        kwargs["trust_env"] = False
+        return httpx.Client(**kwargs)
+    norm_proxy = _normalize_proxy_url(proxy_url)
+    if norm_proxy:
+        kwargs["proxy"] = norm_proxy
+        kwargs["trust_env"] = False
+    return httpx.Client(**kwargs)
+
+
+def _call_probe_http(url: str, *, proxy_url: str | None = None, **kwargs: Any) -> dict[str, Any]:
+    norm_proxy = _normalize_proxy_url(proxy_url)
+    if norm_proxy:
+        try:
+            return probe_http(url, proxy_url=norm_proxy, **kwargs)  # type: ignore[call-arg]
+        except TypeError as exc:
+            if "proxy_url" not in str(exc):
+                raise
+            if kwargs.get("client") is None:
+                with _make_analyzer_client(
+                    proxy_url=norm_proxy,
+                    target_url=url,
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(12.0, connect=8.0),
+                ) as tmp_cli:
+                    return probe_http(url, **{**kwargs, "client": tmp_cli})
+    return probe_http(url, **kwargs)
 
 # Note: keep ']' allowed inside URLs temporarily so [01-10] bracket patterns can be expanded!
 URL_REGEX = re.compile(
@@ -233,7 +350,13 @@ def _should_check_query_redirect(url: str) -> bool:
     return False
 
 
-def unwrap_redirect_chain(url: str, cookies: Any = None, max_hops: int = 8) -> tuple[str, bool]:
+def unwrap_redirect_chain(
+    url: str,
+    cookies: Any = None,
+    max_hops: int = 8,
+    *,
+    proxy_url: str | None = None,
+) -> tuple[str, bool]:
     """Resolve chained shorteners/redirectors statically; return (final_url, needs_interactive_capture)."""
     current = url
     visited: set[str] = set()
@@ -258,7 +381,9 @@ def unwrap_redirect_chain(url: str, cookies: Any = None, max_hops: int = 8) -> t
 
             try:
                 if client is None:
-                    client_cm = httpx.Client(
+                    client_cm = _make_analyzer_client(
+                        proxy_url=proxy_url,
+                        target_url=current,
                         follow_redirects=False,
                         timeout=httpx.Timeout(10.0, connect=5.0),
                         headers={"User-Agent": USER_AGENT},
@@ -1227,7 +1352,12 @@ def replace_media_ext(filename: str, ext: str) -> str:
     return f"{clean}{ext}"
 
 
-def _ydl_extract(url: str, cookie_opts: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+def _ydl_extract(
+    url: str,
+    cookie_opts: dict[str, str],
+    *,
+    proxy_url: str | None = None,
+) -> tuple[dict[str, Any] | None, str]:
     logger = _SilentYdlLogger()
     ydl_opts: dict[str, Any] = {
         "quiet": True,
@@ -1240,17 +1370,23 @@ def _ydl_extract(url: str, cookie_opts: dict[str, str]) -> tuple[dict[str, Any] 
         "js_runtimes": detect_js_runtimes(),
         "remote_components": ["ejs:github"],
     }
+    norm_proxy = _normalize_proxy_url(proxy_url)
+    if norm_proxy and not _is_loopback_url(url):
+        ydl_opts["proxy"] = norm_proxy
     if cookie_opts:
         ydl_opts.update(cookie_opts)
     try:
         with _YTDLP_EXTRACT_SEMAPHORE:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
-        return info, logger.last_error
+        return info, _redact_proxy_error(logger.last_error, proxy_url)
     except Exception as exc:
         err = logger.last_error or str(exc)
         err = re.sub(r"^ERROR:\s*", "", err.strip())
-        return None, err
+        return None, _redact_proxy_error(err, proxy_url)
+
+
+_extract_ytdlp_info = _ydl_extract
 
 
 def _analyze_with_ytdlp(
@@ -1258,18 +1394,21 @@ def _analyze_with_ytdlp(
     default_quality: str = "best",
     cookies_browser: str = "none",
     cookies_file: str = "",
+    *,
+    proxy_url: str | None = None,
 ) -> list[GrabbedItem]:
     """Use yt-dlp to extract single video/audio, livestream, or playlist entries."""
     if yt_dlp is None:
         return []
 
     cookie_opts = ydl_cookie_opts(cookies_browser, cookies_file)
-    info, err_msg = _ydl_extract(url, cookie_opts)
+    p_kw = {"proxy_url": proxy_url} if proxy_url else {}
+    info, err_msg = _ydl_extract(url, cookie_opts, **p_kw)
 
     # If authenticated extraction failed on a public link, automatically retry once without cookies
     # (skip wasteful retry when yt-dlp already reported Unsupported URL)
     if info is None and cookie_opts and "unsupported url" not in (err_msg or "").lower():
-        info_no_ck, err_no_ck = _ydl_extract(url, {})
+        info_no_ck, err_no_ck = _ydl_extract(url, {}, **p_kw)
         if info_no_ck is not None:
             info = info_no_ck
             err_msg = ""
@@ -1391,11 +1530,18 @@ def _analyze_with_ytdlp(
     return [single]
 
 
-def _scrape_download_links(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _scrape_download_links(
+    url: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+) -> list[GrabbedItem]:
     """Scan a generic HTML page (directory listings, release pages, media tags) for files."""
     headers = {"User-Agent": USER_AGENT, "Referer": origin_referer(url)}
     try:
-        with httpx.Client(
+        with _make_analyzer_client(
+            proxy_url=proxy_url,
+            target_url=url,
             follow_redirects=True,
             timeout=httpx.Timeout(12.0, connect=8.0),
             headers=headers,
@@ -1505,7 +1651,7 @@ def _scrape_download_links(url: str, cookies: Any = None) -> list[GrabbedItem]:
     items: list[GrabbedItem] = []
     for mag in found_magnets[:15]:
         try:
-            for mt in analyze_torrent_source(mag):
+            for mt in _call_analyze_torrent_source(mag, proxy_url=proxy_url):
                 mt.package_name = page_title
                 items.append(mt)
         except Exception:
@@ -1543,6 +1689,41 @@ def _scrape_download_links(url: str, cookies: Any = None) -> list[GrabbedItem]:
     return items
 
 
+deep_scan_webpage = _scrape_download_links
+
+
+def _call_is_debrid_supported(
+    url: str,
+    provider: str,
+    api_key: str = "",
+    *,
+    proxy_url: str | None = None,
+) -> bool | None:
+    if proxy_url:
+        try:
+            return is_debrid_supported_host(url, provider, api_key, proxy_url=proxy_url)  # type: ignore[call-arg]
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+    return is_debrid_supported_host(url, provider, api_key)
+
+
+def _call_unrestrict_debrid(
+    provider: str,
+    api_key: str,
+    url: str,
+    *,
+    proxy_url: str | None = None,
+) -> GrabbedItem | None:
+    if proxy_url:
+        try:
+            return unrestrict_link(provider, api_key, url, proxy_url=proxy_url)
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+    return unrestrict_link(provider, api_key, url)
+
+
 def analyze_url(
     url: str,
     deep_page_scan: bool = True,
@@ -1551,6 +1732,9 @@ def analyze_url(
     cookies_file: str = "",
     debrid_provider: str = "none",
     debrid_api_key: str = "",
+    *,
+    proxy_url: str | None = None,
+    proxy_bypass_debrid: bool = True,
 ) -> list[GrabbedItem]:
     """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, Magnet/.torrent, File Hosts, Media, Webpage) into GrabbedItems."""
     results = _analyze_url_impl(
@@ -1561,6 +1745,8 @@ def analyze_url(
         cookies_file=cookies_file,
         debrid_provider=debrid_provider,
         debrid_api_key=debrid_api_key,
+        proxy_url=proxy_url,
+        proxy_bypass_debrid=proxy_bypass_debrid,
     )
     for it in results:
         if not it.speed_tier:
@@ -1580,13 +1766,18 @@ def _analyze_url_impl(
     cookies_file: str = "",
     debrid_provider: str = "none",
     debrid_api_key: str = "",
+    *,
+    proxy_url: str | None = None,
+    proxy_bypass_debrid: bool = True,
 ) -> list[GrabbedItem]:
+    p_kw = {"proxy_url": proxy_url} if proxy_url else {}
+    deb_proxy = proxy_url if not proxy_bypass_debrid else None
     low = url.lower()
     if low.startswith("data:"):
         return _analyze_data_uri(url)
 
     if low.startswith("magnet:") or (low.endswith(".torrent") and Path(url).is_file()):
-        return analyze_torrent_source(url)
+        return _call_analyze_torrent_source(url, proxy_url=proxy_url)
 
     parsed_orig = urlparse(url)
     if parsed_orig.scheme.lower() in ("ftp", "ftps"):
@@ -1594,7 +1785,7 @@ def _analyze_url_impl(
 
     host_orig = (parsed_orig.hostname or "").lower()
     if host_orig in ("mega.nz", "mega.co.nz") or host_orig.endswith((".mega.nz", ".mega.co.nz")):
-        return resolve_mega_url(url)
+        return resolve_mega_url(url, **p_kw)
 
     # Fast-path direct known video/audio hosts before eagerly parsing HTTP cookie jars (yt-dlp uses ydl_cookie_opts),
     # except outbound redirectors such as l.facebook.com / l.instagram.com / out.reddit.com which must unwrap first.
@@ -1604,11 +1795,12 @@ def _analyze_url_impl(
             default_quality=default_quality,
             cookies_browser=cookies_browser,
             cookies_file=cookies_file,
+            **p_kw,
         )
 
     cookie_jar = load_cookie_jar(cookies_browser, cookies_file)
 
-    unwrapped_url, is_ad_gate = unwrap_redirect_chain(url, cookies=cookie_jar)
+    unwrapped_url, is_ad_gate = unwrap_redirect_chain(url, cookies=cookie_jar, **p_kw)
     if is_ad_gate:
         return [
             GrabbedItem(
@@ -1628,17 +1820,48 @@ def _analyze_url_impl(
     url = unwrapped_url
     low_unwrapped = url.lower()
     if low_unwrapped.startswith("magnet:"):
-        return analyze_torrent_source(url)
+        return _call_analyze_torrent_source(url, proxy_url=proxy_url)
     if low_unwrapped.startswith(("ftp://", "ftps://")):
         return _analyze_ftp(url)
 
     # 1. Dedicated file host resolvers (MEGA, MediaFire, Google Drive, GoFile, Pixeldrain, Yandex, pCloud, Debrid, etc.)
-    host_items = resolve_file_host(
-        url,
-        debrid_provider=debrid_provider,
-        debrid_api_key=debrid_api_key,
-        cookies=cookie_jar,
-    )
+    try:
+        rfh_kw = {**p_kw, **({"proxy_bypass_debrid": False} if not proxy_bypass_debrid else {})}
+        try:
+            host_items = resolve_file_host(
+                url,
+                debrid_provider=debrid_provider,
+                debrid_api_key=debrid_api_key,
+                cookies=cookie_jar,
+                **rfh_kw,
+            )
+        except TypeError as exc:
+            if "proxy_bypass_debrid" not in str(exc):
+                raise
+            host_items = resolve_file_host(
+                url,
+                debrid_provider=debrid_provider,
+                debrid_api_key=debrid_api_key,
+                cookies=cookie_jar,
+                **p_kw,
+            )
+    except HostCooldownDetected as cd_exc:
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=url,
+                filename=filename_from_url(url),
+                package_name=urlparse(url).hostname or cd_exc.host_key or "File Host",
+                size_bytes=0,
+                engine="http",
+                category="other",
+                selected=False,
+                host_key=cd_exc.host_key or host_key_from_url(url),
+                can_open_browser=True,
+                status="error",
+                error=str(cd_exc),
+            )
+        ]
     if host_items:
         return host_items
 
@@ -1649,6 +1872,7 @@ def _analyze_url_impl(
             default_quality=default_quality,
             cookies_browser=cookies_browser,
             cookies_file=cookies_file,
+            **p_kw,
         )
 
     has_debrid = bool(debrid_provider and debrid_provider != "none" and (debrid_api_key or "").strip())
@@ -1664,6 +1888,7 @@ def _analyze_url_impl(
             default_quality=default_quality,
             cookies_browser=cookies_browser,
             cookies_file=cookies_file,
+            **p_kw,
         )
         if media_items:
             return media_items
@@ -1671,18 +1896,19 @@ def _analyze_url_impl(
     probe: dict[str, Any] | None = None
     probe_exc: Exception | None = None
     try:
-        probe = probe_http(effective_url, cookies=cookie_jar)
+        probe = _call_probe_http(effective_url, cookies=cookie_jar, proxy_url=proxy_url)
     except Exception as exc:
         probe = None
         probe_exc = exc
 
     # If host is completely unreachable (DNS/connection/TLS error), try Debrid if supported, else fail honestly
     if probe is None and probe_exc is not None:
-        if has_debrid and is_debrid_supported_host(url, debrid_provider, debrid_api_key) is True:
-            deb_item = unrestrict_link(debrid_provider, debrid_api_key, url)
+        if has_debrid and _call_is_debrid_supported(url, debrid_provider, debrid_api_key, proxy_url=deb_proxy) is True:
+            deb_item = _call_unrestrict_debrid(debrid_provider, debrid_api_key, url, proxy_url=deb_proxy)
             if deb_item is not None and deb_item.status == "ready":
                 return [deb_item]
         err_fname = filename_from_url(effective_url)
+        clean_probe_err = _redact_proxy_error(str(probe_exc), proxy_url)[:180]
         return [
             GrabbedItem(
                 url=url,
@@ -1695,7 +1921,7 @@ def _analyze_url_impl(
                 selected=False,
                 status="error",
                 can_open_browser=True,
-                error=f"Could not connect to server ({str(probe_exc)[:180]}). Check your connection or try 'Verify in App'.",
+                error=f"Could not connect to server ({clean_probe_err}). Check your connection or try 'Verify in App'.",
             )
         ]
 
@@ -1714,7 +1940,9 @@ def _analyze_url_impl(
             ) and int(probe["content_length"] or 0) <= 10 * 1024 * 1024
             if is_torrent_http:
                 try:
-                    with httpx.Client(
+                    with _make_analyzer_client(
+                        proxy_url=proxy_url,
+                        target_url=probe["resolved_url"],
                         follow_redirects=True,
                         timeout=httpx.Timeout(12.0, connect=6.0),
                         headers={"User-Agent": USER_AGENT},
@@ -1722,7 +1950,11 @@ def _analyze_url_impl(
                     ) as t_client:
                         t_resp = t_client.get(probe["resolved_url"])
                         if t_resp.status_code < 400 and len(t_resp.content) <= 10 * 1024 * 1024:
-                            return analyze_torrent_source(probe["resolved_url"], raw_bytes=t_resp.content)
+                            return _call_analyze_torrent_source(
+                                probe["resolved_url"],
+                                raw_bytes=t_resp.content,
+                                proxy_url=proxy_url,
+                            )
                 except Exception:
                     pass
             cat = infer_category(fname, probe["content_type"])
@@ -1744,9 +1976,13 @@ def _analyze_url_impl(
             ]
 
     # 4b. Debrid fast-path for supported non-hardcoded hosters (e.g. XFileSharing .html or Cloudflare 403/503 gates)
-    debrid_match = is_debrid_supported_host(url, debrid_provider, debrid_api_key) if has_debrid else False
+    debrid_match = (
+        _call_is_debrid_supported(url, debrid_provider, debrid_api_key, proxy_url=deb_proxy)
+        if has_debrid
+        else False
+    )
     if has_debrid and debrid_match is True:
-        deb_item = unrestrict_link(debrid_provider, debrid_api_key, url)
+        deb_item = _call_unrestrict_debrid(debrid_provider, debrid_api_key, url, proxy_url=deb_proxy)
         if deb_item is not None and deb_item.status == "ready":
             return [deb_item]
 
@@ -1760,13 +1996,14 @@ def _analyze_url_impl(
             default_quality=default_quality,
             cookies_browser=cookies_browser,
             cookies_file=cookies_file,
+            **p_kw,
         )
         if media_items:
             return media_items
 
     # 6. Deep HTML page scraping for downloadable assets
     if deep_page_scan and (probe is None or probe["is_html"]):
-        scraped = _scrape_download_links(effective_url, cookies=cookie_jar)
+        scraped = _scrape_download_links(effective_url, cookies=cookie_jar, **p_kw)
         if scraped:
             return scraped
 
@@ -1776,7 +2013,7 @@ def _analyze_url_impl(
         code = int(probe["status_code"])
         can_verify = code in (401, 403, 429, 503)
         if can_verify and has_debrid and debrid_match is None:
-            deb_item = unrestrict_link(debrid_provider, debrid_api_key, url)
+            deb_item = _call_unrestrict_debrid(debrid_provider, debrid_api_key, url, proxy_url=deb_proxy)
             if deb_item is not None and deb_item.status == "ready":
                 return [deb_item]
         return [
@@ -1800,7 +2037,7 @@ def _analyze_url_impl(
         ]
     if probe is not None and probe.get("is_html"):
         if has_debrid and debrid_match is None:
-            deb_item = unrestrict_link(debrid_provider, debrid_api_key, url)
+            deb_item = _call_unrestrict_debrid(debrid_provider, debrid_api_key, url, proxy_url=deb_proxy)
             if deb_item is not None and deb_item.status == "ready":
                 return [deb_item]
         if not unquote(urlparse(effective_url).path).lower().endswith((".html", ".htm", ".xhtml")):

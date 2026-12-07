@@ -13,8 +13,9 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
-from .models import AppSettings, DownloadItem
+from .models import AppSettings, DownloadItem, _sanitize_route_label
 
 
 def default_db_path() -> Path:
@@ -97,7 +98,9 @@ class Database:
                     last_modified TEXT NOT NULL DEFAULT '',
                     password_protected INTEGER NOT NULL DEFAULT 0,
                     uploaded_bytes INTEGER NOT NULL DEFAULT 0,
-                    seeding_elapsed_secs REAL NOT NULL DEFAULT 0.0
+                    seeding_elapsed_secs REAL NOT NULL DEFAULT 0.0,
+                    route_id TEXT NOT NULL DEFAULT 'direct',
+                    route_label TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -128,6 +131,8 @@ class Database:
                 ("password_protected", "INTEGER NOT NULL DEFAULT 0"),
                 ("uploaded_bytes", "INTEGER NOT NULL DEFAULT 0"),
                 ("seeding_elapsed_secs", "REAL NOT NULL DEFAULT 0.0"),
+                ("route_id", "TEXT NOT NULL DEFAULT 'direct'"),
+                ("route_label", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(
@@ -157,16 +162,8 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_quota_ts ON quota_events (ts);
                 """
             )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS host_cooldowns (
-                    host TEXT PRIMARY KEY,
-                    reset_at REAL NOT NULL,
-                    reason TEXT NOT NULL DEFAULT '',
-                    exact INTEGER NOT NULL DEFAULT 1
-                );
-                """
-            )
+            self._init_host_cooldowns_schema()
+            self._init_proxies_schema()
 
             self._conn.execute(
                 """
@@ -177,6 +174,90 @@ class Database:
                 """
             )
             self._conn.commit()
+
+    def _init_host_cooldowns_schema(self) -> None:
+        """Create or safely migrate host_cooldowns to composite PRIMARY KEY (host_key, route_id)."""
+        info = self._conn.execute("PRAGMA table_info(host_cooldowns);").fetchall()
+        if not info:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS host_cooldowns (
+                    host_key TEXT NOT NULL,
+                    route_id TEXT NOT NULL DEFAULT 'direct',
+                    reset_at REAL NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    exact INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (host_key, route_id)
+                );
+                """
+            )
+        else:
+            col_names = {str(r["name"]) for r in info}
+            pk_cols = {str(r["name"]) for r in info if int(r["pk"] or 0) > 0}
+            if pk_cols != {"host_key", "route_id"}:
+                host_expr = "host_key" if "host_key" in col_names else "host"
+                route_expr = (
+                    "COALESCE(NULLIF(route_id, ''), 'direct')"
+                    if "route_id" in col_names
+                    else "'direct'"
+                )
+                reason_expr = "COALESCE(reason, '')" if "reason" in col_names else "''"
+                exact_expr = "COALESCE(exact, 1)" if "exact" in col_names else "1"
+                with self._conn:
+                    self._conn.execute("DROP TABLE IF EXISTS host_cooldowns_v2_mig;")
+                    self._conn.execute(
+                        """
+                        CREATE TABLE host_cooldowns_v2_mig (
+                            host_key TEXT NOT NULL,
+                            route_id TEXT NOT NULL DEFAULT 'direct',
+                            reset_at REAL NOT NULL,
+                            reason TEXT NOT NULL DEFAULT '',
+                            exact INTEGER NOT NULL DEFAULT 1,
+                            PRIMARY KEY (host_key, route_id)
+                        );
+                        """
+                    )
+                    self._conn.execute(
+                        f"""
+                        INSERT OR REPLACE INTO host_cooldowns_v2_mig (
+                            host_key, route_id, reset_at, reason, exact
+                        )
+                        SELECT {host_expr}, {route_expr}, reset_at, {reason_expr}, {exact_expr}
+                        FROM host_cooldowns
+                        WHERE {host_expr} IS NOT NULL AND {host_expr} != '';
+                        """
+                    )
+                    self._conn.execute("DROP TABLE host_cooldowns;")
+                    self._conn.execute(
+                        "ALTER TABLE host_cooldowns_v2_mig RENAME TO host_cooldowns;"
+                    )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_host_cooldowns_reset ON host_cooldowns (reset_at);"
+        )
+
+    def _init_proxies_schema(self) -> None:
+        """Create proxies table and perform forward column checks if needed."""
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS proxies (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL DEFAULT '',
+                scheme TEXT NOT NULL DEFAULT 'http',
+                host TEXT NOT NULL DEFAULT '',
+                port INTEGER NOT NULL DEFAULT 0,
+                username TEXT NOT NULL DEFAULT '',
+                password TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                tor_isolate INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0,
+                last_ip TEXT NOT NULL DEFAULT '',
+                last_latency_ms INTEGER,
+                last_ok_at REAL NOT NULL DEFAULT 0.0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL DEFAULT 0.0
+            );
+            """
+        )
 
     def _recover_interrupted(self) -> None:
         """Reset interrupted downloads on startup without forcing completed archives to re-download."""
@@ -240,7 +321,8 @@ class Database:
                     bitrate_kbps, is_live, live_from_start, container, codec,
                     ydl_format_spec, extra_headers_json,
                     host_key, quota_reset_at, seeders, peers, upload_bps, share_ratio, torrent_gid,
-                    etag, last_modified, password_protected, uploaded_bytes, seeding_elapsed_secs
+                    etag, last_modified, password_protected, uploaded_bytes, seeding_elapsed_secs,
+                    route_id, route_label
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
@@ -250,7 +332,8 @@ class Database:
                     ?, ?, ?, ?, ?,
                     ?, ?,
                     ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?,
+                    ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     url = excluded.url,
@@ -293,7 +376,9 @@ class Database:
                     last_modified = excluded.last_modified,
                     password_protected = excluded.password_protected,
                     uploaded_bytes = excluded.uploaded_bytes,
-                    seeding_elapsed_secs = excluded.seeding_elapsed_secs;
+                    seeding_elapsed_secs = excluded.seeding_elapsed_secs,
+                    route_id = excluded.route_id,
+                    route_label = excluded.route_label;
                 """
 
     @staticmethod
@@ -342,6 +427,8 @@ class Database:
             1 if item.password_protected else 0,
             int(item.uploaded_bytes),
             float(item.seeding_elapsed_secs),
+            (eff_rid := (str(item.route_id or "direct").strip() or "direct")),
+            "" if eff_rid == "direct" else _sanitize_route_label(str(item.route_label or "")),
         )
 
     def upsert_download(self, item: DownloadItem) -> None:
@@ -380,6 +467,8 @@ class Database:
         seeding_elapsed_secs: float | None = None,
         status: str | None = None,
         filename: str | None = None,
+        route_id: str | None = None,
+        route_label: str | None = None,
     ) -> None:
         """Lightweight progress update callable outside DownloadManager._lock."""
         sets = [
@@ -421,6 +510,12 @@ class Database:
         if filename is not None:
             sets.append("filename = ?")
             params.append(str(filename))
+        if route_id is not None:
+            sets.append("route_id = ?")
+            params.append(str(route_id or "direct").strip() or "direct")
+        if route_label is not None:
+            sets.append("route_label = ?")
+            params.append(_sanitize_route_label(str(route_label)))
         params.append(download_id)
         sql = f"UPDATE downloads SET {', '.join(sets)} WHERE id = ? AND status IN ('downloading', 'seeding');"
         with self._lock:
@@ -561,9 +656,17 @@ class Database:
                     totals[str(r["host"])] = int(r["total"] or 0)
         return totals
 
-    def set_host_cooldown(self, host: str, reset_at: float, reason: str = "", exact: bool = True) -> None:
-        if not host:
+    def set_host_cooldown(
+        self,
+        host_key: str,
+        reset_at: float,
+        reason: str = "",
+        exact: bool = True,
+        route_id: str = "direct",
+    ) -> None:
+        if not host_key:
             return
+        rk = str(route_id or "direct").strip() or "direct"
         now = time.time()
         with self._lock:
             if self._closed:
@@ -571,23 +674,65 @@ class Database:
             with self._conn:
                 self._conn.execute(
                     """
-                    INSERT INTO host_cooldowns (host, reset_at, reason, exact)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(host) DO UPDATE SET
+                    INSERT INTO host_cooldowns (host_key, route_id, reset_at, reason, exact)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(host_key, route_id) DO UPDATE SET
                         reset_at = excluded.reset_at,
                         reason = excluded.reason,
                         exact = excluded.exact;
                     """,
-                    (host, float(reset_at), str(reason), 1 if exact else 0),
+                    (str(host_key), rk, float(reset_at), str(reason), 1 if exact else 0),
                 )
                 self._conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?;", (now,))
 
-    def clear_host_cooldown(self, host: str) -> None:
+    def get_host_cooldown(
+        self,
+        host_key: str,
+        route_id: str = "direct",
+    ) -> dict[str, Any] | None:
+        if not host_key:
+            return None
+        rk = str(route_id or "direct").strip() or "direct"
+        now = time.time()
+        with self._lock:
+            if self._closed:
+                return None
+            row = self._conn.execute(
+                """
+                SELECT host_key, route_id, reset_at, reason, exact
+                FROM host_cooldowns
+                WHERE host_key = ? AND route_id = ? AND reset_at > ?;
+                """,
+                (str(host_key), rk, now),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "host_key": str(row["host_key"]),
+            "route_id": str(row["route_id"]),
+            "reset_at": float(row["reset_at"]),
+            "reason": str(row["reason"] or ""),
+            "exact": bool(row["exact"]),
+        }
+
+    def clear_host_cooldown(self, host_key: str, route_id: str | None = None) -> None:
+        if not host_key:
+            return
         with self._lock:
             if self._closed:
                 return
             with self._conn:
-                self._conn.execute("DELETE FROM host_cooldowns WHERE host = ?;", (host,))
+                if route_id is None:
+                    self._conn.execute(
+                        "DELETE FROM host_cooldowns WHERE host_key = ?;",
+                        (str(host_key),),
+                    )
+                else:
+                    rk = str(route_id or "direct").strip() or "direct"
+                    self._conn.execute(
+                        "DELETE FROM host_cooldowns WHERE host_key = ? AND route_id = ?;",
+                        (str(host_key), rk),
+                    )
 
     def reset_host_quota_bytes(self, host: str) -> None:
         with self._lock:
@@ -596,14 +741,19 @@ class Database:
             with self._conn:
                 self._conn.execute("DELETE FROM quota_events WHERE host = ?;", (host,))
 
-    def get_all_host_cooldowns(self) -> dict[str, dict[str, object]]:
+    def get_all_host_route_cooldowns(self) -> list[dict[str, Any]]:
         now = time.time()
         mono = time.monotonic()
         with self._lock:
             if self._closed:
-                return {}
+                return []
             rows = self._conn.execute(
-                "SELECT host, reset_at, reason, exact FROM host_cooldowns WHERE reset_at > ?;",
+                """
+                SELECT host_key, route_id, reset_at, reason, exact
+                FROM host_cooldowns
+                WHERE reset_at > ?
+                ORDER BY host_key ASC, CASE WHEN route_id = 'direct' THEN 0 ELSE 1 END ASC, reset_at ASC;
+                """,
                 (now,),
             ).fetchall()
             if (mono - self._last_cooldown_prune) >= 300.0:
@@ -614,11 +764,128 @@ class Database:
                 ).fetchone():
                     with self._conn:
                         self._conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?;", (now,))
-        return {
-            str(r["host"]): {
+        return [
+            {
+                "host_key": str(r["host_key"]),
+                "route_id": str(r["route_id"]),
                 "reset_at": float(r["reset_at"]),
                 "reason": str(r["reason"] or ""),
                 "exact": bool(r["exact"]),
             }
             for r in rows
+        ]
+
+    def get_all_host_cooldowns(self) -> dict[str, dict[str, object]]:
+        route_rows = self.get_all_host_route_cooldowns()
+        out: dict[str, dict[str, object]] = {}
+        for r in route_rows:
+            hk = str(r["host_key"])
+            if hk not in out or r["route_id"] == "direct":
+                out[hk] = {
+                    "reset_at": float(r["reset_at"]),
+                    "reason": str(r["reason"] or ""),
+                    "exact": bool(r["exact"]),
+                }
+        return out
+
+    # ── Proxies Persistence ─────────────────────────────────────────────
+
+    @staticmethod
+    def _row_to_proxy_dict(row: sqlite3.Row) -> dict[str, Any]:
+        lat = row["last_latency_ms"]
+        return {
+            "id": str(row["id"]),
+            "label": _sanitize_route_label(str(row["label"] or "")),
+            "scheme": str(row["scheme"] or "http"),
+            "host": str(row["host"] or ""),
+            "port": int(row["port"] or 0),
+            "username": str(row["username"] or ""),
+            "password": str(row["password"] or ""),
+            "enabled": bool(row["enabled"]),
+            "tor_isolate": bool(row["tor_isolate"]),
+            "priority": int(row["priority"] or 0),
+            "last_ip": str(row["last_ip"] or ""),
+            "last_latency_ms": int(lat) if lat is not None else None,
+            "last_ok_at": float(row["last_ok_at"] or 0.0),
+            "last_error": str(row["last_error"] or ""),
+            "created_at": float(row["created_at"] or 0.0),
         }
+
+    def list_proxies(self) -> list[dict[str, Any]]:
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(
+                "SELECT * FROM proxies ORDER BY priority DESC, created_at ASC, id ASC;"
+            ).fetchall()
+        return [self._row_to_proxy_dict(r) for r in rows]
+
+    def upsert_proxy(self, proxy: dict[str, Any]) -> None:
+        pid = str(proxy.get("id") or "").strip()
+        if not pid:
+            raise ValueError("Proxy id is required")
+        lat_raw = proxy.get("last_latency_ms")
+        lat_val = int(lat_raw) if lat_raw is not None else None
+        params = (
+            pid,
+            _sanitize_route_label(str(proxy.get("label") or "")),
+            str(proxy.get("scheme") or "http").strip().lower(),
+            str(proxy.get("host") or "").strip(),
+            int(proxy.get("port") or 0),
+            str(proxy.get("username") or ""),
+            str(proxy.get("password") or ""),
+            1 if proxy.get("enabled", True) else 0,
+            1 if proxy.get("tor_isolate", False) else 0,
+            int(proxy.get("priority") or 0),
+            str(proxy.get("last_ip") or ""),
+            lat_val,
+            float(proxy.get("last_ok_at") or 0.0),
+            str(proxy.get("last_error") or ""),
+            float(proxy.get("created_at") or time.time()),
+        )
+        with self._lock:
+            if self._closed:
+                return
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO proxies (
+                        id, label, scheme, host, port, username, password,
+                        enabled, tor_isolate, priority,
+                        last_ip, last_latency_ms, last_ok_at, last_error, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        label = excluded.label,
+                        scheme = excluded.scheme,
+                        host = excluded.host,
+                        port = excluded.port,
+                        username = excluded.username,
+                        password = excluded.password,
+                        enabled = excluded.enabled,
+                        tor_isolate = excluded.tor_isolate,
+                        priority = excluded.priority,
+                        last_ip = excluded.last_ip,
+                        last_latency_ms = excluded.last_latency_ms,
+                        last_ok_at = excluded.last_ok_at,
+                        last_error = excluded.last_error;
+                    """,
+                    params,
+                )
+
+    def delete_proxy(self, proxy_id: str) -> bool:
+        if not proxy_id:
+            return False
+        with self._lock:
+            if self._closed:
+                return False
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM proxies WHERE id = ?;", (str(proxy_id),))
+                return (cur.rowcount or 0) > 0
+
+    def clear_proxies(self) -> int:
+        with self._lock:
+            if self._closed:
+                return 0
+            with self._conn:
+                cur = self._conn.execute("DELETE FROM proxies;")
+                return int(cur.rowcount or 0)

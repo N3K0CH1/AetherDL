@@ -47,13 +47,14 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.5.0",
+      version: "1.6.0",
       developer: "N3K0CH1",
       tagline: "",
       license: "GPL-3.0-or-later",
       copyright: "Copyright (C) 2026 N3K0CH1",
     },
     settings: {
+      language: "auto",
       download_dir: "",
       max_concurrent: 3,
       chunks_per_download: 3,
@@ -68,6 +69,7 @@
       auto_start_direct: false,
       auto_open_capture: false,
       capture_browser: "auto",
+      capture_auto_advance: true,
       default_quality: "best",
       cookies_browser: "none",
       show_speed_graph: true,
@@ -76,6 +78,13 @@
       debrid_api_key: "",
       premium_multi_chunk: false,
       quota_auto_resume: true,
+      proxy_mode: "off",
+      proxy_bypass_debrid: true,
+      proxy_capture_affinity: true,
+      proxy_hosts_filter: "",
+      reconnect_enabled: false,
+      reconnect_command: "",
+      reconnect_wait_for_active: true,
       torrent_engine: "auto",
       torrent_upload_limit_kbps: 0,
       torrent_seed_ratio: 0.0,
@@ -86,6 +95,19 @@
       torrent_require_encryption: false,
       torrent_sequential: false,
     },
+    proxies: [],
+    proxySummary: { mode: "off", total_proxies: 0, enabled_proxies: 0, healthy_proxies: 0 },
+    testingProxyIds: new Set(),
+    testingAllProxies: false,
+    reconnectingTest: false,
+    clearProxiesConfirmUntil: 0,
+    cmdPaletteOpen: false,
+    cmdPaletteQuery: "",
+    cmdPaletteIndex: 0,
+    cmdPaletteOpenerEl: null,
+    cmdPaletteFiltered: [],
+    lastAppliedEffLang: "en",
+    booted: false,
     downloads: [],
     grabbed: [],
     quotas: { hosts: [], active_cooldowns: 0, next_reset_seconds: 0 },
@@ -166,6 +188,37 @@
       .replace(/"/g, "&quot;");
   }
 
+  function formatFallback(template, vars) {
+    const str = String(template ?? "");
+    if (!vars || typeof vars !== "object") return str;
+    return str.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, token) =>
+      Object.prototype.hasOwnProperty.call(vars, token) && vars[token] !== undefined && vars[token] !== null
+        ? String(vars[token])
+        : match
+    );
+  }
+
+  const t = (key, fallback, vars) =>
+    window.AetherI18n
+      ? window.AetherI18n.t(key, vars, fallback)
+      : formatFallback(fallback !== undefined ? fallback : key, vars);
+
+  function redactProxyDisplay(raw) {
+    return String(raw ?? "")
+      .replace(/([a-zA-Z][a-zA-Z0-9+.-]*%3[aA]%2[fF]%2[fF])([^/\s]+?)%40/g, "$1***%40")
+      .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s]+)@/g, "$1***@")
+      .replace(/(^|[\s(["',;])([^/\s:@]+:[^/\s]+)@(?=[A-Za-z0-9.\[-])/g, "$1***@")
+      .replace(/(^|[\s(["',;/])(\[[0-9a-fA-F:.]+\]|(?:\d{1,3}\.){3}\d{1,3}|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}|[A-Za-z][A-Za-z0-9_-]*):(\d{2,5}):([^\s:]+):([^\s]+)/g, "$1$2:$3:***");
+  }
+
+  function routeChipHtml(item) {
+    if (!item || !item.route_label || !String(item.route_label).trim()) return "";
+    if ((item.route_id || "direct") === "direct") return "";
+    const cleanLabel = redactProxyDisplay(String(item.route_label).trim());
+    const labelTxt = t("dl.card.via_route", "Via: {route}", { route: cleanLabel });
+    return `<span class="chip chip-route" title="${esc(labelTxt)}">${esc(labelTxt)}</span>`;
+  }
+
   function formatBytes(bytes) {
     const n = Number(bytes || 0);
     if (n <= 0) return "0 B";
@@ -241,7 +294,7 @@
       if (opt.value === "none" || opt.value === "file") return;
       if (!opt.dataset.baseLabel) opt.dataset.baseLabel = opt.textContent;
       opt.textContent = foundIds.has(opt.value)
-        ? `${opt.dataset.baseLabel} (Detected)`
+        ? t("settings.browser.detected", "{browser} (Detected)", { browser: opt.dataset.baseLabel })
         : opt.dataset.baseLabel;
     });
     if (sel._syncCustomLabel) sel._syncCustomLabel();
@@ -300,38 +353,38 @@
       return "";
     }
     if (d.status === "seeding") {
-      return `<button class="glass-btn subtle compact-btn" data-dl-act="stop-seeding" data-id="${esc(d.id)}" title="Finish torrent and stop seeding">Stop Seeding</button>`;
+      return `<button class="glass-btn subtle compact-btn" data-dl-act="stop-seeding" data-id="${esc(d.id)}" title="Finish torrent and stop seeding">${esc(t("dl.card.stop_seeding", "Stop Seeding"))}</button>`;
     }
     if (d.status === "downloading" || d.status === "queued") {
       const moveTopBtn = d.status === "queued"
-        ? `<button class="icon-btn dl-move-top-btn" data-dl-act="move-top" data-id="${esc(d.id)}" title="Move to Top of Queue">
+        ? `<button class="icon-btn dl-move-top-btn" data-dl-act="move-top" data-id="${esc(d.id)}" title="${esc(t("ctx.move_top", "Move to Top of Queue"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 19V5m0 0-5 5m5-5 5 5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>`
         : "";
-      return `${moveTopBtn}<button class="icon-btn" data-dl-act="pause" data-id="${esc(d.id)}" title="Pause">
+      return `${moveTopBtn}<button class="icon-btn" data-dl-act="pause" data-id="${esc(d.id)}" title="${esc(t("inspector.pause", "Pause"))}">
         <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
       </button>`;
     }
     if (d.status === "paused") {
       if (d.engine === "webkit") {
-        return `<button class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Re-verify &amp; capture inside AetherDL browser window">Verify in App</button>`;
+        return `<button class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Re-verify &amp; capture inside AetherDL browser window">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button>`;
       }
-      return `<button class="icon-btn" data-dl-act="resume" data-id="${esc(d.id)}" title="Resume">
+      return `<button class="icon-btn" data-dl-act="resume" data-id="${esc(d.id)}" title="${esc(t("inspector.resume", "Resume"))}">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
       </button>`;
     }
     if (d.status === "failed") {
       const capBtn = canVerifyInApp(d)
-        ? `<button class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Verify / capture inside AetherDL browser window">Verify in App</button>`
+        ? `<button class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Verify / capture inside AetherDL browser window">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button>`
         : "";
       const retryBtn = d.engine !== "webkit"
-        ? `<button class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="Retry">
+        ? `<button class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="${esc(t("inspector.retry", "Retry"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
           </button>`
         : "";
       return `${capBtn}${retryBtn}`;
     }
-    return `<button class="icon-btn" data-dl-act="open-file" data-id="${esc(d.id)}" title="Open File">
+    return `<button class="icon-btn" data-dl-act="open-file" data-id="${esc(d.id)}" title="${esc(t("inspector.open_file", "Open File"))}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7m0-7L10 14"/><path d="M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6"/></svg>
     </button>`;
   }
@@ -358,13 +411,14 @@
     const hint = opts && opts.hint ? opts.hint : "";
     const persistent = !!(opts && opts.persistent);
     const dismissOnClick = opts && opts.dismissOnClick !== undefined ? !!opts.dismissOnClick : !persistent;
+    const safeMsg = message ? redactProxyDisplay(message) : "";
     el.className = `toast ${type}${onClick ? " clickable" : ""}${persistent ? " persistent" : ""}`;
     el.innerHTML = `
       <div class="toast-head">
-        <div class="toast-title">${esc(title)}</div>
+        <div class="toast-title">${esc(redactProxyDisplay(title))}</div>
         ${persistent ? `<button type="button" class="toast-close" title="Dismiss">×</button>` : ""}
       </div>
-      ${message ? `<div class="toast-msg">${esc(message)}</div>` : ""}
+      ${safeMsg ? `<div class="toast-msg">${esc(safeMsg)}</div>` : ""}
       ${hint ? `<div class="toast-hint">${esc(hint)}</div>` : ""}`;
     let dismissed = false;
     let dismissTimer = null;
@@ -496,10 +550,10 @@
   }
 
   function testCookies() {
-    setCookiesStatus("Reading cookies…", "");
+    setCookiesStatus(t("settings.browser.reading_cookies", "Reading cookies…"), "");
     callBackend("cookies_test", { source: state.settings.cookies_browser, file: state.settings.cookies_file || "" })
       .then((res) => setCookiesStatus(res.message, res.ok ? "ok" : "bad"))
-      .catch((err) => setCookiesStatus(err.message, "bad"));
+      .catch((err) => setCookiesStatus(redactProxyDisplay(err.message), "bad"));
   }
 
   function enhanceSelect(selectEl) {
@@ -514,11 +568,14 @@
     const isCompact = selectEl.dataset.compact === "true";
     trigger.className = `custom-select-trigger${isCompact ? " compact" : ""}`;
     if (selectEl.classList.contains("hidden")) trigger.classList.add("hidden");
-    trigger.title = selectEl.title || "";
+    const baseTitle = selectEl.title || "";
+    trigger.title = baseTitle;
 
     const updateLabel = () => {
       const opt = selectEl.options[selectEl.selectedIndex] || selectEl.options[0];
-      trigger.textContent = opt ? opt.textContent : "";
+      const optText = opt ? opt.textContent : "";
+      trigger.textContent = optText;
+      trigger.title = selectEl.title || baseTitle || optText;
       const isHidden = selectEl.classList.contains("hidden");
       trigger.classList.toggle("hidden", isHidden);
       if (isHidden && activeSelectTrigger === trigger) {
@@ -545,9 +602,9 @@
       portal.innerHTML = Array.from(selectEl.options)
         .filter((o) => o.value !== "")
         .map((o) => `
-          <button type="button" class="portal-opt ${o.value === selectEl.value ? "selected" : ""} ${o.disabled ? "disabled" : ""}" data-val="${esc(o.value)}" ${o.disabled ? `disabled title="${esc(o.title || "Not available")}"` : ""}>
+          <button type="button" class="portal-opt ${o.value === selectEl.value ? "selected" : ""} ${o.disabled ? "disabled" : ""}" data-val="${esc(o.value)}" ${o.disabled ? `disabled title="${esc(o.title || t("common.unavailable", "Not available"))}"` : ""}>
             <span>${esc(o.textContent)}</span>
-            ${o.value === selectEl.value ? "<span>✓</span>" : o.disabled ? `<span class="opt-note">${esc((o.dataset && o.dataset.disabledLabel) || "Unavailable")}</span>` : ""}
+            ${o.value === selectEl.value ? "<span>✓</span>" : o.disabled ? `<span class="opt-note">${esc((o.dataset && o.dataset.disabledLabel) || t("common.unavailable", "Unavailable"))}</span>` : ""}
           </button>`)
         .join("");
 
@@ -597,6 +654,7 @@
     });
 
     selectEl.insertAdjacentElement("afterend", trigger);
+    selectEl._customTrigger = trigger;
   }
 
   function syncAllCustomSelects() {
@@ -687,7 +745,7 @@
     if (mode === "speed") {
       const curKbps = Number(state.settings.speed_limit_kbps || 0);
       const presets = [
-        [0, "Unlimited"],
+        [0, t("common.unlimited", "Unlimited")],
         [20480, "20 MB/s"],
         [10240, "10 MB/s"],
         [5120, "5 MB/s"],
@@ -695,27 +753,27 @@
         [1024, "1 MB/s"],
       ];
       pop.innerHTML = `
-        <div class="telemetry-pop-title">Global Speed Limit</div>
+        <div class="telemetry-pop-title">${esc(t("tpop.speed_title", "Global Speed Limit"))}</div>
         <div class="telemetry-pop-grid">
           ${presets.map(([kbps, lbl]) => `<button type="button" class="menu-pill${curKbps === kbps ? " active" : ""}" data-tpop-speed="${kbps}">${esc(lbl)}</button>`).join("")}
         </div>
         <div class="telemetry-pop-custom">
-          <input type="number" id="tpop-custom-kbps" class="glass-input" min="0" step="256" placeholder="Custom KB/s (0 = max)" value="${curKbps > 0 ? curKbps : ""}" />
-          <button type="button" class="glass-btn subtle compact-btn" id="btn-tpop-apply-speed">Apply</button>
+          <input type="number" id="tpop-custom-kbps" class="glass-input" min="0" step="256" placeholder="${esc(t("tpop.custom_placeholder", "Custom KB/s (0 = max)"))}" value="${curKbps > 0 ? curKbps : ""}" />
+          <button type="button" class="glass-btn subtle compact-btn" id="btn-tpop-apply-speed">${esc(t("tpop.apply", "Apply"))}</button>
         </div>
         <div class="telemetry-pop-foot">
-          <button type="button" class="telemetry-link" id="btn-tpop-open-settings">All Speed Settings →</button>
+          <button type="button" class="telemetry-link" id="btn-tpop-open-settings">${esc(t("tpop.all_speed", "All Speed Settings →"))}</button>
         </div>`;
     } else if (mode === "slots") {
       const curSlots = Number(state.settings.max_concurrent || 3);
       const presets = [1, 2, 3, 4, 6, 8, 10];
       pop.innerHTML = `
-        <div class="telemetry-pop-title">Max Concurrent Downloads</div>
+        <div class="telemetry-pop-title">${esc(t("settings.speed.max_concurrent", "Max Concurrent Downloads"))}</div>
         <div class="telemetry-pop-grid">
           ${presets.map((n) => `<button type="button" class="menu-pill${curSlots === n ? " active" : ""}" data-tpop-slots="${n}">${n}</button>`).join("")}
         </div>
         <div class="telemetry-pop-foot">
-          <button type="button" class="telemetry-link" id="btn-tpop-open-settings">All Queue Settings →</button>
+          <button type="button" class="telemetry-link" id="btn-tpop-open-settings">${esc(t("tpop.all_slots", "All Queue Settings →"))}</button>
         </div>`;
     }
 
@@ -785,15 +843,30 @@
     }
   }
 
-  // ---------------- Theme & Visual Settings ----------------
+  // ---------------- Theme, Language & Visual Settings ----------------
+  function applyLanguageIfChanged(forceDom = false) {
+    if (!window.AetherI18n) return false;
+    const wanted = state.settings.language || "auto";
+    const prevSetting = window.AetherI18n.getLanguage();
+    const prevEff = state.lastAppliedEffLang;
+    if (!forceDom && prevEff && wanted === prevSetting) {
+      return false;
+    }
+    const nextEff = window.AetherI18n.setLanguage(wanted);
+    const changed = nextEff !== prevEff || wanted !== prevSetting || forceDom;
+    state.lastAppliedEffLang = nextEff;
+    return changed;
+  }
+
   function applyVisualSettings() {
+    const langChanged = applyLanguageIfChanged(false);
     const html = document.documentElement;
     html.setAttribute("data-theme", state.settings.theme || "dark");
     html.setAttribute("data-glow", state.settings.glow_intensity || "vivid");
     html.setAttribute("data-density", state.settings.card_density || "comfortable");
 
     const isDark = state.settings.theme !== "light";
-    $("#theme-label-text").textContent = isDark ? "Dark" : "Light";
+    $("#theme-label-text").textContent = isDark ? t("theme.dark_short", "Dark") : t("theme.light_short", "Light");
     $("#theme-icon-slot").innerHTML = isDark
       ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`
       : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>`;
@@ -820,11 +893,30 @@
     $("#clip-indicator").classList.toggle("on", !!state.settings.clipboard_monitor);
     const clipPill = $("#clip-switch-pill");
     if (clipPill) clipPill.classList.toggle("on", !!state.settings.clipboard_monitor);
-    $("#clip-status-label").textContent = state.settings.clipboard_monitor ? "Active" : "Paused";
+    $("#clip-status-label").textContent = state.settings.clipboard_monitor
+      ? t("sidebar.clip_active", "Active")
+      : t("sidebar.clip_paused", "Paused");
     $("#speed-widget").classList.toggle("hidden", !state.settings.show_speed_graph);
 
     syncSettingsForm();
     renderTelemetry();
+
+    if (langChanged && state.booted) {
+      state.renderedDownloadIds = [];
+      state.renderedHistorySig = "";
+      state.renderedQuotaKeys = [];
+      state.renderedInspectorId = null;
+      syncOmnibarEmptyState();
+      renderThroughput();
+      updateBadges();
+      renderDownloads();
+      renderGrabber(true);
+      renderHistory();
+      renderQuotasView();
+      if (state.inspectedId) renderInspector(true);
+      if (state.cmdPaletteOpen) renderCommandPalette();
+      if (state.activeView === "settings") rebalanceSettingsMasonry();
+    }
   }
 
   function syncTorrentEngineUi() {
@@ -836,7 +928,10 @@
       if (badge) {
         const btEng = (state.engines || []).find((e) => (e.name || "").includes("BitTorrent Engine"));
         if (btEng) {
-          badge.textContent = btEng.available ? btEng.name.replace("BitTorrent Engine (", "").replace(")", "") + " ready" : "Engine missing";
+          const shortBt = btEng.name.replace("BitTorrent Engine (", "").replace(")", "");
+          badge.textContent = btEng.available
+            ? t("settings.torrent.ready_badge", "{name} ready", { name: shortBt })
+            : t("settings.torrent.missing_badge", "Engine missing");
           badge.className = `engine-mini-pill ${btEng.available ? "ready" : "missing"}`;
         }
       }
@@ -853,13 +948,15 @@
       sel.innerHTML = "";
       const autoOpt = document.createElement("option");
       autoOpt.value = "auto";
-      autoOpt.textContent = bestObj ? `Auto — ${bestObj.short_name}` : "Auto (No engine installed)";
+      autoOpt.textContent = bestObj
+        ? t("settings.browser.auto_named", "Auto — {name}", { name: bestObj.short_name })
+        : t("settings.torrent.auto_no_engine", "Auto (No engine installed)");
       sel.appendChild(autoOpt);
 
       avail.forEach((eng) => {
         const opt = document.createElement("option");
         opt.value = eng.id;
-        opt.textContent = `${eng.name}${eng.recommended ? " (Best)" : ""}`;
+        opt.textContent = `${eng.name}${eng.recommended ? t("settings.browser.best_tag", " (Best)") : ""}`;
         opt.title = `${eng.version} — ${eng.note || ""}`;
         sel.appendChild(opt);
       });
@@ -868,9 +965,9 @@
         const opt = document.createElement("option");
         opt.value = eng.id;
         opt.disabled = true;
-        opt.dataset.disabledLabel = "Not installed";
+        opt.dataset.disabledLabel = t("updater.not_installed", "Not installed");
         opt.textContent = eng.name;
-        opt.title = eng.note || eng.install_hint || "Not installed on this machine";
+        opt.title = eng.note || eng.install_hint || t("updater.not_installed", "Not installed on this machine");
         sel.appendChild(opt);
       });
 
@@ -882,10 +979,10 @@
 
     if (badge) {
       if (activeObj && activeObj.available) {
-        badge.textContent = `${activeObj.short_name} ready`;
+        badge.textContent = t("settings.torrent.ready_badge", "{name} ready", { name: activeObj.short_name });
         badge.className = "engine-mini-pill ready";
       } else {
-        badge.textContent = "Engine missing";
+        badge.textContent = t("settings.torrent.missing_badge", "Engine missing");
         badge.className = "engine-mini-pill missing";
       }
     }
@@ -893,16 +990,22 @@
     if (sub) {
       const sysLibs = info.system_libs || {};
       if (activeObj && activeObj.available) {
-        const countLabel = `${avail.length} engine${avail.length > 1 ? "s" : ""} installed`;
         let extra = "";
         if (sysLibs.rasterbar_so && activeObj.id !== "libtorrent" && !avail.some((e) => e.id === "libtorrent")) {
           extra = " • libtorrent-rasterbar C++ lib detected (install python3-libtorrent to use directly)";
         } else if (sysLibs.rakshasa_so && !avail.some((e) => e.id === "rtorrent")) {
           extra = " • libtorrent-rakshasa C++ lib detected (install rtorrent to use)";
         }
-        sub.textContent = `Active: ${activeObj.short_name} (${activeObj.version}) • ${countLabel}${extra}`;
+        const baseActive = window.AetherI18n
+          ? t("settings.torrent.active_sub", "Active: {name} ({ver}) • {count} engine(s) installed", {
+              name: activeObj.short_name,
+              ver: activeObj.version,
+              count: avail.length,
+            })
+          : `Active: ${activeObj.short_name} (${activeObj.version}) • ${avail.length} engine${avail.length > 1 ? "s" : ""} installed`;
+        sub.textContent = `${baseActive}${extra}`;
       } else {
-        sub.textContent = "No BitTorrent engine found — install libtorrent, qBittorrent, Transmission, rTorrent, or aria2";
+        sub.textContent = t("settings.torrent.none_sub", "No BitTorrent engine found — install libtorrent, qBittorrent, Transmission, rTorrent, or aria2");
       }
     }
   }
@@ -925,13 +1028,15 @@
       sel.innerHTML = "";
       const autoOpt = document.createElement("option");
       autoOpt.value = "auto";
-      autoOpt.textContent = bestObj ? `Auto — ${bestObj.short_name}` : "Auto (Best Available)";
+      autoOpt.textContent = bestObj
+        ? t("settings.browser.auto_named", "Auto — {name}", { name: bestObj.short_name })
+        : t("settings.browser.auto_best", "Auto (Best Available)");
       sel.appendChild(autoOpt);
 
       avail.forEach((br) => {
         const opt = document.createElement("option");
         opt.value = br.id;
-        opt.textContent = `${br.name}${br.recommended && br.id !== "webkit" ? " (Best)" : ""}`;
+        opt.textContent = `${br.name}${br.recommended && br.id !== "webkit" ? t("settings.browser.best_tag", " (Best)") : ""}`;
         opt.title = br.note || "";
         sel.appendChild(opt);
       });
@@ -940,9 +1045,9 @@
         const opt = document.createElement("option");
         opt.value = br.id;
         opt.disabled = true;
-        opt.dataset.disabledLabel = "Not installed";
+        opt.dataset.disabledLabel = t("updater.not_installed", "Not installed");
         opt.textContent = br.name;
-        opt.title = br.note || "Not installed";
+        opt.title = br.note || t("updater.not_installed", "Not installed");
         sel.appendChild(opt);
       });
 
@@ -954,9 +1059,16 @@
 
     if (sub && activeObj) {
       if (activeObj.id !== "webkit") {
-        sub.textContent = `Active: ${activeObj.name} • Full Cloudflare Turnstile support; closes automatically once download starts`;
+        sub.textContent = t(
+          "settings.browser.active_chromium_sub",
+          "Active: {name} • Full Cloudflare Turnstile support; closes automatically once download starts",
+          { name: activeObj.name }
+        );
       } else {
-        sub.textContent = "Active: Built-in WebKitGTK • Install Chrome, Chromium, or Brave for strictest Cloudflare sites";
+        sub.textContent = t(
+          "settings.browser.active_webkit_sub",
+          "Active: Built-in WebKitGTK • Install Chrome, Chromium, or Brave for strictest Cloudflare sites"
+        );
       }
     }
   }
@@ -972,14 +1084,14 @@
       state.showArchivePasswords = false;
       resetClearArchivePwConfirm();
     }
-    if (countEl) countEl.textContent = `${pwds.length} saved`;
+    if (countEl) countEl.textContent = t("settings.pw.saved_count", "{count} saved", { count: pwds.length });
     if (clearBtn) clearBtn.classList.toggle("hidden", pwds.length === 0);
     if (maskBtn) {
       maskBtn.classList.toggle("hidden", pwds.length === 0);
-      maskBtn.textContent = state.showArchivePasswords ? "Hide" : "Show";
+      maskBtn.textContent = state.showArchivePasswords ? t("common.hide", "Hide") : t("common.show", "Show");
     }
     if (!pwds.length) {
-      listEl.innerHTML = `<div class="archive-pw-empty">No archive passwords saved yet.</div>`;
+      listEl.innerHTML = `<div class="archive-pw-empty">${esc(t("settings.pw.empty", "No archive passwords saved yet."))}</div>`;
       return;
     }
     listEl.innerHTML = pwds
@@ -1032,12 +1144,13 @@
     state.clearArchivePwConfirmUntil = 0;
     const clearPwBtn = $("#btn-clear-archive-pw");
     if (clearPwBtn) {
-      clearPwBtn.textContent = "Clear";
+      clearPwBtn.textContent = t("grabber.clear", "Clear");
       clearPwBtn.classList.remove("btn-danger-outline");
     }
   }
 
   function syncSettingsForm() {
+    if ($("#set-language")) $("#set-language").value = state.settings.language || "auto";
     $("#set-download-dir").value = state.settings.download_dir || "";
     $("#set-auto-extract").checked = !!state.settings.auto_extract;
     renderArchivePasswordsList();
@@ -1053,6 +1166,15 @@
     $("#set-auto-start-direct").checked = !!state.settings.auto_start_direct;
     if ($("#set-auto-open-capture")) $("#set-auto-open-capture").checked = !!state.settings.auto_open_capture;
     if ($("#set-capture-browser")) $("#set-capture-browser").value = state.settings.capture_browser || "auto";
+    if ($("#set-capture-auto-advance")) $("#set-capture-auto-advance").checked = state.settings.capture_auto_advance !== false;
+    if ($("#set-proxy-mode")) $("#set-proxy-mode").value = state.settings.proxy_mode || "off";
+    if ($("#set-proxy-bypass-debrid")) $("#set-proxy-bypass-debrid").checked = state.settings.proxy_bypass_debrid !== false;
+    if ($("#set-proxy-capture-affinity")) $("#set-proxy-capture-affinity").checked = state.settings.proxy_capture_affinity !== false;
+    setInputIfUnfocused("#set-proxy-hosts-filter", state.settings.proxy_hosts_filter || "");
+    if ($("#set-reconnect-enabled")) $("#set-reconnect-enabled").checked = !!state.settings.reconnect_enabled;
+    if ($("#set-reconnect-wait-active")) $("#set-reconnect-wait-active").checked = state.settings.reconnect_wait_for_active !== false;
+    setInputIfUnfocused("#set-reconnect-command", state.settings.reconnect_command || "");
+    renderProxyList();
     $("#set-default-quality").value = state.settings.default_quality || "best";
     $("#set-cookies-browser").value = state.settings.cookies_browser || "none";
     $("#set-cookies-file").value = state.settings.cookies_file || "";
@@ -1105,6 +1227,9 @@
           state.captureBrowsers = res.capture_browsers;
           syncCaptureBrowserUi();
         }
+        if (res && (res.proxies || res.proxy_summary)) {
+          applyProxyPayload(res);
+        }
         return res;
       })
       .catch((e) => showToast("Settings Error", e.message, "error"));
@@ -1119,9 +1244,16 @@
     document.documentElement.setAttribute("data-downloading", state.activeCount > 0 ? "true" : "false");
 
     $("#top-active-text").textContent =
-      state.activeCount > 0 ? `${state.activeCount} active` : state.queuedCount > 0 ? `${state.queuedCount} queued` : "Idle";
-    $("#widget-active-meta").textContent = `${state.activeCount} active • ${state.queuedCount} queued`;
-    $("#widget-peak-meta").textContent = `Peak: ${formatSpeed(state.peakSpeedBps)}`;
+      state.activeCount > 0
+        ? t("top.active_count", "{count} active", { count: state.activeCount })
+        : state.queuedCount > 0
+          ? t("top.queued_count", "{count} queued", { count: state.queuedCount })
+          : t("top.idle", "Idle");
+    $("#widget-active-meta").textContent = t("widget.active_queued", "{active} active • {queued} queued", {
+      active: state.activeCount,
+      queued: state.queuedCount,
+    });
+    $("#widget-peak-meta").textContent = t("widget.peak", "Peak: {speed}", { speed: formatSpeed(state.peakSpeedBps) });
 
     const rawHist = Array.isArray(state.speedHistory) && state.speedHistory.length ? state.speedHistory : [0, 0];
     const cleanHist = rawHist.map((v) => {
@@ -1179,14 +1311,62 @@
     torbox: "TorBox",
   };
 
+  function getProxySummary() {
+    const mode = state.settings.proxy_mode || "off";
+    const list = Array.isArray(state.proxies) ? state.proxies : [];
+    const total = list.length || Number((state.proxySummary && state.proxySummary.total_proxies) || 0);
+    let enabled = 0;
+    let healthy = 0;
+    if (list.length > 0) {
+      list.forEach((p) => {
+        const isEn = p.enabled !== false && p.enabled !== 0;
+        if (isEn) {
+          enabled++;
+          const isQuarantined = !!p.quarantined || Number(p.quarantine_remaining || 0) > 0;
+          const ok = p.healthy !== undefined ? (!!p.healthy && !p.last_error) : (!p.last_error && !isQuarantined);
+          if (ok) healthy++;
+        }
+      });
+    } else if (state.proxySummary) {
+      enabled = Number(state.proxySummary.enabled_proxies || 0);
+      healthy = Number(state.proxySummary.healthy_proxies || 0);
+    }
+    return { mode, total_proxies: total, enabled_proxies: enabled, healthy_proxies: healthy };
+  }
+
   function renderTelemetry() {
     const diskEl = $("#telemetry-disk");
-    diskEl.textContent = state.diskFreeBytes > 0 ? `Free: ${formatBytes(state.diskFreeBytes)}` : "Disk: --";
+    diskEl.textContent = state.diskFreeBytes > 0
+      ? t("telemetry.disk_free", "Free: {size}", { size: formatBytes(state.diskFreeBytes) })
+      : t("telemetry.disk_unknown", "Disk: --");
     diskEl.classList.toggle("disk-critical", state.diskFreeBytes > 0 && state.diskFreeBytes < 1024 ** 3);
     diskEl.classList.toggle("disk-warn", state.diskFreeBytes >= 1024 ** 3 && state.diskFreeBytes < 5 * (1024 ** 3));
-    $("#telemetry-slots").textContent = `Slots: ${state.activeCount} / ${state.settings.max_concurrent}`;
+    $("#telemetry-slots").textContent = t("telemetry.slots", "Slots: {active} / {max}", {
+      active: state.activeCount,
+      max: state.settings.max_concurrent,
+    });
     const kbps = Number(state.settings.speed_limit_kbps || 0);
-    $("#telemetry-speed-btn").textContent = kbps > 0 ? `Limit: ${formatSpeed(kbps * 1024)}` : "Limit: Unlimited";
+    $("#telemetry-speed-btn").textContent = kbps > 0
+      ? t("telemetry.limit_val", "Limit: {speed}", { speed: formatSpeed(kbps * 1024) })
+      : t("telemetry.limit_unlimited", "Limit: Unlimited");
+
+    const proxySep = $("#telemetry-proxy-sep");
+    const proxyBtn = $("#telemetry-proxy-btn");
+    if (proxySep && proxyBtn) {
+      const ps = getProxySummary();
+      const showProxy = ps.mode !== "off" || ps.total_proxies > 0;
+      proxySep.classList.toggle("hidden", !showProxy);
+      proxyBtn.classList.toggle("hidden", !showProxy);
+      if (showProxy) {
+        if (ps.mode === "auto_rotate") {
+          proxyBtn.textContent = t("telemetry.proxy_auto", "Proxy: Auto ({ready} ready)", { ready: ps.healthy_proxies });
+        } else if (ps.mode === "always_proxy") {
+          proxyBtn.textContent = t("telemetry.proxy_pool", "Proxy: Pool ({ready} ready)", { ready: ps.healthy_proxies });
+        } else {
+          proxyBtn.textContent = t("telemetry.proxy_off_saved", "Proxy: Off ({total} saved)", { total: ps.total_proxies });
+        }
+      }
+    }
 
     const debSep = $("#telemetry-debrid-sep");
     const debBtn = $("#telemetry-debrid-btn");
@@ -1207,7 +1387,9 @@
       const activeCooldowns = ((state.quotas && state.quotas.hosts) || []).filter((h) => h.reset_at > nowSec).length;
       qBtn.classList.toggle("hidden", activeCooldowns === 0);
       if (activeCooldowns > 0) {
-        qBtn.textContent = `${activeCooldowns} host cooldown${activeCooldowns > 1 ? "s" : ""}`;
+        qBtn.textContent = window.AetherI18n
+          ? t("telemetry.cooldowns", "{count} host cooldown(s)", { count: activeCooldowns })
+          : `${activeCooldowns} host cooldown${activeCooldowns > 1 ? "s" : ""}`;
       }
     }
   }
@@ -1268,11 +1450,22 @@
     return true;
   }
 
+  function normalizeSettingsCat(raw) {
+    const val = String(raw || "all").trim().toLowerCase();
+    if (!val || val === "all") return "all";
+    if (val === "appearance" || val === "interface") return "interface";
+    if (val === "general" || val === "downloads") return "downloads";
+    if (val === "browser" || val === "network" || val === "proxies") return "network";
+    if (val === "torrent" || val === "media") return "media";
+    if (val === "debrid" || val === "integrations") return "integrations";
+    return val;
+  }
+
   function ensureSettingsMasonryCols() {
     const grid = $("#view-settings .settings-grid");
     if (!grid) return null;
     if (!settingsCardsOrder) {
-      settingsCardsOrder = Array.from(grid.querySelectorAll(".settings-card[data-settings-group]"));
+      settingsCardsOrder = Array.from(grid.querySelectorAll(".settings-card[data-settings-cat], .settings-card[data-settings-group]"));
     }
     if (!settingsCols) {
       const c0 = document.createElement("div");
@@ -1355,11 +1548,12 @@
     const ctx = ensureSettingsMasonryCols();
     if (!ctx) return;
     const { grid, cols, cards } = ctx;
-    const group = state.settingsGroup || "all";
+    const group = normalizeSettingsCat(state.settingsGroup || "all");
     const visibleCards = [];
     const hiddenCards = [];
     cards.forEach((card) => {
-      const match = group === "all" || card.dataset.settingsGroup === group;
+      const cardCat = normalizeSettingsCat(card.dataset.settingsCat || card.dataset.settingsGroup || "downloads");
+      const match = group === "all" || cardCat === group;
       card.classList.toggle("hidden-group", !match);
       if (match) visibleCards.push(card);
       else hiddenCards.push(card);
@@ -1401,15 +1595,22 @@
     _placeColumnCardsPreservingFocus(cols[1], col1Cards);
   }
 
+  function rebalanceSettingsMasonry() {
+    layoutSettingsMasonry(true);
+  }
+
   function setSettingsGroup(group) {
-    state.settingsGroup = group || "all";
+    state.settingsGroup = normalizeSettingsCat(group || "all");
     $$("#view-settings .settings-filter-pill").forEach((p) => {
-      p.classList.toggle("active", (p.dataset.sgroup || "all") === state.settingsGroup);
+      const pillCat = normalizeSettingsCat(p.dataset.settingsCat || p.dataset.sgroup || "all");
+      p.classList.toggle("active", pillCat === state.settingsGroup);
     });
     const scrollEl = $("#view-settings .settings-scroll");
     if (scrollEl) scrollEl.scrollTop = 0;
-    layoutSettingsMasonry(true);
+    rebalanceSettingsMasonry();
   }
+
+  const setSettingsCategory = setSettingsGroup;
 
   // ---------------- Navigation & Badges ----------------
   const CATEGORY_LABELS = {
@@ -1423,10 +1624,15 @@
     other: "Other",
   };
 
+  function categoryDisplayLabel(cat) {
+    const key = CATEGORY_LABELS[cat] ? `cat.${cat}` : "";
+    return key ? t(key, CATEGORY_LABELS[cat]) : (CATEGORY_LABELS[cat] || cat);
+  }
+
   function syncActiveCategoryChips() {
     const cat = state.filterCategory || "all";
     const show = cat !== "all";
-    const label = `${CATEGORY_LABELS[cat] || cat} ×`;
+    const label = `${categoryDisplayLabel(cat)} ×`;
     ["#dl-active-cat-chip", "#hist-active-cat-chip"].forEach((sel) => {
       const chip = $(sel);
       if (chip) {
@@ -1462,6 +1668,7 @@
     closeTelemetryPopover();
     resetClearDoneConfirm();
     resetClearArchivePwConfirm();
+    resetClearProxiesConfirm();
     resetGrabberClearConfirm();
     resetRemoveConfirm(true);
     if (viewName !== "settings" && state.showArchivePasswords) {
@@ -1502,12 +1709,12 @@
     state.clearDoneConfirmBtnId = null;
     const dlBtn = $("#btn-clear-completed");
     if (dlBtn) {
-      dlBtn.textContent = "Clear Done";
+      dlBtn.textContent = t("dl.clear_done", "Clear Done");
       dlBtn.classList.remove("btn-danger-outline");
     }
     const histBtn = $("#btn-history-clear");
     if (histBtn) {
-      histBtn.textContent = "Clear History";
+      histBtn.textContent = t("history.clear", "Clear History");
       histBtn.classList.remove("btn-danger-outline");
     }
   }
@@ -1526,7 +1733,7 @@
     state.clearDoneConfirmUntil = now + 4000;
     state.clearDoneConfirmBtnId = btnId;
     if (btnEl) {
-      btnEl.textContent = `Remove ${completedCount} from list?`;
+      btnEl.textContent = t("dl.confirm_remove_done", "Remove {count} from list?", { count: completedCount });
       btnEl.classList.add("btn-danger-outline");
     }
     setTimeout(() => {
@@ -1540,7 +1747,7 @@
     state.grabberClearConfirmUntil = 0;
     const btn = $("#btn-grabber-clear");
     if (btn) {
-      btn.textContent = "Clear";
+      btn.textContent = t("grabber.clear", "Clear");
       btn.classList.remove("btn-danger-outline");
     }
   }
@@ -1562,7 +1769,7 @@
     state.grabberClearConfirmUntil = now + 4000;
     const btn = $("#btn-grabber-clear");
     if (btn) {
-      btn.textContent = `Confirm Clear (${count})?`;
+      btn.textContent = t("grabber.confirm_clear", "Confirm Clear ({count})?", { count });
       btn.classList.add("btn-danger-outline");
     }
     setTimeout(() => {
@@ -1634,9 +1841,18 @@
       grabStartBtn.disabled = selectedReadyCount === 0;
       const exceedsDisk = state.diskFreeBytes > 0 && selectedBytes > state.diskFreeBytes;
       grabStartBtn.classList.toggle("disk-warn-cta", exceedsDisk);
-      const labelSpan = grabStartBtn.querySelector("span");
-      if (labelSpan && labelSpan.firstChild && labelSpan.firstChild.nodeType === 3) {
-        labelSpan.firstChild.nodeValue = isGrabFiltered ? "Start Visible (" : "Start Selected (";
+      const prefixSpan = $("#grabber-start-prefix");
+      if (prefixSpan) {
+        prefixSpan.textContent = isGrabFiltered
+          ? t("grabber.start_visible_prefix", "Start Visible (")
+          : t("grabber.start_selected_prefix", "Start Selected (");
+      } else {
+        const labelSpan = grabStartBtn.querySelector("span");
+        if (labelSpan && labelSpan.firstChild && labelSpan.firstChild.nodeType === 3) {
+          labelSpan.firstChild.nodeValue = isGrabFiltered
+            ? t("grabber.start_visible_prefix", "Start Visible (")
+            : t("grabber.start_selected_prefix", "Start Selected (");
+        }
       }
       grabStartBtn.title = exceedsDisk
         ? `Selected ${formatBytes(selectedBytes)} exceeds ${formatBytes(state.diskFreeBytes)} free disk space`
@@ -1651,12 +1867,16 @@
     const retryErrBtn = $("#btn-grabber-retry-failed");
     if (retryErrBtn) {
       retryErrBtn.classList.toggle("hidden", errorGrabbedCount === 0);
-      retryErrBtn.textContent = errorGrabbedCount > 1 ? `Retry Failed (${errorGrabbedCount})` : "Retry Failed";
+      retryErrBtn.textContent = errorGrabbedCount > 1
+        ? t("dl.retry_failed_count", "Retry Failed ({count})", { count: errorGrabbedCount })
+        : t("dl.retry_failed", "Retry Failed");
     }
     const clearErrBtn = $("#btn-grabber-clear-errors");
     if (clearErrBtn) {
       clearErrBtn.classList.toggle("hidden", errorGrabbedCount === 0);
-      clearErrBtn.textContent = errorGrabbedCount > 1 ? `Clear Errors (${errorGrabbedCount})` : "Clear Error";
+      clearErrBtn.textContent = errorGrabbedCount > 1
+        ? t("grabber.clear_errors_count", "Clear Errors ({count})", { count: errorGrabbedCount })
+        : (window.AetherI18n ? t("grabber.clear_errors", "Clear Error") : "Clear Error");
     }
     const batchDirBtn = $("#btn-grabber-batch-dir");
     if (batchDirBtn) batchDirBtn.classList.toggle("hidden", !hasGrabbed);
@@ -1665,8 +1885,8 @@
       toggleSelBtn.classList.toggle("hidden", readyGrabbed.length === 0);
       const allReadySelected = readyGrabbed.length > 0 && selectedReadyCount === readyGrabbed.length;
       toggleSelBtn.textContent = allReadySelected
-        ? (isGrabFiltered ? "Deselect Visible" : "Deselect All")
-        : (isGrabFiltered ? "Select Visible" : "Select All");
+        ? (isGrabFiltered ? t("grabber.deselect_visible", "Deselect Visible") : t("grabber.deselect_all", "Deselect All"))
+        : (isGrabFiltered ? t("grabber.select_visible", "Select Visible") : t("grabber.select_all", "Select All"));
       toggleSelBtn.dataset.mode = allReadySelected ? "deselect" : "select";
     }
     const grabClearBtn = $("#btn-grabber-clear");
@@ -1701,7 +1921,9 @@
     const retryFailedBtn = $("#btn-retry-failed");
     if (retryFailedBtn) {
       retryFailedBtn.classList.toggle("hidden", retryableFailedN === 0);
-      retryFailedBtn.textContent = retryableFailedN > 1 ? `Retry Failed (${retryableFailedN})` : "Retry Failed";
+      retryFailedBtn.textContent = retryableFailedN > 1
+        ? t("dl.retry_failed_count", "Retry Failed ({count})", { count: retryableFailedN })
+        : t("dl.retry_failed", "Retry Failed");
     }
 
     const nowSec = Date.now() / 1000;
@@ -1755,12 +1977,14 @@
     if (state.analyzingCount > 0) {
       pill.classList.remove("hidden");
       beam.classList.add("scanning");
-      const label = `Analyzing ${state.analyzingCount} link${state.analyzingCount > 1 ? "s" : ""}…`;
+      const label = window.AetherI18n
+        ? t("grabber.analyzing_count", "Analyzing {count} link(s)…", { count: state.analyzingCount })
+        : `Analyzing ${state.analyzingCount} link${state.analyzingCount > 1 ? "s" : ""}…`;
       $("#analyzing-text").textContent = label;
       if (omniPill) {
         omniPill.classList.remove("hidden");
         const ot = $("#omnibar-analyzing-text");
-        if (ot) ot.textContent = `Probing ${state.analyzingCount}…`;
+        if (ot) ot.textContent = t("omnibar.probing_count", "Probing {count}…", { count: state.analyzingCount });
       }
     } else {
       pill.classList.add("hidden");
@@ -1779,9 +2003,9 @@
     const isIndet = (d.status === "downloading" && Number(d.total_bytes || 0) <= 0) || isExtract;
     const isEmpty = !isIndet && !isConnecting && pct <= 0.1;
     const pctText = isExtract
-      ? "Extracting…"
+      ? t("dl.status.extracting_ellipsis", "Extracting…")
       : d.status === "seeding"
-        ? "Seeding"
+        ? t("dl.status.seeding", "Seeding")
         : isIndet
           ? (d.status === "downloading" && d.downloaded_bytes > 0 ? formatBytes(d.downloaded_bytes) : "…")
           : `${pct.toFixed(0)}%`;
@@ -1798,11 +2022,19 @@
   }
 
   function downloadStatusLabel(d, queueRanks) {
-    if (d.status === "extracting") return "Extracting";
-    if (d.status === "seeding") return "Seeding";
+    if (d.status === "extracting") return t("dl.status.extracting", "Extracting");
+    if (d.status === "seeding") return t("dl.status.seeding", "Seeding");
     if (d.status === "queued" && queueRanks && queueRanks.has(d.id)) {
-      return `Queued #${queueRanks.get(d.id)}`;
+      return t("dl.status.queued_rank", "Queued #{rank}", { rank: queueRanks.get(d.id) });
     }
+    const statusMap = {
+      downloading: ["dl.status.downloading", "Downloading"],
+      queued: ["dl.status.queued", "Queued"],
+      paused: ["dl.status.paused", "Paused"],
+      completed: ["dl.status.completed", "Completed"],
+      failed: ["dl.status.failed", "Failed"],
+    };
+    if (statusMap[d.status]) return t(statusMap[d.status][0], statusMap[d.status][1]);
     return d.status.charAt(0).toUpperCase() + d.status.slice(1);
   }
 
@@ -1833,16 +2065,17 @@
     const nowSec = Date.now() / 1000;
     const quotaRem = d.status === "paused" && d.quota_reset_at > nowSec ? Math.ceil(d.quota_reset_at - nowSec) : 0;
     const quotaChipHtml = quotaRem > 0
-      ? `<button type="button" class="chip status-quota-wait clickable" data-dl-act="open-quotas" data-id="${esc(d.id)}" data-quota-reset="${esc(d.quota_reset_at)}" title="Click to view Host Quotas">Resets in ${esc(formatCountdown(quotaRem))}</button>`
+      ? `<button type="button" class="chip status-quota-wait clickable" data-dl-act="open-quotas" data-id="${esc(d.id)}" data-quota-reset="${esc(d.quota_reset_at)}" title="Click to view Host Quotas">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(quotaRem) }))}</button>`
       : "";
     const torrentMetaHtml = d.engine === "torrent" && (d.status === "downloading" || d.status === "seeding")
-      ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>Fetching metadata…</span>` : ""}<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
+      ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>${esc(t("dl.card.fetching_meta", "Fetching metadata…"))}</span>` : ""}<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
       : "";
     const chunkCountBadge = d.status === "downloading" && d.chunks && d.chunks.length > 1
       ? `<span>•</span><span class="chip chip-chunks" title="${d.chunks.length} parallel connections">${d.chunks.length}×</span>`
       : "";
 
     const chunkStrip = buildChunkStripHtml(d);
+    const routeChip = routeChipHtml(d);
 
     const inspectedCls = state.inspectedId === d.id ? " inspected" : "";
     const isConfirmingRm = state.removeConfirmId === d.id && (d.status === "downloading" || d.status === "extracting");
@@ -1856,7 +2089,8 @@
             <div class="dl-title-row">
               <span class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</span>
               <span data-role="live-chip-wrap">${d.is_live ? `<span class="chip status-live">● LIVE</span>` : ""}</span>
-              <span data-role="lock-chip-wrap">${needsArchivePassword(d) ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">🔒 Password</button>` : ""}</span>
+              <span data-role="lock-chip-wrap">${needsArchivePassword(d) ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">${esc(t("dl.card.password_chip", "🔒 Password"))}</button>` : ""}</span>
+              <span data-role="route-chip-wrap">${routeChip}</span>
               <span class="chip status-${esc(d.status)}" data-role="status-chip">${esc(statusLabel)}</span>
               <span data-role="quota-chip-wrap">${quotaChipHtml}</span>
             </div>
@@ -1870,16 +2104,16 @@
               ${bitrateMeta}
               ${torrentMetaHtml}
             </div>
-            <div class="dl-error-line" data-role="error-line" title="${esc(d.error || "")}">${d.error ? esc(d.error) : ""}</div>
+            <div class="dl-error-line" data-role="error-line" title="${esc(redactProxyDisplay(d.error || ""))}">${d.error ? esc(redactProxyDisplay(d.error)) : ""}</div>
           </div>
           <div class="dl-actions">
             <span class="dl-meta-mono" data-role="pct">${esc(pctText)}</span>
             <span data-role="primary-btn">${primaryActionButtonHtml(d)}</span>
-            <button class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${d.status === "completed" ? "Show in Folder" : "Open Folder"}">
+            <button class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(d.status === "completed" ? t("inspector.show_folder", "Show in Folder") : t("history.open_folder", "Open Folder"))}">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
             </button>
             <button class="icon-btn danger${isConfirmingRm ? " confirming" : ""}" data-dl-act="remove" data-id="${esc(d.id)}" title="${isConfirmingRm ? "Click again to cancel & remove transfer" : "Remove (Shift+Click skips confirm)"}">
-              ${isConfirmingRm ? "Cancel?" : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>`}
+              ${isConfirmingRm ? esc(t("dl.card.cancel_confirm", "Cancel?")) : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>`}
             </button>
           </div>
         </div>
@@ -1917,8 +2151,17 @@
       if (lockWrap.dataset.prevLock !== nextLock) {
         lockWrap.dataset.prevLock = nextLock;
         lockWrap.innerHTML = showLock
-          ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">🔒 Password</button>`
+          ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">${esc(t("dl.card.password_chip", "🔒 Password"))}</button>`
           : "";
+      }
+    }
+
+    const routeWrap = card.querySelector('[data-role="route-chip-wrap"]');
+    if (routeWrap) {
+      const nextRouteHtml = routeChipHtml(d);
+      if (routeWrap.dataset.prevRoute !== nextRouteHtml) {
+        routeWrap.dataset.prevRoute = nextRouteHtml;
+        routeWrap.innerHTML = nextRouteHtml;
       }
     }
 
@@ -1942,7 +2185,7 @@
       const nowSec = Date.now() / 1000;
       const quotaRem = d.status === "paused" && d.quota_reset_at > nowSec ? Math.ceil(d.quota_reset_at - nowSec) : 0;
       const qHtml = quotaRem > 0
-        ? `<button type="button" class="chip status-quota-wait clickable" data-dl-act="open-quotas" data-id="${esc(d.id)}" data-quota-reset="${esc(d.quota_reset_at)}" title="Click to view Host Quotas">Resets in ${esc(formatCountdown(quotaRem))}</button>`
+        ? `<button type="button" class="chip status-quota-wait clickable" data-dl-act="open-quotas" data-id="${esc(d.id)}" data-quota-reset="${esc(d.quota_reset_at)}" title="Click to view Host Quotas">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(quotaRem) }))}</button>`
         : "";
       if (qWrap.dataset.prevQ !== qHtml) {
         qWrap.dataset.prevQ = qHtml;
@@ -1962,7 +2205,7 @@
     const qualityMeta = d.quality_label && d.quality_label !== "Direct" ? `<span>•</span><span>${esc(d.quality_label)}</span>` : "";
     const bitrateMeta = d.bitrate_kbps > 0 ? `<span>•</span><span class="dl-meta-mono">${esc(formatBitrate(d.bitrate_kbps))}</span>` : "";
     const torrentMetaHtml = d.engine === "torrent" && (d.status === "downloading" || d.status === "seeding")
-      ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>Fetching metadata…</span>` : ""}<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
+      ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>${esc(t("dl.card.fetching_meta", "Fetching metadata…"))}</span>` : ""}<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
       : "";
     const chunkCountBadge = d.status === "downloading" && d.chunks && d.chunks.length > 1
       ? `<span>•</span><span class="chip chip-chunks" title="${d.chunks.length} parallel connections">${d.chunks.length}×</span>`
@@ -1991,14 +2234,14 @@
         rmBtn.classList.toggle("confirming", wantConfirm);
         rmBtn.title = wantConfirm ? "Click again to cancel & remove transfer" : "Remove (Shift+Click skips confirm)";
         rmBtn.innerHTML = wantConfirm
-          ? "Cancel?"
+          ? esc(t("dl.card.cancel_confirm", "Cancel?"))
           : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>`;
       }
     }
 
     const errLine = card.querySelector('[data-role="error-line"]');
     if (errLine) {
-      const nextErr = d.error || "";
+      const nextErr = redactProxyDisplay(d.error || "");
       if (errLine.textContent !== nextErr) {
         errLine.textContent = nextErr;
         errLine.title = nextErr;
@@ -2086,15 +2329,15 @@
       container.innerHTML = `
         <div class="empty-state glass-surface">
           <div class="empty-orb">${categoryIcon(state.filterCategory === "all" ? "other" : state.filterCategory)}</div>
-          <h3>${hasFilteredItems ? "No Matching Transfers" : "Ready for Any Download Link"}</h3>
-          <p>${hasFilteredItems
-            ? "No transfers match the active status, category, or search filter."
-            : "Paste direct HTTP/FTP links, YouTube/streaming playlists, MEGA, BitTorrent magnets, or [01-10] sequences above—or copy any URL and Clipboard Watch will catch it."}</p>
+          <h3>${esc(hasFilteredItems ? t("dl.empty.filtered_title", "No Matching Transfers") : t("dl.empty.ready_title", "Ready for Any Download Link"))}</h3>
+          <p>${esc(hasFilteredItems
+            ? t("dl.empty.filtered_desc", "No transfers match the active status, category, or search filter.")
+            : t("dl.empty.ready_desc", "Paste direct HTTP/FTP links, YouTube/streaming playlists, MEGA, BitTorrent magnets, or [01-10] sequences above—or copy any URL and Clipboard Watch will catch it."))}</p>
           <div class="empty-actions">
             ${hasFilteredItems
-              ? `<button class="glass-btn subtle" data-empty-act="clear-filters" type="button">Show All Transfers</button>`
-              : `<button class="glass-btn primary glow-cta" data-empty-act="paste-grab" type="button">Paste from Clipboard</button>
-                 <button class="glass-btn subtle" data-empty-act="import-file" type="button">Import Links / .torrent…</button>`}
+              ? `<button class="glass-btn subtle" data-empty-act="clear-filters" type="button">${esc(t("dl.empty.show_all", "Show All Transfers"))}</button>`
+              : `<button class="glass-btn primary glow-cta" data-empty-act="paste-grab" type="button">${esc(t("common.paste_clipboard", "Paste from Clipboard"))}</button>
+                 <button class="glass-btn subtle" data-empty-act="import-file" type="button">${esc(t("common.import_links_torrent", "Import Links / .torrent…"))}</button>`}
           </div>
         </div>`;
       return;
@@ -2126,18 +2369,18 @@
           <div class="grab-fields">
             <div class="dl-title-row">
               <span class="dl-filename" title="${esc(g.url)}">${esc(g.url)}</span>
-              <span class="chip status-failed">Extraction Error</span>
+              <span class="chip status-failed">${esc(t("grabber.card.extraction_error", "Extraction Error"))}</span>
             </div>
             <div class="dl-meta-row">
               <span>${esc(g.package_name)}</span>
               <span>•</span>
-              <span style="color:var(--accent-rose)">${esc(g.error || "Could not analyze link")}</span>
+              <span style="color:var(--accent-rose)">${esc(redactProxyDisplay(g.error || t("grabber.card.could_not_analyze", "Could not analyze link")))}</span>
             </div>
           </div>
           <div class="grab-controls">
-            ${g.can_open_browser ? `<button class="glass-btn primary glow-cta compact-btn" data-grab-verify-app="${esc(g.id)}" data-url="${esc(g.url)}" type="button" title="Complete human verification inside AetherDL with ad/popup blocking; solved cookies are reused automatically">Verify in App</button><button class="glass-btn subtle open-browser-btn" data-grab-open-browser="${esc(g.url)}" type="button" title="Open link in external system browser">Browser</button>` : ""}
-            <button class="glass-btn subtle compact-btn" data-grab-retry="${esc(g.id)}" type="button" title="Re-analyze this link">Retry</button>
-            <button class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="Remove">
+            ${g.can_open_browser ? `<button class="glass-btn primary glow-cta compact-btn" data-grab-verify-app="${esc(g.id)}" data-url="${esc(g.url)}" type="button" title="Complete human verification inside AetherDL with ad/popup blocking; solved cookies are reused automatically">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button><button class="glass-btn subtle open-browser-btn" data-grab-open-browser="${esc(g.url)}" type="button" title="Open link in external system browser">${esc(t("grabber.card.browser_btn", "Browser"))}</button>` : ""}
+            <button class="glass-btn subtle compact-btn" data-grab-retry="${esc(g.id)}" type="button" title="${esc(t("inspector.retry", "Re-analyze this link"))}">${esc(t("inspector.retry", "Retry"))}</button>
+            <button class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="${esc(t("ctx.remove_grabber", "Remove"))}">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
             </button>
           </div>
@@ -2149,7 +2392,7 @@
 
     const containerSelect = (!isAudioMode && g.available_containers && g.available_containers.length > 0)
       ? `<select class="glass-select" data-custom-select="true" data-compact="true" data-grab-container="${esc(g.id)}" title="Container Format">
-          ${g.available_containers.map((c) => `<option value="${esc(c.id)}" ${c.id === g.selected_container ? "selected" : ""}>${esc(c.id === "auto" ? "Container: Auto" : c.label)}</option>`).join("")}
+          ${g.available_containers.map((c) => `<option value="${esc(c.id)}" ${c.id === g.selected_container ? "selected" : ""}>${esc(c.id === "auto" ? t("grabber.card.container_auto", "Container: Auto") : c.label)}</option>`).join("")}
          </select>`
       : "";
 
@@ -2161,31 +2404,31 @@
 
     const codecSelect = (!isAudioMode && g.available_codecs && g.available_codecs.length > 0)
       ? `<select class="glass-select" data-custom-select="true" data-compact="true" data-grab-codec="${esc(g.id)}" title="Video Codec">
-          ${g.available_codecs.map((c) => `<option value="${esc(c.id)}" ${c.id === g.selected_codec ? "selected" : ""}>${esc(c.id === "auto" ? "Codec: Auto" : c.label)}</option>`).join("")}
+          ${g.available_codecs.map((c) => `<option value="${esc(c.id)}" ${c.id === g.selected_codec ? "selected" : ""}>${esc(c.id === "auto" ? t("grabber.card.codec_auto", "Codec: Auto") : c.label)}</option>`).join("")}
          </select>`
       : "";
 
     const liveStartToggle = g.is_live
-      ? `<button type="button" class="glass-btn subtle live-toggle-btn ${g.live_from_start ? "active" : ""}" data-grab-live-start="${esc(g.id)}" data-val="${g.live_from_start ? "1" : "0"}" title="Record livestream from beginning of DVR buffer (if supported)">From Start</button>`
+      ? `<button type="button" class="glass-btn subtle live-toggle-btn ${g.live_from_start ? "active" : ""}" data-grab-live-start="${esc(g.id)}" data-val="${g.live_from_start ? "1" : "0"}" title="Record livestream from beginning of DVR buffer (if supported)">${esc(t("grabber.card.from_start", "From Start"))}</button>`
       : "";
 
     const sizeBadge = g.is_live
       ? `<span class="chip status-live">● LIVE</span>`
       : g.was_live
-        ? `<span class="chip">VOD Stream</span>`
+        ? `<span class="chip">${esc(t("grabber.card.vod_stream", "VOD Stream"))}</span>`
         : "";
 
     const sizeText = g.is_live
-      ? "Live Stream"
-      : (g.size_bytes > 0 ? `${g.size_estimated ? "~" : ""}${formatBytes(g.size_bytes)}` : "Size auto");
+      ? t("grabber.card.live_stream", "Live Stream")
+      : (g.size_bytes > 0 ? `${g.size_estimated ? "~" : ""}${formatBytes(g.size_bytes)}` : t("grabber.card.size_auto", "Size auto"));
     const bitrateText = formatBitrate(g.bitrate_kbps);
 
     const speedBadge = g.speed_tier === "debrid"
-      ? `<span class="chip status-debrid" title="Unlocked via Debrid multi-chunk CDN">⚡ Debrid</span>`
+      ? `<span class="chip status-debrid" title="Unlocked via Debrid multi-chunk CDN">${esc(t("grabber.card.debrid", "⚡ Debrid"))}</span>`
       : g.speed_tier === "throttled"
-        ? `<span class="chip status-throttled" title="Free host limits speed/connections — pick another mirror or connect Debrid if available">Slow Free Tier</span>`
+        ? `<span class="chip status-throttled" title="Free host limits speed/connections — pick another mirror or connect Debrid if available">${esc(t("grabber.card.slow_tier", "Slow Free Tier"))}</span>`
         : g.speed_tier === "fast" && state.grabbed.length > 1
-          ? `<span class="chip status-fast" title="Fast uncapped mirror">Fast Mirror</span>`
+          ? `<span class="chip status-fast" title="Fast uncapped mirror">${esc(t("grabber.card.fast_mirror", "Fast Mirror"))}</span>`
           : "";
 
     const customDirChip = g.save_dir && state.settings.download_dir && g.save_dir !== state.settings.download_dir
@@ -2199,6 +2442,7 @@
         <div class="grab-fields">
           <div class="grab-title-wrap">
             <input type="text" class="grab-name-input" data-grab-name="${esc(g.id)}" value="${esc(g.filename)}" />
+            ${routeChipHtml(g)}
             ${speedBadge}
             ${sizeBadge}
           </div>
@@ -2245,11 +2489,14 @@
 
     if (!state.grabbed.length) {
       if (state.analyzingCount > 0) {
+        const anTitle = window.AetherI18n
+          ? t("grabber.analyzing_empty_title", "Analyzing {count} Link(s)…", { count: state.analyzingCount })
+          : `Analyzing ${state.analyzingCount} Link${state.analyzingCount > 1 ? "s" : ""}…`;
         container.innerHTML = `
           <div class="empty-state glass-surface">
             <div class="empty-orb">${categoryIcon("software")}</div>
-            <h3>Analyzing ${state.analyzingCount} Link${state.analyzingCount > 1 ? "s" : ""}…</h3>
-            <p>Inspecting file metadata, available formats, mirrors, and Debrid eligibility. Results will appear here as soon as probing finishes.</p>
+            <h3>${esc(anTitle)}</h3>
+            <p>${esc(t("grabber.analyzing_empty_desc", "Inspecting file metadata, available formats, mirrors, and Debrid eligibility. Results will appear here as soon as probing finishes."))}</p>
             <div class="progress-track indeterminate analyzing-empty-track">
               <div class="progress-fill"></div>
             </div>
@@ -2259,12 +2506,12 @@
       container.innerHTML = `
         <div class="empty-state glass-surface">
           <div class="empty-orb">${categoryIcon("software")}</div>
-          <h3>LinkGrabber is Clear</h3>
-          <p>Paste URLs in the Omnibar, drop a <code>.txt</code> or <code>.torrent</code> file, or copy any link to stage packages and pick formats before downloading.</p>
+          <h3>${esc(t("grabber.empty_title", "LinkGrabber is Clear"))}</h3>
+          <p>${esc(t("grabber.empty_desc", "Paste URLs in the Omnibar, drop a .txt or .torrent file, or copy any link to stage packages and pick formats before downloading."))}</p>
           <div class="empty-actions">
-            <button class="glass-btn primary glow-cta" data-grab-empty-act="paste-grab" type="button">Paste from Clipboard</button>
-            <button class="glass-btn subtle" data-grab-empty-act="import-file" type="button">Import Links / .torrent…</button>
-            <button class="glass-btn subtle" data-grab-empty-act="batch-gen" type="button">Batch Generator…</button>
+            <button class="glass-btn primary glow-cta" data-grab-empty-act="paste-grab" type="button">${esc(t("common.paste_clipboard", "Paste from Clipboard"))}</button>
+            <button class="glass-btn subtle" data-grab-empty-act="import-file" type="button">${esc(t("common.import_links_torrent", "Import Links / .torrent…"))}</button>
+            <button class="glass-btn subtle" data-grab-empty-act="batch-gen" type="button">${esc(t("grabber.batch_gen_btn", "Batch Generator…"))}</button>
           </div>
         </div>`;
       return;
@@ -2281,13 +2528,17 @@
       : state.grabbed;
 
     if (!visibleGrabbed.length) {
+      const noMatchDesc = t("grabber.no_match_desc", "No staged links match {query}.", { query: "__Q__" })
+        .split("__Q__")
+        .map(esc)
+        .join(`<strong>${esc(state.searchGrabber)}</strong>`);
       container.innerHTML = `
         <div class="empty-state glass-surface">
           <div class="empty-orb">${categoryIcon("software")}</div>
-          <h3>No Matching Staged Links</h3>
-          <p>No staged links match <strong>${esc(state.searchGrabber)}</strong>.</p>
+          <h3>${esc(t("grabber.no_match_title", "No Matching Staged Links"))}</h3>
+          <p>${noMatchDesc}</p>
           <div class="empty-actions">
-            <button class="glass-btn subtle" data-grab-empty-act="clear-search" type="button">Clear Search</button>
+            <button class="glass-btn subtle" data-grab-empty-act="clear-search" type="button">${esc(t("grabber.clear_search", "Clear Search"))}</button>
           </div>
         </div>`;
       return;
@@ -2325,7 +2576,7 @@
               <svg class="pkg-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6" stroke-linecap="round"/></svg>
               <input type="checkbox" class="grab-checkbox" data-pkg-check="${esc(pkgName)}" ${allChecked ? "checked" : ""} ${readyItems.length === 0 ? "disabled" : ""} />
               <span class="pkg-title" title="${esc(pkgName)}">${esc(pkgName)}</span>
-              <span class="chip">${items.length} files${totalBytes > 0 ? ` • ${items.some((i) => i.size_estimated) ? "~" : ""}${esc(formatBytes(totalBytes))}` : ""}</span>
+              <span class="chip">${esc(t("grabber.pkg_files", "{count} files", { count: items.length }))}${totalBytes > 0 ? ` • ${items.some((i) => i.size_estimated) ? "~" : ""}${esc(formatBytes(totalBytes))}` : ""}</span>
               ${readyItems.length > 0 ? `<button class="icon-btn" data-pkg-start="${esc(pkgName)}" title="${pkgStartTip}" type="button"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>` : ""}
               <button class="icon-btn" data-pkg-dir="${esc(pkgName)}" title="${pkgDirTip}" type="button">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
@@ -2369,8 +2620,8 @@
       return Number(b.completed_at || b.created_at || 0) - Number(a.completed_at || a.created_at || 0);
     });
 
-    const sig = `${allCompleted.length}|${state.filterCategory}|${q}|${histSort}|` +
-      completed.map((d) => `${d.id}:${d.filename}:${d.total_bytes}:${d.completed_at}:${d.save_dir}:${needsArchivePassword(d) ? 1 : 0}:${d.error || ""}`).join(",");
+    const sig = `${allCompleted.length}|${state.filterCategory}|${q}|${histSort}|${state.lastAppliedEffLang}|` +
+      completed.map((d) => `${d.id}:${d.filename}:${d.total_bytes}:${d.completed_at}:${d.save_dir}:${needsArchivePassword(d) ? 1 : 0}:${d.route_id || ""}:${d.route_label || ""}:${d.error || ""}`).join(",");
     if (sig === state.renderedHistorySig) return;
     state.renderedHistorySig = sig;
     const prevScroll = container.scrollTop || 0;
@@ -2380,11 +2631,11 @@
       container.innerHTML = `
         <div class="empty-state glass-surface">
           <div class="empty-orb">${categoryIcon("archive")}</div>
-          <h3>${hasFiltered ? "No Matching Completed Downloads" : "No Completed Downloads Yet"}</h3>
-          <p>${hasFiltered
-            ? "No finished transfers match the active category or search query."
-            : "Finished transfers will appear here with quick open, SHA-256 checksum verification, folder reveal, and re-download controls."}</p>
-          ${hasFiltered ? `<div class="empty-actions"><button class="glass-btn subtle" data-hist-empty-act="clear-search" type="button">Clear Filter</button></div>` : ""}
+          <h3>${esc(hasFiltered ? t("dl.empty.filtered_title", "No Matching Completed Downloads") : t("history.empty_title", "No Completed Downloads Yet"))}</h3>
+          <p>${esc(hasFiltered
+            ? t("dl.empty.filtered_desc", "No finished transfers match the active category or search query.")
+            : t("history.empty_desc", "Finished transfers will appear here with quick open, SHA-256 checksum verification, folder reveal, and re-download controls."))}</p>
+          ${hasFiltered ? `<div class="empty-actions"><button class="glass-btn subtle" data-hist-empty-act="clear-search" type="button">${esc(t("dl.empty.show_all", "Clear Filter"))}</button></div>` : ""}
         </div>`;
       return;
     }
@@ -2395,7 +2646,8 @@
         <div class="grab-fields">
           <div class="dl-title-row">
             <span class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</span>
-            ${needsArchivePassword(d) ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password and extract">🔒 Password</button>` : ""}
+            ${routeChipHtml(d)}
+            ${needsArchivePassword(d) ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password and extract">${esc(t("dl.card.password_chip", "🔒 Password"))}</button>` : ""}
           </div>
           <div class="dl-meta-row">
             <span class="dl-meta-mono">${esc(formatBytes(d.total_bytes))}</span>
@@ -2404,23 +2656,23 @@
             <span>•</span>
             <span class="history-save-dir" title="${esc(d.save_dir)}">${esc(d.save_dir)}</span>
           </div>
-          ${d.error ? `<div class="history-warn-line" title="${esc(d.error)}">${esc(d.error)}</div>` : ""}
+          ${d.error ? `<div class="history-warn-line" title="${esc(redactProxyDisplay(d.error))}">${esc(redactProxyDisplay(d.error))}</div>` : ""}
         </div>
         <div class="grab-controls">
-          <button class="glass-btn subtle" data-dl-act="open-file" data-id="${esc(d.id)}">Open</button>
-          <button class="icon-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="Inspect &amp; Verify SHA-256">
+          <button class="glass-btn subtle" data-dl-act="open-file" data-id="${esc(d.id)}">${esc(t("history.open_btn", "Open"))}</button>
+          <button class="icon-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(t("ctx.inspect_sha", "Inspect & Verify SHA-256"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
           </button>
-          <button class="icon-btn" data-dl-act="redownload" data-id="${esc(d.id)}" title="Re-download">
+          <button class="icon-btn" data-dl-act="redownload" data-id="${esc(d.id)}" title="${esc(t("inspector.redownload", "Re-download"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
           </button>
-          <button class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="Open Folder">
+          <button class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(t("history.open_folder", "Open Folder"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
           </button>
-          <button class="icon-btn" data-dl-act="copy-url" data-id="${esc(d.id)}" title="Copy URL">
+          <button class="icon-btn" data-dl-act="copy-url" data-id="${esc(d.id)}" title="${esc(t("ctx.copy_url", "Copy URL"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
           </button>
-          <button class="icon-btn danger" data-dl-act="remove" data-id="${esc(d.id)}" title="Remove from History">
+          <button class="icon-btn danger" data-dl-act="remove" data-id="${esc(d.id)}" title="${esc(t("ctx.remove_history", "Remove from History"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
@@ -2457,8 +2709,8 @@
     const clean = String(expected || "").trim().toLowerCase();
     if (!sha256 || !clean) return "";
     return sha256.toLowerCase() === clean
-      ? `<span class="chip status-completed">✓ SHA-256 Match Verified</span>`
-      : `<span class="chip status-failed">✕ Checksum Mismatch</span>`;
+      ? `<span class="chip status-completed">${esc(t("inspector.sha_match", "✓ SHA-256 Match Verified"))}</span>`
+      : `<span class="chip status-failed">${esc(t("inspector.sha_mismatch", "✕ Checksum Mismatch"))}</span>`;
   }
 
   function buildInspectorChunksBlockHtml(item) {
@@ -2466,7 +2718,7 @@
       return "";
     }
     return `<div class="insp-block" id="insp-chunks-block">
-      <div class="insp-label">Parallel Chunk Connections (${item.chunks.length})</div>
+      <div class="insp-label">${esc(t("inspector.parallel_chunks", "Parallel Chunk Connections ({count})", { count: item.chunks.length }))}</div>
       <div class="chunk-bars-list" id="insp-chunks">
         ${item.chunks.map((c, idx) => {
           const start = Number(c.start || 0);
@@ -2474,8 +2726,9 @@
           const cur = Number(c.current || 0);
           const span = Math.max(1, end - start + 1);
           const cpct = Math.max(0, Math.min(100, ((cur - start) / span) * 100));
+          const num = (c.id !== undefined ? c.id : idx) + 1;
           return `<div class="chunk-bar-row">
-            <span class="chunk-label">Chunk ${(c.id !== undefined ? c.id : idx) + 1}</span>
+            <span class="chunk-label">${esc(t("inspector.chunk_num", "Chunk {num}", { num }))}</span>
             <div class="progress-track"><div class="progress-fill" style="width:${cpct.toFixed(1)}%"></div></div>
             <span class="chunk-pct">${cpct.toFixed(0)}%</span>
           </div>`;
@@ -2563,20 +2816,27 @@
       const destEl = $("#insp-dest-val");
       const errBlock = $("#insp-error-block");
       const errVal = $("#insp-error-val");
+      const routeBlock = $("#insp-route-block");
+      const routeVal = $("#insp-route-val");
       const mediaBlock = $("#insp-media-block");
       const mediaVal = $("#insp-media-val");
       if (statusEl) {
-        statusEl.textContent = `${item.status.toUpperCase()} • ${engineLabel(item)} (${item.quality_label})`;
+        statusEl.textContent = `${downloadStatusLabel(item).toUpperCase()} • ${engineLabel(item)} (${item.quality_label})`;
+      }
+      if (routeBlock && routeVal) {
+        const hasProxyRoute = !!(item.route_label && String(item.route_label).trim() && (item.route_id || "direct") !== "direct");
+        routeBlock.classList.toggle("hidden", !hasProxyRoute);
+        routeVal.innerHTML = hasProxyRoute ? routeChipHtml(item) : "";
       }
       if (bytesEl) {
-        bytesEl.textContent = `${formatBytes(item.downloaded_bytes)} / ${item.total_bytes > 0 ? formatBytes(item.total_bytes) : "Unknown"}`;
+        bytesEl.textContent = `${formatBytes(item.downloaded_bytes)} / ${item.total_bytes > 0 ? formatBytes(item.total_bytes) : t("common.unknown", "Unknown")}`;
       }
       if (destEl) {
         destEl.textContent = `${item.save_dir}/${item.filename}`;
       }
       if (errBlock && errVal) {
         errBlock.classList.toggle("hidden", !item.error);
-        errVal.textContent = item.error || "";
+        errVal.textContent = redactProxyDisplay(item.error || "");
       }
       const lockBlockEl = $("#insp-lock-block");
       if (lockBlockEl) {
@@ -2613,7 +2873,8 @@
             const cur = Number(c.current || 0);
             const span = Math.max(1, end - start + 1);
             const cpct = Math.max(0, Math.min(100, ((cur - start) / span) * 100));
-            const nextLbl = `Chunk ${(c.id !== undefined ? c.id : idx) + 1}`;
+            const num = (c.id !== undefined ? c.id : idx) + 1;
+            const nextLbl = t("inspector.chunk_num", "Chunk {num}", { num });
             if (labels[idx] && labels[idx].textContent !== nextLbl) labels[idx].textContent = nextLbl;
             fills[idx].style.width = `${cpct.toFixed(1)}%`;
             if (pcts[idx]) pcts[idx].textContent = `${cpct.toFixed(0)}%`;
@@ -2638,36 +2899,42 @@
     const shaVerifyBadge = shaBadgeHtml(item.sha256, state.shaExpected);
     const shaBlock = item.status === "completed"
       ? `<div class="insp-block">
-           <div class="insp-label">SHA-256 Integrity Checksum</div>
+           <div class="insp-label">${esc(t("inspector.sha_title", "SHA-256 Integrity Checksum"))}</div>
            ${item.sha256
              ? `<div class="sha-hash-box">${esc(item.sha256)}</div>
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                  <button class="glass-btn subtle" id="btn-insp-copy-sha">Copy Hash</button>
+                  <button class="glass-btn subtle" id="btn-insp-copy-sha">${esc(t("inspector.sha_copy", "Copy Hash"))}</button>
                   <span id="insp-sha-badge">${shaVerifyBadge}</span>
                 </div>
-                <input type="text" class="glass-input" id="insp-sha-expected" placeholder="Paste expected SHA-256 to compare…" value="${esc(state.shaExpected)}" style="margin-top:4px;font-size:12px" />`
+                <input type="text" class="glass-input" id="insp-sha-expected" placeholder="${esc(t("inspector.sha_placeholder", "Paste expected SHA-256 to compare…"))}" value="${esc(state.shaExpected)}" style="margin-top:4px;font-size:12px" />`
              : `<button class="glass-btn subtle" id="btn-insp-calc-sha" ${state.shaComputingId === item.id ? "disabled" : ""}>
-                  ${state.shaComputingId === item.id ? "Computing SHA-256…" : "Compute SHA-256 Checksum"}
+                  ${esc(state.shaComputingId === item.id ? t("inspector.sha_computing", "Computing SHA-256…") : t("inspector.sha_compute", "Compute SHA-256 Checksum"))}
                 </button>`}
          </div>`
       : "";
 
     const errorBlock = `<div class="insp-block${item.error ? "" : " hidden"}" id="insp-error-block">
-           <div class="insp-label">Error Details</div>
-           <div class="insp-value" id="insp-error-val" style="color:var(--accent-rose)">${esc(item.error || "")}</div>
+           <div class="insp-label">${esc(t("inspector.error_details", "Error Details"))}</div>
+           <div class="insp-value" id="insp-error-val" style="color:var(--accent-rose)">${esc(redactProxyDisplay(item.error || ""))}</div>
+         </div>`;
+
+    const hasProxyRoute = !!(item.route_label && String(item.route_label).trim() && (item.route_id || "direct") !== "direct");
+    const routeBlock = `<div class="insp-block${hasProxyRoute ? "" : " hidden"}" id="insp-route-block">
+           <div class="insp-label">${esc(t("inspector.route_label", "Assigned Route"))}</div>
+           <div class="insp-value" id="insp-route-val">${hasProxyRoute ? routeChipHtml(item) : ""}</div>
          </div>`;
 
     const lockBlock = `<div class="insp-block${needsArchivePassword(item) ? "" : " hidden"}" id="insp-lock-block">
-           <div class="insp-label">Archive Encryption</div>
-           <div class="insp-value" style="color:var(--accent-amber)">🔒 Password-protected archive</div>
+           <div class="insp-label">${esc(t("inspector.enc_title", "Archive Encryption"))}</div>
+           <div class="insp-value" style="color:var(--accent-amber)">${esc(t("inspector.enc_protected", "🔒 Password-protected archive"))}</div>
            <div style="margin-top:6px">
-             <button class="glass-btn subtle" id="btn-insp-archive-pw" type="button">${item.status === "completed" ? "Extract with Password…" : "Set Archive Password…"}</button>
+             <button class="glass-btn subtle" id="btn-insp-archive-pw" type="button">${esc(item.status === "completed" ? t("inspector.enc_extract", "Extract with Password…") : t("inspector.enc_set", "Set Archive Password…"))}</button>
            </div>
          </div>`;
 
     const torrentBlock = item.engine === "torrent"
       ? `<div class="insp-block">
-           <div class="insp-label">BitTorrent Swarm</div>
+           <div class="insp-label">${esc(t("inspector.swarm_title", "BitTorrent Swarm"))}</div>
            <div class="insp-value" id="insp-swarm-val">Seeders: ${item.seeders || 0} • Peers: ${item.peers || 0} • ↑ ${esc(formatSpeed(item.upload_bps || 0))} • Ratio ${Number(item.share_ratio || 0).toFixed(2)}</div>
          </div>`
       : "";
@@ -2675,17 +2942,18 @@
     const confirmDelete = state.deleteConfirmId === item.id;
     bodyEl.innerHTML = `
       <div class="insp-block">
-        <div class="insp-label">Status &amp; Engine</div>
-        <div class="insp-value" id="insp-status-val">${esc(item.status.toUpperCase())} • ${esc(engineLabel(item))} (${esc(item.quality_label)})</div>
+        <div class="insp-label">${esc(t("inspector.status_engine", "Status & Engine"))}</div>
+        <div class="insp-value" id="insp-status-val">${esc(downloadStatusLabel(item).toUpperCase())} • ${esc(engineLabel(item))} (${esc(item.quality_label)})</div>
       </div>
+      ${routeBlock}
       ${errorBlock}
       ${lockBlock}
       <div class="insp-block">
         <div class="insp-progress-head">
-          <div class="insp-label">Transferred</div>
+          <div class="insp-label">${esc(t("inspector.transferred", "Transferred"))}</div>
           <span class="dl-meta-mono" id="insp-progress-pct">${esc(pctText)}</span>
         </div>
-        <div class="insp-value" id="insp-bytes-val">${esc(formatBytes(item.downloaded_bytes))} / ${item.total_bytes > 0 ? esc(formatBytes(item.total_bytes)) : "Unknown"}</div>
+        <div class="insp-value" id="insp-bytes-val">${esc(formatBytes(item.downloaded_bytes))} / ${item.total_bytes > 0 ? esc(formatBytes(item.total_bytes)) : esc(t("common.unknown", "Unknown"))}</div>
         <div class="dl-meta-mono" id="insp-speed-eta" style="font-size:11.5px;color:var(--accent-cyan)">${item.status === "downloading" ? `${esc(formatSpeed(item.speed_bps))} • ETA ${esc(formatEta(item.eta_seconds))}` : ""}</div>
         <div class="progress-track insp-progress-track status-${esc(item.status)} ${isIndet ? "indeterminate" : ""} ${isConnecting ? "connecting" : ""} ${isEmpty ? "is-empty" : ""}" id="insp-progress-track">
           <div class="progress-fill" id="insp-progress-fill" style="width:${pct.toFixed(1)}%"></div>
@@ -2693,16 +2961,16 @@
       </div>
       ${torrentBlock}
       <div class="insp-block${mediaProfileStr ? "" : " hidden"}" id="insp-media-block">
-        <div class="insp-label">Media Stream Profile</div>
+        <div class="insp-label">${esc(t("inspector.media_profile", "Media Stream Profile"))}</div>
         <div class="insp-value" id="insp-media-val">${esc(mediaProfileStr)}</div>
       </div>
       <div class="insp-block">
-        <div class="insp-label">Source URL</div>
+        <div class="insp-label">${esc(t("inspector.source_url", "Source URL"))}</div>
         <div class="insp-value">${esc(item.url)}</div>
-        <button class="glass-btn subtle" style="margin-top:6px" id="btn-insp-copy">Copy URL</button>
+        <button class="glass-btn subtle" style="margin-top:6px" id="btn-insp-copy">${esc(t("inspector.copy_url", "Copy URL"))}</button>
       </div>
       <div class="insp-block">
-        <div class="insp-label">Destination</div>
+        <div class="insp-label">${esc(t("inspector.destination", "Destination"))}</div>
         <div class="insp-value" id="insp-dest-val">${esc(item.save_dir)}/${esc(item.filename)}</div>
       </div>
       ${shaBlock}
@@ -2711,18 +2979,18 @@
     bodyEl.scrollTop = prevScroll;
 
     const controlsHtml = `
-      <div class="insp-label">Transfer Controls</div>
+      <div class="insp-label">${esc(t("inspector.controls", "Transfer Controls"))}</div>
       <div class="inspector-footer-actions">
-        ${item.status === "completed" ? `<button class="glass-btn primary compact-btn" id="btn-insp-open-file" type="button">Open File</button>` : ""}
-        ${["downloading", "queued"].includes(item.status) ? `<button class="glass-btn subtle compact-btn" id="btn-insp-pause" type="button">Pause</button>` : ""}
-        ${item.status === "seeding" ? `<button class="glass-btn subtle compact-btn" id="btn-insp-stop-seeding" type="button">Stop Seeding</button>` : ""}
-        ${item.status === "paused" && item.engine !== "webkit" ? `<button class="glass-btn primary compact-btn" id="btn-insp-resume" type="button">Resume</button>` : ""}
-        ${item.status === "failed" && item.engine !== "webkit" ? `<button class="glass-btn primary compact-btn" id="btn-insp-retry" type="button">Retry</button>` : ""}
-        <button class="glass-btn subtle compact-btn" id="btn-insp-open-folder" type="button">Show in Folder</button>
-        ${["queued", "paused"].includes(item.status) && item.engine !== "webkit" ? `<button class="glass-btn subtle compact-btn" id="btn-insp-force" type="button">Force Start</button>` : ""}
-        ${showVerifyInsp ? `<button class="glass-btn primary compact-btn" id="btn-insp-verify-app" type="button">Verify in App</button>` : ""}
-        <button class="glass-btn subtle compact-btn" id="btn-insp-redownload" type="button">Re-download</button>
-        <button class="glass-btn btn-danger-outline compact-btn" id="btn-insp-delete-disk" type="button">${confirmDelete ? "Confirm Delete File?" : "Delete File"}</button>
+        ${item.status === "completed" ? `<button class="glass-btn primary compact-btn" id="btn-insp-open-file" type="button">${esc(t("inspector.open_file", "Open File"))}</button>` : ""}
+        ${["downloading", "queued"].includes(item.status) ? `<button class="glass-btn subtle compact-btn" id="btn-insp-pause" type="button">${esc(t("inspector.pause", "Pause"))}</button>` : ""}
+        ${item.status === "seeding" ? `<button class="glass-btn subtle compact-btn" id="btn-insp-stop-seeding" type="button">${esc(t("dl.card.stop_seeding", "Stop Seeding"))}</button>` : ""}
+        ${item.status === "paused" && item.engine !== "webkit" ? `<button class="glass-btn primary compact-btn" id="btn-insp-resume" type="button">${esc(t("inspector.resume", "Resume"))}</button>` : ""}
+        ${item.status === "failed" && item.engine !== "webkit" ? `<button class="glass-btn primary compact-btn" id="btn-insp-retry" type="button">${esc(t("inspector.retry", "Retry"))}</button>` : ""}
+        <button class="glass-btn subtle compact-btn" id="btn-insp-open-folder" type="button">${esc(t("inspector.show_folder", "Show in Folder"))}</button>
+        ${["queued", "paused"].includes(item.status) && item.engine !== "webkit" ? `<button class="glass-btn subtle compact-btn" id="btn-insp-force" type="button">${esc(t("inspector.force_start", "Force Start"))}</button>` : ""}
+        ${showVerifyInsp ? `<button class="glass-btn primary compact-btn" id="btn-insp-verify-app" type="button">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button>` : ""}
+        <button class="glass-btn subtle compact-btn" id="btn-insp-redownload" type="button">${esc(t("inspector.redownload", "Re-download"))}</button>
+        <button class="glass-btn btn-danger-outline compact-btn" id="btn-insp-delete-disk" type="button">${esc(confirmDelete ? t("inspector.confirm_delete", "Confirm Delete File?") : t("inspector.delete_file", "Delete File"))}</button>
       </div>`;
     if (footerEl) {
       footerEl.innerHTML = controlsHtml;
@@ -2734,7 +3002,7 @@
     const copyBtn = $("#btn-insp-copy");
     if (copyBtn) {
       copyBtn.onclick = () => {
-        callBackend("copy_text", { text: item.url });
+        callBackend("copy_text", { text: item.url }).catch(() => {});
         showToast("Copied", "Download URL copied to clipboard", "success");
       };
     }
@@ -2800,7 +3068,7 @@
     const copyShaBtn = $("#btn-insp-copy-sha");
     if (copyShaBtn) {
       copyShaBtn.onclick = () => {
-        callBackend("copy_text", { text: item.sha256 });
+        callBackend("copy_text", { text: item.sha256 }).catch(() => {});
         showToast("Copied", "SHA-256 digest copied to clipboard", "success");
       };
     }
@@ -2890,6 +3158,7 @@
       prevUpdPkg = (ae.dataset && ae.dataset.updPkg) || "";
     }
     state.updaterModalOpen = false;
+    if (state.cmdPaletteOpen) closeCommandPalette(false);
     closeAllMenus();
     closeSelectPortal();
     closeContextMenu();
@@ -2951,31 +3220,35 @@
     const isCompleted = status === "completed";
     const isExtracting = status === "extracting";
     const canPause = status === "downloading" || status === "queued";
-    const desc = isCompleted
-      ? `<strong>${esc(filename)}</strong> is password-protected. Enter the password to extract it now.`
+    const descKey = isCompleted
+      ? ["modal.pw.desc_completed", "{file} is password-protected. Enter the password to extract it now."]
       : isExtracting
-        ? `<strong>${esc(filename)}</strong> is currently extracting. Enter its password to save and retry extraction if needed.`
-        : `<strong>${esc(filename)}</strong> is password-protected. It is downloading in the background — enter its password now so AetherDL auto-extracts it when done.`;
+        ? ["modal.pw.desc_extracting", "{file} is currently extracting. Enter its password to save and retry extraction if needed."]
+        : ["modal.pw.desc_downloading", "{file} is password-protected. It is downloading in the background — enter its password now so AetherDL auto-extracts it when done."];
+    const desc = t(descKey[0], descKey[1], { file: "__FILE__" })
+      .split("__FILE__")
+      .map(esc)
+      .join(`<strong>${esc(filename)}</strong>`);
 
     openModal(
-      "Password-Protected Archive",
+      t("modal.pw.title", "Password-Protected Archive"),
       `<div style="display:flex;flex-direction:column;gap:12px">
          <div style="font-size:13px;color:var(--text-secondary);line-height:1.45">${desc}</div>
          <div class="input-with-btn">
-           <input type="password" id="modal-archive-pw" class="glass-input" placeholder="Enter archive password…" autocomplete="off" />
-           <button class="glass-btn subtle" id="btn-modal-pw-toggle" type="button">Show</button>
+           <input type="password" id="modal-archive-pw" class="glass-input" placeholder="${esc(t("modal.pw.placeholder", "Enter archive password…"))}" autocomplete="off" />
+           <button class="glass-btn subtle" id="btn-modal-pw-toggle" type="button">${esc(t("common.show", "Show"))}</button>
          </div>
          <label class="switch-row" style="padding:8px 10px">
            <div>
-             <div class="switch-title" style="font-size:12.5px">Save to Archive Passwords list</div>
-             <div class="switch-sub">Reuse automatically for future encrypted archives in Settings</div>
+             <div class="switch-title" style="font-size:12.5px">${esc(t("modal.pw.save_title", "Save to Archive Passwords list"))}</div>
+             <div class="switch-sub">${esc(t("modal.pw.save_sub", "Reuse automatically for future encrypted archives in Settings"))}</div>
            </div>
            <input type="checkbox" id="modal-archive-pw-save" class="glass-switch" checked />
          </label>
          <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:4px">
-           <button class="glass-btn subtle" id="btn-modal-pw-skip" type="button">Skip</button>
-           ${canPause ? `<button class="glass-btn btn-danger-outline" id="btn-modal-pw-pause" type="button">Pause Download</button>` : ""}
-           <button class="glass-btn primary glow-cta" id="btn-modal-pw-submit" type="button">${isCompleted ? "Extract Now" : "Save & Auto-Extract"}</button>
+           <button class="glass-btn subtle" id="btn-modal-pw-skip" type="button">${esc(t("modal.pw.skip", "Skip"))}</button>
+           ${canPause ? `<button class="glass-btn btn-danger-outline" id="btn-modal-pw-pause" type="button">${esc(t("modal.pw.pause_dl", "Pause Download"))}</button>` : ""}
+           <button class="glass-btn primary glow-cta" id="btn-modal-pw-submit" type="button">${esc(isCompleted ? t("modal.pw.extract_now", "Extract Now") : t("modal.pw.save_auto", "Save & Auto-Extract"))}</button>
          </div>
        </div>`
     );
@@ -2992,7 +3265,7 @@
       toggleBtn.addEventListener("click", () => {
         const hidden = pwInput.type === "password";
         pwInput.type = hidden ? "text" : "password";
-        toggleBtn.textContent = hidden ? "Hide" : "Show";
+        toggleBtn.textContent = hidden ? t("common.hide", "Hide") : t("common.show", "Show");
       });
     }
 
@@ -3062,6 +3335,53 @@
     }
   }
 
+  function buildQuotaRoutesHtml(h, nowSec) {
+    if (!h || h.quota_scope === "global") return "";
+    const routeCds = Array.isArray(h.route_cooldowns) ? h.route_cooldowns : [];
+    const ps = getProxySummary();
+    if (!routeCds.length || ps.total_proxies <= 0) return "";
+
+    const directEntry = routeCds.find((rc) => rc && (rc.route_id === "direct" || !rc.route_id));
+    const directRem = directEntry && Number(directEntry.reset_at || 0) > nowSec
+      ? Math.ceil(Number(directEntry.reset_at) - nowSec)
+      : 0;
+    const cooledStaticIds = new Set();
+    routeCds.forEach((rc) => {
+      if (rc && rc.route_id && rc.route_id !== "direct" && Number(rc.reset_at || 0) > nowSec) {
+        const rawRid = String(rc.route_id);
+        if (!rawRid.includes("#")) {
+          cooledStaticIds.add(rawRid);
+        } else {
+          const baseId = rawRid.split("#")[0];
+          const pObj = Array.isArray(state.proxies) ? state.proxies.find((x) => x.id === baseId) : null;
+          if (!pObj || (!pObj.rotating && !pObj.tor_isolate)) {
+            cooledStaticIds.add(baseId);
+          }
+        }
+      }
+    });
+    let readyProxies = 0;
+    if (Array.isArray(state.proxies) && state.proxies.length > 0) {
+      state.proxies.forEach((p) => {
+        const isEn = p.enabled !== false && p.enabled !== 0;
+        if (!isEn) return;
+        const isQuarantined = !!p.quarantined || Number(p.quarantine_remaining || 0) > 0;
+        const isHealthy = p.healthy !== undefined ? (!!p.healthy && !p.last_error) : (!p.last_error && !isQuarantined);
+        if (!isHealthy) return;
+        if (p.rotating || p.tor_isolate || !cooledStaticIds.has(p.id)) {
+          readyProxies++;
+        }
+      });
+    } else {
+      readyProxies = Math.max(0, ps.healthy_proxies - cooledStaticIds.size);
+    }
+    const directPill = directRem > 0
+      ? `<span class="chip status-quota-wait" data-route-direct-reset="${esc(directEntry.reset_at)}">${esc(t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(directRem) }))}</span>`
+      : `<span class="chip status-completed">${esc(t("quotas.direct_ready", "Direct: Ready"))}</span>`;
+    const proxyPill = `<span class="chip chip-route">${esc(t("quotas.proxies_ready", "{count} proxies ready", { count: readyProxies }))}</span>`;
+    return `${directPill}${proxyPill}`;
+  }
+
   function renderQuotasView() {
     const container = $("#quotas-list");
     if (!container) return;
@@ -3080,9 +3400,9 @@
       const hasQuotaFilter = state.quotaFilter !== "all" || !!q;
       container.innerHTML = `
         <div class="empty-state glass-surface" style="grid-column:1 / -1">
-          <h3>No Matching File Hosts</h3>
-          <p>Adjust your Host Quotas filter or search query to inspect rolling device usage and cooldown timers.</p>
-          ${hasQuotaFilter ? `<div class="empty-actions"><button class="glass-btn subtle" data-quota-reset-filter="1" type="button">Reset Filter</button></div>` : ""}
+          <h3>${esc(t("quotas.empty_title", "No Matching File Hosts"))}</h3>
+          <p>${esc(t("quotas.empty_desc", "Adjust your Host Quotas filter or search query to inspect rolling device usage and cooldown timers."))}</p>
+          ${hasQuotaFilter ? `<div class="empty-actions"><button class="glass-btn subtle" data-quota-reset-filter="1" type="button">${esc(t("quotas.reset_filter", "Reset Filter"))}</button></div>` : ""}
         </div>`;
       return;
     }
@@ -3091,6 +3411,11 @@
     const sameOrder =
       nextKeys.length === state.renderedQuotaKeys.length &&
       nextKeys.every((k, idx) => k === state.renderedQuotaKeys[idx]);
+
+    const estScopeLabel = (h) =>
+      (!h.usage_scope || h.usage_scope === "Est. this device")
+        ? t("quotas.est_device", "Est. this device")
+        : h.usage_scope;
 
     if (sameOrder) {
       hosts.forEach((h) => {
@@ -3102,20 +3427,28 @@
         const pct = limitBytes > 0 ? Math.min(100, (h.used_bytes / limitBytes) * 100) : (rem > 0 ? 100 : (h.used_bytes > 0 ? 18 : 0));
         const usedLabel = limitBytes > 0
           ? `${formatBytes(h.used_bytes)} / ~${formatBytes(limitBytes)} (${winHours}h)`
-          : `${formatBytes(h.used_bytes)} transferred (${winHours}h window)`;
+          : t("quotas.transferred_win", "{size} transferred ({hours}h window)", { size: formatBytes(h.used_bytes), hours: winHours });
         const subEl = card.querySelector('[data-qrole="sub"]');
-        const nextSub = `${esc(usedLabel)} • <em>${esc(h.usage_scope || "Est. this device")}</em>`;
+        const nextSub = `${esc(usedLabel)} • <em>${esc(estScopeLabel(h))}</em>`;
         if (subEl && subEl.dataset.prev !== nextSub) {
           subEl.dataset.prev = nextSub;
           subEl.innerHTML = nextSub;
         }
         const badgeSlot = card.querySelector('[data-qrole="badge"]');
         const nextBadge = rem > 0
-          ? `<span class="chip status-quota-wait" data-quota-reset="${esc(h.reset_at)}">Resets in ${esc(formatCountdown(rem))}</span>`
-          : `<span class="chip status-completed">Ready</span>`;
+          ? `<span class="chip status-quota-wait" data-quota-reset="${esc(h.reset_at)}">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) }))}</span>`
+          : `<span class="chip status-completed">${esc(t("quotas.ready", "Ready"))}</span>`;
         if (badgeSlot && badgeSlot.dataset.prev !== nextBadge) {
           badgeSlot.dataset.prev = nextBadge;
           badgeSlot.innerHTML = nextBadge;
+        }
+        const routesSlot = card.querySelector('[data-qrole="routes"]');
+        if (routesSlot) {
+          const nextRoutes = buildQuotaRoutesHtml(h, nowSec);
+          if (routesSlot.dataset.prev !== nextRoutes) {
+            routesSlot.dataset.prev = nextRoutes;
+            routesSlot.innerHTML = nextRoutes;
+          }
         }
         const barEl = card.querySelector('[data-qrole="bar"]');
         if (barEl) {
@@ -3123,13 +3456,15 @@
           barEl.style.width = `${pct.toFixed(1)}%`;
         }
         const noteEl = card.querySelector('[data-qrole="note"]');
-        const nextNote = h.reason || h.note || "";
+        const nextNote = redactProxyDisplay(h.reason || h.note || "");
         if (noteEl && noteEl.textContent !== nextNote) noteEl.textContent = nextNote;
         const trackedEl = card.querySelector('[data-qrole="tracked"]');
-        const nextTracked = h.used_bytes > 0 ? `Tracked: ${formatBytes(h.used_bytes)}` : "No local transfers recorded";
+        const nextTracked = h.used_bytes > 0
+          ? t("quotas.tracked", "Tracked: {size}", { size: formatBytes(h.used_bytes) })
+          : t("quotas.no_local", "No local transfers recorded");
         if (trackedEl && trackedEl.textContent !== nextTracked) trackedEl.textContent = nextTracked;
         const btnsSlot = card.querySelector('[data-qrole="btns"]');
-        const nextBtns = `${h.used_bytes > 0 ? `<button class="glass-btn subtle compact-btn" type="button" data-reset-quota-usage="${esc(h.host)}">Reset Counter</button>` : ""}${rem > 0 ? `<button class="glass-btn subtle compact-btn" type="button" data-clear-quota="${esc(h.host)}">Clear Cooldown</button>` : ""}`;
+        const nextBtns = `${h.used_bytes > 0 ? `<button class="glass-btn subtle compact-btn" type="button" data-reset-quota-usage="${esc(h.host)}">${esc(t("quotas.reset_counter", "Reset Counter"))}</button>` : ""}${rem > 0 ? `<button class="glass-btn subtle compact-btn" type="button" data-clear-quota="${esc(h.host)}">${esc(t("quotas.clear_cooldown", "Clear Cooldown"))}</button>` : ""}`;
         if (btnsSlot && btnsSlot.dataset.prev !== nextBtns) {
           btnsSlot.dataset.prev = nextBtns;
           btnsSlot.innerHTML = nextBtns;
@@ -3146,32 +3481,550 @@
       const pct = limitBytes > 0 ? Math.min(100, (h.used_bytes / limitBytes) * 100) : (rem > 0 ? 100 : (h.used_bytes > 0 ? 18 : 0));
       const usedLabel = limitBytes > 0
         ? `${formatBytes(h.used_bytes)} / ~${formatBytes(limitBytes)} (${winHours}h)`
-        : `${formatBytes(h.used_bytes)} transferred (${winHours}h window)`;
+        : t("quotas.transferred_win", "{size} transferred ({hours}h window)", { size: formatBytes(h.used_bytes), hours: winHours });
       const statusBadge = rem > 0
-        ? `<span class="chip status-quota-wait" data-quota-reset="${esc(h.reset_at)}">Resets in ${esc(formatCountdown(rem))}</span>`
-        : `<span class="chip status-completed">Ready</span>`;
+        ? `<span class="chip status-quota-wait" data-quota-reset="${esc(h.reset_at)}">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) }))}</span>`
+        : `<span class="chip status-completed">${esc(t("quotas.ready", "Ready"))}</span>`;
+      const scopeBadge = h.quota_scope === "global"
+        ? `<span class="chip chip-global-cap" title="${esc(t("quotas.global_cap_tip", "Account or link-wide quota enforced by host — IP rotation cannot reset this cap"))}">${esc(t("quotas.global_cap", "Global Cap"))}</span>`
+        : "";
+      const routesHtml = buildQuotaRoutesHtml(h, nowSec);
+      const trackedStr = h.used_bytes > 0
+        ? t("quotas.tracked", "Tracked: {size}", { size: formatBytes(h.used_bytes) })
+        : t("quotas.no_local", "No local transfers recorded");
       return `
         <div class="quota-tab-card glass-card" data-quota-host="${esc(h.host)}">
           <div class="quota-host-head">
             <div>
-              <div class="quota-host-title">${esc(h.label)}</div>
-              <div class="quota-host-sub" data-qrole="sub">${esc(usedLabel)} • <em>${esc(h.usage_scope || "Est. this device")}</em></div>
+              <div class="quota-host-title" style="display:flex;align-items:center;gap:7px;flex-wrap:wrap"><span>${esc(h.label)}</span>${scopeBadge}</div>
+              <div class="quota-host-sub" data-qrole="sub">${esc(usedLabel)} • <em>${esc(estScopeLabel(h))}</em></div>
             </div>
             <span data-qrole="badge">${statusBadge}</span>
           </div>
           <div class="quota-bar-track">
             <div class="quota-bar-fill ${rem > 0 ? "cooldown" : ""}" data-qrole="bar" style="width:${pct.toFixed(1)}%"></div>
           </div>
-          <div class="quota-host-note" data-qrole="note">${esc(h.reason || h.note || "")}</div>
+          <div class="quota-routes-row" data-qrole="routes">${routesHtml}</div>
+          <div class="quota-host-note" data-qrole="note">${esc(redactProxyDisplay(h.reason || h.note || ""))}</div>
           <div class="quota-tab-actions">
-            <span data-qrole="tracked" style="font-size:11px;color:var(--text-muted)">${h.used_bytes > 0 ? `Tracked: ${esc(formatBytes(h.used_bytes))}` : "No local transfers recorded"}</span>
+            <span data-qrole="tracked" style="font-size:11px;color:var(--text-muted)">${esc(trackedStr)}</span>
             <div data-qrole="btns" style="display:flex;gap:6px">
-              ${h.used_bytes > 0 ? `<button class="glass-btn subtle compact-btn" type="button" data-reset-quota-usage="${esc(h.host)}">Reset Counter</button>` : ""}
-              ${rem > 0 ? `<button class="glass-btn subtle compact-btn" type="button" data-clear-quota="${esc(h.host)}">Clear Cooldown</button>` : ""}
+              ${h.used_bytes > 0 ? `<button class="glass-btn subtle compact-btn" type="button" data-reset-quota-usage="${esc(h.host)}">${esc(t("quotas.reset_counter", "Reset Counter"))}</button>` : ""}
+              ${rem > 0 ? `<button class="glass-btn subtle compact-btn" type="button" data-clear-quota="${esc(h.host)}">${esc(t("quotas.clear_cooldown", "Clear Cooldown"))}</button>` : ""}
             </div>
           </div>
         </div>`;
     }).join("");
+  }
+
+  // ---------------- Proxies & IP Rotation Controller ----------------
+  function resetClearProxiesConfirm() {
+    state.clearProxiesConfirmUntil = 0;
+    const btn = $("#btn-proxy-clear");
+    if (btn) {
+      btn.textContent = t("proxy.btn_clear", "Clear All");
+      btn.classList.remove("btn-danger-outline");
+    }
+  }
+
+  function _normalizeProxyResultPatch(r) {
+    if (!r || typeof r !== "object") return null;
+    const base = r.proxy && typeof r.proxy === "object" ? { ...r.proxy } : { ...r };
+    if (r.ip !== undefined && base.last_ip === undefined) base.last_ip = r.ip;
+    if (r.latency_ms !== undefined && base.last_latency_ms === undefined) base.last_latency_ms = r.latency_ms;
+    if (r.error !== undefined && base.last_error === undefined) base.last_error = r.error;
+    return base;
+  }
+
+  function _upsertProxyInState(proxyObj) {
+    if (!proxyObj || !proxyObj.id) return;
+    const idx = state.proxies.findIndex((x) => x.id === proxyObj.id);
+    if (idx >= 0) state.proxies[idx] = { ...state.proxies[idx], ...proxyObj };
+    else state.proxies.push(proxyObj);
+  }
+
+  function applyProxyPayload(payload, opts = null) {
+    if (!payload) return;
+    const mode = (opts && opts.mode) || "replace";
+    if (Array.isArray(payload)) {
+      if (mode === "test" || (payload.length > 0 && payload[0] && payload[0].proxy && payload[0].id)) {
+        if (payload.length > 0) {
+          const byId = new Map(
+            payload.filter((r) => r && r.id).map((r) => [r.id, _normalizeProxyResultPatch(r)])
+          );
+          state.proxies = state.proxies.map((p) => (byId.has(p.id) ? { ...p, ...byId.get(p.id) } : p));
+        }
+      } else if (mode === "upsert") {
+        payload.forEach((item) => _upsertProxyInState(_normalizeProxyResultPatch(item)));
+      } else {
+        state.proxies = payload;
+      }
+    } else if (Array.isArray(payload.proxies)) {
+      state.proxies = payload.proxies;
+    } else if (Array.isArray(payload.added)) {
+      payload.added.forEach((item) => _upsertProxyInState(_normalizeProxyResultPatch(item)));
+    } else if (payload.proxy && payload.proxy.id) {
+      _upsertProxyInState(_normalizeProxyResultPatch(payload));
+    } else if (Array.isArray(payload.results)) {
+      const byId = new Map(
+        payload.results.filter((r) => r && r.id).map((r) => [r.id, _normalizeProxyResultPatch(r)])
+      );
+      state.proxies = state.proxies.map((p) => (byId.has(p.id) ? { ...p, ...byId.get(p.id) } : p));
+    } else if (payload.id && (payload.host || payload.redacted_url || payload.ok !== undefined)) {
+      _upsertProxyInState(_normalizeProxyResultPatch(payload));
+    }
+    if (payload.proxy_summary && typeof payload.proxy_summary === "object") {
+      state.proxySummary = payload.proxy_summary;
+    } else if (payload.summary && typeof payload.summary === "object") {
+      state.proxySummary = payload.summary;
+    } else {
+      state.proxySummary = getProxySummary();
+    }
+    renderProxyList();
+    renderTelemetry();
+    if (state.activeView === "quotas") {
+      state.renderedQuotaKeys = [];
+      renderQuotasView();
+    }
+    if (state.activeView === "settings") {
+      window.requestAnimationFrame(() => rebalanceSettingsMasonry());
+    }
+  }
+
+  function renderProxyList() {
+    const listEl = $("#proxy-list");
+    const badgeEl = $("#proxy-pool-badge");
+    const clearBtn = $("#btn-proxy-clear");
+    const testAllBtn = $("#btn-proxy-test-all");
+    const proxies = Array.isArray(state.proxies) ? state.proxies : [];
+    const ps = getProxySummary();
+
+    if (badgeEl) {
+      if (ps.mode === "off" && ps.total_proxies === 0) {
+        badgeEl.textContent = t("proxy.badge.direct_only", "Direct Only");
+        badgeEl.className = "engine-mini-pill";
+      } else {
+        badgeEl.textContent = t("proxy.badge.healthy_count", "{healthy}/{total} ready", {
+          healthy: ps.healthy_proxies,
+          total: ps.total_proxies,
+        });
+        badgeEl.className = `engine-mini-pill ${ps.healthy_proxies > 0 ? "ready" : (ps.total_proxies > 0 ? "missing" : "")}`;
+      }
+    }
+
+    if (!proxies.length && state.clearProxiesConfirmUntil) {
+      resetClearProxiesConfirm();
+    }
+    if (clearBtn) {
+      clearBtn.classList.toggle("hidden", proxies.length === 0);
+      if (!state.clearProxiesConfirmUntil) {
+        clearBtn.textContent = t("proxy.btn_clear", "Clear All");
+      }
+    }
+    if (testAllBtn) {
+      testAllBtn.disabled = proxies.length === 0 || state.testingAllProxies;
+      testAllBtn.textContent = state.testingAllProxies
+        ? t("proxy.btn_testing", "Testing…")
+        : t("proxy.btn_test_all", "Test All");
+    }
+
+    if (!listEl) return;
+    if (!proxies.length) {
+      listEl.innerHTML = `<div class="proxy-empty">${esc(t("proxy.empty", "No proxies configured yet — paste endpoints above or click a 1-click preset."))}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = proxies
+      .map((p) => {
+        const enabled = p.enabled !== false && p.enabled !== 0;
+        const isTesting = state.testingAllProxies || state.testingProxyIds.has(p.id);
+        const scheme = String(p.scheme || "socks5h").toLowerCase();
+        const hostPort = p.host && p.port ? `${p.host}:${p.port}` : (p.redacted_url || "");
+        const endpointClean = redactProxyDisplay(p.redacted_url || `${scheme}://${hostPort}`);
+        const displayLabel = redactProxyDisplay(p.label || hostPort || endpointClean);
+        const lastErr = redactProxyDisplay(p.last_error || "");
+        const lastIp = redactProxyDisplay(p.last_ip || "");
+        const latMs = Number(p.last_latency_ms || 0);
+        const isQuarantined = !!p.quarantined || Number(p.quarantine_remaining || 0) > 0;
+        const hasOk = !lastErr && !isQuarantined && (Boolean(lastIp) || latMs > 0 || Number(p.last_ok_at || 0) > 0);
+
+        let dotCls = "untested";
+        let statusCls = "";
+        let statusText = t("proxy.row.untested", "Untested");
+        let statusTip = "";
+        if (isTesting) {
+          dotCls = "testing";
+          statusText = t("proxy.btn_testing", "Testing…");
+        } else if (!enabled) {
+          dotCls = "disabled";
+          statusText = t("proxy.row.disabled", "Disabled");
+        } else if (lastErr || isQuarantined) {
+          dotCls = "error";
+          statusCls = "bad";
+          statusText = t("proxy.row.error", "Unreachable");
+          statusTip = lastErr || (p.quarantine_remaining ? `Cooldown (${formatEta(p.quarantine_remaining)})` : "");
+        } else if (hasOk) {
+          dotCls = "healthy";
+          statusCls = "ok";
+          statusText = lastIp && latMs > 0
+            ? `${lastIp} • ${Math.round(latMs)} ms`
+            : lastIp
+              ? lastIp
+              : `${Math.round(latMs)} ms`;
+        }
+
+        const torBadge = p.tor_isolate
+          ? `<span class="chip chip-route">${esc(t("proxy.row.tor_isolate", "Tor Stream Isolation"))}</span>`
+          : "";
+
+        return `
+          <div class="proxy-row${enabled ? "" : " is-disabled"}" data-proxy-id="${esc(p.id)}">
+            <input type="checkbox" class="grab-checkbox" data-proxy-toggle="${esc(p.id)}" ${enabled ? "checked" : ""} />
+            <span class="proxy-health-dot ${dotCls}" ${statusTip ? `title="${esc(statusTip)}"` : ""}></span>
+            <div class="proxy-info">
+              <div class="proxy-label-line">
+                <span class="proxy-label" title="${esc(displayLabel)}">${esc(displayLabel)}</span>
+              </div>
+              <div class="proxy-meta-line">
+                <span class="proxy-endpoint-sub" title="${esc(endpointClean)}">${esc(endpointClean)}</span>
+                ${torBadge}
+              </div>
+            </div>
+            <span class="proxy-status-badge ${statusCls}" ${statusTip ? `title="${esc(statusTip)}"` : ""}>${esc(statusText)}</span>
+            <div class="proxy-row-actions">
+              <button type="button" class="icon-btn" data-proxy-test="${esc(p.id)}" title="Test Proxy" ${isTesting ? "disabled" : ""}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <button type="button" class="icon-btn danger" data-proxy-rm="${esc(p.id)}" title="Remove Proxy">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+              </button>
+            </div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  function addProxiesFromBulkInput() {
+    const inp = $("#proxy-bulk-input");
+    if (!inp) return;
+    const text = inp.value.trim();
+    if (!text) {
+      inp.focus();
+      return;
+    }
+    callBackend("proxy_add", { text })
+      .then((res) => {
+        inp.value = "";
+        applyProxyPayload(res, { mode: "upsert" });
+      })
+      .catch((err) => showToast("Proxy Import Error", redactProxyDisplay(err.message), "error"));
+  }
+
+  function testAllProxies() {
+    if (state.testingAllProxies) return;
+    if (!state.proxies.length) {
+      switchView("settings");
+      setSettingsGroup("network");
+      if ($("#proxy-bulk-input")) $("#proxy-bulk-input").focus();
+      return;
+    }
+    state.testingAllProxies = true;
+    renderProxyList();
+    callBackend("proxy_test", {})
+      .then((res) => {
+        state.testingAllProxies = false;
+        applyProxyPayload(res, { mode: "test" });
+      })
+      .catch((err) => {
+        state.testingAllProxies = false;
+        renderProxyList();
+        showToast("Proxy Test Failed", redactProxyDisplay(err.message), "error");
+      });
+  }
+
+  function testSingleProxy(proxyId) {
+    if (!proxyId || state.testingProxyIds.has(proxyId)) return;
+    state.testingProxyIds.add(proxyId);
+    renderProxyList();
+    callBackend("proxy_test", { id: proxyId })
+      .then((res) => {
+        state.testingProxyIds.delete(proxyId);
+        applyProxyPayload(res, { mode: "test" });
+      })
+      .catch((err) => {
+        state.testingProxyIds.delete(proxyId);
+        renderProxyList();
+        showToast("Proxy Test Failed", redactProxyDisplay(err.message), "error");
+      });
+  }
+
+  // ---------------- Command Palette (Ctrl+K) ----------------
+  function fuzzyMatchScore(query, primaryText, secondaryText = "") {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return 1;
+    const p = String(primaryText || "").toLowerCase();
+    const s = String(secondaryText || "").toLowerCase();
+    if (!p && !s) return 0;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    let totalScore = 0;
+    for (const tok of tokens) {
+      const pIdx = p.indexOf(tok);
+      if (pIdx >= 0) {
+        totalScore += pIdx === 0
+          ? 600
+          : /[\s:()/-]/.test(p[pIdx - 1])
+            ? 540 - Math.min(40, pIdx)
+            : 460 - Math.min(40, pIdx);
+        continue;
+      }
+      const sIdx = s.indexOf(tok);
+      if (sIdx >= 0) {
+        totalScore += sIdx === 0 || /[\s:()/-]/.test(s[sIdx - 1])
+          ? 360 - Math.min(35, sIdx)
+          : 280 - Math.min(35, sIdx);
+        continue;
+      }
+      if (tok.length >= 2 && p) {
+        let qi = 0;
+        let streak = 0;
+        let firstHit = -1;
+        let lastHit = -1;
+        let subseqScore = 0;
+        for (let hi = 0; hi < p.length && qi < tok.length; hi++) {
+          if (p[hi] === tok[qi]) {
+            if (firstHit < 0) firstHit = hi;
+            lastHit = hi;
+            qi++;
+            streak++;
+            subseqScore += 6 + streak * 3;
+          } else {
+            streak = 0;
+          }
+        }
+        if (qi === tok.length && lastHit - firstHit <= tok.length * 3) {
+          totalScore += Math.min(90, subseqScore);
+          continue;
+        }
+      }
+      return 0;
+    }
+    return totalScore;
+  }
+
+  function getCommandPaletteItems() {
+    const gNav = t("cmd.group.nav", "Navigation");
+    const gTransfers = t("cmd.group.transfers", "Transfers");
+    const gProxies = t("cmd.group.proxies", "Proxies & Capture");
+    const gApp = t("cmd.group.appearance", "Interface & Tools");
+    const gLang = t("cmd.group.languages", "Language");
+
+    const items = [
+      { id: "view-downloads", group: gNav, label: t("nav.downloads", "Downloads"), keywords: "downloads queue transfers active", current: state.activeView === "downloads", run: () => switchView("downloads") },
+      { id: "view-grabber", group: gNav, label: t("nav.grabber", "LinkGrabber"), keywords: "linkgrabber staging analyze formats", current: state.activeView === "grabber", run: () => switchView("grabber") },
+      { id: "view-history", group: gNav, label: t("nav.history", "Completed"), keywords: "completed history finished sha256", current: state.activeView === "history", run: () => switchView("history") },
+      { id: "view-quotas", group: gNav, label: t("nav.quotas", "Host Quotas"), keywords: "host quotas limits cooldown mega 1fichier", current: state.activeView === "quotas", run: () => switchView("quotas") },
+      { id: "view-settings", group: gNav, label: t("nav.settings", "Settings"), kbd: "Ctrl+,", keywords: "settings preferences configuration options", current: state.activeView === "settings", run: () => switchView("settings") },
+      { id: "view-proxies", group: gNav, label: t("cmd.item.open_proxies", "Configure Proxies & IP Rotation"), keywords: "proxy proxies socks5 tor wireguard mullvad ip rotation capture network", run: () => { switchView("settings"); setSettingsGroup("network"); } },
+
+      { id: "cmd-add-links", group: gTransfers, label: t("menu.file.add_links", "Add Links"), kbd: "Ctrl+N", keywords: "add links omnibar url paste new", run: () => runCommand("focus-omnibar") },
+      { id: "cmd-paste-grab", group: gTransfers, label: t("menu.file.paste_grab", "Paste & Analyze Clipboard"), kbd: "Ctrl+Shift+V", keywords: "paste grab clipboard analyze", run: () => runCommand("paste-grab") },
+      { id: "cmd-start-all", group: gTransfers, label: t("menu.downloads.start_all", "Start / Resume All"), kbd: "F5", keywords: "start resume all downloads", run: () => runCommand("start-all") },
+      { id: "cmd-pause-all", group: gTransfers, label: t("menu.downloads.pause_all", "Pause All"), kbd: "F6", keywords: "pause stop all downloads", run: () => runCommand("pause-all") },
+      { id: "cmd-batch-gen", group: gTransfers, label: t("menu.tools.batch_gen", "Batch Link Pattern Generator…"), kbd: "Ctrl+B", keywords: "batch sequence pattern generator range", run: () => openBatchGeneratorModal() },
+      { id: "cmd-open-dir", group: gTransfers, label: t("menu.file.open_dir", "Open Downloads Folder"), kbd: "Ctrl+O", keywords: "open downloads folder directory", run: () => runCommand("open-downloads-dir") },
+      { id: "cmd-import-file", group: gTransfers, label: t("menu.file.import", "Import Links or .torrent…"), kbd: "Ctrl+I", keywords: "import torrent txt file links", run: () => runCommand("import-file") },
+
+      { id: "cmd-test-proxies", group: gProxies, label: t("cmd.item.test_proxies", "Test All Configured Proxies"), keywords: "test all proxy proxies health latency ip check", run: () => { switchView("settings"); setSettingsGroup("network"); testAllProxies(); } },
+      { id: "cmd-proxy-auto", group: gProxies, label: t("proxy.mode.auto_rotate", "Auto-Rotate on Quota / Cooldown (Recommended)"), keywords: "proxy proxies auto rotate quota cooldown", current: state.settings.proxy_mode === "auto_rotate", run: () => updateSetting({ proxy_mode: "auto_rotate" }) },
+      { id: "cmd-proxy-always", group: gProxies, label: t("proxy.mode.always_proxy", "Always Use Proxy Pool"), keywords: "proxy proxies always pool", current: state.settings.proxy_mode === "always_proxy", run: () => updateSetting({ proxy_mode: "always_proxy" }) },
+      { id: "cmd-proxy-off", group: gProxies, label: t("proxy.mode.off", "Off (Direct Only)"), keywords: "proxy proxies off direct disable", current: (state.settings.proxy_mode || "off") === "off", run: () => updateSetting({ proxy_mode: "off" }) },
+      { id: "cmd-capture-win", group: gProxies, label: t("menu.tools.capture", "Built-in Browser Capture…"), keywords: "browser capture cloudflare verify turnstile", run: () => openCapturePromptModal() },
+
+      { id: "cmd-toggle-theme", group: gApp, label: t("menu.view.toggle_theme", "Switch Dark / Light Theme"), kbd: "Ctrl+T", keywords: "switch dark light theme obsidian pearl mode", run: () => runCommand("toggle-theme") },
+      { id: "cmd-updater", group: gApp, label: t("menu.tools.updater", "Package & Engine Updater…"), keywords: "package updater yt-dlp packages engines update", run: () => openUpdaterModal() },
+      { id: "cmd-engines", group: gApp, label: t("menu.tools.engines", "Inspect Active Engines…"), keywords: "engines inspect bittorrent ffmpeg status", run: () => openEnginesModal() },
+      { id: "cmd-shortcuts", group: gApp, label: t("menu.help.shortcuts", "Keyboard Shortcuts"), kbd: "?", keywords: "keyboard shortcuts hotkeys help keys", run: () => openShortcutsModal() },
+    ];
+
+    const curLang = state.settings.language || "auto";
+    items.push({
+      id: "lang-auto",
+      group: gLang,
+      label: t("cmd.item.switch_lang", "Language: {label}", { label: t("settings.language.auto", "Auto (System Language)") }),
+      keywords: "language sprache idioma langue lingua auto system locale",
+      current: curLang === "auto",
+      run: () => updateSetting({ language: "auto" }),
+    });
+    const supportedLangs = (window.AetherI18n && Array.isArray(window.AetherI18n.SUPPORTED_LANGUAGES))
+      ? window.AetherI18n.SUPPORTED_LANGUAGES
+      : [
+          { code: "en", name: "English", nativeName: "English" },
+          { code: "de", name: "German", nativeName: "Deutsch" },
+          { code: "es", name: "Spanish", nativeName: "Español" },
+          { code: "fr", name: "French", nativeName: "Français" },
+          { code: "pt", name: "Portuguese", nativeName: "Português" },
+          { code: "it", name: "Italian", nativeName: "Italiano" },
+          { code: "ru", name: "Russian", nativeName: "Русский" },
+          { code: "pl", name: "Polish", nativeName: "Polski" },
+          { code: "tr", name: "Turkish", nativeName: "Türkçe" },
+          { code: "ja", name: "Japanese", nativeName: "日本語" },
+          { code: "zh", name: "Chinese (Simplified)", nativeName: "简体中文" },
+          { code: "ko", name: "Korean", nativeName: "한국어" },
+        ];
+    supportedLangs.forEach((l) => {
+      const disp = l.nativeName === l.name ? l.nativeName : `${l.nativeName} (${l.name})`;
+      items.push({
+        id: `lang-${l.code}`,
+        group: gLang,
+        label: t("cmd.item.switch_lang", "Language: {label}", { label: disp }),
+        kbd: l.code.toUpperCase(),
+        keywords: `language sprache idioma langue lingua ${l.code} ${l.name} ${l.nativeName}`,
+        current: curLang === l.code,
+        run: () => updateSetting({ language: l.code }),
+      });
+    });
+
+    return items;
+  }
+
+  function renderCommandPalette() {
+    const listEl = $("#cmd-palette-list");
+    if (!listEl) return;
+    const q = state.cmdPaletteQuery.trim();
+    const all = getCommandPaletteItems();
+    let filtered = all;
+    if (q) {
+      filtered = all
+        .map((it) => ({ it, score: fuzzyMatchScore(q, it.label, `${it.group} ${it.keywords || ""} ${it.kbd || ""}`) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .map((x) => x.it);
+    }
+    state.cmdPaletteFiltered = filtered;
+    if (state.cmdPaletteIndex >= filtered.length) {
+      state.cmdPaletteIndex = Math.max(0, filtered.length - 1);
+    }
+
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="cmd-empty">${esc(t("cmd.empty", "No matching commands found."))}</div>`;
+      return;
+    }
+
+    let html = "";
+    let lastGroup = "";
+    filtered.forEach((it, idx) => {
+      if (!q && it.group !== lastGroup) {
+        lastGroup = it.group;
+        html += `<div class="cmd-group-label">${esc(it.group)}</div>`;
+      }
+      const isAct = idx === state.cmdPaletteIndex;
+      html += `
+        <button type="button" class="cmd-item${isAct ? " active" : ""}${it.current ? " is-current" : ""}" data-cmd-idx="${idx}" data-cmd-id="${esc(it.id)}" role="option" aria-selected="${isAct ? "true" : "false"}">
+          <span class="cmd-item-left">
+            <span class="cmd-item-dot"></span>
+            <span class="cmd-item-label">${esc(it.label)}</span>
+          </span>
+          <span class="cmd-item-right">
+            ${it.current ? `<span class="chip status-completed">✓</span>` : ""}
+            ${it.kbd ? `<kbd class="cmd-item-kbd">${esc(it.kbd)}</kbd>` : ""}
+          </span>
+        </button>`;
+    });
+    listEl.innerHTML = html;
+    const activeBtn = listEl.querySelector(".cmd-item.active");
+    if (activeBtn && typeof activeBtn.scrollIntoView === "function") {
+      try {
+        activeBtn.scrollIntoView({ block: "nearest" });
+      } catch (_) {}
+    }
+  }
+
+  function openCommandPalette() {
+    const backdrop = $("#cmd-palette-backdrop");
+    const inp = $("#cmd-palette-input");
+    if (!backdrop || !inp) return;
+    const modalBackdrop = $("#modal-backdrop");
+    const modalWasOpen = modalBackdrop && !modalBackdrop.classList.contains("hidden");
+    if (!state.cmdPaletteOpen) {
+      let resolvedOpener = null;
+      if (modalWasOpen && state.modalOpenerEl) {
+        resolvedOpener = state.modalOpenerEl;
+      } else if (state.telemetryPopAnchor) {
+        resolvedOpener = state.telemetryPopAnchor;
+      } else if (activeSelectTrigger) {
+        resolvedOpener = activeSelectTrigger;
+      } else {
+        const openMenuRoot = document.querySelector(".menu-root.open");
+        if (openMenuRoot) {
+          resolvedOpener = openMenuRoot.querySelector(".menu-trigger");
+        }
+      }
+      if (!resolvedOpener) {
+        const ae = document.activeElement;
+        if (ae && ae !== document.body && !backdrop.contains(ae) && (!modalBackdrop || !modalBackdrop.contains(ae))) {
+          const inMenu = ae.closest ? ae.closest(".menu-root") : null;
+          resolvedOpener = inMenu ? (inMenu.querySelector(".menu-trigger") || ae) : ae;
+        }
+      }
+      state.cmdPaletteOpenerEl = resolvedOpener;
+    }
+    if (modalWasOpen) {
+      state.updaterModalOpen = false;
+      modalBackdrop.classList.add("hidden");
+      state.modalOpenerEl = null;
+    }
+    closeAllMenus();
+    closeSelectPortal();
+    closeContextMenu();
+    closeTelemetryPopover();
+    state.cmdPaletteOpen = true;
+    state.cmdPaletteQuery = "";
+    state.cmdPaletteIndex = 0;
+    inp.value = "";
+    backdrop.classList.remove("hidden");
+    renderCommandPalette();
+    if (typeof inp.focus === "function") {
+      try {
+        inp.focus({ preventScroll: true });
+      } catch (_) {
+        inp.focus();
+      }
+    }
+  }
+
+  function closeCommandPalette(restoreFocus = false) {
+    const backdrop = $("#cmd-palette-backdrop");
+    const inp = $("#cmd-palette-input");
+    state.cmdPaletteOpen = false;
+    state.cmdPaletteQuery = "";
+    if (inp && document.activeElement === inp && typeof inp.blur === "function") {
+      try {
+        inp.blur();
+      } catch (_) {}
+    }
+    if (backdrop) backdrop.classList.add("hidden");
+    const opener = state.cmdPaletteOpenerEl;
+    state.cmdPaletteOpenerEl = null;
+    if (restoreFocus) {
+      const fallbackEl = ($("#omnibar-input") && $("#omnibar-input").offsetParent !== null)
+        ? $("#omnibar-input")
+        : $("#btn-sidebar-cmd-palette");
+      const target = (opener && opener.isConnected !== false && opener.offsetParent !== null && typeof opener.focus === "function")
+        ? opener
+        : fallbackEl;
+      if (target && typeof target.focus === "function") {
+        try {
+          target.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    }
+  }
+
+  function executeCommandPaletteSelection(idx) {
+    const item = state.cmdPaletteFiltered[idx];
+    if (!item) return;
+    closeCommandPalette(true);
+    if (typeof item.run === "function") item.run();
   }
 
   function openQuotasModal() {
@@ -3183,38 +4036,57 @@
     const activeBr = capInfo && Array.isArray(capInfo.browsers)
       ? capInfo.browsers.find((b) => b.id === capInfo.active_browser)
       : null;
-    const activeLabel = activeBr ? activeBr.name : "Verification Browser";
+    const activeLabel = activeBr ? activeBr.name : t("modal.capture.default_browser", "Verification Browser");
+    const capDesc = t(
+      "modal.capture.desc",
+      "Open any filehost, Cloudflare Turnstile page, or member download link using {browser}. Complete any human check and click Download — AetherDL intercepts the transfer automatically:",
+      { browser: "__BR__" }
+    )
+      .split("__BR__")
+      .map(esc)
+      .join(`<strong>${esc(activeLabel)}</strong>`);
     openModal(
-      "Browser Verification & Capture",
-      `<p>Open any filehost, Cloudflare Turnstile page, or member download link using <strong>${esc(activeLabel)}</strong>. Complete any human check and click Download — AetherDL intercepts the transfer automatically:</p>
+      t("modal.capture.title", "Browser Verification & Capture"),
+      `<p>${capDesc}</p>
        <input type="text" id="capture-url-input" class="glass-input" placeholder="https://rapidgator.net/file/..." style="width:100%" />
        <div style="display:flex;justify-content:flex-end;gap:8px">
-         <button class="glass-btn subtle" id="btn-cap-cancel" type="button">Cancel</button>
-         <button class="glass-btn primary glow-cta" id="btn-cap-open" type="button">Open Capture Window</button>
+         <button class="glass-btn subtle" id="btn-cap-cancel" type="button">${esc(t("common.cancel", "Cancel"))}</button>
+         <button class="glass-btn primary glow-cta" id="btn-cap-open" type="button">${esc(t("modal.capture.open_btn", "Open Capture Window"))}</button>
        </div>`
     );
     const inp = $("#capture-url-input");
+    const openBtn = $("#btn-cap-open");
     const submit = () => {
       const url = inp.value.trim();
       if (!url) return;
-      closeModal();
-      callBackend("capture_open_url", { url }).catch((e) => showToast("Capture Error", e.message, "error"));
+      if (openBtn) openBtn.disabled = true;
+      callBackend("capture_open_url", { url })
+        .then(() => {
+          closeModal();
+        })
+        .catch((e) => {
+          if (openBtn) openBtn.disabled = false;
+          showToast("Capture Error", redactProxyDisplay(e.message), "error");
+        });
     };
     $("#btn-cap-cancel").onclick = closeModal;
-    $("#btn-cap-open").onclick = submit;
+    openBtn.onclick = submit;
     inp.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
     setTimeout(() => inp.focus(), 40);
   }
 
   function openBatchGeneratorModal() {
+    const batchDesc = esc(
+      t("modal.batch.desc", "Generate numbered sequences using [start-end] syntax (leading zeros are preserved automatically):")
+    ).replace(/\[[^\]]+\]/, (m) => `<code>${m}</code>`);
     openModal(
-      "Batch Link Pattern Generator",
-      `<p>Generate numbered sequences using <code>[start-end]</code> syntax (leading zeros are preserved automatically):</p>
+      t("modal.batch.title", "Batch Link Pattern Generator"),
+      `<p>${batchDesc}</p>
        <input type="text" id="batch-pattern-input" class="glass-input" placeholder="https://example.com/archive.part[01-05].rar" value="" style="width:100%" />
        <div id="batch-preview" class="insp-block" style="max-height:140px;overflow-y:auto;font-family:var(--font-mono);font-size:11.5px"></div>
        <div style="display:flex;justify-content:flex-end;gap:8px">
-         <button class="glass-btn subtle" id="btn-batch-grab" type="button" disabled>Send to LinkGrabber</button>
-         <button class="glass-btn primary glow-cta" id="btn-batch-dl-now" type="button" disabled>Download All Now</button>
+         <button class="glass-btn subtle" id="btn-batch-grab" type="button" disabled>${esc(t("modal.batch.send_grabber", "Send to LinkGrabber"))}</button>
+         <button class="glass-btn primary glow-cta" id="btn-batch-dl-now" type="button" disabled>${esc(t("modal.batch.dl_all_now", "Download All Now"))}</button>
        </div>`
     );
     const patIn = $("#batch-pattern-input");
@@ -3231,10 +4103,10 @@
         grabBtn.disabled = true;
         dlBtn.disabled = true;
         preview.textContent = !val
-          ? "Enter a URL containing [01-10], e.g. https://example.com/archive.part[01-05].rar"
+          ? t("modal.batch.hint_empty", "Enter a URL containing [01-10], e.g. https://example.com/archive.part[01-05].rar")
           : !hasValidScheme
-            ? "URL must start with http://, https://, ftp://, or ftps://."
-            : "Add a range token like [01-10] inside the URL.";
+            ? t("modal.batch.hint_scheme", "URL must start with http://, https://, ftp://, or ftps://.")
+            : t("modal.batch.hint_token", "Add a range token like [01-10] inside the URL.");
         return;
       }
       const s = Number(m[1]);
@@ -3244,7 +4116,7 @@
         validPattern = false;
         grabBtn.disabled = true;
         dlBtn.disabled = true;
-        preview.textContent = "Range must be between 1 and 200 items.";
+        preview.textContent = t("modal.batch.hint_range", "Range must be between 1 and 200 items.");
         return;
       }
       validPattern = true;
@@ -3255,7 +4127,9 @@
         const tok = w ? String(i).padStart(w, "0") : String(i);
         sample.push(val.replace(m[0], tok));
       }
-      if (e - s + 1 > 5) sample.push(`… (${e - s + 1} total URLs)`);
+      if (e - s + 1 > 5) {
+        sample.push(t("modal.batch.total_urls", "… ({count} total URLs)", { count: e - s + 1 }));
+      }
       preview.innerHTML = sample.map((l) => `<div>${esc(l)}</div>`).join("");
     };
     const submitBatch = (instant) => {
@@ -3286,13 +4160,15 @@
 
   function openLegalDocModal(docName) {
     const clean = String(docName || "").toUpperCase() === "NOTICE" ? "NOTICE" : "LICENSE";
-    const title = clean === "NOTICE" ? "Legal Notice & Additional Terms (GPL-3.0 §7)" : "GNU General Public License v3.0";
+    const title = clean === "NOTICE"
+      ? t("legal.notice_title", "Legal Notice & Additional Terms (GPL-3.0 §7)")
+      : t("legal.gpl_title", "GNU General Public License v3.0");
     openModal(
       title,
       `<div class="about-legal-actions" style="margin-top:0">
-         <button type="button" class="glass-btn sm" id="btn-legal-back">← Back to About</button>
+         <button type="button" class="glass-btn sm" id="btn-legal-back">${esc(t("legal.back_about", "← Back to About"))}</button>
        </div>
-       <pre class="legal-doc-pre" id="legal-doc-pre">Loading ${esc(clean)}…</pre>`
+       <pre class="legal-doc-pre" id="legal-doc-pre">${esc(t("legal.loading", "Loading {doc}…", { doc: clean }))}</pre>`
     );
     const backBtn = $("#btn-legal-back");
     if (backBtn) backBtn.addEventListener("click", () => openAboutModal());
@@ -3311,17 +4187,18 @@
     const dev = state.app.developer || "N3K0CH1";
     const copy = state.app.copyright || "Copyright (C) 2026 N3K0CH1";
     const lic = state.app.license || "GPL-3.0-or-later";
+    // Legal action fallbacks: View License (GPL-3.0) | View Notice &amp; Terms
     openModal(
-      "About AetherDL",
+      t("about.title", "About AetherDL"),
       `<div class="about-hero">
          <img src="../../assets/icons/128.png" alt="AetherDL" class="about-logo-img" />
          <div>
-           <h2 style="font-size:20px;color:var(--text-primary)">${esc(state.app.name)} <span class="version-badge">Version ${esc(state.app.version)}</span></h2>
+           <h2 style="font-size:20px;color:var(--text-primary)">${esc(state.app.name)} <span class="version-badge">${esc(t("menu.help.version_label", "Version"))} ${esc(state.app.version)}</span></h2>
            <p style="margin-top:4px">${esc(state.app.tagline || "Universal Download Manager")}</p>
          </div>
        </div>
        <div class="dev-showcase">
-         <span style="font-weight:600;color:var(--text-primary)">Original Author</span>
+         <span style="font-weight:600;color:var(--text-primary)">${esc(t("about.original_author", "Original Author"))}</span>
          <span class="dev-badge">${esc(dev)}</span>
        </div>
        <p>Powered by a multi-chunk HTTP/HTTPS &amp; FTP engine, native <strong>MEGA AES-CTR</strong> decryption, transparent host quota timers, <strong>BitTorrent (libtorrent-rasterbar / qBittorrent / Transmission / rTorrent / aria2c)</strong> magnet/.torrent transfers, 30+ file host resolvers with <strong>AllDebrid, Real-Debrid, Debrid-Link, Premiumize &amp; TorBox</strong> acceleration, Chromium/WebKit in-app verification capture, <strong>yt-dlp</strong> (1,000+ streaming platforms &amp; playlists), <strong>FFmpeg</strong> muxing, SHA-256 verification, and automatic archive extraction inside a native GTK4 + WebKitGTK 6.0 shell.</p>
@@ -3332,8 +4209,8 @@
          </div>
          <p class="about-legal-copy">AetherDL is free software licensed under the <strong>GNU General Public License v3.0 or later</strong>, with Additional Terms under <strong>Section 5(d) &amp; Section 7(b)/(c)</strong> requiring preservation of attribution to <strong>${esc(dev)}</strong> and clear marking of modified versions (see <code>NOTICE</code>). This program comes with <strong>ABSOLUTELY NO WARRANTY</strong>; you may redistribute it under the terms of GNU GPL v3.0 or later.</p>
          <div class="about-legal-actions">
-           <button type="button" class="glass-btn sm" id="btn-about-license">View License (GPL-3.0)</button>
-           <button type="button" class="glass-btn sm" id="btn-about-notice">View Notice &amp; Terms</button>
+           <button type="button" class="glass-btn sm" id="btn-about-license">${esc(t("about.view_license", "View License (GPL-3.0)"))}</button>
+           <button type="button" class="glass-btn sm" id="btn-about-notice">${esc(t("about.view_notice", "View Notice & Terms"))}</button>
          </div>
        </div>`
     );
@@ -3345,25 +4222,26 @@
 
   function openShortcutsModal() {
     const rows = [
-      ["Focus Search in Active View", "/ or Ctrl + F"],
-      ["Focus Omnibar", "Ctrl + N"],
-      ["Instant Download Now", "Ctrl + Shift + Enter"],
-      ["Paste & Grab Clipboard", "Ctrl + Shift + V"],
-      ["Batch Pattern Generator", "Ctrl + B"],
-      ["Import Link List or .torrent", "Ctrl + I"],
-      ["Toggle Clipboard Monitor", "Ctrl + M"],
-      ["Open Downloads Folder", "Ctrl + O"],
-      ["Open Settings", "Ctrl + ,"],
-      ["Switch Dark / Light Theme", "Ctrl + T"],
-      ["Start / Resume All", "F5"],
-      ["Pause All Downloads", "F6"],
-      ["Send Selected in LinkGrabber", "Ctrl + Enter"],
-      ["Skip Active Remove Confirmation", "Shift + Click ×"],
-      ["Dismiss Modal / Popover / Inspector", "Esc"],
-      ["Quit AetherDL", "Ctrl + Q"],
+      [t("cmd.trigger_label", "Command Palette"), "Ctrl + K"],
+      [t("shortcuts.row.search", "Focus Search in Active View"), "/ or Ctrl + F"],
+      [t("shortcuts.row.omnibar", "Focus Omnibar"), "Ctrl + N"],
+      [t("shortcuts.row.instant_dl", "Instant Download Now"), "Ctrl + Shift + Enter"],
+      [t("shortcuts.row.paste_grab", "Paste & Grab Clipboard"), "Ctrl + Shift + V"],
+      [t("shortcuts.row.batch_gen", "Batch Pattern Generator"), "Ctrl + B"],
+      [t("shortcuts.row.import_links", "Import Link List or .torrent"), "Ctrl + I"],
+      [t("shortcuts.row.toggle_clip", "Toggle Clipboard Monitor"), "Ctrl + M"],
+      [t("shortcuts.row.open_dir", "Open Downloads Folder"), "Ctrl + O"],
+      [t("shortcuts.row.open_settings", "Open Settings"), "Ctrl + ,"],
+      [t("shortcuts.row.toggle_theme", "Switch Dark / Light Theme"), "Ctrl + T"],
+      [t("shortcuts.row.start_all", "Start / Resume All"), "F5"],
+      [t("shortcuts.row.pause_all", "Pause All Downloads"), "F6"],
+      [t("shortcuts.row.grabber_send", "Send Selected in LinkGrabber"), "Ctrl + Enter"],
+      [t("shortcuts.row.skip_confirm", "Skip Active Remove Confirmation"), "Shift + Click ×"],
+      [t("shortcuts.row.dismiss", "Dismiss Modal / Popover / Inspector"), "Esc"],
+      [t("shortcuts.row.quit", "Quit AetherDL"), "Ctrl + Q"],
     ];
     openModal(
-      "Keyboard Shortcuts",
+      t("shortcuts.title", "Keyboard Shortcuts"),
       rows.map(([label, key]) => `<div class="shortcut-row"><span>${esc(label)}</span><kbd class="chip">${esc(key)}</kbd></div>`).join("")
     );
   }
@@ -3379,7 +4257,7 @@
         syncTorrentEngineUi();
       }
       openModal(
-        "Supported Sites & Engines",
+        t("modal.engines.title", "Supported Sites & Engines"),
         `${state.engines.map((e) => `
           <div class="engine-row">
             <div>
@@ -3389,7 +4267,7 @@
             <span class="chip ${e.available ? "status-completed" : "status-failed"}">${esc(e.version)}</span>
           </div>`).join("")}
         <div style="display:flex;justify-content:flex-end;margin-top:4px">
-          <button class="glass-btn primary glow-cta" id="btn-engines-check-updates" type="button">Check for Package Updates</button>
+          <button class="glass-btn primary glow-cta" id="btn-engines-check-updates" type="button">${esc(t("modal.engines.check_updates", "Check for Package Updates"))}</button>
         </div>`,
         opener
       );
@@ -3403,46 +4281,54 @@
     const pkgs = (data && data.packages) || [];
     const availNames = pkgs.filter((p) => p.update_available).map((p) => p.name);
     const isBusy = state.updaterChecking || state.updatingNames.size > 0;
+    const toolbarStatusText = state.updaterChecking
+      ? t("updater.checking_pypi", "Checking PyPI for latest releases…")
+      : data
+        ? (availNames.length
+            ? (window.AetherI18n
+                ? t("updater.updates_avail", "{count} package update(s) available", { count: availNames.length })
+                : `${availNames.length} package update${availNames.length > 1 ? "s" : ""} available`)
+            : t("updater.all_up_to_date", "All managed packages are up to date"))
+        : t("updater.ready", "Ready to check");
 
     const toolbarHtml = `
       <div class="updater-toolbar">
-        <span style="font-size:12.5px;color:var(--text-secondary)">
-          ${state.updaterChecking
-            ? "Checking PyPI for latest releases…"
-            : data
-              ? (availNames.length ? `${availNames.length} package update${availNames.length > 1 ? "s" : ""} available` : "All managed packages are up to date")
-              : "Ready to check"}
-        </span>
+        <span style="font-size:12.5px;color:var(--text-secondary)">${esc(toolbarStatusText)}</span>
         <div style="display:flex;gap:8px">
-          <button class="glass-btn subtle" id="btn-upd-recheck" type="button" ${isBusy ? "disabled" : ""}>${state.updaterChecking ? "Checking…" : "Check Again"}</button>
-          ${availNames.length ? `<button class="glass-btn primary glow-cta" id="btn-upd-all" type="button" ${isBusy ? "disabled" : ""}>Update All (${availNames.length})</button>` : ""}
+          <button class="glass-btn subtle" id="btn-upd-recheck" type="button" ${isBusy ? "disabled" : ""}>${esc(state.updaterChecking ? t("updater.checking_btn", "Checking…") : t("updater.check_again", "Check Again"))}</button>
+          ${availNames.length ? `<button class="glass-btn primary glow-cta" id="btn-upd-all" type="button" ${isBusy ? "disabled" : ""}>${esc(t("updater.update_all", "Update All ({count})", { count: availNames.length }))}</button>` : ""}
         </div>
       </div>`;
 
     const bannerHtml = state.updaterRestartBanner
       ? `<div class="updater-banner">
-           <span>Packages updated cleanly. Restart AetherDL to load the new versions into memory.</span>
-           <button class="glass-btn primary compact-btn" id="btn-upd-restart-now" type="button">Restart AetherDL Now</button>
+           <span>${esc(t("updater.restart_banner", "Packages updated cleanly. Restart AetherDL to load the new versions into memory."))}</span>
+           <button class="glass-btn primary compact-btn" id="btn-upd-restart-now" type="button">${esc(t("updater.restart_now", "Restart AetherDL Now"))}</button>
          </div>`
       : "";
+    const pepText = esc(
+      t("updater.pep668_warn", "Running outside an isolated virtual environment (PEP 668 system Python). Updates will use your user site-packages directory (--user).")
+    ).replace("--user", "<code>--user</code>");
     const envWarnHtml = data && data.environment && data.environment.externally_managed && !data.environment.in_venv
-      ? `<div class="updater-banner warn">Running outside an isolated virtual environment (PEP 668 system Python). Updates will use your user site-packages directory (<code>--user</code>).</div>`
+      ? `<div class="updater-banner warn">${pepText}</div>`
       : "";
 
     const rowsHtml = pkgs.length
       ? pkgs.map((p) => {
           const isUpdating = state.updatingNames.has(p.name);
-          const curLabel = p.current_version ? `Current: ${p.current_version}` : "Not installed";
+          const curLabel = p.current_version
+            ? t("updater.current_ver", "Current: {ver}", { ver: p.current_version })
+            : t("updater.not_installed", "Not installed");
           let statusRight = "";
           if (p.status === "update_available" || p.status === "not_installed") {
             statusRight = `
               <button class="glass-btn primary glow-cta" type="button" data-upd-pkg="${esc(p.name)}" ${isBusy ? "disabled" : ""}>
-                ${isUpdating ? "Updating…" : p.current_version ? "Update" : "Install"}
+                ${esc(isUpdating ? t("updater.updating", "Updating…") : p.current_version ? t("updater.update_btn", "Update") : t("updater.install_btn", "Install"))}
               </button>`;
           } else if (p.status === "error") {
-            statusRight = `<span class="chip status-failed" title="${esc(p.error)}">Check failed</span>`;
+            statusRight = `<span class="chip status-failed" title="${esc(redactProxyDisplay(p.error))}">${esc(t("updater.check_failed", "Check failed"))}</span>`;
           } else {
-            statusRight = `<span class="chip status-completed">Up to date</span>`;
+            statusRight = `<span class="chip status-completed">${esc(t("updater.up_to_date", "Up to date"))}</span>`;
           }
 
           return `
@@ -3452,17 +4338,17 @@
                 <div class="updater-pkg-role">${esc(p.role)}</div>
                 <div class="updater-ver-row">
                   <span class="chip">${esc(curLabel)}</span>
-                  ${p.update_available && p.latest_version ? `<span class="ver-pill-new">→ New: ${esc(p.latest_version)}</span>` : ""}
-                  ${!p.update_available && p.latest_version ? `<span class="chip">Latest: ${esc(p.latest_version)}</span>` : ""}
+                  ${p.update_available && p.latest_version ? `<span class="ver-pill-new">${esc(t("updater.new_ver", "→ New: {ver}", { ver: p.latest_version }))}</span>` : ""}
+                  ${!p.update_available && p.latest_version ? `<span class="chip">${esc(t("updater.latest_ver", "Latest: {ver}", { ver: p.latest_version }))}</span>` : ""}
                 </div>
               </div>
               <div class="updater-actions">${statusRight}</div>
             </div>`;
         }).join("")
-      : `<div class="updater-row"><span style="color:var(--text-muted)">${state.updaterChecking ? "Fetching installed &amp; latest PyPI versions…" : "No package status loaded yet. Click Check Again to retry."}</span></div>`;
+      : `<div class="updater-row"><span style="color:var(--text-muted)">${esc(state.updaterChecking ? t("updater.fetching", "Fetching installed & latest PyPI versions…") : t("updater.empty", "No package status loaded yet. Click Check Again to retry."))}</span></div>`;
 
     const prevModalScroll = state.updaterModalOpen ? ($("#modal-content").scrollTop || 0) : 0;
-    openModal("Package & Engine Updater", `${toolbarHtml}${envWarnHtml}${bannerHtml}${rowsHtml}`);
+    openModal(t("updater.title", "Package & Engine Updater"), `${toolbarHtml}${envWarnHtml}${bannerHtml}${rowsHtml}`);
     state.updaterModalOpen = true;
     if (prevModalScroll > 0) $("#modal-content").scrollTop = prevModalScroll;
 
@@ -3474,10 +4360,10 @@
     if (restartBtn) {
       restartBtn.onclick = () => {
         restartBtn.disabled = true;
-        restartBtn.textContent = "Restarting…";
+        restartBtn.textContent = t("updater.restarting", "Restarting…");
         callBackend("restart_app").catch((err) => {
           restartBtn.disabled = false;
-          restartBtn.textContent = "Restart AetherDL Now";
+          restartBtn.textContent = t("updater.restart_now", "Restart AetherDL Now");
           showToast("Restart Failed", err.message, "error");
         });
       };
@@ -3573,6 +4459,8 @@
       delete cleanPayload.disk_total_bytes;
       Object.assign(state.settings, cleanPayload);
       applyVisualSettings();
+    } else if (name === "proxies_updated") {
+      applyProxyPayload(payload || {});
     } else if (name === "updates_checked") {
       if (payload && Array.isArray(payload.packages)) {
         state.updaterData = payload;
@@ -3588,7 +4476,7 @@
       const hasPwds = !!payload.has_passwords;
       const isCont = !!payload.is_continuation;
       if (!isCont) {
-        const modalHidden = $("#modal-backdrop") && $("#modal-backdrop").classList.contains("hidden");
+        const modalHidden = $("#modal-backdrop") && $("#modal-backdrop").classList.contains("hidden") && !state.cmdPaletteOpen;
         const shouldAutoOpen = !hasPwds && modalHidden && !state.dismissedPasswordPackages.has(pkgKey);
         if (shouldAutoOpen) {
           state.dismissedPasswordPackages.add(pkgKey);
@@ -3649,7 +4537,7 @@
     if (lineBadge) {
       const nonEmptyLines = isEmpty ? 0 : raw.split(/\r?\n/).filter((l) => l.trim()).length;
       lineBadge.classList.toggle("hidden", nonEmptyLines <= 1);
-      if (nonEmptyLines > 1) lineBadge.textContent = `${nonEmptyLines} lines`;
+      if (nonEmptyLines > 1) lineBadge.textContent = t("omnibar.lines_count", "{count} lines", { count: nonEmptyLines });
     }
   }
 
@@ -3723,16 +4611,16 @@
         );
         break;
       case "quit":
-        callBackend("quit_app");
+        callBackend("quit_app").catch(() => {});
         break;
       case "start-all":
-        callBackend("download_start_all");
+        callBackend("download_start_all").catch((err) => showToast("Start All Failed", err.message, "error"));
         break;
       case "pause-all":
-        callBackend("download_pause_all");
+        callBackend("download_pause_all").catch((err) => showToast("Pause All Failed", err.message, "error"));
         break;
       case "clear-completed":
-        callBackend("download_clear_completed");
+        callBackend("download_clear_completed").catch((err) => showToast("Clear Completed Failed", err.message, "error"));
         break;
       case "toggle-auto-extract":
         updateSetting({ auto_extract: !state.settings.auto_extract });
@@ -3770,7 +4658,7 @@
         break;
       }
       case "grabber-clear":
-        callBackend("grabber_clear");
+        callBackend("grabber_clear").catch((err) => showToast("Clear Failed", err.message, "error"));
         break;
       case "toggle-theme":
         updateSetting({ theme: state.settings.theme === "dark" ? "light" : "dark" });
@@ -3799,6 +4687,12 @@
       case "open-about":
         openAboutModal();
         break;
+      case "open-cmd-palette":
+        openCommandPalette();
+        break;
+      case "proxy-test-all":
+        testAllProxies();
+        break;
     }
   }
 
@@ -3811,7 +4705,7 @@
     document.documentElement.classList.toggle("is-tiled", isTiled);
     const maxBtn = $("#btn-win-max");
     if (maxBtn) {
-      maxBtn.title = isMax ? "Restore" : "Maximize";
+      maxBtn.title = isMax ? t("win.restore", "Restore") : t("win.maximize", "Maximize");
       maxBtn.innerHTML = isMax
         ? `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3" y="5" width="7.5" height="7.5" rx="1.6"/><path d="M5.5 5V3.8A1.3 1.3 0 0 1 6.8 2.5h5.4a1.3 1.3 0 0 1 1.3 1.3v5.4a1.3 1.3 0 0 1-1.3 1.3H11"/></svg>`
         : `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.5" y="3.5" width="9" height="9" rx="2"/></svg>`;
@@ -3966,9 +4860,9 @@
       callBackend("window_toggle_maximize").catch(() => {});
     });
 
-    $("#btn-win-min").addEventListener("click", () => callBackend("window_minimize"));
-    $("#btn-win-max").addEventListener("click", () => callBackend("window_toggle_maximize"));
-    $("#btn-win-close").addEventListener("click", () => callBackend("window_close"));
+    $("#btn-win-min").addEventListener("click", () => callBackend("window_minimize").catch(() => {}));
+    $("#btn-win-max").addEventListener("click", () => callBackend("window_toggle_maximize").catch(() => {}));
+    $("#btn-win-close").addEventListener("click", () => callBackend("window_close").catch(() => {}));
 
     // Sidebar navigation & Category quick filters
     $$(".nav-btn").forEach((btn) => {
@@ -4022,6 +4916,57 @@
 
     $("#btn-top-theme").addEventListener("click", () => runCommand("toggle-theme"));
     $("#btn-quick-clipboard").addEventListener("click", () => runCommand("toggle-clipboard"));
+    if ($("#btn-sidebar-cmd-palette")) {
+      $("#btn-sidebar-cmd-palette").addEventListener("click", () => openCommandPalette());
+    }
+    if ($("#cmd-palette-backdrop")) {
+      $("#cmd-palette-backdrop").addEventListener("click", (e) => {
+        if (e.target.id === "cmd-palette-backdrop") closeCommandPalette(true);
+      });
+    }
+    if ($("#btn-cmd-palette-close")) {
+      $("#btn-cmd-palette-close").addEventListener("click", () => closeCommandPalette(true));
+    }
+    if ($("#cmd-palette-input")) {
+      $("#cmd-palette-input").addEventListener("input", (e) => {
+        state.cmdPaletteQuery = e.target.value;
+        state.cmdPaletteIndex = 0;
+        renderCommandPalette();
+      });
+      $("#cmd-palette-input").addEventListener("keydown", (e) => {
+        const len = state.cmdPaletteFiltered.length;
+        if (e.key === "ArrowDown" && len > 0) {
+          e.preventDefault();
+          state.cmdPaletteIndex = (state.cmdPaletteIndex + 1) % len;
+          renderCommandPalette();
+        } else if (e.key === "ArrowUp" && len > 0) {
+          e.preventDefault();
+          state.cmdPaletteIndex = (state.cmdPaletteIndex - 1 + len) % len;
+          renderCommandPalette();
+        } else if (e.key === "Home" && len > 0) {
+          e.preventDefault();
+          state.cmdPaletteIndex = 0;
+          renderCommandPalette();
+        } else if (e.key === "End" && len > 0) {
+          e.preventDefault();
+          state.cmdPaletteIndex = len - 1;
+          renderCommandPalette();
+        } else if (e.key === "Enter" && len > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          executeCommandPaletteSelection(state.cmdPaletteIndex);
+        }
+      });
+    }
+    if ($("#cmd-palette-list")) {
+      $("#cmd-palette-list").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-cmd-idx]");
+        if (btn) {
+          e.stopPropagation();
+          executeCommandPaletteSelection(Number(btn.dataset.cmdIdx));
+        }
+      });
+    }
     if ($("#telemetry-slots")) {
       $("#telemetry-slots").addEventListener("click", (e) => {
         e.stopPropagation();
@@ -4032,19 +4977,31 @@
       e.stopPropagation();
       openTelemetryPopover("speed", e.currentTarget);
     });
+    if ($("#telemetry-proxy-btn")) {
+      $("#telemetry-proxy-btn").addEventListener("click", () => {
+        switchView("settings");
+        setSettingsGroup("network");
+        const rawModeEl = $("#set-proxy-mode");
+        const modeEl = (rawModeEl && rawModeEl._customTrigger) || $("#set-proxy-mode + .custom-select-trigger") || rawModeEl;
+        if (modeEl && typeof modeEl.focus === "function") modeEl.focus();
+      });
+    }
     if ($("#telemetry-debrid-btn")) {
       $("#telemetry-debrid-btn").addEventListener("click", () => {
         switchView("settings");
         setSettingsGroup("debrid");
-        const provEl = $("#set-debrid-api-key") || $("#set-debrid-provider");
-        if (provEl) provEl.focus();
+        const keyRow = $("#debrid-key-row");
+        const keyEl = keyRow && !keyRow.classList.contains("hidden") ? $("#set-debrid-api-key") : null;
+        const rawProvEl = $("#set-debrid-provider");
+        const provEl = keyEl || (rawProvEl && rawProvEl._customTrigger) || $("#set-debrid-provider + .custom-select-trigger") || rawProvEl;
+        if (provEl && typeof provEl.focus === "function") provEl.focus();
       });
     }
     if ($("#telemetry-quota-btn")) {
       $("#telemetry-quota-btn").addEventListener("click", () => switchView("quotas"));
     }
     $$("#view-settings .settings-filter-pill").forEach((btn) => {
-      btn.addEventListener("click", () => setSettingsGroup(btn.dataset.sgroup || "all"));
+      btn.addEventListener("click", () => setSettingsGroup(btn.dataset.settingsCat || btn.dataset.sgroup || "all"));
     });
     setSettingsGroup(state.settingsGroup);
 
@@ -4175,22 +5132,28 @@
       if (!fmt) return;
       e.target.value = "";
       if (e.target._syncCustomLabel) e.target._syncCustomLabel();
-      callBackend("grabber_set_all_format", { selected_format: fmt });
+      callBackend("grabber_set_all_format", { selected_format: fmt }).catch((err) =>
+        showToast("Format Update Failed", err.message, "error")
+      );
     });
     if ($("#btn-grabber-sort-fastest")) {
       $("#btn-grabber-sort-fastest").addEventListener("click", () => {
-        callBackend("grabber_sort_fastest").then(() =>
-          showToast("Sorted by Speed", "Fastest mirrors and Debrid links moved to the top.", "info")
-        );
+        callBackend("grabber_sort_fastest")
+          .then(() => showToast("Sorted by Speed", "Fastest mirrors and Debrid links moved to the top.", "info"))
+          .catch((err) => showToast("Sort Failed", err.message, "error"));
       });
     }
     $("#btn-grabber-batch-dir").addEventListener("click", () => {
-      callBackend("pick_folder", { initial: state.settings.download_dir }).then((res) => {
-        if (res && res.path) {
-          callBackend("grabber_set_all_dir", { save_dir: res.path });
-          showToast("Folder Updated", `All staged links set to ${res.path}`, "info");
-        }
-      });
+      callBackend("pick_folder", { initial: state.settings.download_dir })
+        .then((res) => {
+          if (res && res.path) {
+            callBackend("grabber_set_all_dir", { save_dir: res.path }).catch((err) =>
+              showToast("Folder Error", err.message, "error")
+            );
+            showToast("Folder Updated", `All staged links set to ${res.path}`, "info");
+          }
+        })
+        .catch(() => {});
     });
     if ($("#btn-grabber-toggle-sel")) {
       $("#btn-grabber-toggle-sel").addEventListener("click", (e) => {
@@ -4201,7 +5164,7 @@
             callBackend("grabber_set_selected_batch", { ids: visIds, selected: shouldSelect }).catch(() => {});
           }
         } else {
-          callBackend("grabber_toggle_all", { selected: shouldSelect });
+          callBackend("grabber_toggle_all", { selected: shouldSelect }).catch(() => {});
         }
       });
     }
@@ -4363,55 +5326,55 @@
         let idx = 1;
         const onErr = (err) => showToast("Action Failed", err.message, "error");
         if (item.status === "completed") {
-          menuItems.push({ idx: idx++, label: "Open File", run: () => callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr) });
+          menuItems.push({ idx: idx++, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr) });
         }
-        menuItems.push({ idx: idx++, label: "Show in Folder", run: () => callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr) });
+        menuItems.push({ idx: idx++, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr) });
         if (item.status === "seeding") {
-          menuItems.push({ idx: idx++, label: "Stop Seeding & Finish", run: () => callBackend("torrent_stop_seeding", { id: item.id }).catch(onErr) });
+          menuItems.push({ idx: idx++, label: t("dl.card.stop_seeding", "Stop Seeding & Finish"), run: () => callBackend("torrent_stop_seeding", { id: item.id }).catch(onErr) });
         }
         if (["downloading", "queued"].includes(item.status)) {
-          menuItems.push({ idx: idx++, label: "Pause Transfer", run: () => callBackend("download_pause", { id: item.id }).catch(onErr) });
+          menuItems.push({ idx: idx++, label: t("ctx.pause_transfer", "Pause Transfer"), run: () => callBackend("download_pause", { id: item.id }).catch(onErr) });
         } else if (item.status === "paused") {
           if (item.engine === "webkit") {
-            menuItems.push({ idx: idx++, label: "Verify & Re-capture in App", run: () => callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, error: item.error || "", hidden_first: true }).catch(onErr) });
+            menuItems.push({ idx: idx++, label: t("dl.card.verify_in_app", "Verify & Re-capture in App"), run: () => callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, error: item.error || "", hidden_first: true }).catch(onErr) });
           } else {
-            menuItems.push({ idx: idx++, label: "Resume Transfer", run: () => callBackend("download_resume", { id: item.id }).catch(onErr) });
+            menuItems.push({ idx: idx++, label: t("ctx.resume_transfer", "Resume Transfer"), run: () => callBackend("download_resume", { id: item.id }).catch(onErr) });
           }
         } else if (item.status === "failed") {
           if (item.engine !== "webkit") {
-            menuItems.push({ idx: idx++, label: "Retry Transfer", run: () => callBackend("download_retry", { id: item.id }).catch(onErr) });
+            menuItems.push({ idx: idx++, label: t("ctx.retry_transfer", "Retry Transfer"), run: () => callBackend("download_retry", { id: item.id }).catch(onErr) });
           }
           if (canVerifyInApp(item)) {
-            menuItems.push({ idx: idx++, label: "Verify & Capture in App", run: () => callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, error: item.error || "", hidden_first: true }).catch(onErr) });
+            menuItems.push({ idx: idx++, label: t("dl.card.verify_in_app", "Verify & Capture in App"), run: () => callBackend("capture_open_url", { url: item.url, download_id: item.id, save_dir: item.save_dir, error: item.error || "", hidden_first: true }).catch(onErr) });
           }
         }
         if (["queued", "paused"].includes(item.status) && item.engine !== "webkit") {
-          menuItems.push({ idx: idx++, label: "Force Start Immediately", run: () => callBackend("download_force_start", { id: item.id }).catch(onErr) });
-          menuItems.push({ idx: idx++, label: "Move to Top of Queue", run: () => callBackend("download_move_top", { id: item.id }).catch(onErr) });
+          menuItems.push({ idx: idx++, label: t("ctx.force_start", "Force Start Immediately"), run: () => callBackend("download_force_start", { id: item.id }).catch(onErr) });
+          menuItems.push({ idx: idx++, label: t("ctx.move_top", "Move to Top of Queue"), run: () => callBackend("download_move_top", { id: item.id }).catch(onErr) });
         }
         menuItems.push({ sep: true });
         menuItems.push({
           idx: idx++,
-          label: item.status === "completed" ? "Inspect & Verify SHA-256" : "Inspect Chunks & Details",
+          label: item.status === "completed" ? t("ctx.inspect_sha", "Inspect & Verify SHA-256") : t("ctx.inspect_chunks", "Inspect Chunks & Details"),
           run: () => inspectDownload(item.id, false),
         });
         menuItems.push({
           idx: idx++,
-          label: "Copy Source URL",
+          label: t("ctx.copy_source_url", "Copy Source URL"),
           run: () => {
-            callBackend("copy_text", { text: item.url });
+            callBackend("copy_text", { text: item.url }).catch(() => {});
             showToast("Copied", "Source URL copied to clipboard", "success");
           },
         });
         menuItems.push({
           idx: idx++,
-          label: "Re-download Copy",
+          label: t("ctx.redownload_copy", "Re-download Copy"),
           run: () => callBackend("download_redownload", { id: item.id }).catch(onErr),
         });
         menuItems.push({ sep: true });
         menuItems.push({
           idx: idx++,
-          label: "Remove from List",
+          label: t("ctx.remove_list", "Remove from List"),
           danger: true,
           run: () => {
             if (state.removeConfirmId === item.id) resetRemoveConfirm(false);
@@ -4432,23 +5395,23 @@
         if (!item) return;
         const onErr = (err) => showToast("Action Failed", err.message, "error");
         showContextMenu(e.clientX, e.clientY, [
-          { idx: 1, label: "Open File", run: () => callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr) },
-          { idx: 2, label: "Show in Folder", run: () => callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr) },
-          { idx: 3, label: "Inspect & Verify SHA-256", run: () => inspectDownload(item.id, false) },
+          { idx: 1, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: `${item.save_dir}/${item.filename}` }).catch(onErr) },
+          { idx: 2, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr) },
+          { idx: 3, label: t("ctx.inspect_sha", "Inspect & Verify SHA-256"), run: () => inspectDownload(item.id, false) },
           { sep: true },
           {
             idx: 4,
-            label: "Copy Source URL",
+            label: t("ctx.copy_source_url", "Copy Source URL"),
             run: () => {
-              callBackend("copy_text", { text: item.url });
+              callBackend("copy_text", { text: item.url }).catch(() => {});
               showToast("Copied", "Source URL copied to clipboard", "success");
             },
           },
-          { idx: 5, label: "Re-download Copy", run: () => callBackend("download_redownload", { id: item.id }).catch(onErr) },
+          { idx: 5, label: t("ctx.redownload_copy", "Re-download Copy"), run: () => callBackend("download_redownload", { id: item.id }).catch(onErr) },
           { sep: true },
           {
             idx: 6,
-            label: "Remove from History",
+            label: t("ctx.remove_history", "Remove from History"),
             danger: true,
             run: () => {
               if (state.inspectedId === item.id) {
@@ -4466,38 +5429,43 @@
       if (grabCard) {
         const gItem = state.grabbed.find((x) => x.id === grabCard.dataset.grabId);
         if (!gItem) return;
+        const onGrabErr = (err) => showToast("Action Failed", err.message, "error");
         const menuItems = [];
         let idx = 1;
         if (gItem.status !== "error") {
           menuItems.push({
             idx: idx++,
-            label: gItem.selected ? "Deselect Item" : "Select Item",
-            run: () => callBackend("grabber_update_item", { id: gItem.id, selected: !gItem.selected }),
+            label: gItem.selected ? t("ctx.deselect_item", "Deselect Item") : t("ctx.select_item", "Select Item"),
+            run: () => callBackend("grabber_update_item", { id: gItem.id, selected: !gItem.selected }).catch(onGrabErr),
           });
           menuItems.push({
             idx: idx++,
-            label: "Set Save Folder…",
+            label: t("ctx.set_save_folder", "Set Save Folder…"),
             run: () => {
-              callBackend("pick_folder", { initial: gItem.save_dir || state.settings.download_dir }).then((res) => {
-                if (res && res.path) callBackend("grabber_update_item", { id: gItem.id, save_dir: res.path });
-              });
+              callBackend("pick_folder", { initial: gItem.save_dir || state.settings.download_dir })
+                .then((res) => {
+                  if (res && res.path) {
+                    callBackend("grabber_update_item", { id: gItem.id, save_dir: res.path }).catch(onGrabErr);
+                  }
+                })
+                .catch(() => {});
             },
           });
         }
         menuItems.push({
           idx: idx++,
-          label: "Copy URL",
+          label: t("ctx.copy_url", "Copy URL"),
           run: () => {
-            callBackend("copy_text", { text: gItem.url });
+            callBackend("copy_text", { text: gItem.url }).catch(() => {});
             showToast("Copied", "URL copied to clipboard", "success");
           },
         });
         menuItems.push({ sep: true });
         menuItems.push({
           idx: idx++,
-          label: "Remove from LinkGrabber",
+          label: t("ctx.remove_grabber", "Remove from LinkGrabber"),
           danger: true,
-          run: () => callBackend("grabber_remove", { id: gItem.id }),
+          run: () => callBackend("grabber_remove", { id: gItem.id }).catch(onGrabErr),
         });
         showContextMenu(e.clientX, e.clientY, menuItems);
         return;
@@ -4505,10 +5473,10 @@
 
       if (e.target.closest("#omnibar-shell, #downloads-list, #grabber-list")) {
         showContextMenu(e.clientX, e.clientY, [
-          { idx: 1, label: "Paste & Analyze in LinkGrabber", hint: "Ctrl+Shift+V", run: () => runCommand("paste-grab") },
+          { idx: 1, label: t("menu.file.paste_grab", "Paste & Analyze in LinkGrabber"), hint: "Ctrl+Shift+V", run: () => runCommand("paste-grab") },
           {
             idx: 2,
-            label: "Paste & Download Immediately",
+            label: t("ctx.paste_instant", "Paste & Download Immediately"),
             run: () => {
               callBackend("paste_and_grab", { instant: true })
                 .then((r) => {
@@ -4519,8 +5487,8 @@
             },
           },
           { sep: true },
-          { idx: 3, label: "Batch Pattern Generator…", hint: "Ctrl+B", run: () => openBatchGeneratorModal() },
-          { idx: 4, label: "Import Link List (.txt)…", hint: "Ctrl+I", run: () => runCommand("import-file") },
+          { idx: 3, label: t("menu.tools.batch_gen", "Batch Pattern Generator…"), hint: "Ctrl+B", run: () => openBatchGeneratorModal() },
+          { idx: 4, label: t("menu.file.import", "Import Link List (.txt)…"), hint: "Ctrl+I", run: () => runCommand("import-file") },
         ]);
       }
     });
@@ -4568,7 +5536,7 @@
             .then(() => showToast("Queued", `Re-downloading ${item.filename}`, "info", { onClick: () => switchView("downloads"), hint: "View in Downloads →" }))
             .catch(onErr);
         } else if (act === "copy-url") {
-          callBackend("copy_text", { text: item.url });
+          callBackend("copy_text", { text: item.url }).catch(() => {});
           showToast("Copied", "URL copied to clipboard", "success");
         } else if (act === "remove") {
           if (state.removeConfirmId === id) resetRemoveConfirm(false);
@@ -4627,28 +5595,28 @@
           callBackend("grabber_toggle_package", {
             package_name: pkgName,
             selected: pkgChk.checked,
-          });
+          }).catch(() => {});
         }
         return;
       }
       const sel = e.target.closest("[data-grab-sel]");
       if (sel) {
-        callBackend("grabber_update_item", { id: sel.dataset.grabSel, selected: sel.checked });
+        callBackend("grabber_update_item", { id: sel.dataset.grabSel, selected: sel.checked }).catch(() => {});
         return;
       }
       const cont = e.target.closest("[data-grab-container]");
       if (cont) {
-        callBackend("grabber_update_item", { id: cont.dataset.grabContainer, selected_container: cont.value });
+        callBackend("grabber_update_item", { id: cont.dataset.grabContainer, selected_container: cont.value }).catch(() => {});
         return;
       }
       const fmt = e.target.closest("[data-grab-fmt]");
       if (fmt) {
-        callBackend("grabber_update_item", { id: fmt.dataset.grabFmt, selected_format: fmt.value });
+        callBackend("grabber_update_item", { id: fmt.dataset.grabFmt, selected_format: fmt.value }).catch(() => {});
         return;
       }
       const codecSel = e.target.closest("[data-grab-codec]");
       if (codecSel) {
-        callBackend("grabber_update_item", { id: codecSel.dataset.grabCodec, selected_codec: codecSel.value });
+        callBackend("grabber_update_item", { id: codecSel.dataset.grabCodec, selected_codec: codecSel.value }).catch(() => {});
         return;
       }
       const nameIn = e.target.closest("[data-grab-name]");
@@ -4766,7 +5734,7 @@
       const liveBtn = e.target.closest("[data-grab-live-start]");
       if (liveBtn) {
         const nextVal = liveBtn.dataset.val !== "1";
-        callBackend("grabber_update_item", { id: liveBtn.dataset.grabLiveStart, live_from_start: nextVal });
+        callBackend("grabber_update_item", { id: liveBtn.dataset.grabLiveStart, live_from_start: nextVal }).catch(() => {});
         return;
       }
       const verifyAppBtn = e.target.closest("[data-grab-verify-app]");
@@ -4832,26 +5800,185 @@
       }
       const rm = e.target.closest("[data-grab-rm]");
       if (rm) {
-        callBackend("grabber_remove", { id: rm.dataset.grabRm });
+        callBackend("grabber_remove", { id: rm.dataset.grabRm }).catch(() => {});
         return;
       }
       const dirBtn = e.target.closest("[data-grab-dir]");
       if (dirBtn) {
         const id = dirBtn.dataset.grabDir;
         const gItem = state.grabbed.find((x) => x.id === id);
-        callBackend("pick_folder", { initial: (gItem && gItem.save_dir) || state.settings.download_dir }).then((res) => {
-          if (res && res.path) {
-            callBackend("grabber_update_item", { id, save_dir: res.path });
-          }
-        });
+        callBackend("pick_folder", { initial: (gItem && gItem.save_dir) || state.settings.download_dir })
+          .then((res) => {
+            if (res && res.path) {
+              callBackend("grabber_update_item", { id, save_dir: res.path }).catch(() => {});
+            }
+          })
+          .catch(() => {});
       }
     });
 
     // Settings controls
-    $("#btn-browse-dir").addEventListener("click", () => {
-      callBackend("pick_folder", { initial: state.settings.download_dir }).then((res) => {
-        if (res && res.path) updateSetting({ download_dir: res.path });
+    if ($("#set-language")) {
+      $("#set-language").addEventListener("change", (e) => updateSetting({ language: e.target.value }));
+    }
+    if ($("#set-proxy-mode")) {
+      $("#set-proxy-mode").addEventListener("change", (e) => updateSetting({ proxy_mode: e.target.value }));
+    }
+    $$("[data-proxy-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        callBackend("proxy_add_preset", { preset: btn.dataset.proxyPreset })
+          .then((res) => applyProxyPayload(res, { mode: "upsert" }))
+          .catch((err) => showToast("Preset Error", redactProxyDisplay(err.message), "error"));
       });
+    });
+    if ($("#btn-proxy-add")) {
+      $("#btn-proxy-add").addEventListener("click", addProxiesFromBulkInput);
+    }
+    if ($("#proxy-bulk-input")) {
+      $("#proxy-bulk-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          addProxiesFromBulkInput();
+        }
+      });
+    }
+    if ($("#btn-proxy-test-all")) {
+      $("#btn-proxy-test-all").addEventListener("click", testAllProxies);
+    }
+    if ($("#btn-proxy-clear")) {
+      const clearProxyBtn = $("#btn-proxy-clear");
+      clearProxyBtn.addEventListener("click", () => {
+        const count = state.proxies.length;
+        if (count === 0) return;
+        const now = Date.now();
+        if (state.clearProxiesConfirmUntil > now) {
+          resetClearProxiesConfirm();
+          callBackend("proxy_clear", {})
+            .then((res) => {
+              state.proxies = [];
+              state.proxySummary = getProxySummary();
+              applyProxyPayload(res || { proxies: [] });
+            })
+            .catch((err) => showToast("Clear Proxies Failed", redactProxyDisplay(err.message), "error"));
+          return;
+        }
+        state.clearProxiesConfirmUntil = now + 4000;
+        clearProxyBtn.textContent = t("proxy.btn_clear_confirm", "Clear All ({count})?", { count });
+        clearProxyBtn.classList.add("btn-danger-outline");
+        setTimeout(() => {
+          if (state.clearProxiesConfirmUntil && Date.now() >= state.clearProxiesConfirmUntil) {
+            resetClearProxiesConfirm();
+          }
+        }, 4100);
+      });
+    }
+    if ($("#proxy-list")) {
+      $("#proxy-list").addEventListener("change", (e) => {
+        const chk = e.target.closest("[data-proxy-toggle]");
+        if (chk) {
+          const pid = chk.dataset.proxyToggle;
+          const target = state.proxies.find((x) => x.id === pid);
+          if (target) target.enabled = chk.checked;
+          renderProxyList();
+          renderTelemetry();
+          callBackend("proxy_update", { id: pid, patch: { enabled: chk.checked } })
+            .then((res) => applyProxyPayload(res, { mode: "upsert" }))
+            .catch((err) => showToast("Proxy Update Failed", redactProxyDisplay(err.message), "error"));
+        }
+      });
+      $("#proxy-list").addEventListener("click", (e) => {
+        const testBtn = e.target.closest("[data-proxy-test]");
+        if (testBtn) {
+          testSingleProxy(testBtn.dataset.proxyTest);
+          return;
+        }
+        const rmBtn = e.target.closest("[data-proxy-rm]");
+        if (rmBtn) {
+          const pid = rmBtn.dataset.proxyRm;
+          state.proxies = state.proxies.filter((x) => x.id !== pid);
+          renderProxyList();
+          renderTelemetry();
+          callBackend("proxy_remove", { id: pid })
+            .then((res) => applyProxyPayload(res))
+            .catch((err) => showToast("Proxy Remove Failed", redactProxyDisplay(err.message), "error"));
+        }
+      });
+    }
+    if ($("#set-proxy-bypass-debrid")) {
+      $("#set-proxy-bypass-debrid").addEventListener("change", (e) =>
+        updateSetting({ proxy_bypass_debrid: e.target.checked })
+      );
+    }
+    if ($("#set-proxy-capture-affinity")) {
+      $("#set-proxy-capture-affinity").addEventListener("change", (e) =>
+        updateSetting({ proxy_capture_affinity: e.target.checked })
+      );
+    }
+    if ($("#set-capture-auto-advance")) {
+      $("#set-capture-auto-advance").addEventListener("change", (e) =>
+        updateSetting({ capture_auto_advance: e.target.checked })
+      );
+    }
+    if ($("#set-proxy-hosts-filter")) {
+      $("#set-proxy-hosts-filter").addEventListener("change", (e) =>
+        updateSetting({ proxy_hosts_filter: e.target.value.trim() })
+      );
+    }
+    if ($("#set-reconnect-enabled")) {
+      $("#set-reconnect-enabled").addEventListener("change", (e) =>
+        updateSetting({ reconnect_enabled: e.target.checked })
+      );
+    }
+    if ($("#set-reconnect-wait-active")) {
+      $("#set-reconnect-wait-active").addEventListener("change", (e) =>
+        updateSetting({ reconnect_wait_for_active: e.target.checked })
+      );
+    }
+    if ($("#set-reconnect-command")) {
+      $("#set-reconnect-command").addEventListener("change", (e) =>
+        updateSetting({ reconnect_command: e.target.value.trim() })
+      );
+    }
+    if ($("#btn-reconnect-test")) {
+      $("#btn-reconnect-test").addEventListener("click", () => {
+        if (state.reconnectingTest) return;
+        const cmdEl = $("#set-reconnect-command");
+        const cmdVal = cmdEl ? cmdEl.value.trim() : (state.settings.reconnect_command || "");
+        const btn = $("#btn-reconnect-test");
+        state.reconnectingTest = true;
+        if (btn) btn.disabled = true;
+        const saveFirst = cmdVal !== (state.settings.reconnect_command || "")
+          ? updateSetting({ reconnect_command: cmdVal })
+          : Promise.resolve();
+        saveFirst
+          .then(() => callBackend("reconnect_test", {}))
+          .then((res) => {
+            showToast(
+              res && res.ok === false ? "Reconnect Failed" : "Reconnect Command Executed",
+              (res && res.message) || "Reconnect test finished.",
+              res && res.ok === false ? "error" : "success"
+            );
+          })
+          .catch((err) => showToast("Reconnect Failed", redactProxyDisplay(err.message), "error"))
+          .finally(() => {
+            state.reconnectingTest = false;
+            if (btn) btn.disabled = false;
+          });
+      });
+    }
+    if ($("#proxy-advanced-details")) {
+      $("#proxy-advanced-details").addEventListener("toggle", () => {
+        if (state.activeView === "settings") {
+          window.requestAnimationFrame(() => rebalanceSettingsMasonry());
+        }
+      });
+    }
+    $("#btn-browse-dir").addEventListener("click", () => {
+      callBackend("pick_folder", { initial: state.settings.download_dir })
+        .then((res) => {
+          if (res && res.path) updateSetting({ download_dir: res.path });
+        })
+        .catch(() => {});
     });
     $("#set-auto-extract").addEventListener("change", (e) => updateSetting({ auto_extract: e.target.checked }));
     if ($("#btn-add-archive-pw")) {
@@ -4886,7 +6013,7 @@
           return;
         }
         state.clearArchivePwConfirmUntil = now + 4000;
-        clearPwBtn.textContent = "Clear All?";
+        clearPwBtn.textContent = t("settings.pw.clear_confirm", "Clear All?");
         clearPwBtn.classList.add("btn-danger-outline");
         setTimeout(() => {
           if (state.clearArchivePwConfirmUntil && Date.now() >= state.clearArchivePwConfirmUntil) {
@@ -4926,7 +6053,7 @@
     }
     $("#set-default-quality").addEventListener("change", (e) => updateSetting({ default_quality: e.target.value }));
     $("#set-cookies-browser").addEventListener("change", (e) => {
-      setCookiesStatus("Not tested yet", "");
+      setCookiesStatus(t("settings.browser.not_tested", "Not tested yet"), "");
       Promise.resolve(updateSetting({ cookies_browser: e.target.value })).then(() => {
         syncCookiesUi();
         const v = e.target.value;
@@ -4934,12 +6061,14 @@
       });
     });
     $("#btn-browse-cookies").addEventListener("click", () => {
-      callBackend("pick_cookies_file", {}).then((res) => {
-        if (res && res.path) {
-          $("#set-cookies-file").value = res.path;
-          Promise.resolve(updateSetting({ cookies_file: res.path })).then(testCookies);
-        }
-      });
+      callBackend("pick_cookies_file", {})
+        .then((res) => {
+          if (res && res.path) {
+            $("#set-cookies-file").value = res.path;
+            Promise.resolve(updateSetting({ cookies_file: res.path })).then(testCookies);
+          }
+        })
+        .catch(() => {});
     });
     $("#btn-test-cookies").addEventListener("click", testCookies);
     $("#set-glow-intensity").addEventListener("change", (e) => updateSetting({ glow_intensity: e.target.value }));
@@ -5058,7 +6187,7 @@
         syncDebridUi();
         const stEl = $("#debrid-test-status");
         if (stEl) {
-          stEl.textContent = "Enter key and click Test Key to verify account";
+          stEl.textContent = t("settings.debrid.enter_key_hint", "Enter key and click Test Key to verify account");
           stEl.style.color = "";
         }
       });
@@ -5090,7 +6219,7 @@
         if (!keyInput || !btn) return;
         const hidden = keyInput.type === "password";
         keyInput.type = hidden ? "text" : "password";
-        btn.textContent = hidden ? "Hide" : "Show";
+        btn.textContent = hidden ? t("common.hide", "Hide") : t("common.show", "Show");
       });
     }
     if ($("#set-premium-multi-chunk")) {
@@ -5106,7 +6235,7 @@
         const stEl = $("#debrid-test-status");
         if (btn) btn.disabled = true;
         if (stEl) {
-          stEl.textContent = "Verifying key…";
+          stEl.textContent = t("settings.debrid.verifying", "Verifying key…");
           stEl.style.color = "";
         }
         const needsSave =
@@ -5116,12 +6245,12 @@
           callBackend("debrid_test", { provider: prov, api_key: key })
         ).then((res) => {
           if (stEl) {
-            stEl.textContent = res.message || (res.ok ? "Connected" : "Failed");
+            stEl.textContent = res.message || (res.ok ? t("settings.debrid.connected", "Connected") : t("dl.status.failed", "Failed"));
             stEl.style.color = res.ok ? "var(--accent-emerald)" : "var(--accent-rose)";
           }
         }).catch((err) => {
           if (stEl) {
-            stEl.textContent = err.message;
+            stEl.textContent = redactProxyDisplay(err.message);
             stEl.style.color = "var(--accent-rose)";
           }
         }).finally(() => {
@@ -5270,20 +6399,52 @@
 
     // Live 1s countdown ticker for host quota reset pills (idle-safe: no DOM churn when no cooldowns exist)
     let prevActiveQuotaCount = 0;
+    let prevActiveRouteCdCount = 0;
     setInterval(() => {
       const countdownEls = $$("[data-quota-reset]");
+      const directRouteEls = $$("[data-route-direct-reset]");
       const nowSec = Date.now() / 1000;
-      const liveCooldowns = ((state.quotas && state.quotas.hosts) || []).filter((h) => h.reset_at > nowSec).length;
-      let anyFinished = prevActiveQuotaCount > 0 && liveCooldowns < prevActiveQuotaCount;
+      const quotaHosts = (state.quotas && state.quotas.hosts) || [];
+      const liveCooldowns = quotaHosts.filter((h) => h.reset_at > nowSec).length;
+      let liveRouteCds = 0;
+      quotaHosts.forEach((h) => {
+        if (Array.isArray(h.route_cooldowns)) {
+          h.route_cooldowns.forEach((rc) => {
+            if (rc && Number(rc.reset_at || 0) > nowSec) liveRouteCds++;
+          });
+        }
+      });
+      let anyFinished =
+        (prevActiveQuotaCount > 0 && liveCooldowns < prevActiveQuotaCount) ||
+        (prevActiveRouteCdCount > 0 && liveRouteCds < prevActiveRouteCdCount);
       prevActiveQuotaCount = liveCooldowns;
+      prevActiveRouteCdCount = liveRouteCds;
       if (countdownEls.length) {
         countdownEls.forEach((el) => {
           const resetAt = Number(el.dataset.quotaReset || 0);
           const rem = Math.max(0, Math.ceil(resetAt - nowSec));
-          const nextText = rem > 0 ? `Resets in ${formatCountdown(rem)}` : "Ready";
+          const nextText = rem > 0
+            ? t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) })
+            : t("quotas.ready", "Ready");
           if (el.textContent !== nextText) {
             el.textContent = nextText;
             if (rem === 0) anyFinished = true;
+          }
+        });
+      }
+      if (directRouteEls.length) {
+        directRouteEls.forEach((el) => {
+          const resetAt = Number(el.dataset.routeDirectReset || 0);
+          const rem = Math.max(0, Math.ceil(resetAt - nowSec));
+          const nextText = rem > 0
+            ? t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(rem) })
+            : t("quotas.direct_ready", "Direct: Ready");
+          if (el.textContent !== nextText) {
+            el.textContent = nextText;
+            if (rem === 0) {
+              el.className = "chip status-completed";
+              anyFinished = true;
+            }
           }
         });
       }
@@ -5292,6 +6453,7 @@
         renderTelemetry();
         state.renderedDownloadIds = [];
         renderDownloads();
+        if (state.activeView === "quotas") renderQuotasView();
         callBackend("quotas_get")
           .then((snap) => {
             if (snap) state.quotas = snap;
@@ -5311,6 +6473,34 @@
         (activeEl?.tagName === "INPUT" &&
           !["checkbox", "radio", "range", "button", "submit", "color"].includes((activeEl.type || "").toLowerCase()));
       const modalOpen = !$("#modal-backdrop").classList.contains("hidden");
+      const cmdOpen = state.cmdPaletteOpen && $("#cmd-palette-backdrop") && !$("#cmd-palette-backdrop").classList.contains("hidden");
+      const pureCtrlOrMeta = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey;
+      const kLowEarly = String(e.key || "").toLowerCase();
+
+      if (pureCtrlOrMeta && kLowEarly === "k") {
+        e.preventDefault();
+        if (cmdOpen) closeCommandPalette(true);
+        else openCommandPalette();
+        return;
+      }
+
+      if (cmdOpen && e.key === "Tab") {
+        const focusables = Array.from(
+          $("#cmd-palette-card").querySelectorAll('input:not(:disabled), button:not(:disabled)')
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && (activeEl === first || !$("#cmd-palette-card").contains(activeEl))) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && (activeEl === last || !$("#cmd-palette-card").contains(activeEl))) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
 
       if (modalOpen && e.key === "Tab") {
         const focusables = Array.from(
@@ -5356,6 +6546,11 @@
           }
           return;
         }
+        if (cmdOpen) {
+          e.preventDefault();
+          closeCommandPalette(true);
+          return;
+        }
         if (modalOpen) {
           closeModal();
           return;
@@ -5375,7 +6570,7 @@
         return;
       }
 
-      if (modalOpen) return;
+      if (cmdOpen || modalOpen) return;
 
       const pureCtrl = e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
       const kLow = e.key.toLowerCase();
@@ -5475,7 +6670,13 @@
         state.captureBrowsers = data.capture_browsers || null;
         state.installedPackages = data.installed_packages || {};
         if (data.quotas) state.quotas = data.quotas;
+        state.proxies = Array.isArray(data.proxies) ? data.proxies : [];
+        state.proxySummary = (data.proxy_summary && typeof data.proxy_summary === "object")
+          ? data.proxy_summary
+          : getProxySummary();
+        state.booted = true;
 
+        applyLanguageIfChanged(true);
         applyWindowState({
           maximized: !!data.maximized,
           fullscreen: !!data.fullscreen,
@@ -5488,6 +6689,7 @@
         renderGrabber(true);
         renderHistory();
         renderQuotasView();
+        renderProxyList();
         if (data.initial_view) {
           switchView(data.initial_view);
         }
@@ -5514,6 +6716,7 @@
   if (typeof window !== "undefined" && typeof window.__AETHER_TEST_HOOK__ === "function") {
     window.__AETHER_TEST_HOOK__({
       state,
+      t,
       needsArchivePassword,
       canVerifyInApp,
       isTargetInsideSelection,
@@ -5521,15 +6724,26 @@
       renderUpdaterModal,
       runUpdatePackages,
       layoutSettingsMasonry,
+      rebalanceSettingsMasonry,
+      setSettingsGroup,
+      setSettingsCategory,
       _placeColumnCardsPreservingFocus,
       renderHistory,
       renderInspector,
       renderGrabber,
       renderThroughput,
       renderQuotasView,
+      renderProxyList,
+      applyProxyPayload,
+      redactProxyDisplay,
+      routeChipHtml,
+      openCommandPalette,
+      closeCommandPalette,
+      renderCommandPalette,
       openModal,
       closeModal,
       switchView,
+      updateSetting,
       addArchivePasswordsFromInput,
       openTelemetryPopover,
       closeTelemetryPopover,

@@ -143,6 +143,41 @@ class PackagingAndScriptsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     bridge._execute_action("get_legal_doc", {"name": bad})
 
+    def test_ci_workflow_jsc_checks_i18n_and_app_js_and_updater_manages_all_requirements(self) -> None:
+        """Verify .github/workflows/ci.yml syntax-checks both i18n.js and app.js in JSC 6.0,
+        and every package in requirements.txt (including socksio) is registered in updater.MANAGED_PACKAGES."""
+        from aether_dl.updater import MANAGED_PACKAGE_NAMES
+
+        ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("aether_dl/ui/i18n.js", ci_yml)
+        self.assertIn("aether_dl/ui/app.js", ci_yml)
+        self.assertIn("check_syntax", ci_yml)
+
+        # Extract the exact inline JSC syntax-check snippet from ci.yml and run it!
+        m = re.search(r"Verify frontend JS syntax.*?python -c '\n(.*?)\n\s*'", ci_yml, re.DOTALL)
+        self.assertIsNotNone(m, "Could not locate JSC syntax-check step in .github/workflows/ci.yml")
+        import textwrap
+
+        proc = subprocess.run(
+            [sys.executable, "-c", textwrap.dedent(m.group(1))],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("aether_dl/ui/i18n.js", proc.stdout)
+        self.assertIn("aether_dl/ui/app.js", proc.stdout)
+
+        req_lines = [
+            re.split(r"[<>=!~;\[\s]", ln.strip(), maxsplit=1)[0]
+            for ln in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        self.assertIn("socksio", req_lines)
+        for req_pkg in req_lines:
+            self.assertIn(req_pkg, MANAGED_PACKAGE_NAMES, f"{req_pkg} from requirements.txt missing in MANAGED_PACKAGES")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,8 +22,9 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse,
 import httpx
 from bs4 import BeautifulSoup
 
+from . import net_utils as _net_utils
 from .debrid import DEBRID_ONLY_DOMAINS, is_debrid_only_host, unrestrict_link
-from .mega_engine import resolve_mega_url
+from .mega_engine import MegaQuotaExceeded, resolve_mega_url
 from .models import GrabbedItem
 from .net_utils import (
     USER_AGENT,
@@ -36,6 +37,231 @@ from .net_utils import (
     sanitize_filename,
 )
 from .quotas import host_key_from_url
+
+
+class HostCooldownDetected(RuntimeError):
+    """Raised when a file host reports a free-tier wait timer or IP bandwidth cooldown."""
+
+    def __init__(
+        self,
+        host_key: str,
+        wait_seconds: int,
+        message: str = "",
+        exact: bool = True,
+    ) -> None:
+        self.host_key = str(host_key or "").strip().lower()
+        self.wait_seconds = max(5, int(wait_seconds))
+        self.exact = bool(exact)
+        msg = message or f"{self.host_key or 'Host'} free download cooldown active (wait {self.wait_seconds}s)"
+        self.message = msg
+        super().__init__(msg)
+
+
+_PROXY_CRED_RE = re.compile(
+    r"((?:https?|socks5h?|socks4a?)://)([^\s'\"<>/?#]+:[^\s'\"<>/?#]*)@",
+    re.IGNORECASE,
+)
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_BLOCK_TAG_RE = re.compile(
+    r"</?(?:div|p|br|li|tr|td|th|h[1-6]|title|section|article|header|footer|table|form|blockquote|alert)\b[^>]*>",
+    re.IGNORECASE,
+)
+_ANY_TAG_RE = re.compile(r"<[^>]+>")
+_COOLDOWN_CUE_RE = re.compile(
+    r"""(?:
+        you\s+(?:must|have\s+to|need\s+to)\s+wait(?:\s+(?:at\s+least|up\s+to|another|for|about))?
+        |please\s+wait(?:\s+(?:at\s+least|up\s+to|another|for|about))?
+        |(?:^|[\n.!?:;]\s*|\bwarning\s*!?\s*[^.\n]{0,90}?)\bwait(?:\s+(?:at\s+least|up\s+to|another|for|about))?
+        |(?:next\s+download|download\s+again|another\s+download)(?:\s+will\s+be\s+available|\s+is\s+available|\s+available)?\s+in
+        |(?:cooldown|wait\s+time|waiting\s+time)(?:\s+timer)?(?:\s+is)?(?:\s+active)?\s*[:\-–—]?\s*(?:wait\s+)?
+    )\s*:?\s*
+    (?P<dur>
+        (?:\d{1,2}:\d{2}:\d{2})
+        |(?:\d+\s*(?:hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b
+            (?:[\s,]+(?:and\s+)?\d+\s*(?:hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b){0,2})
+    )""",
+    re.IGNORECASE | re.VERBOSE,
+)
+_COOLDOWN_UNIT_RE = re.compile(
+    r"(\d+)\s*(hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b",
+    re.IGNORECASE,
+)
+_STRONG_COOLDOWN_CONTEXT_RE = re.compile(
+    r"(?:until\s+(?:the\s+|your\s+)?next\s+download|between\s+(?:each\s+)?downloads?|you\s+(?:must|have\s+to)\s+wait|download[\s-]+limit|bandwidth[\s-]+limit|hourly\s+limit|daily\s+limit|cooldown)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_proxy_url(proxy_url: str | None) -> str | None:
+    fn = getattr(_net_utils, "normalize_proxy_url", None)
+    if callable(fn):
+        return fn(proxy_url)
+    clean = (proxy_url or "").strip()
+    if not clean:
+        return None
+    if clean.lower().startswith("socks5://"):
+        return "socks5h://" + clean[len("socks5://") :]
+    return clean
+
+
+def _is_loopback_url(url: str) -> bool:
+    fn = getattr(_net_utils, "is_loopback_url", None)
+    if callable(fn):
+        return bool(fn(url))
+    host = (urlparse(url or "").hostname or "").strip("[]").lower()
+    return host in ("127.0.0.1", "::1", "localhost")
+
+
+def _extract_proxy_secret_variants(proxy_url: str | None) -> list[str]:
+    if not proxy_url:
+        return []
+    raw = proxy_url.strip()
+    cands: list[str] = []
+    try:
+        pw = urlparse(raw).password
+        if pw:
+            cands.append(pw)
+    except Exception:
+        pass
+    m_auth = re.match(r"^(?:[a-zA-Z0-9+.-]+://)?([^/?#\s]+)@[^/?#@\s]+", raw)
+    if m_auth and ":" in m_auth.group(1):
+        _, _, raw_pw = m_auth.group(1).partition(":")
+        if raw_pw:
+            cands.append(raw_pw)
+    out: list[str] = []
+    for c in cands:
+        for variant in (c, unquote(c), quote(unquote(c), safe="")):
+            if variant and variant not in out:
+                out.append(variant)
+    out.sort(key=len, reverse=True)
+    return out
+
+
+def _redact_proxy_error(text: str, proxy_url: str | None = None) -> str:
+    if not text:
+        return text
+    redacted = _PROXY_CRED_RE.sub(r"\1[REDACTED]@", str(text))
+    for secret in _extract_proxy_secret_variants(proxy_url):
+        redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
+
+
+def _make_resolver_client(
+    *,
+    proxy_url: str | None = None,
+    target_url: str = "",
+    **kwargs: Any,
+) -> httpx.Client:
+    """Create an httpx.Client using `proxy_url` (delegating to net_utils.make_http_client when present)."""
+    fn = getattr(_net_utils, "make_http_client", None)
+    if callable(fn) and getattr(_net_utils, "httpx", None) is httpx:
+        return fn(proxy_url=proxy_url, target_url=target_url, **kwargs)
+    if target_url and _is_loopback_url(target_url):
+        kwargs["proxy"] = None
+        kwargs["trust_env"] = False
+        return httpx.Client(**kwargs)
+    norm_proxy = _normalize_proxy_url(proxy_url)
+    if norm_proxy:
+        kwargs["proxy"] = norm_proxy
+        kwargs["trust_env"] = False
+    return httpx.Client(**kwargs)
+
+
+def _call_probe_http(url: str, *, proxy_url: str | None = None, **kwargs: Any) -> dict[str, Any]:
+    """Invoke module-level `probe_http` forwarding `proxy_url` safely across mocks and net_utils versions."""
+    norm_proxy = _normalize_proxy_url(proxy_url)
+    if norm_proxy:
+        try:
+            return probe_http(url, proxy_url=norm_proxy, **kwargs)  # type: ignore[call-arg]
+        except TypeError as exc:
+            if "proxy_url" not in str(exc):
+                raise
+            if kwargs.get("client") is None:
+                with _make_resolver_client(
+                    proxy_url=norm_proxy,
+                    target_url=url,
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(12.0, connect=8.0),
+                ) as tmp_cli:
+                    return probe_http(url, **{**kwargs, "client": tmp_cli})
+    return probe_http(url, **kwargs)
+
+
+def _format_wait_duration(wait_seconds: int) -> str:
+    rem = max(1, int(wait_seconds))
+    hrs, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if hrs:
+        parts.append(f"{hrs}h")
+    if mins:
+        parts.append(f"{mins}m")
+    if secs and not hrs:
+        parts.append(f"{secs}s")
+    return " ".join(parts) or f"{wait_seconds}s"
+
+
+def parse_host_cooldown_seconds(html_text: str, host_key: str = "") -> int | None:
+    """Parse free-tier host wait timers (e.g. 'You must wait 45 minutes', 'Wait 1 hour 12 minutes') into seconds."""
+    if not html_text:
+        return None
+    cleaned = _SCRIPT_STYLE_RE.sub(" ", html_text)
+    cleaned = _BLOCK_TAG_RE.sub("\n", cleaned)
+    cleaned = _ANY_TAG_RE.sub(" ", cleaned)
+    cleaned = html_lib.unescape(cleaned)
+    cleaned = re.sub(r"[ \t\r\f\v]+", " ", cleaned)
+    cleaned = re.sub(r" *\n *", "\n", cleaned).strip()
+    if not cleaned:
+        return None
+
+    has_strong_ctx = bool(_STRONG_COOLDOWN_CONTEXT_RE.search(cleaned)) or (
+        (host_key or "").strip().lower() == "1fichier"
+    )
+    best_secs = 0
+    for m in _COOLDOWN_CUE_RE.finditer(cleaned):
+        dur_raw = m.group("dur").strip()
+        total_s = 0
+        if ":" in dur_raw:
+            segs = [int(p) for p in dur_raw.split(":") if p.isdigit()]
+            if len(segs) == 3:
+                total_s = segs[0] * 3600 + segs[1] * 60 + segs[2]
+            elif len(segs) == 2:
+                total_s = segs[0] * 60 + segs[1]
+        else:
+            for um in _COOLDOWN_UNIT_RE.finditer(dur_raw):
+                val = int(um.group(1))
+                unit = um.group(2).lower()
+                if unit.startswith("h"):
+                    total_s += val * 3600
+                elif unit.startswith("m"):
+                    total_s += val * 60
+                else:
+                    total_s += val
+        # Ignore tiny < 15s pre-download JS button countdowns unless explicit cooldown context is present
+        if total_s >= 15 or (total_s > 0 and has_strong_ctx):
+            if total_s > best_secs:
+                best_secs = total_s
+    return best_secs if best_secs > 0 else None
+
+
+def _check_html_cooldown(
+    html_text: str,
+    host_key: str,
+    host_label: str,
+    *,
+    raise_on_cooldown: bool = False,
+) -> str | None:
+    """Detect free-tier wait timers in HTML; raise HostCooldownDetected if requested, else return error text."""
+    wait_s = parse_host_cooldown_seconds(html_text, host_key)
+    if wait_s is not None and wait_s > 0:
+        msg = (
+            f"{host_label} free download cooldown active (wait {_format_wait_duration(wait_s)}) "
+            "— retry later or use another route."
+        )
+        if raise_on_cooldown:
+            raise HostCooldownDetected(host_key, wait_s, msg, exact=True)
+        return msg
+    return None
 
 FILE_HOST_DOMAINS = (
     "mediafire.com",
@@ -489,7 +715,14 @@ def parse_mediafire_html(html_text: str, page_url: str) -> str | None:
     return None
 
 
-def _resolve_mediafire_file(url: str, client: httpx.Client, cookies: Any = None) -> GrabbedItem:
+def _resolve_mediafire_file(
+    url: str,
+    client: httpx.Client,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+    raise_on_cooldown: bool = False,
+) -> GrabbedItem:
     direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(
         client, url, "MediaFire", headers=_browser_headers("https://www.mediafire.com/")
     )
@@ -498,6 +731,9 @@ def _resolve_mediafire_file(url: str, client: httpx.Client, cookies: Any = None)
     gate = detect_captcha_or_challenge(html_text, status_code)
     if gate:
         return _make_error_item(url, "MediaFire", gate, can_open_browser=True)
+    cd_msg = _check_html_cooldown(html_text, "mediafire", "MediaFire", raise_on_cooldown=raise_on_cooldown)
+    if cd_msg:
+        return _make_error_item(url, "MediaFire", cd_msg, can_open_browser=True)
     if status_code >= 400:
         return _make_error_item(url, "MediaFire", f"MediaFire returned HTTP {status_code}")
 
@@ -510,7 +746,7 @@ def _resolve_mediafire_file(url: str, client: httpx.Client, cookies: Any = None)
     if ck:
         extra["Cookie"] = ck
     try:
-        info = probe_http(direct, extra_headers=extra, cookies=cookies, client=client)
+        info = _call_probe_http(direct, extra_headers=extra, cookies=cookies, client=client, proxy_url=proxy_url)
         if not info["is_html"] and info["status_code"] < 400:
             return _make_direct_item(
                 url=url,
@@ -541,11 +777,23 @@ def _resolve_mediafire_file(url: str, client: httpx.Client, cookies: Any = None)
     )
 
 
-def _resolve_mediafire(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_mediafire(
+    url: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+    raise_on_cooldown: bool = False,
+) -> list[GrabbedItem]:
     parsed = urlparse(url)
     path = parsed.path
 
-    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(15.0, connect=8.0), cookies=cookies) as client:
+    with _make_resolver_client(
+        proxy_url=proxy_url,
+        target_url=url,
+        follow_redirects=True,
+        timeout=httpx.Timeout(15.0, connect=8.0),
+        cookies=cookies,
+    ) as client:
         # Folder URL: /folder/{key}/...
         folder_m = re.match(r"^/folder/([a-zA-Z0-9]+)", path)
         if folder_m:
@@ -578,17 +826,21 @@ def _resolve_mediafire(url: str, cookies: Any = None) -> list[GrabbedItem]:
                         file_page, _fname, fsize = entry
                         local_cookies = _clone_cookies(cookies)
                         try:
-                            with httpx.Client(
+                            with _make_resolver_client(
+                                proxy_url=proxy_url,
+                                target_url=file_page,
                                 follow_redirects=True,
                                 timeout=httpx.Timeout(15.0, connect=8.0),
                                 cookies=local_cookies,
                             ) as sub_cli:
-                                resolved_item = _resolve_mediafire_file(file_page, sub_cli, cookies=local_cookies)
+                                resolved_item = _resolve_mediafire_file(
+                                    file_page, sub_cli, cookies=local_cookies, proxy_url=proxy_url
+                                )
                         except Exception as exc:
                             return _make_error_item(
                                 file_page,
                                 f"MediaFire ({folder_key})",
-                                f"MediaFire file error: {exc}",
+                                f"MediaFire file error: {_redact_proxy_error(str(exc), proxy_url)}",
                                 can_open_browser=True,
                             )
                         if resolved_item.size_bytes == 0 and fsize > 0:
@@ -615,10 +867,16 @@ def _resolve_mediafire(url: str, cookies: Any = None) -> list[GrabbedItem]:
                         )
                     if items:
                         return items
+            except HostCooldownDetected:
+                raise
             except Exception as exc:
-                return [_make_error_item(url, "MediaFire", f"MediaFire folder error: {exc}")]
+                return [_make_error_item(url, "MediaFire", f"MediaFire folder error: {_redact_proxy_error(str(exc), proxy_url)}")]
 
-        return [_resolve_mediafire_file(url, client, cookies=cookies)]
+        return [
+            _resolve_mediafire_file(
+                url, client, cookies=cookies, proxy_url=proxy_url, raise_on_cooldown=raise_on_cooldown
+            )
+        ]
 
 
 # ---------------- Google Drive ----------------
@@ -698,7 +956,7 @@ def _classify_gdrive_error(url: str, html_text: str, last_url: str, last_status:
     return None
 
 
-def _resolve_gdrive(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_gdrive(url: str, cookies: Any = None, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     path = parsed.path
     if "/folders/" in path:
@@ -717,7 +975,9 @@ def _resolve_gdrive(url: str, cookies: Any = None) -> list[GrabbedItem]:
     last_status = 200
 
     try:
-        with httpx.Client(
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=direct,
             follow_redirects=True,
             timeout=httpx.Timeout(15.0, connect=8.0),
             headers={"User-Agent": USER_AGENT},
@@ -780,7 +1040,7 @@ def _resolve_gdrive(url: str, cookies: Any = None) -> list[GrabbedItem]:
             if final_err is not None:
                 return [final_err]
     except Exception as exc:
-        return [_make_error_item(url, "Google Drive", f"Google Drive probe failed: {exc}", can_open_browser=True)]
+        return [_make_error_item(url, "Google Drive", f"Google Drive probe failed: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
     return [
         _make_error_item(
@@ -851,16 +1111,30 @@ _GOFILE_WT_LOCK = threading.Lock()
 _GOFILE_WT_CACHE: tuple[float, str] = (0.0, "4fd6sg89d7s6")
 _GOFILE_TOKEN_LOCK = threading.Lock()
 _GOFILE_TOKEN_CACHE: tuple[float, str] = (0.0, "")
+_GOFILE_PROXY_TOKEN_CACHE: dict[str, tuple[float, str]] = {}
+_GOFILE_PROXY_CACHE_MAX = 64
 _GOFILE_TOKEN_TTL = 600.0
 
 
-def _get_gofile_token(client: httpx.Client, *, force_refresh: bool = False) -> tuple[str, str]:
-    """Acquire or reuse a cached GoFile guest token (10 min TTL); returns (token, error_msg)."""
+def _get_gofile_token(
+    client: httpx.Client,
+    *,
+    force_refresh: bool = False,
+    proxy_url: str | None = None,
+) -> tuple[str, str]:
+    """Acquire or reuse a cached GoFile guest token (10 min TTL, bounded & isolated per proxy route); returns (token, error_msg)."""
     global _GOFILE_TOKEN_CACHE
+    norm_proxy = _normalize_proxy_url(proxy_url) or ""
     now = time.monotonic()
     if not force_refresh:
         with _GOFILE_TOKEN_LOCK:
-            ts, tok = _GOFILE_TOKEN_CACHE
+            if norm_proxy and _GOFILE_PROXY_TOKEN_CACHE:
+                expired = [
+                    k for k, (ts_v, _tk) in _GOFILE_PROXY_TOKEN_CACHE.items() if (now - ts_v) >= _GOFILE_TOKEN_TTL
+                ]
+                for k in expired:
+                    _GOFILE_PROXY_TOKEN_CACHE.pop(k, None)
+            ts, tok = _GOFILE_PROXY_TOKEN_CACHE.get(norm_proxy, (0.0, "")) if norm_proxy else _GOFILE_TOKEN_CACHE
             if tok and (now - ts) < _GOFILE_TOKEN_TTL:
                 return tok, ""
     acc = client.post("https://api.gofile.io/accounts")
@@ -871,8 +1145,20 @@ def _get_gofile_token(client: httpx.Client, *, force_refresh: bool = False) -> t
     token = str(((acc_json.get("data") or {}).get("token")) or "")
     if not token:
         return "", "Could not acquire GoFile guest token"
+    now_store = time.monotonic()
     with _GOFILE_TOKEN_LOCK:
-        _GOFILE_TOKEN_CACHE = (time.monotonic(), token)
+        if norm_proxy:
+            expired = [
+                k for k, (ts_v, _tk) in _GOFILE_PROXY_TOKEN_CACHE.items() if (now_store - ts_v) >= _GOFILE_TOKEN_TTL
+            ]
+            for k in expired:
+                _GOFILE_PROXY_TOKEN_CACHE.pop(k, None)
+            _GOFILE_PROXY_TOKEN_CACHE[norm_proxy] = (now_store, token)
+            while len(_GOFILE_PROXY_TOKEN_CACHE) > _GOFILE_PROXY_CACHE_MAX:
+                oldest_k = min(_GOFILE_PROXY_TOKEN_CACHE, key=lambda k: _GOFILE_PROXY_TOKEN_CACHE[k][0])
+                _GOFILE_PROXY_TOKEN_CACHE.pop(oldest_k, None)
+        else:
+            _GOFILE_TOKEN_CACHE = (now_store, token)
     return token, ""
 
 
@@ -899,7 +1185,7 @@ def _get_gofile_wt(client: httpx.Client) -> str:
     return val
 
 
-def _resolve_gofile(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_gofile(url: str, cookies: Any = None, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     m = re.match(r"^/d/([a-zA-Z0-9_-]+)", parsed.path)
     if not m:
@@ -909,8 +1195,15 @@ def _resolve_gofile(url: str, cookies: Any = None) -> list[GrabbedItem]:
     clean_page_url = url.split("#", 1)[0]
 
     try:
-        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(15.0, connect=8.0), headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
-            token, tok_err = _get_gofile_token(client)
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+            cookies=cookies,
+        ) as client:
+            token, tok_err = _get_gofile_token(client, proxy_url=proxy_url)
             if not token:
                 return [_make_error_item(url, "GoFile", tok_err or "Could not acquire GoFile guest token", can_open_browser=True)]
             wt = _get_gofile_wt(client)
@@ -927,7 +1220,7 @@ def _resolve_gofile(url: str, cookies: Any = None) -> list[GrabbedItem]:
             res_json, res_status = _fetch_contents(content_id, token)
             # If cached token was rejected, refresh once automatically
             if isinstance(res_json, dict) and str(res_json.get("status") or "") in ("error-notAuth", "error-auth", "error-token"):
-                token, tok_err = _get_gofile_token(client, force_refresh=True)
+                token, tok_err = _get_gofile_token(client, force_refresh=True, proxy_url=proxy_url)
                 if token:
                     res_json, res_status = _fetch_contents(content_id, token)
             if not isinstance(res_json, dict):
@@ -980,14 +1273,27 @@ def _resolve_gofile(url: str, cookies: Any = None) -> list[GrabbedItem]:
             status = res_json.get("status", "unknown")
             return [_make_error_item(url, "GoFile", f"GoFile returned status: {status}", can_open_browser=True)]
     except Exception as exc:
-        return [_make_error_item(url, "GoFile", f"GoFile error: {exc}")]
+        return [_make_error_item(url, "GoFile", f"GoFile error: {_redact_proxy_error(str(exc), proxy_url)}")]
 
 
 # ---------------- Pixeldrain ----------------
 
-def _resolve_pixeldrain(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_pixeldrain(
+    url: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+    raise_on_cooldown: bool = False,
+) -> list[GrabbedItem]:
     parsed = urlparse(url)
-    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(12.0, connect=8.0), headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
+    with _make_resolver_client(
+        proxy_url=proxy_url,
+        target_url=url,
+        follow_redirects=True,
+        timeout=httpx.Timeout(12.0, connect=8.0),
+        headers={"User-Agent": USER_AGENT},
+        cookies=cookies,
+    ) as client:
         file_m = re.match(r"^/u/([a-zA-Z0-9_-]+)", parsed.path)
         if file_m:
             fid = file_m.group(1)
@@ -997,6 +1303,22 @@ def _resolve_pixeldrain(url: str, cookies: Any = None) -> list[GrabbedItem]:
                 ctype = (r.headers.get("content-type") or "").lower()
                 if r.status_code in (401, 403, 429) or "html" in ctype:
                     gate = detect_captcha_or_challenge(r.text, r.status_code)
+                    if not gate and r.status_code == 429:
+                        ra_raw = str(r.headers.get("retry-after") or "").strip()
+                        if ra_raw.isdigit() and raise_on_cooldown:
+                            wait_ra = max(5, int(ra_raw))
+                            raise HostCooldownDetected(
+                                "pixeldrain",
+                                wait_ra,
+                                f"Pixeldrain rate limit active (wait {_format_wait_duration(wait_ra)}).",
+                                exact=True,
+                            )
+                    if not gate:
+                        cd_msg = _check_html_cooldown(
+                            r.text, "pixeldrain", "Pixeldrain", raise_on_cooldown=raise_on_cooldown
+                        )
+                        if cd_msg:
+                            return [_make_error_item(url, "Pixeldrain", cd_msg, can_open_browser=True)]
                     return [
                         _make_error_item(
                             url,
@@ -1024,7 +1346,7 @@ def _resolve_pixeldrain(url: str, cookies: Any = None) -> list[GrabbedItem]:
                             content_type=str(info.get("mime_type") or ""),
                         )
                     ]
-                pinfo = probe_http(direct, cookies=cookies, client=client)
+                pinfo = _call_probe_http(direct, cookies=cookies, client=client, proxy_url=proxy_url)
                 if not pinfo["is_html"] and pinfo["status_code"] < 400:
                     return [
                         _make_direct_item(
@@ -1037,8 +1359,10 @@ def _resolve_pixeldrain(url: str, cookies: Any = None) -> list[GrabbedItem]:
                             content_type=pinfo["content_type"],
                         )
                     ]
+            except HostCooldownDetected:
+                raise
             except Exception as exc:
-                return [_make_error_item(url, "Pixeldrain", f"Pixeldrain error: {exc}", can_open_browser=True)]
+                return [_make_error_item(url, "Pixeldrain", f"Pixeldrain error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
             return [_make_error_item(url, "Pixeldrain", "Pixeldrain returned a webpage or unavailable file — click 'Verify in App' to download.", can_open_browser=True)]
 
         list_m = re.match(r"^/l/([a-zA-Z0-9_-]+)", parsed.path)
@@ -1069,13 +1393,13 @@ def _resolve_pixeldrain(url: str, cookies: Any = None) -> list[GrabbedItem]:
                 if items:
                     return items
             except Exception as exc:
-                return [_make_error_item(url, "Pixeldrain", f"Pixeldrain list error: {exc}")]
+                return [_make_error_item(url, "Pixeldrain", f"Pixeldrain list error: {_redact_proxy_error(str(exc), proxy_url)}")]
     return []
 
 
 # ---------------- GitHub Releases ----------------
 
-def _resolve_github(url: str) -> list[GrabbedItem]:
+def _resolve_github(url: str, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     parts = [p for p in parsed.path.split("/") if p]
     # GitHub blob -> raw.githubusercontent.com
@@ -1084,7 +1408,7 @@ def _resolve_github(url: str) -> list[GrabbedItem]:
         rest = "/".join(parts[4:])
         raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{rest}"
         try:
-            info = probe_http(raw_url)
+            info = _call_probe_http(raw_url, proxy_url=proxy_url)
             if not info["is_html"] and info["status_code"] < 400:
                 return [
                     _make_direct_item(
@@ -1105,7 +1429,7 @@ def _resolve_github(url: str) -> list[GrabbedItem]:
     if len(parts) >= 3 and parts[2] == "releases":
         owner, repo = parts[0], parts[1]
         if len(parts) >= 4 and parts[3] == "download":
-            return _resolve_generic_direct(url, f"{owner}/{repo}")
+            return _resolve_generic_direct(url, f"{owner}/{repo}", **({"proxy_url": proxy_url} if proxy_url else {}))
         if len(parts) >= 5 and parts[3] == "tag":
             tag_path = unquote("/".join(parts[4:]))
             api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{quote(tag_path, safe='')}"
@@ -1114,7 +1438,12 @@ def _resolve_github(url: str) -> list[GrabbedItem]:
         else:
             return []
         try:
-            with httpx.Client(timeout=12.0, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}) as client:
+            with _make_resolver_client(
+                proxy_url=proxy_url,
+                target_url=api_url,
+                timeout=httpx.Timeout(12.0, connect=6.0),
+                headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+            ) as client:
                 r = client.get(api_url)
                 if r.status_code == 200:
                     rel = _safe_json(r) or {}
@@ -1142,12 +1471,12 @@ def _resolve_github(url: str) -> list[GrabbedItem]:
 
 # ---------------- SourceForge, Dropbox, HuggingFace, Buzzheavier, OneDrive ----------------
 
-def _resolve_sourceforge(url: str) -> list[GrabbedItem]:
+def _resolve_sourceforge(url: str, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     if "/files/" not in url and not url.endswith("/download"):
         return []
     try:
         # SourceForge serves the mirror binary immediately when User-Agent is curl
-        info = probe_http(url, user_agent="curl/8.5.0")
+        info = _call_probe_http(url, user_agent="curl/8.5.0", proxy_url=proxy_url)
         if not info["is_html"] and info["status_code"] < 400:
             return [
                 _make_direct_item(
@@ -1175,7 +1504,13 @@ def parse_buzzheavier_hx_get(html_text: str) -> tuple[str | None, str]:
     return hx_path, title_name
 
 
-def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_buzzheavier(
+    url: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+    raise_on_cooldown: bool = False,
+) -> list[GrabbedItem]:
     parsed = urlparse(url)
     segs = [s for s in parsed.path.strip("/").split("/") if s]
     if not segs:
@@ -1184,9 +1519,11 @@ def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
     origin = f"{parsed.scheme or 'https'}://{parsed.netloc}"
     page_url = f"{origin}/{fid}"
     try:
-        with httpx.Client(
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
             follow_redirects=True,
-            timeout=15.0,
+            timeout=httpx.Timeout(15.0, connect=8.0),
             headers=_browser_headers("https://buzzheavier.com/"),
             cookies=cookies,
         ) as client:
@@ -1196,6 +1533,9 @@ def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
             gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
                 return [_make_error_item(url, "Buzzheavier", gate, can_open_browser=True)]
+            cd_msg = _check_html_cooldown(html_text, "buzzheavier", "Buzzheavier", raise_on_cooldown=raise_on_cooldown)
+            if cd_msg:
+                return [_make_error_item(url, "Buzzheavier", cd_msg, can_open_browser=True)]
             if status_code == 404:
                 return [_make_error_item(url, "Buzzheavier", "Buzzheavier file not found (HTTP 404).", can_open_browser=False)]
             eff_parsed = urlparse(eff_url or url)
@@ -1231,7 +1571,7 @@ def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
             ck = _scoped_cookie_header(client, direct, eff_url, eff_parsed.hostname or "buzzheavier.com", "buzzheavier.com")
             if ck:
                 extra["Cookie"] = ck
-            info = probe_http(direct, extra_headers=extra, cookies=cookies, client=client)
+            info = _call_probe_http(direct, extra_headers=extra, cookies=cookies, client=client, proxy_url=proxy_url)
             if info["is_html"] or info["status_code"] >= 400:
                 return [
                     _make_error_item(
@@ -1253,8 +1593,10 @@ def _resolve_buzzheavier(url: str, cookies: Any = None) -> list[GrabbedItem]:
                     extra_headers=_finalize_probed_headers(client, extra, direct, info["resolved_url"]),
                 )
             ]
+    except HostCooldownDetected:
+        raise
     except Exception as exc:
-        return [_make_error_item(url, "Buzzheavier", f"Buzzheavier error: {exc}", can_open_browser=True)]
+        return [_make_error_item(url, "Buzzheavier", f"Buzzheavier error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
 
 def _resolve_generic_direct(
@@ -1263,9 +1605,10 @@ def _resolve_generic_direct(
     cookies: Any = None,
     *,
     orig_url: str = "",
+    proxy_url: str | None = None,
 ) -> list[GrabbedItem]:
     try:
-        info = probe_http(url, cookies=cookies)
+        info = _call_probe_http(url, cookies=cookies, proxy_url=proxy_url)
         if not info["is_html"] and info["status_code"] < 400:
             return [
                 _make_direct_item(
@@ -1319,15 +1662,22 @@ def parse_archive_org_metadata(identifier: str, data: dict[str, Any], page_url: 
     return items
 
 
-def _resolve_archive_org(url: str) -> list[GrabbedItem]:
+def _resolve_archive_org(url: str, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     m = re.match(r"^/details/([^/?#]+)", parsed.path)
     if not m:
         return []
     identifier = m.group(1)
+    meta_url = f"https://archive.org/metadata/{identifier}"
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
-            r = client.get(f"https://archive.org/metadata/{identifier}")
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=meta_url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+        ) as client:
+            r = client.get(meta_url)
             if r.status_code == 200:
                 payload = _safe_json(r)
                 if isinstance(payload, dict):
@@ -1335,7 +1685,7 @@ def _resolve_archive_org(url: str) -> list[GrabbedItem]:
                     if items:
                         return items
     except Exception as exc:
-        return [_make_error_item(url, "Archive.org", f"Archive.org metadata error: {exc}")]
+        return [_make_error_item(url, "Archive.org", f"Archive.org metadata error: {_redact_proxy_error(str(exc), proxy_url)}")]
     return []
 
 
@@ -1357,9 +1707,22 @@ def parse_krakenfiles_html(html_text: str, page_url: str) -> tuple[str | None, s
     return (action or None), (token or None), fname
 
 
-def _resolve_krakenfiles(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_krakenfiles(
+    url: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+    raise_on_cooldown: bool = False,
+) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+            cookies=cookies,
+        ) as client:
             direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(
                 client, url, "Krakenfiles", headers=_browser_headers(url)
             )
@@ -1368,6 +1731,9 @@ def _resolve_krakenfiles(url: str, cookies: Any = None) -> list[GrabbedItem]:
             gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
                 return [_make_error_item(url, "Krakenfiles", gate, can_open_browser=True)]
+            cd_msg = _check_html_cooldown(html_text, "krakenfiles", "Krakenfiles", raise_on_cooldown=raise_on_cooldown)
+            if cd_msg:
+                return [_make_error_item(url, "Krakenfiles", cd_msg, can_open_browser=True)]
             action, token, fname = parse_krakenfiles_html(html_text, eff_url)
             if not action or not token:
                 return [_make_error_item(url, "Krakenfiles", "Could not find Krakenfiles download token", can_open_browser=True)]
@@ -1389,7 +1755,7 @@ def _resolve_krakenfiles(url: str, cookies: Any = None) -> list[GrabbedItem]:
             if ck:
                 extra["Cookie"] = ck
             try:
-                info = probe_http(direct, extra_headers=extra, cookies=cookies, client=client)
+                info = _call_probe_http(direct, extra_headers=extra, cookies=cookies, client=client, proxy_url=proxy_url)
                 if info["is_html"] or info["status_code"] >= 400:
                     return [_make_error_item(url, "Krakenfiles", f"Krakenfiles CDN returned HTTP {info['status_code']} webpage — click 'Verify in App' to download.", can_open_browser=True)]
                 return [
@@ -1405,24 +1771,42 @@ def _resolve_krakenfiles(url: str, cookies: Any = None) -> list[GrabbedItem]:
                     )
                 ]
             except Exception as exc:
-                return [_make_error_item(url, "Krakenfiles", f"Krakenfiles probe failed: {exc}", can_open_browser=True)]
+                return [_make_error_item(url, "Krakenfiles", f"Krakenfiles probe failed: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
+    except HostCooldownDetected:
+        raise
     except Exception as exc:
-        return [_make_error_item(url, "Krakenfiles", f"Krakenfiles error: {exc}")]
+        return [_make_error_item(url, "Krakenfiles", f"Krakenfiles error: {_redact_proxy_error(str(exc), proxy_url)}")]
 
 
 # ---------------- Workupload ----------------
 
-def _resolve_workupload(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_workupload(
+    url: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+    raise_on_cooldown: bool = False,
+) -> list[GrabbedItem]:
     m = re.match(r"^/(?:file|start)/([a-zA-Z0-9]+)", urlparse(url).path)
     if not m:
         return []
     fid = m.group(1)
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+            cookies=cookies,
+        ) as client:
             file_r = client.get(f"https://workupload.com/file/{fid}", headers=_browser_headers("https://workupload.com/"))
             gate0 = detect_captcha_or_challenge(file_r.text, file_r.status_code)
             if gate0:
                 return [_make_error_item(url, "Workupload", gate0, can_open_browser=True)]
+            cd0 = _check_html_cooldown(file_r.text, "workupload", "Workupload", raise_on_cooldown=raise_on_cooldown)
+            if cd0:
+                return [_make_error_item(url, "Workupload", cd0, can_open_browser=True)]
             if file_r.status_code == 404:
                 return [_make_error_item(url, "Workupload", "Workupload file not found (HTTP 404).", can_open_browser=False)]
 
@@ -1458,7 +1842,7 @@ def _resolve_workupload(url: str, cookies: Any = None) -> list[GrabbedItem]:
             extra = {"Referer": str(start_r.url)}
             if cookie_str:
                 extra["Cookie"] = cookie_str
-            info = probe_http(direct, extra_headers=extra, cookies=cookies, client=client)
+            info = _call_probe_http(direct, extra_headers=extra, cookies=cookies, client=client, proxy_url=proxy_url)
             if info["is_html"] or info["status_code"] >= 400:
                 return [_make_error_item(url, "Workupload", "Workupload CDN returned a verification webpage — click 'Verify in App' to download.", can_open_browser=True)]
             return [
@@ -1473,8 +1857,10 @@ def _resolve_workupload(url: str, cookies: Any = None) -> list[GrabbedItem]:
                     extra_headers=_finalize_probed_headers(client, extra, direct, info["resolved_url"]),
                 )
             ]
+    except HostCooldownDetected:
+        raise
     except Exception as exc:
-        return [_make_error_item(url, "Workupload", f"Workupload error: {exc}", can_open_browser=True)]
+        return [_make_error_item(url, "Workupload", f"Workupload error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
 
 # ---------------- FuckingFast ----------------
@@ -1488,9 +1874,16 @@ def parse_fuckingfast_html(html_text: str) -> str | None:
     return m2.group(1) if m2 else None
 
 
-def _resolve_fuckingfast(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_fuckingfast(url: str, cookies: Any = None, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+            cookies=cookies,
+        ) as client:
             direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(
                 client, url, "FuckingFast", headers=_browser_headers(url)
             )
@@ -1506,7 +1899,7 @@ def _resolve_fuckingfast(url: str, cookies: Any = None) -> list[GrabbedItem]:
             ck = _scoped_cookie_header(client, direct, eff_url, "fuckingfast.co")
             if ck:
                 extra["Cookie"] = ck
-            info = probe_http(direct, extra_headers=extra, cookies=cookies, client=client)
+            info = _call_probe_http(direct, extra_headers=extra, cookies=cookies, client=client, proxy_url=proxy_url)
             if info["is_html"] or info["status_code"] >= 400:
                 return [_make_error_item(url, "FuckingFast", "FuckingFast returned a webpage instead of file — click 'Verify in App' to download.", can_open_browser=True)]
             return [
@@ -1522,7 +1915,7 @@ def _resolve_fuckingfast(url: str, cookies: Any = None) -> list[GrabbedItem]:
                 )
             ]
     except Exception as exc:
-        return [_make_error_item(url, "FuckingFast", f"FuckingFast error: {exc}")]
+        return [_make_error_item(url, "FuckingFast", f"FuckingFast error: {_redact_proxy_error(str(exc), proxy_url)}")]
 
 
 # ---------------- 1Fichier ----------------
@@ -1536,6 +1929,9 @@ def parse_1fichier_html(html_text: str, page_url: str, status_code: int = 200) -
     ok_btn = soup.select_one("a.ok.btn-general, a[href*='1fichier.com/c']")
     if ok_btn and ok_btn.get("href"):
         return urljoin(page_url, str(ok_btn["href"]).strip()), None
+    wait_s = parse_host_cooldown_seconds(html_text, "1fichier")
+    if wait_s is not None and wait_s > 0:
+        return None, f"1Fichier free download cooldown active (wait {_format_wait_duration(wait_s)}) — retry later or use your browser."
     if "you must wait" in html_text.lower() or "please wait" in html_text.lower():
         wm = re.search(r"wait\s+(?:at\s+least\s+)?(\d+)\s*(minute|second)s?", html_text, re.IGNORECASE)
         if wm:
@@ -1547,9 +1943,38 @@ def parse_1fichier_html(html_text: str, page_url: str, status_code: int = 200) -
     return None, "Could not locate direct 1Fichier download link."
 
 
-def _resolve_1fichier(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _raise_if_1fichier_cooldown(html_text: str, *, raise_on_cooldown: bool) -> None:
+    if not raise_on_cooldown or not html_text:
+        return
+    wait_s = parse_host_cooldown_seconds(html_text, "1fichier")
+    if wait_s is not None and wait_s > 0:
+        msg = (
+            f"1Fichier free download cooldown active (wait {_format_wait_duration(wait_s)}) "
+            "— retry later or use another route."
+        )
+        raise HostCooldownDetected("1fichier", wait_s, msg, exact=True)
+    low = html_text.lower()
+    if "you must wait" in low or "please wait" in low:
+        msg = "1Fichier free download cooldown timer is active — retry later or wait in your browser."
+        raise HostCooldownDetected("1fichier", 1800, msg, exact=False)
+
+
+def _resolve_1fichier(
+    url: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+    raise_on_cooldown: bool = False,
+) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+            cookies=cookies,
+        ) as client:
             direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(
                 client, url, "1Fichier", headers=_browser_headers(url)
             )
@@ -1558,6 +1983,8 @@ def _resolve_1fichier(url: str, cookies: Any = None) -> list[GrabbedItem]:
             if status_code == 404:
                 return [_make_error_item(url, "1Fichier", "1Fichier file not found (HTTP 404).", can_open_browser=False)]
             direct, err = parse_1fichier_html(html_text, eff_url, status_code=status_code)
+            if not direct:
+                _raise_if_1fichier_cooldown(html_text, raise_on_cooldown=raise_on_cooldown)
             if not direct and status_code < 400 and not detect_captcha_or_challenge(html_text, status_code):
                 soup = BeautifulSoup(html_text, "lxml")
                 adz_input = soup.find("input", {"name": "adz"})
@@ -1606,13 +2033,15 @@ def _resolve_1fichier(url: str, cookies: Any = None) -> list[GrabbedItem]:
                         post_html = _read_bounded_text(post_r)
                         post_status = post_r.status_code
                     direct, err = parse_1fichier_html(post_html, eff_url, status_code=post_status)
+                    if not direct:
+                        _raise_if_1fichier_cooldown(post_html, raise_on_cooldown=raise_on_cooldown)
             if err or not direct:
                 return [_make_error_item(url, "1Fichier", err or "1Fichier extraction failed", can_open_browser=True)]
             extra = {"Referer": eff_url}
             ck = _scoped_cookie_header(client, direct, eff_url, "1fichier.com")
             if ck:
                 extra["Cookie"] = ck
-            info = probe_http(direct, extra_headers=extra, cookies=cookies, client=client)
+            info = _call_probe_http(direct, extra_headers=extra, cookies=cookies, client=client, proxy_url=proxy_url)
             if info["is_html"] or info["status_code"] >= 400:
                 return [_make_error_item(url, "1Fichier", "1Fichier returned a webpage instead of file — click 'Verify in App' to download.", can_open_browser=True)]
             return [
@@ -1627,8 +2056,10 @@ def _resolve_1fichier(url: str, cookies: Any = None) -> list[GrabbedItem]:
                     extra_headers=_finalize_probed_headers(client, extra, direct, info["resolved_url"]),
                 )
             ]
+    except HostCooldownDetected:
+        raise
     except Exception as exc:
-        return [_make_error_item(url, "1Fichier", f"1Fichier error: {exc}")]
+        return [_make_error_item(url, "1Fichier", f"1Fichier error: {_redact_proxy_error(str(exc), proxy_url)}")]
 
 
 # ---------------- Filebin, GitLab, Codeberg, Bunkr/CyberDrop, Mega ----------------
@@ -1654,16 +2085,23 @@ def parse_filebin_response(data: dict[str, Any], bin_id: str) -> list[GrabbedIte
     return items
 
 
-def _resolve_filebin(url: str) -> list[GrabbedItem]:
+def _resolve_filebin(url: str, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     parts = [p for p in urlparse(url).path.split("/") if p]
     if not parts:
         return []
     if len(parts) >= 2:
-        return _resolve_generic_direct(url, "Filebin")
+        return _resolve_generic_direct(url, "Filebin", **({"proxy_url": proxy_url} if proxy_url else {}))
     bin_id = parts[0]
+    bin_url = f"https://filebin.net/{bin_id}"
     try:
-        with httpx.Client(follow_redirects=True, timeout=12.0, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}) as client:
-            r = client.get(f"https://filebin.net/{bin_id}")
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=bin_url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(12.0, connect=6.0),
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        ) as client:
+            r = client.get(bin_url)
             if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
                 payload = _safe_json(r)
                 items = parse_filebin_response(payload, bin_id) if isinstance(payload, dict) else []
@@ -1674,7 +2112,13 @@ def _resolve_filebin(url: str) -> list[GrabbedItem]:
     return []
 
 
-def _resolve_gitlab_codeberg(url: str, host_label: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_gitlab_codeberg(
+    url: str,
+    host_label: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+) -> list[GrabbedItem]:
     parsed = urlparse(url)
     direct = ""
     if "/-/blob/" in parsed.path:
@@ -1684,7 +2128,13 @@ def _resolve_gitlab_codeberg(url: str, host_label: str, cookies: Any = None) -> 
     elif "/blob/" in parsed.path:
         direct = url.replace("/blob/", "/raw/", 1)
     if direct:
-        res = _resolve_generic_direct(direct, host_label, cookies=cookies, orig_url=url)
+        res = _resolve_generic_direct(
+            direct,
+            host_label,
+            cookies=cookies,
+            orig_url=url,
+            **({"proxy_url": proxy_url} if proxy_url else {}),
+        )
         if res:
             return res
         return [_make_error_item(url, host_label, f"{host_label} returned a webpage or error instead of raw file.", can_open_browser=True)]
@@ -1712,9 +2162,22 @@ def _extract_bunkr_direct_media(soup: BeautifulSoup, eff_url: str) -> list[str]:
     return direct_links
 
 
-def _resolve_bunkr_cyberdrop(url: str, host_label: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_bunkr_cyberdrop(
+    url: str,
+    host_label: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers=_browser_headers(url), cookies=cookies) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers=_browser_headers(url),
+            cookies=cookies,
+        ) as client:
             direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(client, url, host_label)
             if direct_item is not None:
                 return [direct_item]
@@ -1759,9 +2222,11 @@ def _resolve_bunkr_cyberdrop(url: str, host_label: str, cookies: Any = None) -> 
                 def _resolve_page(page_u: str) -> GrabbedItem | None:
                     try:
                         local_cookies = _clone_cookies(cookies)
-                        with httpx.Client(
+                        with _make_resolver_client(
+                            proxy_url=proxy_url,
+                            target_url=page_u,
                             follow_redirects=True,
-                            timeout=12.0,
+                            timeout=httpx.Timeout(12.0, connect=6.0),
                             headers=_browser_headers(eff_url),
                             cookies=local_cookies,
                         ) as sub_cli:
@@ -1861,10 +2326,16 @@ def parse_yandex_disk_resource(data: dict[str, Any], dl_href: str, url: str) -> 
     return []
 
 
-def _resolve_yandex_disk(url: str) -> list[GrabbedItem]:
+def _resolve_yandex_disk(url: str, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     api = "https://cloud-api.yandex.net/v1/disk/public/resources"
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=api,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+        ) as client:
             meta_r = client.get(api, params={"public_key": url, "limit": 100})
             if meta_r.status_code != 200:
                 return [_make_error_item(url, "Yandex Disk", f"Yandex Disk returned HTTP {meta_r.status_code}", can_open_browser=meta_r.status_code != 404)]
@@ -1885,7 +2356,7 @@ def _resolve_yandex_disk(url: str) -> list[GrabbedItem]:
             if items:
                 return items
     except Exception as exc:
-        return [_make_error_item(url, "Yandex Disk", f"Yandex Disk error: {exc}")]
+        return [_make_error_item(url, "Yandex Disk", f"Yandex Disk error: {_redact_proxy_error(str(exc), proxy_url)}")]
     return [_make_error_item(url, "Yandex Disk", "Could not locate downloadable Yandex Disk file")]
 
 
@@ -1911,7 +2382,7 @@ def parse_pcloud_json(payload: dict[str, Any], url: str, fallback_name: str = ""
     ]
 
 
-def _resolve_pcloud(url: str) -> list[GrabbedItem]:
+def _resolve_pcloud(url: str, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     qs = parse_qs(parsed.query)
     code = (qs.get("code") or [""])[0]
@@ -1926,7 +2397,13 @@ def _resolve_pcloud(url: str) -> list[GrabbedItem]:
         if tail.lower() not in ("show", "publink"):
             code = tail
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+        ) as client:
             fallback_name = ""
             api_host = "eapi.pcloud.com" if (parsed.hostname or "").lower().startswith("e.") else "api.pcloud.com"
             p_json: dict[str, Any] | None = None
@@ -1972,7 +2449,7 @@ def _resolve_pcloud(url: str) -> list[GrabbedItem]:
             items = parse_pcloud_json(p_json, url, fallback_name=fallback_name)
             if items and items[0].status == "ready":
                 try:
-                    info = probe_http(items[0].resolved_url, client=client)
+                    info = _call_probe_http(items[0].resolved_url, client=client, proxy_url=proxy_url)
                     items[0].size_bytes = int(info["content_length"] or items[0].size_bytes)
                     items[0].supports_range = bool(info["supports_range"])
                     if info.get("has_content_disposition") and info["filename"]:
@@ -1984,7 +2461,7 @@ def _resolve_pcloud(url: str) -> list[GrabbedItem]:
                 return items
             return items or [_make_error_item(url, "pCloud", "pCloud returned no files", can_open_browser=True)]
     except Exception as exc:
-        return [_make_error_item(url, "pCloud", f"pCloud error: {exc}", can_open_browser=True)]
+        return [_make_error_item(url, "pCloud", f"pCloud error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
 
 def parse_swisstransfer_json(payload: dict[str, Any], link_uuid: str, url: str) -> list[GrabbedItem]:
@@ -2015,14 +2492,21 @@ def parse_swisstransfer_json(payload: dict[str, Any], link_uuid: str, url: str) 
     return items
 
 
-def _resolve_swisstransfer(url: str) -> list[GrabbedItem]:
+def _resolve_swisstransfer(url: str, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     m = re.search(r"/d/([0-9a-fA-F-]+)", urlparse(url).path)
     if not m:
         return [_make_error_item(url, "SwissTransfer", "Could not extract SwissTransfer transfer UUID")]
     uuid = m.group(1)
+    api_url = f"https://www.swisstransfer.com/api/links/{uuid}"
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}) as client:
-            r = client.get(f"https://www.swisstransfer.com/api/links/{uuid}")
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=api_url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        ) as client:
+            r = client.get(api_url)
             if r.status_code != 200:
                 return [_make_error_item(url, "SwissTransfer", f"SwissTransfer API HTTP {r.status_code}", can_open_browser=r.status_code != 404)]
             s_json = _safe_json(r)
@@ -2032,7 +2516,7 @@ def _resolve_swisstransfer(url: str) -> list[GrabbedItem]:
             if items:
                 return items
     except Exception as exc:
-        return [_make_error_item(url, "SwissTransfer", f"SwissTransfer error: {exc}", can_open_browser=True)]
+        return [_make_error_item(url, "SwissTransfer", f"SwissTransfer error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
     return [_make_error_item(url, "SwissTransfer", "No downloadable files found in SwissTransfer link", can_open_browser=True)]
 
 
@@ -2058,10 +2542,10 @@ def parse_modrinth_versions(versions: list[dict[str, Any]], project_slug: str, u
     ]
 
 
-def _resolve_modrinth(url: str) -> list[GrabbedItem]:
+def _resolve_modrinth(url: str, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     parsed = urlparse(url)
     if parsed.hostname and parsed.hostname.startswith("cdn."):
-        return _resolve_generic_direct(url, "Modrinth")
+        return _resolve_generic_direct(url, "Modrinth", **({"proxy_url": proxy_url} if proxy_url else {}))
     parts = [p for p in parsed.path.split("/") if p]
     if len(parts) < 2:
         return []
@@ -2071,7 +2555,13 @@ def _resolve_modrinth(url: str) -> list[GrabbedItem]:
     slug = parts[1]
     specific_ver_id = unquote(parts[3]) if (len(parts) >= 4 and parts[2].lower() == "version") else ""
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+        ) as client:
             if specific_ver_id:
                 enc_ver = quote(specific_ver_id, safe="")
                 vr = client.get(f"https://api.modrinth.com/v2/version/{enc_ver}")
@@ -2091,7 +2581,7 @@ def _resolve_modrinth(url: str) -> list[GrabbedItem]:
                 if items:
                     return items
     except Exception as exc:
-        return [_make_error_item(url, "Modrinth", f"Modrinth error: {exc}")]
+        return [_make_error_item(url, "Modrinth", f"Modrinth error: {_redact_proxy_error(str(exc), proxy_url)}")]
     return []
 
 
@@ -2110,9 +2600,16 @@ def parse_qiwigg_html(html_text: str, page_url: str) -> tuple[str | None, str]:
     return (m.group(0), fname) if m else (None, fname)
 
 
-def _resolve_qiwigg(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_qiwigg(url: str, cookies: Any = None, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+            cookies=cookies,
+        ) as client:
             direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(
                 client, url, "Qiwi.gg", headers=_browser_headers(url)
             )
@@ -2128,7 +2625,7 @@ def _resolve_qiwigg(url: str, cookies: Any = None) -> list[GrabbedItem]:
             ck = _scoped_cookie_header(client, direct, eff_url, "qiwi.gg")
             if ck:
                 extra["Cookie"] = ck
-            info = probe_http(direct, extra_headers=extra, cookies=cookies, client=client)
+            info = _call_probe_http(direct, extra_headers=extra, cookies=cookies, client=client, proxy_url=proxy_url)
             if info["is_html"] or info["status_code"] >= 400:
                 return [_make_error_item(url, "Qiwi.gg", "Qiwi.gg returned a webpage instead of the file — click 'Verify in App' to download.", can_open_browser=True)]
             return [
@@ -2144,16 +2641,31 @@ def _resolve_qiwigg(url: str, cookies: Any = None) -> list[GrabbedItem]:
                 )
             ]
     except Exception as exc:
-        return [_make_error_item(url, "Qiwi.gg", f"Qiwi.gg error: {exc}", can_open_browser=True)]
+        return [_make_error_item(url, "Qiwi.gg", f"Qiwi.gg error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
 
-def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_sendcm_or_datanodes(
+    url: str,
+    label: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+    raise_on_cooldown: bool = False,
+) -> list[GrabbedItem]:
     parsed = urlparse(url)
     fid = next((p for p in parsed.path.split("/") if p and len(p) >= 6), "")
     if not fid:
         return []
+    hkey = host_key_from_url(url) or ("sendcm" if "send" in label.lower() else "datanodes")
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+            cookies=cookies,
+        ) as client:
             direct_item, status_code, page_eff_url, html_text = _fetch_html_or_direct(
                 client, url, label, headers=_browser_headers(url)
             )
@@ -2162,6 +2674,12 @@ def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> l
             gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
                 return [_make_error_item(url, label, gate, can_open_browser=True)]
+            # Check explicit XFS free-tier wait message on GET page if >= 30s or strong cooldown wording
+            wait_pre = parse_host_cooldown_seconds(html_text, hkey)
+            if wait_pre is not None and (wait_pre >= 30 or _STRONG_COOLDOWN_CONTEXT_RE.search(html_text)):
+                cd_msg = _check_html_cooldown(html_text, hkey, label, raise_on_cooldown=raise_on_cooldown)
+                if cd_msg:
+                    return [_make_error_item(url, label, cd_msg, can_open_browser=True)]
             soup = BeautifulSoup(html_text, "lxml")
             form = soup.find("form", {"name": "F1"}) or soup.find("form")
             if form:
@@ -2185,7 +2703,7 @@ def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> l
                     ck = _scoped_cookie_header(client, loc, page_eff_url, urlparse(page_eff_url).hostname or "")
                     if ck:
                         extra["Cookie"] = ck
-                    info = probe_http(loc, extra_headers=extra, cookies=cookies, client=client)
+                    info = _call_probe_http(loc, extra_headers=extra, cookies=cookies, client=client, proxy_url=proxy_url)
                     if info["is_html"] or info["status_code"] >= 400:
                         return [_make_error_item(url, label, f"{label} returned a webpage instead of the file — click 'Verify in App' to download.", can_open_browser=True)]
                     return [
@@ -2200,14 +2718,38 @@ def _resolve_sendcm_or_datanodes(url: str, label: str, cookies: Any = None) -> l
                             extra_headers=_finalize_probed_headers(client, extra, loc, info["resolved_url"]),
                         )
                     ]
+                post_html = getattr(post_r, "text", "") or ""
+                if post_html:
+                    cd_post = _check_html_cooldown(post_html, hkey, label, raise_on_cooldown=raise_on_cooldown)
+                    if cd_post:
+                        return [_make_error_item(url, label, cd_post, can_open_browser=True)]
+            cd_fallback = _check_html_cooldown(html_text, hkey, label, raise_on_cooldown=raise_on_cooldown)
+            if cd_fallback:
+                return [_make_error_item(url, label, cd_fallback, can_open_browser=True)]
             return [_make_error_item(url, label, f"{label} requires completing a browser gate or Debrid unrestriction.", can_open_browser=True)]
+    except HostCooldownDetected:
+        raise
     except Exception as exc:
-        return [_make_error_item(url, label, f"{label} error: {exc}", can_open_browser=True)]
+        return [_make_error_item(url, label, f"{label} error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
 
-def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_box_or_mailru_or_viking(
+    url: str,
+    host: str,
+    cookies: Any = None,
+    *,
+    proxy_url: str | None = None,
+    raise_on_cooldown: bool = False,
+) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            headers={"User-Agent": USER_AGENT},
+            cookies=cookies,
+        ) as client:
             direct_item, status_code, eff_url, html_text = _fetch_html_or_direct(
                 client, url, host, headers=_browser_headers(url)
             )
@@ -2216,6 +2758,10 @@ def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -
             gate = detect_captcha_or_challenge(html_text, status_code)
             if gate:
                 return [_make_error_item(url, host, gate, can_open_browser=True)]
+            hkey = host_key_from_url(url) or host
+            cd_msg = _check_html_cooldown(html_text, hkey, host, raise_on_cooldown=raise_on_cooldown)
+            if cd_msg:
+                return [_make_error_item(url, host, cd_msg, can_open_browser=True)]
             if "cloud.mail.ru" in host:
                 m_disp = re.search(r'"weblink_get"\s*:\s*\[\s*\{\s*[^}]*"url"\s*:\s*"([^"]+)"', html_text)
                 m_id = re.search(r"/public/([^?#]+)", url)
@@ -2223,7 +2769,7 @@ def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -
                     direct = f"{m_disp.group(1).rstrip('/')}/{m_id.group(1)}"
                     ck_m = _scoped_cookie_header(client, direct, eff_url, host)
                     extra_m = {"Cookie": ck_m} if ck_m else None
-                    info = probe_http(direct, extra_headers=extra_m, cookies=cookies, client=client)
+                    info = _call_probe_http(direct, extra_headers=extra_m, cookies=cookies, client=client, proxy_url=proxy_url)
                     if not info["is_html"] and info["status_code"] < 400:
                         return [
                             _make_direct_item(
@@ -2245,7 +2791,7 @@ def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -
                     direct = f"{parsed.scheme}://{parsed.netloc}/index.php?rm=box_download_shared_file&shared_name={m_sname.group(1)}&file_id=f_{m_fid.group(1)}"
                     ck_b = _scoped_cookie_header(client, direct, eff_url, host)
                     extra_b = {"Cookie": ck_b} if ck_b else None
-                    info = probe_http(direct, extra_headers=extra_b, cookies=cookies, client=client)
+                    info = _call_probe_http(direct, extra_headers=extra_b, cookies=cookies, client=client, proxy_url=proxy_url)
                     if not info["is_html"] and info["status_code"] < 400:
                         return [
                             _make_direct_item(
@@ -2268,7 +2814,7 @@ def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -
                     ck = _scoped_cookie_header(client, direct, eff_url, host)
                     if ck:
                         extra["Cookie"] = ck
-                    info = probe_http(direct, extra_headers=extra, cookies=cookies, client=client)
+                    info = _call_probe_http(direct, extra_headers=extra, cookies=cookies, client=client, proxy_url=proxy_url)
                     if not info["is_html"] and info["status_code"] < 400:
                         return [
                             _make_direct_item(
@@ -2282,8 +2828,10 @@ def _resolve_box_or_mailru_or_viking(url: str, host: str, cookies: Any = None) -
                                 extra_headers=_finalize_probed_headers(client, extra, direct, info["resolved_url"]),
                             )
                         ]
+    except HostCooldownDetected:
+        raise
     except Exception as exc:
-        return [_make_error_item(url, host, f"{host} error: {exc}", can_open_browser=True)]
+        return [_make_error_item(url, host, f"{host} error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
     return [_make_error_item(url, host, f"Could not extract direct download link from {host}.", can_open_browser=True)]
 
 
@@ -2299,9 +2847,16 @@ def parse_nextcloud_html(html_text: str, page_url: str) -> str | None:
     return page_url
 
 
-def _resolve_nextcloud(url: str, cookies: Any = None) -> list[GrabbedItem]:
+def _resolve_nextcloud(url: str, cookies: Any = None, *, proxy_url: str | None = None) -> list[GrabbedItem]:
     try:
-        with httpx.Client(follow_redirects=True, timeout=12.0, headers={"User-Agent": USER_AGENT}, cookies=cookies) as client:
+        with _make_resolver_client(
+            proxy_url=proxy_url,
+            target_url=url,
+            follow_redirects=True,
+            timeout=httpx.Timeout(12.0, connect=6.0),
+            headers={"User-Agent": USER_AGENT},
+            cookies=cookies,
+        ) as client:
             direct_item, _status_code, eff_url, html_text = _fetch_html_or_direct(
                 client, url, "Nextcloud", headers=_browser_headers(url)
             )
@@ -2312,7 +2867,7 @@ def _resolve_nextcloud(url: str, cookies: Any = None) -> list[GrabbedItem]:
                 return []
             ck_nc = _scoped_cookie_header(client, direct, eff_url, urlparse(eff_url).hostname or "")
             extra_nc = {"Cookie": ck_nc} if ck_nc else None
-            info = probe_http(direct, extra_headers=extra_nc, cookies=cookies, client=client)
+            info = _call_probe_http(direct, extra_headers=extra_nc, cookies=cookies, client=client, proxy_url=proxy_url)
             if not info["is_html"] and info["status_code"] < 400:
                 return [
                     _make_direct_item(
@@ -2331,24 +2886,69 @@ def _resolve_nextcloud(url: str, cookies: Any = None) -> list[GrabbedItem]:
     return []
 
 
+def _call_unrestrict_debrid(
+    provider: str,
+    api_key: str,
+    url: str,
+    *,
+    proxy_url: str | None = None,
+) -> GrabbedItem | None:
+    if proxy_url:
+        try:
+            return unrestrict_link(provider, api_key, url, proxy_url=proxy_url)
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+    return unrestrict_link(provider, api_key, url)
+
+
 def resolve_file_host(
     url: str,
     *,
     debrid_provider: str = "none",
     debrid_api_key: str = "",
     cookies: Any = None,
+    proxy_url: str | None = None,
+    proxy_bypass_debrid: bool = True,
+    raise_on_cooldown: bool = False,
 ) -> list[GrabbedItem] | None:
     """Resolve a known file-hosting URL into direct GrabbedItem(s), or None if not matched."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
+    has_debrid = bool(debrid_provider and debrid_provider != "none" and debrid_api_key.strip())
+    deb_proxy = proxy_url if not proxy_bypass_debrid else None
 
     if host in ("mega.nz", "mega.co.nz") or host.endswith((".mega.nz", ".mega.co.nz")):
-        return resolve_mega_url(url)
+        try:
+            mega_kw: dict[str, Any] = {}
+            if proxy_url:
+                mega_kw["proxy_url"] = proxy_url
+            if raise_on_cooldown:
+                mega_kw["raise_on_cooldown"] = True
+            return resolve_mega_url(url, **mega_kw)
+        except MegaQuotaExceeded as exc:
+            if has_debrid:
+                deb_mega = _call_unrestrict_debrid(
+                    debrid_provider,
+                    debrid_api_key,
+                    url,
+                    proxy_url=deb_proxy,
+                )
+                if deb_mega and deb_mega.status == "ready":
+                    return [deb_mega]
+            if raise_on_cooldown:
+                raise HostCooldownDetected("mega", exc.wait_seconds, str(exc), exact=True) from exc
+            return [_make_error_item(url, "MEGA", str(exc), can_open_browser=False)]
 
-    # Premium/Captcha-heavy hosters handled via optional Debrid account
+    # Premium/Captcha-heavy hosters handled via optional Debrid account (bypasses proxy unless proxy_bypass_debrid=False)
     if is_debrid_only_host(url):
-        if debrid_provider and debrid_provider != "none" and debrid_api_key.strip():
-            item = unrestrict_link(debrid_provider, debrid_api_key, url)
+        if has_debrid:
+            item = _call_unrestrict_debrid(
+                debrid_provider,
+                debrid_api_key,
+                url,
+                proxy_url=deb_proxy,
+            )
             if item:
                 return [item]
         return [
@@ -2361,112 +2961,127 @@ def resolve_file_host(
         ]
 
     res: list[GrabbedItem] | None = None
-    if host == "mediafire.com" or host.endswith(".mediafire.com"):
-        res = _resolve_mediafire(url, cookies=cookies)
-    elif host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
-        res = _resolve_gdrive(url, cookies=cookies)
-    elif host == "gofile.io" or host.endswith(".gofile.io"):
-        res = _resolve_gofile(url, cookies=cookies)
-    elif host in ("pixeldrain.com", "www.pixeldrain.com"):
-        res = _resolve_pixeldrain(url, cookies=cookies)
-    elif host == "archive.org" or host.endswith(".archive.org"):
-        res = _resolve_archive_org(url) or None
-    elif host == "krakenfiles.com" or host.endswith(".krakenfiles.com"):
-        res = _resolve_krakenfiles(url, cookies=cookies)
-    elif host == "workupload.com" or host.endswith(".workupload.com"):
-        res = _resolve_workupload(url, cookies=cookies)
-    elif host == "fuckingfast.co" or host.endswith(".fuckingfast.co"):
-        res = _resolve_fuckingfast(url, cookies=cookies)
-    elif host == "1fichier.com" or host.endswith(".1fichier.com"):
-        res = _resolve_1fichier(url, cookies=cookies)
-    elif host == "filebin.net" or host.endswith(".filebin.net"):
-        res = _resolve_filebin(url) or None
-    elif host in ("catbox.moe", "files.catbox.moe", "litterbox.catbox.moe", "0x0.st", "transfer.sh", "uguu.se", "pomf2.lain.la", "qu.ax", "bashupload.com", "temp.sh"):
-        res = _resolve_generic_direct(url, host, cookies=cookies) or None
-    elif host in ("github.com", "www.github.com"):
-        res = _resolve_github(url) or None
-    elif host == "gitlab.com" or host.endswith(".gitlab.com"):
-        res = _resolve_gitlab_codeberg(url, "GitLab", cookies=cookies) or None
-    elif host == "codeberg.org":
-        res = _resolve_gitlab_codeberg(url, "Codeberg", cookies=cookies) or None
-    elif host == "sourceforge.net" or host.endswith(".sourceforge.net"):
-        res = _resolve_sourceforge(url) or None
-    elif host == "buzzheavier.com" or host.endswith(".buzzheavier.com"):
-        res = _resolve_buzzheavier(url, cookies=cookies) or None
-    elif _is_bunkr_or_cyberdrop(host):
-        label = "Bunkr" if "bunkr" in host else "CyberDrop"
-        res = _resolve_bunkr_cyberdrop(url, label, cookies=cookies) or None
-    elif (host == "dropbox.com" or host.endswith(".dropbox.com")) and ("/s/" in parsed.path or "/scl/fi/" in parsed.path):
-        qs = parse_qs(parsed.query, keep_blank_values=True)
-        qs["dl"] = ["1"]
-        direct = urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
-        res = _resolve_generic_direct(direct, "Dropbox", cookies=cookies, orig_url=url) or [
-            _make_error_item(
+    p_kw = {"proxy_url": proxy_url} if proxy_url else {}
+    try:
+        if host == "mediafire.com" or host.endswith(".mediafire.com"):
+            res = _resolve_mediafire(url, cookies=cookies, raise_on_cooldown=raise_on_cooldown, **p_kw)
+        elif host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
+            res = _resolve_gdrive(url, cookies=cookies, **p_kw)
+        elif host == "gofile.io" or host.endswith(".gofile.io"):
+            res = _resolve_gofile(url, cookies=cookies, **p_kw)
+        elif host in ("pixeldrain.com", "www.pixeldrain.com"):
+            res = _resolve_pixeldrain(url, cookies=cookies, raise_on_cooldown=raise_on_cooldown, **p_kw)
+        elif host == "archive.org" or host.endswith(".archive.org"):
+            res = _resolve_archive_org(url, **p_kw) or None
+        elif host == "krakenfiles.com" or host.endswith(".krakenfiles.com"):
+            res = _resolve_krakenfiles(url, cookies=cookies, raise_on_cooldown=raise_on_cooldown, **p_kw)
+        elif host == "workupload.com" or host.endswith(".workupload.com"):
+            res = _resolve_workupload(url, cookies=cookies, raise_on_cooldown=raise_on_cooldown, **p_kw)
+        elif host == "fuckingfast.co" or host.endswith(".fuckingfast.co"):
+            res = _resolve_fuckingfast(url, cookies=cookies, **p_kw)
+        elif host == "1fichier.com" or host.endswith(".1fichier.com"):
+            res = _resolve_1fichier(url, cookies=cookies, raise_on_cooldown=raise_on_cooldown, **p_kw)
+        elif host == "filebin.net" or host.endswith(".filebin.net"):
+            res = _resolve_filebin(url, **p_kw) or None
+        elif host in ("catbox.moe", "files.catbox.moe", "litterbox.catbox.moe", "0x0.st", "transfer.sh", "uguu.se", "pomf2.lain.la", "qu.ax", "bashupload.com", "temp.sh"):
+            res = _resolve_generic_direct(url, host, cookies=cookies, **p_kw) or None
+        elif host in ("github.com", "www.github.com"):
+            res = _resolve_github(url, **p_kw) or None
+        elif host == "gitlab.com" or host.endswith(".gitlab.com"):
+            res = _resolve_gitlab_codeberg(url, "GitLab", cookies=cookies, **p_kw) or None
+        elif host == "codeberg.org":
+            res = _resolve_gitlab_codeberg(url, "Codeberg", cookies=cookies, **p_kw) or None
+        elif host == "sourceforge.net" or host.endswith(".sourceforge.net"):
+            res = _resolve_sourceforge(url, **p_kw) or None
+        elif host == "buzzheavier.com" or host.endswith(".buzzheavier.com"):
+            res = _resolve_buzzheavier(url, cookies=cookies, raise_on_cooldown=raise_on_cooldown, **p_kw) or None
+        elif _is_bunkr_or_cyberdrop(host):
+            label = "Bunkr" if "bunkr" in host else "CyberDrop"
+            res = _resolve_bunkr_cyberdrop(url, label, cookies=cookies, **p_kw) or None
+        elif (host == "dropbox.com" or host.endswith(".dropbox.com")) and ("/s/" in parsed.path or "/scl/fi/" in parsed.path):
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            qs["dl"] = ["1"]
+            direct = urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
+            res = _resolve_generic_direct(direct, "Dropbox", cookies=cookies, orig_url=url, **p_kw) or [
+                _make_error_item(
+                    url,
+                    "Dropbox",
+                    "Dropbox returned a webpage instead of a downloadable file — click 'Verify in App' to download.",
+                    can_open_browser=True,
+                )
+            ]
+        elif host == "huggingface.co" and "/blob/" in parsed.path:
+            direct = url.replace("/blob/", "/resolve/", 1)
+            res = _resolve_generic_direct(direct, "HuggingFace", cookies=cookies, orig_url=url, **p_kw) or [
+                _make_error_item(
+                    url,
+                    "HuggingFace",
+                    "HuggingFace returned a webpage instead of a downloadable file — click 'Verify in App' to download.",
+                    can_open_browser=True,
+                )
+            ]
+        elif host in ("onedrive.live.com", "1drv.ms"):
+            direct = url
+            if host == "1drv.ms":
+                try:
+                    p_short = _call_probe_http(url, cookies=cookies, proxy_url=proxy_url)
+                    if not p_short["is_html"] and p_short["status_code"] < 400:
+                        res = [
+                            _make_direct_item(
+                                url=url,
+                                resolved_url=p_short["resolved_url"],
+                                filename=p_short["filename"],
+                                package_name="OneDrive",
+                                size_bytes=int(p_short["content_length"] or 0),
+                                supports_range=bool(p_short["supports_range"]),
+                                content_type=p_short["content_type"],
+                            )
+                        ]
+                    else:
+                        direct = str(p_short.get("resolved_url") or url)
+                except Exception:
+                    direct = url
+            if res is None:
+                p_dir = urlparse(direct)
+                if (p_dir.hostname or "").lower() == "onedrive.live.com" and "download=1" not in p_dir.query:
+                    sep = "&" if p_dir.query else ""
+                    direct = urlunparse(p_dir._replace(query=f"{p_dir.query}{sep}download=1"))
+                res = _resolve_generic_direct(direct, "OneDrive", cookies=cookies, orig_url=url, **p_kw) or None
+        elif host in ("disk.yandex.com", "disk.yandex.ru", "yadi.sk"):
+            res = _resolve_yandex_disk(url, **p_kw)
+        elif "pcloud.link" in host or host == "pcloud.com" or host.endswith(".pcloud.com"):
+            res = _resolve_pcloud(url, **p_kw)
+        elif host in ("swisstransfer.com", "www.swisstransfer.com"):
+            res = _resolve_swisstransfer(url, **p_kw)
+        elif host in ("modrinth.com", "www.modrinth.com", "cdn.modrinth.com"):
+            res = _resolve_modrinth(url, **p_kw) or None
+        elif host == "qiwi.gg" or host.endswith(".qiwi.gg"):
+            res = _resolve_qiwigg(url, cookies=cookies, **p_kw)
+        elif host in ("send.cm", "www.send.cm", "send.now", "www.send.now"):
+            res = _resolve_sendcm_or_datanodes(url, "Send.cm", cookies=cookies, raise_on_cooldown=raise_on_cooldown, **p_kw)
+        elif host in ("datanodes.to", "www.datanodes.to"):
+            res = _resolve_sendcm_or_datanodes(url, "DataNodes", cookies=cookies, raise_on_cooldown=raise_on_cooldown, **p_kw)
+        elif (
+            host in ("anondrop.net", "www.anondrop.net", "box.com", "cloud.mail.ru")
+            or host.endswith(".box.com")
+            or _is_viking_mirror(host)
+        ):
+            res = _resolve_box_or_mailru_or_viking(url, host, cookies=cookies, raise_on_cooldown=raise_on_cooldown, **p_kw)
+        elif _looks_like_nextcloud_url(parsed):
+            res = _resolve_nextcloud(url, cookies=cookies, **p_kw) or None
+    except HostCooldownDetected as cd_exc:
+        if has_debrid:
+            debrid_item = _call_unrestrict_debrid(
+                debrid_provider,
+                debrid_api_key,
                 url,
-                "Dropbox",
-                "Dropbox returned a webpage instead of a downloadable file — click 'Verify in App' to download.",
-                can_open_browser=True,
+                proxy_url=deb_proxy,
             )
-        ]
-    elif host == "huggingface.co" and "/blob/" in parsed.path:
-        direct = url.replace("/blob/", "/resolve/", 1)
-        res = _resolve_generic_direct(direct, "HuggingFace", cookies=cookies, orig_url=url) or [
-            _make_error_item(
-                url,
-                "HuggingFace",
-                "HuggingFace returned a webpage instead of a downloadable file — click 'Verify in App' to download.",
-                can_open_browser=True,
-            )
-        ]
-    elif host in ("onedrive.live.com", "1drv.ms"):
-        direct = url
-        if host == "1drv.ms":
-            try:
-                p_short = probe_http(url, cookies=cookies)
-                if not p_short["is_html"] and p_short["status_code"] < 400:
-                    res = [
-                        _make_direct_item(
-                            url=url,
-                            resolved_url=p_short["resolved_url"],
-                            filename=p_short["filename"],
-                            package_name="OneDrive",
-                            size_bytes=int(p_short["content_length"] or 0),
-                            supports_range=bool(p_short["supports_range"]),
-                            content_type=p_short["content_type"],
-                        )
-                    ]
-                else:
-                    direct = str(p_short.get("resolved_url") or url)
-            except Exception:
-                direct = url
-        if res is None:
-            p_dir = urlparse(direct)
-            if (p_dir.hostname or "").lower() == "onedrive.live.com" and "download=1" not in p_dir.query:
-                sep = "&" if p_dir.query else ""
-                direct = urlunparse(p_dir._replace(query=f"{p_dir.query}{sep}download=1"))
-            res = _resolve_generic_direct(direct, "OneDrive", cookies=cookies, orig_url=url) or None
-    elif host in ("disk.yandex.com", "disk.yandex.ru", "yadi.sk"):
-        res = _resolve_yandex_disk(url)
-    elif "pcloud.link" in host or host == "pcloud.com" or host.endswith(".pcloud.com"):
-        res = _resolve_pcloud(url)
-    elif host in ("swisstransfer.com", "www.swisstransfer.com"):
-        res = _resolve_swisstransfer(url)
-    elif host in ("modrinth.com", "www.modrinth.com", "cdn.modrinth.com"):
-        res = _resolve_modrinth(url) or None
-    elif host == "qiwi.gg" or host.endswith(".qiwi.gg"):
-        res = _resolve_qiwigg(url, cookies=cookies)
-    elif host in ("send.cm", "www.send.cm", "send.now", "www.send.now"):
-        res = _resolve_sendcm_or_datanodes(url, "Send.cm", cookies=cookies)
-    elif host in ("datanodes.to", "www.datanodes.to"):
-        res = _resolve_sendcm_or_datanodes(url, "DataNodes", cookies=cookies)
-    elif (
-        host in ("anondrop.net", "www.anondrop.net", "box.com", "cloud.mail.ru")
-        or host.endswith(".box.com")
-        or _is_viking_mirror(host)
-    ):
-        res = _resolve_box_or_mailru_or_viking(url, host, cookies=cookies)
-    elif _looks_like_nextcloud_url(parsed):
-        res = _resolve_nextcloud(url, cookies=cookies) or None
+            if debrid_item and debrid_item.status == "ready":
+                return [debrid_item]
+        if raise_on_cooldown:
+            raise
+        return [_make_error_item(url, host or cd_exc.host_key, str(cd_exc), can_open_browser=True)]
 
     # Optional Debrid fallback when a free host hits a CAPTCHA/cooldown gate (skip for permanent 404/deleted items)
     if (
@@ -2474,11 +3089,14 @@ def resolve_file_host(
         and len(res) == 1
         and res[0].status == "error"
         and res[0].can_open_browser
-        and debrid_provider
-        and debrid_provider != "none"
-        and debrid_api_key.strip()
+        and has_debrid
     ):
-        debrid_item = unrestrict_link(debrid_provider, debrid_api_key, url)
+        debrid_item = _call_unrestrict_debrid(
+            debrid_provider,
+            debrid_api_key,
+            url,
+            proxy_url=deb_proxy,
+        )
         if debrid_item and debrid_item.status == "ready":
             return [debrid_item]
 

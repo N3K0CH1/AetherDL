@@ -39,6 +39,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import httpx
 
+from . import net_utils as _net_utils
 from .models import GrabbedItem
 from .net_utils import infer_category, sanitize_filename
 from .platform_utils import (
@@ -989,7 +990,35 @@ def _normalize_infohash_hex(info_hash: str) -> str:
     return ""
 
 
-def fetch_magnet_torrent_bytes(info_hash: str, timeout: float = 2.5) -> bytes | None:
+def _make_torrent_http_client(
+    *,
+    proxy_url: str | None = None,
+    target_url: str = "",
+    **kwargs: Any,
+) -> httpx.Client:
+    fn = getattr(_net_utils, "make_http_client", None)
+    if callable(fn) and getattr(_net_utils, "httpx", None) is httpx:
+        return fn(proxy_url=proxy_url, target_url=target_url, **kwargs)
+    host = (urlparse(target_url or "").hostname or "").strip("[]").lower()
+    if host in ("127.0.0.1", "::1", "localhost"):
+        kwargs["proxy"] = None
+        kwargs["trust_env"] = False
+        return httpx.Client(**kwargs)
+    clean_proxy = (proxy_url or "").strip()
+    if clean_proxy:
+        if clean_proxy.lower().startswith("socks5://"):
+            clean_proxy = "socks5h://" + clean_proxy[len("socks5://") :]
+        kwargs["proxy"] = clean_proxy
+        kwargs["trust_env"] = False
+    return httpx.Client(**kwargs)
+
+
+def fetch_magnet_torrent_bytes(
+    info_hash: str,
+    timeout: float = 2.5,
+    *,
+    proxy_url: str | None = None,
+) -> bytes | None:
     """Resolve SHA-1 verified .torrent metadata from local cache first, then fast public metadata caches."""
     hex_hash = _normalize_infohash_hex(info_hash)
     if not hex_hash:
@@ -1011,7 +1040,9 @@ def fetch_magnet_torrent_bytes(info_hash: str, timeout: float = 2.5) -> bytes | 
     )
     headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"}
     try:
-        with httpx.Client(
+        with _make_torrent_http_client(
+            proxy_url=proxy_url,
+            target_url=cache_urls[0],
             follow_redirects=True,
             timeout=httpx.Timeout(timeout, connect=min(2.0, timeout)),
             headers=headers,
@@ -1158,7 +1189,12 @@ def _normalized_bt_status(
     }
 
 
-def analyze_torrent_source(url_or_path: str, raw_bytes: bytes | None = None) -> list[GrabbedItem]:
+def analyze_torrent_source(
+    url_or_path: str,
+    raw_bytes: bytes | None = None,
+    *,
+    proxy_url: str | None = None,
+) -> list[GrabbedItem]:
     """Create a staged GrabbedItem for a magnet:? URI or local .torrent file."""
     missing_err = (
         "No BitTorrent engine found. Install one of: libtorrent-rasterbar (python3-libtorrent), "
@@ -1187,7 +1223,9 @@ def analyze_torrent_source(url_or_path: str, raw_bytes: bytes | None = None) -> 
         resolved = url_or_path
         cat = infer_category(fname) if "." in fname else "archive"
         if not _looks_like_private_magnet(meta.get("trackers") or []):
-            cached_raw = fetch_magnet_torrent_bytes(norm_hash)
+            cached_raw = fetch_magnet_torrent_bytes(
+                norm_hash, **({"proxy_url": proxy_url} if proxy_url else {})
+            )
             if cached_raw:
                 try:
                     t_pre = parse_torrent_bytes(cached_raw)
@@ -1275,6 +1313,10 @@ class _RpcClientProxy:
         self._client = client
         self._timeout = float(timeout)
 
+    @property
+    def trust_env(self) -> bool:
+        return bool(getattr(self._client, "trust_env", getattr(self._client, "_trust_env", False)))
+
     def get(self, url: str, **kwargs: Any) -> httpx.Response:
         kwargs.setdefault("timeout", self._timeout)
         return self._client.get(url, **kwargs)
@@ -1314,8 +1356,9 @@ class _PooledHttpRpcMixin:
 
     @contextlib.contextmanager
     def _rpc_client(self, timeout: float = 6.0) -> Any:
+        # Enforce trust_env=False so HTTP_PROXY / ALL_PROXY can never hijack 127.0.0.1 loopback daemon RPCs
         if not isinstance(httpx.Client, type):
-            with httpx.Client(timeout=timeout) as client:
+            with httpx.Client(timeout=timeout, trust_env=False) as client:
                 yield client
             return
         with self._lock:
@@ -1325,11 +1368,11 @@ class _PooledHttpRpcMixin:
             else:
                 use_ephemeral = False
                 if self._http_client is None or self._http_client.is_closed:
-                    self._http_client = httpx.Client(timeout=6.0)
+                    self._http_client = httpx.Client(timeout=6.0, trust_env=False)
                 client = self._http_client
                 self._rpc_in_flight += 1
         if use_ephemeral:
-            with httpx.Client(timeout=timeout) as ephemeral:
+            with httpx.Client(timeout=timeout, trust_env=False) as ephemeral:
                 yield ephemeral
             return
         assert client is not None
@@ -1819,14 +1862,44 @@ class LibtorrentSessionManager:
 
     @staticmethod
     def _filter_lt_settings(lt: Any, settings: dict[str, Any]) -> dict[str, Any]:
-        """Keep only keys supported by the installed libtorrent 1.2 / 2.0 build."""
+        """Keep only keys supported by the installed libtorrent 1.2 / 2.x build."""
         try:
             if hasattr(lt, "default_settings"):
-                valid = set(lt.default_settings().keys())
-                return {k: v for k, v in settings.items() if k in valid}
+                defaults = lt.default_settings()
+                if isinstance(defaults, dict) and defaults:
+                    valid = set(defaults.keys())
+                    return {k: v for k, v in settings.items() if k in valid}
+            if hasattr(lt, "settings_pack"):
+                sp_cls = lt.settings_pack
+                return {k: v for k, v in settings.items() if hasattr(sp_cls, k)}
         except Exception:
             pass
-        return settings
+        return dict(settings)
+
+    @classmethod
+    def _safe_apply_lt_settings(cls, ses: Any, lt: Any, settings: dict[str, Any]) -> None:
+        """Apply libtorrent settings dict safely, falling back per-key if a build rejects any key."""
+        filtered = cls._filter_lt_settings(lt, settings) if lt is not None else dict(settings)
+        if not filtered or ses is None or not hasattr(ses, "apply_settings"):
+            return
+        try:
+            ses.apply_settings(filtered)
+        except Exception:
+            for k, v in filtered.items():
+                try:
+                    ses.apply_settings({k: v})
+                except Exception:
+                    pass
+
+    @classmethod
+    def _safe_create_lt_session(cls, lt: Any, settings: dict[str, Any]) -> Any:
+        """Instantiate libtorrent.session safely even if a setting key is unsupported on a 2.x build."""
+        try:
+            return lt.session(settings)
+        except (KeyError, TypeError, ValueError):
+            ses = lt.session()
+            cls._safe_apply_lt_settings(ses, lt, settings)
+            return ses
 
     @staticmethod
     def _apply_enc_settings(lt: Any, settings: dict[str, Any], require_encryption: bool) -> None:
@@ -1869,6 +1942,9 @@ class LibtorrentSessionManager:
             dl_bps = int(dl_limit_kbps) * 1024 if dl_limit_kbps > 0 else 0
             ul_bps = int(ul_limit_kbps) * 1024 if ul_limit_kbps > 0 else 0
             cpus = os.cpu_count() or 4
+            prefer_tcp_algo = int(
+                getattr(getattr(lt, "bandwidth_mixed_algo_t", None), "prefer_tcp", 0)
+            )
             raw_settings: dict[str, Any] = {
                 "listen_interfaces": f"0.0.0.0:{lport},[::]:{lport}",
                 "enable_dht": bool(enable_dht),
@@ -1890,18 +1966,18 @@ class LibtorrentSessionManager:
                 # High-throughput session tuning (safe for both public and private trackers)
                 "max_queued_disk_bytes": 32 * 1024 * 1024,
                 "connection_speed": 150,
-                "max_out_request_queue": 2000,
+                "max_out_request_queue": 1500,
                 "max_allowed_in_request_queue": 2000,
-                "aio_threads": min(16, max(4, cpus)),
+                "aio_threads": 8,
                 "hashing_threads": min(4, max(2, cpus // 2)),
                 "cache_size": 4096,  # lt 1.2 only (filtered out automatically on lt 2.0)
                 "send_buffer_watermark": 3 * 1024 * 1024,
-                "send_buffer_low_watermark": 1 * 1024 * 1024,
+                "send_buffer_low_watermark": 1024 * 1024,
                 "send_buffer_watermark_factor": 150,
                 "unchoke_slots_limit": 24,
-                "mixed_mode_algorithm": 0,  # prefer_tcp while keeping uTP enabled
+                "mixed_mode_algorithm": prefer_tcp_algo,  # prefer_tcp (0) so uTP delay doesn't throttle fast TCP peers
                 "file_pool_size": 500,
-                "checking_mem_usage": 2048,
+                "checking_mem_usage": 1024,
                 "peer_connect_timeout": 8,
                 "request_timeout": 20,
                 "rate_limit_ip_overhead": False,
@@ -1929,17 +2005,17 @@ class LibtorrentSessionManager:
                     except Exception:
                         ses_created = False
                 if not ses_created:
-                    self._ses = lt.session(settings)
+                    self._ses = self._safe_create_lt_session(lt, settings)
                     if enable_dht and dht_path.exists() and hasattr(self._ses, "load_state"):
                         try:
                             raw_state = dht_path.read_bytes()
                             if raw_state:
                                 self._ses.load_state(lt.bdecode(raw_state))
-                                self._ses.apply_settings(settings)
+                                self._safe_apply_lt_settings(self._ses, lt, settings)
                         except Exception:
                             pass
             else:
-                self._ses.apply_settings(settings)
+                self._safe_apply_lt_settings(self._ses, lt, settings)
 
     @staticmethod
     def _enable_sequential(handle: Any, lt: Any) -> None:
@@ -2297,10 +2373,7 @@ class LibtorrentSessionManager:
                                 h.set_sequential_download(False)
                     except Exception:
                         pass
-            try:
-                self._ses.apply_settings(self._filter_lt_settings(lt, patch) if lt is not None else patch)
-            except Exception:
-                pass
+            self._safe_apply_lt_settings(self._ses, lt, patch)
 
     def shutdown(self) -> None:
         with self._lock:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -29,8 +30,13 @@ class Database:
         self._lock = threading.RLock()
         self._closed = False
         self._last_quota_prune: float = 0.0
+        self._last_cooldown_prune: float = 0.0
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        try:
+            os.chmod(self.db_path, 0o600)
+        except OSError:
+            pass
         self._init_schema()
         self._recover_interrupted()
 
@@ -39,6 +45,8 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.execute("PRAGMA temp_store=MEMORY;")
+            self._conn.execute("PRAGMA cache_size=-8000;")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS downloads (
@@ -82,7 +90,9 @@ class Database:
                     torrent_gid TEXT NOT NULL DEFAULT '',
                     etag TEXT NOT NULL DEFAULT '',
                     last_modified TEXT NOT NULL DEFAULT '',
-                    password_protected INTEGER NOT NULL DEFAULT 0
+                    password_protected INTEGER NOT NULL DEFAULT 0,
+                    uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    seeding_elapsed_secs REAL NOT NULL DEFAULT 0.0
                 );
                 """
             )
@@ -111,11 +121,16 @@ class Database:
                 ("etag", "TEXT NOT NULL DEFAULT ''"),
                 ("last_modified", "TEXT NOT NULL DEFAULT ''"),
                 ("password_protected", "INTEGER NOT NULL DEFAULT 0"),
+                ("uploaded_bytes", "INTEGER NOT NULL DEFAULT 0"),
+                ("seeding_elapsed_secs", "REAL NOT NULL DEFAULT 0.0"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(
                         f"ALTER TABLE downloads ADD COLUMN {col_name} {col_def};"
                     )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads (status);"
+            )
 
             self._conn.execute(
                 """
@@ -202,16 +217,15 @@ class Database:
                 return
             self._closed = True
             try:
+                self._conn.execute("PRAGMA optimize;")
+            except Exception:
+                pass
+            try:
                 self._conn.close()
             except Exception:
                 pass
 
-    def upsert_download(self, item: DownloadItem) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._conn.execute(
-                """
+    _UPSERT_DOWNLOAD_SQL = """
                 INSERT INTO downloads (
                     id, url, resolved_url, filename, package_name, save_dir,
                     engine, format_id, quality_label, category, thumbnail,
@@ -221,7 +235,7 @@ class Database:
                     bitrate_kbps, is_live, live_from_start, container, codec,
                     ydl_format_spec, extra_headers_json,
                     host_key, quota_reset_at, seeders, peers, upload_bps, share_ratio, torrent_gid,
-                    etag, last_modified, password_protected
+                    etag, last_modified, password_protected, uploaded_bytes, seeding_elapsed_secs
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
@@ -231,7 +245,7 @@ class Database:
                     ?, ?, ?, ?, ?,
                     ?, ?,
                     ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?
+                    ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     url = excluded.url,
@@ -272,53 +286,143 @@ class Database:
                     torrent_gid = excluded.torrent_gid,
                     etag = excluded.etag,
                     last_modified = excluded.last_modified,
-                    password_protected = excluded.password_protected;
-                """,
-                (
-                    item.id,
-                    item.url,
-                    item.resolved_url,
-                    item.filename,
-                    item.package_name,
-                    item.save_dir,
-                    item.engine,
-                    item.format_id,
-                    item.quality_label,
-                    item.category,
-                    item.thumbnail,
-                    int(item.total_bytes),
-                    int(item.downloaded_bytes),
-                    float(item.speed_bps),
-                    int(item.eta_seconds),
-                    item.status,
-                    item.error,
-                    json.dumps(item.chunks),
-                    1 if item.supports_range else 0,
-                    float(item.created_at),
-                    item.completed_at,
-                    1 if item.auto_extract else 0,
-                    int(item.priority),
-                    str(item.sha256),
-                    int(item.bitrate_kbps),
-                    1 if item.is_live else 0,
-                    1 if item.live_from_start else 0,
-                    str(item.container),
-                    str(item.codec),
-                    str(item.ydl_format_spec),
-                    json.dumps(item.extra_headers or {}),
-                    str(item.host_key),
-                    float(item.quota_reset_at),
-                    int(item.seeders),
-                    int(item.peers),
-                    float(item.upload_bps),
-                    float(item.share_ratio),
-                    str(item.torrent_gid),
-                    str(item.etag),
-                    str(item.last_modified),
-                    1 if item.password_protected else 0,
-                ),
-            )
-            self._conn.commit()
+                    password_protected = excluded.password_protected,
+                    uploaded_bytes = excluded.uploaded_bytes,
+                    seeding_elapsed_secs = excluded.seeding_elapsed_secs;
+                """
+
+    @staticmethod
+    def _download_row_params(item: DownloadItem) -> tuple[object, ...]:
+        return (
+            item.id,
+            item.url,
+            item.resolved_url,
+            item.filename,
+            item.package_name,
+            item.save_dir,
+            item.engine,
+            item.format_id,
+            item.quality_label,
+            item.category,
+            item.thumbnail,
+            int(item.total_bytes),
+            int(item.downloaded_bytes),
+            float(item.speed_bps),
+            int(item.eta_seconds),
+            item.status,
+            item.error,
+            json.dumps(item.chunks),
+            1 if item.supports_range else 0,
+            float(item.created_at),
+            item.completed_at,
+            1 if item.auto_extract else 0,
+            int(item.priority),
+            str(item.sha256),
+            int(item.bitrate_kbps),
+            1 if item.is_live else 0,
+            1 if item.live_from_start else 0,
+            str(item.container),
+            str(item.codec),
+            str(item.ydl_format_spec),
+            json.dumps(item.extra_headers or {}),
+            str(item.host_key),
+            float(item.quota_reset_at),
+            int(item.seeders),
+            int(item.peers),
+            float(item.upload_bps),
+            float(item.share_ratio),
+            str(item.torrent_gid),
+            str(item.etag),
+            str(item.last_modified),
+            1 if item.password_protected else 0,
+            int(item.uploaded_bytes),
+            float(item.seeding_elapsed_secs),
+        )
+
+    def upsert_download(self, item: DownloadItem) -> None:
+        params = self._download_row_params(item)
+        with self._lock:
+            if self._closed:
+                return
+            with self._conn:
+                self._conn.execute(self._UPSERT_DOWNLOAD_SQL, params)
+
+    def upsert_downloads_batch(self, items: list[DownloadItem]) -> None:
+        """Persist multiple DownloadItems inside a single atomic SQLite transaction."""
+        if not items:
+            return
+        rows = [self._download_row_params(it) for it in items]
+        with self._lock:
+            if self._closed:
+                return
+            with self._conn:
+                self._conn.executemany(self._UPSERT_DOWNLOAD_SQL, rows)
+
+    def update_download_progress(
+        self,
+        download_id: str,
+        *,
+        total_bytes: int,
+        downloaded_bytes: int,
+        speed_bps: float,
+        eta_seconds: int,
+        chunks: list[dict[str, int]] | None = None,
+        seeders: int | None = None,
+        peers: int | None = None,
+        upload_bps: float | None = None,
+        share_ratio: float | None = None,
+        uploaded_bytes: int | None = None,
+        seeding_elapsed_secs: float | None = None,
+        status: str | None = None,
+        filename: str | None = None,
+    ) -> None:
+        """Lightweight progress update callable outside DownloadManager._lock."""
+        sets = [
+            "total_bytes = ?",
+            "downloaded_bytes = ?",
+            "speed_bps = ?",
+            "eta_seconds = ?",
+        ]
+        params: list[object] = [
+            int(total_bytes),
+            int(downloaded_bytes),
+            float(speed_bps),
+            int(eta_seconds),
+        ]
+        if chunks is not None:
+            sets.append("chunks_json = ?")
+            params.append(json.dumps(chunks))
+        if seeders is not None:
+            sets.append("seeders = ?")
+            params.append(int(seeders))
+        if peers is not None:
+            sets.append("peers = ?")
+            params.append(int(peers))
+        if upload_bps is not None:
+            sets.append("upload_bps = ?")
+            params.append(float(upload_bps))
+        if share_ratio is not None:
+            sets.append("share_ratio = ?")
+            params.append(float(share_ratio))
+        if uploaded_bytes is not None:
+            sets.append("uploaded_bytes = ?")
+            params.append(int(uploaded_bytes))
+        if seeding_elapsed_secs is not None:
+            sets.append("seeding_elapsed_secs = ?")
+            params.append(float(seeding_elapsed_secs))
+        if status is not None:
+            sets.append("status = ?")
+            params.append(str(status))
+        if filename is not None:
+            sets.append("filename = ?")
+            params.append(str(filename))
+        params.append(download_id)
+        sql = f"UPDATE downloads SET {', '.join(sets)} WHERE id = ? AND status IN ('downloading', 'seeding');"
+        with self._lock:
+            if self._closed:
+                return
+            with self._conn:
+                self._conn.execute(sql, params)
 
     def get_all_downloads(self) -> list[DownloadItem]:
         with self._lock:
@@ -352,19 +456,20 @@ class Database:
         with self._lock:
             if self._closed:
                 return
-            self._conn.execute("DELETE FROM downloads WHERE id = ?;", (download_id,))
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute("DELETE FROM downloads WHERE id = ?;", (download_id,))
 
     def clear_completed_downloads(self) -> list[str]:
         with self._lock:
             if self._closed:
                 return []
-            rows = self._conn.execute(
-                "SELECT id FROM downloads WHERE status = 'completed';"
-            ).fetchall()
-            ids = [str(r["id"]) for r in rows]
-            self._conn.execute("DELETE FROM downloads WHERE status = 'completed';")
-            self._conn.commit()
+            with self._conn:
+                rows = self._conn.execute(
+                    "SELECT id FROM downloads WHERE status = 'completed';"
+                ).fetchall()
+                ids = [str(r["id"]) for r in rows]
+                if ids:
+                    self._conn.execute("DELETE FROM downloads WHERE status = 'completed';")
             return ids
 
     def load_settings(self) -> AppSettings:
@@ -385,15 +490,15 @@ class Database:
         with self._lock:
             if self._closed:
                 return
-            for key, value in data.items():
-                self._conn.execute(
-                    """
-                    INSERT INTO settings (key, value) VALUES (?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value;
-                    """,
-                    (key, json.dumps(value)),
-                )
-            self._conn.commit()
+            with self._conn:
+                for key, value in data.items():
+                    self._conn.execute(
+                        """
+                        INSERT INTO settings (key, value) VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                        """,
+                        (key, json.dumps(value)),
+                    )
 
     def record_quota_bytes(self, host: str, num_bytes: int, ts: float | None = None) -> None:
         """Record transferred bytes for rolling host-quota transparency."""
@@ -403,16 +508,18 @@ class Database:
         with self._lock:
             if self._closed:
                 return
-            self._conn.execute(
-                "INSERT INTO quota_events (host, bytes, ts) VALUES (?, ?, ?);",
-                (host, int(num_bytes), now),
-            )
-            # Prune events older than 48h periodically rather than on every insert
             mono = time.monotonic()
-            if (mono - self._last_quota_prune) >= 300.0 or ts is not None:
+            prune = (mono - self._last_quota_prune) >= 300.0 or ts is not None
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO quota_events (host, bytes, ts) VALUES (?, ?, ?);",
+                    (host, int(num_bytes), now),
+                )
+                # Prune events older than 48h periodically rather than on every insert
+                if prune:
+                    self._conn.execute("DELETE FROM quota_events WHERE ts < ?;", (now - 48 * 3600,))
+            if prune:
                 self._last_quota_prune = mono
-                self._conn.execute("DELETE FROM quota_events WHERE ts < ?;", (now - 48 * 3600,))
-            self._conn.commit()
 
     def get_rolling_quota_bytes(self, host: str, window_seconds: int) -> int:
         cutoff = time.time() - max(1, int(window_seconds))
@@ -452,45 +559,56 @@ class Database:
     def set_host_cooldown(self, host: str, reset_at: float, reason: str = "", exact: bool = True) -> None:
         if not host:
             return
+        now = time.time()
         with self._lock:
             if self._closed:
                 return
-            self._conn.execute(
-                """
-                INSERT INTO host_cooldowns (host, reset_at, reason, exact)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(host) DO UPDATE SET
-                    reset_at = excluded.reset_at,
-                    reason = excluded.reason,
-                    exact = excluded.exact;
-                """,
-                (host, float(reset_at), str(reason), 1 if exact else 0),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO host_cooldowns (host, reset_at, reason, exact)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(host) DO UPDATE SET
+                        reset_at = excluded.reset_at,
+                        reason = excluded.reason,
+                        exact = excluded.exact;
+                    """,
+                    (host, float(reset_at), str(reason), 1 if exact else 0),
+                )
+                self._conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?;", (now,))
 
     def clear_host_cooldown(self, host: str) -> None:
         with self._lock:
             if self._closed:
                 return
-            self._conn.execute("DELETE FROM host_cooldowns WHERE host = ?;", (host,))
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute("DELETE FROM host_cooldowns WHERE host = ?;", (host,))
 
     def reset_host_quota_bytes(self, host: str) -> None:
         with self._lock:
             if self._closed:
                 return
-            self._conn.execute("DELETE FROM quota_events WHERE host = ?;", (host,))
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute("DELETE FROM quota_events WHERE host = ?;", (host,))
 
     def get_all_host_cooldowns(self) -> dict[str, dict[str, object]]:
         now = time.time()
+        mono = time.monotonic()
         with self._lock:
             if self._closed:
                 return {}
-            cur = self._conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?;", (now,))
-            if cur.rowcount:
-                self._conn.commit()
-            rows = self._conn.execute("SELECT host, reset_at, reason, exact FROM host_cooldowns;").fetchall()
+            rows = self._conn.execute(
+                "SELECT host, reset_at, reason, exact FROM host_cooldowns WHERE reset_at > ?;",
+                (now,),
+            ).fetchall()
+            if (mono - self._last_cooldown_prune) >= 300.0:
+                self._last_cooldown_prune = mono
+                if self._conn.execute(
+                    "SELECT 1 FROM host_cooldowns WHERE reset_at <= ? LIMIT 1;",
+                    (now,),
+                ).fetchone():
+                    with self._conn:
+                        self._conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?;", (now,))
         return {
             str(r["host"]): {
                 "reset_at": float(r["reset_at"]),

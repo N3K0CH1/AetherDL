@@ -2,6 +2,33 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.5.0] — 2026-12-07
+
+### Maximum Throughput Engineering, Deep Whole-Codebase Hardening & Flagship Liquid Glass Polish
+
+#### Peak Download Speed & Zero-Corruption Transfer Engine
+- **Instant Linux `fallocate(2)` Extent Preallocation & Crash-Safe Recovery (`downloader.py`, `mega_engine.py`):** Replaced slow zero-fill preallocation with native Linux `fallocate(2)` (falling back cleanly to `ftruncate`), paired with strict disk-before-DB truncation ordering and pre-allocation chunk persistence across HTTP multi-chunk, Stream-First dynamic splitting, and parallel MEGA AES-CTR downloads so pause, downshift, `HTTP 509`, `If-Range` `200 OK` mismatches, or `SIGKILL`/power loss can never leave zero-filled extents promoted as completed.
+- **Native Parallel Multi-Socket MEGA AES-128-CTR Engine (`mega_engine.py`, `downloader.py`):** Upgraded MEGA transfers to seekable parallel byte-range AES-CTR workers (up to 4 concurrent sockets with automatic clean step-down to single-stream on strict storage nodes), plus immediate prefix truncation on pause/509 and `mega-node://` preservation on folder re-downloads.
+- **HTTP Multi-Chunk, Stream-First, `yt-dlp` & `curl_cffi` Throughput (`downloader.py`, `net_utils.py`):** Coalesced disk writes with `pwrite`, enabled HTTP/2 + HTTP/1.1 connection reuse with `TCP_NODELAY`, tuned `yt-dlp` concurrent fragment workers (`concurrent_fragment_downloads`), upgraded resumed single-stream Range transfers to multi-chunk when substantial bytes remain, tightened dynamic straggler work-stealing & bisection, synced `Content-Disposition`-renamed `.aetherpart` paths across mid-stream `curl_cffi` retries, and ensured zero-byte `.aetherpart` artifacts never trigger spurious `(1)` filename bumps that break multi-part archive sets.
+- **SQLite & Quota Integrity (`database.py`, `quotas.py`):** Wrapped all SQLite DML operations in atomic `with self._conn:` transactions (eliminating uncommitted zero-row prune and mid-write error leaks), and hardened `QuotaTracker.record_transfer()` cache generation guards against concurrent cold-cache double-counting.
+
+#### Multi-Backend BitTorrent Reliability & Full BitTorrent v2 / Hybrid Support
+- **BitTorrent v2 & Hybrid Support Across Backends (`torrent_engine.py`):** Upgraded bencode & magnet parsing with recursion-depth guards, UTF-8 path fallbacks, BEP 47 padding-file skipping, and full v2 `file tree` + hybrid `info_hash_v2` extraction; added automatic hybrid `v1`/`v2` TorrentID aliasing in `QBittorrentRpcManager` for libtorrent 2.0 builds; and rejected unsupported pure v2 64-char hashes cleanly in `RtorrentSessionManager`.
+- **Deadlock-Free RPC, rTorrent 0.16.15+ Compatibility & Private Tracker Isolation (`torrent_engine.py`):** Fixed AB-BA deadlocks between `ensure_running()` and `update_global_limits()` across `aria2c`, `qBittorrent`, and `rTorrent`; disabled `aria2c`'s `--rpc-save-upload-metadata` so private `.torrent` passkeys are never written to `~/Downloads/`; propagated `aria2c` `followedBy`/`following` private flags and runtime `enable_dht`/`require_encryption` updates; launched `rTorrent` with `-D` for 0.16.15+/0.16.18+ compatibility, switched `dht.mode.set` from `"disable"` to `"off"` with unconditional `dht.port.set` and runtime `off → on` DHT node bootstrapping, fixed `protocol.encryption.set` XML-RPC argument splitting, guarded `RLIMIT_NOFILE` socket minimums for 0.16.13+, and prevented `retry()`/`retry_failed()` from zeroing partial BitTorrent progress.
+
+#### Resolvers, Deep Scan, Browser Capture, Bridge & CLI
+- **Cookie Security & Thread-Safe Isolation (`net_utils.py`, `host_resolvers.py`, `web_capture.py`):** Fixed `_clone_cookies()` to deep-copy individual `Cookie` objects under `_cookies_lock` (resolving `_thread.RLock` deepcopy failures); unified IPv4/IPv6 + multi-label TLD scoping (including `.us.to` for VikingFile mirrors); preserved `secure=True` in `merge_cookie_header_into_jar()` and scrubbed `Cookie` headers on cross-site redirects and same-site HTTPS→HTTP downgrades across resolvers and capture browsers.
+- **Deep Scan, Capture Session Isolation & Cold-Start Sync (`link_analyzer.py`, `web_capture.py`, `bridge.py`, `app_window.py`, `updater.py`):** Improved Deep Scan file-host matching (`/api/file/`, `1fichier.com/?...`, legacy `mega.nz/#!`) with dotless placeholders that adopt real decrypted/resolved filenames on download; isolated Chromium & WebKit capture sessions with event-time `session_snapshot` / `expected_session_seq` guards across pre-intercept, unwrap, minimize, and disconnect paths; serialized cold-start `init` replies with `grabber_updated` and `downloads_updated` under an acyclic lock DAG; preserved raw Base64/text CLI arguments in `do_command_line()`; and upgraded PyPI update checks to PEP 691 JSON with prerelease filtering and a one-click **Restart AetherDL Now** CTA.
+
+#### Flagship Liquid Glass UI/UX & WCAG AA Accessibility
+- **Interactive Telemetry Bar, Smooth Sparkline & Inspector Drawer (`app.js`, `styles.css`, `index.html`):** Added inline quick-adjust **Speed Limit** and **Concurrent Slots** popovers directly on the bottom telemetry bar, upgraded the live throughput sparkline to smooth Cubic Bezier curves with NaN/idle guards, added a sticky Transfer Inspector footer with scroll-position preservation & in-place chunk bar updates, and prevented Completed list inspection from rebuilding the DOM or dropping focus.
+- **Workflow Safety, Keyboard Navigation & Light Pearl WCAG AA Polish (`app.js`, `styles.css`):** Added two-click confirmation for removing active transfers (with `Shift+Click` bypass), masked saved Archive Passwords by default with a reveal toggle, added one-click **Retry** on failed LinkGrabber cards, fixed `Ctrl+F`/`/`/`Escape` shortcuts, async modal & menubar hover-switch focus restoration, non-collapsing scrollable context-menu dividers, full `prefers-reduced-motion: reduce` coverage across all 21 animated selectors, responsive layout polish from `960×640` through `2560×1440`, and deepened Light Pearl accent tokens so every badge, chip, and warning exceeds WCAG AA 4.5:1 contrast.
+
+#### Expanded Automated Verification
+- Expanded the modular automated test suite from 99 to **129 tests** across 7 test modules — covering live loopback HTTP/range/If-Range/chunked/curl_cffi flows, MEGA parallel AES-CTR & crash recovery, SQLite atomicity, all 5 BitTorrent backends (including hybrid v1+v2 aliasing), cookie downgrade/cross-site isolation, capture session races, real JavaScriptCore 6.0 UI execution, and installer/desktop packaging.
+
+---
+
 ## [1.4.1] — 2026-12-06
 
 ### Post-1.4.0 Reliability Hardening, Security Fixes & Reworked Test Suite

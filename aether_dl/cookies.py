@@ -7,6 +7,8 @@ and the keyring/decryption is not hit on every request).
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import http.cookiejar
 import os
 import shutil
@@ -92,6 +94,10 @@ class CookieResult:
 _lock = threading.Lock()
 _capture_lock = threading.Lock()
 _cache: dict[tuple[str, str], tuple[float, float, CookieResult]] = {}
+_inflight_locks: dict[tuple[str, str], threading.Lock] = {}
+_PROFILE_CACHE_TTL = 5.0
+_profile_cache: dict[str, tuple[float, list[tuple[Path, float]]]] = {}
+_parsed_cookie_cache: dict[str, tuple[int, int, int, tuple[http.cookiejar.Cookie, ...]]] = {}
 
 
 def _cache_dir() -> Path:
@@ -139,15 +145,27 @@ def _cookie_db_mtime(root: Path) -> float:
     return newest
 
 
-def detect_profiles(key: str) -> list[Path]:
-    """Existing profile roots for a browser, most recently used first."""
+def _detect_profiles_with_mtime(key: str, *, force: bool = False) -> list[tuple[Path, float]]:
     entry = BROWSERS.get(key)
     if not entry:
         return []
+    now = time.monotonic()
+    if not force:
+        with _lock:
+            cached = _profile_cache.get(key)
+            if cached is not None and (now - cached[0]) < _PROFILE_CACHE_TTL:
+                return list(cached[1])
     found = [(root, _cookie_db_mtime(root)) for root in entry[2] if root.is_dir()]
     found = [f for f in found if f[1] > 0]
     found.sort(key=lambda f: f[1], reverse=True)
-    return [f[0] for f in found]
+    with _lock:
+        _profile_cache[key] = (time.monotonic(), list(found))
+    return found
+
+
+def detect_profiles(key: str) -> list[Path]:
+    """Existing profile roots for a browser, most recently used first."""
+    return [f[0] for f in _detect_profiles_with_mtime(key)]
 
 
 def installed_browsers() -> list[dict[str, str]]:
@@ -287,9 +305,15 @@ def _from_file(custom_file: str) -> CookieResult:
     count = _count_netscape(src)
     if count == 0:
         return CookieResult(False, message="That file contains no cookies. Export it in Netscape cookies.txt format.", source="file")
-    dest = _cache_dir() / "cookies-file.txt"
+    try:
+        file_sig = hashlib.sha256(str(src.resolve()).encode("utf-8", "ignore")).hexdigest()[:12]
+    except OSError:
+        file_sig = hashlib.sha256(str(src).encode("utf-8", "ignore")).hexdigest()[:12]
+    dest = _cache_dir() / f"cookies-file-{file_sig}.txt"
     _atomic_write_private(dest, src.read_text(encoding="utf-8", errors="replace"))
     _sanitize_netscape_file(dest)
+    with _lock:
+        _parsed_cookie_cache.pop(str(dest), None)
     return CookieResult(True, str(dest), count, f"Loaded {count} cookies from {src.name}", "cookies.txt")
 
 
@@ -322,6 +346,8 @@ def _from_browser(key: str) -> CookieResult:
             _sanitize_netscape_file(tmp_dest)
             os.replace(tmp_dest, dest)
             tmp_dest = None
+            with _lock:
+                _parsed_cookie_cache.pop(str(dest), None)
             return CookieResult(True, str(dest), count, f"Loaded {count} cookies from {label}", label)
         except Exception as exc:  # noqa: BLE001 - surface any decryption/DB error to the user
             if tmp_dest is not None:
@@ -338,8 +364,20 @@ def _from_browser(key: str) -> CookieResult:
     return CookieResult(False, message=f"Couldn't read {label} cookies: {last_err}.{hint}", source=label)
 
 
+def _cache_hit_valid(hit: tuple[float, float, CookieResult] | None, mtime: float) -> CookieResult | None:
+    if not hit or hit[1] != mtime:
+        return None
+    age = time.time() - hit[0]
+    if hit[2].ok and age < CACHE_TTL_SECONDS:
+        if hit[2].path and Path(hit[2].path).exists():
+            return hit[2]
+    elif not hit[2].ok and age < FAILED_CACHE_TTL_SECONDS:
+        return hit[2]
+    return None
+
+
 def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieResult:
-    """Return a ready-to-use cookie file for the chosen source (cached briefly)."""
+    """Return a ready-to-use cookie file for the chosen source (cached briefly, single-flight per source)."""
     if source in ("", "none"):
         return CookieResult(True, None, 0, "Cookies disabled", "none")
     if source != "file" and source not in BROWSERS:
@@ -347,45 +385,73 @@ def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieRe
 
     sig = custom_file if source == "file" else ""
     key = (source, sig)
-    mtime = 0.0
-    if source == "file" and custom_file:
-        try:
-            mtime = Path(custom_file).expanduser().stat().st_mtime
-        except OSError:
-            mtime = 0.0
-    elif source in BROWSERS:
-        try:
-            profs = detect_profiles(source)
-            if profs:
-                mtime = _cookie_db_mtime(profs[0])
-        except OSError:
-            mtime = 0.0
+    def _current_mtime(*, force_scan: bool = False) -> float:
+        if source == "file" and custom_file:
+            try:
+                return Path(custom_file).expanduser().stat().st_mtime
+            except OSError:
+                return 0.0
+        if source in BROWSERS:
+            try:
+                profs = _detect_profiles_with_mtime(source, force=force_scan)
+                if profs:
+                    return profs[0][1]
+            except OSError:
+                return 0.0
+        return 0.0
+
+    mtime = _current_mtime(force_scan=force)
     with _lock:
-        hit = _cache.get(key)
-        if hit and not force and hit[1] == mtime:
-            age = time.time() - hit[0]
-            if hit[2].ok and age < CACHE_TTL_SECONDS:
-                if hit[2].path and Path(hit[2].path).exists():
-                    return hit[2]
-            elif not hit[2].ok and age < FAILED_CACHE_TTL_SECONDS:
-                return hit[2]
-    # Perform potentially slow file/keyring extraction outside the global cache lock
-    result = _from_file(custom_file) if source == "file" else _from_browser(source)
-    with _lock:
-        _cache[key] = (time.time(), mtime, result)
-    return result
+        if not force:
+            cached = _cache_hit_valid(_cache.get(key), mtime)
+            if cached is not None:
+                return cached
+        key_lock = _inflight_locks.get(key)
+        if key_lock is None:
+            key_lock = threading.Lock()
+            _inflight_locks[key] = key_lock
+
+    # Single-flight extraction per (source, sig) so concurrent batch workers never stampede the keyring/DB
+    with key_lock:
+        fresh_mtime = _current_mtime(force_scan=force)
+        if not force:
+            with _lock:
+                cached = _cache_hit_valid(_cache.get(key), fresh_mtime)
+                if cached is not None:
+                    return cached
+        result = _from_file(custom_file) if source == "file" else _from_browser(source)
+        with _lock:
+            _cache[key] = (time.time(), fresh_mtime, result)
+        return result
 
 
 def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
     """yt-dlp options with an isolated per-call cookiefile copy (including in-app capture cookies)."""
     res = prepare(source, custom_file)
     cap_path = _capture_cookies_path()
-    has_primary = bool(res.ok and res.path and Path(res.path).exists())
-    has_cap = False
-    try:
-        has_cap = cap_path.stat().st_size > 32
-    except OSError:
-        has_cap = False
+    primary_lines: list[str] = []
+    if res.ok and res.path:
+        try:
+            p = Path(res.path)
+            if p.exists():
+                for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.strip() and (not ln.startswith("#") or ln.startswith("#HttpOnly_")):
+                        primary_lines.append(ln)
+        except OSError:
+            primary_lines = []
+
+    cap_lines: list[str] = []
+    with _capture_lock:
+        try:
+            if cap_path.exists() and cap_path.stat().st_size > 32:
+                for ln in cap_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.strip() and (not ln.startswith("#") or ln.startswith("#HttpOnly_")):
+                        cap_lines.append(ln)
+        except OSError:
+            cap_lines = []
+
+    has_primary = bool(primary_lines)
+    has_cap = bool(cap_lines)
     if not has_primary and not has_cap:
         return {}
     runs_dir = _cache_dir() / "runs"
@@ -401,15 +467,7 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
     run_prefix = "ck-cap" if has_cap else "ck-src"
     copy_path = runs_dir / f"{run_prefix}-{source or 'none'}-{uuid.uuid4().hex[:10]}.txt"
     try:
-        lines: list[str] = ["# Netscape HTTP Cookie File"]
-        if has_primary and res.path:
-            for ln in Path(res.path).read_text(encoding="utf-8", errors="replace").splitlines():
-                if ln.strip() and (not ln.startswith("#") or ln.startswith("#HttpOnly_")):
-                    lines.append(ln)
-        if has_cap:
-            for ln in cap_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if ln.strip() and (not ln.startswith("#") or ln.startswith("#HttpOnly_")):
-                    lines.append(ln)
+        lines: list[str] = ["# Netscape HTTP Cookie File", *primary_lines, *cap_lines]
         _atomic_write_private(copy_path, "\n".join(lines) + "\n")
         return {"cookiefile": str(copy_path)}
     except OSError:
@@ -487,13 +545,16 @@ def save_capture_cookies(cookies: list[dict[str, Any]]) -> None:
                 ])
             )
         _atomic_write_private(path, "\n".join(lines) + "\n")
+    with _lock:
+        _parsed_cookie_cache.pop(str(path), None)
 
 
 def clear_capture_cookies() -> None:
     """Remove stored in-app capture cookies and temporary run copies when clearing session data."""
+    cap_p = _capture_cookies_path()
     with _capture_lock:
         try:
-            _capture_cookies_path().unlink(missing_ok=True)
+            cap_p.unlink(missing_ok=True)
         except OSError:
             pass
         runs_dir = _cache_dir() / "runs"
@@ -503,23 +564,50 @@ def clear_capture_cookies() -> None:
                     p.unlink(missing_ok=True)
             except OSError:
                 pass
+    with _lock:
+        _parsed_cookie_cache.pop(str(cap_p), None)
+
+
+def _cached_parsed_cookies(path: Path) -> tuple[http.cookiejar.Cookie, ...]:
+    """Parse a Netscape cookie file once per (ino, mtime_ns, size) and return immutable Cookie templates."""
+    try:
+        st = path.stat()
+    except OSError:
+        return ()
+    key = str(path)
+    ino = st.st_ino
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
+    with _lock:
+        hit = _parsed_cookie_cache.get(key)
+        if hit is not None and hit[0] == ino and hit[1] == mtime_ns and hit[2] == size:
+            return hit[3]
+    parsed = _parse_netscape_cookie_jar(path)
+    cookies = tuple(parsed) if parsed is not None else ()
+    with _lock:
+        if len(_parsed_cookie_cache) >= 16:
+            _parsed_cookie_cache.pop(next(iter(_parsed_cookie_cache)))
+        _parsed_cookie_cache[key] = (ino, mtime_ns, size, cookies)
+    return cookies
 
 
 def load_cookie_jar(source: str, custom_file: str = "") -> http.cookiejar.CookieJar | None:
     """Load browser/cookies.txt cookies merged with persisted in-app capture cookies."""
-    jar: http.cookiejar.CookieJar | None = None
+    primary_cookies: tuple[http.cookiejar.Cookie, ...] = ()
     if source and source != "none":
         res = prepare(source, custom_file)
         if res.ok and res.path:
-            jar = _parse_netscape_cookie_jar(Path(res.path))
+            primary_cookies = _cached_parsed_cookies(Path(res.path))
 
     cap_path = _capture_cookies_path()
-    if cap_path.exists():
-        cap_jar = _parse_netscape_cookie_jar(cap_path)
-        if cap_jar is not None:
-            if jar is None:
-                jar = cap_jar
-            else:
-                for ck in cap_jar:
-                    jar.set_cookie(ck)
+    with _capture_lock:
+        cap_cookies = _cached_parsed_cookies(cap_path) if cap_path.exists() else ()
+
+    if not primary_cookies and not cap_cookies:
+        return None
+    jar = http.cookiejar.CookieJar()
+    for ck in primary_cookies:
+        jar.set_cookie(copy.deepcopy(ck))
+    for ck in cap_cookies:
+        jar.set_cookie(copy.deepcopy(ck))
     return jar

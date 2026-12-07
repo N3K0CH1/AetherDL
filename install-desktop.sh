@@ -17,9 +17,28 @@ for s in 16 32 48 64 96 128 256 512; do
   cp "$SRCASSETS/icons/${s}.png" "$ICON_ROOT/${s}x${s}/apps/${APP_ID}.png"
 done
 rm -f "$ICON_ROOT/icon-theme.cache"
+command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
 
 # Remove legacy duplicate desktop entry if present
 rm -f "$APP_DIR/aether-dl.desktop"
+
+escape_desktop_exec() {
+  # FreeDesktop Desktop Entry Spec requires two-pass escaping for quoted Exec args:
+  # GLib.KeyFile unescapes \\ -> \ first, then Exec unescapes \", \$, \`, \\ inside quotes.
+  local s="$1"
+  local bs='\'
+  local dq='"'
+  local dl='$'
+  local bt='`'
+  s="${s//"$bs"/"$bs$bs$bs$bs"}"
+  s="${s//"$dq"/"$bs$bs$dq"}"
+  s="${s//"$dl"/"$bs$bs$dl"}"
+  s="${s//"$bt"/"$bs$bs$bt"}"
+  s="${s//%/%%}"
+  printf '%s' "$s"
+}
+EXEC_PATH_ESC="$(escape_desktop_exec "$SCRIPT_DIR/run.sh")"
 
 cat > "$APP_DIR/${APP_ID}.desktop" <<EOF
 [Desktop Entry]
@@ -27,7 +46,7 @@ Type=Application
 Name=AetherDL
 GenericName=Download Manager
 Comment=Universal Linux Download Manager
-Exec="$SCRIPT_DIR/run.sh" %U
+Exec="$EXEC_PATH_ESC" %U
 Icon=$APP_ID
 Terminal=false
 Categories=Network;FileTransfer;GTK;
@@ -38,9 +57,14 @@ StartupNotify=true
 StartupWMClass=$APP_ID
 EOF
 
-chmod +x "$SCRIPT_DIR/run.sh" "$APP_DIR/${APP_ID}.desktop"
+chmod +x "$SCRIPT_DIR/run.sh"
+chmod 644 "$APP_DIR/${APP_ID}.desktop"
 command -v desktop-file-validate >/dev/null 2>&1 && desktop-file-validate "$APP_DIR/${APP_ID}.desktop" || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Installed AetherDL desktop entry to $APP_DIR/${APP_ID}.desktop"
-command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+  kbuildsycoca6 >/dev/null 2>&1 || true
+elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+  kbuildsycoca5 >/dev/null 2>&1 || true
+fi

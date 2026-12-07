@@ -10,12 +10,22 @@ import sys
 if os.path.exists("/proc/driver/nvidia") and "WEBKIT_DISABLE_DMABUF_RENDERER" not in os.environ:
     os.environ["WEBKIT_DISABLE_DMABUF_RENDERER"] = "1"
 
+from pathlib import Path
+
 from .app_window import AetherApplication
 
 
 def main(argv: list[str] | None = None) -> int:
     app = AetherApplication()
-    return app.run(argv if argv is not None else sys.argv)
+    code = app.run(argv if argv is not None else sys.argv)
+    if getattr(app, "_restart_requested", False):
+        pkg_root = str(Path(__file__).resolve().parent.parent)
+        cur_pypath = os.environ.get("PYTHONPATH", "")
+        parts = [p for p in cur_pypath.split(os.pathsep) if p]
+        if pkg_root not in parts:
+            os.environ["PYTHONPATH"] = os.pathsep.join([pkg_root, *parts])
+        os.execv(sys.executable, [sys.executable, "-m", "aether_dl.main"])
+    return code
 
 
 if __name__ == "__main__":

@@ -187,7 +187,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span>Version</span>
-                  <span class="version-badge" id="menu-version-badge">Version 1.4.1</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.5.0</span>
                 </div>
                 <div class="menu-meta-row">
                   <span>Developer</span>
@@ -201,15 +201,15 @@
         <div class="menubar-drag-spacer" id="menubar-drag-spacer" data-drag-region="true" title="Drag to move window • Double-click to maximize"></div>
 
         <div class="menubar-right">
-          <div class="status-pill glass-pill" id="top-speed-pill" title="Aggregate active download speed">
+          <button type="button" class="status-pill glass-pill" id="top-speed-pill" title="Aggregate active download speed — click to jump to active downloads" aria-label="View active downloads">
             <span class="pulse-dot" id="top-active-dot"></span>
             <span id="top-speed-text">0 B/s</span>
             <span class="pill-sep">•</span>
             <span id="top-active-text">Idle</span>
-          </div>
-          <button class="icon-pill-btn glass-pill" id="btn-top-theme" title="Toggle Dark / Light Theme (Ctrl+T)">
+          </button>
+          <button type="button" class="icon-pill-btn glass-pill theme-toggle-btn" id="btn-top-theme" title="Toggle Dark / Light Theme (Ctrl+T)" aria-label="Toggle Dark / Light Theme">
             <span id="theme-icon-slot"></span>
-            <span id="theme-label-text">Dark</span>
+            <span id="theme-label-text" class="sr-only">Dark</span>
           </button>
 
           <div class="window-controls">
@@ -352,8 +352,10 @@
                   <stop offset="100%" stop-color="var(--accent-pink)"/>
                 </linearGradient>
               </defs>
-              <path id="spark-area" d="M0 62 L220 62 Z" fill="url(#sparkFill)"/>
-              <path id="spark-line" d="M0 60 L220 60" fill="none" stroke="url(#sparkStroke)" stroke-width="2.4" stroke-linecap="round"/>
+              <line id="spark-idle-line" class="spark-idle-line" x1="0" y1="54" x2="220" y2="54" vector-effect="non-scaling-stroke"/>
+              <path id="spark-area" d="M0 62 L220 62 Z" fill="url(#sparkFill)" class="hidden"/>
+              <path id="spark-line" d="M0 60 L220 60" fill="none" stroke="url(#sparkStroke)" stroke-width="2.2" stroke-linecap="round" vector-effect="non-scaling-stroke" class="hidden"/>
+              <circle id="spark-dot" class="spark-dot hidden" cx="216" cy="54" r="3"/>
             </svg>
             <div class="speed-widget-meta">
               <span id="widget-active-meta">0 active</span>
@@ -363,12 +365,13 @@
 
           <!-- Quick Status Toggles -->
           <div class="sidebar-footer">
-            <button class="quick-toggle-card glass-card" id="btn-quick-clipboard" title="Toggle Automatic Clipboard URL Capture (Ctrl+M)">
+            <button type="button" class="quick-toggle-card glass-card" id="btn-quick-clipboard" title="Toggle Automatic Clipboard URL Capture (Ctrl+M)">
               <span class="toggle-indicator" id="clip-indicator"></span>
               <div class="toggle-text">
                 <div class="toggle-title">Clipboard Watch</div>
                 <div class="toggle-sub" id="clip-status-label">Active</div>
               </div>
+              <span class="mini-switch-pill" id="clip-switch-pill" aria-hidden="true"></span>
             </button>
           </div>
         </aside>
@@ -390,10 +393,22 @@
               placeholder="Paste any URL, MEGA, magnet:, playlist, cloud share, FTP, or [01-10] pattern (or drop .torrent)…"
               spellcheck="false"
             ></textarea>
+            <span class="analyzing-pill compact hidden" id="omnibar-analyzing-pill" title="Probing links in background">
+              <span class="spinner-dot"></span>
+              <span id="omnibar-analyzing-text">Probing…</span>
+            </span>
             <span class="omnibar-count-badge hidden" id="omnibar-line-count"></span>
             <button class="icon-btn omnibar-clear-btn hidden" id="btn-omnibar-clear" title="Clear input" type="button">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke-linecap="round"/></svg>
             </button>
+            <div class="omnibar-utils">
+              <button class="icon-btn omnibar-util-btn" id="btn-omnibar-import" title="Import .txt link list or .torrent (Ctrl+I)" type="button" aria-label="Import Links or Torrent">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M12 18v-6m-3 3 3-3 3 3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <button class="icon-btn omnibar-util-btn" id="btn-omnibar-batch" title="Batch Link Pattern Generator (Ctrl+B)" type="button" aria-label="Batch Link Pattern Generator">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 17.5h7M17.5 14v7" stroke-linecap="round"/></svg>
+              </button>
+            </div>
             <div class="omnibar-actions">
               <button class="glass-btn subtle" id="btn-paste-grab" title="Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)">
                 Paste &amp; Grab
@@ -469,9 +484,10 @@
                 <button class="glass-btn subtle hidden" id="btn-grabber-sort-fastest" title="Move Debrid &amp; fast uncapped mirrors to the top">Fastest First</button>
                 <button class="glass-btn subtle hidden" id="btn-grabber-batch-dir" title="Set destination folder for all staged items">Folder for All…</button>
                 <button class="glass-btn subtle hidden" id="btn-grabber-toggle-sel">Select All</button>
+                <button class="glass-btn subtle hidden" id="btn-grabber-retry-failed" title="Re-analyze all failed extraction cards" type="button">Retry Failed</button>
                 <button class="glass-btn subtle btn-danger-outline hidden" id="btn-grabber-clear-errors" title="Remove all failed extraction cards" type="button">Clear Errors</button>
                 <button class="glass-btn subtle hidden" id="btn-grabber-clear">Clear</button>
-                <button class="glass-btn primary glow-cta" id="btn-grabber-start" disabled>
+                <button class="glass-btn primary glow-cta hidden" id="btn-grabber-start" disabled>
                   <span>Start Selected (<span id="grabber-selected-count">0</span><span id="grabber-selected-size"></span>)</span>
                 </button>
               </div>
@@ -505,8 +521,8 @@
             <div class="view-toolbar">
               <div class="filter-pills glass-surface">
                 <button class="filter-pill quota-filter-pill active" data-qfilter="all">All Hosts</button>
-                <button class="filter-pill quota-filter-pill" data-qfilter="cooldown">Cooling Down</button>
-                <button class="filter-pill quota-filter-pill" data-qfilter="used">With Usage</button>
+                <button class="filter-pill quota-filter-pill" data-qfilter="cooldown">Cooling Down<span class="pill-count hidden" id="quota-count-cooldown"></span></button>
+                <button class="filter-pill quota-filter-pill" data-qfilter="used">With Usage<span class="pill-count hidden" id="quota-count-used"></span></button>
               </div>
               <div class="toolbar-right">
                 <input type="search" id="search-quotas" class="glass-input compact" placeholder="Filter filehosts…" />
@@ -564,6 +580,7 @@
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
                     <span>Archive Passwords</span>
+                    <button class="glass-btn subtle compact-btn pw-mask-toggle hidden" id="btn-toggle-archive-pw-mask" type="button" title="Reveal or mask saved passwords">Show</button>
                     <span class="pw-count-badge" id="archive-pw-count">0 saved</span>
                   </h3>
                   <div class="setting-row column">
@@ -586,7 +603,7 @@
                   <div class="setting-row">
                     <div>
                       <div class="switch-title">Max Concurrent Downloads</div>
-                      <div class="switch-sub">Active queue slots (<span id="val-max-concurrent">3</span>)</div>
+                      <div class="switch-sub">Active queue slots running in parallel</div>
                     </div>
                     <div class="range-control">
                       <input type="range" id="set-max-concurrent" min="1" max="10" step="1" class="glass-range" />
@@ -596,7 +613,7 @@
                   <div class="setting-row">
                     <div>
                       <div class="switch-title">Parallel Chunks per File</div>
-                      <div class="switch-sub">Segmented HTTP connections (<span id="val-chunks">3</span> — auto-probes each host mid-stream and scales smoothly)</div>
+                      <div class="switch-sub">Segmented HTTP connections — auto-probes each host mid-stream and scales smoothly</div>
                     </div>
                     <div class="range-control">
                       <input type="range" id="set-chunks" min="1" max="16" step="1" class="glass-range" />
@@ -868,9 +885,9 @@
                   <div class="setting-row">
                     <div>
                       <div class="switch-title">Max Peers per Torrent</div>
-                      <div class="switch-sub">Active swarm connections (10–200)</div>
+                      <div class="switch-sub">Active swarm connections (10–500)</div>
                     </div>
-                    <input type="number" id="set-torrent-max-peers" min="10" max="200" step="5" class="glass-input narrow" />
+                    <input type="number" id="set-torrent-max-peers" min="10" max="500" step="5" class="glass-input narrow" />
                   </div>
                   <div class="setting-row">
                     <div>
@@ -933,12 +950,12 @@
             </div>
             <div class="telemetry-right">
               <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
-              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.4.1</span>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.5.0</span>
             </div>
           </footer>
         </main>
 
-        <!-- Responsive Inspector Backdrop (visible only when floating below 1180px) -->
+        <!-- Responsive Inspector Backdrop (visible only when floating below 1260px) -->
         <div class="inspector-backdrop hidden" id="inspector-backdrop"></div>
 
         <!-- Docked Right-Side Liquid Glass Inspector Pane -->
@@ -953,9 +970,13 @@
             </button>
           </div>
           <div class="inspector-body" id="inspector-body"></div>
+          <div class="inspector-footer hidden" id="inspector-footer"></div>
         </aside>
       </div>
     </div>
+
+    <!-- Telemetry Quick Control Popover -->
+    <div id="telemetry-popover" class="telemetry-popover glass-surface hidden" role="dialog" aria-label="Quick transfer controls"></div>
 
     <!-- Custom Liquid Glass Select Popover Portal -->
     <div id="glass-select-portal" class="glass-select-portal glass-surface hidden"></div>

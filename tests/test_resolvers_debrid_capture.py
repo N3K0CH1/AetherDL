@@ -362,6 +362,543 @@ class ResolversDebridCaptureTests(unittest.TestCase):
             with bridge._grab_lock:
                 self.assertEqual(bridge._grabbed, [])
 
+    def test_v150_preintercept_bypass_and_tightened_url_classifier(self) -> None:
+        """Pre-intercept circuit breaker suppresses repeat pre-intercepts for 300s; root/API info paths are excluded."""
+        from aether_dl import web_capture as wc
+
+        test_url = "https://cdn-test.example.org/file/abc123/pack.zip"
+        self.assertFalse(wc.is_preintercept_bypassed(test_url))
+        wc.mark_preintercept_bypass(test_url)
+        self.assertTrue(wc.is_preintercept_bypassed(test_url))
+        # Tightened URL matcher rejects bare root & /info /thumbnail /preview endpoints
+        orig = "https://cdn.example.org/file/123"
+        self.assertFalse(wc.is_preintercept_download_url("https://cdn.example.org/", orig))
+        self.assertFalse(wc.is_preintercept_download_url("https://cdn.example.org/api/info?dl=1", orig))
+        self.assertFalse(wc.is_preintercept_download_url("https://cdn.example.org/files/123/thumbnail", orig))
+        self.assertTrue(wc.is_preintercept_download_url("https://cdn.example.org/dl/archive_part01.rar", orig))
+
+    def test_v150_bridge_clipboard_guard_retry_actions_and_scoped_package_ops(self) -> None:
+        """Clipboard auto_open_capture is suppressed, grabber_retry_item/failed re-analyze, sort_fastest penalizes failed debrid, and package ops honor ids."""
+        with managed_download_manager() as (_tmp, db, cfg, mgr):
+            cfg.auto_open_capture = True
+            win = MagicMock()
+            bridge = Bridge(win, db, mgr, cfg)
+            try:
+                # 1. Clipboard source must NOT auto-open capture window even when auto_open_capture=True
+                err_item = GrabbedItem(
+                    url="https://gated.example/file/1",
+                    filename="file.bin",
+                    status="error",
+                    error="Cloudflare check",
+                    can_open_browser=True,
+                )
+                with patch("aether_dl.bridge.analyze_url", return_value=[err_item]):
+                    bridge.grab_links_from_text("https://gated.example/file/1", source="clipboard")
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and bridge._analyzing_count > 0:
+                        time.sleep(0.02)
+                win.open_capture_window.assert_not_called()
+
+                # 2. grabber_sort_fastest does NOT rank failed Debrid items ahead of fast/ready mirrors
+                g_err_deb = GrabbedItem(id="e1", url="https://a/1", filename="bad.zip", status="error", speed_tier="debrid")
+                g_fast = GrabbedItem(id="f1", url="https://b/2", filename="good.zip", status="ready", speed_tier="fast")
+                with bridge._grab_lock:
+                    bridge._grabbed = [g_err_deb, g_fast]
+                bridge._execute_action("grabber_sort_fastest", {})
+                with bridge._grab_lock:
+                    self.assertEqual(bridge._grabbed[0].id, "f1")
+
+                # 3. grabber_retry_item removes error card and re-analyzes
+                ok_retry = GrabbedItem(url="https://a/1", filename="recovered.zip", status="ready")
+                with patch("aether_dl.bridge.analyze_url", return_value=[ok_retry]):
+                    res = bridge._execute_action("grabber_retry_item", {"id": "e1"})
+                    self.assertTrue(res["ok"])
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and bridge._analyzing_count > 0:
+                        time.sleep(0.02)
+                with bridge._grab_lock:
+                    names = [g.filename for g in bridge._grabbed]
+                self.assertIn("recovered.zip", names)
+
+                # 4. grabber_set_package_dir & grabber_remove_package respect explicit ids (filtered search)
+                p1 = GrabbedItem(id="p1", url="https://p/1", filename="one.zip", package_name="PkgA", save_dir="/old")
+                p2 = GrabbedItem(id="p2", url="https://p/2", filename="two.zip", package_name="PkgA", save_dir="/old")
+                with bridge._grab_lock:
+                    bridge._grabbed = [p1, p2]
+                bridge._execute_action("grabber_set_package_dir", {"package_name": "PkgA", "save_dir": "/new", "ids": ["p1"]})
+                self.assertEqual(p1.save_dir, "/new")
+                self.assertEqual(p2.save_dir, "/old")
+                bridge._execute_action("grabber_remove_package", {"package_name": "PkgA", "ids": ["p1"]})
+                with bridge._grab_lock:
+                    self.assertEqual([g.id for g in bridge._grabbed], ["p2"])
+            finally:
+                bridge.shutdown()
+
+    def test_v150_resolvers_patterns_b64_dedup_debrid_and_cookie_clone(self) -> None:
+        """Multi-range patterns, Base64 URL-span skip, Bunkr/Buzzheavier detection, Debrid safe ints, and cookie jar isolation."""
+        from aether_dl import debrid, host_resolvers as hr
+
+        # 1. Multi-range expand_url_pattern
+        expanded = la_mod.expand_url_pattern("https://ex.com/s[01-02]e[1-2].mkv")
+        self.assertEqual(
+            expanded,
+            [
+                "https://ex.com/s01e1.mkv",
+                "https://ex.com/s01e2.mkv",
+                "https://ex.com/s02e1.mkv",
+                "https://ex.com/s02e2.mkv",
+            ],
+        )
+
+        # 2. Base64 inside existing URL query param is NOT extracted as a bogus duplicate URL
+        import base64
+        inner_b64 = base64.b64encode(b"https://inner.example/hidden.zip").decode()
+        urls = la_mod.extract_urls(f"https://outer.example/dl?token={inner_b64}")
+        self.assertEqual(urls, [f"https://outer.example/dl?token={inner_b64}"])
+        # Standalone Base64 string IS decoded (including magnet: and ftps://)
+        mag_b64 = base64.b64encode(b"magnet:?xt=urn:btih:" + b"a" * 40).decode()
+        self.assertEqual(la_mod.extract_urls(mag_b64), ["magnet:?xt=urn:btih:" + "a" * 40])
+
+        # 3. Bunkr/CyberDrop recognized as file hosts; generic non-Nextcloud /s/ paths excluded
+        self.assertTrue(hr.is_file_host("https://bunkr.cr/a/TestAlbum123"))
+        self.assertTrue(hr.is_file_host("https://cyberdrop.me/a/Demo123"))
+        self.assertFalse(hr.is_file_host("https://news.example.org/s/breaking-story"))
+
+        # 4. Debrid safe int/float helpers never crash on null/non-numeric strings
+        self.assertEqual(debrid._safe_int("bad", 7), 7)
+        self.assertEqual(debrid._safe_int(None, 0), 0)
+        self.assertEqual(debrid._safe_float("nan_str", 1.5), 1.5)
+
+        # 5. load_cookie_jar clones cached jar so caller mutations never corrupt cache
+        with tempfile.TemporaryDirectory() as ctmp:
+            with patch("aether_dl.cookies._cache_dir", return_value=Path(ctmp)):
+                ck_file = Path(ctmp) / "cookies.txt"
+                ck_file.write_text("# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tFALSE\t2147483647\tsid\tabc123\n", encoding="utf-8")
+                jar1 = ck_mod.load_cookie_jar("file", str(ck_file))
+                assert jar1 is not None
+                jar1.clear()
+                jar2 = ck_mod.load_cookie_jar("file", str(ck_file))
+                assert jar2 is not None
+                self.assertEqual(len(list(jar2)), 1)
+
+    def test_v150_adversarial_b64_ftps_fb_unwrap_gdrive_confirm_gofile_sub_debrid_cache(self) -> None:
+        """Base64 ftps:// decoding, l.facebook.com unwrap before media fast-path, GDrive confirm form with 'Sign in' navbar, GoFile subfolder fragment, Debrid cache isolation, and Nextcloud guard."""
+        import base64
+        from aether_dl import debrid, host_resolvers as hr
+
+        # 1. Base64 ftps:// standalone decoding
+        ftps_url = "ftps://files.example.com/archive.zip"
+        ftps_b64 = base64.b64encode(ftps_url.encode()).decode()
+        self.assertEqual(la_mod.extract_urls(f"mirror: {ftps_b64}"), [ftps_url])
+
+        # 2. l.facebook.com query redirector unwraps before media-host fast-path
+        fb_redir = "https://l.facebook.com/l.php?u=https%3A%2F%2Fcdn.example.com%2Frelease.zip"
+        with (
+            patch.object(la_mod, "_analyze_with_ytdlp") as ytdlp_mock,
+            patch.object(la_mod, "resolve_file_host", return_value=None),
+            patch.object(
+                la_mod,
+                "probe_http",
+                return_value={
+                    "resolved_url": "https://cdn.example.com/release.zip",
+                    "filename": "release.zip",
+                    "content_length": 4096,
+                    "supports_range": True,
+                    "is_html": False,
+                    "is_attachment": True,
+                    "content_type": "application/zip",
+                    "status_code": 200,
+                    "has_content_disposition": True,
+                },
+            ),
+        ):
+            items = la_mod.analyze_url(fb_redir)
+            ytdlp_mock.assert_not_called()
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].resolved_url, "https://cdn.example.com/release.zip")
+
+        # 3. Google Drive confirm form succeeds even if page navbar says "Sign in"
+        confirm_html = (
+            '<html><body><a href="https://accounts.google.com">Sign in</a>'
+            '<form id="download-form" action="https://drive.usercontent.google.com/download">'
+            '<input name="id" value="abc123"/><input name="confirm" value="t"/><input name="uuid" value="u1"/>'
+            "</form></body></html>"
+        )
+        stream_calls = [0]
+
+        class _FakeStreamResp:
+            def __init__(self, idx: int) -> None:
+                self.status_code = 200
+                if idx == 0:
+                    self.url = "https://drive.usercontent.google.com/download?id=abc123&export=download&confirm=t"
+                    self.headers = {"content-type": "text/html; charset=utf-8"}
+                    self._chunks = [confirm_html.encode()]
+                else:
+                    self.url = "https://drive.usercontent.google.com/download?id=abc123&confirm=t&uuid=u1"
+                    self.headers = {
+                        "content-type": "application/octet-stream",
+                        "content-disposition": 'attachment; filename="big.iso"',
+                        "content-length": "999999",
+                        "accept-ranges": "bytes",
+                    }
+                    self._chunks = []
+                self.encoding = "utf-8"
+
+            def __enter__(self) -> "_FakeStreamResp":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+            def iter_bytes(self, chunk_size: int = 65536):
+                yield from self._chunks
+
+        class _FakeClient:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                self.cookies = MagicMock(jar=[])
+
+            def __enter__(self) -> "_FakeClient":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+            def stream(self, method: str, url: str, **kwargs: object) -> _FakeStreamResp:
+                idx = stream_calls[0]
+                stream_calls[0] += 1
+                return _FakeStreamResp(idx)
+
+        with patch.object(hr.httpx, "Client", _FakeClient):
+            gd_items = hr._resolve_gdrive("https://drive.google.com/file/d/abc123/view")
+        self.assertEqual(len(gd_items), 1)
+        self.assertEqual(gd_items[0].status, "ready")
+        self.assertEqual(gd_items[0].filename, "big.iso")
+
+        # 4. GoFile subfolder single-file entry preserves #child_id fragment when force_fragment=True
+        sub_items = hr.parse_gofile_response(
+            {
+                "status": "ok",
+                "data": {
+                    "name": "Sub",
+                    "children": {
+                        "only1": {"id": "only1", "type": "file", "name": "inner.bin", "link": "https://cdn.gofile.io/inner.bin", "size": 50},
+                    },
+                },
+            },
+            "tok123",
+            "https://gofile.io/d/root1",
+            force_fragment=True,
+        )
+        self.assertEqual(len(sub_items), 1)
+        self.assertEqual(sub_items[0].url, "https://gofile.io/d/root1#only1")
+
+        # 5. Debrid empty-key torbox/premiumize never poisons domain cache
+        debrid.invalidate_domain_cache()
+        self.assertEqual(debrid.get_provider_domains("torbox", ""), frozenset())
+        self.assertEqual(len(debrid._DOMAINS_CACHE), 0)
+
+        # 6. resolve_file_host ignores generic non-Nextcloud /s/ paths
+        self.assertIsNone(hr.resolve_file_host("https://news.example.org/s/breaking-story"))
+
+    def test_v150_pass2_cookie_clone_multiseg_samesite_deepscan_mega_and_bridge_init(self) -> None:
+        """Pass-2 regressions: _clone_cookies really isolates CookieJar/httpx.Cookies, _same_site_for_cookies
+        handles multi-label TLDs, Deep Scan preserves /api/file/ & 1fichier/? & stages MEGA cleanly."""
+        import http.cookiejar
+        import http.server
+        import httpx
+        from tests.helpers import local_http_server
+        from aether_dl import host_resolvers as hr, link_analyzer as la
+        from aether_dl.bridge import Bridge
+        from aether_dl.models import GrabbedItem
+
+        # 1. _clone_cookies isolates http.cookiejar.CookieJar & httpx.Cookies without RLock TypeError
+        cj = http.cookiejar.CookieJar()
+        ck_hc = httpx.Cookies()
+        ck_hc.set("sid", "orig", domain="example.com", path="/")
+        for c in ck_hc.jar:
+            cj.set_cookie(c)
+        cj_clone = hr._clone_cookies(cj)
+        self.assertIsNot(cj_clone, cj)
+        self.assertEqual(len(list(cj_clone)), 1)
+        cj_clone.clear()
+        self.assertEqual(len(list(cj)), 1)
+
+        hc_clone = hr._clone_cookies(ck_hc)
+        self.assertIsNot(hc_clone, ck_hc)
+        self.assertEqual(hc_clone.get("sid", domain="example.com"), "orig")
+        hc_clone.set("sid", "mutated", domain="example.com", path="/")
+        self.assertEqual(ck_hc.get("sid", domain="example.com"), "orig")
+
+        # 2. _same_site_for_cookies respects multi-label TLDs (.co.uk)
+        self.assertFalse(hr._same_site_for_cookies("https://evil.co.uk/a", "https://company.co.uk/b"))
+        self.assertTrue(hr._same_site_for_cookies("https://cdn.company.co.uk/a", "https://company.co.uk/b"))
+
+        # 3. Deep Scan preserves Pixeldrain /api/file/, 1Fichier root query, and stages MEGA with resolved_url='' & host_key='mega'
+        html = (
+            "<html><head><title>Mirrors</title></head><body>"
+            '<a href="https://pixeldrain.com/api/file/AbCd1234">Pixeldrain Direct</a>'
+            '<a href="https://1fichier.com/?abcdef123456">1Fichier</a>'
+            '<a href="https://mega.nz/file/AbCdEfGh#1234567890abcdef">MEGA</a>'
+            "</body></html>"
+        ).encode("utf-8")
+
+        class _HtmlHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+
+        with local_http_server(_HtmlHandler) as (_srv, _port, base_url):
+            items = la._scrape_download_links(f"{base_url}/page")
+        by_url = {it.url: it for it in items}
+        self.assertIn("https://pixeldrain.com/api/file/AbCd1234", by_url)
+        self.assertIn("https://1fichier.com/?abcdef123456", by_url)
+        mega_it = by_url.get("https://mega.nz/file/AbCdEfGh#1234567890abcdef")
+        self.assertIsNotNone(mega_it)
+        assert mega_it is not None
+        self.assertEqual(mega_it.engine, "mega")
+        self.assertEqual(mega_it.resolved_url, "")
+        self.assertEqual(mega_it.host_key, "mega")
+
+        # 4. Bridge._grabbed_to_download_item preserves empty resolved_url for MEGA so _download_mega resolves AES-CTR URL
+        fake_bridge = Bridge.__new__(Bridge)
+        fake_bridge.settings = MagicMock(download_dir="/tmp", auto_extract=False)
+        dl_mega = fake_bridge._grabbed_to_download_item(
+            GrabbedItem(url=mega_it.url, resolved_url="", filename="MEGA File", engine="mega", host_key="mega")
+        )
+        self.assertEqual(dl_mega.resolved_url, "")
+
+    def test_v150_pass3_ip_us_to_domain_scope_https_downgrade_cookie_scrub_and_legacy_mega(self) -> None:
+        """Pass-3 regressions: IPv4 literals are never conflated, us.to is treated as multi-label TLD,
+        HTTPS->HTTP downgrades scrub Secure cookies, and legacy mega.nz/#! stages as 'MEGA File'."""
+        import http.server
+        import httpx
+        from tests.helpers import local_http_server
+        from aether_dl import host_resolvers as hr, link_analyzer as la, web_capture as wc
+
+        # 1. IPv4 literals must NOT share a registrable domain
+        self.assertEqual(wc._registrable_domain("198.51.100.1"), "198.51.100.1")
+        self.assertNotEqual(wc._registrable_domain("198.51.100.1"), wc._registrable_domain("203.0.100.1"))
+        self.assertEqual(wc._registrable_domain("a.com.sg"), "a.com.sg")
+        self.assertNotEqual(wc._registrable_domain("a.com.sg"), wc._registrable_domain("b.com.sg"))
+
+        # 2. us.to multi-label TLD prevents evil.us.to leak AND enables vikingf1le.us.to <-> vikingfile.com alias
+        self.assertFalse(hr._same_site_for_cookies("https://vikingf1le.us.to/f/1", "https://evil.us.to/dl"))
+        self.assertTrue(hr._same_site_for_cookies("https://vikingf1le.us.to/f/1", "https://vikingfile.com/dl"))
+        self.assertTrue(wc._same_host_family(wc._registrable_domain("vikingf1le.us.to"), wc._registrable_domain("vikingfile.com")))
+
+        # 3. _finalize_probed_headers strips Secure cookies on same-site HTTPS -> HTTP downgrade
+        client = httpx.Client()
+        try:
+            import http.cookiejar
+
+            sec_ck = http.cookiejar.Cookie(
+                version=0, name="SID", value="topsecret", port=None, port_specified=False,
+                domain=".1fichier.com", domain_specified=True, domain_initial_dot=True,
+                path="/", path_specified=True, secure=True, expires=None, discard=True,
+                comment=None, comment_url=None, rest={}, rfc2109=False,
+            )
+            client.cookies.jar.set_cookie(sec_ck)
+            res_hdrs = hr._finalize_probed_headers(
+                client,
+                {"Referer": "https://1fichier.com/", "Cookie": "SID=topsecret"},
+                "https://dl.1fichier.com/c1",
+                "http://a-12.1fichier.com/c1",
+            )
+            self.assertNotIn("Cookie", res_hdrs or {})
+        finally:
+            client.close()
+
+        # 4. Deep Scan on legacy mega.nz/#! link stages 'MEGA File' (not 'mega.nz')
+        html = b'<html><body><a href="https://mega.nz/#!AbCdEfGh!1234567890abcdef">Legacy MEGA</a></body></html>'
+
+        class _MegaHtmlHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+
+        with local_http_server(_MegaHtmlHandler) as (_srv, _port, base_url):
+            items = la._scrape_download_links(f"{base_url}/page")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].filename, "MEGA File")
+        self.assertEqual(items[0].resolved_url, "")
+        self.assertEqual(items[0].host_key, "mega")
+
+    def test_v150_pass4_wire_secure_cookie_downgrade_deepscan_placeholder_and_preintercept_snapshot(self) -> None:
+        """Pass-4 regressions: merge_cookie_header_into_jar marks HTTPS cookies secure=True so HTTP redirects
+        never leak them on the wire; Deep Scan creates dotless file-host placeholders; Chromium pre-intercept
+        uses its event-time session_snapshot instead of racing with a newer capture session."""
+        import http.server
+        from tests.helpers import local_http_server
+        from aether_dl import link_analyzer as la, net_utils as nu, web_capture as wc
+
+        # 1. merge_cookie_header_into_jar sets secure=True for https:// URLs
+        hdrs_out, merged = nu.merge_cookie_header_into_jar(
+            {"Cookie": "SID=topsecret"},
+            None,
+            "https://dl.1fichier.com/c1",
+        )
+        self.assertNotIn("Cookie", hdrs_out)
+        assert merged is not None
+        ck_list = list(merged.jar)
+        self.assertEqual(len(ck_list), 1)
+        self.assertTrue(ck_list[0].secure)
+
+        # 2. Deep Scan creates dotless placeholder for query-only 1fichier.com/?... links
+        html = (
+            b'<html><body>'
+            b'<a href="https://1fichier.com/?tok1">Part 1</a>'
+            b'<a href="https://1fichier.com/?tok2">Part 2</a>'
+            b'</body></html>'
+        )
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+
+        with local_http_server(_H) as (_srv, _port, base_url):
+            items = la._scrape_download_links(f"{base_url}/page")
+        self.assertEqual(len(items), 2)
+        for it in items:
+            self.assertNotIn(".", it.filename)
+
+        # 3. ChromiumCaptureManager._handle_preintercept_download uses event-time session_snapshot
+        bridge = MagicMock()
+        bridge.settings.download_dir = "/tmp/default"
+        bridge.settings.auto_extract = False
+        cap = wc.ChromiumCaptureManager(bridge)
+        snap1 = ({"orig_url": "https://host1.example/f1", "save_dir": "/tmp/dir1", "grabbed_id": "G1", "replace_download_id": ""}, "https://host1.example/f1", "UA1", 1)
+        # Simulate Session 2 opening while _export_cookies() is in flight
+        def _advancing_export() -> list[dict[str, object]]:
+            cap._context = {"orig_url": "https://host2.example/f2", "save_dir": "/tmp/dir2", "grabbed_id": "G2", "replace_download_id": ""}
+            cap._session_seq = 2
+            return []
+
+        close_seqs: list[int | None] = []
+        with (
+            patch.object(cap, "_export_cookies", side_effect=_advancing_export),
+            patch.object(cap, "close_window", side_effect=lambda **_kw: close_seqs.append(_kw.get("expected_session_seq"))),
+        ):
+            cap._handle_preintercept_download("https://cdn1.example/file.zip", {}, session_snapshot=snap1)
+            time.sleep(0.1)
+        bridge.on_capture_completed.assert_called_once_with("G1", "")
+        enq_item = bridge.downloader.enqueue_items.call_args[0][0][0]
+        self.assertEqual(enq_item.save_dir, "/tmp/dir1")
+        self.assertEqual(close_seqs, [1])
+
+    def test_v150_pass5_mega_folder_redownload_bridge_emit_fresh_snap_and_chromium_unwrap_isolation(self) -> None:
+        """Pass-5 regressions: MEGA folder redownload preserves mega-node://, _emit_downloads_update takes
+        fresh snapshot under _dl_emit_lock, and CaptureSessionManager Chromium unwrap does not clobber Session 2."""
+        from aether_dl import web_capture as wc
+        from aether_dl.bridge import Bridge
+        from aether_dl.models import DownloadItem
+
+        # 1. Bridge.download_redownload preserves mega-node:// for MEGA folder files
+        with managed_download_manager() as (tmp, db, cfg, mgr):
+            win = MagicMock()
+            bridge = Bridge(win, db, mgr, cfg)
+            try:
+                it_folder = DownloadItem(
+                    url="https://mega.nz/file/CHILD123#KEY",
+                    resolved_url="mega-node://FOLDER999/CHILD123",
+                    filename="inside.zip",
+                    save_dir=str(tmp),
+                    engine="mega",
+                    status="completed",
+                )
+                with mgr._lock:
+                    mgr._items[it_folder.id] = it_folder
+                    db.upsert_download(it_folder)
+                with patch.object(mgr, "enqueue_items") as enq_mock:
+                    bridge._execute_action("download_redownload", {"id": it_folder.id})
+                new_dl = enq_mock.call_args[0][0][0]
+                self.assertEqual(new_dl.resolved_url, "mega-node://FOLDER999/CHILD123")
+
+                # 2. _emit_downloads_update ignores stale pre-lock snap and emits live snapshot
+                emitted: list[dict[str, object]] = []
+                with patch.object(bridge, "emit_event", side_effect=lambda _n, p: emitted.append(p)):
+                    bridge._emit_downloads_update({"downloads": []})
+                self.assertEqual(len(emitted), 1)
+                self.assertEqual(len(emitted[0]["downloads"]), 1)  # type: ignore[arg-type]
+            finally:
+                bridge.shutdown()
+
+        # 3. CaptureSessionManager Chromium unwrap uses event-time grabbed_id & session_seq (never clobbers Session 2)
+        mock_bridge = MagicMock()
+        csm = wc.CaptureSessionManager(None, mock_bridge)
+        csm._context = {"grabbed_id": "CARD_B", "save_dir": "/tmp/b"}
+        csm._chromium._context = {"grabbed_id": "CARD_B", "save_dir": "/tmp/b"}
+        csm._chromium._session_seq = 2
+        close_seqs: list[int | None] = []
+        with (
+            patch.object(csm._chromium, "_export_cookies", return_value=[]),
+            patch.object(csm._chromium, "close_window", side_effect=lambda **_kw: close_seqs.append(_kw.get("expected_session_seq"))),
+        ):
+            csm._chromium._handle_unwrap("CARD_A", "https://final-a.example/file.zip", expected_session_seq=1)
+        self.assertEqual(close_seqs, [1])
+        mock_bridge.on_capture_unwrapped.assert_called_once_with("CARD_A", "https://final-a.example/file.zip")
+
+    def test_v150_pass6_capture_minimize_promoted_disconnect_and_webkit_close_isolation(self) -> None:
+        """Pass-6 regressions: _minimize_window respects expected_session_seq, _on_ws_disconnect skips promoted
+        streams, _promote_completed_stream passes session_seq, and WebKit _close_webkit_window never kills Chromium."""
+        from aether_dl import web_capture as wc
+
+        mock_bridge = MagicMock()
+        csm = wc.CaptureSessionManager(None, mock_bridge)
+        cap = csm._chromium
+
+        # 1. _minimize_window ignores stale expected_session_seq
+        cap._ws = MagicMock(_closed=False)
+        cap._primary_target_id = "tid2"
+        cap._session_seq = 2
+        cap._minimize_window(expected_session_seq=1)
+        cap._ws.call.assert_not_called()
+
+        # 2. _on_ws_disconnect does not fail already-promoted downloads
+        fake_item = MagicMock(id="dl_prom")
+        cap._live_downloads["g_prom"] = {
+            "handoff_mode": "browser",
+            "promoted": True,
+            "cancelled": False,
+            "dl_item": fake_item,
+            "session_seq": 1,
+        }
+        with patch.object(cap, "_terminate_proc"):
+            cap._on_ws_disconnect(disconnected_ws=cap._ws)
+        mock_bridge.downloader.fail_webkit_download.assert_not_called()
+
+        # 3. _promote_completed_stream with session_seq=1 passes expected_session_seq=1 even if _live_downloads was cleared
+        close_seqs: list[int | None] = []
+        with patch.object(cap, "close_window", side_effect=lambda **_kw: close_seqs.append(_kw.get("expected_session_seq"))):
+            cap._promote_completed_stream("g_prom", "dl_prom", Path("/tmp/p"), Path("/tmp/t"), session_seq=1)
+        self.assertEqual(close_seqs, [1])
+
+        # 4. _close_webkit_window never touches self._chromium
+        with (
+            patch.object(csm._chromium, "is_running", return_value=True),
+            patch.object(csm._chromium, "close_window") as chr_close,
+        ):
+            csm._close_webkit_window()
+        chr_close.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

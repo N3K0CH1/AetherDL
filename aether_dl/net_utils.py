@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import http.cookiejar
+import ipaddress
 import mimetypes
 import re
 from pathlib import Path
@@ -97,9 +99,10 @@ def parse_content_disposition(header_val: str | None) -> str | None:
         cleaned = sanitize_filename(decoded, "", unquote_name=False)
         if cleaned:
             return cleaned
-    quoted = re.search(r'(?:^|[;\s])filename\s*=\s*"([^"]*)"', header_val, re.IGNORECASE)
+    quoted = re.search(r'(?:^|[;\s])filename\s*=\s*"((?:\\.|[^"\\])*)"', header_val, re.IGNORECASE)
     if quoted:
-        cleaned = sanitize_filename(quoted.group(1), "", unquote_name=False)
+        unescaped = re.sub(r"\\(.)", r"\1", quoted.group(1))
+        cleaned = sanitize_filename(unescaped, "", unquote_name=False)
         return cleaned or None
     unquoted = re.search(r"(?:^|[;\s])filename\s*=\s*([^;]+)", header_val, re.IGNORECASE)
     if unquoted:
@@ -209,11 +212,113 @@ def extract_probe_info(resp: httpx.Response) -> dict[str, Any]:
     }
 
 
+_MULTI_LABEL_TLDS = frozenset({
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.au", "net.au", "org.au",
+    "co.jp", "ne.jp", "or.jp",
+    "com.br", "net.br", "org.br",
+    "co.nz", "co.za", "co.in", "com.cn", "com.tw", "com.hk", "com.sg",
+    "com.mx", "com.ar", "com.tr", "com.ua", "com.pl",
+    "us.to",
+})
+
+
+def _cookie_scope_domain(hostname: str) -> str:
+    """Derive a safe cookie domain so host-minted cookies survive same-site subdomain 302 redirects."""
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return ""
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+        if isinstance(ip, ipaddress.IPv6Address):
+            raw_v6 = host.strip("[]")
+            return f"[{raw_v6}].local" if "." not in raw_v6 else f"[{raw_v6}]"
+        return host
+    except ValueError:
+        pass
+    if "." not in host:
+        return f"{host}.local"
+    parts = host.split(".")
+    if len(parts) <= 2:
+        return f".{host}"
+    last2 = ".".join(parts[-2:])
+    if last2 in _MULTI_LABEL_TLDS:
+        return f".{'.'.join(parts[-3:])}" if len(parts) >= 3 else host
+    return f".{last2}"
+
+
+def merge_cookie_header_into_jar(
+    headers: dict[str, str] | None,
+    cookies: Any,
+    url: str,
+) -> tuple[dict[str, str], httpx.Cookies | None]:
+    """Move any explicit `Cookie` header into an `httpx.Cookies` jar so httpx preserves it on 302 redirects.
+
+    httpx drops raw `Cookie` headers during redirect handling (`Client._redirect_headers`) and only
+    forwards cookies stored in `client.cookies`. Scoping parsed cookies to the URL's registrable
+    site domain lets session tokens follow CDN subdomain redirects without leaking cross-origin.
+    """
+    hdrs = dict(headers or {})
+    cookie_key = next((k for k in hdrs if k.lower() == "cookie"), None)
+    raw_cookie = (hdrs.get(cookie_key) or "").strip() if cookie_key else ""
+    if not raw_cookie:
+        return hdrs, cookies
+
+    hdrs.pop(cookie_key, None)  # type: ignore[arg-type]
+    merged = httpx.Cookies()
+    if cookies is not None:
+        try:
+            merged.update(cookies)
+        except Exception:
+            jar = getattr(cookies, "jar", cookies)
+            try:
+                for ck in jar:
+                    merged.jar.set_cookie(ck)
+            except Exception:
+                pass
+
+    parsed_url = urlparse(url)
+    host = (parsed_url.hostname or "").lower()
+    is_https = parsed_url.scheme.lower() == "https"
+    dom = _cookie_scope_domain(host)
+    for part in raw_cookie.split(";"):
+        piece = part.strip()
+        if not piece or "=" not in piece:
+            continue
+        k, v = piece.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k:
+            merged.jar.set_cookie(
+                http.cookiejar.Cookie(
+                    version=0,
+                    name=k,
+                    value=v,
+                    port=None,
+                    port_specified=False,
+                    domain=dom,
+                    domain_specified=bool(dom),
+                    domain_initial_dot=dom.startswith("."),
+                    path="/",
+                    path_specified=True,
+                    secure=is_https,
+                    expires=None,
+                    discard=True,
+                    comment=None,
+                    comment_url=None,
+                    rest={"HttpOnly": None},
+                    rfc2109=False,
+                )
+            )
+    return hdrs, merged
+
+
 def probe_http(
     url: str,
     extra_headers: dict[str, str] | None = None,
     user_agent: str | None = None,
     cookies: Any = None,
+    client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Perform fast HEAD (with Range GET & Referer fallback) probe to inspect headers."""
     base_headers: dict[str, str] = {
@@ -229,34 +334,43 @@ def probe_http(
             base_headers[k] = v
             lower_existing[k.lower()] = k
     has_referer = any(k.lower() == "referer" for k in base_headers)
+    req_base_headers, merged_cookies = merge_cookie_header_into_jar(base_headers, cookies, url)
 
-    with httpx.Client(
-        follow_redirects=True,
-        timeout=httpx.Timeout(12.0, connect=8.0),
-        headers=base_headers,
-        cookies=cookies,
-    ) as client:
+    def _run_probe(cli: httpx.Client, per_req_base: dict[str, str]) -> dict[str, Any]:
         resp: httpx.Response | None = None
         try:
-            resp = client.head(url)
+            resp = cli.head(url, headers=per_req_base or None)
             if resp.status_code == 403 and not has_referer:
-                resp = client.head(url, headers={"Referer": origin_referer(url)})
+                ref_h = dict(per_req_base)
+                ref_h["Referer"] = origin_referer(url)
+                resp = cli.head(url, headers=ref_h)
             if resp.status_code in (400, 403, 404, 405, 500, 501, 502, 503):
                 resp = None
         except httpx.HTTPError:
             resp = None
 
         if resp is None:
-            req_hdrs = {"Range": "bytes=0-0"}
+            req_hdrs = dict(per_req_base)
+            req_hdrs["Range"] = "bytes=0-0"
             if not has_referer:
                 req_hdrs["Referer"] = origin_referer(url)
-            with client.stream("GET", url, headers=req_hdrs) as stream_resp:
-                if stream_resp.status_code not in (403, 416, 501):
-                    return extract_probe_info(stream_resp)
-            # Plain streaming GET fallback when server rejects both HEAD and Range (e.g. 0-byte file or strict non-Range)
-            plain_hdrs = {} if has_referer else {"Referer": origin_referer(url)}
-            with client.stream("GET", url, headers=plain_hdrs) as plain_resp:
-                return extract_probe_info(plain_resp)
+            with cli.stream("GET", url, headers=req_hdrs) as stream_resp:
+                if stream_resp.status_code not in (400, 403, 405, 416, 501):
+                    info = extract_probe_info(stream_resp)
+                    if stream_resp.status_code == 200:
+                        # Server ignored explicit Range: bytes=0-0 and returned full 200 OK
+                        info["supports_range"] = False
+                    return info
+            # Plain streaming GET fallback when server rejects both HEAD and Range
+            plain_hdrs = dict(per_req_base)
+            if not has_referer:
+                plain_hdrs["Referer"] = origin_referer(url)
+            with cli.stream("GET", url, headers=plain_hdrs) as plain_resp:
+                if plain_resp.status_code != 403 or has_referer:
+                    return extract_probe_info(plain_resp)
+            # Retry plain GET once without our synthetic origin Referer for strict anti-referer hosts
+            with cli.stream("GET", url, headers=per_req_base or None) as noref_resp:
+                return extract_probe_info(noref_resp)
 
         head_info = extract_probe_info(resp)
         head_ar = (resp.headers.get("accept-ranges") or "").lower()
@@ -267,24 +381,27 @@ def probe_http(
             and ("bytes" not in head_ar or head_info["content_length"] == 0)
         )
         if need_range_check:
-            req_hdrs = {"Range": "bytes=0-0"}
+            req_hdrs = dict(per_req_base)
+            req_hdrs["Range"] = "bytes=0-0"
             if not has_referer:
                 req_hdrs["Referer"] = origin_referer(url)
             try:
                 probe_url = str(resp.url) or url
-                with client.stream("GET", probe_url, headers=req_hdrs) as stream_resp:
+                with cli.stream("GET", probe_url, headers=req_hdrs) as stream_resp:
                     if 200 <= stream_resp.status_code < 300:
                         range_info = extract_probe_info(stream_resp)
                         if not range_info["is_html"]:
                             merged = dict(head_info)
-                            if range_info["supports_range"]:
+                            if range_info["status_code"] == 206:
                                 merged["supports_range"] = True
+                                merged["status_code"] = 206
+                            elif range_info["status_code"] == 200:
+                                # Server ignored Range: bytes=0-0 even if Accept-Ranges: bytes was sent
+                                merged["supports_range"] = False
                             if range_info["content_length"] > 0:
                                 merged["content_length"] = range_info["content_length"]
                             if range_info["resolved_url"]:
                                 merged["resolved_url"] = range_info["resolved_url"]
-                            if range_info["status_code"] == 206:
-                                merged["status_code"] = 206
                             if range_info["etag"] and not merged["etag"]:
                                 merged["etag"] = range_info["etag"]
                             if range_info["last_modified"] and not merged["last_modified"]:
@@ -301,6 +418,17 @@ def probe_http(
             except httpx.HTTPError:
                 pass
         return head_info
+
+    if client is not None and merged_cookies is cookies and (cookies is None or getattr(client, "cookies", None) is cookies or getattr(getattr(client, "cookies", None), "jar", None) is cookies):
+        return _run_probe(client, req_base_headers)
+
+    with httpx.Client(
+        follow_redirects=True,
+        timeout=httpx.Timeout(12.0, connect=8.0),
+        headers=req_base_headers,
+        cookies=merged_cookies,
+    ) as owned_client:
+        return _run_probe(owned_client, {})
 
 
 def detect_captcha_or_challenge(html_text: str, status_code: int = 200) -> str | None:

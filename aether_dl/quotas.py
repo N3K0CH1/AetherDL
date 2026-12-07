@@ -158,17 +158,21 @@ class QuotaTracker:
         self._cache_gen: int = 0
         self._cached_cooldowns: dict[str, dict[str, Any]] = {}
         self._cached_usage: dict[str, int] = {}
+        self._cached_snapshot_gen: int = -1
+        self._cached_snapshot_ts: float = 0.0
+        self._cached_snapshot: dict[str, Any] | None = None
 
     def _invalidate_cache(self) -> None:
         with self._cache_lock:
             self._cache_ts = 0.0
             self._cache_gen += 1
+            self._cached_snapshot = None
 
-    def _load_cached_state(self) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    def _load_cached_state(self) -> tuple[dict[str, dict[str, Any]], dict[str, int], int]:
         now_mono = time.monotonic()
         with self._cache_lock:
             if self._cache_ts > 0.0 and (now_mono - self._cache_ts) < 5.0:
-                return dict(self._cached_cooldowns), dict(self._cached_usage)
+                return dict(self._cached_cooldowns), dict(self._cached_usage), self._cache_gen
             read_gen = self._cache_gen
         cooldowns = self.db.get_all_host_cooldowns()
         all_keys: list[str] = list(QUOTA_HOSTS.keys())
@@ -185,13 +189,13 @@ class QuotaTracker:
                 self._cached_cooldowns = dict(cooldowns)
                 self._cached_usage = dict(usage)
                 self._cache_ts = time.monotonic()
-        return cooldowns, usage
+        return cooldowns, usage, read_gen
 
     def get_active_cooldown(self, host_key: str) -> float:
         """Return reset_at timestamp if host_key is currently in cooldown, else 0.0."""
         if not host_key:
             return 0.0
-        cooldowns, _ = self._load_cached_state()
+        cooldowns, _, _ = self._load_cached_state()
         cd = cooldowns.get(host_key)
         if not cd:
             return 0.0
@@ -200,10 +204,18 @@ class QuotaTracker:
 
     def record_transfer(self, host_key: str, byte_count: int) -> None:
         if host_key in QUOTA_HOSTS and byte_count > 0:
+            with self._cache_lock:
+                pre_ts = self._cache_ts
+                self._cache_gen += 1
+                self._cached_snapshot = None
             self.db.record_quota_bytes(host_key, byte_count)
             with self._cache_lock:
-                if self._cache_ts > 0.0:
+                self._cache_gen += 1
+                self._cached_snapshot = None
+                if pre_ts > 0.0 and self._cache_ts == pre_ts:
                     self._cached_usage[host_key] = int(self._cached_usage.get(host_key, 0)) + int(byte_count)
+                else:
+                    self._cache_ts = 0.0
 
     def set_cooldown(
         self,
@@ -212,7 +224,7 @@ class QuotaTracker:
         reason: str = "",
         exact: bool = True,
     ) -> float:
-        wait = max(60, int(wait_seconds))
+        wait = max(5, int(wait_seconds))
         reset_at = time.time() + wait
         if host_key:
             self.db.set_host_cooldown(host_key, reset_at, reason, exact=exact)
@@ -231,8 +243,22 @@ class QuotaTracker:
 
     def get_snapshot(self) -> dict[str, Any]:
         """Return transparent per-host quota usage (this device) and exact reset countdowns."""
+        now_mono = time.monotonic()
+        with self._cache_lock:
+            if (
+                self._cached_snapshot is not None
+                and self._cache_ts > 0.0
+                and (now_mono - self._cache_ts) < 5.0
+                and self._cached_snapshot_gen == self._cache_gen
+                and (
+                    self._cached_snapshot.get("active_cooldowns", 0) == 0
+                    or (now_mono - self._cached_snapshot_ts) < 0.85
+                )
+            ):
+                return self._cached_snapshot
+
         now = time.time()
-        cooldowns, usage_map = self._load_cached_state()
+        cooldowns, usage_map, snap_gen = self._load_cached_state()
         all_keys: list[str] = list(QUOTA_HOSTS.keys())
         for ck in cooldowns:
             if ck not in QUOTA_HOSTS:
@@ -291,8 +317,14 @@ class QuotaTracker:
             )
         )
 
-        return {
+        result = {
             "hosts": hosts_out,
             "active_cooldowns": active_cooldowns,
             "next_reset_seconds": max(0, int(round(next_reset_at - now))) if next_reset_at > now else 0,
         }
+        with self._cache_lock:
+            if self._cache_gen == snap_gen and self._cache_ts > 0.0:
+                self._cached_snapshot = result
+                self._cached_snapshot_gen = snap_gen
+                self._cached_snapshot_ts = time.monotonic()
+        return result

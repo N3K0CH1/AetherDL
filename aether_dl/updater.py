@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import importlib.metadata
+import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +18,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+
+from .platform_utils import find_binary
 
 
 MANAGED_PACKAGES: list[dict[str, str]] = [
@@ -57,6 +62,50 @@ MANAGED_PACKAGES: list[dict[str, str]] = [
 ]
 
 MANAGED_PACKAGE_NAMES = {pkg["name"] for pkg in MANAGED_PACKAGES}
+BINARY_ONLY_OPTIONAL_PACKAGES = frozenset({"deno"})
+
+
+def _load_packaging_types() -> tuple[Any, Any] | None:
+    """Import Version and SpecifierSet from packaging or pip._vendor.packaging."""
+    try:
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
+
+        return Version, SpecifierSet
+    except Exception:
+        pass
+    try:
+        from pip._vendor.packaging.specifiers import SpecifierSet  # type: ignore[import-not-found]
+        from pip._vendor.packaging.version import Version  # type: ignore[import-not-found]
+
+        return Version, SpecifierSet
+    except Exception:
+        return None
+
+
+def get_updater_environment() -> dict[str, Any]:
+    """Report whether in-app pip upgrades are supported in the running Python environment."""
+    in_venv = sys.prefix != sys.base_prefix
+    externally_managed = False
+    if not in_venv:
+        stdlib_dir = sysconfig.get_path("stdlib") or str(
+            Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        )
+        externally_managed = (Path(stdlib_dir) / "EXTERNALLY-MANAGED").exists()
+    pip_available = importlib.util.find_spec("pip") is not None
+    can_update = pip_available and (in_venv or not externally_managed)
+    hint = ""
+    if not pip_available:
+        hint = "pip is not available in this Python environment; update packages via your distro package manager or reinstall via ./install.sh."
+    elif externally_managed:
+        hint = "AetherDL is running outside its virtual environment on an externally-managed system Python; update packages via your distro package manager or reinstall via ./install.sh."
+    return {
+        "in_venv": in_venv,
+        "externally_managed": externally_managed,
+        "pip_available": pip_available,
+        "can_update_in_app": can_update,
+        "hint": hint,
+    }
 
 
 def parse_version_tuple(version_str: str | None) -> tuple[int, ...]:
@@ -77,12 +126,13 @@ def is_newer_version(latest: str | None, current: str | None) -> bool:
     """Return True if latest represents a strictly newer version than current."""
     if not latest or not current:
         return False
-    try:
-        from packaging.version import Version
-
-        return Version(latest.strip()) > Version(current.strip())
-    except Exception:
-        pass
+    pkg_types = _load_packaging_types()
+    if pkg_types is not None:
+        Version, _SpecifierSet = pkg_types
+        try:
+            return Version(latest.strip()) > Version(current.strip())
+        except Exception:
+            pass
     lat_t = parse_version_tuple(latest)
     cur_t = parse_version_tuple(current)
     if not lat_t or not cur_t:
@@ -100,7 +150,12 @@ def is_newer_version(latest: str | None, current: str | None) -> bool:
 
 
 def _detect_system_deno_version() -> str | None:
-    deno_bin = shutil.which("deno")
+    home_deno = Path.home() / ".deno" / "bin" / "deno"
+    deno_bin = (
+        str(home_deno)
+        if (home_deno.is_file() and os.access(home_deno, os.X_OK))
+        else find_binary("deno")
+    )
     if not deno_bin:
         return None
     try:
@@ -162,11 +217,10 @@ def _select_compatible_pypi_version(payload: dict[str, Any]) -> str:
     releases = payload.get("releases")
     if not isinstance(releases, dict) or not releases:
         return fallback
-    try:
-        from packaging.specifiers import SpecifierSet
-        from packaging.version import Version
-    except Exception:
+    pkg_types = _load_packaging_types()
+    if pkg_types is None:
         return fallback
+    Version, SpecifierSet = pkg_types
 
     py_ver = Version(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
     best: tuple[Any, str] | None = None
@@ -199,18 +253,84 @@ def _select_compatible_pypi_version(payload: dict[str, Any]) -> str:
     return best[1] if best is not None else fallback
 
 
+def _select_compatible_simple_version(pkg_name: str, payload: dict[str, Any]) -> str:
+    """Pick the latest compatible stable version from a PEP 691 PyPI Simple JSON payload."""
+    files = payload.get("files")
+    if not isinstance(files, list) or not files:
+        return ""
+    pkg_types = _load_packaging_types()
+    if pkg_types is None:
+        return ""
+    Version, SpecifierSet = pkg_types
+    py_ver = Version(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+    norm_name = re.sub(r"[-_.]+", "_", pkg_name.strip().lower())
+    name_parts = [p for p in re.split(r"[-_.]+", pkg_name.strip().lower()) if p]
+    dist_prefix_re = (
+        re.compile(r"^" + r"[-_.]+".join(re.escape(p) for p in name_parts) + r"-", re.IGNORECASE)
+        if name_parts
+        else None
+    )
+    best: tuple[Any, str] | None = None
+    for f in files:
+        if not isinstance(f, dict) or f.get("yanked"):
+            continue
+        fname = str(f.get("filename") or "")
+        ver_raw = ""
+        if fname.endswith(".whl"):
+            # PEP 427 wheel filename: {distribution}-{version}(-{build})?-{python}-{abi}-{platform}.whl
+            parts = fname[:-4].split("-")
+            if len(parts) in (5, 6) and re.sub(r"[-_.]+", "_", parts[0].lower()) == norm_name:
+                ver_raw = parts[1]
+        elif fname.endswith(".tar.gz") or fname.endswith(".zip"):
+            base = fname[:-7] if fname.endswith(".tar.gz") else fname[:-4]
+            if dist_prefix_re is not None:
+                m = dist_prefix_re.match(base)
+                if m:
+                    ver_raw = base[m.end() :]
+        if not ver_raw:
+            continue
+        try:
+            v = Version(ver_raw)
+        except Exception:
+            continue
+        if v.is_prerelease or v.is_devrelease:
+            continue
+        req = f.get("requires-python")
+        if req:
+            try:
+                if py_ver not in SpecifierSet(str(req)):
+                    continue
+            except Exception:
+                pass
+        if best is None or v > best[0]:
+            best = (v, str(v))
+    return best[1] if best is not None else ""
+
+
 def fetch_latest_pypi_version(pkg_name: str, client: httpx.Client | None = None) -> str:
-    """Fetch the latest compatible stable version of pkg_name from PyPI JSON API."""
-    url = f"https://pypi.org/pypi/{pkg_name}/json"
-    if client is not None:
-        resp = client.get(url)
+    """Fetch the latest compatible stable version using lightweight PEP 691 Simple JSON (fallback: /pypi/<pkg>/json)."""
+    simple_url = f"https://pypi.org/simple/{pkg_name}/"
+    legacy_url = f"https://pypi.org/pypi/{pkg_name}/json"
+    simple_hdrs = {"Accept": "application/vnd.pypi.simple.v1+json"}
+
+    def _query(cli: httpx.Client) -> str:
+        try:
+            s_resp = cli.get(simple_url, headers=simple_hdrs)
+            if s_resp.status_code == 200:
+                picked = _select_compatible_simple_version(pkg_name, s_resp.json())
+                if picked:
+                    return picked
+        except Exception:
+            pass
+        resp = cli.get(legacy_url)
         resp.raise_for_status()
         return _select_compatible_pypi_version(resp.json())
 
-    with httpx.Client(timeout=httpx.Timeout(8.0, connect=5.0), follow_redirects=True) as c:
-        resp = c.get(url)
-        resp.raise_for_status()
-        return _select_compatible_pypi_version(resp.json())
+    if client is not None:
+        return _query(client)
+
+    with httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0), follow_redirects=True) as c:
+        return _query(c)
 
 
 def check_package_updates(
@@ -261,10 +381,12 @@ def check_package_updates(
                 results.append(fut.result())
 
     updates_count = sum(1 for r in results if r["update_available"])
+    env_info = get_updater_environment()
     return {
         "checked_at": time.time(),
         "updates_available": updates_count,
         "packages": results,
+        "environment": env_info,
     }
 
 
@@ -294,60 +416,115 @@ def update_packages(package_names: list[str]) -> dict[str, Any]:
         }
 
     try:
-        in_venv = sys.prefix != sys.base_prefix
-        if not in_venv:
-            import sysconfig
-
-            stdlib_dir = sysconfig.get_path("stdlib") or str(
-                Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
-            )
-            stdlib_marker = Path(stdlib_dir) / "EXTERNALLY-MANAGED"
-            if stdlib_marker.exists():
-                return {
-                    "ok": False,
-                    "updated_names": [],
-                    "restart_recommended": False,
-                    "output_tail": "",
-                    "error": "AetherDL is running outside its virtual environment on an externally-managed system Python; update packages via your distro package manager or reinstall via ./install.sh.",
-                }
-        before_vers = get_installed_versions()
-        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", *valid_names]
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-        except (subprocess.TimeoutExpired, OSError) as exc:
+        env_info = get_updater_environment()
+        if not env_info["can_update_in_app"]:
             return {
                 "ok": False,
                 "updated_names": [],
                 "restart_recommended": False,
                 "output_tail": "",
-                "error": f"Package update failed: {exc}",
+                "error": env_info["hint"],
             }
+        before_vers = get_installed_versions()
+        core_names = [n for n in valid_names if n not in BINARY_ONLY_OPTIONAL_PACKAGES]
+        opt_bin_names = [n for n in valid_names if n in BINARY_ONLY_OPTIONAL_PACKAGES]
+        base_pip = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--prefer-binary",
+            "--no-input",
+            "--disable-pip-version-check",
+        ]
+        output_chunks: list[str] = []
+        succeeded_names: list[str] = []
+        optional_warnings: list[str] = []
 
-        combined_output = "\n".join(
-            line for line in [proc.stdout.strip(), proc.stderr.strip()] if line
-        )
+        if core_names:
+            try:
+                proc = subprocess.run(
+                    [*base_pip, *core_names],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return {
+                    "ok": False,
+                    "updated_names": [],
+                    "restart_recommended": False,
+                    "output_tail": "",
+                    "error": f"Package update failed: {exc}",
+                }
+            out_core = "\n".join(line for line in [proc.stdout.strip(), proc.stderr.strip()] if line)
+            if out_core:
+                output_chunks.append(out_core)
+            if proc.returncode != 0:
+                tail = "\n".join(out_core.splitlines()[-12:]) if out_core else ""
+                return {
+                    "ok": False,
+                    "updated_names": [],
+                    "restart_recommended": False,
+                    "output_tail": tail,
+                    "error": tail or f"pip exited with code {proc.returncode}",
+                }
+            succeeded_names.extend(core_names)
+
+        # Install binary-only optional packages (e.g. deno) separately with --only-binary=:all:
+        # so an unavailable platform wheel never blocks yt-dlp/httpx updates.
+        for opt_pkg in opt_bin_names:
+            try:
+                proc_opt = subprocess.run(
+                    [*base_pip, "--only-binary=:all:", opt_pkg],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                optional_warnings.append(f"{opt_pkg}: {exc}")
+                continue
+            out_opt = "\n".join(line for line in [proc_opt.stdout.strip(), proc_opt.stderr.strip()] if line)
+            if out_opt:
+                output_chunks.append(out_opt)
+            if proc_opt.returncode == 0:
+                succeeded_names.append(opt_pkg)
+            else:
+                low_opt = out_opt.lower()
+                if "no matching distribution" in low_opt or "could not find a version" in low_opt:
+                    optional_warnings.append(f"{opt_pkg}: no prebuilt binary wheel available for this platform")
+                else:
+                    last_err = next((ln.strip() for ln in reversed(out_opt.splitlines()) if ln.strip()), "")
+                    optional_warnings.append(f"{opt_pkg}: {last_err or f'pip exited with code {proc_opt.returncode}'}")
+
+        if "deno" in succeeded_names:
+            try:
+                from .platform_utils import detect_js_runtimes
+
+                detect_js_runtimes(force_refresh=True)
+            except Exception:
+                pass
+
+        combined_output = "\n".join(output_chunks)
         tail = "\n".join(combined_output.splitlines()[-12:]) if combined_output else ""
 
-        if proc.returncode != 0:
+        if not succeeded_names and optional_warnings:
             return {
                 "ok": False,
                 "updated_names": [],
                 "restart_recommended": False,
                 "output_tail": tail,
-                "error": tail or f"pip exited with code {proc.returncode}",
+                "error": "; ".join(optional_warnings),
             }
 
         check_res = check_package_updates()
-        after_vers = get_installed_versions()
-        actually_changed = any(after_vers.get(n) != before_vers.get(n) for n in valid_names)
+        after_vers = {p["name"]: p.get("current_version") for p in check_res.get("packages") or []}
+        actually_changed = any(after_vers.get(n) != before_vers.get(n) for n in succeeded_names)
         return {
             "ok": True,
-            "updated_names": valid_names,
+            "updated_names": succeeded_names,
+            "warnings": optional_warnings,
             "restart_recommended": actually_changed,
             "output_tail": tail,
             "error": "",

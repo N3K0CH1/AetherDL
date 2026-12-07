@@ -17,7 +17,7 @@ from gi.repository import GLib
 from . import APP_NAME, APP_VERSION, DEVELOPER, TAGLINE
 from .cookies import installed_browsers, prepare as prepare_cookies
 from .database import Database
-from .debrid import is_debrid_only_host, test_account as test_debrid_account
+from .debrid import invalidate_domain_cache, is_debrid_only_host, test_account as test_debrid_account
 from .downloader import DownloadManager
 from .link_analyzer import (
     analyze_url,
@@ -29,10 +29,10 @@ from .link_analyzer import (
 )
 from .models import AppSettings, DownloadItem, GrabbedItem
 from .net_utils import sanitize_filename
-from .platform_utils import open_path
+from .platform_utils import open_path, reveal_in_folder
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .updater import check_package_updates, get_installed_versions, update_packages
-from .web_capture import detect_capture_browsers
+from .web_capture import detect_capture_browsers, mark_preintercept_bypass
 
 if TYPE_CHECKING:
     from .app_window import AetherWindow
@@ -69,17 +69,17 @@ class Bridge:
         self.settings = settings
 
         self._grab_lock = threading.RLock()
+        self._dl_emit_lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self._grabbed: list[GrabbedItem] = []
         self._grab_generation = 0
         self._analyzing_count = 0
+        self._grab_emit_timer: threading.Timer | None = None
         self._shutting_down = False
-        self._analyzer_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="aether-grab")
+        self._analyzer_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="aether-grab")
 
         self.downloader.set_callbacks(
-            on_update=lambda snap: self.emit_event(
-                "downloads_updated", {**snap, **self._get_disk_usage()}
-            ),
+            on_update=self._emit_downloads_update,
             on_notify=self.window.send_notification,
             on_toast=lambda title, msg, kind="warning": self.emit_event(
                 "toast", {"type": kind, "title": title, "message": msg}
@@ -88,6 +88,11 @@ class Bridge:
                 "archive_password_detected", info
             ),
         )
+
+    def _emit_downloads_update(self, _snap: dict[str, Any] | None = None) -> None:
+        with self._dl_emit_lock:
+            payload = self.downloader.get_snapshot()
+            self.emit_event("downloads_updated", {**payload, **self._get_disk_usage()})
 
     def _get_disk_usage(self) -> dict[str, int]:
         path = Path(self.settings.download_dir)
@@ -125,6 +130,10 @@ class Bridge:
     def shutdown(self) -> None:
         """Stop accepting new UI events and shut down background link analysis workers."""
         self._shutting_down = True
+        with self._grab_lock:
+            if self._grab_emit_timer is not None:
+                self._grab_emit_timer.cancel()
+                self._grab_emit_timer = None
         try:
             self._analyzer_pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
@@ -194,16 +203,27 @@ class Bridge:
             err_hint = str(payload.get("error") or "")
             grabbed_id = str(payload.get("grabbed_id") or "")
             replace_dl_id = str(payload.get("download_id") or "")
+            skip_preintercept = bool(payload.get("skip_preintercept", False))
             if not err_hint and grabbed_id:
                 with self._grab_lock:
                     match_g = next((g for g in self._grabbed if g.id == grabbed_id), None)
                     if match_g and match_g.error:
                         err_hint = match_g.error
-            if not err_hint and replace_dl_id:
-                match_d = self.downloader._items.get(replace_dl_id)
-                if match_d and match_d.error:
-                    err_hint = match_d.error
-            use_hidden = hidden_req and should_use_hidden_first(cap_url, err_hint)
+            matched_resolved_url = ""
+            if replace_dl_id:
+                with self.downloader._lock:
+                    match_d = self.downloader._items.get(replace_dl_id)
+                    if match_d is not None:
+                        if not err_hint and match_d.error:
+                            err_hint = match_d.error
+                        if match_d.quality_label == "Captured":
+                            skip_preintercept = True
+                            matched_resolved_url = str(match_d.resolved_url or "")
+            if skip_preintercept:
+                mark_preintercept_bypass(cap_url)
+                if matched_resolved_url:
+                    mark_preintercept_bypass(matched_resolved_url)
+            use_hidden = (not skip_preintercept) and hidden_req and should_use_hidden_first(cap_url, err_hint)
             if hasattr(self.window, "open_capture_window"):
                 GLib.idle_add(
                     lambda: self.window.open_capture_window(
@@ -213,6 +233,7 @@ class Bridge:
                         replace_download_id=replace_dl_id,
                         hidden_first=use_hidden,
                         unwrap_mode=bool(payload.get("unwrap_mode", False)),
+                        skip_preintercept=skip_preintercept,
                     )
                     or False
                 )
@@ -234,6 +255,14 @@ class Bridge:
         if action == "quit_app" or action == "window_close":
             self._reply(req_id, True, {})
             GLib.idle_add(self.window.window_close)
+            return
+
+        if action == "restart_app":
+            self._reply(req_id, True, {"restarting": True})
+            if hasattr(self.window, "restart_app"):
+                GLib.idle_add(self.window.restart_app)
+            else:
+                GLib.idle_add(self.window.window_close)
             return
 
         if action == "window_minimize":
@@ -291,6 +320,15 @@ class Bridge:
                         p.read_text(encoding="utf-8", errors="replace"),
                         source=f"file:{p.name}",
                     )
+                    if count == 0:
+                        self.emit_event(
+                            "toast",
+                            {
+                                "type": "warning",
+                                "title": "No Links Found in File",
+                                "message": f"{p.name} did not contain any valid URLs.",
+                            },
+                        )
                 self._reply(req_id, True, {"count": count, "cancelled": False})
             except Exception as exc:
                 self._reply(req_id, False, error=f"Failed to read file: {exc}")
@@ -306,6 +344,15 @@ class Bridge:
             return
         try:
             count = self.grab_links_from_text(content, source=f"file:{fname or 'links.txt'}")
+            if count == 0:
+                self.emit_event(
+                    "toast",
+                    {
+                        "type": "warning",
+                        "title": "No Links Found in File",
+                        "message": f"{fname or 'Selected file'} did not contain any valid URLs.",
+                    },
+                )
             self._reply(req_id, True, {"count": count, "cancelled": False})
         except Exception as exc:
             self._reply(req_id, False, error=f"Failed to import links: {exc}")
@@ -317,7 +364,7 @@ class Bridge:
         instant: bool = False,
     ) -> None:
         if not text:
-            self._reply(req_id, True, {"count": 0, "instant": instant})
+            self._reply(req_id, True, {"count": 0, "instant": instant, "empty_clipboard": True})
             return
         try:
             count = self.grab_links_from_text(
@@ -325,58 +372,78 @@ class Bridge:
                 source="instant" if instant else "paste",
                 instant=instant,
             )
-            self._reply(req_id, True, {"count": count, "instant": instant})
+            self._reply(req_id, True, {"count": count, "instant": instant, "empty_clipboard": False})
         except Exception as exc:
             self._reply(req_id, False, error=f"Paste & Grab failed: {exc}")
 
     def _dispatch_worker(self, req_id: str | None, action: str, payload: dict[str, Any]) -> None:
         try:
+            if action == "init":
+                self._build_init_payload(reply_req_id=req_id)
+                return
             res = self._execute_action(action, payload)
             self._reply(req_id, True, res)
         except Exception as exc:
             self._reply(req_id, False, error=str(exc))
 
-    def _execute_action(self, action: str, payload: dict[str, Any]) -> Any:
-        if action == "init":
-            snap = self.downloader.get_snapshot()
+    def _build_init_payload(self, reply_req_id: str | None = None) -> dict[str, Any]:
+        bt_info = detect_torrent_engines(self.settings.torrent_engine)
+        engines_info = get_engine_status(self.settings.torrent_engine, bt_info=bt_info)
+        capture_browsers = detect_capture_browsers(self.settings.capture_browser)
+        installed_pkgs = get_installed_versions()
+        disk_usage = self._get_disk_usage()
+        vlock = getattr(self.window, "_view_lock", None)
+
+        def _assemble_and_reply() -> dict[str, Any]:
+            pending_view = str(getattr(self.window, "_pending_view", "") or "")
+            if hasattr(self.window, "_ui_initialized"):
+                self.window._ui_initialized = True
+            if pending_view and hasattr(self.window, "_pending_view"):
+                self.window._pending_view = ""
+            pending_toasts: list[dict[str, Any]] = []
+            raw_toasts = getattr(self.window, "_pending_toasts", None)
+            if isinstance(raw_toasts, list) and raw_toasts:
+                pending_toasts = list(raw_toasts)
+                raw_toasts.clear()
             with self._grab_lock:
                 grabbed = [g.to_dict(for_ui=True) for g in self._grabbed]
                 analyzing = self._analyzing_count
-            vlock = getattr(self.window, "_view_lock", None)
-            if vlock is not None:
-                with vlock:
-                    pending_view = str(getattr(self.window, "_pending_view", "") or "")
-                    if hasattr(self.window, "_ui_initialized"):
-                        self.window._ui_initialized = True
-                    if pending_view and hasattr(self.window, "_pending_view"):
-                        self.window._pending_view = ""
-            else:
-                pending_view = str(getattr(self.window, "_pending_view", "") or "")
-                if hasattr(self.window, "_ui_initialized"):
-                    self.window._ui_initialized = True
-                if pending_view and hasattr(self.window, "_pending_view"):
-                    self.window._pending_view = ""
-            return {
-                "app": {
-                    "name": APP_NAME,
-                    "version": APP_VERSION,
-                    "developer": DEVELOPER,
-                    "tagline": TAGLINE,
-                },
-                "settings": self.settings.to_dict(),
-                "grabbed": grabbed,
-                "analyzing_count": analyzing,
-                "engines": get_engine_status(self.settings.torrent_engine),
-                "torrent_engines": detect_torrent_engines(self.settings.torrent_engine),
-                "capture_browsers": detect_capture_browsers(self.settings.capture_browser),
-                "installed_packages": get_installed_versions(),
-                "maximized": bool(getattr(self.window, "_is_maximized", False)),
-                "fullscreen": bool(getattr(self.window, "_is_fullscreen", False)),
-                "tiled": bool(getattr(self.window, "_is_tiled", False)),
-                "initial_view": pending_view,
-                **self._get_disk_usage(),
-                **snap,
-            }
+                with self._dl_emit_lock:
+                    snap = self.downloader.get_snapshot()
+                    init_res = {
+                        "app": {
+                            "name": APP_NAME,
+                            "version": APP_VERSION,
+                            "developer": DEVELOPER,
+                            "tagline": TAGLINE,
+                        },
+                        "settings": self.settings.to_dict(),
+                        "grabbed": grabbed,
+                        "analyzing_count": analyzing,
+                        "engines": engines_info,
+                        "torrent_engines": bt_info,
+                        "capture_browsers": capture_browsers,
+                        "installed_packages": installed_pkgs,
+                        "maximized": bool(getattr(self.window, "_is_maximized", False)),
+                        "fullscreen": bool(getattr(self.window, "_is_fullscreen", False)),
+                        "tiled": bool(getattr(self.window, "_is_tiled", False)),
+                        "initial_view": pending_view,
+                        "initial_toasts": pending_toasts,
+                        **disk_usage,
+                        **snap,
+                    }
+                    if reply_req_id is not None:
+                        self._reply(reply_req_id, True, init_res)
+                return init_res
+
+        if vlock is not None:
+            with vlock:
+                return _assemble_and_reply()
+        return _assemble_and_reply()
+
+    def _execute_action(self, action: str, payload: dict[str, Any]) -> Any:
+        if action == "init":
+            return self._build_init_payload(reply_req_id=None)
 
         if action == "grab_links":
             raw_text = str(payload.get("text") or "")
@@ -424,10 +491,15 @@ class Bridge:
         if action == "grabber_set_package_dir":
             pkg = str(payload.get("package_name") or "")
             new_dir = str(payload.get("save_dir") or "").strip()
-            if pkg and new_dir:
+            raw_ids = payload.get("ids")
+            id_set = {str(x) for x in raw_ids} if isinstance(raw_ids, list) else None
+            if new_dir and (pkg or id_set):
                 with self._grab_lock:
                     for g in self._grabbed:
-                        if (g.package_name or "Grabbed Links") == pkg:
+                        if id_set is not None:
+                            if g.id in id_set:
+                                g.save_dir = new_dir
+                        elif (g.package_name or "Grabbed Links") == pkg:
                             g.save_dir = new_dir
                 self._emit_grabber()
             return {"ok": True}
@@ -468,7 +540,14 @@ class Bridge:
 
         if action == "grabber_remove_package":
             pkg = str(payload.get("package_name") or "")
-            if pkg:
+            raw_ids = payload.get("ids")
+            id_set = {str(x) for x in raw_ids} if isinstance(raw_ids, list) else None
+            if id_set is not None:
+                if id_set:
+                    with self._grab_lock:
+                        self._grabbed = [g for g in self._grabbed if g.id not in id_set]
+                    self._emit_grabber()
+            elif pkg:
                 with self._grab_lock:
                     self._grabbed = [g for g in self._grabbed if (g.package_name or "Grabbed Links") != pkg]
                 self._emit_grabber()
@@ -483,6 +562,53 @@ class Bridge:
                 self._emit_grabber()
             return {"ok": True, "removed": removed}
 
+        if action == "grabber_retry_item":
+            item_id = str(payload.get("id") or "")
+            target_url = ""
+            save_dir_hint = ""
+            with self._grab_lock:
+                for idx, g in enumerate(self._grabbed):
+                    if g.id == item_id:
+                        if extract_urls(g.url):
+                            target_url = g.url
+                            save_dir_hint = g.save_dir
+                            self._grabbed.pop(idx)
+                        break
+            if target_url:
+                self._emit_grabber()
+                count = self.grab_links_from_text(
+                    target_url,
+                    source="retry",
+                    default_save_dir=save_dir_hint,
+                )
+                return {"ok": True, "count": count}
+            return {"ok": False, "count": 0}
+
+        if action == "grabber_retry_failed":
+            retry_entries: list[tuple[str, str]] = []
+            with self._grab_lock:
+                kept: list[GrabbedItem] = []
+                for g in self._grabbed:
+                    if g.status == "error" and g.url and extract_urls(g.url):
+                        retry_entries.append((g.url, g.save_dir))
+                    else:
+                        kept.append(g)
+                self._grabbed = kept
+            if retry_entries:
+                self._emit_grabber()
+                by_dir: dict[str, list[str]] = {}
+                for u, sdir in retry_entries:
+                    by_dir.setdefault(sdir or "", []).append(u)
+                total_retried = 0
+                for sdir, url_list in by_dir.items():
+                    total_retried += self.grab_links_from_text(
+                        "\n".join(url_list),
+                        source="retry_batch",
+                        default_save_dir=sdir,
+                    )
+                return {"ok": True, "count": total_retried}
+            return {"ok": True, "count": 0}
+
         if action == "grabber_clear":
             with self._grab_lock:
                 self._grab_generation += 1
@@ -494,16 +620,19 @@ class Bridge:
             with self._grab_lock:
                 self._grabbed.sort(
                     key=lambda g: (
+                        1 if g.status == "error" else 0,
                         classify_host_speed(
                             g.url,
                             is_debrid=(
-                                g.speed_tier == "debrid"
-                                or g.package_name.startswith("Debrid (")
-                                or any(f.get("label") == "Debrid Direct" for f in (g.formats or []))
+                                g.status != "error"
+                                and (
+                                    g.speed_tier == "debrid"
+                                    or g.package_name.startswith("Debrid (")
+                                    or any(f.get("label") == "Debrid Direct" for f in (g.formats or []))
+                                )
                             ),
                             engine=g.engine,
                         )[0],
-                        1 if g.status == "error" else 0,
                     )
                 )
             self._emit_grabber()
@@ -579,7 +708,11 @@ class Bridge:
             is_debrid_dl = orig_q == "Debrid Direct" or str(src.get("package_name") or "").startswith("Debrid (")
             is_fhost = src["engine"] in ("http", "webkit") and is_file_host(src["url"])
             should_reresolve = is_fhost or is_debrid_dl
-            resolved_url = src["url"] if should_reresolve else (src.get("resolved_url") or src["url"])
+            if src["engine"] == "mega":
+                orig_res = str(src.get("resolved_url") or "")
+                resolved_url = orig_res if orig_res.startswith("mega-node://") else ""
+            else:
+                resolved_url = src["url"] if should_reresolve else (src.get("resolved_url") or src["url"])
             re_engine = "http" if src["engine"] == "webkit" else src["engine"]
             re_headers = {} if should_reresolve else dict(src.get("extra_headers") or {})
             re_q = (
@@ -599,7 +732,7 @@ class Bridge:
                 category=src["category"],
                 thumbnail=src.get("thumbnail", ""),
                 total_bytes=int(src.get("total_bytes") or 0),
-                supports_range=bool(src.get("supports_range", False)),
+                supports_range=False if should_reresolve else bool(src.get("supports_range", False)),
                 auto_extract=self.settings.auto_extract,
                 bitrate_kbps=int(src.get("bitrate_kbps") or 0),
                 is_live=bool(src.get("is_live", False)),
@@ -608,7 +741,7 @@ class Bridge:
                 codec=str(src.get("codec") or "auto"),
                 ydl_format_spec=str(src.get("ydl_format_spec") or ""),
                 extra_headers=re_headers,
-                host_key="" if src.get("quality_label") == "Debrid Direct" else str(src.get("host_key") or ""),
+                host_key="" if is_debrid_dl else str(src.get("host_key") or ""),
                 status="queued",
             )
             self.downloader.enqueue_items([new_dl])
@@ -671,6 +804,10 @@ class Bridge:
         if action == "open_folder":
             raw_path = str(payload.get("path") or self.settings.download_dir)
             path = Path(raw_path)
+            if path.is_file():
+                if not reveal_in_folder(path):
+                    raise RuntimeError("No file manager found to reveal this file")
+                return {"ok": True}
             target = path if path.is_dir() else path.parent
             if not target.exists():
                 target.mkdir(parents=True, exist_ok=True)
@@ -682,48 +819,60 @@ class Bridge:
             with self._settings_lock:
                 prev_clip_mon = bool(self.settings.clipboard_monitor)
                 prev_bt_pref = str(self.settings.torrent_engine or "auto")
+                prev_cap_pref = str(self.settings.capture_browser or "auto")
+                prev_debrid_prov = str(self.settings.debrid_provider or "none")
+                prev_debrid_key = str(self.settings.debrid_api_key or "")
                 merged = self.settings.to_dict()
                 merged.update(payload)
                 new_settings = AppSettings.from_dict(merged)
                 theme_changed = new_settings.theme != self.settings.theme
+                debrid_changed = (
+                    str(new_settings.debrid_provider or "none") != prev_debrid_prov
+                    or str(new_settings.debrid_api_key or "") != prev_debrid_key
+                )
                 self.settings = new_settings
                 if hasattr(self.window, "settings"):
                     self.window.settings = new_settings
                 self.db.save_settings(new_settings)
                 self.downloader.update_settings(new_settings)
+                if debrid_changed:
+                    invalidate_domain_cache()
                 settings_dict = new_settings.to_dict()
                 self.emit_event("settings_updated", {**settings_dict, **self._get_disk_usage()})
             if theme_changed:
                 GLib.idle_add(self.window.set_theme_bg, new_settings.theme)
             if not prev_clip_mon and new_settings.clipboard_monitor and hasattr(self.window, "seed_clipboard_monitor"):
                 GLib.idle_add(self.window.seed_clipboard_monitor)
-            bt_info = detect_torrent_engines(new_settings.torrent_engine)
-            running_bt = getattr(getattr(self.downloader, "torrent_rpc", None), "engine_id", "")
-            desired_bt = bt_info.get("active_engine") or ""
-            if (
-                new_settings.torrent_engine != prev_bt_pref
-                and running_bt
-                and desired_bt
-                and running_bt != desired_bt
-            ):
-                bt_info["running_engine"] = running_bt
-                self.emit_event(
-                    "toast",
-                    {
-                        "type": "info",
-                        "title": "BitTorrent Engine Switch Deferred",
-                        "message": f"Will switch from {running_bt} to {desired_bt} once active torrents finish or pause.",
-                    },
-                )
-            cap_info = detect_capture_browsers(new_settings.capture_browser)
-            engines_info = get_engine_status(new_settings.torrent_engine)
-            return {
+            result_payload: dict[str, Any] = {
                 "settings": settings_dict,
-                "engines": engines_info,
-                "torrent_engines": bt_info,
-                "capture_browsers": cap_info,
                 **self._get_disk_usage(),
             }
+            bt_changed = "torrent_engine" in payload or new_settings.torrent_engine != prev_bt_pref
+            cap_changed = "capture_browser" in payload or new_settings.capture_browser != prev_cap_pref
+            if bt_changed:
+                bt_info = detect_torrent_engines(new_settings.torrent_engine)
+                running_bt = getattr(getattr(self.downloader, "torrent_rpc", None), "engine_id", "")
+                desired_bt = bt_info.get("active_engine") or ""
+                if (
+                    new_settings.torrent_engine != prev_bt_pref
+                    and running_bt
+                    and desired_bt
+                    and running_bt != desired_bt
+                ):
+                    bt_info["running_engine"] = running_bt
+                    self.emit_event(
+                        "toast",
+                        {
+                            "type": "info",
+                            "title": "BitTorrent Engine Switch Deferred",
+                            "message": f"Will switch from {running_bt} to {desired_bt} once active torrents finish or pause.",
+                        },
+                    )
+                result_payload["torrent_engines"] = bt_info
+                result_payload["engines"] = get_engine_status(new_settings.torrent_engine, bt_info=bt_info)
+            if cap_changed:
+                result_payload["capture_browsers"] = detect_capture_browsers(new_settings.capture_browser)
+            return result_payload
 
         if action == "cookies_test":
             res = prepare_cookies(
@@ -742,21 +891,15 @@ class Bridge:
         if action == "quotas_clear_cooldown":
             host_key = str(payload.get("host_key") or "").strip().lower()
             if host_key:
-                self.downloader.quotas.clear_cooldown(host_key)
-                self.emit_event(
-                    "downloads_updated",
-                    {**self.downloader.get_snapshot(), **self._get_disk_usage()},
-                )
+                self.downloader.clear_host_cooldown(host_key)
+                self._emit_downloads_update()
             return self.downloader.quotas.get_snapshot()
 
         if action == "quotas_reset_usage":
             host_key = str(payload.get("host_key") or "").strip().lower()
             if host_key:
                 self.downloader.quotas.reset_usage(host_key)
-                self.emit_event(
-                    "downloads_updated",
-                    {**self.downloader.get_snapshot(), **self._get_disk_usage()},
-                )
+                self._emit_downloads_update()
             return self.downloader.quotas.get_snapshot()
 
         if action == "debrid_test":
@@ -776,9 +919,10 @@ class Bridge:
             return {"ok": True}
 
         if action == "get_engines":
+            bt_info = detect_torrent_engines(self.settings.torrent_engine, force_refresh=True)
             return {
-                "engines": get_engine_status(self.settings.torrent_engine),
-                "torrent_engines": detect_torrent_engines(self.settings.torrent_engine),
+                "engines": get_engine_status(self.settings.torrent_engine, bt_info=bt_info),
+                "torrent_engines": bt_info,
                 "capture_browsers": detect_capture_browsers(self.settings.capture_browser),
             }
 
@@ -845,10 +989,24 @@ class Bridge:
             if new_items:
                 self._grabbed = new_items + self._grabbed
         self._emit_grabber()
+        if added == 0 and items:
+            self.emit_event(
+                "toast",
+                {
+                    "type": "info",
+                    "title": "Torrent Already Staged",
+                    "message": f"{source_name} is already in LinkGrabber.",
+                },
+            )
         return added
 
     def grab_links_from_text(
-        self, raw_text: str, source: str = "manual", instant: bool = False
+        self,
+        raw_text: str,
+        source: str = "manual",
+        instant: bool = False,
+        *,
+        default_save_dir: str = "",
     ) -> int:
         """Extract URLs from text and analyze each asynchronously into LinkGrabber (or start directly)."""
         urls = extract_urls(raw_text)
@@ -871,6 +1029,7 @@ class Bridge:
         cookies_file = self.settings.cookies_file
         debrid_provider = self.settings.debrid_provider
         debrid_api_key = self.settings.debrid_api_key
+        target_save_dir = default_save_dir or self.settings.download_dir
         cookie_check_lock = threading.Lock()
         cookie_checked = [False]
 
@@ -886,10 +1045,12 @@ class Bridge:
         with self._grab_lock:
             self._analyzing_count += len(urls)
             grab_gen = self._grab_generation
-        self._emit_grabber()
+        self._emit_grabber(immediate=True)
 
         def analyze_one(target_url: str) -> None:
             direct_enqueue: list[DownloadItem] = []
+            auto_started_direct = False
+            staged_error_without_capture = False
             try:
                 if cookies_browser != "none" and _url_needs_cookies(target_url):
                     should_check_cookies = False
@@ -922,16 +1083,18 @@ class Bridge:
                         return
                 for item in found:
                     if not item.save_dir:
-                        item.save_dir = self.settings.download_dir
+                        item.save_dir = target_save_dir
 
                 ready_items = [it for it in found if it.status != "error"]
                 error_items = [it for it in found if it.status == "error"]
-                should_instant = bool(instant and ready_items) or (
+                is_auto_direct = (
                     auto_direct
                     and len(found) == 1
                     and len(ready_items) == 1
-                    and ready_items[0].engine == "http"
+                    and ready_items[0].engine in ("http", "ftp", "mega")
                 )
+                should_instant = bool(instant and ready_items) or is_auto_direct
+                auto_started_direct = bool(is_auto_direct and not instant)
                 if should_instant:
                     ready_urls = {it.url for it in ready_items}
                     with self._grab_lock:
@@ -977,13 +1140,15 @@ class Bridge:
                                     existing_ready_keys.add(key)
                         if new_items:
                             self._grabbed = new_items + self._grabbed
-                if (
+                will_auto_open = (
                     not getattr(self, "_shutting_down", False)
+                    and source not in ("clipboard", "retry_batch")
                     and len(urls) == 1
                     and len(error_items) == 1
                     and error_items[0].can_open_browser
                     and (instant or self.settings.auto_open_capture)
-                ):
+                )
+                if will_auto_open:
                     target_gate = gate_item or error_items[0]
                     GLib.idle_add(
                         lambda tg=target_gate: self._auto_open_capture_if_idle(
@@ -994,13 +1159,15 @@ class Bridge:
                         )
                         or False
                     )
+                elif instant and error_items and not direct_enqueue:
+                    staged_error_without_capture = True
             except Exception as exc:
                 err_item = GrabbedItem(
                     url=target_url,
                     resolved_url=target_url,
                     filename=target_url.rsplit("/", 1)[-1][:80] or "link",
                     package_name="Link Error",
-                    save_dir=self.settings.download_dir,
+                    save_dir=target_save_dir,
                     engine="http",
                     selected=False,
                     status="error",
@@ -1009,24 +1176,85 @@ class Bridge:
                 )
                 with self._grab_lock:
                     if self._grab_generation == grab_gen:
-                        self._grabbed.insert(0, err_item)
+                        prev_err = next((g for g in self._grabbed if g.status == "error" and g.url == target_url), None)
+                        if prev_err is not None:
+                            prev_err.error = err_item.error
+                            prev_err.can_open_browser = err_item.can_open_browser
+                        else:
+                            self._grabbed.insert(0, err_item)
+                if instant:
+                    staged_error_without_capture = True
             finally:
+                remaining_analyzing = 0
                 with self._grab_lock:
                     self._analyzing_count = max(0, self._analyzing_count - 1)
+                    remaining_analyzing = self._analyzing_count
                     if self._grab_generation != grab_gen:
                         direct_enqueue.clear()
                 if not getattr(self, "_shutting_down", False):
                     if direct_enqueue:
                         self.downloader.enqueue_items(direct_enqueue)
+                        toast_payload = {
+                            "type": "success",
+                            "title": "Download Started",
+                            "message": f"Queued {len(direct_enqueue)} transfer{'s' if len(direct_enqueue) > 1 else ''}.",
+                        }
+                        want_dl_nav = bool(auto_started_direct and source in ("manual", "paste", "cli", "capture_unwrap"))
+                        vlock = getattr(self.window, "_view_lock", None)
+                        ui_ready = True
+                        if vlock is not None:
+                            with vlock:
+                                ui_ready = bool(getattr(self.window, "_ui_initialized", True))
+                                if not ui_ready:
+                                    if want_dl_nav and hasattr(self.window, "_pending_view"):
+                                        self.window._pending_view = "downloads"
+                                    pt = getattr(self.window, "_pending_toasts", None)
+                                    if isinstance(pt, list):
+                                        pt.append(toast_payload)
+                        if ui_ready:
+                            if want_dl_nav:
+                                self.emit_event("navigate_view", {"view": "downloads"})
+                            self.emit_event("toast", toast_payload)
+                    elif staged_error_without_capture:
                         self.emit_event(
                             "toast",
                             {
-                                "type": "success",
-                                "title": "Download Started",
-                                "message": f"Queued {len(direct_enqueue)} transfer{'s' if len(direct_enqueue) > 1 else ''}.",
+                                "type": "warning",
+                                "title": "Needs Attention in LinkGrabber",
+                                "message": "Could not start directly — check the error card in LinkGrabber to retry or verify.",
                             },
                         )
-                    self._emit_grabber()
+                    self._emit_grabber(immediate=(remaining_analyzing == 0))
+
+        if source == "clipboard":
+            self.emit_event(
+                "toast",
+                {
+                    "type": "info",
+                    "title": "Clipboard Link Captured",
+                    "message": f"Analyzing {len(urls)} link{'s' if len(urls) > 1 else ''}…",
+                },
+            )
+        elif source == "cli":
+            cli_toast = {
+                "type": "info",
+                "title": "Link Opened in AetherDL",
+                "message": f"Analyzing {len(urls)} link{'s' if len(urls) > 1 else ''} in LinkGrabber…",
+            }
+            vlock = getattr(self.window, "_view_lock", None)
+            ui_ready = True
+            if vlock is not None:
+                with vlock:
+                    ui_ready = bool(getattr(self.window, "_ui_initialized", True))
+                    if not ui_ready:
+                        if hasattr(self.window, "_pending_view") and not getattr(self.window, "_pending_view", ""):
+                            self.window._pending_view = "grabber"
+                        pt = getattr(self.window, "_pending_toasts", None)
+                        if isinstance(pt, list):
+                            pt.append(cli_toast)
+            if ui_ready:
+                self.emit_event("navigate_view", {"view": "grabber"})
+                self.emit_event("toast", cli_toast)
 
         for u in (
             sorted(
@@ -1044,26 +1272,6 @@ class Bridge:
             else urls
         ):
             self._analyzer_pool.submit(analyze_one, u)
-
-        if source == "clipboard":
-            self.emit_event(
-                "toast",
-                {
-                    "type": "info",
-                    "title": "Clipboard Link Captured",
-                    "message": f"Analyzing {len(urls)} link{'s' if len(urls) > 1 else ''}…",
-                },
-            )
-        elif source == "cli":
-            self.emit_event("navigate_view", {"view": "grabber"})
-            self.emit_event(
-                "toast",
-                {
-                    "type": "info",
-                    "title": "Link Opened in AetherDL",
-                    "message": f"Analyzing {len(urls)} link{'s' if len(urls) > 1 else ''} in LinkGrabber…",
-                },
-            )
         return len(urls)
 
     def _apply_grabbed_format(self, g: GrabbedItem, fmt: str) -> None:
@@ -1102,6 +1310,10 @@ class Bridge:
             q_label = "MEGA"
         elif g.engine == "torrent":
             q_label = "Torrent"
+        elif g.engine == "ftp":
+            q_label = "FTP"
+        elif g.engine == "data":
+            q_label = "Data URI"
         elif g.engine == "ytdlp" and g.selected_codec not in ("", "auto") and not g.selected_format.startswith("audio_"):
             codec_lbl = {"av01": "AV1", "vp9": "VP9", "avc1": "H.264", "hevc": "HEVC"}.get(
                 g.selected_codec, g.selected_codec.upper()
@@ -1114,7 +1326,7 @@ class Bridge:
                 eff_container = ext_hint
         return DownloadItem(
             url=g.url,
-            resolved_url=g.resolved_url or g.url,
+            resolved_url=g.resolved_url if g.engine == "mega" else (g.resolved_url or g.url),
             filename=g.filename,
             package_name=g.package_name,
             save_dir=g.save_dir or self.settings.download_dir,
@@ -1207,10 +1419,15 @@ class Bridge:
 
     def on_capture_unwrapped(self, grabbed_id: str, final_url: str) -> None:
         """Replace an interactive ad-shortener card with the newly unwrapped destination URL."""
+        saved_dir = ""
         if grabbed_id:
             with self._grab_lock:
+                for g in self._grabbed:
+                    if g.id == grabbed_id:
+                        saved_dir = g.save_dir
+                        break
                 self._grabbed = [g for g in self._grabbed if g.id != grabbed_id]
-            self._emit_grabber()
+            self._emit_grabber(immediate=True)
         self.emit_event(
             "toast",
             {
@@ -1219,22 +1436,46 @@ class Bridge:
                 "message": "Found final destination link — analyzing now.",
             },
         )
-        self.grab_links_from_text(final_url, source="capture_unwrap")
+        self.grab_links_from_text(
+            final_url,
+            source="capture_unwrap",
+            default_save_dir=saved_dir,
+        )
 
     def on_capture_completed(self, grabbed_id: str = "", replace_download_id: str = "") -> None:
         """Clean up superseded error card / failed download after in-app capture succeeds."""
         if grabbed_id:
             with self._grab_lock:
                 self._grabbed = [g for g in self._grabbed if g.id != grabbed_id]
-            self._emit_grabber()
+            self._emit_grabber(immediate=True)
         if replace_download_id:
             self.downloader.remove(replace_download_id, delete_file=False)
         self.emit_event("navigate_view", {"view": "downloads"})
 
-    def _emit_grabber(self) -> None:
+    def _emit_grabber_now(self) -> None:
         with self._grab_lock:
+            if self._grab_emit_timer is not None:
+                self._grab_emit_timer.cancel()
+                self._grab_emit_timer = None
             payload = {
                 "grabbed": [g.to_dict(for_ui=True) for g in self._grabbed],
                 "analyzing_count": self._analyzing_count,
             }
-        self.emit_event("grabber_updated", payload)
+            # Emit while holding _grab_lock so GLib.idle_add ordering matches state mutation order
+            self.emit_event("grabber_updated", payload)
+
+    def _emit_grabber(self, *, immediate: bool = True) -> None:
+        if getattr(self, "_shutting_down", False):
+            return
+        if immediate:
+            self._emit_grabber_now()
+            return
+        with self._grab_lock:
+            if self._analyzing_count <= 0:
+                self._emit_grabber_now()
+                return
+            if self._grab_emit_timer is None:
+                t = threading.Timer(0.075, self._emit_grabber_now)
+                t.daemon = True
+                self._grab_emit_timer = t
+                t.start()

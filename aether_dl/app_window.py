@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import sys
 import threading
+import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import gi
 
@@ -45,7 +48,9 @@ class AetherWindow(Gtk.ApplicationWindow):
 
         self._drag_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._last_press: tuple[Gdk.Device | None, float, float, int] = (None, 0.0, 0.0, 0)
+        self._last_press_mono: float = 0.0
         self._last_n_press: int = 1
+        self._resources_shut_down: bool = False
         self._init_icon_theme_and_css()
 
         self.db = Database()
@@ -60,6 +65,7 @@ class AetherWindow(Gtk.ApplicationWindow):
         self._is_tiled = False
         self._view_lock = threading.Lock()
         self._pending_view: str = ""
+        self._pending_toasts: list[dict[str, Any]] = []
         self._ui_initialized: bool = False
         self._last_clip_hash = ""
         self._clip_seeded = False
@@ -96,6 +102,11 @@ class AetherWindow(Gtk.ApplicationWindow):
         click_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         click_ctrl.connect("pressed", self._on_pointer_pressed)
         self.add_controller(click_ctrl)
+
+        release_ctrl = Gtk.EventControllerLegacy.new()
+        release_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        release_ctrl.connect("event", self._on_legacy_event)
+        self.add_controller(release_ctrl)
 
         self.connect("notify::maximized", self._on_window_state_changed)
         self.connect("notify::fullscreened", self._on_window_state_changed)
@@ -211,6 +222,7 @@ class AetherWindow(Gtk.ApplicationWindow):
         device = gesture.get_current_event_device()
         timestamp = gesture.get_current_event_time()
         self._last_press = (device, x, y, timestamp)
+        self._last_press_mono = time.monotonic()
         self._last_n_press = int(n_press or 1)
 
         edge, _ = self._edge_at(x, y)
@@ -218,12 +230,25 @@ class AetherWindow(Gtk.ApplicationWindow):
             gesture.set_state(Gtk.EventSequenceState.CLAIMED)
             surface.begin_resize(edge, device, 1, x, y, timestamp)
 
+    def _on_legacy_event(self, _ctrl: Gtk.EventControllerLegacy, event: Gdk.Event) -> bool:
+        try:
+            if event.get_event_type() == Gdk.EventType.BUTTON_RELEASE and event.get_button() == 1:
+                self._last_press_mono = 0.0
+                self._last_press = (None, 0.0, 0.0, 0)
+        except Exception:
+            pass
+        return False
+
     def window_begin_drag(self) -> bool:
-        """Initiate native Wayland/X11 window move using the latest pointer press serial."""
-        if self._last_n_press >= 2:
+        """Initiate native Wayland/X11 window move using the latest active pointer press serial."""
+        if self._last_n_press >= 2 or self.is_fullscreen():
+            return False
+        if self._last_press_mono <= 0.0 or (time.monotonic() - self._last_press_mono) > 0.45:
             return False
         surface = self.get_surface()
         device, x, y, timestamp = self._last_press
+        self._last_press_mono = 0.0
+        self._last_press = (None, 0.0, 0.0, 0)
         if isinstance(surface, Gdk.Toplevel) and device is not None:
             surface.begin_move(device, 1, x, y, timestamp)
         return False
@@ -547,6 +572,7 @@ class AetherWindow(Gtk.ApplicationWindow):
         replace_download_id: str = "",
         hidden_first: bool = False,
         unwrap_mode: bool = False,
+        skip_preintercept: bool = False,
     ) -> None:
         self.capture_manager.open_url(
             url,
@@ -555,12 +581,16 @@ class AetherWindow(Gtk.ApplicationWindow):
             replace_download_id=replace_download_id,
             hidden_first=hidden_first,
             unwrap_mode=unwrap_mode,
+            skip_preintercept=skip_preintercept,
         )
 
     def clear_capture_session(self, callback: Callable[[], None] | None = None) -> None:
         self.capture_manager.clear_session_data(on_done=callback)
 
-    def _on_close_request(self, *_args: object) -> bool:
+    def _shutdown_resources(self) -> None:
+        if self._resources_shut_down:
+            return
+        self._resources_shut_down = True
         if self._clip_cancellable is not None:
             try:
                 self._clip_cancellable.cancel()
@@ -576,6 +606,20 @@ class AetherWindow(Gtk.ApplicationWindow):
         self.capture_manager.close_window(force=True)
         self.downloader.shutdown()
         self.db.close()
+
+    def restart_app(self) -> bool:
+        """Request a clean GTK/D-Bus exit followed by re-exec in main.py."""
+        app = self.get_application()
+        if app is not None:
+            app._restart_requested = True  # type: ignore[attr-defined]
+        self._shutdown_resources()
+        self.close()
+        if app is not None:
+            app.quit()
+        return False
+
+    def _on_close_request(self, *_args: object) -> bool:
+        self._shutdown_resources()
         return False
 
 
@@ -588,6 +632,7 @@ class AetherApplication(Gtk.Application):
             flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
         self._window: AetherWindow | None = None
+        self._restart_requested: bool = False
 
     def _on_window_destroy(self, *_args: object) -> None:
         self._window = None
@@ -603,12 +648,13 @@ class AetherApplication(Gtk.Application):
         args = command_line.get_arguments()[1:]
         if args and self._window is not None:
             window = self._window
-            resolved_items: list[tuple[str, str]] = []
+            resolved_items: list[tuple[str, str, str]] = []
             _URL_PREFIXES = ("http://", "https://", "ftp://", "ftps://", "magnet:", "data:")
             for arg in args:
-                low = str(arg or "").strip().lower()
+                raw_arg = str(arg or "")
+                low = raw_arg.strip().lower()
                 if low.startswith(_URL_PREFIXES):
-                    resolved_items.append(("text", arg))
+                    resolved_items.append(("text", raw_arg, raw_arg))
                     continue
                 local_path: str | None = None
                 try:
@@ -618,14 +664,14 @@ class AetherApplication(Gtk.Application):
                 except Exception:
                     local_path = None
                 if local_path:
-                    resolved_items.append(("path", local_path))
+                    resolved_items.append(("path", local_path, raw_arg))
                 else:
-                    resolved_items.append(("text", arg))
+                    resolved_items.append(("text", raw_arg, raw_arg))
 
             def _process_cli_args() -> None:
                 collected: list[str] = []
                 got_torrent = False
-                for kind, val in resolved_items:
+                for kind, val, raw_arg in resolved_items:
                     if kind == "path":
                         p = Path(val)
                         try:
@@ -640,36 +686,42 @@ class AetherApplication(Gtk.Application):
                                     continue
                         except OSError:
                             pass
-                    collected.append(val)
+                    collected.append(raw_arg)
                 joined = "\n".join(collected)
-                got_links = False
-                if joined.strip():
-                    got_links = window.bridge.grab_links_from_text(joined, source="cli") > 0
-                if got_torrent or got_links:
+                if got_torrent:
+                    toast_payload = {
+                        "type": "info",
+                        "title": "Torrent Opened",
+                        "message": "Staged .torrent file in LinkGrabber.",
+                    }
                     emit_nav = False
+                    emit_toast = False
                     vlock = getattr(window, "_view_lock", None)
                     if vlock is not None:
                         with vlock:
                             if not getattr(window, "_ui_initialized", False):
-                                window._pending_view = "grabber"
+                                if not getattr(window, "_pending_view", ""):
+                                    window._pending_view = "grabber"
+                                if hasattr(window, "_pending_toasts"):
+                                    window._pending_toasts.append(toast_payload)
                             else:
                                 emit_nav = True
+                                emit_toast = True
                     else:
                         if not getattr(window, "_ui_initialized", False):
-                            window._pending_view = "grabber"
+                            if not getattr(window, "_pending_view", ""):
+                                window._pending_view = "grabber"
+                            if hasattr(window, "_pending_toasts"):
+                                window._pending_toasts.append(toast_payload)
                         else:
                             emit_nav = True
+                            emit_toast = True
                     if emit_nav:
                         window.bridge.emit_event("navigate_view", {"view": "grabber"})
-                if got_torrent:
-                    window.bridge.emit_event(
-                        "toast",
-                        {
-                            "type": "info",
-                            "title": "Torrent Opened",
-                            "message": "Staged .torrent file in LinkGrabber.",
-                        },
-                    )
+                    if emit_toast:
+                        window.bridge.emit_event("toast", toast_payload)
+                if joined.strip():
+                    window.bridge.grab_links_from_text(joined, source="cli")
 
             threading.Thread(target=_process_cli_args, name="aether-cli-args", daemon=True).start()
         return 0

@@ -1,7 +1,7 @@
 # PyGObject (GTK4, WebKitGTK 6.0) must come from your distro packages.
+# Optional JS runtime (installed best-effort as binary wheel by install.sh / build-release.sh): deno
 yt-dlp
 yt-dlp-ejs
-deno
 httpx
 beautifulsoup4
 lxml

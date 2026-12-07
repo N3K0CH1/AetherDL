@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -29,8 +32,20 @@ class MegaQuotaExceeded(RuntimeError):
     """Raised when MEGA returns HTTP 509 Bandwidth Limit Exceeded."""
 
     def __init__(self, wait_seconds: int, message: str = "") -> None:
-        self.wait_seconds = max(60, int(wait_seconds))
+        self.wait_seconds = max(5, int(wait_seconds))
         super().__init__(message or f"MEGA bandwidth quota exceeded (resets in {self.wait_seconds}s)")
+
+
+class MegaPermanentError(RuntimeError):
+    """Raised on non-retryable MEGA API errors (deleted, suspended, wrong key)."""
+
+    no_retry = True
+
+
+_MEGA_PERMANENT_CODES = frozenset({-2, -9, -11, -14, -16})
+MEGA_FOLDER_MAX_ITEMS = 500
+MEGA_MULTI_CHUNK_THRESHOLD = 2 * 1024 * 1024  # 2 MiB
+MEGA_COALESCE_BYTES = 256 * 1024  # 256 KiB
 
 
 def mega_b64decode(s: str) -> bytes:
@@ -47,13 +62,11 @@ def mega_b64encode(data: bytes) -> str:
 
 def split_file_key(raw_key: bytes) -> tuple[bytes, bytes]:
     """Split a 32-byte MEGA file key into (16-byte AES key, 8-byte CTR nonce)."""
-    if len(raw_key) < 24:
+    if len(raw_key) < 32:
         raise ValueError("Invalid MEGA file key length")
-    if len(raw_key) >= 32:
-        aes_key = bytes(raw_key[i] ^ raw_key[i + 16] for i in range(16))
-        iv_nonce = raw_key[16:24]
-        return aes_key, iv_nonce
-    return raw_key[:16], b"\x00" * 8
+    aes_key = bytes(raw_key[i] ^ raw_key[i + 16] for i in range(16))
+    iv_nonce = raw_key[16:24]
+    return aes_key, iv_nonce
 
 
 def decrypt_attr(attr_b64: str, aes_key: bytes) -> dict[str, Any]:
@@ -157,6 +170,8 @@ def fetch_mega_file_download(file_id: str, raw_key: bytes, folder_id: str = "") 
     if isinstance(data, int) and data < 0:
         if data == -17:
             raise MegaQuotaExceeded(3600)
+        if data in _MEGA_PERMANENT_CODES:
+            raise MegaPermanentError(_api_error_message(data))
         raise RuntimeError(_api_error_message(data))
     if not isinstance(data, list) or not data:
         raise RuntimeError("Unexpected response from MEGA API")
@@ -164,6 +179,8 @@ def fetch_mega_file_download(file_id: str, raw_key: bytes, folder_id: str = "") 
     if isinstance(entry, int) and entry < 0:
         if entry == -17:
             raise MegaQuotaExceeded(3600)
+        if entry in _MEGA_PERMANENT_CODES:
+            raise MegaPermanentError(_api_error_message(entry))
         raise RuntimeError(_api_error_message(entry))
 
     dl_url = str(entry.get("g") or "").strip()
@@ -296,12 +313,18 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
                 raise RuntimeError(f"MEGA folder API returned HTTP {resp.status_code}")
             data = resp.json()
         if isinstance(data, int) and data < 0:
+            if data == -17:
+                raise MegaQuotaExceeded(3600)
             raise RuntimeError(_api_error_message(data))
         entry = data[0] if isinstance(data, list) and data else {}
         if isinstance(entry, int) and entry < 0:
+            if entry == -17:
+                raise MegaQuotaExceeded(3600)
             raise RuntimeError(_api_error_message(entry))
         nodes = entry.get("f") if isinstance(entry, dict) else []
         if isinstance(nodes, int) and nodes < 0:
+            if nodes == -17:
+                raise MegaQuotaExceeded(3600)
             raise RuntimeError(_api_error_message(nodes))
         nodes = nodes or []
 
@@ -333,6 +356,8 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
             except Exception:
                 pass
 
+        total_file_nodes = 0
+        truncated_count = 0
         for node in nodes:
             if not isinstance(node, dict):
                 continue
@@ -344,6 +369,10 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
             if ntype != 0:
                 continue
             if only_sub and nid != only_sub:
+                continue
+            total_file_nodes += 1
+            if len(items) >= MEGA_FOLDER_MAX_ITEMS:
+                truncated_count += 1
                 continue
             try:
                 first_k = raw_k.split("/", 1)[0]
@@ -378,11 +407,27 @@ def resolve_mega_url(url: str) -> list[GrabbedItem]:
                     status="ready",
                 )
             )
-            if len(items) >= 150:
-                break
 
         for it in items:
             it.package_name = folder_name
+
+        if truncated_count > 0:
+            items.append(
+                GrabbedItem(
+                    url=url,
+                    resolved_url=url,
+                    filename=f"+ {truncated_count} more files in folder (limit {MEGA_FOLDER_MAX_ITEMS})",
+                    package_name=folder_name,
+                    engine="mega",
+                    host_key="mega",
+                    selected=False,
+                    status="error",
+                    error=(
+                        f"MEGA folder contains {total_file_nodes} files; staged the first "
+                        f"{MEGA_FOLDER_MAX_ITEMS} files to keep LinkGrabber responsive."
+                    ),
+                )
+            )
 
         if items:
             return items
@@ -436,7 +481,7 @@ def parse_retry_after_header(headers: Any) -> tuple[int, bool]:
     """
     raw = str(headers.get("x-mega-time-left") or headers.get("retry-after") or "").strip()
     if raw.isdigit():
-        return max(60, int(raw)), True
+        return max(1, int(raw)), True
     if raw:
         try:
             from datetime import datetime, timezone
@@ -447,7 +492,7 @@ def parse_retry_after_header(headers: Any) -> tuple[int, bool]:
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
                 delta = int(round((dt - datetime.now(timezone.utc)).total_seconds()))
-                return max(60, delta), True
+                return max(1, delta), True
         except Exception:
             pass
     return 3600, False
@@ -459,6 +504,233 @@ def parse_mega_time_left(headers: Any) -> int:
     return wait_s
 
 
+def _pwrite_all(fd: int, data: bytes | bytearray | memoryview, offset: int) -> None:
+    """Write all bytes at `offset`, looping cleanly on short POSIX pwrite(2) writes (FUSE/NFS)."""
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.pwrite(fd, view[written:], offset + written)
+        if n <= 0:
+            raise OSError("Short pwrite returned 0 bytes")
+        written += n
+
+
+def _stream_mega_parallel(
+    dl_url: str,
+    aes_key: bytes,
+    iv_nonce: bytes,
+    part_path: Path,
+    total_size: int,
+    num_chunks: int,
+    consume_rate: Callable[[int, Callable[[], bool]], None],
+    should_stop: Callable[[], bool],
+    on_chunk: Callable[[int, int], None],
+    on_head_bytes: Callable[[bytes, int], None] | None = None,
+    preallocate_fn: Callable[[int, int], None] | None = None,
+    on_chunks_update: Callable[[list[dict[str, int]], int, int], None] | None = None,
+) -> bool:
+    """Download and AES-128-CTR decrypt a MEGA file across parallel Range workers.
+
+    Returns True if completed or cleanly paused/cancelled; returns False to signal
+    clean step-down to single-stream mode (e.g. if storage node rejects parallel sockets).
+    """
+    step = total_size // num_chunks
+    chunks: list[dict[str, int]] = []
+    for idx in range(num_chunks):
+        c_start = idx * step
+        c_end = (total_size - 1) if idx == num_chunks - 1 else (c_start + step - 1)
+        chunks.append({"id": idx, "start": c_start, "end": c_end, "current": c_start})
+
+    cb_lock = threading.Lock()
+    if on_chunks_update is not None:
+        with cb_lock:
+            on_chunks_update([dict(ch) for ch in chunks], 0, total_size)
+
+    fd: int | None = None
+    try:
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+        if preallocate_fn is not None:
+            preallocate_fn(fd, total_size)
+        else:
+            os.ftruncate(fd, total_size)
+    except Exception:
+        if fd is not None:
+            try:
+                os.ftruncate(fd, 0)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if on_chunks_update is not None:
+            with cb_lock:
+                on_chunks_update([], 0, total_size)
+        raise
+
+    try:
+        lock = threading.Lock()
+        abort_ev = threading.Event()
+        downshift_ev = threading.Event()
+        errors: list[Exception] = []
+        head_buf = bytearray()
+        head_done = [False]
+        last_report = [0.0]
+
+        def w_stop() -> bool:
+            return should_stop() or abort_ev.is_set() or downshift_ev.is_set()
+
+        def worker(chunk_idx: int) -> None:
+            c = chunks[chunk_idx]
+            end = c["end"]
+            pos = c["current"]
+            dec, _ = make_ctr_decryptor(aes_key, iv_nonce, offset=pos)
+            buf = bytearray()
+            last_flush = time.monotonic()
+
+            def _flush_buf() -> None:
+                nonlocal pos, last_flush
+                if not buf:
+                    return
+                plain = dec.update(bytes(buf))
+                buf.clear()
+                _pwrite_all(fd, plain, pos)
+                prev_pos = pos
+                pos += len(plain)
+                last_flush = time.monotonic()
+                if chunk_idx == 0 and on_head_bytes is not None and not head_done[0] and prev_pos < 8192:
+                    if prev_pos == len(head_buf):
+                        head_buf.extend(plain[: max(0, 8192 - len(head_buf))])
+                        if len(head_buf) >= 64:
+                            on_head_bytes(bytes(head_buf), total_size)
+                            if len(head_buf) >= 8192:
+                                head_done[0] = True
+                    else:
+                        head_done[0] = True
+                now_t = time.monotonic()
+                report_done: int | None = None
+                snap_ch: list[dict[str, int]] | None = None
+                with lock:
+                    c["current"] = pos
+                    if (now_t - last_report[0]) >= 0.12 or pos > end:
+                        last_report[0] = now_t
+                        report_done = sum(ch["current"] - ch["start"] for ch in chunks)
+                        if on_chunks_update is not None:
+                            snap_ch = [dict(ch) for ch in chunks]
+                if report_done is not None:
+                    with cb_lock:
+                        if on_chunks_update is not None and snap_ch is not None:
+                            on_chunks_update(snap_ch, report_done, total_size)
+                        else:
+                            on_chunk(report_done, total_size)
+
+            with httpx.Client(
+                follow_redirects=True,
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                headers={"User-Agent": USER_AGENT},
+            ) as cli:
+                with cli.stream("GET", dl_url, headers={"Range": f"bytes={pos}-{end}"}) as resp:
+                    if resp.status_code == 509:
+                        raise MegaQuotaExceeded(parse_mega_time_left(resp.headers))
+                    if resp.status_code in (429, 503, 502, 200):
+                        downshift_ev.set()
+                        return
+                    if resp.status_code != 206:
+                        raise RuntimeError(f"MEGA stream returned HTTP {resp.status_code}")
+                    cr = resp.headers.get("content-range") or ""
+                    m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
+                    if m_cr and int(m_cr.group(1)) != pos:
+                        downshift_ev.set()
+                        return
+                    for enc_chunk in resp.iter_bytes(chunk_size=None):
+                        if not enc_chunk:
+                            continue
+                        if w_stop():
+                            _flush_buf()
+                            return
+                        rem = (end - (pos + len(buf))) + 1
+                        if rem <= 0:
+                            break
+                        if len(enc_chunk) > rem:
+                            enc_chunk = enc_chunk[:rem]
+                        consume_rate(len(enc_chunk), w_stop)
+                        if w_stop():
+                            _flush_buf()
+                            return
+                        buf.extend(enc_chunk)
+                        if len(buf) >= MEGA_COALESCE_BYTES or (time.monotonic() - last_flush) >= 0.1 or (pos + len(buf)) > end:
+                            _flush_buf()
+                        if pos > end:
+                            break
+                    _flush_buf()
+                    if not w_stop():
+                        tail = dec.finalize()
+                        if tail and pos <= end:
+                            tail = tail[: (end - pos) + 1]
+                            _pwrite_all(fd, tail, pos)
+                            pos += len(tail)
+                            with lock:
+                                c["current"] = pos
+            if pos <= end and not w_stop():
+                raise RuntimeError(f"Incomplete MEGA chunk {chunk_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)")
+
+        with ThreadPoolExecutor(max_workers=num_chunks) as pool:
+            futs = [pool.submit(worker, i) for i in range(num_chunks)]
+            for f in futs:
+                try:
+                    f.result()
+                except Exception as exc:
+                    errors.append(exc)
+                    abort_ev.set()
+
+        def _truncate_to_prefix() -> int:
+            prefix = 0
+            for ch in chunks:
+                if ch["start"] != prefix:
+                    break
+                prefix = ch["current"]
+                if ch["current"] <= ch["end"]:
+                    break
+            os.ftruncate(fd, prefix)
+            with cb_lock:
+                if on_chunks_update is not None:
+                    on_chunks_update([], prefix, total_size)
+                else:
+                    on_chunk(prefix, total_size)
+            return prefix
+
+        quota_err = next((e for e in errors if isinstance(e, MegaQuotaExceeded)), None)
+        if quota_err is not None:
+            _truncate_to_prefix()
+            raise quota_err
+
+        if should_stop():
+            # Preserve contiguous prefix from chunk 0 so single-stream resume works cleanly
+            _truncate_to_prefix()
+            return True
+
+        if downshift_ev.is_set() or errors:
+            _truncate_to_prefix()
+            if downshift_ev.is_set():
+                return False
+            raise errors[0]
+
+        final_done = sum(ch["current"] - ch["start"] for ch in chunks)
+        with cb_lock:
+            if on_chunks_update is not None:
+                on_chunks_update([dict(ch) for ch in chunks], final_done, total_size)
+            else:
+                on_chunk(final_done, total_size)
+        if final_done < total_size:
+            _truncate_to_prefix()
+            raise RuntimeError(f"Incomplete MEGA parallel stream ({final_done} / {total_size} bytes received)")
+        return True
+    finally:
+        os.close(fd)
+
+
 def stream_mega_file(
     url: str,
     resolved_url: str,
@@ -466,8 +738,15 @@ def stream_mega_file(
     consume_rate: Callable[[int, Callable[[], bool]], None],
     should_stop: Callable[[], bool],
     on_chunk: Callable[[int, int], None],
+    *,
+    max_chunks: int = 1,
+    expected_size: int = 0,
+    expected_filename: str = "",
+    on_head_bytes: Callable[[bytes, int], None] | None = None,
+    preallocate_fn: Callable[[int, int], None] | None = None,
+    on_chunks_update: Callable[[list[dict[str, int]], int, int], None] | None = None,
 ) -> tuple[str, int]:
-    """Download and decrypt a MEGA file with Range resume and HTTP 509 quota handling."""
+    """Download and decrypt a MEGA file with Range resume, parallel AES-CTR chunks, and HTTP 509 cooldown."""
     parsed = parse_mega_url(url)
     if not parsed:
         raise RuntimeError("Invalid MEGA URL")
@@ -480,32 +759,89 @@ def stream_mega_file(
         if len(parts) == 2:
             folder_id, file_id = parts[0], parts[1]
 
-    meta = fetch_mega_file_download(file_id, raw_key, folder_id=folder_id)
-    dl_url = meta["dl_url"]
-    total_size = int(meta["size"])
-    aes_key = meta["aes_key"]
-    iv_nonce = meta["iv_nonce"]
-    filename = meta["filename"]
+    # Reuse already-resolved direct gfs stream URL for single files to skip redundant MEGA API roundtrip
+    if (
+        resolved_url.startswith(("http://", "https://"))
+        and resolved_url != url
+        and parse_mega_url(resolved_url) is None
+        and not folder_id
+        and expected_size > 0
+        and expected_filename
+    ):
+        aes_key, iv_nonce = split_file_key(raw_key)
+        dl_url = resolved_url
+        total_size = int(expected_size)
+        filename = expected_filename
+    else:
+        meta = fetch_mega_file_download(file_id, raw_key, folder_id=folder_id)
+        dl_url = meta["dl_url"]
+        total_size = int(meta["size"])
+        aes_key = meta["aes_key"]
+        iv_nonce = meta["iv_nonce"]
+        filename = meta["filename"]
 
     part_path.parent.mkdir(parents=True, exist_ok=True)
-    last_exc: Exception | None = None
-    for attempt in range(3):
-        if should_stop():
-            break
-        existing = part_path.stat().st_size if part_path.exists() else 0
-        if existing > total_size > 0:
-            existing = 0
-
-        if existing == total_size and total_size > 0:
-            on_chunk(existing, total_size)
-            return filename, total_size
-
-        headers = {"User-Agent": USER_AGENT}
-        if existing > 0:
-            headers["Range"] = f"bytes={existing}-"
-
+    # Try parallel AES-CTR Range streaming for fresh multi-MiB transfers (capped at 4 sockets for MEGA stability)
+    eff_parallel = max(1, min(int(max_chunks or 1), 4))
+    existing_init = part_path.stat().st_size if part_path.exists() else 0
+    if (
+        eff_parallel > 1
+        and total_size >= MEGA_MULTI_CHUNK_THRESHOLD
+        and existing_init == 0
+        and not should_stop()
+    ):
+        on_chunk(0, total_size)  # Triggers upfront disk-space check before opening parallel sockets
         try:
-            with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            done_parallel = _stream_mega_parallel(
+                dl_url,
+                aes_key,
+                iv_nonce,
+                part_path,
+                total_size,
+                eff_parallel,
+                consume_rate=consume_rate,
+                should_stop=should_stop,
+                on_chunk=on_chunk,
+                on_head_bytes=on_head_bytes,
+                preallocate_fn=preallocate_fn,
+                on_chunks_update=on_chunks_update,
+            )
+            if done_parallel:
+                return filename, total_size
+        except (MegaQuotaExceeded, MegaPermanentError):
+            raise
+        except Exception as exc:
+            if getattr(exc, "no_retry", False) or should_stop():
+                raise
+            # Refresh URL once and fall through cleanly to single-stream resume
+            try:
+                meta = fetch_mega_file_download(file_id, raw_key, folder_id=folder_id)
+                dl_url = meta["dl_url"]
+                if meta["size"] > 0:
+                    total_size = int(meta["size"])
+            except (MegaQuotaExceeded, MegaPermanentError):
+                raise
+            except Exception:
+                pass
+
+    last_exc: Exception | None = None
+    with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+        for attempt in range(3):
+            if should_stop():
+                break
+            existing = part_path.stat().st_size if part_path.exists() else 0
+            if existing > total_size > 0:
+                existing = 0
+
+            if existing == total_size and total_size > 0:
+                on_chunk(existing, total_size)
+                return filename, total_size
+
+            headers = {"User-Agent": USER_AGENT}
+            if existing > 0:
+                headers["Range"] = f"bytes={existing}-"
+
+            try:
                 with client.stream("GET", dl_url, headers=headers) as resp:
                     if resp.status_code == 509:
                         wait_s = parse_mega_time_left(resp.headers)
@@ -524,20 +860,45 @@ def stream_mega_file(
                     dec, _ = make_ctr_decryptor(aes_key, iv_nonce, offset=offset)
 
                     written = offset
-                    with open(part_path, mode) as fp:
-                        for enc_chunk in resp.iter_bytes(chunk_size=65536):
+                    head_buf = bytearray()
+                    head_sent = offset > 0
+                    enc_buf = bytearray()
+                    last_flush = time.monotonic()
+
+                    def _flush_single(fp_obj: Any, force_report: bool = False) -> None:
+                        nonlocal written, last_flush, head_sent
+                        if enc_buf:
+                            plain_chunk = dec.update(bytes(enc_buf))
+                            enc_buf.clear()
+                            fp_obj.write(plain_chunk)
+                            prev_written = written
+                            written += len(plain_chunk)
+                            if not head_sent and on_head_bytes is not None and prev_written < 8192:
+                                head_buf.extend(plain_chunk[: max(0, 8192 - len(head_buf))])
+                                if len(head_buf) >= 64:
+                                    on_head_bytes(bytes(head_buf), total_size)
+                                    if len(head_buf) >= 8192:
+                                        head_sent = True
+                        now_f = time.monotonic()
+                        if force_report or (now_f - last_flush) >= 0.1:
+                            last_flush = now_f
+                            on_chunk(written, total_size)
+
+                    with open(part_path, mode, buffering=1024 * 1024) as fp:
+                        for enc_chunk in resp.iter_bytes(chunk_size=None):
+                            if not enc_chunk:
+                                continue
                             if should_stop():
+                                _flush_single(fp, force_report=True)
                                 break
                             consume_rate(len(enc_chunk), should_stop)
                             if should_stop():
+                                _flush_single(fp, force_report=True)
                                 break
-                            plain_chunk = dec.update(enc_chunk)
-                            fp.write(plain_chunk)
-                            prev_written = written
-                            written += len(plain_chunk)
-                            if prev_written < 8192 and written >= 64:
-                                fp.flush()
-                            on_chunk(written, total_size)
+                            enc_buf.extend(enc_chunk)
+                            if len(enc_buf) >= MEGA_COALESCE_BYTES or (time.monotonic() - last_flush) >= 0.1:
+                                _flush_single(fp, force_report=True)
+                        _flush_single(fp, force_report=True)
                         if not should_stop():
                             tail = dec.finalize()
                             if tail:
@@ -552,24 +913,28 @@ def stream_mega_file(
                             f"Incomplete MEGA stream ({written} / {total_size} bytes received)"
                         )
                     return filename, total_size
-        except MegaQuotaExceeded:
-            raise
-        except (httpx.HTTPError, OSError, RuntimeError) as exc:
-            last_exc = exc
-            if should_stop() or attempt >= 2:
+            except (MegaQuotaExceeded, MegaPermanentError):
                 raise
-            # Refresh temporary MEGA download URL before retrying
-            try:
-                meta = fetch_mega_file_download(file_id, raw_key, folder_id=folder_id)
-                dl_url = meta["dl_url"]
-            except MegaQuotaExceeded:
-                raise
-            except Exception:
-                pass
-            for _ in range(10):
-                if should_stop():
-                    return filename, total_size
-                time.sleep(0.15)
+            except (httpx.HTTPError, OSError, RuntimeError) as exc:
+                if getattr(exc, "no_retry", False):
+                    raise
+                last_exc = exc
+                if should_stop() or attempt >= 2:
+                    raise
+                # Refresh temporary MEGA download URL before retrying (propagate permanent/quota errors!)
+                try:
+                    meta = fetch_mega_file_download(file_id, raw_key, folder_id=folder_id)
+                    dl_url = meta["dl_url"]
+                    if meta["size"] > 0:
+                        total_size = int(meta["size"])
+                except (MegaQuotaExceeded, MegaPermanentError):
+                    raise
+                except Exception:
+                    pass
+                for _ in range(10):
+                    if should_stop():
+                        return filename, total_size
+                    time.sleep(0.15)
 
     if last_exc is not None and not should_stop():
         raise last_exc

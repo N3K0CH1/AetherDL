@@ -135,7 +135,7 @@ class AetherCoreTests(unittest.TestCase):
 
     def test_developer_and_version_constants(self) -> None:
         self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.4.1")
+        self.assertEqual(APP_VERSION, "1.5.0")
         self.assertEqual(TAGLINE, "Universal Download Manager")
         self.assertNotIn("Liquid-Glass", TAGLINE)
 
@@ -676,7 +676,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.4.1")
+                self.assertEqual(init_data["app"]["version"], "1.5.0")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -2512,7 +2512,7 @@ class AetherCoreTests(unittest.TestCase):
         ):
             aria.ensure_running()
             aria._proc = None
-        for flag in ("--connect-timeout=4", "--bt-tracker-connect-timeout=4", "--dht-message-timeout=2", "--bt-request-peer-speed-limit=1M", "--max-concurrent-downloads=16"):
+        for flag in ("--connect-timeout=4", "--bt-tracker-connect-timeout=4", "--dht-message-timeout=2", "--bt-request-peer-speed-limit=50M", "--max-concurrent-downloads=16"):
             self.assertIn(flag, aria_cmd)
         self.assertNotIn("--bt-tracker-interval=30", aria_cmd)
 
@@ -3952,7 +3952,7 @@ class AetherCoreTests(unittest.TestCase):
         self.assertIn("function inspectDownload(", app_js)
         self.assertIn("--hairline-border:", styles_css)
         self.assertIn(".sidebar-scroll", styles_css)
-        self.assertIn("@media (max-width: 1180px)", styles_css)
+        self.assertIn("@media (max-width: 1260px)", styles_css)
 
     def test_v132_deep_qc_fixes_and_ui_polish(self) -> None:
         """v1.3.2 deep QC pass: launcher/packaging, SpeedMeter, disk check, split archives, DB closed/etag/extracting recovery, anchored Content-Disposition, torrent private/meta/checking guards, link_analyzer FTP/redirect/audio-only, Nextcloud anchor, Debrid host_key, preintercept redirect safety & frontend UX polish."""
@@ -4210,9 +4210,9 @@ class AetherCoreTests(unittest.TestCase):
         )
         self.assertIsNone(detect_archive_encryption(b"not an archive at all"))
 
-        # 5. Settings & DB persistence for archive_passwords and password_protected
-        cfg = AppSettings.from_dict({"archive_passwords": ["  pass1 ", "", "pass2", "pass1"]})
-        self.assertEqual(cfg.archive_passwords, ["pass1", "pass2"])
+        # 5. Settings & DB persistence for archive_passwords (preserves intentional spaces, strips blank/CR/LF) and password_protected
+        cfg = AppSettings.from_dict({"archive_passwords": ["  pass1 ", "", "   ", "pass2\r\n", "  pass1 "]})
+        self.assertEqual(cfg.archive_passwords, ["  pass1 ", "pass2"])
 
         # Build a valid ZipCrypto-encrypted ZIP in pure Python (supported by stdlib zipfile.extractall)
         def _make_encrypted_zip(filename: str, content: bytes, password: str) -> bytes:

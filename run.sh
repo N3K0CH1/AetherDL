@@ -5,12 +5,23 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || python3 -c 'import
 SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
 export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
-if [[ -x "$SCRIPT_DIR/.venv/bin/python" ]] && "$SCRIPT_DIR/.venv/bin/python" -c "import sys" >/dev/null 2>&1; then
+if [[ -x "$SCRIPT_DIR/.venv/bin/python" ]] && "$SCRIPT_DIR/.venv/bin/python" -c "import sys, gi, httpx" >/dev/null 2>&1; then
+  export PATH="$SCRIPT_DIR/.venv/bin:$PATH"
   PY="$SCRIPT_DIR/.venv/bin/python"
 else
-  if [[ -L "$SCRIPT_DIR/.venv/bin/python" ]]; then
-    echo "Warning: AetherDL's virtualenv Python symlink is broken (distro Python may have upgraded). Re-run install.sh to rebuild .venv; falling back to system python3." >&2
+  if [[ -e "$SCRIPT_DIR/.venv/bin/python" || -L "$SCRIPT_DIR/.venv/bin/python" ]]; then
+    echo "Warning: AetherDL's virtualenv Python is broken or out of date (distro Python may have upgraded). Re-run install.sh to rebuild .venv; falling back to system Python." >&2
   fi
-  PY="python3"
+  if command -v python3 >/dev/null 2>&1 && python3 -c "import sys, gi, httpx" >/dev/null 2>&1; then
+    PY="python3"
+  elif [[ -x "/usr/bin/python3" ]] && /usr/bin/python3 -c "import sys, gi, httpx" >/dev/null 2>&1; then
+    PY="/usr/bin/python3"
+  elif command -v python3 >/dev/null 2>&1 && python3 -c "import gi" >/dev/null 2>&1; then
+    PY="python3"
+  elif [[ -x "/usr/bin/python3" ]] && /usr/bin/python3 -c "import gi" >/dev/null 2>&1; then
+    PY="/usr/bin/python3"
+  else
+    PY="python3"
+  fi
 fi
 exec "$PY" -m aether_dl.main "$@"

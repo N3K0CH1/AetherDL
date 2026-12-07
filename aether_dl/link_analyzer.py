@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import ftplib
+import html as html_lib
 import itertools
 import mimetypes
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
@@ -17,7 +19,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .cookies import load_cookie_jar, ydl_cookie_opts
-from .debrid import is_debrid_only_host
+from .debrid import is_debrid_only_host, is_debrid_supported_host, unrestrict_link
 from .host_resolvers import is_file_host, resolve_file_host
 from .mega_engine import resolve_mega_url
 from .models import GrabbedItem
@@ -62,9 +64,16 @@ URL_REGEX = re.compile(
     re.IGNORECASE,
 )
 B64_CANDIDATE_REGEX = re.compile(
-    r"(?<![A-Za-z0-9+/])(aHR0cHM6Ly[A-Za-z0-9+/=]{8,}|aHR0cDov[A-Za-z0-9+/=]{8,}|ZnRwOi8v[A-Za-z0-9+/=]{8,})(?![A-Za-z0-9+/=])"
+    r"(?<![A-Za-z0-9+/])(aHR0cHM6Ly[A-Za-z0-9+/=]{8,}|aHR0cDov[A-Za-z0-9+/=]{8,}|ZnRwczovL[w-z0-9+/][A-Za-z0-9+/=]{7,}|ZnRwOi8v[A-Za-z0-9+/=]{8,}|bWFnbmV0Oj[A-Za-z0-9+/=]{8,})(?![A-Za-z0-9+/=])"
 )
 RANGE_PATTERN_REGEX = re.compile(r"\[(\d{1,5})-(\d{1,5})\]")
+_YTDLP_EXTRACT_SEMAPHORE = threading.Semaphore(3)
+_NON_MEDIA_BINARY_EXTS: frozenset[str] = frozenset({
+    ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".zst",
+    ".iso", ".img", ".dmg", ".exe", ".msi", ".deb", ".rpm", ".apk", ".appimage",
+    ".pkg", ".bin", ".pdf", ".epub", ".docx", ".xlsx", ".pptx", ".torrent",
+})
+_DEEP_SCAN_SKIP_EXTS: frozenset[str] = frozenset({".json", ".xml", ".svg", ".webp", ".ico", ".css", ".js"})
 
 KNOWN_MEDIA_HOSTS = (
     "youtube.com",
@@ -224,29 +233,34 @@ def unwrap_redirect_chain(url: str, cookies: Any = None, max_hops: int = 8) -> t
     """Resolve chained shorteners/redirectors statically; return (final_url, needs_interactive_capture)."""
     current = url
     visited: set[str] = set()
-    for _ in range(max_hops):
-        if current in visited:
-            break
-        visited.add(current)
+    client_cm: Any = None
+    client: Any = None
+    try:
+        for _ in range(max_hops):
+            if current in visited:
+                break
+            visited.add(current)
 
-        if _should_check_query_redirect(current):
-            q_next = _extract_static_query_redirect(current)
-            if q_next and q_next != current:
-                current = q_next
-                continue
+            if _should_check_query_redirect(current):
+                q_next = _extract_static_query_redirect(current)
+                if q_next and q_next != current:
+                    current = q_next
+                    continue
 
-        is_ad = is_ad_shortener_host(current)
-        is_plain = _is_plain_shortener_host(current)
-        if not (is_ad or is_plain):
-            break
+            is_ad = is_ad_shortener_host(current)
+            is_plain = _is_plain_shortener_host(current)
+            if not (is_ad or is_plain):
+                break
 
-        try:
-            with httpx.Client(
-                follow_redirects=False,
-                timeout=httpx.Timeout(10.0, connect=5.0),
-                headers={"User-Agent": USER_AGENT},
-                cookies=cookies,
-            ) as client:
+            try:
+                if client is None:
+                    client_cm = httpx.Client(
+                        follow_redirects=False,
+                        timeout=httpx.Timeout(10.0, connect=5.0),
+                        headers={"User-Agent": USER_AGENT},
+                        cookies=cookies,
+                    )
+                    client = client_cm.__enter__()
                 if isinstance(httpx.Client, type):
                     with client.stream("GET", current) as r:
                         status_code = r.status_code
@@ -285,21 +299,27 @@ def unwrap_redirect_chain(url: str, cookies: Any = None, max_hops: int = 8) -> t
                                 current = dec
                                 continue
                     m_meta = re.search(
-                        r"""<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)""",
+                        r"""<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["'][^"']*url\s*=\s*([^"'\s>]+)""",
                         body,
                         re.IGNORECASE,
                     )
                     if m_meta and is_plain:
-                        nxt = urljoin(current, m_meta.group(1).strip())
+                        nxt = urljoin(current, html_lib.unescape(m_meta.group(1).strip()))
                         if nxt != current:
                             current = nxt
                             continue
-        except Exception:
-            pass
+            except Exception:
+                pass
 
-        if is_ad:
-            return current, True
-        break
+            if is_ad:
+                return current, True
+            break
+    finally:
+        if client_cm is not None:
+            try:
+                client_cm.__exit__(None, None, None)
+            except Exception:
+                pass
 
     return current, is_ad_shortener_host(current)
 
@@ -307,8 +327,11 @@ def unwrap_redirect_chain(url: str, cookies: Any = None, max_hops: int = 8) -> t
 MEDIA_QUALITY_FORMATS: list[dict[str, Any]] = [
     {"id": "best", "label": "Best Quality (Auto)", "ext": "mp4", "available": True},
     {"id": "2160p", "label": "4K Ultra HD (2160p)", "ext": "mp4", "available": True},
+    {"id": "1440p", "label": "2K QHD (1440p)", "ext": "mp4", "available": True},
     {"id": "1080p", "label": "Full HD (1080p)", "ext": "mp4", "available": True},
     {"id": "720p", "label": "HD (720p)", "ext": "mp4", "available": True},
+    {"id": "480p", "label": "SD (480p)", "ext": "mp4", "available": True},
+    {"id": "360p", "label": "360p", "ext": "mp4", "available": True},
     {"id": "audio_mp3", "label": "Audio Only (MP3 320k)", "ext": "mp3", "available": True},
     {"id": "audio_flac", "label": "Audio Only (FLAC)", "ext": "flac", "available": True},
 ]
@@ -413,32 +436,61 @@ def classify_host_speed(url: str, *, is_debrid: bool = False, engine: str = "htt
 
 
 def expand_url_pattern(url: str, max_items: int = 200) -> list[str]:
-    """Expand JDownloader-style numeric bracket patterns like file[01-10].zip."""
-    match = RANGE_PATTERN_REGEX.search(url)
-    if not match:
+    """Expand one or more JDownloader-style numeric bracket patterns like s[01-02]e[01-05].mkv."""
+    matches = list(RANGE_PATTERN_REGEX.finditer(url))
+    if not matches:
         return [url]
-    start_s, end_s = match.group(1), match.group(2)
-    start_n, end_n = int(start_s), int(end_s)
-    if end_n < start_n or (end_n - start_n + 1) > max_items:
-        return [url]
-    width = len(start_s) if start_s.startswith("0") else 0
-    prefix = url[: match.start()]
-    suffix = url[match.end() :]
-    expanded: list[str] = []
-    for num in range(start_n, end_n + 1):
-        token = str(num).zfill(width) if width > 0 else str(num)
-        expanded.append(f"{prefix}{token}{suffix}")
-    return expanded
+    # Validate total Cartesian product stays within max_items
+    total = 1
+    ranges: list[tuple[re.Match[str], int, int, int]] = []
+    for match in matches:
+        start_s, end_s = match.group(1), match.group(2)
+        start_n, end_n = int(start_s), int(end_s)
+        if end_n < start_n:
+            return [url]
+        count = end_n - start_n + 1
+        total *= count
+        if total > max_items:
+            return [url]
+        width = len(start_s) if start_s.startswith("0") else 0
+        ranges.append((match, start_n, end_n, width))
+
+    # Build literal segments & token lists left-to-right so Cartesian product reads naturally
+    import itertools
+
+    literals: list[str] = []
+    token_lists: list[list[str]] = []
+    pos = 0
+    for match, start_n, end_n, width in ranges:
+        literals.append(url[pos : match.start()])
+        token_lists.append([str(num).zfill(width) if width > 0 else str(num) for num in range(start_n, end_n + 1)])
+        pos = match.end()
+    literals.append(url[pos:])
+
+    results: list[str] = []
+    for combo in itertools.product(*token_lists):
+        parts: list[str] = []
+        for idx, tok in enumerate(combo):
+            parts.append(literals[idx])
+            parts.append(tok)
+        parts.append(literals[-1])
+        results.append("".join(parts))
+    return results
 
 
 def _decode_base64_urls(raw_text: str) -> str:
-    """Decode standalone Base64-encoded http/https/ftp URL blocks in pasted text."""
+    """Decode standalone Base64-encoded http/https/ftp/magnet URL blocks without duplicating query-embedded tokens."""
+    url_spans = [(m.start(), m.end()) for m in URL_REGEX.finditer(raw_text)]
     extras: list[str] = []
-    for cand in B64_CANDIDATE_REGEX.findall(raw_text):
+    for m in B64_CANDIDATE_REGEX.finditer(raw_text):
+        ms, me = m.start(1), m.end(1)
+        if any(us <= ms and me <= ue for us, ue in url_spans):
+            continue
+        cand = m.group(1)
         padded = cand + "=" * ((4 - len(cand) % 4) % 4)
         try:
             decoded = base64.b64decode(padded).decode("utf-8", errors="ignore").strip()
-            if decoded.startswith(("http://", "https://", "ftp://", "ftps://")):
+            if decoded.lower().startswith(("http://", "https://", "ftp://", "ftps://", "magnet:?")):
                 extras.append(decoded)
         except Exception:
             continue
@@ -1187,8 +1239,9 @@ def _ydl_extract(url: str, cookie_opts: dict[str, str]) -> tuple[dict[str, Any] 
     if cookie_opts:
         ydl_opts.update(cookie_opts)
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        with _YTDLP_EXTRACT_SEMAPHORE:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
         return info, logger.last_error
     except Exception as exc:
         err = logger.last_error or str(exc)
@@ -1210,7 +1263,8 @@ def _analyze_with_ytdlp(
     info, err_msg = _ydl_extract(url, cookie_opts)
 
     # If authenticated extraction failed on a public link, automatically retry once without cookies
-    if info is None and cookie_opts:
+    # (skip wasteful retry when yt-dlp already reported Unsupported URL)
+    if info is None and cookie_opts and "unsupported url" not in (err_msg or "").lower():
         info_no_ck, err_no_ck = _ydl_extract(url, {})
         if info_no_ck is not None:
             info = info_no_ck
@@ -1221,6 +1275,26 @@ def _analyze_with_ytdlp(
     if not info:
         if is_media_host(url):
             host = (urlparse(url).hostname or "Media").replace("www.", "")
+            low_err = (err_msg or "").lower()
+            can_verify = any(
+                kw in low_err
+                for kw in (
+                    "sign in",
+                    "bot",
+                    "cookies",
+                    "login",
+                    "log in",
+                    "age",
+                    "403",
+                    "429",
+                    "cloudflare",
+                    "captcha",
+                    "challenge",
+                    "private",
+                    "members-only",
+                    "confirm you're not a bot",
+                )
+            )
             return [
                 GrabbedItem(
                     url=url,
@@ -1230,6 +1304,7 @@ def _analyze_with_ytdlp(
                     engine="ytdlp",
                     category="video",
                     selected=False,
+                    can_open_browser=can_verify,
                     status="error",
                     error=err_msg or "Failed to extract media formats",
                 )
@@ -1357,6 +1432,7 @@ def _scrape_download_links(url: str, cookies: Any = None) -> list[GrabbedItem]:
     )[:64]
 
     found_urls: list[str] = []
+    found_magnets: list[str] = []
     seen: set[str] = set()
 
     for tag, attr in (
@@ -1374,11 +1450,41 @@ def _scrape_download_links(url: str, cookies: Any = None) -> list[GrabbedItem]:
             raw_ref = raw_ref.strip()
             if raw_ref.startswith(("#", "javascript:", "mailto:", "data:")):
                 continue
+            if raw_ref.lower().startswith("magnet:?"):
+                if raw_ref not in seen:
+                    seen.add(raw_ref)
+                    found_magnets.append(raw_ref)
+                continue
             abs_url = normalize_share_url(urljoin(base_url, raw_ref))
             if abs_url in seen:
                 continue
             has_dl_attr = tag == "a" and el.has_attr("download")
-            if is_direct_extension(abs_url) or has_dl_attr or attr == "data-download-url":
+            ext_low = Path(unquote(urlparse(abs_url).path)).suffix.lower()
+            if ext_low in _DEEP_SCAN_SKIP_EXTS and not (has_dl_attr or attr == "data-download-url"):
+                continue
+            is_deep_fh = False
+            if is_file_host(abs_url):
+                p_abs = urlparse(abs_url)
+                h_abs = (p_abs.hostname or "").lower()
+                path_abs = (p_abs.path or "").strip()
+                path_low = path_abs.lower()
+                segs = [s for s in path_abs.split("/") if s]
+                nav_words = {"login", "signin", "signup", "register", "pricing", "premium", "terms", "privacy", "about", "contact", "faq", "help", "dmca", "support", "blog", "api"}
+                if h_abs in ("mega.nz", "mega.co.nz") or h_abs.endswith((".mega.nz", ".mega.co.nz")):
+                    # Only stage direct MEGA single-file links (never folders or homepage)
+                    is_deep_fh = ("/file/" in path_low or p_abs.fragment.startswith("!")) and "/folder/" not in path_low and bool(p_abs.fragment)
+                elif h_abs in ("github.com", "www.github.com", "gitlab.com", "codeberg.org") or h_abs.endswith(".gitlab.com"):
+                    # Only stage concrete downloadable repo artifacts/files, never repo homepages
+                    is_deep_fh = any(tok in path_low for tok in ("/releases/download/", "/archive/", "/raw/", "/-/raw/", "/blob/", "/-/blob/", "/src/branch/"))
+                elif path_low.startswith(("/api/file/", "/api/download/")) and not path_low.endswith(("/info", "/thumbnail", "/preview")):
+                    is_deep_fh = True
+                elif (h_abs == "1fichier.com" or h_abs.endswith(".1fichier.com")) and bool(p_abs.query):
+                    is_deep_fh = True
+                elif segs and segs[0].lower() not in nav_words:
+                    # Skip multi-file folder/album links that cannot be fetched as a single HTTP object
+                    if not any(tok in path_low for tok in ("/folder/", "/folders/", "/album/", "/a/")):
+                        is_deep_fh = True
+            if is_direct_extension(abs_url) or has_dl_attr or attr == "data-download-url" or is_deep_fh:
                 seen.add(abs_url)
                 found_urls.append(abs_url)
 
@@ -1387,27 +1493,43 @@ def _scrape_download_links(url: str, cookies: Any = None) -> list[GrabbedItem]:
         content = str(meta.get("content") or "")
         m = re.search(r"url\s*=\s*['\"]?([^'\";\s]+)", content, re.I)
         if m:
-            abs_u = normalize_share_url(urljoin(base_url, m.group(1)))
+            abs_u = normalize_share_url(urljoin(base_url, html_lib.unescape(m.group(1))))
             if abs_u not in seen and is_direct_extension(abs_u):
                 seen.add(abs_u)
                 found_urls.append(abs_u)
 
     items: list[GrabbedItem] = []
+    for mag in found_magnets[:15]:
+        try:
+            for mt in analyze_torrent_source(mag):
+                mt.package_name = page_title
+                items.append(mt)
+        except Exception:
+            continue
     for link in found_urls[:100]:
+        p_link = urlparse(link)
+        h_link = (p_link.hostname or "").lower()
+        is_mega_link = h_link in ("mega.nz", "mega.co.nz") or h_link.endswith((".mega.nz", ".mega.co.nz"))
         fname = filename_from_url(link)
-        _rank, tier = classify_host_speed(link)
+        if is_mega_link and (fname in ("", "file", "download") or fname.lower() == h_link):
+            fname = "MEGA File"
+        elif fname.lower() == h_link and is_file_host(link):
+            hkey = host_key_from_url(link) or h_link.split(".")[0]
+            fname = f"{hkey}_download"
+        eng = "mega" if is_mega_link else "http"
+        _rank, tier = classify_host_speed(link, engine=eng)
         items.append(
             GrabbedItem(
                 url=link,
-                resolved_url=link,
+                resolved_url="" if is_mega_link else link,
                 filename=fname,
                 package_name=page_title,
                 size_bytes=0,
-                engine="http",
+                engine=eng,
                 category=infer_category(fname),
-                formats=[{"id": "best", "label": "Direct File", "ext": Path(fname).suffix.lstrip(".")}],
+                formats=[{"id": "best", "label": "MEGA" if is_mega_link else "Direct File", "ext": Path(fname).suffix.lstrip(".")}],
                 selected_format="best",
-                extra_headers={"Referer": base_url},
+                extra_headers={} if is_mega_link else {"Referer": base_url},
                 host_key=host_key_from_url(link),
                 speed_tier=tier,
                 status="ready",
@@ -1438,8 +1560,9 @@ def analyze_url(
     )
     for it in results:
         if not it.speed_tier:
-            is_deb = it.package_name.startswith("Debrid (") or any(
-                f.get("label") == "Debrid Direct" for f in (it.formats or [])
+            is_deb = it.status != "error" and (
+                it.package_name.startswith("Debrid (")
+                or any(f.get("label") == "Debrid Direct" for f in (it.formats or []))
             )
             it.speed_tier = classify_host_speed(it.url, is_debrid=is_deb, engine=it.engine)[1]
     return results
@@ -1468,6 +1591,16 @@ def _analyze_url_impl(
     host_orig = (parsed_orig.hostname or "").lower()
     if host_orig in ("mega.nz", "mega.co.nz") or host_orig.endswith((".mega.nz", ".mega.co.nz")):
         return resolve_mega_url(url)
+
+    # Fast-path direct known video/audio hosts before eagerly parsing HTTP cookie jars (yt-dlp uses ydl_cookie_opts),
+    # except outbound redirectors such as l.facebook.com / l.instagram.com / out.reddit.com which must unwrap first.
+    if is_media_host(url) and not is_file_host(url) and not _should_check_query_redirect(url):
+        return _analyze_with_ytdlp(
+            url,
+            default_quality=default_quality,
+            cookies_browser=cookies_browser,
+            cookies_file=cookies_file,
+        )
 
     cookie_jar = load_cookie_jar(cookies_browser, cookies_file)
 
@@ -1514,6 +1647,7 @@ def _analyze_url_impl(
             cookies_file=cookies_file,
         )
 
+    has_debrid = bool(debrid_provider and debrid_provider != "none" and (debrid_api_key or "").strip())
     effective_url = normalize_share_url(url)
     parsed = urlparse(effective_url)
     host_pkg = parsed.netloc.split(":")[0] or parsed_orig.netloc.split(":")[0] or "Direct Downloads"
@@ -1531,10 +1665,35 @@ def _analyze_url_impl(
             return media_items
 
     probe: dict[str, Any] | None = None
+    probe_exc: Exception | None = None
     try:
         probe = probe_http(effective_url, cookies=cookie_jar)
-    except Exception:
+    except Exception as exc:
         probe = None
+        probe_exc = exc
+
+    # If host is completely unreachable (DNS/connection/TLS error), try Debrid if supported, else fail honestly
+    if probe is None and probe_exc is not None:
+        if has_debrid and is_debrid_supported_host(url, debrid_provider, debrid_api_key) is True:
+            deb_item = unrestrict_link(debrid_provider, debrid_api_key, url)
+            if deb_item is not None and deb_item.status == "ready":
+                return [deb_item]
+        err_fname = filename_from_url(effective_url)
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=effective_url,
+                filename=err_fname,
+                package_name=host_pkg,
+                size_bytes=0,
+                engine="http",
+                category=infer_category(err_fname),
+                selected=False,
+                status="error",
+                can_open_browser=True,
+                error=f"Could not connect to server ({str(probe_exc)[:180]}). Check your connection or try 'Verify in App'.",
+            )
+        ]
 
     # 4. Direct binary/file download
     if probe is not None:
@@ -1580,10 +1739,18 @@ def _analyze_url_impl(
                 )
             ]
 
+    # 4b. Debrid fast-path for supported non-hardcoded hosters (e.g. XFileSharing .html or Cloudflare 403/503 gates)
+    debrid_match = is_debrid_supported_host(url, debrid_provider, debrid_api_key) if has_debrid else False
+    if has_debrid and debrid_match is True:
+        deb_item = unrestrict_link(debrid_provider, debrid_api_key, url)
+        if deb_item is not None and deb_item.status == "ready":
+            return [deb_item]
+
     # 5. yt-dlp universal media extractor (other 1000+ supported sites)
-    # Short-circuit definite dead HTTP 404/410/451/500/502/504 responses on non-media hosts before spawning yt-dlp
+    # Short-circuit definite dead HTTP errors and obvious binary file extensions before spawning yt-dlp
     probe_code = int(probe.get("status_code") or 200) if probe is not None else 200
-    if probe_code not in (404, 410, 451, 500, 502, 504):
+    is_non_media_binary = Path(path_lower).suffix in _NON_MEDIA_BINARY_EXTS
+    if probe_code not in (404, 410, 451, 500, 502, 504) and not is_non_media_binary:
         media_items = _analyze_with_ytdlp(
             url,
             default_quality=default_quality,
@@ -1604,6 +1771,10 @@ def _analyze_url_impl(
     if probe is not None and probe.get("status_code", 200) >= 400:
         code = int(probe["status_code"])
         can_verify = code in (401, 403, 429, 503)
+        if can_verify and has_debrid and debrid_match is None:
+            deb_item = unrestrict_link(debrid_provider, debrid_api_key, url)
+            if deb_item is not None and deb_item.status == "ready":
+                return [deb_item]
         return [
             GrabbedItem(
                 url=url,
@@ -1623,33 +1794,27 @@ def _analyze_url_impl(
                 ),
             )
         ]
-    if (
-        probe is not None
-        and probe.get("is_html")
-        and not unquote(urlparse(effective_url).path).lower().endswith((".html", ".htm", ".xhtml"))
-    ):
-        # Try configured Debrid provider for the 70+ supported hosters not hardcoded in DEBRID_ONLY_DOMAINS
-        if debrid_provider and debrid_provider != "none" and (debrid_api_key or "").strip():
-            from .debrid import unrestrict_link
-
+    if probe is not None and probe.get("is_html"):
+        if has_debrid and debrid_match is None:
             deb_item = unrestrict_link(debrid_provider, debrid_api_key, url)
             if deb_item is not None and deb_item.status == "ready":
                 return [deb_item]
-        return [
-            GrabbedItem(
-                url=url,
-                resolved_url=probe["resolved_url"],
-                filename=fallback_name,
-                package_name=host_pkg,
-                size_bytes=0,
-                engine="http",
-                category=infer_category(fallback_name),
-                selected=False,
-                status="error",
-                can_open_browser=True,
-                error="Page is an HTML webpage with no direct download link detected — click 'Verify in App' to trigger and capture the download.",
-            )
-        ]
+        if not unquote(urlparse(effective_url).path).lower().endswith((".html", ".htm", ".xhtml")):
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=probe["resolved_url"],
+                    filename=fallback_name,
+                    package_name=host_pkg,
+                    size_bytes=0,
+                    engine="http",
+                    category=infer_category(fallback_name),
+                    selected=False,
+                    status="error",
+                    can_open_browser=True,
+                    error="Page is an HTML webpage with no direct download link detected — click 'Verify in App' to trigger and capture the download.",
+                )
+            ]
 
     return [
         GrabbedItem(
@@ -1668,7 +1833,11 @@ def _analyze_url_impl(
     ]
 
 
-def get_engine_status(preferred_torrent_engine: str = "auto") -> list[dict[str, Any]]:
+def get_engine_status(
+    preferred_torrent_engine: str = "auto",
+    *,
+    bt_info: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Return installed engines and CLI tools for Help -> Supported Engines."""
     runtimes = detect_js_runtimes()
     deno_info = runtimes.get("deno")
@@ -1699,7 +1868,8 @@ def get_engine_status(preferred_torrent_engine: str = "auto") -> list[dict[str, 
         }
     )
 
-    bt_info = detect_torrent_engines(preferred_torrent_engine)
+    if bt_info is None:
+        bt_info = detect_torrent_engines(preferred_torrent_engine)
     bt_engines = bt_info["engines"]
     active_id = bt_info["active_engine"]
     active_bt = next((e for e in bt_engines if e["id"] == active_id), None)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -77,6 +79,156 @@ def _redact_secret(text: str, secret: str) -> str:
     return out
 
 
+_DOMAINS_LOCK = threading.Lock()
+_DOMAINS_FETCH_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_DOMAINS_CACHE: dict[tuple[str, str], tuple[float, frozenset[str]]] = {}
+_DOMAINS_TTL_OK = 3600.0
+_DOMAINS_TTL_ERR = 120.0
+
+
+def invalidate_domain_cache() -> None:
+    """Clear cached Debrid hoster domain lists (e.g. when provider or API key changes)."""
+    with _DOMAINS_LOCK:
+        _DOMAINS_CACHE.clear()
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or val == "":
+            return default
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_domain_strings(items: Any) -> set[str]:
+    out: set[str] = set()
+    if isinstance(items, list):
+        for entry in items:
+            if isinstance(entry, str):
+                d = entry.strip().lower().lstrip(".")
+                if d and "." in d and " " not in d:
+                    out.add(d)
+            elif isinstance(entry, dict):
+                for key in ("domains", "domain", "host", "name"):
+                    v = entry.get(key)
+                    if isinstance(v, list):
+                        out.update(_extract_domain_strings(v))
+                    elif isinstance(v, str):
+                        d = v.strip().lower().lstrip(".")
+                        if d and "." in d and " " not in d:
+                            out.add(d)
+    elif isinstance(items, dict):
+        for k, v in items.items():
+            if isinstance(v, (list, dict)):
+                out.update(_extract_domain_strings(v))
+            elif isinstance(k, str) and "." in k and " " not in k:
+                out.add(k.strip().lower().lstrip("."))
+    return out
+
+
+def get_provider_domains(provider: str, api_key: str = "") -> frozenset[str]:
+    """Return cached set of hoster domains supported by the configured Debrid provider (1h TTL, single-flight)."""
+    prov = (provider or "none").strip().lower()
+    key = (api_key or "").strip()
+    if prov == "none":
+        return frozenset()
+    if prov in ("premiumize", "torbox") and not key:
+        return frozenset()
+    key_sig = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] if prov in ("premiumize", "torbox") else ""
+    cache_key = (prov, key_sig)
+
+    now = time.monotonic()
+    with _DOMAINS_LOCK:
+        cached = _DOMAINS_CACHE.get(cache_key)
+        if cached is not None:
+            ts, doms = cached
+            ttl = _DOMAINS_TTL_OK if doms else _DOMAINS_TTL_ERR
+            if (now - ts) < ttl:
+                return doms
+        fetch_lock = _DOMAINS_FETCH_LOCKS.get(cache_key)
+        if fetch_lock is None:
+            fetch_lock = threading.Lock()
+            _DOMAINS_FETCH_LOCKS[cache_key] = fetch_lock
+
+    with fetch_lock:
+        now = time.monotonic()
+        with _DOMAINS_LOCK:
+            cached = _DOMAINS_CACHE.get(cache_key)
+            if cached is not None:
+                ts, doms = cached
+                ttl = _DOMAINS_TTL_OK if doms else _DOMAINS_TTL_ERR
+                if (now - ts) < ttl:
+                    return doms
+
+        domains: set[str] = set()
+        try:
+            with httpx.Client(timeout=4.0, headers={"User-Agent": USER_AGENT}) as client:
+                if prov == "realdebrid":
+                    r = client.get("https://api.real-debrid.com/rest/1.0/hosts/domains")
+                    if r.status_code == 200:
+                        domains = _extract_domain_strings(r.json())
+                elif prov == "alldebrid":
+                    r = client.get(
+                        "https://api.alldebrid.com/v4/hosts/domains",
+                        params={"agent": "AetherDL"},
+                    )
+                    d = _safe_json(r)
+                    if r.status_code == 200 and d.get("status") == "success":
+                        domains = _extract_domain_strings((d.get("data") or {}).get("hosts"))
+                elif prov == "debridlink":
+                    r = client.get("https://debrid-link.com/api/v2/downloader/domains")
+                    d = _safe_json(r)
+                    if r.status_code == 200 and d.get("success"):
+                        domains = _extract_domain_strings(d.get("value"))
+                elif prov == "premiumize" and key:
+                    r = client.get("https://www.premiumize.me/api/services/list", params={"apikey": key})
+                    d = _safe_json(r)
+                    if r.status_code == 200:
+                        domains = _extract_domain_strings(d.get("directdl"))
+                elif prov == "torbox" and key:
+                    r = client.get(
+                        "https://api.torbox.app/v1/api/webdl/hosters",
+                        headers={"Authorization": f"Bearer {key}"},
+                    )
+                    d = _safe_json(r)
+                    if r.status_code == 200 and d.get("success"):
+                        domains = _extract_domain_strings(d.get("data"))
+        except Exception:
+            domains = set()
+
+        frozen = frozenset(domains)
+        now_done = time.monotonic()
+        with _DOMAINS_LOCK:
+            prev = _DOMAINS_CACHE.get(cache_key)
+            if not frozen and prev is not None and prev[1] and (now_done - prev[0]) < _DOMAINS_TTL_OK:
+                return prev[1]
+            _DOMAINS_CACHE[cache_key] = (now_done, frozen)
+        return frozen
+
+
+def is_debrid_supported_host(url: str, provider: str, api_key: str = "") -> bool | None:
+    """Return True if url's host is in the provider's supported domain list, False if not, or None if list unavailable."""
+    if is_debrid_only_host(url):
+        return True
+    doms = get_provider_domains(provider, api_key)
+    if not doms:
+        return None
+    host = (urlparse(url).hostname or "").lower().lstrip(".")
+    if not host:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in doms)
+
+
 def _safe_json(resp: httpx.Response) -> dict[str, Any]:
     try:
         data = resp.json()
@@ -144,7 +296,7 @@ def test_account(provider: str, api_key: str) -> dict[str, Any]:
                     return {"ok": False, "message": f"Debrid-Link rejected key ({err})."}
                 val = d.get("value") or {}
                 user = str(val.get("username") or val.get("email") or "user")
-                is_prem = bool(val.get("premium") or val.get("accountType") == 1 or (val.get("premiumLeft") or 0) > 0)
+                is_prem = bool(val.get("premium") or _safe_int(val.get("accountType")) == 1 or _safe_int(val.get("premiumLeft")) > 0)
                 tier = "Premium" if is_prem else "Free"
                 return {"ok": True, "username": user, "message": f"Connected as {user} ({tier})"}
 
@@ -158,7 +310,7 @@ def test_account(provider: str, api_key: str) -> dict[str, Any]:
                     err = d.get("message") or f"HTTP {r.status_code}"
                     return {"ok": False, "message": f"Premiumize rejected key ({err})."}
                 cid = str(d.get("customer_id") or "user")
-                prem_until = float(d.get("premium_until") or 0)
+                prem_until = _safe_float(d.get("premium_until"))
                 tier = "Premium" if prem_until > time.time() else "Free"
                 return {"ok": True, "username": cid, "message": f"Connected as {cid} ({tier})"}
     except Exception as exc:
@@ -206,7 +358,7 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                     raise RuntimeError(f"Real-Debrid: {err}")
                 direct = str(d.get("download") or "")
                 fname = sanitize_filename(str(d.get("filename") or ""), "")
-                size = int(d.get("filesize") or 0)
+                size = _safe_int(d.get("filesize"))
 
             elif prov == "alldebrid":
                 r = _req_with_429_retry(
@@ -223,26 +375,32 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                 info = d.get("data") or {}
                 direct = str(info.get("link") or "")
                 fname = sanitize_filename(str(info.get("filename") or ""), "")
-                size = int(info.get("filesize") or 0)
+                size = _safe_int(info.get("filesize"))
                 delayed_id = info.get("delayed")
                 if not direct and delayed_id:
                     for _ in range(8):
                         time.sleep(1.0)
-                        dr = client.get(
+                        dr = _req_with_429_retry(
+                            client,
+                            "GET",
                             "https://api.alldebrid.com/v4/link/delayed",
                             headers={"Authorization": f"Bearer {key}"},
                             params={"agent": "AetherDL", "id": str(delayed_id)},
                         )
                         dd = _safe_json(dr)
+                        if dr.status_code != 200 or dd.get("status") == "error":
+                            err = (dd.get("error") or {}).get("message") or f"HTTP {dr.status_code}"
+                            raise RuntimeError(f"AllDebrid: {err}")
                         ddata = dd.get("data") or {}
-                        if int(ddata.get("status") or 0) == 2 and ddata.get("link"):
+                        dstat = _safe_int(ddata.get("status"))
+                        if dstat == 2 and ddata.get("link"):
                             direct = str(ddata.get("link") or "")
                             if not fname and ddata.get("filename"):
                                 fname = sanitize_filename(str(ddata.get("filename") or ""), "")
                             if not size and ddata.get("filesize"):
-                                size = int(ddata.get("filesize") or 0)
+                                size = _safe_int(ddata.get("filesize"))
                             break
-                        if int(ddata.get("status") or 0) in (3, 4):
+                        if dstat in (3, 4):
                             raise RuntimeError("AllDebrid: Delayed link failed on host")
                     if not direct:
                         raise RuntimeError("AllDebrid: Link is still preparing on host — retry in a moment.")
@@ -263,21 +421,40 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                     raise RuntimeError("TorBox: API did not return a webdownload_id for this link")
                 ready = False
                 file_id: str | None = None
+                wid_str = str(wid)
                 for attempt in range(_TORBOX_POLL_ATTEMPTS):
-                    my_resp = client.get(
+                    my_resp = _req_with_429_retry(
+                        client,
+                        "GET",
                         "https://api.torbox.app/v1/api/webdl/mylist",
                         headers={"Authorization": f"Bearer {key}"},
-                        params={"id": str(wid), "bypass_cache": "true"},
+                        params={"id": wid_str, "bypass_cache": "true"},
                     )
                     my_r = _safe_json(my_resp)
+                    if my_resp.status_code in (401, 403, 404):
+                        raise RuntimeError(f"TorBox: {my_r.get('detail') or f'HTTP {my_resp.status_code}'}")
                     w_data = my_r.get("data")
-                    w_item = w_data[0] if isinstance(w_data, list) and w_data else (w_data if isinstance(w_data, dict) else {})
+                    w_item: dict[str, Any] = {}
+                    if isinstance(w_data, list):
+                        for cand in w_data:
+                            if isinstance(cand, dict) and cand.get("id") is not None and str(cand.get("id")) == wid_str:
+                                w_item = cand
+                                break
+                        if (
+                            not w_item
+                            and len(w_data) == 1
+                            and isinstance(w_data[0], dict)
+                            and w_data[0].get("id") is None
+                        ):
+                            w_item = w_data[0]
+                    elif isinstance(w_data, dict):
+                        w_item = w_data
                     if w_item:
                         files_list = w_item.get("files")
                         if isinstance(files_list, list) and files_list:
                             first_f = max(
                                 (f for f in files_list if isinstance(f, dict)),
-                                key=lambda f: int(f.get("size") or 0),
+                                key=lambda f: _safe_int(f.get("size")),
                                 default=None,
                             )
                             if first_f:
@@ -286,11 +463,11 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                                 if not fname and (first_f.get("short_name") or first_f.get("name")):
                                     fname = sanitize_filename(str(first_f.get("short_name") or first_f.get("name") or ""), "")
                                 if not size and first_f.get("size"):
-                                    size = int(first_f.get("size") or 0)
+                                    size = _safe_int(first_f.get("size"))
                         if not fname and w_item.get("name"):
                             fname = sanitize_filename(str(w_item.get("name") or ""), "")
                         if not size and w_item.get("size"):
-                            size = int(w_item.get("size") or 0)
+                            size = _safe_int(w_item.get("size"))
                         state_low = str(w_item.get("download_state") or "").lower()
                         if "error" in state_low or "fail" in state_low:
                             raise RuntimeError("TorBox: Web download failed")
@@ -301,10 +478,12 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                         time.sleep(_TORBOX_POLL_INTERVAL)
                 if not ready:
                     raise RuntimeError("TorBox: Web download still preparing — try again in a few seconds.")
-                req_params: dict[str, str] = {"token": key, "web_id": str(wid)}
+                req_params: dict[str, str] = {"token": key, "web_id": wid_str}
                 if file_id is not None:
                     req_params["file_id"] = file_id
-                dl_resp = client.get(
+                dl_resp = _req_with_429_retry(
+                    client,
+                    "GET",
                     "https://api.torbox.app/v1/api/webdl/requestdl",
                     headers={"Authorization": f"Bearer {key}"},
                     params=req_params,
@@ -330,7 +509,7 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                 val = raw_val[0] if isinstance(raw_val, list) and raw_val else (raw_val if isinstance(raw_val, dict) else {})
                 direct = str(val.get("downloadUrl") or "")
                 fname = sanitize_filename(str(val.get("name") or ""), "")
-                size = int(val.get("size") or 0)
+                size = _safe_int(val.get("size"))
 
             elif prov == "premiumize":
                 r = _req_with_429_retry(
@@ -345,17 +524,17 @@ def unrestrict_link(provider: str, api_key: str, url: str) -> GrabbedItem | None
                     raise RuntimeError(f"Premiumize: {err}")
                 direct = str(d.get("location") or "")
                 fname = sanitize_filename(str(d.get("filename") or ""), "")
-                size = int(d.get("filesize") or 0)
+                size = _safe_int(d.get("filesize"))
                 content_list = d.get("content")
                 if not direct and isinstance(content_list, list) and content_list:
                     with_link = [c for c in content_list if isinstance(c, dict) and c.get("link")]
                     if with_link:
-                        best = max(with_link, key=lambda c: int(c.get("size") or 0))
+                        best = max(with_link, key=lambda c: _safe_int(c.get("size")))
                         direct = str(best.get("link") or "")
                         if not fname and best.get("path"):
                             fname = sanitize_filename(str(best.get("path") or ""), "")
                         if not size:
-                            size = int(best.get("size") or 0)
+                            size = _safe_int(best.get("size"))
             if not direct:
                 raise RuntimeError(f"{_PROVIDER_LABELS.get(prov, prov.upper())}: Provider did not return a direct download URL")
     except Exception as exc:

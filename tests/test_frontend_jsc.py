@@ -215,8 +215,19 @@ _JSC_DOM_HARNESS = r"""
       const tagRe = /<(\/?)([a-zA-Z0-9-]+)([^>]*)>/g;
       const voidTags = new Set(["input", "img", "br", "hr", "source", "path", "rect", "circle", "line", "polyline", "polygon"]);
       const stack = [this];
+      let lastIdx = 0;
       let m;
       while ((m = tagRe.exec(this._innerHTML)) !== null) {
+        if (m.index > lastIdx && stack.length > 1) {
+          const txt = this._innerHTML
+            .slice(lastIdx, m.index)
+            .replace(/&quot;/g, '"')
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&amp;/g, "&");
+          if (txt) stack[stack.length - 1]._textContent = (stack[stack.length - 1]._textContent || "") + txt;
+        }
+        lastIdx = tagRe.lastIndex;
         const closing = m[1] === "/";
         const t = m[2].toLowerCase();
         const rawAttrs = m[3] || "";
@@ -495,7 +506,7 @@ class FrontendJscAndWindowTests(unittest.TestCase):
         tree_json = json.dumps(_parse_index_html_tree())
         _eval(f"globalThis.__HYDRATE_HTML__({tree_json});", "hydrate_html")
         default_init = {
-            "app": {"name": "AetherDL", "version": "1.4.1", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.5.0", "developer": "N3K0CH1", "tagline": ""},
             "settings": {"theme": "dark", "download_dir": "/tmp", "auto_extract": True},
             "downloads": [],
             "grabbed": [],
@@ -973,6 +984,480 @@ class FrontendJscAndWindowTests(unittest.TestCase):
         fake_win.bridge.emit_event.assert_called_once_with(
             "window_state_changed", {"maximized": True, "fullscreen": False, "tiled": False}
         )
+
+    def test_v150_keyboard_shortcuts_inspector_chunks_sparkline_and_popovers(self) -> None:
+        """Verify v1.5.0 UX fixes in real JSC: / on Settings doesn't crash, Ctrl+F focuses search,
+        Inspector preserves scroll & updates chunks in place with sticky footer, sparkline toggles idle/Bezier,
+        telemetry popovers adjust speed/slots, and Escape closes modal before blurring search."""
+        ctx = self._boot_app_js()
+        res = self._eval_json(
+            ctx,
+            """(() => {
+              const api = globalThis.__AETHER_HOOK__;
+              const sentActions = [];
+              const origPost = window.webkit.messageHandlers.aether.postMessage;
+              window.webkit.messageHandlers.aether.postMessage = function(raw) {
+                const msg = JSON.parse(raw);
+                sentActions.push(msg);
+                origPost.call(this, raw);
+              };
+
+              // 1. Pressing '/' on Settings must NOT throw SyntaxError
+              api.switchView("settings");
+              let slashThrew = false;
+              try {
+                document.dispatchEvent(new Event("keydown", { key: "/", bubbles: true, cancelable: true }));
+              } catch (e) {
+                slashThrew = true;
+              }
+
+              // 2. Pressing Ctrl+F on Downloads focuses #search-downloads
+              api.switchView("downloads");
+              const ctrlFEv = new Event("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true });
+              document.dispatchEvent(ctrlFEv);
+              const searchFocusedByCtrlF = document.activeElement && document.activeElement.id === "search-downloads";
+
+              // 3. Escape closes open Modal BEFORE blurring background search input
+              api.openModal("Test Modal", "<button id='m-btn' type='button'>OK</button>");
+              document.querySelector("#search-downloads").focus();
+              document.dispatchEvent(new Event("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+              const modalClosedFirst = document.querySelector("#modal-backdrop").classList.contains("hidden");
+
+              // 4. Inspector sticky footer, inspector-docked class, scroll preservation & in-place chunk update
+              const dl = {
+                id: "dl_insp", filename: "ubuntu.iso", save_dir: "/tmp", url: "https://ex/ubuntu.iso",
+                status: "downloading", total_bytes: 10000, downloaded_bytes: 2000,
+                speed_bps: 500, eta_seconds: 16, category: "software", engine: "http",
+                quality_label: "Direct",
+                chunks: [
+                  { id: 0, start: 0, end: 4999, current: 1000 },
+                  { id: 1, start: 5000, end: 9999, current: 6000 },
+                ],
+              };
+              api.state.downloads = [dl];
+              api.state.inspectedId = "dl_insp";
+              api.renderInspector(true);
+              const dockedOn = document.documentElement.classList.contains("inspector-docked");
+              const footerHasPause = !document.querySelector("#inspector-footer").classList.contains("hidden")
+                && !!document.querySelector("#inspector-footer #btn-insp-pause");
+              const bodyEl = document.querySelector("#inspector-body");
+              bodyEl.scrollTop = 120;
+              // Scale Stream-First from 2 -> 4 chunks and patch without forceRebuild!
+              dl.chunks = [
+                { id: 0, start: 0, end: 2499, current: 1500 },
+                { id: 1, start: 2500, end: 4999, current: 3000 },
+                { id: 2, start: 5000, end: 7499, current: 6000 },
+                { id: 3, start: 7500, end: 9999, current: 8000 },
+              ];
+              api.renderInspector(false);
+              const chunksUpdatedInPlace = document.querySelectorAll("#insp-chunks .chunk-bar-row").length === 4;
+              const scrollPreservedOnPatch = bodyEl.scrollTop === 120;
+              api.renderInspector(true);
+              const scrollPreservedOnRebuild = bodyEl.scrollTop === 120;
+
+              // 5. Idle vs active Bezier sparkline
+              api.state.speedHistory = [0, 0, 0, 0];
+              api.state.totalSpeedBps = 0;
+              api.renderThroughput();
+              const idleLineVisible = !document.querySelector("#spark-idle-line").classList.contains("hidden");
+              const sparkHiddenIdle = document.querySelector("#spark-line").classList.contains("hidden");
+
+              api.state.speedHistory = [0, 102400, 512000, 1024000];
+              api.state.totalSpeedBps = 1024000;
+              api.renderThroughput();
+              const activeBezierD = document.querySelector("#spark-line").getAttribute("d") || "";
+              const dotVisibleActive = !document.querySelector("#spark-dot").classList.contains("hidden");
+
+              // 6. Telemetry quick popover opens for speed & updates setting
+              document.querySelector("#telemetry-speed-btn").click();
+              const popOpen = !document.querySelector("#telemetry-popover").classList.contains("hidden");
+              const pill10m = document.querySelector('[data-tpop-speed="10240"]');
+              if (pill10m) pill10m.click();
+              const popClosedAfterPick = document.querySelector("#telemetry-popover").classList.contains("hidden");
+
+              return {
+                slashThrew,
+                searchFocusedByCtrlF,
+                modalClosedFirst,
+                dockedOn,
+                footerHasPause,
+                chunksUpdatedInPlace,
+                scrollPreservedOnPatch,
+                scrollPreservedOnRebuild,
+                idleLineVisible,
+                sparkHiddenIdle,
+                hasCubicBezier: activeBezierD.includes(" C"),
+                dotVisibleActive,
+                popOpen,
+                popClosedAfterPick,
+                speedLimitAfterPick: api.state.settings.speed_limit_kbps,
+              };
+            })()""",
+        )
+        self.assertFalse(res["slashThrew"])
+        self.assertTrue(res["searchFocusedByCtrlF"])
+        self.assertTrue(res["modalClosedFirst"])
+        self.assertTrue(res["dockedOn"])
+        self.assertTrue(res["footerHasPause"])
+        self.assertTrue(res["chunksUpdatedInPlace"])
+        self.assertTrue(res["scrollPreservedOnPatch"])
+        self.assertTrue(res["scrollPreservedOnRebuild"])
+        self.assertTrue(res["idleLineVisible"])
+        self.assertTrue(res["sparkHiddenIdle"])
+        self.assertTrue(res["hasCubicBezier"])
+        self.assertTrue(res["dotVisibleActive"])
+        self.assertTrue(res["popOpen"])
+        self.assertTrue(res["popClosedAfterPick"])
+        self.assertEqual(res["speedLimitAfterPick"], 10240)
+
+    def test_v150_active_remove_confirm_masked_passwords_grabber_retry_and_css_layers(self) -> None:
+        """Verify 2-click active download remove guard, Shift+Click bypass, masked archive passwords,
+        LinkGrabber Retry & empty start-button hide, Updater restart CTA, and menubar z-index > inspector."""
+        css_src = STYLES_CSS_PATH.read_text(encoding="utf-8")
+        self.assertIn("z-index: 75;", css_src)
+        self.assertIn("@media (max-width: 1260px)", css_src)
+        self.assertIn(".pw-mask-toggle:not(.hidden) + .pw-count-badge", css_src)
+
+        ctx = self._boot_app_js()
+        res = self._eval_json(
+            ctx,
+            """(() => {
+              const api = globalThis.__AETHER_HOOK__;
+              const sent = [];
+              const origPost = window.webkit.messageHandlers.aether.postMessage;
+              window.webkit.messageHandlers.aether.postMessage = function(raw) {
+                const msg = JSON.parse(raw);
+                sent.push(msg);
+                origPost.call(this, raw);
+              };
+
+              // 1. Active download remove requires 2 clicks unless Shift+Click
+              const dl = {
+                id: "dl_act", filename: "big.zip", save_dir: "/tmp", url: "https://ex/big.zip",
+                status: "downloading", total_bytes: 5000, downloaded_bytes: 500,
+                speed_bps: 100, eta_seconds: 45, category: "archive", engine: "http",
+              };
+              api.handleBackendEvent("downloads_updated", { downloads: [dl], total_speed_bps: 100, active_count: 1 });
+              const rmBtn1 = document.querySelector('[data-dl-act="remove"][data-id="dl_act"]');
+              rmBtn1.click();
+              const removedAfter1Click = sent.some((m) => m.action === "download_remove");
+              const enteredConfirm = document.querySelector('[data-dl-act="remove"][data-id="dl_act"]').classList.contains("confirming");
+              // Second click removes
+              document.querySelector('[data-dl-act="remove"][data-id="dl_act"]').click();
+              const removedAfter2Clicks = sent.some((m) => m.action === "download_remove" && m.payload.id === "dl_act");
+
+              // 2. Archive passwords masked by default & single-line space preserved
+              const pwIn = document.querySelector("#set-archive-pw-input");
+              pwIn.value = "  secret 123 ";
+              api.addArchivePasswordsFromInput();
+              const maskedText = document.querySelector("#archive-pw-list .archive-pw-text").textContent;
+              document.querySelector("#btn-toggle-archive-pw-mask").click();
+              const revealedText = document.querySelector("#archive-pw-list .archive-pw-text").textContent;
+
+              // 3. LinkGrabber hides #btn-grabber-start when empty & shows Retry on error cards
+              api.handleBackendEvent("grabber_updated", { grabbed: [], analyzing_count: 0 });
+              const startHiddenWhenEmpty = document.querySelector("#btn-grabber-start").classList.contains("hidden");
+
+              api.handleBackendEvent("grabber_updated", {
+                grabbed: [
+                  { id: "g_err", url: "https://ex/fail", filename: "fail", status: "error", error: "Timeout", category: "other", package_name: "Err" },
+                ],
+                analyzing_count: 0,
+              });
+              const retryBtnVisible = !document.querySelector("#btn-grabber-retry-failed").classList.contains("hidden");
+              const cardRetryBtn = document.querySelector('[data-grab-retry="g_err"]');
+              if (cardRetryBtn) cardRetryBtn.click();
+              const sentRetryItem = sent.some((m) => m.action === "grabber_retry_item" && m.payload.id === "g_err");
+
+              // 4. Updater modal shows Restart Now CTA & externally-managed banner
+              api.state.updaterData = {
+                packages: [{ name: "yt-dlp", role: "Media", current_version: "2026.1.1", latest_version: "2026.1.1", status: "up_to_date", update_available: false }],
+                environment: { in_venv: false, externally_managed: true },
+              };
+              api.state.updaterRestartBanner = true;
+              api.state.updaterModalOpen = true;
+              api.renderUpdaterModal();
+              const hasRestartBtn = !!document.querySelector("#btn-upd-restart-now");
+              const hasPep668Banner = !!document.querySelector(".updater-banner.warn");
+
+              // 5. canVerifyInApp allows yt-dlp auth/bot errors
+              const ytdlpVerify = api.canVerifyInApp({ engine: "ytdlp", error: "Sign in to confirm you're not a bot" });
+              const ytdlpNormalErr = api.canVerifyInApp({ engine: "ytdlp", error: "Video unavailable" });
+
+              return {
+                removedAfter1Click,
+                enteredConfirm,
+                removedAfter2Clicks,
+                maskedText,
+                revealedText,
+                startHiddenWhenEmpty,
+                retryBtnVisible,
+                sentRetryItem,
+                hasRestartBtn,
+                hasPep668Banner,
+                ytdlpVerify,
+                ytdlpNormalErr,
+              };
+            })()""",
+        )
+        self.assertFalse(res["removedAfter1Click"])
+        self.assertTrue(res["enteredConfirm"])
+        self.assertTrue(res["removedAfter2Clicks"])
+        self.assertEqual(res["maskedText"], "••••••")
+        self.assertEqual(res["revealedText"], "  secret 123 ")
+        self.assertTrue(res["startHiddenWhenEmpty"])
+        self.assertTrue(res["retryBtnVisible"])
+        self.assertTrue(res["sentRetryItem"])
+        self.assertTrue(res["hasRestartBtn"])
+        self.assertTrue(res["hasPep668Banner"])
+        self.assertTrue(res["ytdlpVerify"])
+        self.assertFalse(res["ytdlpNormalErr"])
+
+    def test_v150_adversarial_sparkline_nan_menu_arrow_up_toast_routing_and_search(self) -> None:
+        """Bezier sparkline rejects NaN/1-point glitches; ArrowUp on 1-item menu works; engine toast does not route to LinkGrabber; Ctrl+F unhides grabber search."""
+        ctx = self._boot_app_js()
+        res = self._eval_json(
+            ctx,
+            """(() => {
+              const api = globalThis.__AETHER_HOOK__;
+              // 1. Sparkline with [NaN] and 1-point [5000] never writes NaN into SVG attributes
+              api.state.speedHistory = [NaN, -5];
+              api.renderThroughput();
+              const idleShownOnNan = !document.querySelector("#spark-idle-line").classList.contains("hidden");
+
+              api.state.speedHistory = [5000];
+              api.state.totalSpeedBps = 5000;
+              api.renderThroughput();
+              const lineD = document.querySelector("#spark-line").getAttribute("d") || "";
+              const dotCx = document.querySelector("#spark-dot").getAttribute("cx") || "";
+              const hasNanAttr = lineD.includes("NaN") || dotCx.includes("NaN");
+
+              // 2. ArrowUp in 1-item context menu with idx === -1 focuses item 0 cleanly
+              const cm = document.querySelector("#context-menu");
+              cm.classList.remove("hidden");
+              cm.innerHTML = '<button type="button" class="ctx-item">Only Action</button>';
+              document.activeElement = document.body;
+              let arrowUpThrew = false;
+              try {
+                cm.dispatchEvent(new Event("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+              } catch (_) {
+                arrowUpThrew = true;
+              }
+              const focusedOnlyItem = document.activeElement === cm.querySelector(".ctx-item");
+              cm.classList.add("hidden");
+
+              // 3. BitTorrent Engine Switch toast must NOT route to LinkGrabber
+              api.switchView("settings");
+              api.handleBackendEvent("toast", {
+                type: "info",
+                title: "BitTorrent Engine Switch Deferred",
+                message: "Will switch once active torrents finish.",
+              });
+              const toasts = Array.from(document.querySelectorAll("#toast-stack .toast"));
+              const lastToast = toasts[toasts.length - 1];
+              const engineToastClickable = !!(lastToast && lastToast.classList.contains("clickable"));
+
+              // 4. Switching views resets archive password reveal & remove confirmation
+              api.state.showArchivePasswords = true;
+              api.state.removeConfirmId = "dl_x";
+              api.switchView("downloads");
+              const pwMaskReset = api.state.showArchivePasswords === false;
+              const rmConfirmReset = api.state.removeConfirmId === null;
+
+              // 5. Ctrl+F on LinkGrabber with 1 item unhides and focuses #search-grabber
+              api.handleBackendEvent("grabber_updated", {
+                grabbed: [{ id: "g1", filename: "one.zip", url: "https://x/1", package_name: "P", status: "ready", selected: true, engine: "http", category: "archive", formats: [] }],
+                analyzing_count: 0,
+              });
+              api.switchView("grabber");
+              const hiddenBeforeCtrlF = document.querySelector("#search-grabber").classList.contains("hidden");
+              document.dispatchEvent(new Event("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }));
+              const shownAfterCtrlF = !document.querySelector("#search-grabber").classList.contains("hidden");
+              const focusedAfterCtrlF = document.activeElement === document.querySelector("#search-grabber");
+
+              return {
+                idleShownOnNan,
+                hasNanAttr,
+                arrowUpThrew,
+                focusedOnlyItem,
+                engineToastClickable,
+                pwMaskReset,
+                rmConfirmReset,
+                hiddenBeforeCtrlF,
+                shownAfterCtrlF,
+                focusedAfterCtrlF,
+              };
+            })()""",
+        )
+        self.assertTrue(res["idleShownOnNan"])
+        self.assertFalse(res["hasNanAttr"])
+        self.assertFalse(res["arrowUpThrew"])
+        self.assertTrue(res["focusedOnlyItem"])
+        self.assertFalse(res["engineToastClickable"])
+        self.assertTrue(res["pwMaskReset"])
+        self.assertTrue(res["rmConfirmReset"])
+        self.assertTrue(res["hiddenBeforeCtrlF"])
+        self.assertTrue(res["shownAfterCtrlF"])
+        self.assertTrue(res["focusedAfterCtrlF"])
+
+    def test_v150_pass2_switch_view_clears_remove_confirm_dom_and_modal_scroll_focus(self) -> None:
+        """Pass-2 regressions: switchView clears stale 'Cancel?' button from DOM;
+        openUpdaterModal resets prior modal scrollTop=0; CSS reduced-motion & Light Pearl hover guards."""
+        css_src = STYLES_CSS_PATH.read_text(encoding="utf-8")
+        self.assertIn('html[data-theme="light"] .ctx-item:not(.danger):hover', css_src)
+        self.assertIn(".omnibar-shell.scanning .scan-beam", css_src)
+        self.assertIn(".progress-track.indeterminate .progress-fill", css_src)
+
+        ctx = self._boot_app_js()
+        res = self._eval_json(
+            ctx,
+            """(() => {
+              const api = globalThis.__AETHER_HOOK__;
+              // 1. Trigger remove confirm on active download -> switchView -> switch back -> DOM button must NOT stay confirming
+              const dl = {
+                id: "dl_sw", filename: "iso.bin", save_dir: "/tmp", url: "https://ex/iso.bin",
+                status: "downloading", total_bytes: 5000, downloaded_bytes: 500,
+                speed_bps: 100, eta_seconds: 45, category: "software", engine: "http",
+              };
+              api.handleBackendEvent("downloads_updated", { downloads: [dl], total_speed_bps: 100, active_count: 1 });
+              document.querySelector('[data-dl-act="remove"][data-id="dl_sw"]').click();
+              const wasConfirming = document.querySelector('[data-dl-act="remove"][data-id="dl_sw"]').classList.contains("confirming");
+              api.switchView("grabber");
+              api.switchView("downloads");
+              const btnAfter = document.querySelector('[data-dl-act="remove"][data-id="dl_sw"]');
+              const stillConfirming = btnAfter ? btnAfter.classList.contains("confirming") : true;
+              const stillSaysCancel = btnAfter ? (btnAfter.textContent || "").includes("Cancel?") : true;
+
+              // 2. Scroll Engines modal, then open Updater modal -> scrollTop must reset to 0
+              api.openModal("Engines", "<div style='height:800px'>Tall</div>");
+              const mc = document.querySelector("#modal-content");
+              mc.scrollTop = 240;
+              document.querySelector("#btn-open-updater").click();
+              const scrollAfterOpenUpdater = mc.scrollTop;
+
+              // 3. While Updater modal is open and scrolled, re-rendering preserves scrollTop
+              mc.scrollTop = 90;
+              api.renderUpdaterModal();
+              const scrollPreservedDuringRefresh = mc.scrollTop;
+
+              return {
+                wasConfirming,
+                stillConfirming,
+                stillSaysCancel,
+                scrollAfterOpenUpdater,
+                scrollPreservedDuringRefresh,
+              };
+            })()""",
+        )
+        self.assertTrue(res["wasConfirming"])
+        self.assertFalse(res["stillConfirming"])
+        self.assertFalse(res["stillSaysCancel"])
+        self.assertEqual(res["scrollAfterOpenUpdater"], 0)
+        self.assertEqual(res["scrollPreservedDuringRefresh"], 90)
+
+    def test_v150_pass3_inspector_switch_resets_scroll_and_popover_escape_restores_focus(self) -> None:
+        """Pass-3 regressions: switching Inspector from scrolled A->B resets scrollTop=0,
+        telemetry popover selection restores anchor focus, Escape in open menu restores menu-trigger focus,
+        and CSS includes focus-visible on custom-select-trigger/glass-range + entrance animations in reduced-motion."""
+        css_src = STYLES_CSS_PATH.read_text(encoding="utf-8")
+        self.assertIn(".custom-select-trigger:focus-visible", css_src)
+        self.assertIn(".glass-range:focus-visible", css_src)
+        self.assertIn(".telemetry-popover,", css_src)
+
+        ctx = self._boot_app_js()
+        res = self._eval_json(
+            ctx,
+            """(() => {
+              const api = globalThis.__AETHER_HOOK__;
+              // 1. Inspector scroll reset when switching Download A -> Download B
+              const dlA = {
+                id: "dl_a", filename: "a.iso", save_dir: "/tmp", url: "https://ex/a.iso",
+                status: "downloading", total_bytes: 5000, downloaded_bytes: 500, speed_bps: 100, eta_seconds: 45, category: "software", engine: "http",
+              };
+              const dlB = {
+                id: "dl_b", filename: "b.iso", save_dir: "/tmp", url: "https://ex/b.iso",
+                status: "paused", total_bytes: 5000, downloaded_bytes: 1000, speed_bps: 0, eta_seconds: 0, category: "software", engine: "http",
+              };
+              api.state.downloads = [dlA, dlB];
+              api.state.inspectedId = "dl_a";
+              api.renderInspector(true);
+              const bodyEl = document.querySelector("#inspector-body");
+              bodyEl.scrollTop = 220;
+              api.state.inspectedId = "dl_b";
+              api.renderInspector(true);
+              const scrollAfterSwitch = bodyEl.scrollTop;
+
+              // 2. Telemetry popover selection restores focus to #telemetry-speed-btn
+              const speedBtn = document.querySelector("#telemetry-speed-btn");
+              speedBtn.click();
+              const pill = document.querySelector('[data-tpop-speed="5120"]');
+              if (pill) pill.click();
+              const returnedToSpeedAnchor = document.activeElement === speedBtn;
+
+              // 3. Escape from an open top menu restores focus to its .menu-trigger
+              const menuRoot = document.querySelector(".menu-root");
+              const trigger = menuRoot.querySelector(".menu-trigger");
+              const action = menuRoot.querySelector(".menu-action");
+              menuRoot.classList.add("open");
+              action.focus();
+              document.dispatchEvent(new Event("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+              const returnedToMenuTrigger = document.activeElement === trigger;
+
+              return { scrollAfterSwitch, returnedToSpeedAnchor, returnedToMenuTrigger };
+            })()""",
+        )
+        self.assertEqual(res["scrollAfterSwitch"], 0)
+        self.assertTrue(res["returnedToSpeedAnchor"])
+        self.assertTrue(res["returnedToMenuTrigger"])
+
+    def test_v150_pass4_history_inspect_keeps_dom_menu_hover_focus_and_light_wcag(self) -> None:
+        """Pass-4 regressions: inspecting Completed item does not rebuild #history-list DOM,
+        hover-switching menubar moves focus to the new .menu-trigger, and Light Pearl WCAG AA + flex-shrink rules exist."""
+        css_src = STYLES_CSS_PATH.read_text(encoding="utf-8")
+        self.assertIn("--accent-cyan: #0369a1;", css_src)
+        self.assertIn("--accent-amber: #92400e;", css_src)
+        self.assertIn("--accent-rose: #be123c;", css_src)
+        self.assertIn(".menu-pill:focus-visible,", css_src)
+
+        ctx = self._boot_app_js()
+        res = self._eval_json(
+            ctx,
+            """(() => {
+              const api = globalThis.__AETHER_HOOK__;
+              // 1. Inspecting a completed download must NOT rebuild #history-list DOM on next downloads_updated
+              const doneItem = {
+                id: "h1", filename: "done.zip", save_dir: "/tmp", url: "https://ex/done.zip",
+                status: "completed", total_bytes: 2048, downloaded_bytes: 2048, completed_at: 1700000000,
+                category: "archive", engine: "http",
+              };
+              api.handleBackendEvent("downloads_updated", { downloads: [doneItem], total_speed_bps: 0, active_count: 0 });
+              api.switchView("history");
+              const cardBefore = document.querySelector('#history-list [data-id="h1"]');
+              const inspBtn = cardBefore ? cardBefore.querySelector('[data-dl-act="inspect"]') : null;
+              if (inspBtn) {
+                inspBtn.focus();
+                inspBtn.click();
+              }
+              api.handleBackendEvent("downloads_updated", { downloads: [doneItem], total_speed_bps: 0, active_count: 0 });
+              const cardAfter = document.querySelector('#history-list [data-id="h1"]');
+              const sameCardNode = !!cardBefore && cardBefore === cardAfter;
+              const focusKeptOnInspBtn = !!inspBtn && document.activeElement === inspBtn;
+
+              // 2. Hover-switching from open menu 0 to menu 1 moves focus to menu 1's .menu-trigger
+              const roots = Array.from(document.querySelectorAll(".menu-root"));
+              const trig0 = roots[0].querySelector(".menu-trigger");
+              const trig1 = roots[1].querySelector(".menu-trigger");
+              roots[0].classList.add("open");
+              trig0.focus();
+              trig1.dispatchEvent(new Event("mouseenter", { bubbles: false }));
+              const hoverMovedFocus = document.activeElement === trig1 && roots[1].classList.contains("open");
+
+              return { sameCardNode, focusKeptOnInspBtn, hoverMovedFocus };
+            })()""",
+        )
+        self.assertTrue(res["sameCardNode"])
+        self.assertTrue(res["focusKeptOnInspBtn"])
+        self.assertTrue(res["hoverMovedFocus"])
 
 
 if __name__ == "__main__":

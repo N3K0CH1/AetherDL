@@ -93,6 +93,8 @@ class DownloadItem:
     etag: str = ""
     last_modified: str = ""
     password_protected: bool = False
+    uploaded_bytes: int = 0
+    seeding_elapsed_secs: float = 0.0
 
     def to_dict(self, *, for_ui: bool = False) -> dict[str, Any]:
         res_url = self.resolved_url
@@ -140,6 +142,8 @@ class DownloadItem:
             "etag": self.etag,
             "last_modified": self.last_modified,
             "password_protected": self.password_protected,
+            "uploaded_bytes": self.uploaded_bytes,
+            "seeding_elapsed_secs": self.seeding_elapsed_secs,
         }
 
     @classmethod
@@ -187,6 +191,8 @@ class DownloadItem:
             etag=str(data.get("etag", "") or ""),
             last_modified=str(data.get("last_modified", "") or ""),
             password_protected=bool(data.get("password_protected", False)),
+            uploaded_bytes=int(data.get("uploaded_bytes", 0) or 0),
+            seeding_elapsed_secs=float(data.get("seeding_elapsed_secs", 0.0) or 0.0),
         )
 
 
@@ -237,6 +243,10 @@ class GrabbedItem:
             if str(d.get("resolved_url") or "").startswith("torrent-b64://"):
                 d["resolved_url"] = ""
             d["extra_headers"] = {}
+            d["media_streams"] = []
+            d["audio_streams"] = []
+            d["size_by_format"] = {}
+            d["resolved_format_spec"] = ""
         return d
 
     @classmethod
@@ -311,7 +321,7 @@ class AppSettings:
     torrent_upload_limit_kbps: int = 0
     torrent_seed_ratio: float = 0.0
     torrent_seed_time_mins: int = 0
-    torrent_max_peers: int = 55
+    torrent_max_peers: int = 100
     torrent_listen_port: int = 6881
     torrent_enable_dht: bool = True
     torrent_require_encryption: bool = False
@@ -352,6 +362,23 @@ class AppSettings:
                     val = default
             return max(lo, val)
 
+        def _safe_bool(key: str, default: bool) -> bool:
+            raw = data.get(key, default)
+            if raw is None:
+                return default
+            if isinstance(raw, bool):
+                return raw
+            if isinstance(raw, (int, float)):
+                return bool(raw)
+            if isinstance(raw, str):
+                low = raw.strip().lower()
+                if low in ("false", "0", "no", "off", ""):
+                    return False
+                if low in ("true", "1", "yes", "on"):
+                    return True
+                return default
+            return bool(raw)
+
         raw_pwds = data.get("archive_passwords", defaults.archive_passwords)
         clean_pwds: list[str] = []
         if isinstance(raw_pwds, str):
@@ -362,8 +389,8 @@ class AppSettings:
             raw_iter = []
         seen_pwds: set[str] = set()
         for p in raw_iter:
-            s = str(p).strip()
-            if s and s not in seen_pwds:
+            s = str(p).rstrip("\r\n")
+            if s.strip() and s not in seen_pwds:
                 seen_pwds.add(s)
                 clean_pwds.append(s)
 
@@ -387,12 +414,12 @@ class AppSettings:
                 if data.get("card_density") in ("comfortable", "compact")
                 else defaults.card_density
             ),
-            clipboard_monitor=bool(data.get("clipboard_monitor", defaults.clipboard_monitor)),
-            auto_extract=bool(data.get("auto_extract", defaults.auto_extract)),
+            clipboard_monitor=_safe_bool("clipboard_monitor", defaults.clipboard_monitor),
+            auto_extract=_safe_bool("auto_extract", defaults.auto_extract),
             archive_passwords=clean_pwds,
-            deep_page_scan=bool(data.get("deep_page_scan", defaults.deep_page_scan)),
-            auto_start_direct=bool(data.get("auto_start_direct", defaults.auto_start_direct)),
-            auto_open_capture=bool(data.get("auto_open_capture", defaults.auto_open_capture)),
+            deep_page_scan=_safe_bool("deep_page_scan", defaults.deep_page_scan),
+            auto_start_direct=_safe_bool("auto_start_direct", defaults.auto_start_direct),
+            auto_open_capture=_safe_bool("auto_open_capture", defaults.auto_open_capture),
             capture_browser=cb_cap if cb_cap in VALID_CAPTURE_BROWSERS else defaults.capture_browser,
             default_quality=(
                 data.get("default_quality")
@@ -404,17 +431,17 @@ class AppSettings:
             cookies_file=str(data.get("cookies_file", defaults.cookies_file) or ""),
             debrid_provider=dp if dp in VALID_DEBRID_PROVIDERS else defaults.debrid_provider,
             debrid_api_key=str(data.get("debrid_api_key", defaults.debrid_api_key) or "").strip(),
-            premium_multi_chunk=bool(data.get("premium_multi_chunk", defaults.premium_multi_chunk)),
-            quota_auto_resume=bool(data.get("quota_auto_resume", defaults.quota_auto_resume)),
+            premium_multi_chunk=_safe_bool("premium_multi_chunk", defaults.premium_multi_chunk),
+            quota_auto_resume=_safe_bool("quota_auto_resume", defaults.quota_auto_resume),
             torrent_engine=te if te in VALID_TORRENT_ENGINES else defaults.torrent_engine,
             torrent_upload_limit_kbps=_safe_int("torrent_upload_limit_kbps", defaults.torrent_upload_limit_kbps, 0),
             torrent_seed_ratio=_safe_float("torrent_seed_ratio", defaults.torrent_seed_ratio, 0.0),
             torrent_seed_time_mins=_safe_int("torrent_seed_time_mins", defaults.torrent_seed_time_mins, 0),
-            torrent_max_peers=_safe_int("torrent_max_peers", defaults.torrent_max_peers, 10, 200),
+            torrent_max_peers=_safe_int("torrent_max_peers", defaults.torrent_max_peers, 10, 500),
             torrent_listen_port=_safe_int("torrent_listen_port", defaults.torrent_listen_port, 1024, 65535),
-            torrent_enable_dht=bool(data.get("torrent_enable_dht", defaults.torrent_enable_dht)),
-            torrent_require_encryption=bool(data.get("torrent_require_encryption", defaults.torrent_require_encryption)),
-            torrent_sequential=bool(data.get("torrent_sequential", defaults.torrent_sequential)),
-            show_speed_graph=bool(data.get("show_speed_graph", defaults.show_speed_graph)),
-            notifications=bool(data.get("notifications", defaults.notifications)),
+            torrent_enable_dht=_safe_bool("torrent_enable_dht", defaults.torrent_enable_dht),
+            torrent_require_encryption=_safe_bool("torrent_require_encryption", defaults.torrent_require_encryption),
+            torrent_sequential=_safe_bool("torrent_sequential", defaults.torrent_sequential),
+            show_speed_graph=_safe_bool("show_speed_graph", defaults.show_speed_graph),
+            notifications=_safe_bool("notifications", defaults.notifications),
         )

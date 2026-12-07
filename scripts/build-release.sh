@@ -26,6 +26,7 @@ cp -R "$ROOT_DIR/assets" "$STAGE_DIR/"
 cp "$ROOT_DIR/requirements.txt" "$STAGE_DIR/"
 cp "$ROOT_DIR/run.sh" "$STAGE_DIR/"
 cp "$ROOT_DIR/README.md" "$STAGE_DIR/"
+[[ -f "$ROOT_DIR/LICENSE" ]] && cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/"
 find "$STAGE_DIR" -type d -name "__pycache__" -exec rm -rf {} +
 find "$STAGE_DIR" -type f -name "*.pyc" -delete
 
@@ -65,10 +66,16 @@ uninstall_app() {
   rm -f "$BIN_DIR/aether-dl"
   rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg" "$ICON_ROOT"/*/apps/${APP_ID}.png
   rm -f "$ICON_ROOT/icon-theme.cache"
+  command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
+  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
   rm -f "$DESKTOP_DIR/${APP_ID}.desktop" "$DESKTOP_DIR/aether-dl.desktop"
   rm -f "$APP_HOME/uninstall.sh"
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
-  command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
+  if command -v kbuildsycoca6 >/dev/null 2>&1; then
+    kbuildsycoca6 >/dev/null 2>&1 || true
+  elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+    kbuildsycoca5 >/dev/null 2>&1 || true
+  fi
   echo "AetherDL uninstalled. Your downloads and database in $APP_HOME/aether.db were preserved."
 }
 
@@ -187,7 +194,12 @@ else
   echo "  [Optional] 7-Zip not found (.7z/.rar auto-extract limited)"
 fi
 for opt_bin in unrar unzip aria2c qbittorrent-nox transmission-daemon rtorrent; do
-  if command -v "$opt_bin" >/dev/null 2>&1 || [[ -x "/home/linuxbrew/.linuxbrew/bin/$opt_bin" ]] || [[ -x "$HOME/.nix-profile/bin/$opt_bin" ]]; then
+  if command -v "$opt_bin" >/dev/null 2>&1 \
+    || [[ -x "/home/linuxbrew/.linuxbrew/bin/$opt_bin" ]] \
+    || [[ -x "$HOME/.nix-profile/bin/$opt_bin" ]] \
+    || [[ -x "/run/current-system/sw/bin/$opt_bin" ]] \
+    || [[ -x "$HOME/.local/bin/$opt_bin" ]] \
+    || [[ -x "/snap/bin/$opt_bin" ]]; then
     echo "  [OK] $opt_bin found"
   else
     echo "  [Optional] $opt_bin not found"
@@ -201,12 +213,27 @@ try:
 except ImportError:
     pass
 v = f"{sys.version_info.major}.{sys.version_info.minor}"
+abi = f"cpython-{sys.version_info.major}{sys.version_info.minor}"
 prefixes = [os.environ.get("HOMEBREW_PREFIX", ""), "/home/linuxbrew/.linuxbrew", os.path.expanduser("~/.linuxbrew"), "/usr", "/usr/local", os.path.expanduser("~/.nix-profile"), "/run/current-system/sw"]
 for p in prefixes:
     if not p:
         continue
-    for sp in (f"{p}/lib/python{v}/site-packages", f"{p}/lib64/python{v}/site-packages", f"{p}/lib/python{v}/dist-packages", f"{p}/lib/python3/dist-packages"):
-        if os.path.isdir(sp) and (os.path.isfile(f"{sp}/libtorrent/__init__.py") or glob.glob(f"{sp}/libtorrent*.so")):
+    cand_dirs = [
+        f"{p}/lib/python{v}/site-packages",
+        f"{p}/lib64/python{v}/site-packages",
+        f"{p}/lib/python{v}/dist-packages",
+        f"{p}/lib/python3/dist-packages",
+        f"{p}/opt/libtorrent-rasterbar/lib/python{v}/site-packages",
+        *glob.glob(f"{p}/lib/*-linux-gnu/python{v}/site-packages"),
+        *glob.glob(f"{p}/lib/*-linux-gnu/python{v}/dist-packages"),
+        *glob.glob(f"{p}/Cellar/libtorrent-rasterbar/*/lib/python{v}/site-packages"),
+    ]
+    for sp in cand_dirs:
+        if not os.path.isdir(sp):
+            continue
+        has_pkg = os.path.isfile(f"{sp}/libtorrent/__init__.py")
+        has_so = any(abi in os.path.basename(f) or ".abi3.so" in os.path.basename(f) or os.path.basename(f) == "libtorrent.so" for f in glob.glob(f"{sp}/libtorrent*.so"))
+        if has_pkg or has_so:
             sys.path.append(sp)
             try:
                 import libtorrent
@@ -230,31 +257,37 @@ mkdir -p "$APP_HOME" "$BIN_DIR" "$ICON_DIR" "$DESKTOP_DIR"
 APP_NEW="$APP_HOME/app.new.$$"
 APP_OLD="$APP_HOME/app.old.$$"
 cleanup_stage() {
+  if [[ ! -d "$APP_DIR" && -d "$APP_OLD" ]]; then
+    mv "$APP_OLD" "$APP_DIR" 2>/dev/null || true
+  fi
   rm -rf "$APP_NEW"
 }
 trap cleanup_stage EXIT
 rm -rf "$APP_NEW" "$APP_OLD"
 mkdir -p "$APP_NEW"
 cp -R "$SRC_DIR/aether_dl" "$SRC_DIR/assets" "$SRC_DIR/requirements.txt" "$SRC_DIR/run.sh" "$SRC_DIR/README.md" "$APP_NEW/"
+[[ -f "$SRC_DIR/LICENSE" ]] && cp "$SRC_DIR/LICENSE" "$APP_NEW/"
 chmod +x "$APP_NEW/run.sh"
 
 echo "==> Setting up Python virtual environment..."
 "$PYTHON_BIN" -m venv --system-site-packages "$APP_NEW/.venv"
 
 if [[ "$SKIP_PIP" -eq 0 ]]; then
-  echo "==> Installing Python packages (yt-dlp, yt-dlp-ejs, cryptography, httpx, beautifulsoup4, lxml)..."
-  PKGS=("yt-dlp" "yt-dlp-ejs")
-  "$APP_NEW/.venv/bin/python" -c "import cryptography" 2>/dev/null || PKGS+=("cryptography")
-  "$APP_NEW/.venv/bin/python" -c "import httpx" 2>/dev/null || PKGS+=("httpx")
-  "$APP_NEW/.venv/bin/python" -c "import bs4" 2>/dev/null || PKGS+=("beautifulsoup4")
-  "$APP_NEW/.venv/bin/python" -c "import lxml" 2>/dev/null || PKGS+=("lxml")
-  if ! "$APP_NEW/.venv/bin/pip" install --upgrade "${PKGS[@]}"; then
-    echo "ERROR: pip could not install ${PKGS[*]} (check your internet connection and retry). Existing installation was preserved." >&2
+  echo "==> Installing Python packages from requirements.txt..."
+  PIP_FLAGS=("--upgrade" "--prefer-binary" "--no-input" "--disable-pip-version-check")
+  REQ_CORE="$APP_NEW/.requirements-core.txt"
+  grep -Ev '^[[:space:]]*(deno([[:space:]]|[<>=!~;]|$))' "$APP_NEW/requirements.txt" > "$REQ_CORE" || cp "$APP_NEW/requirements.txt" "$REQ_CORE"
+  if ! "$APP_NEW/.venv/bin/pip" install "${PIP_FLAGS[@]}" -r "$REQ_CORE"; then
+    rm -f "$REQ_CORE"
+    echo "ERROR: pip could not install required packages (check your internet connection and retry). Existing installation was preserved." >&2
     exit 1
   fi
+  rm -f "$REQ_CORE"
   # Optional binary wheels (best-effort so musl/Alpine/ARM installs still succeed)
-  "$APP_NEW/.venv/bin/pip" install --upgrade --only-binary=:all: deno >/dev/null 2>&1 || echo "  [Optional] deno wheel unavailable for this platform (install deno/node for YouTube JS challenges)"
-  "$APP_NEW/.venv/bin/pip" install --upgrade --only-binary=:all: libtorrent >/dev/null 2>&1 || true
+  "$APP_NEW/.venv/bin/pip" install "${PIP_FLAGS[@]}" --only-binary=:all: deno >/dev/null 2>&1 || echo "  [Optional] deno wheel unavailable for this platform (install deno/node for YouTube JS challenges)"
+  if ! "$APP_NEW/.venv/bin/python" -c "import libtorrent" 2>/dev/null; then
+    "$APP_NEW/.venv/bin/pip" install "${PIP_FLAGS[@]}" --only-binary=:all: libtorrent >/dev/null 2>&1 || true
+  fi
 fi
 
 if [[ -d "$APP_DIR" ]]; then
@@ -280,8 +313,11 @@ if os.path.isdir(bin_dir):
         if not os.path.isfile(p) or os.path.islink(p):
             continue
         try:
-            data = open(p, "rb").read()
-            if not data.startswith(b"#!") or old_root not in data:
+            with open(p, "rb") as rf:
+                if rf.read(2) != b"#!":
+                    continue
+                data = b"#!" + rf.read()
+            if old_root not in data:
                 continue
             lines = data.splitlines(keepends=True)
             changed = False
@@ -295,7 +331,8 @@ if os.path.isdir(bin_dir):
                 lines[1] = lines[1].replace(old_root, new_root)
                 changed = True
             if changed:
-                open(p, "wb").write(b"".join(lines))
+                with open(p, "wb") as wf:
+                    wf.write(b"".join(lines))
         except OSError:
             pass
 REWRITE_SHEBANGS
@@ -309,7 +346,26 @@ for s in 16 32 48 64 96 128 256 512; do
   cp "$SRCASSETS/icons/${s}.png" "$ICON_ROOT/${s}x${s}/apps/${APP_ID}.png"
 done
 rm -f "$ICON_ROOT/icon-theme.cache"
+command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
 rm -f "$DESKTOP_DIR/aether-dl.desktop"
+
+escape_desktop_exec() {
+  # FreeDesktop Desktop Entry Spec requires two-pass escaping for quoted Exec args:
+  # GLib.KeyFile unescapes \\ -> \ first, then Exec unescapes \", \$, \`, \\ inside quotes.
+  local s="$1"
+  local bs='\'
+  local dq='"'
+  local dl='$'
+  local bt='`'
+  s="${s//"$bs"/"$bs$bs$bs$bs"}"
+  s="${s//"$dq"/"$bs$bs$dq"}"
+  s="${s//"$dl"/"$bs$bs$dl"}"
+  s="${s//"$bt"/"$bs$bs$bt"}"
+  s="${s//%/%%}"
+  printf '%s' "$s"
+}
+EXEC_APP_ESC="$(escape_desktop_exec "$APP_DIR/run.sh")"
 
 cat > "$DESKTOP_DIR/${APP_ID}.desktop" <<DESKTOP_EOF
 [Desktop Entry]
@@ -317,7 +373,7 @@ Type=Application
 Name=AetherDL
 GenericName=Download Manager
 Comment=Universal Linux Download Manager
-Exec="$APP_DIR/run.sh" %U
+Exec="$EXEC_APP_ESC" %U
 Icon=$APP_ID
 Terminal=false
 Categories=Network;FileTransfer;GTK;
@@ -327,18 +383,31 @@ X-GNOME-UsesNotifications=true
 StartupNotify=true
 StartupWMClass=$APP_ID
 DESKTOP_EOF
-chmod +x "$DESKTOP_DIR/${APP_ID}.desktop"
+chmod 644 "$DESKTOP_DIR/${APP_ID}.desktop"
 
-cat > "$APP_HOME/uninstall.sh" <<UNINSTALL_EOF
+cat > "$APP_HOME/uninstall.sh" <<'UNINSTALL_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+APP_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/aether-dl"
+APP_ID="dev.n3k0ch1.AetherDL"
+APP_DIR="$APP_HOME/app"
+BIN_DIR="$HOME/.local/bin"
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+ICON_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 rm -rf "$APP_DIR"
 rm -f "$BIN_DIR/aether-dl"
 rm -f "$ICON_DIR/${APP_ID}.svg" "$ICON_DIR/aether-dl.svg" "$ICON_ROOT"/*/apps/${APP_ID}.png
 rm -f "$ICON_ROOT/icon-theme.cache"
+command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
 rm -f "$DESKTOP_DIR/${APP_ID}.desktop" "$DESKTOP_DIR/aether-dl.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
-command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+  kbuildsycoca6 >/dev/null 2>&1 || true
+elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+  kbuildsycoca5 >/dev/null 2>&1 || true
+fi
 rm -f "$APP_HOME/uninstall.sh"
 echo "AetherDL removed cleanly."
 UNINSTALL_EOF
@@ -348,8 +417,11 @@ if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate "$DESKTOP_DIR/${APP_ID}.desktop" || true
 fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
-
-command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+  kbuildsycoca6 >/dev/null 2>&1 || true
+elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+  kbuildsycoca5 >/dev/null 2>&1 || true
+fi
 
 INSTALLED_VER="$(sed -n 's/^APP_VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$APP_DIR/aether_dl/__init__.py" | head -n 1)"
 echo ""
@@ -371,7 +443,11 @@ UNINST_WRAP
 chmod +x "$STAGE_DIR/uninstall.sh"
 
 TAR_PATH="$DIST_DIR/${PKG_NAME}.tar.gz"
-tar -C "$STAGE_ROOT" -czf "$TAR_PATH" "$PKG_NAME"
+if tar --owner=0 --group=0 -C "$STAGE_ROOT" -czf "$TAR_PATH" "$PKG_NAME" 2>/dev/null; then
+  :
+else
+  tar -C "$STAGE_ROOT" -czf "$TAR_PATH" "$PKG_NAME"
+fi
 
 # Build self-extracting .run installer
 RUN_PATH="$DIST_DIR/${PKG_NAME}-installer.run"
@@ -379,7 +455,11 @@ cat > "$RUN_PATH" <<'HEADER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-PAYLOAD_LINE=$(awk '/^__ARCHIVE_BELOW__$/ {print NR + 1; exit 0;}' "$0")
+PAYLOAD_LINE=$(LC_ALL=C awk '/^__ARCHIVE_BELOW__$/ {print NR + 1; exit 0;}' "$0")
+if [[ -z "${PAYLOAD_LINE:-}" ]]; then
+  echo "ERROR: Corrupted installer archive (payload marker missing)." >&2
+  exit 1
+fi
 TMP_EXTRACT="$(mktemp -d)"
 cleanup() {
   rm -rf "$TMP_EXTRACT"
@@ -388,7 +468,11 @@ trap cleanup EXIT
 
 # Avoid pipefail SIGPIPE when tar finishes reading before tail closes
 (set +o pipefail; tail -n +"$PAYLOAD_LINE" "$0" | tar -xz -C "$TMP_EXTRACT")
-PKG_SUBDIR="$(find "$TMP_EXTRACT" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+PKG_SUBDIR="$(set +o pipefail; find "$TMP_EXTRACT" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+if [[ -z "${PKG_SUBDIR:-}" || ! -x "$PKG_SUBDIR/install.sh" ]]; then
+  echo "ERROR: Extracted installer payload is incomplete." >&2
+  exit 1
+fi
 "$PKG_SUBDIR/install.sh" "$@"
 exit 0
 __ARCHIVE_BELOW__

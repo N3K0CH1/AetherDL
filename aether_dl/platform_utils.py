@@ -411,7 +411,6 @@ def _windows_binary_search_dirs() -> list[Path]:
     prog_data = _host_path(os.environ.get("ProgramData") or r"C:\ProgramData")
     user_home = _host_path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
 
-    dirs.extend(_windows_registry_tool_dirs())
     dirs.extend(
         [
             pf / "7-Zip",
@@ -436,6 +435,7 @@ def _windows_binary_search_dirs() -> list[Path]:
             prog_data / "chocolatey" / "bin",
         ]
     )
+    dirs.extend(_windows_registry_tool_dirs())
     return dirs
 
 

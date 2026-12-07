@@ -5,7 +5,7 @@
 ; Inno Setup 6 installer script for AetherDL (Windows 10 / 11 x64).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.7.0"
+  #define MyAppVersion "1.7.1"
 #endif
 
 #define MyAppName "AetherDL"
@@ -13,6 +13,7 @@
 #define MyAppURL "https://github.com/N3K0CH1/AetherDL"
 #define MyAppExeName "AetherDL.exe"
 #define MyAppUserModelId "dev.n3k0ch1.AetherDL"
+#define MyAppMutex "dev.n3k0ch1.AetherDL.Mutex"
 #define MyAppGuid "{{8F4E2C1A-9D3B-4A7E-B6C2-5E1F0A9D8C7B}"
 
 [Setup]
@@ -49,6 +50,9 @@ SolidCompression=yes
 WizardStyle=modern
 ChangesAssociations=yes
 CloseApplications=yes
+CloseApplicationsFilter=*.exe
+RestartApplications=no
+AppMutex={#MyAppMutex}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -57,6 +61,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "magnetassoc"; Description: "Associate magnet: links with {#MyAppName}"; GroupDescription: "Protocol & File Associations:"
 Name: "torrentassoc"; Description: "Associate .torrent files with {#MyAppName}"; GroupDescription: "Protocol & File Associations:"
+
+[InstallDelete]
+; Remove previous PyInstaller runtime directory before unpacking upgraded bundle to prevent stale DLL/.pyd conflicts
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "..\dist\AetherDL\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -76,16 +84,18 @@ Root: HKA; Subkey: "Software\Classes\magnet\shell\open\command"; ValueType: stri
 Root: HKA; Subkey: "Software\Classes\AetherDL.Torrent"; ValueType: string; ValueName: ""; ValueData: "BitTorrent Metadata File"; Flags: uninsdeletekey; Tasks: torrentassoc
 Root: HKA; Subkey: "Software\Classes\AetherDL.Torrent\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: torrentassoc
 Root: HKA; Subkey: "Software\Classes\AetherDL.Torrent\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: torrentassoc
-Root: HKA; Subkey: "Software\Classes\.torrent"; ValueType: string; ValueName: ""; ValueData: "AetherDL.Torrent"; Flags: uninsdeletevalue; Tasks: torrentassoc
-Root: HKA; Subkey: "Software\Classes\.torrent\OpenWithProgids"; ValueType: string; ValueName: "AetherDL.Torrent"; ValueData: ""; Flags: uninsdeletevalue; Tasks: torrentassoc
+Root: HKA; Subkey: "Software\Classes\.torrent"; ValueType: string; ValueName: ""; ValueData: "AetherDL.Torrent"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: torrentassoc
+Root: HKA; Subkey: "Software\Classes\.torrent\OpenWithProgids"; ValueType: string; ValueName: "AetherDL.Torrent"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: torrentassoc
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; Clean ephemeral runtime lock/cache files while preserving user downloads and aether.db
+; Clean ephemeral runtime lock/cache files and residual runtime directory while preserving user downloads and aether.db
 Type: files; Name: "{localappdata}\aether-dl\instance.json"
 Type: filesandordirs; Name: "{localappdata}\aether-dl\cache"
+Type: filesandordirs; Name: "{app}\_internal"
+Type: dirifempty; Name: "{app}"
 
 [Code]
 const

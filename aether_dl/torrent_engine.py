@@ -22,6 +22,7 @@ import shutil
 import signal
 import site
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -30,9 +31,11 @@ import threading
 import time
 import weakref
 import xmlrpc.client
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import ntpath
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 try:
@@ -147,6 +150,24 @@ def _search_prefixes() -> list[str]:
     return _platform_search_prefixes()
 
 
+def _safe_which(cmd: str) -> str | None:
+    """Lookup `cmd` on PATH safely even under simulated `sys.platform == 'win32'` on Python 3.13+/3.15 POSIX."""
+    try:
+        return shutil.which(cmd)
+    except AttributeError:
+        return None
+
+
+def _safe_find_library(name: str) -> str | None:
+    """Invoke `ctypes.util.find_library` safely under simulated `sys.platform == 'win32'` on POSIX."""
+    if sys.platform == "win32" and getattr(shutil, "_winapi", None) is None:
+        return None
+    try:
+        return ctypes.util.find_library(name)
+    except (AttributeError, OSError):
+        return None
+
+
 def _find_binary(name: str) -> str | None:
     """Locate an executable on PATH or inside Homebrew, Nix, Guix, ~/.local, Snap, or Flatpak prefixes."""
     found = _platform_find_binary(name)
@@ -154,7 +175,7 @@ def _find_binary(name: str) -> str | None:
         return found
     if os.name == "nt" and name and not name.lower().endswith(".exe"):
         exe_name = f"{name}.exe"
-        found_exe = _platform_find_binary(exe_name) or shutil.which(exe_name)
+        found_exe = _platform_find_binary(exe_name) or _safe_which(exe_name)
         if found_exe:
             return found_exe
         win_dirs: list[str] = []
@@ -186,7 +207,7 @@ def _find_qbittorrent_binary() -> str | None:
 
 def _supports_extent_falloc(path: Path | str | None = None) -> bool:
     """Return True if the filesystem at `path` supports instant extent falloc (ext4/xfs/btrfs/f2fs)."""
-    if sys.platform != "linux":
+    if sys.platform != "linux" or os.name == "nt":
         return False
     try:
         target = Path(path or Path.home()).resolve()
@@ -306,13 +327,13 @@ def _import_libtorrent() -> Any | None:
 
 def detect_system_libtorrent_libs() -> dict[str, bool]:
     """Detect C++ shared libraries for libtorrent-rasterbar and libtorrent-rakshasa across prefixes."""
-    if os.name == "nt":
+    if os.name == "nt" or sys.platform == "win32":
         rasterbar_dll = bool(
-            ctypes.util.find_library("torrent-rasterbar")
-            or ctypes.util.find_library("libtorrent-rasterbar")
+            _safe_find_library("torrent-rasterbar")
+            or _safe_find_library("libtorrent-rasterbar")
         )
         return {"rasterbar_so": rasterbar_dll, "rakshasa_so": False}
-    rasterbar_so = bool(ctypes.util.find_library("torrent-rasterbar"))
+    rasterbar_so = bool(_safe_find_library("torrent-rasterbar"))
     rakshasa_so = False
 
     lib_dirs: list[str] = []
@@ -564,13 +585,92 @@ def resolve_torrent_engine_id(preferred: str = "auto") -> str:
     return str(detect_torrent_engines(preferred).get("active_engine") or "none")
 
 
-def _safe_host_path(*parts: str) -> Path:
+def _safe_host_path(*parts: str | os.PathLike[str]) -> Path:
     """Construct a host-compatible Path even when tests mock `os.name = 'nt'` on POSIX."""
+    str_parts = [os.fspath(p) for p in parts]
     if "nt" not in sys.builtin_module_names:
         from pathlib import PosixPath
 
-        return PosixPath(*parts)
-    return Path(*parts)
+        return PosixPath(*str_parts)
+    return Path(*str_parts)
+
+
+def _safe_rmtree(path: Path | str, *, retries: int = 6, delay: float = 0.04) -> None:
+    """Remove a daemon temp/config directory tree, clearing read-only bits and retrying brief Windows file locks."""
+    if not path:
+        return
+    target = path if isinstance(path, Path) else _safe_host_path(path)
+
+    def _clear_readonly(func: Callable[..., Any], failed_path: str, _exc: Any) -> None:
+        try:
+            os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+            func(failed_path)
+        except OSError:
+            pass
+
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        if not target.exists() and not target.is_symlink():
+            return
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(target, onexc=_clear_readonly)
+            else:
+                shutil.rmtree(target, onerror=_clear_readonly)
+            return
+        except FileNotFoundError:
+            return
+        except (PermissionError, OSError):
+            if attempt + 1 < attempts:
+                time.sleep(delay)
+            else:
+                shutil.rmtree(target, ignore_errors=True)
+
+
+def _strip_win_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _normalize_daemon_save_dir(save_dir: str | Path) -> str:
+    """Format `save_dir` cleanly as a resolved OS path for external BitTorrent RPC daemons on Windows & POSIX."""
+    raw = os.fspath(save_dir).strip()
+    if not raw:
+        raw = os.fspath(_safe_host_path(".").resolve())
+    is_win_drive_or_unc = bool(re.match(r"^[A-Za-z]:[\\/]", raw) or raw.startswith("\\\\") or raw.startswith("\\\\?\\"))
+    if os.name == "nt" and "nt" not in sys.builtin_module_names and is_win_drive_or_unc:
+        return ntpath.normpath(_strip_win_extended_prefix(raw))
+    resolved = os.fspath(_safe_host_path(raw).expanduser().resolve())
+    if os.name == "nt":
+        resolved = _strip_win_extended_prefix(resolved)
+        if is_win_drive_or_unc or "nt" in sys.builtin_module_names:
+            resolved = ntpath.normpath(resolved)
+    return resolved
+
+
+def _resolve_local_torrent_path(url_or_path: str) -> Path:
+    """Resolve a local .torrent filesystem path or `file://` URI cleanly across Windows and Linux."""
+    raw = str(url_or_path or "").strip()
+    if raw.lower().startswith("file:"):
+        parsed = urlparse(raw)
+        netloc = unquote(parsed.netloc or "")
+        path_part = unquote(parsed.path or "")
+        if re.match(r"^[A-Za-z]:$", netloc):
+            win_p = f"{netloc}{path_part}"
+            return _safe_host_path(ntpath.normpath(win_p) if os.name == "nt" else win_p)
+        if re.match(r"^/[A-Za-z][:|][\\/]", path_part):
+            win_p = f"{path_part[1]}:{path_part[3:]}"
+            return _safe_host_path(ntpath.normpath(win_p) if os.name == "nt" else win_p)
+        if netloc and netloc.lower() != "localhost":
+            unc_p = f"\\\\{netloc}{path_part.replace('/', '\\')}" if os.name == "nt" else f"//{netloc}{path_part}"
+            return _safe_host_path(unc_p)
+        return _safe_host_path(path_part)
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:[\\/]", raw):
+        raw = raw[1:]
+    return _safe_host_path(raw)
 
 
 def _cache_dir() -> Path:
@@ -634,7 +734,7 @@ def _atomic_write_bytes(dest: Path, data: bytes, *, mode: int | None = None) -> 
 
 
 def _torrents_store_dir() -> Path:
-    tdir = _platform_data_home() / "aether-dl" / "torrents"
+    tdir = _safe_host_path(_platform_data_home()) / "aether-dl" / "torrents"
     tdir.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         try:
@@ -660,19 +760,45 @@ def save_torrent_bytes_to_disk(raw: bytes, info_hash: str = "", *, overwrite: bo
     return f"torrent-file://{dest}"
 
 
+MAX_MAGNET_TORRENT_BYTES = 32 * 1024 * 1024  # 32 MiB cap matching local/HTTP .torrent imports
+_MAX_TORRENT_B64_CHARS = ((MAX_MAGNET_TORRENT_BYTES + 2) // 3) * 4 + 64
+
+
+def _read_bounded_torrent_bytes(path: Path, max_bytes: int = MAX_MAGNET_TORRENT_BYTES) -> bytes:
+    """Read at most `max_bytes` from a local `.torrent` file, raising ValueError before oversized allocation."""
+    st = path.stat()
+    if st.st_size > max_bytes:
+        raise ValueError(
+            f"Torrent file '{path.name}' exceeds the {max_bytes // (1024 * 1024)} MiB safety limit"
+        )
+    with open(path, "rb") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(
+            f"Torrent file '{path.name}' exceeds the {max_bytes // (1024 * 1024)} MiB safety limit"
+        )
+    return data
+
+
 def load_torrent_b64_from_resolved(resolved_url: str) -> str:
     """Return base64-encoded .torrent bytes from torrent-file://, torrent-b64://, or torrent_b64:."""
     if not resolved_url:
         return ""
     if resolved_url.startswith("torrent-file://"):
-        p = Path(resolved_url[len("torrent-file://") :])
+        p = _resolve_local_torrent_path(resolved_url[len("torrent-file://") :])
         if p.is_file():
-            return base64.b64encode(p.read_bytes()).decode("ascii")
+            try:
+                raw = _read_bounded_torrent_bytes(p, MAX_MAGNET_TORRENT_BYTES)
+            except (OSError, ValueError):
+                return ""
+            return base64.b64encode(raw).decode("ascii")
         return ""
     if resolved_url.startswith("torrent-b64://"):
-        return resolved_url[len("torrent-b64://") :]
+        b64_payload = resolved_url[len("torrent-b64://") :].strip()
+        return b64_payload if len(b64_payload) <= _MAX_TORRENT_B64_CHARS else ""
     if resolved_url.startswith("torrent_b64:"):
-        return resolved_url[len("torrent_b64:") :]
+        b64_payload = resolved_url[len("torrent_b64:") :].strip()
+        return b64_payload if len(b64_payload) <= _MAX_TORRENT_B64_CHARS else ""
     return ""
 
 
@@ -720,7 +846,6 @@ class _RawBencode:
 
 
 _MAX_BENCODE_DEPTH = 64
-MAX_MAGNET_TORRENT_BYTES = 10 * 1024 * 1024  # same 10 MB cap as local .torrent imports
 _REAL_HTTPX_CLIENT_CLS = httpx.Client
 
 
@@ -1187,7 +1312,7 @@ def fetch_magnet_torrent_bytes(
     try:
         local_path = _torrents_store_dir() / f"{hex_hash.lower()}.torrent"
         if local_path.is_file():
-            local_raw = local_path.read_bytes()
+            local_raw = _read_bounded_torrent_bytes(local_path, MAX_MAGNET_TORRENT_BYTES)
             meta = parse_torrent_bytes(local_raw)
             if str(meta.get("info_hash") or "").lower() == hex_hash.lower():
                 return local_raw
@@ -1440,7 +1565,14 @@ def analyze_torrent_source(
                     pass
     else:
         if raw_bytes is None:
-            raw_bytes = Path(url_or_path).read_bytes()
+            raw_bytes = _read_bounded_torrent_bytes(
+                _resolve_local_torrent_path(url_or_path),
+                MAX_MAGNET_TORRENT_BYTES,
+            )
+        elif len(raw_bytes) > MAX_MAGNET_TORRENT_BYTES:
+            raise ValueError(
+                f"Torrent file exceeds the {MAX_MAGNET_TORRENT_BYTES // (1024 * 1024)} MiB safety limit"
+            )
         meta = parse_torrent_bytes(raw_bytes)
         fname = meta["name"]
         sz = meta["total_size"]
@@ -1483,10 +1615,45 @@ def analyze_torrent_source(
 
 # ---------------- Loopback aria2c JSON-RPC Daemon ----------------
 
+_FREE_PORT_LOCK = threading.Lock()
+_RECENT_RPC_PORTS: deque[int] = deque(maxlen=24)
+
+
 def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+    """Pick an unused loopback TCP port without EVER setting SO_REUSEADDR (and using SO_EXCLUSIVEADDRUSE on Windows)."""
+    with _FREE_PORT_LOCK:
+        held: list[socket.socket] = []
+        chosen = 0
+        try:
+            for _ in range(8):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                held.append(s)
+                if os.name == "nt":
+                    excl_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                    if excl_opt is not None:
+                        try:
+                            s.setsockopt(socket.SOL_SOCKET, int(excl_opt), 1)
+                        except OSError:
+                            pass
+                s.bind(("127.0.0.1", 0))
+                cand = int(s.getsockname()[1])
+                if cand > 0 and cand not in _RECENT_RPC_PORTS:
+                    chosen = cand
+                    break
+                if cand > 0:
+                    chosen = cand
+            if chosen > 0:
+                _RECENT_RPC_PORTS.append(chosen)
+            return chosen
+        finally:
+            for s in held:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
+_pick_free_port = _free_port
 
 
 class _RpcClientProxy:
@@ -1680,7 +1847,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                     dht_path = _dht_file_path()
                     _ensure_aria2_dht_bootstrapped(dht_path)
                     cmd.append(f"--dht-entry-point={DEFAULT_DHT_ENTRY_POINT}")
-                    cmd.append(f"--dht-file-path={dht_path}")
+                    cmd.append(f"--dht-file-path={_normalize_daemon_save_dir(dht_path)}")
                     cmd.append("--dht-message-timeout=2")
                 if sequential:
                     cmd.append("--bt-prioritize-piece=head=5M,tail=2M")
@@ -1733,12 +1900,13 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
         return data.get("result")
 
     def add_magnet(self, magnet_url: str, save_dir: str, sequential: bool = False) -> str:
+        norm_save_dir = _normalize_daemon_save_dir(save_dir)
         meta = parse_magnet_url(magnet_url)
         is_priv = _looks_like_private_magnet(meta.get("trackers") or [])
         enriched = magnet_url if is_priv else _enrich_magnet_trackers(magnet_url)
         opts: dict[str, Any] = {
-            "dir": save_dir,
-            "file-allocation": "falloc" if _supports_extent_falloc(save_dir) else "trunc",
+            "dir": norm_save_dir,
+            "file-allocation": "falloc" if _supports_extent_falloc(norm_save_dir) else "trunc",
         }
         if is_priv:
             opts["bt-enable-lpd"] = "false"
@@ -1749,8 +1917,11 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
         if sequential:
             opts["bt-prioritize-piece"] = "head=5M,tail=2M"
         norm_ih = _normalize_infohash_hex(str(meta.get("info_hash") or "")).lower()
-        pre_meta = (Path(save_dir) / f"{norm_ih}.torrent") if norm_ih else None
-        existed_before = bool(pre_meta is not None and pre_meta.exists())
+        pre_meta: Path | None = None
+        existed_before = False
+        if norm_ih and not (os.name == "nt" and "nt" not in sys.builtin_module_names and re.match(r"^[A-Za-z]:[\\/]", norm_save_dir)):
+            pre_meta = _safe_host_path(norm_save_dir) / f"{norm_ih}.torrent"
+            existed_before = bool(pre_meta.exists())
         gid = str(self._call("aria2.addUri", [[enriched], opts]))
         with self._lock:
             self._magnet_gids.add(gid)
@@ -1761,6 +1932,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
         return gid
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
+        norm_save_dir = _normalize_daemon_save_dir(save_dir)
         b64_payload = torrent_b64
         is_priv = False
         try:
@@ -1772,8 +1944,8 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
             # Never inject public trackers onto an unparsed/unverified torrent payload
             b64_payload = torrent_b64
         opts: dict[str, Any] = {
-            "dir": save_dir,
-            "file-allocation": "falloc" if _supports_extent_falloc(save_dir) else "trunc",
+            "dir": norm_save_dir,
+            "file-allocation": "falloc" if _supports_extent_falloc(norm_save_dir) else "trunc",
             "rpc-save-upload-metadata": "false",
         }
         if is_priv:
@@ -1877,7 +2049,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                 d_str = str((st or {}).get("dir") or "").strip()
                 ih_str = str((st or {}).get("infoHash") or "").strip().lower()
                 if d_str:
-                    d_path = Path(d_str)
+                    d_path = _safe_host_path(d_str)
                     save_dirs.append(d_path)
                     if is_magnet_gid and ih_str and len(ih_str) in (40, 64):
                         cand_meta = d_path / f"{ih_str}.torrent"
@@ -1887,7 +2059,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                     for f in (st or {}).get("files") or []:
                         fp = str(f.get("path") or "").strip()
                         if fp and not fp.startswith("[METADATA]"):
-                            paths_to_clean.append(Path(fp))
+                            paths_to_clean.append(_safe_host_path(fp))
             except Exception:
                 pass
         for target in reversed(targets):
@@ -1903,7 +2075,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
         for mf in meta_files:
             try:
                 if not delete_files and not is_priv_gid and mf.is_file():
-                    raw_meta = mf.read_bytes()
+                    raw_meta = _read_bounded_torrent_bytes(mf, MAX_MAGNET_TORRENT_BYTES)
                     if raw_meta and not _is_raw_torrent_private(raw_meta):
                         save_torrent_bytes_to_disk(raw_meta, mf.stem, overwrite=False)
                 mf.unlink(missing_ok=True)
@@ -1914,7 +2086,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
             roots = [d.resolve() for d in save_dirs if d.exists()]
             for p in paths_to_clean:
                 try:
-                    Path(f"{p}.aria2").unlink(missing_ok=True)
+                    _safe_host_path(f"{p}.aria2").unlink(missing_ok=True)
                     if p.is_file():
                         p.unlink(missing_ok=True)
                     candidate_dirs.add(p.parent)
@@ -1928,7 +2100,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                         cur_res = cur.resolve()
                         if not any(cur_res != r and cur_res.is_relative_to(r) for r in roots):
                             break
-                        Path(f"{cur}.aria2").unlink(missing_ok=True)
+                        _safe_host_path(f"{cur}.aria2").unlink(missing_ok=True)
                         cur.rmdir()
                         cur = cur.parent
                     except OSError:
@@ -2245,12 +2417,13 @@ class LibtorrentSessionManager:
 
     def add_magnet(self, magnet_url: str, save_dir: str, sequential: bool = False) -> str:
         lt = self._require_lt()
+        norm_save_dir = _normalize_daemon_save_dir(save_dir)
 
         with self._lock:
             if self._ses is None:
                 self.ensure_running()
             params = lt.parse_magnet_uri(magnet_url)
-            params.save_path = save_dir
+            params.save_path = norm_save_dir
             self._clear_duplicate_error_flag(params, lt)
             existing = list(getattr(params, "trackers", []) or [])
             is_priv = _looks_like_private_magnet(existing)
@@ -2290,6 +2463,7 @@ class LibtorrentSessionManager:
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
         lt = self._require_lt()
+        norm_save_dir = _normalize_daemon_save_dir(save_dir)
 
         raw = base64.b64decode(torrent_b64)
         is_priv = _is_raw_torrent_private(raw)
@@ -2309,7 +2483,7 @@ class LibtorrentSessionManager:
             if hasattr(lt, "add_torrent_params"):
                 atp = lt.add_torrent_params()
                 atp.ti = ti
-                atp.save_path = save_dir
+                atp.save_path = norm_save_dir
                 self._clear_duplicate_error_flag(atp, lt)
                 if is_priv and hasattr(lt, "torrent_flags") and hasattr(atp, "flags"):
                     for flag_name in ("disable_dht", "disable_pex", "disable_lsd"):
@@ -2321,7 +2495,7 @@ class LibtorrentSessionManager:
                                 pass
                 handle = self._ses.add_torrent(atp)
             else:
-                handle = self._ses.add_torrent({"ti": ti, "save_path": save_dir})
+                handle = self._ses.add_torrent({"ti": ti, "save_path": norm_save_dir})
             if hasattr(handle, "clear_error"):
                 try:
                     handle.clear_error()
@@ -2606,7 +2780,7 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
         self._close_http_client_locked()
         _terminate_daemon_proc(proc)
         if self._tmp_dir:
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            _safe_rmtree(self._tmp_dir)
             self._tmp_dir = ""
 
     def ensure_running(
@@ -2635,7 +2809,7 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                 self._rpc_url = f"http://127.0.0.1:{self._port}/transmission/rpc"
                 self._session_id = ""
                 if self._tmp_dir:
-                    shutil.rmtree(self._tmp_dir, ignore_errors=True)
+                    _safe_rmtree(self._tmp_dir)
                 self._tmp_dir = tempfile.mkdtemp(prefix="aether-tr-")
                 if enable_dht:
                     dht_cache = _tr_dht_cache_path()
@@ -2652,7 +2826,7 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                     "--port",
                     str(self._port),
                     "--config-dir",
-                    self._tmp_dir,
+                    _normalize_daemon_save_dir(self._tmp_dir),
                     "--no-auth",
                     "--allowed",
                     "127.0.0.1",
@@ -2672,7 +2846,7 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                         **_popen_daemon_kwargs(),
                     )
                 except Exception:
-                    shutil.rmtree(self._tmp_dir, ignore_errors=True)
+                    _safe_rmtree(self._tmp_dir)
                     self._tmp_dir = ""
                     raise
                 deadline = time.monotonic() + 6.0
@@ -2743,8 +2917,9 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
         raise RuntimeError("Transmission RPC session handshake failed (409)")
 
     def add_magnet(self, magnet_url: str, save_dir: str, sequential: bool = False) -> str:
+        norm_save_dir = _normalize_daemon_save_dir(save_dir)
         enriched = _enrich_magnet_trackers(magnet_url)
-        res = self._rpc_call("torrent-add", {"filename": enriched, "download-dir": save_dir})
+        res = self._rpc_call("torrent-add", {"filename": enriched, "download-dir": norm_save_dir})
         is_dup = "torrent-added" not in res and "torrent-duplicate" in res
         t_obj = res.get("torrent-added") or res.get("torrent-duplicate") or {}
         gid = str(t_obj.get("hashString") or "")
@@ -2763,9 +2938,10 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
         return gid
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
+        norm_save_dir = _normalize_daemon_save_dir(save_dir)
         raw = inject_trackers_into_torrent(base64.b64decode(torrent_b64))
         b64_payload = base64.b64encode(raw).decode("ascii")
-        res = self._rpc_call("torrent-add", {"metainfo": b64_payload, "download-dir": save_dir})
+        res = self._rpc_call("torrent-add", {"metainfo": b64_payload, "download-dir": norm_save_dir})
         is_dup = "torrent-added" not in res and "torrent-duplicate" in res
         t_obj = res.get("torrent-added") or res.get("torrent-duplicate") or {}
         gid = str(t_obj.get("hashString") or "")
@@ -2940,7 +3116,7 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                 self._proc = None
             self._close_http_client_locked()
             if self._tmp_dir:
-                dht_src = Path(self._tmp_dir) / "dht.dat"
+                dht_src = _safe_host_path(self._tmp_dir) / "dht.dat"
                 if self._enable_dht and dht_src.is_file():
                     try:
                         raw_dht = dht_src.read_bytes()
@@ -2948,7 +3124,7 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                             _atomic_write_bytes(_tr_dht_cache_path(), raw_dht)
                     except OSError:
                         pass
-                shutil.rmtree(self._tmp_dir, ignore_errors=True)
+                _safe_rmtree(self._tmp_dir)
                 self._tmp_dir = ""
 
 
@@ -2992,7 +3168,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         self._close_http_client_locked()
         _terminate_daemon_proc(proc)
         if self._tmp_dir:
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            _safe_rmtree(self._tmp_dir)
             self._tmp_dir = ""
 
     def ensure_running(
@@ -3021,7 +3197,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                 self._port = _free_port()
                 self._base_url = f"http://127.0.0.1:{self._port}"
                 if self._tmp_dir:
-                    shutil.rmtree(self._tmp_dir, ignore_errors=True)
+                    _safe_rmtree(self._tmp_dir)
                 self._tmp_dir = tempfile.mkdtemp(prefix="aether-qb-")
                 tmp_root = _safe_host_path(self._tmp_dir)
                 cfg_dir = tmp_root / "qBittorrent" / "config"
@@ -3077,7 +3253,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                 try:
                     qb_cmd = [
                         qb_bin,
-                        f"--profile={self._tmp_dir}",
+                        f"--profile={_normalize_daemon_save_dir(self._tmp_dir)}",
                         f"--webui-port={self._port}",
                     ]
                     if qb_stem == "qbittorrent-nox":
@@ -3092,7 +3268,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                         **_popen_daemon_kwargs(),
                     )
                 except Exception:
-                    shutil.rmtree(self._tmp_dir, ignore_errors=True)
+                    _safe_rmtree(self._tmp_dir)
                     self._tmp_dir = ""
                     raise
                 deadline = time.monotonic() + 6.0
@@ -3163,6 +3339,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         )
 
     def add_magnet(self, magnet_url: str, save_dir: str, sequential: bool = False) -> str:
+        norm_save_dir = _normalize_daemon_save_dir(save_dir)
         meta = parse_magnet_url(magnet_url)
         info_hash = self._qb_hash(_require_magnet_infohash_hex(magnet_url))
         v2_hex = _normalize_infohash_hex(str(meta.get("info_hash_v2") or ""))
@@ -3170,7 +3347,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         enriched = _enrich_magnet_trackers(magnet_url)
         data = {
             "urls": enriched,
-            "savepath": save_dir,
+            "savepath": norm_save_dir,
             "sequentialDownload": "true" if sequential else "false",
             "firstLastPiecePrio": "true" if sequential else "false",
         }
@@ -3191,12 +3368,13 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         return info_hash
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
+        norm_save_dir = _normalize_daemon_save_dir(save_dir)
         raw = inject_trackers_into_torrent(base64.b64decode(torrent_b64))
         parsed = parse_torrent_bytes(raw)
         info_hash = self._qb_hash(str(parsed["info_hash"]))
         v2_trunc = self._qb_hash(str(parsed.get("info_hash_v2") or ""))
         data = {
-            "savepath": save_dir,
+            "savepath": norm_save_dir,
             "sequentialDownload": "true" if sequential else "false",
             "firstLastPiecePrio": "true" if sequential else "false",
         }
@@ -3425,11 +3603,11 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
             self._close_http_client_locked()
             if self._tmp_dir:
                 if self._enable_dht:
-                    for rel in (
-                        Path("qBittorrent") / "data" / "BT_backup" / "dht_state",
-                        Path("qBittorrent") / "config" / "dht_state",
+                    for rel_parts in (
+                        ("qBittorrent", "data", "BT_backup", "dht_state"),
+                        ("qBittorrent", "config", "dht_state"),
                     ):
-                        cand = Path(self._tmp_dir) / rel
+                        cand = _safe_host_path(self._tmp_dir, *rel_parts)
                         if cand.is_file():
                             try:
                                 raw_dht = cand.read_bytes()
@@ -3438,7 +3616,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                                     break
                             except OSError:
                                 pass
-                shutil.rmtree(self._tmp_dir, ignore_errors=True)
+                _safe_rmtree(self._tmp_dir)
                 self._tmp_dir = ""
 
 
@@ -3501,7 +3679,7 @@ class RtorrentSessionManager:
                     pass
         self._stop_pty_drain_locked()
         if self._tmp_dir:
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            _safe_rmtree(self._tmp_dir)
             self._tmp_dir = ""
         self._sock_path = ""
 
@@ -3569,7 +3747,7 @@ class RtorrentSessionManager:
                 if not rt_bin:
                     raise RuntimeError("rtorrent (libtorrent-rakshasa) is not installed.")
                 if self._tmp_dir:
-                    shutil.rmtree(self._tmp_dir, ignore_errors=True)
+                    _safe_rmtree(self._tmp_dir)
                 self._tmp_dir = tempfile.mkdtemp(prefix="aether-rt-")
                 sess_dir = Path(self._tmp_dir) / "session"
                 dl_dir = Path(self._tmp_dir) / "dl"
@@ -3666,7 +3844,7 @@ class RtorrentSessionManager:
                     )
                 except Exception:
                     self._stop_pty_drain_locked()
-                    shutil.rmtree(self._tmp_dir, ignore_errors=True)
+                    _safe_rmtree(self._tmp_dir)
                     self._tmp_dir = ""
                     raise
                 finally:
@@ -4006,7 +4184,7 @@ class RtorrentSessionManager:
                 # Never delete the parent save directory itself (e.g. during metadata resolution or empty base_path)
                 if p_res != root_res and p_res.is_relative_to(root_res):
                     if p.is_dir():
-                        shutil.rmtree(p, ignore_errors=True)
+                        _safe_rmtree(p)
                     elif p.is_file():
                         p.unlink(missing_ok=True)
             except OSError:
@@ -4108,7 +4286,7 @@ class RtorrentSessionManager:
                             _atomic_write_bytes(_rt_dht_cache_path(), raw_dht)
                     except OSError:
                         pass
-                shutil.rmtree(self._tmp_dir, ignore_errors=True)
+                _safe_rmtree(self._tmp_dir)
                 self._tmp_dir = ""
             self._sock_path = ""
 

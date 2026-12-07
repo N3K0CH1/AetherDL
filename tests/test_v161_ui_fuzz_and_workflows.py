@@ -229,7 +229,7 @@ class UiFuzzAndWorkflowJscTests(unittest.TestCase):
         self._ev(ctx, "globalThis.navigator.language = 'en-US'; globalThis.navigator.languages = ['en-US'];", "nav")
         self._ev(ctx, f"globalThis.__HYDRATE_HTML__({json.dumps(_parse_index_html_tree())});", "hydrate")
         init = {
-            "app": {"name": "AetherDL", "version": "1.7.0", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.7.1", "developer": "N3K0CH1", "tagline": ""},
             "settings": {"language": lang, "theme": "dark", "download_dir": "/tmp", "auto_extract": True,
                          "proxy_mode": "auto_rotate", "archive_passwords": ["pw'1"]},
             "downloads": _downloads(), "grabbed": _grabbed(), "proxies": _proxies(2),
@@ -987,7 +987,7 @@ class HeadlessWebKitGtkWorkflowTests(unittest.TestCase):
     def _run_webkitgtk_workflow_inner(self, WebKit: Any) -> None:
 
         init_payload = {
-            "app": {"name": "AetherDL", "version": "1.7.0", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.7.1", "developer": "N3K0CH1", "tagline": ""},
             "settings": {
                 "language": "en",
                 "theme": "dark",

@@ -61,7 +61,7 @@ class I18nAndUxJscTests(unittest.TestCase):
         tree_json = json.dumps(_parse_index_html_tree())
         _eval(f"globalThis.__HYDRATE_HTML__({tree_json});", "hydrate_html")
         default_init: dict[str, Any] = {
-            "app": {"name": "AetherDL", "version": "1.7.0", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.7.1", "developer": "N3K0CH1", "tagline": ""},
             "settings": {
                 "language": "auto",
                 "theme": "dark",

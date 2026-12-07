@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""v1.7.0 Cross-Platform (Windows + Linux) Engine Safety & High-Throughput Transfer Tests.
+"""v1.7+ Cross-Platform (Windows + Linux) Engine Safety & High-Throughput Transfer Tests.
 
 Covers:
 1. `_pwrite_all` & `_pread_bytes` short-write retry, simulated Windows `nt` OVERLAPPED `WriteFile`

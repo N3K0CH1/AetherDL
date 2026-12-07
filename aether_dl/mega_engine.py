@@ -742,6 +742,34 @@ def parse_mega_time_left(headers: Any) -> int:
 
 from .platform_utils import _WinOverlapped
 
+_CFUNC_PTR_TYPE: Any = getattr(ctypes, "_CFuncPtr", ())
+_WIN_IO_ARGTYPES: tuple[Any, ...] = (
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(_WinOverlapped),
+)
+_WIN_GET_OV_ARGTYPES: tuple[Any, ...] = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_WinOverlapped),
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.c_int,
+)
+
+
+def _win32_last_error(kernel32: Any) -> int:
+    get_err = getattr(kernel32, "GetLastError", None)
+    if callable(get_err):
+        if isinstance(get_err, _CFUNC_PTR_TYPE) and getattr(get_err, "argtypes", None) is None:
+            get_err.argtypes = []
+            get_err.restype = ctypes.c_uint32
+        err_val = int(get_err() or 0)
+        if err_val:
+            return err_val
+    get_ct_err = getattr(ctypes, "get_last_error", None)
+    return int((get_ct_err() if callable(get_ct_err) else 0) or 0)
+
 
 def _is_transient_win_lock_error(exc: OSError) -> bool:
     if isinstance(exc, PermissionError):
@@ -754,7 +782,7 @@ def _is_transient_win_lock_error(exc: OSError) -> bool:
 
 def _safe_replace(src: Path | str, dst: Path | str) -> None:
     """Atomically replace `dst` with `src`, retrying transient Windows Defender/sharing locks."""
-    for idx, delay in enumerate((*_WIN_LOCK_RETRY_DELAYS, None)):
+    for _idx, delay in enumerate((*_WIN_LOCK_RETRY_DELAYS, None)):
         try:
             os.replace(src, dst)
             return
@@ -766,7 +794,14 @@ def _safe_replace(src: Path | str, dst: Path | str) -> None:
 
 def _safe_unlink(path: Path | str, *, missing_ok: bool = True) -> None:
     """Delete `path`, retrying transient Windows Defender/sharing locks."""
-    target = Path(path)
+    import sys as _sys
+    from pathlib import PosixPath
+
+    target: Path = (
+        path
+        if isinstance(path, Path)
+        else (PosixPath(path) if "nt" not in _sys.builtin_module_names else Path(path))
+    )
     for delay in (*_WIN_LOCK_RETRY_DELAYS, None):
         try:
             target.unlink(missing_ok=missing_ok)
@@ -814,16 +849,12 @@ def _pwrite_all(
                 os_handle = get_osf(fd)
             except (OSError, ValueError, TypeError):
                 os_handle = None
-            invalid_vals = (-1, 0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF if ctypes.sizeof(ctypes.c_void_p) == 4 else -2)
-            if isinstance(os_handle, int) and os_handle not in invalid_vals:
-                if isinstance(kernel32, ctypes.CDLL) and getattr(write_file, "argtypes", None) is None:
-                    write_file.argtypes = [
-                        ctypes.c_void_p,
-                        ctypes.c_char_p,
-                        ctypes.c_uint32,
-                        ctypes.POINTER(ctypes.c_uint32),
-                        ctypes.POINTER(_WinOverlapped),
-                    ]
+            ptr_bits = ctypes.sizeof(ctypes.c_void_p) * 8
+            ptr_mask = (1 << ptr_bits) - 1
+            handle_val = (os_handle & ptr_mask) if (isinstance(os_handle, int) and not isinstance(os_handle, bool)) else 0
+            if handle_val not in (0, ptr_mask):
+                if isinstance(write_file, _CFUNC_PTR_TYPE) and tuple(getattr(write_file, "argtypes", ()) or ()) != _WIN_IO_ARGTYPES:
+                    write_file.argtypes = list(_WIN_IO_ARGTYPES)
                     write_file.restype = ctypes.c_int
                 use_fallback = False
                 while written < total:
@@ -835,26 +866,30 @@ def _pwrite_all(
                     ov.OffsetHigh = (cur_off >> 32) & 0xFFFFFFFF
                     n_written = ctypes.c_uint32(0)
                     ok = write_file(
-                        os_handle,
+                        handle_val,
                         chunk_bytes,
                         len(chunk_bytes),
                         ctypes.pointer(n_written),
                         ctypes.pointer(ov),
                     )
                     if not ok:
-                        get_ct_err = getattr(ctypes, "get_last_error", None)
-                        get_err = getattr(kernel32, "GetLastError", None)
-                        win_err = int(
-                            (get_ct_err() if callable(get_ct_err) else 0)
-                            or (get_err() if callable(get_err) else 0)
-                            or 0
-                        )
-                        if written == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
-                            use_fallback = True
-                            break
-                        if win_err == 112:  # ERROR_DISK_FULL
-                            raise OSError(errno.ENOSPC, "No space left on device")
-                        raise OSError(win_err or errno.EIO, f"Win32 WriteFile failed at offset {cur_off} (WinError {win_err})")
+                        win_err = _win32_last_error(kernel32)
+                        if win_err == 997:  # ERROR_IO_PENDING
+                            get_ov = getattr(kernel32, "GetOverlappedResult", None)
+                            if callable(get_ov):
+                                if isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                    get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
+                                    get_ov.restype = ctypes.c_int
+                                ok = get_ov(handle_val, ctypes.pointer(ov), ctypes.pointer(n_written), 1)
+                                if not ok:
+                                    win_err = _win32_last_error(kernel32)
+                        if not ok:
+                            if written == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
+                                use_fallback = True
+                                break
+                            if win_err == 112:  # ERROR_DISK_FULL
+                                raise OSError(errno.ENOSPC, "No space left on device")
+                            raise OSError(win_err or errno.EIO, f"Win32 WriteFile failed at offset {cur_off} (WinError {win_err})")
                     step_n = int(n_written.value)
                     if step_n <= 0:
                         raise OSError("Short Win32 WriteFile returned 0 bytes")

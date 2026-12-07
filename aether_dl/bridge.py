@@ -76,6 +76,60 @@ def reveal_in_file_manager(path: str | Path) -> bool:
     return False
 
 
+MAX_TORRENT_IMPORT_BYTES = 32 * 1024 * 1024  # 32 MiB
+MAX_TEXT_IMPORT_BYTES = 16 * 1024 * 1024  # 16 MiB
+_MAX_TORRENT_B64_CHARS = ((MAX_TORRENT_IMPORT_BYTES + 2) // 3) * 4 + 4096
+
+_UNSUPPORTED_IMPORT_BINARY_EXTS: frozenset[str] = frozenset({
+    ".iso", ".img", ".dmg", ".vhd", ".vhdx", ".qcow2",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".lz4", ".cab", ".arj",
+    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".wmv", ".flv", ".m4v", ".ts", ".mts", ".m2ts", ".mpg", ".mpeg",
+    ".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".aiff",
+    ".exe", ".msi", ".msix", ".deb", ".rpm", ".apk", ".aab", ".appimage", ".flatpak", ".snap", ".bin", ".run", ".pkg",
+    ".dll", ".so", ".dylib", ".sys",
+    ".pdf", ".epub", ".mobi", ".djvu", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp",
+    ".sqlite", ".sqlite3", ".db", ".parquet", ".safetensors", ".gguf", ".onnx", ".pt", ".pth", ".whl", ".jar", ".war",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico", ".psd", ".ai", ".heic", ".avif",
+})
+
+
+def _decode_bounded_torrent_b64(b64_raw: str) -> bytes:
+    """Validate and decode a base64 `.torrent` payload without allocating unbounded RAM."""
+    payload = (b64_raw or "").strip()
+    if "," in payload and payload.lower().startswith("data:"):
+        payload = payload.split(",", 1)[1].strip()
+    if not payload:
+        raise ValueError("Empty torrent payload.")
+    if len(payload) > _MAX_TORRENT_B64_CHARS:
+        raise ValueError("Torrent file exceeds 32 MB limit.")
+    raw = base64.b64decode(payload)
+    if len(raw) > MAX_TORRENT_IMPORT_BYTES:
+        raise ValueError("Torrent file exceeds 32 MB limit.")
+    return raw
+
+
+def _decode_imported_link_bytes(raw_bytes: bytes) -> str | None:
+    """Decode UTF-8 / UTF-8-BOM / UTF-16LE / UTF-16BE / UTF-32 link lists while rejecting binary payloads."""
+    if not raw_bytes:
+        return ""
+    if raw_bytes.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        decoded = raw_bytes.decode("utf-32", errors="replace")
+        return None if "\x00" in decoded[:4096] else decoded
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        decoded = raw_bytes.decode("utf-16", errors="replace")
+        return None if "\x00" in decoded[:4096] else decoded
+    if b"\x00" in raw_bytes[:8192]:
+        return None
+    return raw_bytes.decode("utf-8-sig", errors="replace")
+
+
+def _validate_bounded_link_text(raw_text: str) -> str:
+    """Enforce the 16 MiB UTF-8 link-list payload limit across all bridge entry points."""
+    if len(raw_text) > MAX_TEXT_IMPORT_BYTES or len(raw_text.encode("utf-8", errors="replace")) > MAX_TEXT_IMPORT_BYTES:
+        raise ValueError("Link list exceeds 16 MB limit.")
+    return raw_text
+
+
 QUALITY_LABELS = {
     "best": "Best Quality",
     "2160p": "4K (2160p)",
@@ -717,6 +771,14 @@ class Bridge:
             self._reply(req_id, True, {})
             return
 
+        if action == "window_begin_resize":
+            edge = str(payload.get("edge") or "")
+            resize_fn = getattr(self.window, "window_begin_resize", None) or getattr(self.window, "start_resize", None)
+            if callable(resize_fn) and edge:
+                self._run_on_ui(lambda e=edge: resize_fn(e))
+            self._reply(req_id, True, {})
+            return
+
         if action == "window_set_drag_region":
             x1 = float(payload.get("x1", 0))
             x2 = float(payload.get("x2", 0))
@@ -745,17 +807,43 @@ class Bridge:
                     self._reply(req_id, False, error="Selected file could not be read.")
                     return
                 size = p.stat().st_size
-                if p.suffix.lower() == ".torrent":
-                    if size > 10 * 1024 * 1024:
-                        self._reply(req_id, False, error="Torrent file exceeds 10 MB limit.")
+                ext_low = p.suffix.lower()
+                if ext_low == ".torrent":
+                    if size > MAX_TORRENT_IMPORT_BYTES:
+                        self._reply(req_id, False, error="Torrent file exceeds 32 MB limit.")
                         return
-                    count = self.grab_torrent_bytes(p.read_bytes(), p.name)
+                    with p.open("rb") as fh:
+                        raw_t = fh.read(MAX_TORRENT_IMPORT_BYTES + 1)
+                    if len(raw_t) > MAX_TORRENT_IMPORT_BYTES:
+                        self._reply(req_id, False, error="Torrent file exceeds 32 MB limit.")
+                        return
+                    count = self.grab_torrent_bytes(raw_t, p.name)
                 else:
-                    if size > 5 * 1024 * 1024:
-                        self._reply(req_id, False, error="Link file exceeds 5 MB limit.")
+                    if ext_low in _UNSUPPORTED_IMPORT_BINARY_EXTS:
+                        self._reply(
+                            req_id,
+                            False,
+                            error=f"Unsupported binary file ({ext_low}). Import a .torrent file or plain-text link list.",
+                        )
+                        return
+                    if size > MAX_TEXT_IMPORT_BYTES:
+                        self._reply(req_id, False, error="Link file exceeds 16 MB limit.")
+                        return
+                    with p.open("rb") as fh:
+                        raw_txt = fh.read(MAX_TEXT_IMPORT_BYTES + 1)
+                    if len(raw_txt) > MAX_TEXT_IMPORT_BYTES:
+                        self._reply(req_id, False, error="Link file exceeds 16 MB limit.")
+                        return
+                    decoded_txt = _decode_imported_link_bytes(raw_txt)
+                    if decoded_txt is None:
+                        self._reply(
+                            req_id,
+                            False,
+                            error="Unsupported binary file content. Import a .torrent file or plain-text link list.",
+                        )
                         return
                     count = self.grab_links_from_text(
-                        p.read_text(encoding="utf-8", errors="replace"),
+                        decoded_txt,
                         source=f"file:{p.name}",
                     )
                     if count == 0:
@@ -775,13 +863,31 @@ class Bridge:
             try:
                 prefix = "__TORRENT_B64__:" if content.startswith("__TORRENT_B64__:") else "torrent-b64://"
                 b64_payload = content[len(prefix) :]
-                raw = base64.b64decode(b64_payload)
+                raw = _decode_bounded_torrent_b64(b64_payload)
                 count = self.grab_torrent_bytes(raw, fname or "download.torrent")
                 self._reply(req_id, True, {"count": count, "cancelled": False})
             except Exception as exc:
                 self._reply(req_id, False, error=f"Failed to import torrent: {exc}")
             return
         try:
+            fname_ext = Path(fname or "").suffix.lower()
+            if fname_ext in _UNSUPPORTED_IMPORT_BINARY_EXTS:
+                self._reply(
+                    req_id,
+                    False,
+                    error=f"Unsupported binary file ({fname_ext}). Import a .torrent file or plain-text link list.",
+                )
+                return
+            if len(content) > MAX_TEXT_IMPORT_BYTES or len(content.encode("utf-8", errors="replace")) > MAX_TEXT_IMPORT_BYTES:
+                self._reply(req_id, False, error="Link file exceeds 16 MB limit.")
+                return
+            if "\x00" in content[:8192]:
+                self._reply(
+                    req_id,
+                    False,
+                    error="Unsupported binary file content. Import a .torrent file or plain-text link list.",
+                )
+                return
             count = self.grab_links_from_text(content, source=f"file:{fname or 'links.txt'}")
             if count == 0:
                 self.emit_event(
@@ -806,6 +912,7 @@ class Bridge:
             self._reply(req_id, True, {"count": 0, "instant": instant, "empty_clipboard": True})
             return
         try:
+            _validate_bounded_link_text(text)
             count = self.grab_links_from_text(
                 text,
                 source="instant" if instant else "paste",
@@ -893,7 +1000,7 @@ class Bridge:
             return self._build_init_payload(reply_req_id=None)
 
         if action == "grab_links":
-            raw_text = str(payload.get("text") or "")
+            raw_text = _validate_bounded_link_text(str(payload.get("text") or ""))
             source = str(payload.get("source") or "manual")
             count = self.grab_links_from_text(raw_text, source=source)
             return {"count": count}
@@ -901,14 +1008,12 @@ class Bridge:
         if action == "grab_torrent_b64":
             b64 = str(payload.get("data") or "")
             fname = str(payload.get("filename") or "download.torrent")
-            if "," in b64 and b64.startswith("data:"):
-                b64 = b64.split(",", 1)[1]
-            raw = base64.b64decode(b64)
+            raw = _decode_bounded_torrent_b64(b64)
             count = self.grab_torrent_bytes(raw, fname)
             return {"count": count}
 
         if action == "instant_download":
-            raw_text = str(payload.get("text") or "")
+            raw_text = _validate_bounded_link_text(str(payload.get("text") or ""))
             count = self.grab_links_from_text(raw_text, source="instant", instant=True)
             return {"count": count}
 
@@ -1241,7 +1346,31 @@ class Bridge:
             return {**res, "settings": settings_dict}
 
         if action == "open_file":
-            path = Path(str(payload.get("path") or ""))
+            raw_path = str(payload.get("path") or "").strip()
+            dl_id = str(payload.get("id") or "").strip()
+            item_obj: DownloadItem | None = None
+            if dl_id:
+                dl_lock = getattr(self.downloader, "_lock", None)
+                dl_items = getattr(self.downloader, "_items", None)
+                if dl_lock is not None and isinstance(dl_items, dict):
+                    with dl_lock:
+                        item_obj = dl_items.get(dl_id)
+            if not raw_path and item_obj is not None and item_obj.filename:
+                base_dir = Path(item_obj.save_dir or self.settings.download_dir)
+                raw_path = str(base_dir / item_obj.filename)
+            if not raw_path:
+                raise FileNotFoundError("File not found: empty path")
+            path = Path(raw_path)
+            if not path.exists() and path.suffix.lower() == ".torrent":
+                stripped = path.with_suffix("")
+                if stripped.exists():
+                    path = stripped
+            if not path.exists() and item_obj is not None and item_obj.filename:
+                alt = Path(item_obj.save_dir or self.settings.download_dir) / item_obj.filename
+                if alt.exists():
+                    path = alt
+                elif alt.suffix.lower() == ".torrent" and alt.with_suffix("").exists():
+                    path = alt.with_suffix("")
             if path.exists():
                 if not open_path(path):
                     raise RuntimeError("No application found to open this file")
@@ -1252,26 +1381,62 @@ class Bridge:
             raw_path = str(payload.get("path") or "").strip()
             dl_id = str(payload.get("id") or "").strip()
             extra_fname = str(payload.get("filename") or "").strip()
-            if not raw_path and dl_id:
-                dl_lock = getattr(self.downloader, "_lock", None)
-                dl_items = getattr(self.downloader, "_items", None)
-                if dl_lock is not None and isinstance(dl_items, dict):
-                    with dl_lock:
+            item_obj = None
+            dl_lock = getattr(self.downloader, "_lock", None)
+            dl_items = getattr(self.downloader, "_items", None)
+            if dl_lock is not None and isinstance(dl_items, dict):
+                with dl_lock:
+                    if dl_id:
                         item_obj = dl_items.get(dl_id)
-                        if item_obj is not None:
-                            cand = Path(item_obj.save_dir or self.settings.download_dir) / item_obj.filename
-                            raw_path = str(cand if cand.exists() else (item_obj.save_dir or self.settings.download_dir))
+                    elif raw_path:
+                        cand_in = Path(raw_path)
+                        for d_it in dl_items.values():
+                            if not d_it.filename:
+                                continue
+                            d_base = Path(d_it.save_dir or self.settings.download_dir)
+                            d_target = d_base / d_it.filename
+                            if cand_in == d_target or (
+                                d_target.suffix.lower() == ".torrent" and cand_in == d_target.with_suffix("")
+                            ):
+                                item_obj = d_it
+                                break
+            if not raw_path and item_obj is not None:
+                base_dir = Path(item_obj.save_dir or self.settings.download_dir)
+                cand = base_dir / item_obj.filename if item_obj.filename else base_dir
+                if not cand.exists() and cand.suffix.lower() == ".torrent" and cand.with_suffix("").exists():
+                    cand = cand.with_suffix("")
+                raw_path = str(cand if cand.exists() else base_dir)
             path = Path(raw_path or self.settings.download_dir)
+            if not path.exists() and path.suffix.lower() == ".torrent" and path.with_suffix("").exists():
+                path = path.with_suffix("")
             if extra_fname and path.is_dir():
                 cand_f = path / extra_fname
-                if cand_f.is_file():
+                if cand_f.exists():
                     path = cand_f
+                elif cand_f.suffix.lower() == ".torrent" and cand_f.with_suffix("").exists():
+                    path = cand_f.with_suffix("")
             if path.is_file():
                 if reveal_in_file_manager(path):
                     return {"ok": True}
                 if open_path(path.parent):
                     return {"ok": True}
                 raise RuntimeError("No file manager found to reveal this file")
+            is_item_dir = False
+            if path.is_dir():
+                if extra_fname:
+                    is_item_dir = True
+                elif item_obj is not None:
+                    item_save_dir = Path(item_obj.save_dir or self.settings.download_dir)
+                    try:
+                        is_item_dir = path.resolve() != item_save_dir.resolve()
+                    except OSError:
+                        is_item_dir = path != item_save_dir
+            if is_item_dir:
+                if reveal_in_file_manager(path):
+                    return {"ok": True}
+                if open_path(path.parent) or open_path(path):
+                    return {"ok": True}
+                raise RuntimeError("No file manager found to reveal this folder")
             target = path if path.is_dir() else path.parent
             if not target.exists():
                 target.mkdir(parents=True, exist_ok=True)
@@ -1663,6 +1828,7 @@ class Bridge:
         """Extract URLs from text and analyze each asynchronously into LinkGrabber (or start directly)."""
         if getattr(self, "_shutting_down", False):
             return 0
+        _validate_bounded_link_text(raw_text)
         urls = extract_urls(raw_text)
         if not urls:
             if source in ("manual", "instant"):

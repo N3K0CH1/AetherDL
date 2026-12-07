@@ -11,8 +11,8 @@
    ============================================================================ */
 
 :root {
-  --font-sans: "Inter", "SF Pro Display", "Cantarell", "Noto Sans", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Fira Code", monospace;
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "SF Pro Display", "Cantarell", "Noto Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "Fira Code", "Consolas", monospace;
 
   --accent-cyan: #38bdf8;
   --accent-indigo: #818cf8;
@@ -178,6 +178,7 @@ html.is-maximized .window-shell,
 html.is-fullscreen .window-shell,
 html.is-tiled .window-shell {
   border-radius: 0;
+  border-width: 0;
   border-color: transparent;
 }
 
@@ -438,6 +439,7 @@ html[data-theme="light"] .settings-card::before {
 }
 
 .win-btn {
+  position: relative;
   width: 30px;
   height: 30px;
   border-radius: 10px;
@@ -452,6 +454,16 @@ html[data-theme="light"] .settings-card::before {
   transition: all 0.18s var(--ease-spring);
 }
 .win-btn svg { width: 13px; height: 13px; }
+
+html.is-maximized #btn-win-close::after,
+html.is-fullscreen #btn-win-close::after {
+  content: "";
+  position: absolute;
+  top: -26px;
+  right: -26px;
+  bottom: 0;
+  left: 0;
+}
 
 .win-btn:hover {
   color: var(--text-primary);
@@ -2542,19 +2554,28 @@ html[data-theme="light"] .progress-track {
   -webkit-appearance: none;
   appearance: none;
   width: 136px;
+  height: 20px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  cursor: pointer;
+}
+
+.glass-range::-webkit-slider-runnable-track {
+  width: 100%;
   height: 6px;
   border-radius: 99px;
   background: var(--track-bg);
-  border: 1px solid var(--glass-border);
-  outline: none;
-  cursor: pointer;
+  box-shadow: inset 0 0 0 1px var(--glass-border);
 }
 
 .glass-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
+  margin-top: -5px;
   border-radius: 50%;
   background: linear-gradient(135deg, #ffffff, var(--accent-cyan));
   border: 1px solid rgba(255, 255, 255, 0.85);
@@ -2564,6 +2585,29 @@ html[data-theme="light"] .progress-track {
 }
 .glass-range::-webkit-slider-thumb:hover {
   transform: scale(1.14);
+}
+.glass-range:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 2px;
+}
+
+.glass-range::-moz-range-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--track-bg);
+  box-shadow: inset 0 0 0 1px var(--glass-border);
+}
+
+.glass-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #ffffff, var(--accent-cyan));
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 0 calc(12px * var(--glow-strength)) rgba(56, 189, 248, 0.65);
+  cursor: pointer;
+  transition: transform 0.15s ease;
 }
 
 .theme-picker-row {
@@ -2871,6 +2915,7 @@ html[data-theme="light"] .drop-zone-sub {
   inset: 0;
   z-index: 100;
   background: var(--backdrop-scrim);
+  -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
   display: grid;
   place-items: center;
@@ -3001,7 +3046,7 @@ html[data-theme="light"] .drop-zone-sub {
   position: absolute;
   right: 18px;
   bottom: 56px;
-  z-index: 160;
+  z-index: 180;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -3026,6 +3071,7 @@ html.inspector-docked .toast-stack {
   padding: 12px 15px 12px 18px;
   border-radius: 16px;
   background: var(--dropdown-bg);
+  -webkit-backdrop-filter: blur(22px);
   backdrop-filter: blur(22px);
   border: 1px solid var(--glass-border-strong);
   box-shadow: var(--popover-shadow);
@@ -4422,7 +4468,7 @@ html[data-theme="light"] .telemetry-link.telemetry-proxy {
   outline-offset: 2px;
 }
 
-/* ---------------- v1.7.0 SPECULAR GLASS, QUEUE SUMMARY & UNIFIED PLATFORM POLISH ---------------- */
+/* ---------------- v1.7+ SPECULAR GLASS, QUEUE SUMMARY & UNIFIED PLATFORM POLISH ---------------- */
 .dl-card,
 .grabber-pkg,
 .pkg-group,

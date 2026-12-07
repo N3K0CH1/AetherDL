@@ -15,11 +15,13 @@ import errno
 import ftplib
 import hashlib
 import math
+import ntpath
 import os
 import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -207,6 +209,34 @@ def _scrub_cookie_header(headers: dict[str, str] | None) -> dict[str, str]:
 
 from .platform_utils import _WinOverlapped
 
+_CFUNC_PTR_TYPE: Any = getattr(ctypes, "_CFuncPtr", ())
+_WIN_IO_ARGTYPES: tuple[Any, ...] = (
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(_WinOverlapped),
+)
+_WIN_GET_OV_ARGTYPES: tuple[Any, ...] = (
+    ctypes.c_void_p,
+    ctypes.POINTER(_WinOverlapped),
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.c_int,
+)
+
+
+def _win32_last_error(kernel32: Any) -> int:
+    get_err = getattr(kernel32, "GetLastError", None)
+    if callable(get_err):
+        if isinstance(get_err, _CFUNC_PTR_TYPE) and getattr(get_err, "argtypes", None) is None:
+            get_err.argtypes = []
+            get_err.restype = ctypes.c_uint32
+        err_val = int(get_err() or 0)
+        if err_val:
+            return err_val
+    get_ct_err = getattr(ctypes, "get_last_error", None)
+    return int((get_ct_err() if callable(get_ct_err) else 0) or 0)
+
 
 def _is_transient_win_lock_error(exc: OSError) -> bool:
     if isinstance(exc, PermissionError):
@@ -229,9 +259,25 @@ def _safe_replace(src: Path | str, dst: Path | str) -> None:
             time.sleep(delay)
 
 
+def _safe_host_path(*parts: str | os.PathLike[str]) -> Path:
+    """Construct a host-compatible Path even when tests mock `os.name = 'nt'` on Python 3.13+/3.15 POSIX."""
+    str_parts = [os.fspath(p) for p in parts]
+    if "nt" not in sys.builtin_module_names:
+        from pathlib import PosixPath
+
+        return PosixPath(*str_parts)
+    return Path(*str_parts)
+
+
 def _safe_unlink(path: Path | str, *, missing_ok: bool = True) -> None:
     """Unlink `path`, retrying transient Windows Defender / file-sharing locks."""
-    target = Path(path)
+    from pathlib import PosixPath
+
+    target: Path = (
+        path
+        if isinstance(path, Path)
+        else (PosixPath(path) if "nt" not in sys.builtin_module_names else Path(path))
+    )
     for delay in (*_WIN_LOCK_RETRY_DELAYS, None):
         try:
             target.unlink(missing_ok=missing_ok)
@@ -240,6 +286,38 @@ def _safe_unlink(path: Path | str, *, missing_ok: bool = True) -> None:
             if delay is None or not _is_transient_win_lock_error(exc):
                 raise
             time.sleep(delay)
+
+
+def _safe_rmtree(path: Path | str, *, retries: int = 6, delay: float = 0.04) -> None:
+    """Remove a directory tree, clearing read-only bits and retrying transient Windows locks."""
+    if not path:
+        return
+    target = path if isinstance(path, Path) else _safe_host_path(path)
+
+    def _clear_readonly(func: Callable[..., Any], failed_path: str, _exc: Any) -> None:
+        try:
+            os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+            func(failed_path)
+        except OSError:
+            pass
+
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        if not target.exists() and not target.is_symlink():
+            return
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(target, onexc=_clear_readonly)
+            else:
+                shutil.rmtree(target, onerror=_clear_readonly)
+            return
+        except FileNotFoundError:
+            return
+        except (PermissionError, OSError):
+            if attempt + 1 < attempts:
+                time.sleep(delay)
+            else:
+                shutil.rmtree(target, ignore_errors=True)
 
 
 def _pwrite_all(
@@ -279,16 +357,12 @@ def _pwrite_all(
                 os_handle = get_osf(fd)
             except (OSError, ValueError, TypeError):
                 os_handle = None
-            invalid_vals = (-1, 0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF if ctypes.sizeof(ctypes.c_void_p) == 4 else -2)
-            if isinstance(os_handle, int) and os_handle not in invalid_vals:
-                if isinstance(kernel32, ctypes.CDLL) and getattr(write_file, "argtypes", None) is None:
-                    write_file.argtypes = [
-                        ctypes.c_void_p,
-                        ctypes.c_char_p,
-                        ctypes.c_uint32,
-                        ctypes.POINTER(ctypes.c_uint32),
-                        ctypes.POINTER(_WinOverlapped),
-                    ]
+            ptr_bits = ctypes.sizeof(ctypes.c_void_p) * 8
+            ptr_mask = (1 << ptr_bits) - 1
+            handle_val = (os_handle & ptr_mask) if (isinstance(os_handle, int) and not isinstance(os_handle, bool)) else 0
+            if handle_val not in (0, ptr_mask):
+                if isinstance(write_file, _CFUNC_PTR_TYPE) and tuple(getattr(write_file, "argtypes", ()) or ()) != _WIN_IO_ARGTYPES:
+                    write_file.argtypes = list(_WIN_IO_ARGTYPES)
                     write_file.restype = ctypes.c_int
                 use_fallback = False
                 while written < total:
@@ -300,26 +374,30 @@ def _pwrite_all(
                     ov.OffsetHigh = (cur_off >> 32) & 0xFFFFFFFF
                     n_written = ctypes.c_uint32(0)
                     ok = write_file(
-                        os_handle,
+                        handle_val,
                         chunk_bytes,
                         len(chunk_bytes),
                         ctypes.pointer(n_written),
                         ctypes.pointer(ov),
                     )
                     if not ok:
-                        get_ct_err = getattr(ctypes, "get_last_error", None)
-                        get_err = getattr(kernel32, "GetLastError", None)
-                        win_err = int(
-                            (get_ct_err() if callable(get_ct_err) else 0)
-                            or (get_err() if callable(get_err) else 0)
-                            or 0
-                        )
-                        if written == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
-                            use_fallback = True
-                            break
-                        if win_err == 112:  # ERROR_DISK_FULL
-                            raise OSError(errno.ENOSPC, "No space left on device")
-                        raise OSError(win_err or errno.EIO, f"Win32 WriteFile failed at offset {cur_off} (WinError {win_err})")
+                        win_err = _win32_last_error(kernel32)
+                        if win_err == 997:  # ERROR_IO_PENDING
+                            get_ov = getattr(kernel32, "GetOverlappedResult", None)
+                            if callable(get_ov):
+                                if isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                    get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
+                                    get_ov.restype = ctypes.c_int
+                                ok = get_ov(handle_val, ctypes.pointer(ov), ctypes.pointer(n_written), 1)
+                                if not ok:
+                                    win_err = _win32_last_error(kernel32)
+                        if not ok:
+                            if written == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
+                                use_fallback = True
+                                break
+                            if win_err == 112:  # ERROR_DISK_FULL
+                                raise OSError(errno.ENOSPC, "No space left on device")
+                            raise OSError(win_err or errno.EIO, f"Win32 WriteFile failed at offset {cur_off} (WinError {win_err})")
                     step_n = int(n_written.value)
                     if step_n <= 0:
                         raise OSError("Short Win32 WriteFile returned 0 bytes")
@@ -373,36 +451,51 @@ def _pread_bytes(
                 os_handle = get_osf(fd)
             except (OSError, ValueError, TypeError):
                 os_handle = None
-            invalid_vals = (-1, 0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF if ctypes.sizeof(ctypes.c_void_p) == 4 else -2)
-            if isinstance(os_handle, int) and os_handle not in invalid_vals:
-                if isinstance(kernel32, ctypes.CDLL) and getattr(read_file, "argtypes", None) is None:
-                    read_file.argtypes = [
-                        ctypes.c_void_p,
-                        ctypes.c_void_p,
-                        ctypes.c_uint32,
-                        ctypes.POINTER(ctypes.c_uint32),
-                        ctypes.POINTER(_WinOverlapped),
-                    ]
+            ptr_bits = ctypes.sizeof(ctypes.c_void_p) * 8
+            ptr_mask = (1 << ptr_bits) - 1
+            handle_val = (os_handle & ptr_mask) if (isinstance(os_handle, int) and not isinstance(os_handle, bool)) else 0
+            if handle_val not in (0, ptr_mask):
+                if isinstance(read_file, _CFUNC_PTR_TYPE) and tuple(getattr(read_file, "argtypes", ()) or ()) != _WIN_IO_ARGTYPES:
+                    read_file.argtypes = list(_WIN_IO_ARGTYPES)
                     read_file.restype = ctypes.c_int
-                raw_buf = ctypes.create_string_buffer(size)
-                ov = _WinOverlapped()
-                ov.Offset = offset & 0xFFFFFFFF
-                ov.OffsetHigh = (offset >> 32) & 0xFFFFFFFF
-                n_read = ctypes.c_uint32(0)
-                ok = read_file(os_handle, raw_buf, size, ctypes.pointer(n_read), ctypes.pointer(ov))
-                if ok:
-                    return raw_buf.raw[: int(n_read.value)]
-                get_ct_err = getattr(ctypes, "get_last_error", None)
-                get_err = getattr(kernel32, "GetLastError", None)
-                win_err = int(
-                    (get_ct_err() if callable(get_ct_err) else 0)
-                    or (get_err() if callable(get_err) else 0)
-                    or 0
-                )
-                if win_err == 38:  # ERROR_HANDLE_EOF
-                    return b""
-                if win_err != 6:  # Non-mock handle failure
-                    raise OSError(win_err or errno.EIO, f"Win32 ReadFile failed at offset {offset} (WinError {win_err})")
+                use_fallback = False
+                out = bytearray()
+                while len(out) < size:
+                    cur_off = offset + len(out)
+                    step = min(size - len(out), 0x40000000)
+                    raw_buf = ctypes.create_string_buffer(step)
+                    ov = _WinOverlapped()
+                    ov.Offset = cur_off & 0xFFFFFFFF
+                    ov.OffsetHigh = (cur_off >> 32) & 0xFFFFFFFF
+                    n_read = ctypes.c_uint32(0)
+                    ok = read_file(handle_val, raw_buf, step, ctypes.pointer(n_read), ctypes.pointer(ov))
+                    if not ok:
+                        win_err = _win32_last_error(kernel32)
+                        if win_err == 997:  # ERROR_IO_PENDING
+                            get_ov = getattr(kernel32, "GetOverlappedResult", None)
+                            if callable(get_ov):
+                                if isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                    get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
+                                    get_ov.restype = ctypes.c_int
+                                ok = get_ov(handle_val, ctypes.pointer(ov), ctypes.pointer(n_read), 1)
+                                if not ok:
+                                    win_err = _win32_last_error(kernel32)
+                        if not ok:
+                            if win_err == 38:  # ERROR_HANDLE_EOF
+                                break
+                            if len(out) == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
+                                use_fallback = True
+                                break
+                            raise OSError(
+                                win_err or errno.EIO,
+                                f"Win32 ReadFile failed at offset {cur_off} (WinError {win_err})",
+                            )
+                    step_n = int(n_read.value)
+                    if step_n <= 0:
+                        break
+                    out.extend(raw_buf.raw[:step_n])
+                if not use_fallback:
+                    return bytes(out)
 
     eff_lock = fallback_lock if fallback_lock is not None else _FALLBACK_IO_LOCK
     with eff_lock:
@@ -1005,20 +1098,56 @@ def _archive_stem(path: Path) -> str:
     name = path.name
     m_rar = _PART_RAR_RE.match(name)
     if m_rar:
-        return m_rar.group("base")
-    m_num = _SPLIT_NUM_RE.match(name)
-    if m_num:
-        inner = m_num.group("base")
-        lower_in = inner.lower()
-        for multi_ext in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
-            if lower_in.endswith(multi_ext):
-                return inner[: -len(multi_ext)]
-        return Path(inner).stem
-    lower = name.lower()
-    for multi_ext in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
-        if lower.endswith(multi_ext):
-            return name[: -len(multi_ext)]
-    return path.stem
+        raw_stem = m_rar.group("base")
+    else:
+        m_num = _SPLIT_NUM_RE.match(name)
+        if m_num:
+            inner = m_num.group("base")
+            lower_in = inner.lower()
+            for multi_ext in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
+                if lower_in.endswith(multi_ext):
+                    raw_stem = inner[: -len(multi_ext)]
+                    break
+            else:
+                raw_stem = Path(inner).stem
+        else:
+            lower = name.lower()
+            for multi_ext in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
+                if lower.endswith(multi_ext):
+                    raw_stem = name[: -len(multi_ext)]
+                    break
+            else:
+                raw_stem = path.stem
+    return sanitize_filename(raw_stem, "extracted", unquote_name=False)
+
+
+def _norm_cli_path(path_obj: Path | str) -> str:
+    """Normalize a local filesystem path for external CLI tools (7z, UnRAR, bsdtar, yt-dlp) on Windows & POSIX."""
+    raw = os.fspath(path_obj)
+    is_win_drive_or_unc = bool(re.match(r"^[A-Za-z]:[\\/]", raw) or raw.startswith("\\\\") or raw.startswith("\\\\?\\"))
+    if os.name == "nt" and "nt" not in sys.builtin_module_names and is_win_drive_or_unc:
+        if raw.startswith("\\\\?\\UNC\\"):
+            raw = "\\\\" + raw[8:]
+        elif raw.startswith("\\\\?\\"):
+            raw = raw[4:]
+        return ntpath.normpath(raw)
+    from pathlib import PosixPath
+
+    host_p = PosixPath(raw) if "nt" not in sys.builtin_module_names else Path(raw)
+    resolved = os.fspath(host_p.expanduser().resolve())
+    if os.name == "nt":
+        if resolved.startswith("\\\\?\\UNC\\"):
+            resolved = "\\\\" + resolved[8:]
+        elif resolved.startswith("\\\\?\\"):
+            resolved = resolved[4:]
+        if is_win_drive_or_unc or "nt" in sys.builtin_module_names:
+            resolved = ntpath.normpath(resolved)
+    return resolved
+
+
+def _has_unsafe_member_colon(member_name: str) -> bool:
+    """Reject drive-prefixed (`C:foo`) or NTFS Alternate Data Stream (`file.txt:stream`) archive member paths."""
+    return any(":" in seg for seg in re.split(r"[\\/]+", member_name) if seg)
 
 
 def _safe_extract_zip(
@@ -1033,8 +1162,10 @@ def _safe_extract_zip(
         infos = zf.infolist()
         total_uncompressed = 0
         for member in infos:
+            if (os.name == "nt" or sys.platform == "win32") and _has_unsafe_member_colon(member.filename):
+                raise ValueError(f"Unsafe zip path: {member.filename}")
             target = (dest_dir / member.filename).resolve()
-            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+            if not target.is_relative_to(dest_resolved):
                 raise ValueError(f"Unsafe zip path: {member.filename}")
             total_uncompressed += max(0, int(member.file_size))
         _ensure_disk_space(dest_dir, total_uncompressed)
@@ -1054,15 +1185,17 @@ def _safe_extract_tar(
         members = tf.getmembers()
         total_uncompressed = 0
         for member in members:
+            if (os.name == "nt" or sys.platform == "win32") and _has_unsafe_member_colon(member.name):
+                raise ValueError(f"Unsafe tar path: {member.name}")
             target = (dest_dir / member.name).resolve()
-            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+            if not target.is_relative_to(dest_resolved):
                 raise ValueError(f"Unsafe tar path: {member.name}")
             if member.isdev() or member.isfifo():
                 raise ValueError(f"Unsafe tar special file: {member.name}")
             if member.issym() or member.islnk():
                 link_base = target.parent if member.issym() else dest_dir
                 link_target = (link_base / member.linkname).resolve()
-                if not str(link_target).startswith(str(dest_resolved) + os.sep) and link_target != dest_resolved:
+                if not link_target.is_relative_to(dest_resolved):
                     raise ValueError(f"Unsafe tar link target: {member.name} -> {member.linkname}")
             total_uncompressed += max(0, int(member.size))
         _ensure_disk_space(dest_dir, total_uncompressed)
@@ -1095,7 +1228,7 @@ def _run_extractor_cmd(
         _, stderr_b = proc.communicate(timeout=1800)
         if proc.returncode != 0:
             err_txt = (stderr_b or b"").decode("utf-8", errors="replace").strip()
-            tool_name = Path(cmd[0]).name if cmd else "extractor"
+            tool_name = re.split(r"[\\/]", str(cmd[0]))[-1] if cmd else "extractor"
             snippet = err_txt[-400:] if len(err_txt) > 400 else err_txt
             detail = f": {snippet}" if snippet else ""
             raise RuntimeError(f"{tool_name} failed (exit {proc.returncode}){detail}")
@@ -1133,11 +1266,11 @@ def extract_archive(
 
     def _cleanup_failed_dest() -> None:
         if not dest_existed and dest_dir.is_dir():
-            shutil.rmtree(dest_dir, ignore_errors=True)
+            _safe_rmtree(dest_dir)
 
     def _reset_dest_for_attempt() -> None:
         if not dest_existed and dest_dir.is_dir():
-            shutil.rmtree(dest_dir, ignore_errors=True)
+            _safe_rmtree(dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
 
     def _abort_if_cancelled() -> None:
@@ -1180,7 +1313,7 @@ def extract_archive(
         cmd = [sevenz, "x", "-y"]
         if pw:
             cmd.append(f"-p{pw}")
-        cmd.extend([f"-o{dest_dir}", str(archive_path)])
+        cmd.extend([f"-o{_norm_cli_path(dest_dir)}", _norm_cli_path(archive_path)])
         _run_extractor_cmd(
             cmd,
             register_proc=register_proc,
@@ -1192,7 +1325,7 @@ def extract_archive(
         cmd = [bsdtar_bin]
         if pw:
             cmd.extend(["--passphrase", pw])
-        cmd.extend(["-xf", str(archive_path), "-C", str(dest_dir)])
+        cmd.extend(["-xf", _norm_cli_path(archive_path), "-C", _norm_cli_path(dest_dir)])
         _run_extractor_cmd(
             cmd,
             register_proc=register_proc,
@@ -1321,7 +1454,7 @@ def extract_archive(
                     uz_cmd = [unzip_bin, "-o"]
                     if pw:
                         uz_cmd.extend(["-P", pw])
-                    uz_cmd.extend([str(archive_path), "-d", str(dest_dir)])
+                    uz_cmd.extend([_norm_cli_path(archive_path), "-d", _norm_cli_path(dest_dir)])
                     _run_extractor_cmd(
                         uz_cmd,
                         register_proc=register_proc,
@@ -1352,14 +1485,19 @@ def extract_archive(
                     _abort_if_cancelled()
                     _reset_dest_for_attempt()
                     try:
-                        if Path(unrar).name == "unrar-free":
+                        unrar_name = re.split(r"[\\/]", str(unrar))[-1].lower()
+                        norm_arc = _norm_cli_path(archive_path)
+                        norm_dest = _norm_cli_path(dest_dir)
+                        if unrar_name in ("unrar-free", "unrar-free.exe"):
                             rar_cmd = [unrar, "-x", "-f"]
                             if pw:
                                 rar_cmd.append(f"-p{pw}")
-                            rar_cmd.extend([str(archive_path), str(dest_dir)])
+                            rar_cmd.extend([norm_arc, norm_dest])
                         else:
                             pw_arg = f"-p{pw}" if pw else "-p-"
-                            rar_cmd = [unrar, "x", "-o+", pw_arg, str(archive_path), str(dest_dir) + os.sep]
+                            sep_ch = "\\" if ("\\" in norm_dest or (os.name == "nt" and "nt" in sys.builtin_module_names)) else os.sep
+                            dest_with_sep = norm_dest if norm_dest.endswith(("\\", "/")) else (norm_dest + sep_ch)
+                            rar_cmd = [unrar, "x", "-y", "-o+", pw_arg, norm_arc, dest_with_sep]
                         _run_extractor_cmd(rar_cmd, register_proc=register_proc, unregister_proc=unregister_proc)
                         return dest_dir
                     except Exception as exc:
@@ -2680,7 +2818,7 @@ class DownloadManager:
                 tgt_res = target_path.resolve()
                 if tgt_res != root_res and tgt_res.is_relative_to(root_res):
                     if target_path.is_dir():
-                        shutil.rmtree(target_path, ignore_errors=True)
+                        _safe_rmtree(target_path)
                     else:
                         _safe_unlink(target_path)
             except OSError:
@@ -4203,7 +4341,9 @@ class DownloadManager:
                                                 is_file_host(raw_url) or is_debrid_item
                                             ):
                                                 it_rot.resolved_url = ""
-                                        if not it_rot.supports_range:
+                                        if it_rot.chunks:
+                                            it_rot.supports_range = True
+                                        if not it_rot.supports_range and not it_rot.chunks:
                                             stale_part = self._active_part_paths.get(download_id) or (
                                                 Path(it_rot.save_dir) / f"{it_rot.filename}.aetherpart"
                                             )
@@ -4250,7 +4390,9 @@ class DownloadManager:
                                                     is_file_host(raw_url) or is_debrid_item
                                                 ):
                                                     it_rc.resolved_url = ""
-                                            if not it_rc.supports_range:
+                                            if it_rc.chunks:
+                                                it_rc.supports_range = True
+                                            if not it_rc.supports_range and not it_rc.chunks:
                                                 stale_part_r = self._active_part_paths.get(download_id) or (
                                                     Path(it_rc.save_dir) / f"{it_rc.filename}.aetherpart"
                                                 )
@@ -4648,7 +4790,7 @@ class DownloadManager:
             if tgt_res == root_res or not tgt_res.is_relative_to(root_res):
                 return
             if final_path.is_dir():
-                shutil.rmtree(final_path, ignore_errors=True)
+                _safe_rmtree(final_path)
             else:
                 _safe_unlink(final_path)
         except OSError:
@@ -5982,6 +6124,9 @@ class DownloadManager:
                     with self._lock:
                         it = self._items.get(download_id)
                         if it:
+                            if new_u != url:
+                                it.etag = ""
+                                it.last_modified = ""
                             it.resolved_url = new_u
                             it.extra_headers = new_hdrs
                             self.db.upsert_download(it)
@@ -6072,20 +6217,43 @@ class DownloadManager:
 
                     # Preserve any contiguous completed prefix from chunk 0 so stepped-down or single-stream resumes cleanly
                     keep_prefix = 0
+                    existing_chunks_valid = False
+                    has_non_prefix_progress = False
                     with self._lock:
                         it = self._items.get(download_id)
                         if it and preserve_range and it.chunks and mc_part.exists():
-                            for ch in sorted(it.chunks, key=lambda c: c.get("start", 0)):
+                            try:
+                                part_sz_now = mc_part.stat().st_size
+                            except OSError:
+                                part_sz_now = -1
+                            existing_chunks_valid = self._chunks_valid_for_file(it.chunks, mc_total, part_sz_now)
+                            sorted_ch = sorted(it.chunks, key=lambda c: c.get("start", 0))
+                            for ch in sorted_ch:
                                 if ch.get("start", 0) != keep_prefix:
                                     break
                                 cur = max(ch.get("start", 0), int(ch.get("current", 0)))
                                 keep_prefix = cur
                                 if cur <= int(ch.get("end", -1)):
                                     break
+                            has_non_prefix_progress = any(
+                                int(ch.get("current", 0)) > int(ch.get("start", 0))
+                                and int(ch.get("start", 0)) >= keep_prefix
+                                for ch in sorted_ch
+                            )
 
                     cap_keys = (host_key, (urlparse(mc_url).hostname or "").lower())
                     next_chunks = max(1, cur_chunks // 2) if preserve_range else 1
                     self._record_runtime_host_cap(cap_keys, next_chunks)
+
+                    if preserve_range and next_chunks > 1 and existing_chunks_valid and has_non_prefix_progress:
+                        # Keep existing preallocated multi/bisected chunks intact when non-contiguous upper chunks hold data
+                        cur_chunks = next_chunks
+                        self._sleep_interruptible(0.35, should_stop)
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_ev.is_set() or self._stop_manager.is_set():
+                            raise _DownloadPaused()
+                        continue
 
                     remaining_bytes = max(0, mc_total - keep_prefix)
                     if preserve_range and next_chunks > 1 and remaining_bytes >= CHUNK_THRESHOLD_BYTES:
@@ -6395,7 +6563,8 @@ class DownloadManager:
         reuse_chunks = self._chunks_valid_for_file(saved_chunks, total_bytes, part_size)
         if not reuse_chunks and saved_chunks and 0 < part_size < total_bytes:
             # Allow upgraded contiguous-prefix saved_chunks created by _download_http
-            if self._chunks_valid_for_file(saved_chunks, total_bytes, total_bytes) and saved_chunks[0].get("current", 0) == part_size:
+            first_ch = next((c for c in saved_chunks if int(c.get("start", -1)) == 0), saved_chunks[0])
+            if self._chunks_valid_for_file(saved_chunks, total_bytes, total_bytes) and first_ch.get("current", 0) == part_size:
                 reuse_chunks = True
         if reuse_chunks:
             chunks = saved_chunks
@@ -6484,12 +6653,15 @@ class DownloadManager:
             initial_workers = active_ids_init[: max(1, num_chunks)]
             pending_queue: deque[int] = deque(active_ids_init[len(initial_workers) :])
             alive_workers: set[int] = set(initial_workers)
+            claimed_chunks: dict[int, int] = {w_id: w_id for w_id in initial_workers}
+            work_cond = threading.Condition(chunk_lock)
             in_flight_end: dict[int, int] = {}
             healthy_workers: set[int] = set()
             ever_healthy: set[int] = set()
             peak_healthy = [0]
             rejected_workers: set[int] = set()
             hit_concurrency_cap = [False]
+            range_proven_persisted = [False]
             first_206_ev = threading.Event()
             all_rejected_ev = threading.Event()
             active_initial = len(initial_workers)
@@ -6564,7 +6736,27 @@ class DownloadManager:
                                 c = chunks[chunk_idx]
                             attempt = 0
                             steal_retry = 0
+                            sole_retry = 0
                             yielded_chunk = False
+
+                            def _yield_chunk_to_survivors() -> bool:
+                                assert chunk_idx is not None
+                                with chunk_lock:
+                                    can_y = bool(ever_healthy) and len(alive_workers - {worker_id}) > 0
+                                    if not can_y:
+                                        return False
+                                    claimed_chunks.pop(worker_id, None)
+                                    pending_queue.append(chunk_idx)
+                                    hit_concurrency_cap[0] = True
+                                    alive_workers.discard(worker_id)
+                                try:
+                                    client.close()
+                                except Exception:
+                                    pass
+                                with chunk_lock:
+                                    work_cond.notify_all()
+                                return True
+
                             while True:
                                 with chunk_lock:
                                     pos = c["current"]
@@ -6584,10 +6776,17 @@ class DownloadManager:
                                         ):
                                             hdrs = dict(resp.headers)
                                             wait_s, exact_hdr = parse_retry_after_header(hdrs)
-                                            if resp.status_code == 429 and exact_hdr and wait_s < 60 and attempt < 2:
-                                                attempt += 1
-                                                self._sleep_interruptible(float(wait_s), chunk_stop)
-                                                continue
+                                            if resp.status_code == 429 and exact_hdr and wait_s < 60:
+                                                if chunk_idx >= num_chunks and _yield_chunk_to_survivors():
+                                                    yielded_chunk = True
+                                                    return
+                                                if attempt < 2:
+                                                    attempt += 1
+                                                    self._sleep_interruptible(float(wait_s), chunk_stop)
+                                                    continue
+                                                if _yield_chunk_to_survivors():
+                                                    yielded_chunk = True
+                                                    return
                                             raise _QuotaCooldownError(
                                                 wait_s,
                                                 fallback_host,
@@ -6597,9 +6796,11 @@ class DownloadManager:
                                         if resp.status_code in (503, 429, 403, 502, 410) and num_chunks > 1:
                                             with chunk_lock:
                                                 was_self_healthy = worker_id in ever_healthy
-                                            if was_self_healthy and steal_retry < 2 and not chunk_stop():
+                                                sole_survivor_ok = bool(ever_healthy) and len(alive_workers - {worker_id}) == 0
+                                            max_steal_retries = 2 if sole_survivor_ok else 1
+                                            if (was_self_healthy or sole_survivor_ok) and steal_retry < max_steal_retries and not chunk_stop():
                                                 steal_retry += 1
-                                                self._sleep_interruptible(0.12 * steal_retry, chunk_stop)
+                                                self._sleep_interruptible(0.08 * steal_retry, chunk_stop)
                                                 continue
                                             with chunk_lock:
                                                 already_ok = bool(ever_healthy)
@@ -6614,20 +6815,21 @@ class DownloadManager:
                                                     first_206_ev.is_set() or all_rejected_ev.is_set() or chunk_stop()
                                                 ):
                                                     time.sleep(0.01)
-                                            with chunk_lock:
-                                                can_yield = bool(ever_healthy) and len(alive_workers - {worker_id}) > 0
-                                                if can_yield:
-                                                    pending_queue.append(chunk_idx)
-                                                    hit_concurrency_cap[0] = True
-                                                    alive_workers.discard(worker_id)
-                                            if can_yield:
+                                            if _yield_chunk_to_survivors():
                                                 yielded_chunk = True
                                                 return
+                                            with chunk_lock:
+                                                now_sole = bool(ever_healthy) and len(alive_workers - {worker_id}) == 0
+                                            if now_sole and sole_retry < 2 and not chunk_stop():
+                                                sole_retry += 1
+                                                self._sleep_interruptible(0.10 * sole_retry, chunk_stop)
+                                                continue
                                             with chunk_lock:
                                                 if not downshift_ev.is_set():
                                                     downshift_meta["status_code"] = resp.status_code
                                                     downshift_meta["preserve_range"] = True
                                                     downshift_ev.set()
+                                                work_cond.notify_all()
                                             return
                                         if resp.status_code == 200 and num_chunks > 1 and (
                                             pos > 0 or end < (total_bytes - 1) or (if_range_val and reuse_chunks)
@@ -6649,6 +6851,7 @@ class DownloadManager:
                                                         if new_lm:
                                                             downshift_meta["new_last_modified"] = new_lm
                                                     downshift_ev.set()
+                                                work_cond.notify_all()
                                             return
                                         if resp.status_code == 407 and proxy_url:
                                             raise httpx.ProxyError("HTTP 407 Proxy Authentication Required")
@@ -6675,6 +6878,7 @@ class DownloadManager:
                                                             if new_lm:
                                                                 downshift_meta["new_last_modified"] = new_lm
                                                             downshift_ev.set()
+                                                        work_cond.notify_all()
                                                     return
                                                 if int(m_cr.group(1)) != pos:
                                                     with chunk_lock:
@@ -6682,6 +6886,7 @@ class DownloadManager:
                                                             downshift_meta["status_code"] = 206
                                                             downshift_meta["preserve_range"] = False
                                                             downshift_ev.set()
+                                                        work_cond.notify_all()
                                                     return
                                         if expect_file:
                                             ctype = (resp.headers.get("content-type") or "").lower()
@@ -6691,11 +6896,20 @@ class DownloadManager:
                                                     "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
                                                 )
                                         if resp.status_code == 206:
+                                            need_persist_sr = False
                                             with chunk_lock:
                                                 healthy_workers.add(worker_id)
                                                 ever_healthy.add(worker_id)
                                                 peak_healthy[0] = max(peak_healthy[0], len(healthy_workers))
                                                 first_206_ev.set()
+                                                if not range_proven_persisted[0]:
+                                                    range_proven_persisted[0] = True
+                                                    need_persist_sr = True
+                                            if need_persist_sr:
+                                                with self._lock:
+                                                    it_sr = self._items.get(download_id)
+                                                    if it_sr and not it_sr.supports_range:
+                                                        it_sr.supports_range = True
                                             marked_healthy = True
                                         skip_bytes = pos if resp.status_code == 200 else 0
                                         wbuf = bytearray()
@@ -6822,20 +7036,49 @@ class DownloadManager:
                                     httpx.ProxyError,
                                 ):
                                     abort_ev.set()
+                                    with chunk_lock:
+                                        work_cond.notify_all()
                                     raise
-                                except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
-                                    if proxy_url and not ever_healthy:
+                                except httpx.TransportError as c_exc:
+                                    with chunk_lock:
+                                        has_any_healthy = bool(ever_healthy)
+                                        was_self_ok_c = worker_id in ever_healthy
+                                    if (
+                                        isinstance(c_exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                                        and proxy_url
+                                        and not has_any_healthy
+                                    ):
                                         abort_ev.set()
+                                        with chunk_lock:
+                                            work_cond.notify_all()
                                         raise c_exc
+                                    if has_any_healthy and not marked_healthy and not chunk_stop():
+                                        if was_self_ok_c and steal_retry < 1:
+                                            steal_retry += 1
+                                            self._sleep_interruptible(0.08, chunk_stop)
+                                            continue
+                                        if _yield_chunk_to_survivors():
+                                            yielded_chunk = True
+                                            return
                                     attempt += 1
                                     if chunk_stop() or attempt > MAX_CHUNK_RETRIES:
+                                        if _yield_chunk_to_survivors():
+                                            yielded_chunk = True
+                                            return
                                         abort_ev.set()
+                                        with chunk_lock:
+                                            work_cond.notify_all()
                                         raise c_exc
                                     self._sleep_interruptible(float(attempt), chunk_stop)
                                 except Exception as exc:
                                     attempt += 1
                                     if chunk_stop() or attempt > MAX_CHUNK_RETRIES:
+                                        if _yield_chunk_to_survivors():
+                                            yielded_chunk = True
+                                            return
                                         abort_ev.set()
+                                        with chunk_lock:
+                                            work_cond.notify_all()
                                         raise exc
                                     self._sleep_interruptible(float(attempt), chunk_stop)
                                 finally:
@@ -6848,23 +7091,42 @@ class DownloadManager:
                             bisect_snap_mc: list[dict[str, int]] | None = None
                             bisect_done_mc = 0
                             with chunk_lock:
-                                if pending_queue:
-                                    chunk_idx = pending_queue.popleft()
-                                elif not hit_concurrency_cap[0] and not downshift_ev.is_set() and not abort_ev.is_set():
-                                    chunk_idx = _try_bisect_straggler(chunks, in_flight_end=in_flight_end)
-                                    if chunk_idx is not None:
+                                claimed_chunks.pop(worker_id, None)
+                                work_cond.notify_all()
+                                while True:
+                                    if chunk_stop():
+                                        chunk_idx = None
+                                        alive_workers.discard(worker_id)
+                                        work_cond.notify_all()
+                                        break
+                                    if pending_queue:
+                                        chunk_idx = pending_queue.popleft()
+                                        claimed_chunks[worker_id] = chunk_idx
+                                        break
+                                    next_bisect: int | None = None
+                                    if not hit_concurrency_cap[0] and not downshift_ev.is_set() and not abort_ev.is_set():
+                                        next_bisect = _try_bisect_straggler(chunks, in_flight_end=in_flight_end)
+                                    if next_bisect is not None:
+                                        chunk_idx = next_bisect
+                                        claimed_chunks[worker_id] = chunk_idx
                                         bisect_snap_mc = [dict(ch) for ch in chunks]
                                         bisect_done_mc = sum(ch["current"] - ch["start"] for ch in chunks)
-                                else:
+                                        break
+                                    # Stay parked as backup while peer stealers finish/establish their claimed chunks
+                                    if claimed_chunks and (worker_id in ever_healthy):
+                                        work_cond.wait(timeout=0.1)
+                                        continue
                                     chunk_idx = None
-                                if chunk_idx is None:
-                                    # Atomically remove before releasing lock so a peer can never strand a chunk on us
                                     alive_workers.discard(worker_id)
+                                    work_cond.notify_all()
+                                    break
                             if bisect_snap_mc is not None:
                                 _persist_bisected_chunks_mc(bisect_snap_mc, bisect_done_mc)
                 finally:
                     with chunk_lock:
+                        claimed_chunks.pop(worker_id, None)
                         alive_workers.discard(worker_id)
+                        work_cond.notify_all()
 
             last_recorded = [initial_done]
 
@@ -7194,6 +7456,8 @@ class DownloadManager:
                         spawned_threads: list[threading.Thread] = []
                         pending_queue: deque[int] = deque()
                         alive_stealers: set[int] = {0}
+                        claimed_chunks: dict[int, int] = {0: 0}
+                        work_cond = threading.Condition(state_lock)
                         in_flight_end: dict[int, int] = {}
                         healthy_workers: set[int] = {0}
                         peak_healthy = [1]
@@ -7275,228 +7539,314 @@ class DownloadManager:
                         ) -> None:
                             c_idx = initial_chunk_idx
                             was_self_ok = initially_healthy or (worker_id == 0)
+                            cli_w: httpx.Client | None = None
+
+                            def _acquire_next_chunk_sf() -> int | None:
+                                bisect_snap_w: list[dict[str, int]] | None = None
+                                bisect_done_w = 0
+                                next_idx: int | None = None
+                                with state_lock:
+                                    claimed_chunks.pop(worker_id, None)
+                                    work_cond.notify_all()
+                                    while True:
+                                        if worker_stop():
+                                            alive_stealers.discard(worker_id)
+                                            work_cond.notify_all()
+                                            break
+                                        if pending_queue:
+                                            next_idx = pending_queue.popleft()
+                                            claimed_chunks[worker_id] = next_idx
+                                            break
+                                        cand_bisect: int | None = None
+                                        if not hit_concurrency_cap[0] and not probe_rejected[0]:
+                                            cand_bisect = _try_bisect_straggler(chunks, in_flight_end=in_flight_end)
+                                        if cand_bisect is not None:
+                                            next_idx = cand_bisect
+                                            claimed_chunks[worker_id] = next_idx
+                                            bisect_snap_w = [dict(ch) for ch in chunks]
+                                            bisect_done_w = sum(ch["current"] - ch["start"] for ch in chunks)
+                                            break
+                                        if claimed_chunks and was_self_ok:
+                                            work_cond.wait(timeout=0.1)
+                                            continue
+                                        alive_stealers.discard(worker_id)
+                                        work_cond.notify_all()
+                                        break
+                                if bisect_snap_w is not None:
+                                    _persist_bisected_chunks_sf(bisect_snap_w, bisect_done_w)
+                                return next_idx
+
+                            def _yield_chunk_sf(active_idx: int) -> bool:
+                                nonlocal cli_w
+                                with state_lock:
+                                    can_yield_w = len(alive_stealers - {worker_id}) > 0
+                                    if not can_yield_w:
+                                        return False
+                                    claimed_chunks.pop(worker_id, None)
+                                    pending_queue.append(active_idx)
+                                    hit_concurrency_cap[0] = True
+                                    alive_stealers.discard(worker_id)
+                                if cli_w is not None:
+                                    try:
+                                        cli_w.close()
+                                    except Exception:
+                                        pass
+                                    cli_w = None
+                                with state_lock:
+                                    work_cond.notify_all()
+                                return True
+
                             try:
-                                with make_http_client(
-                                    proxy_url=proxy_url,
-                                    target_url=stream_url,
-                                    follow_redirects=True,
-                                    timeout=httpx.Timeout(30.0, connect=10.0),
-                                    limits=sf_pool_limits,
-                                    cookies=stream_cookies,
-                                ) as cli_w:
-                                    while c_idx is not None and not worker_stop():
+                                if c_idx is None:
+                                    c_idx = _acquire_next_chunk_sf()
+                                while c_idx is not None and not worker_stop():
+                                    if cli_w is None:
+                                        cli_w = make_http_client(
+                                            proxy_url=proxy_url,
+                                            target_url=stream_url,
+                                            follow_redirects=True,
+                                            timeout=httpx.Timeout(30.0, connect=10.0),
+                                            limits=sf_pool_limits,
+                                            cookies=stream_cookies,
+                                        )
+                                    with state_lock:
+                                        c = chunks[c_idx]
+                                        claimed_chunks[worker_id] = c_idx
+                                    attempt_w = 0
+                                    steal_retry_w = 0
+                                    sole_retry_w = 0
+                                    yielded = False
+                                    while True:
                                         with state_lock:
-                                            c = chunks[c_idx]
-                                        attempt_w = 0
-                                        steal_retry_w = 0
-                                        yielded = False
-                                        while True:
-                                            with state_lock:
-                                                pos = c["current"]
-                                                end = c["end"]
-                                            if pos > end or worker_stop():
-                                                break
-                                            hdrs_w = dict(stream_hdrs_no_ck)
-                                            hdrs_w["Range"] = f"bytes={pos}-{end}"
-                                            marked = False
-                                            try:
-                                                with cli_w.stream("GET", stream_url, headers=hdrs_w) as r_w:
-                                                    apply_stream_tcp_nodelay(r_w)
-                                                    if r_w.status_code == 509 or (
-                                                        r_w.status_code == 429
-                                                        and (r_w.headers.get("retry-after") or r_w.headers.get("x-mega-time-left"))
-                                                    ):
-                                                        wait_s, exact_hdr = parse_retry_after_header(dict(r_w.headers))
-                                                        if r_w.status_code == 429 and exact_hdr and wait_s < 60 and attempt_w < 2:
+                                            pos = c["current"]
+                                            end = c["end"]
+                                        if pos > end or worker_stop():
+                                            break
+                                        hdrs_w = dict(stream_hdrs_no_ck)
+                                        hdrs_w["Range"] = f"bytes={pos}-{end}"
+                                        marked = False
+                                        try:
+                                            with cli_w.stream("GET", stream_url, headers=hdrs_w) as r_w:
+                                                apply_stream_tcp_nodelay(r_w)
+                                                if r_w.status_code == 509 or (
+                                                    r_w.status_code == 429
+                                                    and (r_w.headers.get("retry-after") or r_w.headers.get("x-mega-time-left"))
+                                                ):
+                                                    wait_s, exact_hdr = parse_retry_after_header(dict(r_w.headers))
+                                                    if r_w.status_code == 429 and exact_hdr and wait_s < 60:
+                                                        if _yield_chunk_sf(c_idx):
+                                                            yielded = True
+                                                            return
+                                                        if attempt_w < 2:
                                                             attempt_w += 1
                                                             self._sleep_interruptible(float(wait_s), worker_stop)
                                                             continue
-                                                        raise _QuotaCooldownError(
-                                                            wait_s,
-                                                            fallback_host,
-                                                            f"Host quota / rate limit reached (HTTP {r_w.status_code})",
-                                                            exact=exact_hdr,
-                                                        )
-                                                    if r_w.status_code == 407 and proxy_url:
-                                                        raise httpx.ProxyError("Proxy authentication required (HTTP 407)")
-                                                    if r_w.status_code in (503, 429, 403, 502):
-                                                        if was_self_ok and steal_retry_w < 2 and not worker_stop():
-                                                            steal_retry_w += 1
-                                                            self._sleep_interruptible(0.12 * steal_retry_w, worker_stop)
-                                                            continue
-                                                        with state_lock:
-                                                            can_yield_w = len(alive_stealers - {worker_id}) > 0
-                                                            if can_yield_w:
-                                                                pending_queue.append(c_idx)
-                                                                hit_concurrency_cap[0] = True
-                                                                alive_stealers.discard(worker_id)
-                                                        if can_yield_w:
-                                                            yielded = True
-                                                            return
-                                                        raise RuntimeError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
-                                                    if r_w.status_code == 410 and refresh_url_cb is not None:
-                                                        raise RuntimeError(f"HTTP 410 on dynamic chunk {c_idx}")
-                                                    if r_w.status_code in (400, 401, 404, 410, 451):
-                                                        raise _PermanentHttpError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
-                                                    if r_w.status_code != 206:
-                                                        raise RuntimeError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
-                                                    cr_w = r_w.headers.get("content-range") or ""
-                                                    m_cr = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr_w, re.IGNORECASE)
-                                                    if m_cr:
-                                                        if int(m_cr.group(1)) != pos:
-                                                            raise RuntimeError(f"Content-Range mismatch on chunk {c_idx}")
-                                                        cr_w_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
-                                                        if cr_w_tot > 0 and total_bytes > 0 and cr_w_tot != total_bytes:
-                                                            raise RuntimeError(
-                                                                f"Content-Range total mismatch on chunk {c_idx} ({cr_w_tot} != {total_bytes})"
-                                                            )
-                                                    if expect_file:
-                                                        ct_w = (r_w.headers.get("content-type") or "").lower()
-                                                        cd_w = (r_w.headers.get("content-disposition") or "").lower()
-                                                        if "text/html" in ct_w and "attachment" not in cd_w:
-                                                            raise _HtmlResponseError(
-                                                                "Host returned a webpage instead of the file — click 'Verify in App' to download."
-                                                            )
-                                                    was_self_ok = True
+                                                    raise _QuotaCooldownError(
+                                                        wait_s,
+                                                        fallback_host,
+                                                        f"Host quota / rate limit reached (HTTP {r_w.status_code})",
+                                                        exact=exact_hdr,
+                                                    )
+                                                if r_w.status_code == 407 and proxy_url:
+                                                    raise httpx.ProxyError("Proxy authentication required (HTTP 407)")
+                                                if r_w.status_code in (503, 429, 403, 502):
                                                     with state_lock:
-                                                        healthy_workers.add(worker_id)
-                                                        peak_healthy[0] = max(peak_healthy[0], len(healthy_workers))
-                                                    marked = True
-                                                    wbuf_w = bytearray()
-                                                    last_flush_w = time.monotonic()
+                                                        sole_survivor_sf = len(alive_stealers - {worker_id}) == 0
+                                                    max_sr_w = 2 if sole_survivor_sf else 1
+                                                    if (was_self_ok or sole_survivor_sf) and steal_retry_w < max_sr_w and not worker_stop():
+                                                        steal_retry_w += 1
+                                                        self._sleep_interruptible(0.08 * steal_retry_w, worker_stop)
+                                                        continue
+                                                    if _yield_chunk_sf(c_idx):
+                                                        yielded = True
+                                                        return
+                                                    with state_lock:
+                                                        now_sole_sf = len(alive_stealers - {worker_id}) == 0
+                                                    if now_sole_sf and sole_retry_w < 2 and not worker_stop():
+                                                        sole_retry_w += 1
+                                                        self._sleep_interruptible(0.10 * sole_retry_w, worker_stop)
+                                                        continue
+                                                    raise RuntimeError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
+                                                if r_w.status_code == 410 and refresh_url_cb is not None:
+                                                    raise RuntimeError(f"HTTP 410 on dynamic chunk {c_idx}")
+                                                if r_w.status_code in (400, 401, 404, 410, 451):
+                                                    raise _PermanentHttpError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
+                                                if r_w.status_code != 206:
+                                                    raise RuntimeError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
+                                                cr_w = r_w.headers.get("content-range") or ""
+                                                m_cr = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr_w, re.IGNORECASE)
+                                                if m_cr:
+                                                    if int(m_cr.group(1)) != pos:
+                                                        raise RuntimeError(f"Content-Range mismatch on chunk {c_idx}")
+                                                    cr_w_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
+                                                    if cr_w_tot > 0 and total_bytes > 0 and cr_w_tot != total_bytes:
+                                                        raise RuntimeError(
+                                                            f"Content-Range total mismatch on chunk {c_idx} ({cr_w_tot} != {total_bytes})"
+                                                        )
+                                                if expect_file:
+                                                    ct_w = (r_w.headers.get("content-type") or "").lower()
+                                                    cd_w = (r_w.headers.get("content-disposition") or "").lower()
+                                                    if "text/html" in ct_w and "attachment" not in cd_w:
+                                                        raise _HtmlResponseError(
+                                                            "Host returned a webpage instead of the file — click 'Verify in App' to download."
+                                                        )
+                                                was_self_ok = True
+                                                with state_lock:
+                                                    healthy_workers.add(worker_id)
+                                                    peak_healthy[0] = max(peak_healthy[0], len(healthy_workers))
+                                                marked = True
+                                                wbuf_w = bytearray()
+                                                last_flush_w = time.monotonic()
 
-                                                    def _flush_w() -> bool:
-                                                        nonlocal pos, end, last_flush_w
-                                                        if not wbuf_w:
-                                                            with state_lock:
-                                                                end = c["end"]
-                                                            return pos > end
+                                                def _flush_w() -> bool:
+                                                    nonlocal pos, end, last_flush_w
+                                                    if not wbuf_w:
                                                         with state_lock:
-                                                            cur_end_w = c["end"]
-                                                            end = cur_end_w
-                                                            rem_now = (cur_end_w - pos) + 1
-                                                            if rem_now <= 0:
-                                                                wbuf_w.clear()
-                                                                return True
-                                                            to_write = bytes(wbuf_w[:rem_now]) if len(wbuf_w) > rem_now else bytes(wbuf_w)
-                                                            wbuf_w.clear()
-                                                            in_flight_end[c_idx] = pos + len(to_write)
-                                                        try:
-                                                            _pwrite_all(fd, to_write, pos, fallback_lock=io_fallback_lock)
-                                                        except Exception:
-                                                            with state_lock:
-                                                                in_flight_end.pop(c_idx, None)
-                                                            raise
-                                                        pos += len(to_write)
-                                                        last_flush_w = time.monotonic()
-                                                        with state_lock:
-                                                            c["current"] = pos
-                                                            in_flight_end.pop(c_idx, None)
-                                                            meter.record(len(to_write), last_flush_w)
                                                             end = c["end"]
                                                         return pos > end
-
-                                                    def _rem_budget_w() -> int:
-                                                        with state_lock:
-                                                            cur_e = c["end"]
-                                                        return max(0, (cur_e - (pos + len(wbuf_w))) + 1)
-
+                                                    with state_lock:
+                                                        cur_end_w = c["end"]
+                                                        end = cur_end_w
+                                                        rem_now = (cur_end_w - pos) + 1
+                                                        if rem_now <= 0:
+                                                            wbuf_w.clear()
+                                                            return True
+                                                        to_write = bytes(wbuf_w[:rem_now]) if len(wbuf_w) > rem_now else bytes(wbuf_w)
+                                                        wbuf_w.clear()
+                                                        in_flight_end[c_idx] = pos + len(to_write)
                                                     try:
-                                                        for data_w in self._iter_http_stream(
-                                                            r_w,
-                                                            worker_stop,
-                                                            initial_offset=max(0, pos - c["start"]),
-                                                            remaining_fn=_rem_budget_w,
-                                                        ):
-                                                            if not data_w:
-                                                                continue
-                                                            if worker_stop():
-                                                                _flush_w()
-                                                                return
-                                                            with state_lock:
-                                                                end = c["end"]
-                                                            rem_w = (end - (pos + len(wbuf_w))) + 1
-                                                            if rem_w <= 0:
-                                                                _flush_w()
-                                                                break
-                                                            if len(data_w) > rem_w:
-                                                                data_w = data_w[:rem_w]
-                                                            if not data_w:
-                                                                _flush_w()
-                                                                break
-                                                            self._limiter.consume(len(data_w), worker_stop)
-                                                            if worker_stop():
-                                                                _flush_w()
-                                                                return
-                                                            wbuf_w.extend(data_w)
-                                                            if (
-                                                                len(wbuf_w) >= self._limiter.effective_flush_bytes(
-                                                                    max(0, pos - c["start"]) + len(wbuf_w)
-                                                                )
-                                                                or (time.monotonic() - last_flush_w) >= 0.1
-                                                                or (pos + len(wbuf_w)) > end
-                                                            ):
-                                                                if _flush_w():
-                                                                    break
-                                                        _flush_w()
-                                                    finally:
-                                                        if wbuf_w:
-                                                            _flush_w()
-                                                with state_lock:
-                                                    end = c["end"]
-                                                if pos <= end and not worker_stop():
-                                                    raise RuntimeError(
-                                                        f"Incomplete dynamic chunk {c_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)"
-                                                    )
-                                                if end == total_bytes - 1 and pos > end:
-                                                    tail_ready[0] = True
-                                                    _check_tail_archive()
-                                                break
-                                            except (
-                                                _QuotaCooldownError,
-                                                _HtmlResponseError,
-                                                _PermanentHttpError,
-                                                _InsufficientDiskSpaceError,
-                                                httpx.ProxyError,
-                                            ) as fatal_w:
-                                                with state_lock:
-                                                    worker_errors.append(fatal_w)
-                                                abort_ev.set()
-                                                return
-                                            except Exception as exc_w:
-                                                attempt_w += 1
-                                                if worker_stop() or attempt_w > MAX_CHUNK_RETRIES:
+                                                        _pwrite_all(fd, to_write, pos, fallback_lock=io_fallback_lock)
+                                                    except Exception:
+                                                        with state_lock:
+                                                            in_flight_end.pop(c_idx, None)
+                                                        raise
+                                                    pos += len(to_write)
+                                                    last_flush_w = time.monotonic()
                                                     with state_lock:
-                                                        worker_errors.append(exc_w)
-                                                    abort_ev.set()
-                                                    return
-                                                self._sleep_interruptible(float(attempt_w), worker_stop)
-                                            finally:
-                                                if marked:
-                                                    with state_lock:
-                                                        healthy_workers.discard(worker_id)
+                                                        c["current"] = pos
+                                                        in_flight_end.pop(c_idx, None)
+                                                        meter.record(len(to_write), last_flush_w)
+                                                        end = c["end"]
+                                                    return pos > end
 
-                                        if yielded or worker_stop():
+                                                def _rem_budget_w() -> int:
+                                                    with state_lock:
+                                                        cur_e = c["end"]
+                                                    return max(0, (cur_e - (pos + len(wbuf_w))) + 1)
+
+                                                try:
+                                                    for data_w in self._iter_http_stream(
+                                                        r_w,
+                                                        worker_stop,
+                                                        initial_offset=max(0, pos - c["start"]),
+                                                        remaining_fn=_rem_budget_w,
+                                                    ):
+                                                        if not data_w:
+                                                            continue
+                                                        if worker_stop():
+                                                            _flush_w()
+                                                            return
+                                                        with state_lock:
+                                                            end = c["end"]
+                                                        rem_w = (end - (pos + len(wbuf_w))) + 1
+                                                        if rem_w <= 0:
+                                                            _flush_w()
+                                                            break
+                                                        if len(data_w) > rem_w:
+                                                            data_w = data_w[:rem_w]
+                                                        if not data_w:
+                                                            _flush_w()
+                                                            break
+                                                        self._limiter.consume(len(data_w), worker_stop)
+                                                        if worker_stop():
+                                                            _flush_w()
+                                                            return
+                                                        wbuf_w.extend(data_w)
+                                                        if (
+                                                            len(wbuf_w) >= self._limiter.effective_flush_bytes(
+                                                                max(0, pos - c["start"]) + len(wbuf_w)
+                                                            )
+                                                            or (time.monotonic() - last_flush_w) >= 0.1
+                                                            or (pos + len(wbuf_w)) > end
+                                                        ):
+                                                            if _flush_w():
+                                                                break
+                                                    _flush_w()
+                                                finally:
+                                                    if wbuf_w:
+                                                        _flush_w()
+                                            with state_lock:
+                                                end = c["end"]
+                                            if pos <= end and not worker_stop():
+                                                raise RuntimeError(
+                                                    f"Incomplete dynamic chunk {c_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)"
+                                                )
+                                            if end == total_bytes - 1 and pos > end:
+                                                tail_ready[0] = True
+                                                _check_tail_archive()
+                                            break
+                                        except (
+                                            _QuotaCooldownError,
+                                            _HtmlResponseError,
+                                            _PermanentHttpError,
+                                            _InsufficientDiskSpaceError,
+                                            httpx.ProxyError,
+                                        ) as fatal_w:
+                                            with state_lock:
+                                                worker_errors.append(fatal_w)
+                                                abort_ev.set()
+                                                work_cond.notify_all()
                                             return
-                                        bisect_snap_w: list[dict[str, int]] | None = None
-                                        bisect_done_w = 0
-                                        with state_lock:
-                                            if pending_queue:
-                                                c_idx = pending_queue.popleft()
-                                            elif not hit_concurrency_cap[0] and not probe_rejected[0] and not worker_stop():
-                                                c_idx = _try_bisect_straggler(chunks, in_flight_end=in_flight_end)
-                                                if c_idx is not None:
-                                                    bisect_snap_w = [dict(ch) for ch in chunks]
-                                                    bisect_done_w = sum(ch["current"] - ch["start"] for ch in chunks)
-                                            else:
-                                                c_idx = None
-                                            if c_idx is None:
-                                                alive_stealers.discard(worker_id)
-                                        if bisect_snap_w is not None:
-                                            _persist_bisected_chunks_sf(bisect_snap_w, bisect_done_w)
+                                        except httpx.TransportError as c_exc_w:
+                                            if not marked and not worker_stop():
+                                                if was_self_ok and steal_retry_w < 1:
+                                                    steal_retry_w += 1
+                                                    self._sleep_interruptible(0.08, worker_stop)
+                                                    continue
+                                                if _yield_chunk_sf(c_idx):
+                                                    yielded = True
+                                                    return
+                                            attempt_w += 1
+                                            if worker_stop() or attempt_w > MAX_CHUNK_RETRIES:
+                                                if _yield_chunk_sf(c_idx):
+                                                    yielded = True
+                                                    return
+                                                with state_lock:
+                                                    worker_errors.append(c_exc_w)
+                                                    abort_ev.set()
+                                                    work_cond.notify_all()
+                                                return
+                                            self._sleep_interruptible(float(attempt_w), worker_stop)
+                                        except Exception as exc_w:
+                                            attempt_w += 1
+                                            if worker_stop() or attempt_w > MAX_CHUNK_RETRIES:
+                                                if _yield_chunk_sf(c_idx):
+                                                    yielded = True
+                                                    return
+                                                with state_lock:
+                                                    worker_errors.append(exc_w)
+                                                    abort_ev.set()
+                                                    work_cond.notify_all()
+                                                return
+                                            self._sleep_interruptible(float(attempt_w), worker_stop)
+                                        finally:
+                                            if marked:
+                                                with state_lock:
+                                                    healthy_workers.discard(worker_id)
+
+                                    if yielded or worker_stop():
+                                        return
+                                    c_idx = _acquire_next_chunk_sf()
                             finally:
+                                if cli_w is not None:
+                                    try:
+                                        cli_w.close()
+                                    except Exception:
+                                        pass
                                 with state_lock:
+                                    claimed_chunks.pop(worker_id, None)
                                     alive_stealers.discard(worker_id)
+                                    work_cond.notify_all()
 
                         def _probe_and_scale() -> None:
                             probe_len = max(65536, total_bytes // max_chunks)
@@ -7585,8 +7935,10 @@ class DownloadManager:
                                             )
                                             multi_active[0] = True
                                             alive_stealers.add(tail_id)
+                                            claimed_chunks[tail_id] = tail_id
                                             for m_id in middle_ids:
                                                 alive_stealers.add(m_id)
+                                                claimed_chunks[m_id] = m_id
                                             healthy_workers.add(tail_id)
                                             peak_healthy[0] = max(peak_healthy[0], len(healthy_workers))
                                             snap_init = [dict(ch) for ch in chunks]
@@ -7607,9 +7959,16 @@ class DownloadManager:
                                                 args=(m_idx, m_idx),
                                                 daemon=True,
                                             )
-                                            with state_lock:
-                                                spawned_threads.append(t_mid)
-                                            t_mid.start()
+                                            try:
+                                                t_mid.start()
+                                                with state_lock:
+                                                    spawned_threads.append(t_mid)
+                                            except Exception:
+                                                with state_lock:
+                                                    claimed_chunks.pop(m_idx, None)
+                                                    pending_queue.append(m_idx)
+                                                    alive_stealers.discard(m_idx)
+                                                    work_cond.notify_all()
 
                                         # Reuse this already-open 206 stream for the tail chunk
                                         tail_c = chunks[tail_id]
@@ -7710,28 +8069,12 @@ class DownloadManager:
                                         if end_p_post == total_bytes - 1 and pos_p_post > end_p_post:
                                             tail_ready[0] = True
                                             _check_tail_archive()
-                                        bisect_snap_p: list[dict[str, int]] | None = None
-                                        bisect_done_p = 0
-                                        with state_lock:
-                                            if pending_queue:
-                                                next_c = pending_queue.popleft()
-                                            elif not hit_concurrency_cap[0] and not probe_rejected[0] and not worker_stop():
-                                                next_c = _try_bisect_straggler(chunks, in_flight_end=in_flight_end)
-                                                if next_c is not None:
-                                                    bisect_snap_p = [dict(ch) for ch in chunks]
-                                                    bisect_done_p = sum(ch["current"] - ch["start"] for ch in chunks)
-                                            else:
-                                                next_c = None
-                                            if next_c is None:
-                                                alive_stealers.discard(tail_id_post)
-                                        if bisect_snap_p is not None:
-                                            _persist_bisected_chunks_sf(bisect_snap_p, bisect_done_p)
-                                        if next_c is not None and not worker_stop():
-                                            _steal_range_worker(tail_id_post, next_c, initially_healthy=True)
+                                        _steal_range_worker(tail_id_post, None, initially_healthy=True)
                             except _InsufficientDiskSpaceError as d_exc:
                                 with state_lock:
                                     worker_errors.append(d_exc)
-                                abort_ev.set()
+                                    abort_ev.set()
+                                    work_cond.notify_all()
                                 probe_settled_ev.set()
                             except Exception as p_exc:
                                 if not multi_active[0]:
@@ -7750,7 +8093,9 @@ class DownloadManager:
                                 probe_client_ref[0] = None
                                 if multi_active[0] and assigned_tail_id is not None:
                                     with state_lock:
+                                        claimed_chunks.pop(assigned_tail_id, None)
                                         alive_stealers.discard(assigned_tail_id)
+                                        work_cond.notify_all()
 
                         def monitor_progress() -> None:
                             while not (monitor_stop.is_set() or worker_stop()):
@@ -7916,10 +8261,14 @@ class DownloadManager:
                                     _flush0()
                                 conn0_err = exc0
                             finally:
-                                # Close resp0 IMMEDIATELY so Connection 0 releases its server slot and stops
-                                # buffering unread bytes before stealing chunks or waiting for peer workers.
+                                # Close resp0 & client0 IMMEDIATELY so Connection 0 releases its server slot and pooled sockets
+                                # before stealing chunks or waiting for peer workers.
                                 try:
                                     resp0.close()
+                                except Exception:
+                                    pass
+                                try:
+                                    client0.close()
                                 except Exception:
                                     pass
                                 conn0_done.set()
@@ -7933,7 +8282,7 @@ class DownloadManager:
                                     except Exception:
                                         pass
 
-                            # If Connection 0 finished its slice in multi-chunk mode, help steal or bisect stragglers
+                            # If Connection 0 finished its slice in multi-chunk mode, help steal, bisect, or rescue stragglers
                             if multi_active[0] and not worker_stop():
                                 with state_lock:
                                     end0_now = chunks[0]["end"]
@@ -7941,26 +8290,12 @@ class DownloadManager:
                                     _steal_range_worker(0, 0, initially_healthy=True)
                                     conn0_err = None
                                 else:
-                                    stolen0: int | None = None
-                                    bisect_snap_0: list[dict[str, int]] | None = None
-                                    bisect_done_0 = 0
-                                    with state_lock:
-                                        if pending_queue:
-                                            stolen0 = pending_queue.popleft()
-                                        elif not hit_concurrency_cap[0] and not probe_rejected[0]:
-                                            stolen0 = _try_bisect_straggler(chunks, in_flight_end=in_flight_end)
-                                            if stolen0 is not None:
-                                                bisect_snap_0 = [dict(ch) for ch in chunks]
-                                                bisect_done_0 = sum(ch["current"] - ch["start"] for ch in chunks)
-                                        if stolen0 is None:
-                                            alive_stealers.discard(0)
-                                    if bisect_snap_0 is not None:
-                                        _persist_bisected_chunks_sf(bisect_snap_0, bisect_done_0)
-                                    if stolen0 is not None:
-                                        _steal_range_worker(0, stolen0, initially_healthy=True)
+                                    _steal_range_worker(0, None, initially_healthy=True)
                             else:
                                 with state_lock:
+                                    claimed_chunks.pop(0, None)
                                     alive_stealers.discard(0)
+                                    work_cond.notify_all()
 
                             # Wait for probe & all spawned middle workers before closing fd
                             if probe_thread is not None:
@@ -8713,8 +9048,9 @@ class DownloadManager:
             if item is None or cancel_ev.is_set():
                 raise _DownloadCancelled()
             url = item.url
-            save_dir = Path(item.save_dir)
-            save_dir.mkdir(parents=True, exist_ok=True)
+            save_dir = _safe_host_path(item.save_dir)
+            if not (os.name == "nt" and "nt" not in sys.builtin_module_names and re.match(r"^(?:\\\\\?\\)?[A-Za-z]:[\\/]|^\\\\", str(item.save_dir))):
+                save_dir.mkdir(parents=True, exist_ok=True)
             fmt_choice = item.format_id
             ydl_format_spec = item.ydl_format_spec
             container = item.container
@@ -8799,9 +9135,12 @@ class DownloadManager:
                 }
             )
 
-        safe_dir_tmpl = str(save_dir).replace("%", "%%")
+        norm_save_dir = _norm_cli_path(save_dir)
+        safe_dir_tmpl = norm_save_dir.replace("%", "%%")
         safe_stem_tmpl = stem.replace("%", "%%")
-        outtmpl = os.path.join(safe_dir_tmpl, f"{safe_stem_tmpl}.%(ext)s")
+        is_win_tmpl = bool(re.match(r"^[A-Za-z]:[\\/]", norm_save_dir) or norm_save_dir.startswith("\\\\"))
+        join_fn = ntpath.join if is_win_tmpl else os.path.join
+        outtmpl = join_fn(safe_dir_tmpl, f"{safe_stem_tmpl}.%(ext)s")
         final_filepath: list[str] = []
         last_persist = [time.monotonic()]
         stream_done_by_file: dict[str, int] = {}
@@ -8997,7 +9336,11 @@ class DownloadManager:
         with ydl_state_lock:
             last_fp = final_filepath[-1] if final_filepath else ""
         if last_fp:
-            candidate = Path(last_fp)
+            if "nt" not in sys.builtin_module_names and last_fp.startswith("\\") and not last_fp.startswith("\\\\"):
+                last_fp = last_fp.replace("\\", "/")
+            from pathlib import PosixPath
+
+            candidate = PosixPath(last_fp) if "nt" not in sys.builtin_module_names else Path(last_fp)
             if fmt_choice == "audio_mp3":
                 mp3_cand = candidate.with_suffix(".mp3")
                 if mp3_cand.exists():

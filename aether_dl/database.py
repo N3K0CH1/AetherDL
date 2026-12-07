@@ -41,11 +41,18 @@ class Database:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
-            os.chmod(self.db_path, 0o600)
-        except OSError:
-            pass
-        self._init_schema()
-        self._recover_interrupted()
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
+            self._init_schema()
+            self._recover_interrupted()
+        except BaseException:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            raise
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -269,7 +276,13 @@ class Database:
             for r in extracting_rows:
                 try:
                     fname = str(r["filename"] or "").strip()
-                    if fname and fname not in (".", ".."):
+                    if (
+                        fname
+                        and fname not in (".", "..")
+                        and "/" not in fname
+                        and "\\" not in fname
+                        and ":" not in fname
+                    ):
                         fpath = Path(str(r["save_dir"])) / fname
                         if fpath.exists():
                             self._conn.execute(

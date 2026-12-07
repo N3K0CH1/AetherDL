@@ -160,7 +160,10 @@ _HOST_DOMAIN_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
 
 def host_key_from_url(url: str) -> str:
     """Map a URL to its canonical quota host key, or '' if unmetered."""
-    host = (urlparse(url).hostname or "").lower()
+    try:
+        host = (urlparse(str(url or "")).hostname or "").lower()
+    except ValueError:
+        return ""
     if not host:
         return ""
     for domains, key in _HOST_DOMAIN_MAP:

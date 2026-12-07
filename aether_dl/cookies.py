@@ -12,6 +12,7 @@ and the keyring/decryption is not hit on every request).
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import http.cookiejar
 import os
@@ -190,6 +191,51 @@ def _cache_dir() -> Path:
     return base
 
 
+def _is_cookie_lock_error(exc_or_msg: BaseException | str) -> bool:
+    """Detect Windows exclusive file locks (`WinError 32`/`33`/`5`), `PermissionError`, or SQLite lock messages."""
+    if isinstance(exc_or_msg, BaseException):
+        if isinstance(exc_or_msg, PermissionError):
+            return True
+        if getattr(exc_or_msg, "winerror", None) in (5, 32, 33):
+            return True
+        if getattr(exc_or_msg, "errno", None) in (errno.EACCES, errno.EPERM, errno.EBUSY):
+            return True
+        text = f"{type(exc_or_msg).__name__}: {exc_or_msg}".lower()
+    else:
+        text = str(exc_or_msg or "").lower()
+    return any(
+        needle in text
+        for needle in (
+            "winerror 32",
+            "winerror 33",
+            "winerror 5",
+            "used by another process",
+            "sharing violation",
+            "lock violation",
+            "could not copy",
+            "database is locked",
+            "unable to open database",
+            "permissionerror",
+            "permission denied",
+            "access is denied",
+            "locked",
+        )
+    )
+
+
+def _replace_with_win_retry(src: Path, dst: Path) -> None:
+    """Atomically replace `dst` with `src`, retrying brief Windows sharing violations from concurrent readers."""
+    for attempt in range(4):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if attempt < 3 and _is_cookie_lock_error(exc):
+                time.sleep(0.015 * (attempt + 1))
+                continue
+            raise
+
+
 def _atomic_write_private(dest: Path, text: str) -> None:
     """Atomically write sensitive cookie data with 0600 permissions before rename."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -198,7 +244,7 @@ def _atomic_write_private(dest: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "wb") as fp:
             fp.write(text.encode("utf-8"))
-        os.replace(tmp, dest)
+        _replace_with_win_retry(tmp, dest)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -403,19 +449,38 @@ def _parse_netscape_cookie_jar(path: Path) -> http.cookiejar.CookieJar | None:
 
 
 def _from_file(custom_file: str) -> CookieResult:
-    src = Path(custom_file).expanduser() if custom_file else None
-    if not src or not src.is_file():
-        return CookieResult(False, message="cookies.txt not found. Pick a valid Netscape-format cookies file.", source="file")
+    try:
+        src = Path(custom_file).expanduser() if custom_file else None
+        if not src or not src.is_file():
+            return CookieResult(False, message="cookies.txt not found. Pick a valid Netscape-format cookies file.", source="file")
+    except OSError as exc:
+        return CookieResult(False, message=f"Couldn't access cookies.txt: {exc}", source="file")
     count = _count_netscape(src)
     if count == 0:
+        try:
+            _ = src.read_bytes()[:16]
+        except OSError as exc:
+            return CookieResult(
+                False,
+                message=f"Couldn't read {src.name}: {exc}. Ensure no other program holds an exclusive lock on it.",
+                source="file",
+            )
         return CookieResult(False, message="That file contains no cookies. Export it in Netscape cookies.txt format.", source="file")
     try:
         file_sig = hashlib.sha256(str(src.resolve()).encode("utf-8", "ignore")).hexdigest()[:12]
     except OSError:
         file_sig = hashlib.sha256(str(src).encode("utf-8", "ignore")).hexdigest()[:12]
-    dest = _cache_dir() / f"cookies-file-{file_sig}.txt"
-    _atomic_write_private(dest, src.read_text(encoding="utf-8", errors="replace"))
-    _sanitize_netscape_file(dest)
+    try:
+        raw_txt = src.read_text(encoding="utf-8", errors="replace")
+        dest = _cache_dir() / f"cookies-file-{file_sig}.txt"
+        _atomic_write_private(dest, raw_txt)
+        _sanitize_netscape_file(dest)
+    except OSError as exc:
+        return CookieResult(
+            False,
+            message=f"Couldn't stage {src.name}: {exc}",
+            source="file",
+        )
     with _lock:
         _parsed_cookie_cache.pop(str(dest), None)
     return CookieResult(True, str(dest), count, f"Loaded {count} cookies from {src.name}", "cookies.txt")
@@ -433,6 +498,7 @@ def _from_browser(key: str) -> CookieResult:
             source=label,
         )
     last_err = ""
+    last_exc: BaseException | None = None
     for root in profiles:
         tmp_dest: Path | None = None
         try:
@@ -452,25 +518,29 @@ def _from_browser(key: str) -> CookieResult:
             except OSError:
                 pass
             _sanitize_netscape_file(tmp_dest)
-            os.replace(tmp_dest, dest)
+            _replace_with_win_retry(tmp_dest, dest)
             tmp_dest = None
             with _lock:
                 _parsed_cookie_cache.pop(str(dest), None)
             return CookieResult(True, str(dest), count, f"Loaded {count} cookies from {label}", label)
-        except Exception as exc:  # noqa: BLE001 - surface any decryption/DB error to the user
+        except Exception as exc:  # noqa: BLE001 - surface any decryption/DB/WinError 32 lock error cleanly
             if tmp_dest is not None:
                 try:
                     tmp_dest.unlink(missing_ok=True)
                 except OSError:
                     pass
+            last_exc = exc
             last_err = str(exc) or type(exc).__name__
     hint = ""
     low_err = last_err.lower()
-    if sys.platform == "win32" and any(k in low_err for k in ("dpapi", "app-bound", "could not copy", "decrypt", "locked", "permission")):
+    is_locked = (last_exc is not None and _is_cookie_lock_error(last_exc)) or _is_cookie_lock_error(last_err)
+    if sys.platform == "win32" and (
+        is_locked or any(k in low_err for k in ("dpapi", "app-bound", "could not copy", "decrypt", "locked", "permission"))
+    ):
         hint = " Close the browser completely and retry, or use In-App Capture / a cookies.txt file."
     elif "keyring" in low_err or "decrypt" in low_err or "secret" in low_err:
         hint = " The browser's cookie encryption key couldn't be read (unlock your keyring/KWallet), or use a cookies.txt file."
-    elif "locked" in low_err:
+    elif is_locked or "locked" in low_err:
         hint = " Close the browser and try again."
     return CookieResult(False, message=f"Couldn't read {label} cookies: {last_err}.{hint}", source=label)
 
@@ -530,7 +600,29 @@ def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieRe
                 cached = _cache_hit_valid(_cache.get(key), fresh_mtime)
                 if cached is not None:
                     return cached
-        result = _from_file(custom_file) if source == "file" else _from_browser(source)
+        try:
+            result = _from_file(custom_file) if source == "file" else _from_browser(source)
+        except Exception as exc:  # noqa: BLE001 - never let unexpected OS/lock errors crash downloads
+            lbl = "cookies.txt" if source == "file" else BROWSERS[source][1]
+            result = CookieResult(False, message=f"Couldn't read {lbl} cookies: {exc}", source=lbl)
+
+        if not force and not result.ok and source in BROWSERS and _is_cookie_lock_error(result.message):
+            try:
+                snap = _cache_dir() / f"cookies-{source}.txt"
+                if snap.is_file() and (time.time() - snap.stat().st_mtime) < 86400:
+                    snap_count = _count_netscape(snap)
+                    if snap_count > 0:
+                        lbl = BROWSERS[source][1]
+                        result = CookieResult(
+                            True,
+                            str(snap),
+                            snap_count,
+                            f"Loaded {snap_count} cached cookies from {lbl} (browser database currently locked)",
+                            lbl,
+                        )
+            except OSError:
+                pass
+
         with _lock:
             _cache[key] = (time.time(), fresh_mtime, result)
         return result
@@ -538,8 +630,14 @@ def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieRe
 
 def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
     """yt-dlp options with an isolated per-call cookiefile copy (including in-app capture cookies)."""
-    res = prepare(source, custom_file)
-    cap_path = _capture_cookies_path()
+    try:
+        res = prepare(source, custom_file)
+    except Exception:  # noqa: BLE001
+        res = CookieResult(False, source=source)
+    try:
+        cap_path = _capture_cookies_path()
+    except OSError:
+        return {"cookiefile": res.path} if (res.ok and res.path) else {}
     primary_lines: list[str] = []
     if res.ok and res.path:
         try:
@@ -565,8 +663,11 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
     has_cap = bool(cap_lines)
     if not has_primary and not has_cap:
         return {}
-    runs_dir = _cache_dir() / "runs"
-    runs_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        runs_dir = _cache_dir() / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return {"cookiefile": res.path} if (has_primary and res.path) else {}
     try:
         runs_dir.chmod(0o700)
     except OSError:
@@ -710,13 +811,19 @@ def load_cookie_jar(source: str, custom_file: str = "") -> http.cookiejar.Cookie
     """Load browser/cookies.txt cookies merged with persisted in-app capture cookies."""
     primary_cookies: tuple[http.cookiejar.Cookie, ...] = ()
     if source and source != "none":
-        res = prepare(source, custom_file)
+        try:
+            res = prepare(source, custom_file)
+        except Exception:  # noqa: BLE001
+            res = CookieResult(False, source=source)
         if res.ok and res.path:
             primary_cookies = _cached_parsed_cookies(Path(res.path))
 
-    cap_path = _capture_cookies_path()
+    try:
+        cap_path = _capture_cookies_path()
+    except OSError:
+        cap_path = None
     with _capture_lock:
-        cap_cookies = _cached_parsed_cookies(cap_path) if cap_path.exists() else ()
+        cap_cookies = _cached_parsed_cookies(cap_path) if (cap_path is not None and cap_path.exists()) else ()
 
     if not primary_cookies and not cap_cookies:
         return None

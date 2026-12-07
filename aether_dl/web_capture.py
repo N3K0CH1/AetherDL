@@ -15,6 +15,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -75,7 +76,7 @@ def _has_webkit_gtk() -> bool:
 
 
 def should_handoff_to_http(probe_info: dict[str, Any] | None) -> bool:
-    """Decide whether a captured download can safely hand off to the 16-chunk HTTP engine."""
+    """Decide whether a captured download can safely hand off to the multi-chunk HTTP engine."""
     if not probe_info:
         return False
     if int(probe_info.get("status_code") or 500) >= 400:
@@ -1218,6 +1219,7 @@ ANTI_OVERLAY_POPUP_GUARD_JS = r"""
     'iframe[src*="geetest"]',
     'iframe[src*="friendlycaptcha"]',
     '.cf-turnstile',
+    '#turnstile-wrapper',
     '.h-captcha',
     '.g-recaptcha',
     '.frc-captcha',
@@ -1453,6 +1455,7 @@ FLOW_ASSISTANT_PROBE_JS = r"""
     'iframe[src*="geetest"]',
     'iframe[src*="friendlycaptcha"]',
     '.cf-turnstile',
+    '#turnstile-wrapper',
     '.h-captcha',
     '.g-recaptcha',
     '.frc-captcha',
@@ -1997,11 +2000,14 @@ HIDDEN_PROBE_JS = """
     'iframe[src*="geetest"]',
     'iframe[src*="friendlycaptcha"]',
     '.cf-turnstile',
+    '#turnstile-wrapper',
     '.h-captcha',
     '.g-recaptcha',
     '.frc-captcha',
     'altcha-widget',
     '#cf-challenge-running',
+    '#challenge-running',
+    '#challenge-stage',
     '.captcha_code',
     'input[type="password"]'
   ].join(',');
@@ -2563,6 +2569,36 @@ class AetherCaptureWindow:
             pass
 
 
+def _safe_rmtree(path: Path | str, *, retries: int = 6, delay: float = 0.04) -> None:
+    """Remove a temp browser profile/staging tree, clearing read-only bits and retrying brief Windows file locks."""
+    target = Path(path)
+
+    def _clear_readonly(func: Callable[..., Any], failed_path: str, _exc: Any) -> None:
+        try:
+            os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+            func(failed_path)
+        except OSError:
+            pass
+
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        if not target.exists() and not target.is_symlink():
+            return
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(target, onexc=_clear_readonly)
+            else:
+                shutil.rmtree(target, onerror=_clear_readonly)
+            return
+        except FileNotFoundError:
+            return
+        except (PermissionError, OSError):
+            if attempt + 1 < attempts:
+                time.sleep(delay)
+            else:
+                shutil.rmtree(target, ignore_errors=True)
+
+
 class _CdpWebSocket:
     """Minimal stdlib RFC 6455 WebSocket client for Chrome DevTools Protocol."""
 
@@ -2570,7 +2606,13 @@ class _CdpWebSocket:
         parsed = urlparse(ws_url)
         if not parsed.hostname or not parsed.port:
             raise ValueError(f"Invalid CDP WebSocket URL: {ws_url}")
-        self._sock = socket.create_connection((parsed.hostname, parsed.port), timeout=timeout)
+        raw_host = parsed.hostname.strip("[]")
+        connect_host = "127.0.0.1" if raw_host.lower() in ("localhost", "::1") else raw_host
+        self._sock = socket.create_connection((connect_host, parsed.port), timeout=timeout)
+        try:
+            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         self._sock.settimeout(timeout)
         path = parsed.path or "/"
         if parsed.query:
@@ -2578,7 +2620,7 @@ class _CdpWebSocket:
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
         handshake = (
             f"GET {path} HTTP/1.1\r\n"
-            f"Host: {parsed.hostname}:{parsed.port}\r\n"
+            f"Host: {connect_host}:{parsed.port}\r\n"
             f"Upgrade: websocket\r\n"
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -3008,7 +3050,7 @@ class ChromiumCaptureManager:
         if proc is not None:
             _terminate_process_tree(proc)
         if ephemeral is not None:
-            shutil.rmtree(ephemeral, ignore_errors=True)
+            _safe_rmtree(ephemeral)
 
     @staticmethod
     def _is_chromium_profile_live(profile_dir: Path) -> bool:
@@ -3062,7 +3104,7 @@ class ChromiumCaptureManager:
                 if live_ephemeral is not None and ep == live_ephemeral:
                     continue
                 if not self._is_chromium_profile_live(ep):
-                    shutil.rmtree(ep, ignore_errors=True)
+                    _safe_rmtree(ep)
         except OSError:
             pass
 
@@ -3183,7 +3225,7 @@ class ChromiumCaptureManager:
                 base_cmd = list(browser_spec.get("command") or [])
                 if not base_cmd:
                     if ephemeral_dir is not None:
-                        shutil.rmtree(ephemeral_dir, ignore_errors=True)
+                        _safe_rmtree(ephemeral_dir)
                     raise RuntimeError("Missing browser executable")
                 cmd = [*base_cmd, *chrome_args]
 
@@ -3202,13 +3244,13 @@ class ChromiumCaptureManager:
                 )
             except Exception:
                 if ephemeral_dir is not None:
-                    shutil.rmtree(ephemeral_dir, ignore_errors=True)
+                    _safe_rmtree(ephemeral_dir)
                 raise
 
             def _reap_failed_proc() -> None:
                 _terminate_process_tree(proc)
                 if ephemeral_dir is not None:
-                    shutil.rmtree(ephemeral_dir, ignore_errors=True)
+                    _safe_rmtree(ephemeral_dir)
 
             ver_info: dict[str, Any] | None = None
             deadline = time.monotonic() + 10.0
@@ -4269,7 +4311,7 @@ class ChromiumCaptureManager:
                 {
                     "type": "success",
                     "title": "Captured & Downloading",
-                    "message": f"{dl_item.filename} handed off to 16-chunk engine.",
+                    "message": f"{dl_item.filename} handed off to multi-chunk engine.",
                 },
             )
             return
@@ -4408,11 +4450,11 @@ class ChromiumCaptureManager:
         root = _chromium_capture_root()
         for ep in root.glob("profile-session-*"):
             if ep.is_dir():
-                shutil.rmtree(ep, ignore_errors=True)
+                _safe_rmtree(ep)
         for sub in ("profile", "staging"):
             target = root / sub
             if target.exists():
-                shutil.rmtree(target, ignore_errors=True)
+                _safe_rmtree(target)
             target.mkdir(parents=True, exist_ok=True)
             if os.name != "nt" and sys.platform != "win32":
                 try:
@@ -5512,7 +5554,7 @@ class CaptureSessionManager:
                     {
                         "type": "success",
                         "title": "Captured & Downloading",
-                        "message": f"{dl_item.filename} handed off to 16-chunk engine.",
+                        "message": f"{dl_item.filename} handed off to multi-chunk engine.",
                     },
                 )
                 return False

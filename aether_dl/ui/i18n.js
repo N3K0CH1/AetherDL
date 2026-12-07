@@ -601,6 +601,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "Release anywhere to analyze in LinkGrabber",
+    "drop.unsupported_title": "Unsupported File Drop",
+    "drop.unsupported_msg": "Drop URLs, magnets, .torrent files (up to 32 MB), or plain-text link lists (up to 16 MB).",
+    "drop.file_too_large_title": "File Too Large to Import",
+    "drop.file_too_large_msg": "{name} ({size}) exceeds the {limit} import limit.",
+    "drop.torrent_failed_title": "Torrent Load Failed",
+    "drop.analyze_failed_title": "Drop Analyze Failed",
     "dl.queue_summary": "Remaining: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "Remaining: {size}",
     "dl.queue_summary_title": "Total remaining queue size and estimated completion time",
@@ -1138,6 +1144,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "Überall loslassen, um Links im LinkGrabber zu analysieren",
+    "drop.unsupported_title": "Nicht unterstützte Datei abgelegt",
+    "drop.unsupported_msg": "Legen Sie URLs, Magnet-Links, .torrent-Dateien (bis 32 MB) oder Text-Linklisten (bis 16 MB) ab.",
+    "drop.file_too_large_title": "Datei zu groß zum Importieren",
+    "drop.file_too_large_msg": "{name} ({size}) überschreitet das Importlimit von {limit}.",
+    "drop.torrent_failed_title": "Laden der Torrent-Datei fehlgeschlagen",
+    "drop.analyze_failed_title": "Analyse der abgelegten Links fehlgeschlagen",
     "dl.queue_summary": "Verbleibend: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "Verbleibend: {size}",
     "dl.queue_summary_title": "Gesamte verbleibende Warteschlangengröße und geschätzte Restzeit",
@@ -1675,6 +1687,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "Suelta en cualquier lugar para analizar en LinkGrabber",
+    "drop.unsupported_title": "Archivo no compatible",
+    "drop.unsupported_msg": "Suelta URLs, enlaces magnet, archivos .torrent (hasta 32 MB) o listas de enlaces en texto plano (hasta 16 MB).",
+    "drop.file_too_large_title": "Archivo demasiado grande para importar",
+    "drop.file_too_large_msg": "{name} ({size}) supera el límite de importación de {limit}.",
+    "drop.torrent_failed_title": "Error al cargar el torrent",
+    "drop.analyze_failed_title": "Error al analizar lo soltado",
     "dl.queue_summary": "Restante: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "Restante: {size}",
     "dl.queue_summary_title": "Tamaño total restante en cola y tiempo estimado de finalización",
@@ -2212,6 +2230,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "Relâchez n’importe où pour analyser dans LinkGrabber",
+    "drop.unsupported_title": "Fichier déposé non pris en charge",
+    "drop.unsupported_msg": "Déposez des URL, liens magnet, fichiers .torrent (jusqu’à 32 Mo) ou listes de liens texte (jusqu’à 16 Mo).",
+    "drop.file_too_large_title": "Fichier trop volumineux à importer",
+    "drop.file_too_large_msg": "{name} ({size}) dépasse la limite d’importation de {limit}.",
+    "drop.torrent_failed_title": "Échec du chargement du torrent",
+    "drop.analyze_failed_title": "Échec de l’analyse du dépôt",
     "dl.queue_summary": "Restant : {size} • ~{eta}",
     "dl.queue_summary_no_eta": "Restant : {size}",
     "dl.queue_summary_title": "Taille totale restante de la file et temps restant estimé",
@@ -2749,6 +2773,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "Solte em qualquer lugar para analisar no LinkGrabber",
+    "drop.unsupported_title": "Arquivo não suportado",
+    "drop.unsupported_msg": "Solte URLs, links magnet, arquivos .torrent (até 32 MB) ou listas de links em texto simples (até 16 MB).",
+    "drop.file_too_large_title": "Arquivo grande demais para importar",
+    "drop.file_too_large_msg": "{name} ({size}) excede o limite de importação de {limit}.",
+    "drop.torrent_failed_title": "Falha ao carregar o torrent",
+    "drop.analyze_failed_title": "Falha ao analisar os itens soltos",
     "dl.queue_summary": "Restante: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "Restante: {size}",
     "dl.queue_summary_title": "Tamanho total restante da fila e tempo estimado de conclusão",
@@ -3286,6 +3316,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "Rilascia ovunque per analizzare in LinkGrabber",
+    "drop.unsupported_title": "File rilasciato non supportato",
+    "drop.unsupported_msg": "Rilascia URL, link magnet, file .torrent (fino a 32 MB) o elenchi di link in testo semplice (fino a 16 MB).",
+    "drop.file_too_large_title": "File troppo grande da importare",
+    "drop.file_too_large_msg": "{name} ({size}) supera il limite di importazione di {limit}.",
+    "drop.torrent_failed_title": "Caricamento torrent non riuscito",
+    "drop.analyze_failed_title": "Analisi rilascio non riuscita",
     "dl.queue_summary": "Rimanenti: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "Rimanenti: {size}",
     "dl.queue_summary_title": "Dimensione totale rimanente della coda e tempo stimato",
@@ -3823,6 +3859,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "Отпустите в любом месте для анализа в LinkGrabber",
+    "drop.unsupported_title": "Неподдерживаемый файл",
+    "drop.unsupported_msg": "Перетащите URL, magnet-ссылки, файлы .torrent (до 32 МБ) или текстовые списки ссылок (до 16 МБ).",
+    "drop.file_too_large_title": "Файл слишком велик для импорта",
+    "drop.file_too_large_msg": "{name} ({size}) превышает лимит импорта {limit}.",
+    "drop.torrent_failed_title": "Не удалось загрузить торрент",
+    "drop.analyze_failed_title": "Ошибка анализа перетащенных данных",
     "dl.queue_summary": "Осталось: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "Осталось: {size}",
     "dl.queue_summary_title": "Общий оставшийся объём очереди и расчётное время завершения",
@@ -4360,6 +4402,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "Upuść w dowolnym miejscu, aby przeanalizować w LinkGrabberze",
+    "drop.unsupported_title": "Nieobsługiwany plik",
+    "drop.unsupported_msg": "Upuść adresy URL, linki magnet, pliki .torrent (do 32 MB) lub tekstowe listy linków (do 16 MB).",
+    "drop.file_too_large_title": "Plik jest za duży do zaimportowania",
+    "drop.file_too_large_msg": "{name} ({size}) przekracza limit importu {limit}.",
+    "drop.torrent_failed_title": "Nie udało się wczytać pliku torrent",
+    "drop.analyze_failed_title": "Nie udało się przeanalizować upuszczonych danych",
     "dl.queue_summary": "Pozostało: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "Pozostało: {size}",
     "dl.queue_summary_title": "Całkowity pozostały rozmiar kolejki i szacowany czas ukończenia",
@@ -4897,6 +4945,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "LinkGrabber'da analiz etmek için herhangi bir yere bırakın",
+    "drop.unsupported_title": "Desteklenmeyen Dosya",
+    "drop.unsupported_msg": "URL, magnet bağlantısı, .torrent dosyası (32 MB'a kadar) veya düz metin bağlantı listesi (16 MB'a kadar) bırakın.",
+    "drop.file_too_large_title": "Dosya İçe Aktarmak İçin Çok Büyük",
+    "drop.file_too_large_msg": "{name} ({size}), {limit} içe aktarma sınırını aşıyor.",
+    "drop.torrent_failed_title": "Torrent Yüklenemedi",
+    "drop.analyze_failed_title": "Bırakılan İçerik Analiz Edilemedi",
     "dl.queue_summary": "Kalan: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "Kalan: {size}",
     "dl.queue_summary_title": "Toplam kalan kuyruk boyutu ve tahmini tamamlanma süresi",
@@ -5434,6 +5488,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "どこでもドロップして LinkGrabber で解析します",
+    "drop.unsupported_title": "非対応のファイルです",
+    "drop.unsupported_msg": "URL、マグネットリンク、.torrent ファイル（最大 32 MB）、またはテキストのリンクリスト（最大 16 MB）をドロップしてください。",
+    "drop.file_too_large_title": "ファイルが大きすぎてインポートできません",
+    "drop.file_too_large_msg": "{name} ({size}) はインポート上限（{limit}）を超えています。",
+    "drop.torrent_failed_title": "Torrent の読み込みに失敗しました",
+    "drop.analyze_failed_title": "ドロップ内容の解析に失敗しました",
     "dl.queue_summary": "残り: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "残り: {size}",
     "dl.queue_summary_title": "キュー全体の残りサイズと完了予想時間",
@@ -5971,6 +6031,12 @@
     "quality.720p": "高清 (720p)",
     "quality.480p": "标清 (480p)",
     "drop.sub": "松开鼠标即可在 LinkGrabber 中解析",
+    "drop.unsupported_title": "不支持拖放此文件",
+    "drop.unsupported_msg": "请拖放 URL、磁力链接、.torrent 文件（最大 32 MB）或纯文本链接列表（最大 16 MB）。",
+    "drop.file_too_large_title": "文件过大，无法导入",
+    "drop.file_too_large_msg": "{name} ({size}) 超出了 {limit} 的导入上限。",
+    "drop.torrent_failed_title": "种子文件加载失败",
+    "drop.analyze_failed_title": "拖放内容解析失败",
     "dl.queue_summary": "剩余: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "剩余: {size}",
     "dl.queue_summary_title": "队列剩余总大小与预计完成时间",
@@ -6508,6 +6574,12 @@
     "quality.720p": "HD (720p)",
     "quality.480p": "SD (480p)",
     "drop.sub": "아무 곳에나 놓아 LinkGrabber에서 분석합니다",
+    "drop.unsupported_title": "지원되지 않는 파일 드롭",
+    "drop.unsupported_msg": "URL, 마그넷 링크, .torrent 파일(최대 32 MB) 또는 일반 텍스트 링크 목록(최대 16 MB)을 놓아주세요.",
+    "drop.file_too_large_title": "파일이 너무 커서 가져올 수 없음",
+    "drop.file_too_large_msg": "{name} ({size}) 파일이 가져오기 한도({limit})를 초과합니다.",
+    "drop.torrent_failed_title": "토렌트 불러오기 실패",
+    "drop.analyze_failed_title": "드롭 항목 분석 실패",
     "dl.queue_summary": "남은 용량: {size} • ~{eta}",
     "dl.queue_summary_no_eta": "남은 용량: {size}",
     "dl.queue_summary_title": "대기열 전체 남은 용량 및 예상 완료 시간",
@@ -6599,7 +6671,9 @@
     if (!scope || typeof scope.querySelectorAll !== "function") return;
     const eff = getEffectiveLanguage();
     if (typeof document !== "undefined" && document.documentElement) {
-      document.documentElement.setAttribute("lang", eff);
+      if (document.documentElement.getAttribute("lang") !== eff) {
+        document.documentElement.setAttribute("lang", eff);
+      }
     }
 
     const textEls = scope.querySelectorAll("[data-i18n]");
@@ -6609,9 +6683,9 @@
       if (!key) continue;
       const val = t(key);
       if (el.children && el.children.length === 0) {
-        el.textContent = val;
+        if (el.textContent !== val) el.textContent = val;
       } else if (el.firstChild && el.firstChild.nodeType === 3) {
-        el.firstChild.nodeValue = val;
+        if (el.firstChild.nodeValue !== val) el.firstChild.nodeValue = val;
       }
     }
 
@@ -6621,8 +6695,10 @@
       const key = el.getAttribute("data-i18n-placeholder");
       if (!key) continue;
       const val = t(key);
-      el.setAttribute("placeholder", val);
-      el.placeholder = val;
+      if (el.getAttribute("placeholder") !== val) {
+        el.setAttribute("placeholder", val);
+        el.placeholder = val;
+      }
     }
 
     const titleEls = scope.querySelectorAll("[data-i18n-title]");
@@ -6631,8 +6707,10 @@
       const key = el.getAttribute("data-i18n-title");
       if (!key) continue;
       const val = t(key);
-      el.setAttribute("title", val);
-      el.title = val;
+      if (el.getAttribute("title") !== val) {
+        el.setAttribute("title", val);
+        el.title = val;
+      }
     }
 
     const ariaEls = scope.querySelectorAll("[data-i18n-aria]");
@@ -6640,7 +6718,10 @@
       const el = ariaEls[i];
       const key = el.getAttribute("data-i18n-aria");
       if (!key) continue;
-      el.setAttribute("aria-label", t(key));
+      const val = t(key);
+      if (el.getAttribute("aria-label") !== val) {
+        el.setAttribute("aria-label", val);
+      }
     }
 
     const selects = scope.querySelectorAll("select[data-custom-select='true']");

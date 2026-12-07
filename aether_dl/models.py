@@ -88,9 +88,12 @@ def default_download_dir() -> str:
     """Return the user's (possibly localized) Downloads directory or the home fallback."""
     from .platform_utils import xdg_download_dir
 
-    dl = xdg_download_dir()
-    if dl.exists() or os.access(dl.parent, os.W_OK):
-        return str(dl)
+    try:
+        dl = xdg_download_dir()
+        if dl.exists() or os.access(dl.parent, os.W_OK):
+            return str(dl)
+    except OSError:
+        pass
     return str(Path.home())
 
 

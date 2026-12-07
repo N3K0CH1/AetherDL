@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""Cross-platform unit tests for v1.7.0 GLib-free Bridge, Windows Edge/Chrome CDP Capture,
+"""Cross-platform unit tests for v1.7+ GLib-free Bridge, Windows Edge/Chrome CDP Capture,
 PyInstaller frozen/Windows Updater, Link Analyzer, and Dual-OS GitHub Actions workflows."""
 
 from __future__ import annotations

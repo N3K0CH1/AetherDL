@@ -75,10 +75,15 @@ def _mark_fds_cloexec(min_fd: int = 3) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     eff_argv = list(argv if argv is not None else sys.argv)
-    if any(arg in ("--version", "-V") for arg in eff_argv[1:]):
+    opt_args: list[str] = []
+    for raw_a in eff_argv[1:]:
+        if raw_a == "--":
+            break
+        opt_args.append(raw_a)
+    if any(arg in ("--version", "-V") for arg in opt_args):
         print(f"{APP_NAME} {APP_VERSION}")
         return 0
-    if any(arg in ("--help", "-h") for arg in eff_argv[1:]):
+    if any(arg in ("--help", "-h") for arg in opt_args):
         print(
             f"{APP_NAME} {APP_VERSION}\n"
             "Usage: aether-dl [--version] [--help] [URL | MAGNET | FILE.torrent ...]"

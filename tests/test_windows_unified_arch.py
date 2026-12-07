@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""Comprehensive tests for AetherDL v1.7.0 Windows 10/11 + Linux unified architecture."""
+"""Comprehensive tests for AetherDL v1.7+ Windows 10/11 + Linux unified architecture."""
 
 from __future__ import annotations
 
@@ -450,11 +450,11 @@ class TestWinAetherWindowAndSingleInstanceIPC(unittest.TestCase):
                         grab_mock.assert_not_called()
 
                         # External copy -> sequence increments + new URL -> grabbed!
-                        clip_state["text"] = "Check out https://cdn.example.org/release-1.7.0.tar.gz now"
+                        clip_state["text"] = "Check out https://cdn.example.org/release-1.7.1.tar.gz now"
                         clip_state["seq"] += 1
                         win._poll_clipboard_once()
                         grab_mock.assert_called_once_with(
-                            "https://cdn.example.org/release-1.7.0.tar.gz",
+                            "https://cdn.example.org/release-1.7.1.tar.gz",
                             source="clipboard",
                         )
 

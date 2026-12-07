@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import ipaddress
+import os
 import re
 import select
 import socket
@@ -194,7 +195,11 @@ def _parse_host_port(hostport: str) -> tuple[str, int] | None:
             return None
         host, port_s = s.rsplit(":", 1)
         host = host.strip()
-        if ":" in host or not host or any(ch.isspace() for ch in host):
+        if (
+            ":" in host
+            or not host
+            or any(ch.isspace() or ord(ch) < 32 or ch in ("/", "\\", "?", "#") for ch in host)
+        ):
             return None
     if not port_s.isdigit():
         return None
@@ -562,8 +567,23 @@ def _pump_bidirectional(
 
 
 class _RelayTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
+
+    def server_bind(self) -> None:
+        # On Windows, SO_REUSEADDR allows dual-binding / hijacking an already-bound loopback port.
+        # Enforce allow_reuse_address=False and SO_EXCLUSIVEADDRUSE so LocalSocksHttpRelay never collides.
+        if os.name == "nt":
+            self.allow_reuse_address = False
+            excl_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if excl_opt is not None:
+                try:
+                    self.socket.setsockopt(socket.SOL_SOCKET, int(excl_opt), 1)
+                except OSError:
+                    pass
+        else:
+            self.allow_reuse_address = True
+        super().server_bind()
 
 
 class LocalSocksHttpRelay:
@@ -1415,7 +1435,10 @@ class ProxyManager:
         if not tokens:
             return True
         eff_hk = (host_key or (host_key_from_url(url) if url else "") or "").strip().lower()
-        url_host = (urlparse(url).hostname or "").strip().lower() if url else ""
+        try:
+            url_host = (urlparse(url).hostname or "").strip().lower() if url else ""
+        except ValueError:
+            url_host = ""
         if not eff_hk and not url_host:
             return False
         for tok in tokens:

@@ -5,6 +5,10 @@
 
 """PyInstaller specification for standalone Windows 10/11 AetherDL builds."""
 
+import os
+import shutil
+import sys
+import sysconfig
 from pathlib import Path
 from PyInstaller.utils.hooks import (
     collect_all,
@@ -23,10 +27,79 @@ bundled_datas = [
 ]
 bundled_binaries = []
 
-# Include optional staged Windows helper binaries (e.g. deno.exe) inside _MEIPASS/bin
+
+def _resolve_deno_binary(root_dir: Path) -> Path | None:
+    """Locate standalone `deno.exe` across staged build dir, `deno` wheel, Python Scripts/bin, and PATH."""
+    candidates: list[Path] = [root_dir / "build" / "win-bin" / "deno.exe"]
+
+    try:
+        import deno as _deno_pkg  # type: ignore[import-not-found]
+
+        find_fn = getattr(_deno_pkg, "find_deno_bin", None)
+        if callable(find_fn):
+            pkg_bin = str(find_fn() or "").strip()
+            if pkg_bin:
+                candidates.append(Path(pkg_bin))
+    except Exception:
+        pass
+
+    search_bases: list[Path] = []
+    for raw_base in (
+        Path(sys.executable).parent,
+        Path(sys.executable).resolve().parent,
+        Path(sys.prefix),
+        Path(sys.prefix).resolve(),
+    ):
+        if raw_base not in search_bases:
+            search_bases.append(raw_base)
+    for base in search_bases:
+        candidates.extend(
+            [
+                base / "Scripts" / "deno.exe",
+                base / "bin" / "deno.exe",
+                base / "deno.exe",
+            ]
+        )
+
+    scripts_cfg = sysconfig.get_path("scripts")
+    if scripts_cfg:
+        candidates.append(Path(scripts_cfg) / "deno.exe")
+
+    for which_name in ("deno.exe", "deno"):
+        try:
+            found = shutil.which(which_name)
+        except AttributeError:
+            found = None
+        if found:
+            fp = Path(found)
+            if fp.suffix.lower() not in (".cmd", ".bat", ".ps1"):
+                candidates.append(fp)
+
+    user_home = Path(os.environ.get("USERPROFILE") or str(Path.home()))
+    candidates.append(user_home / ".deno" / "bin" / "deno.exe")
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand.resolve()
+        except OSError:
+            continue
+    return None
+
+
+_resolved_deno = _resolve_deno_binary(ROOT_DIR)
+if _resolved_deno is not None:
+    bundled_binaries.append((str(_resolved_deno), "bin"))
+
+# Include any additional staged Windows helper binaries inside _MEIPASS/bin without duplicating deno.exe
 staged_win_bin = ROOT_DIR / "build" / "win-bin"
-if staged_win_bin.is_dir() and any(staged_win_bin.iterdir()):
-    bundled_datas.append((str(staged_win_bin), "bin"))
+if staged_win_bin.is_dir():
+    for staged_item in sorted(staged_win_bin.iterdir()):
+        if not staged_item.is_file():
+            continue
+        if _resolved_deno is not None and staged_item.name.lower() == _resolved_deno.name.lower():
+            continue
+        bundled_binaries.append((str(staged_item.resolve()), "bin"))
 
 hidden_imports = [
     "aether_dl",

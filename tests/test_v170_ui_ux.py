@@ -2,7 +2,7 @@
 # Copyright (C) 2026 N3K0CH1
 # Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-"""v1.7.0 UI/UX, unified Linux + Windows platform adaptation, WCAG 2.1 AA contrast,
+"""v1.7+ UI/UX, unified Linux + Windows platform adaptation, WCAG 2.1 AA contrast,
 12-language parity, 32-chunk bound, drag-and-drop overlay, and queue summary tests."""
 
 from __future__ import annotations
@@ -246,7 +246,7 @@ class V170StaticAndAccessibilityTests(unittest.TestCase):
             self.assertIn(must_cover, tail_rm)
 
     def test_wcag_21_aa_contrast_dark_obsidian_and_light_pearl(self) -> None:
-        """Verify >= 4.5:1 WCAG 2.1 AA contrast across every v1.7.0 surface in Dark Obsidian & Light Pearl."""
+        """Verify >= 4.5:1 WCAG 2.1 AA contrast across every v1.7+ surface in Dark Obsidian & Light Pearl."""
         dark_base = _hex_to_rgb("#050812")
         light_base = _hex_to_rgb("#e8f0fe")
 
@@ -287,7 +287,7 @@ class V170StaticAndAccessibilityTests(unittest.TestCase):
 
 @unittest.skipIf(JSC is None, "JavaScriptCore 6.0 unavailable on this platform")
 class V170JscRuntimeTests(unittest.TestCase):
-    """JavaScriptCore 6.0 behavioral tests for v1.7.0 platform adaptation, 32 chunks, drag-drop, and queue summary."""
+    """JavaScriptCore 6.0 behavioral tests for v1.7+ platform adaptation, 32 chunks, drag-drop, and queue summary."""
 
     def _boot(self, init_overrides: dict[str, Any] | None = None) -> Any:
         from tests.test_frontend_jsc import _JSC_DOM_HARNESS, _parse_index_html_tree
@@ -306,7 +306,7 @@ class V170JscRuntimeTests(unittest.TestCase):
         _ev(f"globalThis.__HYDRATE_HTML__({json.dumps(_parse_index_html_tree())});", "hydrate")
 
         init_data: dict[str, Any] = {
-            "app": {"name": "AetherDL", "version": "1.7.0", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.7.1", "developer": "N3K0CH1", "tagline": ""},
             "settings": {
                 "language": "en",
                 "theme": "dark",
@@ -940,7 +940,7 @@ class V170HeadlessWebKitGtkTests(unittest.TestCase):
             combined = f"{proc.stdout}\n{proc.stderr}".strip()
             if proc.returncode == 0 and "skipped=" in combined:
                 self.skipTest(combined)
-            self.assertEqual(proc.returncode, 0, f"Isolated WebKitGTK6 v1.7.0 subprocess failed:\n{combined}")
+            self.assertEqual(proc.returncode, 0, f"Isolated WebKitGTK6 v1.7+ subprocess failed:\n{combined}")
             return
 
         with warnings.catch_warnings():
@@ -959,7 +959,7 @@ class V170HeadlessWebKitGtkTests(unittest.TestCase):
         rem_bytes = round(4.2 * 1024 * 1024 * 1024)
         speed_bps = round(rem_bytes / 34)
         init_payload = {
-            "app": {"name": "AetherDL", "version": "1.7.0", "platform": "windows", "developer": "N3K0CH1", "tagline": ""},
+            "app": {"name": "AetherDL", "version": "1.7.1", "platform": "windows", "developer": "N3K0CH1", "tagline": ""},
             "settings": {"language": "en", "theme": "dark", "download_dir": "C:\\Downloads", "chunks_per_download": 32},
             "downloads": [
                 {

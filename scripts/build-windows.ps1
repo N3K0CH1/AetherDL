@@ -60,7 +60,47 @@ if (Test-Path -LiteralPath $WinBinDir) {
 }
 New-Item -ItemType Directory -Path $WinBinDir -Force | Out-Null
 
-$DenoPath = (& $PythonExe -c "import shutil, sys; from pathlib import Path; p = Path(sys.executable).parent / 'deno.exe'; print(str(p) if p.is_file() else (Path(sys.executable).parent / 'Scripts' / 'deno.exe' if (Path(sys.executable).parent / 'Scripts' / 'deno.exe').is_file() else (shutil.which('deno') or '')))").Trim()
+$DenoLookupCode = @'
+import os, shutil, sys, sysconfig
+from pathlib import Path
+
+cands = []
+try:
+    import deno as _d
+    fn = getattr(_d, "find_deno_bin", None)
+    if callable(fn):
+        b = str(fn() or "").strip()
+        if b:
+            cands.append(Path(b))
+except Exception:
+    pass
+
+for base in (
+    Path(sys.executable).parent,
+    Path(sys.executable).resolve().parent,
+    Path(sys.prefix),
+    Path(sys.prefix).resolve(),
+):
+    cands.extend([base / "Scripts" / "deno.exe", base / "bin" / "deno.exe", base / "deno.exe"])
+
+sc = sysconfig.get_path("scripts")
+if sc:
+    cands.append(Path(sc) / "deno.exe")
+
+for nm in ("deno.exe", "deno"):
+    w = shutil.which(nm)
+    if w and Path(w).suffix.lower() not in (".cmd", ".bat", ".ps1"):
+        cands.append(Path(w))
+
+home = Path(os.environ.get("USERPROFILE") or str(Path.home()))
+cands.append(home / ".deno" / "bin" / "deno.exe")
+
+for c in cands:
+    if c.is_file():
+        print(str(c.resolve()))
+        break
+'@
+$DenoPath = (& $PythonExe -c $DenoLookupCode).Trim()
 if ($DenoPath -and (Test-Path -LiteralPath $DenoPath)) {
     Copy-Item -LiteralPath $DenoPath -Destination (Join-Path $WinBinDir "deno.exe") -Force
     Write-Host "==> Staged bundled deno.exe from $DenoPath"
@@ -89,6 +129,21 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 $BuiltExe = Join-Path $AppDistDir "AetherDL.exe"
 if (-not (Test-Path -LiteralPath $BuiltExe)) {
     throw "Expected PyInstaller executable not found at $BuiltExe"
+}
+
+if ($DenoPath -and (Test-Path -LiteralPath $DenoPath)) {
+    $BundledInternalDeno = Join-Path $AppDistDir "_internal\bin\deno.exe"
+    $BundledRootDeno = Join-Path $AppDistDir "bin\deno.exe"
+    if ((-not (Test-Path -LiteralPath $BundledInternalDeno)) -and (-not (Test-Path -LiteralPath $BundledRootDeno))) {
+        $TargetBinDir = if (Test-Path -LiteralPath (Join-Path $AppDistDir "_internal")) {
+            Join-Path $AppDistDir "_internal\bin"
+        } else {
+            Join-Path $AppDistDir "bin"
+        }
+        New-Item -ItemType Directory -Path $TargetBinDir -Force | Out-Null
+        Copy-Item -LiteralPath $DenoPath -Destination (Join-Path $TargetBinDir "deno.exe") -Force
+    }
+    Write-Host "==> Verified bundled deno.exe inside PyInstaller onedir bundle."
 }
 
 Write-Host "==> Smoke-testing built AetherDL.exe --version..."

@@ -47,7 +47,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.7.0",
+      version: "1.7.1",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
@@ -225,9 +225,14 @@
     return `<span class="chip chip-route" title="${esc(labelTxt)}">${esc(labelTxt)}</span>`;
   }
 
+  function finiteNonNeg(val) {
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
   function formatBytes(bytes) {
-    const n = Number(bytes || 0);
-    if (n <= 0) return "0 B";
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
     const units = ["B", "KB", "MB", "GB", "TB"];
     let idx = 0;
     let val = n;
@@ -243,14 +248,16 @@
   }
 
   function formatBitrate(kbps) {
-    const n = Number(kbps || 0);
-    if (n <= 0) return "";
+    const n = Number(kbps);
+    if (!Number.isFinite(n) || n <= 0) return "";
     if (n >= 1000) return `${(n / 1000).toFixed(1)} Mbps`;
     return `${Math.round(n)} kbps`;
   }
 
   function formatEta(secs) {
-    const s = Math.max(0, Math.floor(Number(secs || 0)));
+    const raw = Number(secs);
+    if (!Number.isFinite(raw) || raw <= 0) return "--";
+    const s = Math.floor(raw);
     if (s <= 0) return "--";
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
@@ -261,12 +268,128 @@
   }
 
   function formatCountdown(secs) {
-    const s = Math.max(0, Math.floor(Number(secs || 0)));
+    const raw = Number(secs);
+    const s = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
     const sec = s % 60;
     const pad = (n) => String(n).padStart(2, "0");
     return h > 0 ? `${pad(h)}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
+  }
+
+  const MAX_TORRENT_DROP_BYTES = 32 * 1024 * 1024;
+  const MAX_TEXT_DROP_BYTES = 16 * 1024 * 1024;
+  const UNSUPPORTED_BINARY_DROP_EXT_RE =
+    /\.(iso|img|dmg|vhd|vhdx|qcow2|zip|rar|7z|tar|gz|tgz|bz2|tbz2|xz|txz|zst|lz4|cab|arj|mp4|mkv|webm|avi|mov|wmv|flv|m4v|ts|mts|m2ts|mpg|mpeg|mp3|flac|wav|m4a|ogg|opus|aac|wma|aiff|exe|msi|msix|deb|rpm|apk|aab|appimage|flatpak|snap|bin|run|pkg|dll|so|dylib|sys|pdf|epub|mobi|djvu|docx|xlsx|pptx|odt|ods|odp|sqlite|sqlite3|db|parquet|safetensors|gguf|onnx|pt|pth|whl|jar|war|png|jpe?g|gif|webp|bmp|tiff?|ico|psd|ai|heic|avif)$/i;
+  const SUPPORTED_TEXT_DROP_EXT_RE = /\.(txt|urls|list|m3u8?|csv|tsv|html?|xhtml|md|markdown|log)$/i;
+
+  function classifyDroppedFile(f) {
+    const rawName = String((f && f.name) || "").trim();
+    const lowName = rawName.toLowerCase();
+    const rawSize = f && f.size !== undefined ? Number(f.size) : NaN;
+    const hasValidSize = Number.isFinite(rawSize) && rawSize >= 0;
+    const safeSize = hasValidSize ? rawSize : 0;
+    const mime = String((f && f.type) || "").trim().toLowerCase();
+
+    if (lowName.endsWith(".torrent") || mime === "application/x-bittorrent") {
+      if (!hasValidSize || rawSize > MAX_TORRENT_DROP_BYTES) {
+        return {
+          kind: "too_large",
+          limitBytes: MAX_TORRENT_DROP_BYTES,
+          sizeBytes: safeSize,
+          filename: rawName || "download.torrent",
+        };
+      }
+      return {
+        kind: "torrent",
+        sizeBytes: safeSize,
+        filename: rawName || "download.torrent",
+      };
+    }
+
+    if (UNSUPPORTED_BINARY_DROP_EXT_RE.test(lowName)) {
+      return {
+        kind: "unsupported_binary",
+        sizeBytes: safeSize,
+        filename: rawName || "file",
+      };
+    }
+
+    if (
+      mime.startsWith("video/") ||
+      mime.startsWith("audio/") ||
+      mime.startsWith("image/") ||
+      mime === "application/pdf" ||
+      mime === "application/zip" ||
+      mime === "application/x-rar-compressed" ||
+      mime === "application/x-7z-compressed" ||
+      mime === "application/x-iso9660-image" ||
+      mime === "application/x-msdownload" ||
+      mime === "application/x-executable"
+    ) {
+      return {
+        kind: "unsupported_binary",
+        sizeBytes: safeSize,
+        filename: rawName || "file",
+      };
+    }
+
+    const hasKnownTextExt = SUPPORTED_TEXT_DROP_EXT_RE.test(lowName);
+    const hasAnyExt = /\.[a-z0-9]{1,12}$/i.test(lowName);
+    const isTextMime = mime.startsWith("text/") || mime === "application/x-mpegurl" || mime === "application/vnd.apple.mpegurl";
+    if (!hasKnownTextExt && !(isTextMime && (!hasAnyExt || !UNSUPPORTED_BINARY_DROP_EXT_RE.test(lowName)))) {
+      return {
+        kind: "unsupported_binary",
+        sizeBytes: safeSize,
+        filename: rawName || "file",
+      };
+    }
+
+    if (!hasValidSize || rawSize > MAX_TEXT_DROP_BYTES) {
+      return {
+        kind: "too_large",
+        limitBytes: MAX_TEXT_DROP_BYTES,
+        sizeBytes: safeSize,
+        filename: rawName || "links.txt",
+      };
+    }
+
+    return {
+      kind: "text",
+      sizeBytes: safeSize,
+      filename: rawName || "links.txt",
+    };
+  }
+
+  async function readDroppedTextFile(f) {
+    if (f && typeof f.arrayBuffer === "function" && typeof TextDecoder === "function") {
+      const ab = await f.arrayBuffer();
+      const buf = new Uint8Array(ab);
+      if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+        return new TextDecoder("utf-16le").decode(buf);
+      }
+      if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+        return new TextDecoder("utf-16be").decode(buf);
+      }
+      const probeLen = Math.min(buf.length, 8192);
+      for (let i = 0; i < probeLen; i++) {
+        if (buf[i] === 0) return "\u0000";
+      }
+      return new TextDecoder("utf-8").decode(buf);
+    }
+    if (f && typeof f.text === "function") {
+      return await f.text();
+    }
+    return await new Promise((resolve) => {
+      try {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+        reader.onerror = () => resolve("");
+        reader.readAsText(f, "UTF-8");
+      } catch (_) {
+        resolve("");
+      }
+    });
   }
 
   function safeNumInput(el, min, max, fallback) {
@@ -389,7 +512,7 @@
 
   function downloadFolderTarget(item) {
     if (!item) return state.settings.download_dir || "";
-    if (item.status === "completed" && item.save_dir && item.filename) {
+    if ((item.status === "completed" || item.status === "seeding") && item.save_dir && item.filename) {
       return joinSavePath(item.save_dir, item.filename);
     }
     return item.save_dir || state.settings.download_dir || "";
@@ -891,6 +1014,15 @@
   }
 
   // ---------------- Theme, Language & Visual Settings ----------------
+  function syncMaximizeButtonLabel() {
+    const maxBtn = $("#btn-win-max");
+    if (!maxBtn) return;
+    const isMax = document.documentElement.classList.contains("is-maximized");
+    const label = isMax ? t("win.restore", "Restore") : t("win.maximize", "Maximize");
+    maxBtn.title = label;
+    maxBtn.setAttribute("aria-label", label);
+  }
+
   function applyLanguageIfChanged(forceDom = false) {
     if (!window.AetherI18n) return false;
     const wanted = state.settings.language || "auto";
@@ -902,6 +1034,7 @@
     const nextEff = window.AetherI18n.setLanguage(wanted);
     const changed = nextEff !== prevEff || wanted !== prevSetting || forceDom;
     state.lastAppliedEffLang = nextEff;
+    syncMaximizeButtonLabel();
     return changed;
   }
 
@@ -909,15 +1042,29 @@
     const langChanged = applyLanguageIfChanged(false);
     const html = document.documentElement;
     syncPlatformDataset();
-    html.setAttribute("data-theme", state.settings.theme || "dark");
-    html.setAttribute("data-glow", state.settings.glow_intensity || "vivid");
-    html.setAttribute("data-density", state.settings.card_density || "comfortable");
+    const nextTheme = state.settings.theme || "dark";
+    const nextGlow = state.settings.glow_intensity || "vivid";
+    const nextDensity = state.settings.card_density || "comfortable";
+    if (html.getAttribute("data-theme") !== nextTheme) html.setAttribute("data-theme", nextTheme);
+    if (html.getAttribute("data-glow") !== nextGlow) html.setAttribute("data-glow", nextGlow);
+    if (html.getAttribute("data-density") !== nextDensity) html.setAttribute("data-density", nextDensity);
 
-    const isDark = state.settings.theme !== "light";
-    $("#theme-label-text").textContent = isDark ? t("theme.dark_short", "Dark") : t("theme.light_short", "Light");
-    $("#theme-icon-slot").innerHTML = isDark
-      ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`
-      : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>`;
+    const isDark = nextTheme !== "light";
+    const nextThemeLabel = isDark ? t("theme.dark_short", "Dark") : t("theme.light_short", "Light");
+    const themeLblEl = $("#theme-label-text");
+    if (themeLblEl && themeLblEl.textContent !== nextThemeLabel) themeLblEl.textContent = nextThemeLabel;
+    const themeIconSlot = $("#theme-icon-slot");
+    const iconKind = isDark ? "dark" : "light";
+    if (themeIconSlot && themeIconSlot.dataset && themeIconSlot.dataset.iconKind !== iconKind) {
+      themeIconSlot.dataset.iconKind = iconKind;
+      themeIconSlot.innerHTML = isDark
+        ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`
+        : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>`;
+    } else if (themeIconSlot && !themeIconSlot.dataset) {
+      themeIconSlot.innerHTML = isDark
+        ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`
+        : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>`;
+    }
 
     $("#menu-check-extract").classList.toggle("on", !!state.settings.auto_extract);
     $("#menu-check-clip").classList.toggle("on", !!state.settings.clipboard_monitor);
@@ -977,8 +1124,10 @@
   function syncPlatformDataset() {
     const plat = normalizePlatform(state.app && state.app.platform);
     if (state.app) state.app.platform = plat;
-    if (typeof document !== "undefined" && document.documentElement) {
-      document.documentElement.dataset.platform = plat;
+    if (typeof document !== "undefined" && document.documentElement && document.documentElement.dataset) {
+      if (document.documentElement.dataset.platform !== plat) {
+        document.documentElement.dataset.platform = plat;
+      }
     }
     return plat;
   }
@@ -1888,14 +2037,18 @@
   function renderQueueSummary() {
     const pill = $("#dl-queue-summary");
     if (!pill) return;
-    const activeWithKnownBytes = state.downloads.filter(
-      (d) =>
-        d &&
-        d.status === "downloading" &&
-        !d.is_live &&
-        Number(d.total_bytes) > 0 &&
-        Number(d.total_bytes) > Number(d.downloaded_bytes || 0)
-    );
+    let hasExcludedActiveDownloading = false;
+    const activeWithKnownBytes = [];
+    state.downloads.forEach((d) => {
+      if (!d || d.status !== "downloading") return;
+      const tot = finiteNonNeg(d.total_bytes);
+      const cur = finiteNonNeg(d.downloaded_bytes);
+      if (!d.is_live && tot > 0 && tot > cur) {
+        activeWithKnownBytes.push(d);
+      } else {
+        hasExcludedActiveDownloading = true;
+      }
+    });
     if (!activeWithKnownBytes.length) {
       pill.classList.add("hidden");
       pill.textContent = "";
@@ -1905,34 +2058,42 @@
     state.downloads.forEach((d) => {
       if (!d || d.is_live) return;
       if (d.status === "downloading" || d.status === "queued") {
-        const tot = Number(d.total_bytes || 0);
-        const cur = Math.max(0, Number(d.downloaded_bytes || 0));
-        if (tot > cur) remainingBytes += tot - cur;
+        const tot = finiteNonNeg(d.total_bytes);
+        const cur = finiteNonNeg(d.downloaded_bytes);
+        if (tot > 0) {
+          remainingBytes += Math.max(0, tot - cur);
+        }
       }
     });
-    if (!(remainingBytes > 0)) {
+    if (!Number.isFinite(remainingBytes) || !(remainingBytes > 0)) {
       pill.classList.add("hidden");
       pill.textContent = "";
       return;
     }
     const sumActiveSpeed = activeWithKnownBytes.reduce(
-      (acc, d) => acc + Math.max(0, Number(d.speed_bps || 0)),
+      (acc, d) => acc + finiteNonNeg(d.speed_bps),
       0
     );
-    const effSpeed = Math.max(Number(state.totalSpeedBps || 0), sumActiveSpeed);
+    const effSpeed = hasExcludedActiveDownloading
+      ? sumActiveSpeed
+      : Math.max(finiteNonNeg(state.totalSpeedBps), sumActiveSpeed);
     let etaSecs = 0;
     if (effSpeed > 0) {
-      etaSecs = Math.max(1, Math.ceil(remainingBytes / effSpeed));
+      const rawEta = remainingBytes / effSpeed;
+      if (Number.isFinite(rawEta) && rawEta > 0) {
+        etaSecs = Math.max(1, Math.ceil(rawEta));
+      }
     } else {
       const maxItemEta = activeWithKnownBytes.reduce(
-        (mx, d) => Math.max(mx, Math.floor(Number(d.eta_seconds || 0))),
+        (mx, d) => Math.max(mx, Math.floor(finiteNonNeg(d.eta_seconds))),
         0
       );
       if (maxItemEta > 0) etaSecs = maxItemEta;
     }
     const sizeStr = formatBytes(remainingBytes);
-    const text = etaSecs > 0
-      ? t("dl.queue_summary", "Remaining: {size} • ~{eta}", { size: sizeStr, eta: formatEta(etaSecs) })
+    const etaStr = etaSecs > 0 ? formatEta(etaSecs) : "--";
+    const text = etaSecs > 0 && etaStr !== "--"
+      ? t("dl.queue_summary", "Remaining: {size} • ~{eta}", { size: sizeStr, eta: etaStr })
       : t("dl.queue_summary_no_eta", "Remaining: {size}", { size: sizeStr });
     if (pill.textContent !== text) pill.textContent = text;
     pill.classList.remove("hidden");
@@ -2145,19 +2306,21 @@
 
   // ---------------- Render Downloads (Flicker-Free In-Place Patching) ----------------
   function progressVisualState(d) {
-    const pct = d.total_bytes > 0
-      ? Math.min(100, (d.downloaded_bytes / d.total_bytes) * 100)
+    const tot = finiteNonNeg(d.total_bytes);
+    const cur = finiteNonNeg(d.downloaded_bytes);
+    const pct = tot > 0
+      ? Math.max(0, Math.min(100, (cur / tot) * 100))
       : (d.status === "completed" || d.status === "seeding") ? 100 : 0;
-    const isConnecting = d.status === "downloading" && Number(d.downloaded_bytes || 0) === 0 && Number(d.total_bytes || 0) > 0;
+    const isConnecting = d.status === "downloading" && cur === 0 && tot > 0;
     const isExtract = d.status === "extracting";
-    const isIndet = (d.status === "downloading" && Number(d.total_bytes || 0) <= 0) || isExtract;
+    const isIndet = (d.status === "downloading" && tot <= 0) || isExtract;
     const isEmpty = !isIndet && !isConnecting && pct <= 0.1;
     const pctText = isExtract
       ? t("dl.status.extracting_ellipsis", "Extracting…")
       : d.status === "seeding"
         ? t("dl.status.seeding", "Seeding")
         : isIndet
-          ? (d.status === "downloading" && d.downloaded_bytes > 0 ? formatBytes(d.downloaded_bytes) : "…")
+          ? (d.status === "downloading" && cur > 0 ? formatBytes(cur) : "…")
           : `${pct.toFixed(0)}%`;
     return { pct, isConnecting, isExtract, isIndet, isEmpty, pctText };
   }
@@ -2638,12 +2801,21 @@
       closeSelectPortal();
     }
 
+    const setEmptyGrabberHtml = (emptyHtml) => {
+      const emptySig = `empty@@${emptyHtml}`;
+      if (state.renderedGrabberDomSig === emptySig && container.children && container.children.length > 0) {
+        return;
+      }
+      state.renderedGrabberDomSig = emptySig;
+      container.innerHTML = emptyHtml;
+    };
+
     if (!state.grabbed.length) {
       if (state.analyzingCount > 0) {
         const anTitle = window.AetherI18n
           ? t("grabber.analyzing_empty_title", "Analyzing {count} Link(s)…", { count: state.analyzingCount })
           : `Analyzing ${state.analyzingCount} Link${state.analyzingCount > 1 ? "s" : ""}…`;
-        container.innerHTML = `
+        setEmptyGrabberHtml(`
           <div class="empty-state glass-surface">
             <div class="empty-orb">${categoryIcon("software")}</div>
             <h3>${esc(anTitle)}</h3>
@@ -2651,10 +2823,10 @@
             <div class="progress-track indeterminate analyzing-empty-track">
               <div class="progress-fill"></div>
             </div>
-          </div>`;
+          </div>`);
         return;
       }
-      container.innerHTML = `
+      setEmptyGrabberHtml(`
         <div class="empty-state glass-surface">
           <div class="empty-orb">${categoryIcon("software")}</div>
           <h3>${esc(t("grabber.empty_title", "LinkGrabber is Clear"))}</h3>
@@ -2664,7 +2836,7 @@
             <button class="glass-btn subtle" data-grab-empty-act="import-file" type="button">${esc(t("common.import_links_torrent", "Import Links / .torrent…"))}</button>
             <button class="glass-btn subtle" data-grab-empty-act="batch-gen" type="button">${esc(t("grabber.batch_gen_btn", "Batch Generator…"))}</button>
           </div>
-        </div>`;
+        </div>`);
       return;
     }
 
@@ -2683,7 +2855,7 @@
         .split("__Q__")
         .map(esc)
         .join(`<strong>${esc(state.searchGrabber)}</strong>`);
-      container.innerHTML = `
+      setEmptyGrabberHtml(`
         <div class="empty-state glass-surface">
           <div class="empty-orb">${categoryIcon("software")}</div>
           <h3>${esc(t("grabber.no_match_title", "No Matching Staged Links"))}</h3>
@@ -2691,7 +2863,7 @@
           <div class="empty-actions">
             <button class="glass-btn subtle" data-grab-empty-act="clear-search" type="button">${esc(t("grabber.clear_search", "Clear Search"))}</button>
           </div>
-        </div>`;
+        </div>`);
       return;
     }
 
@@ -2743,15 +2915,24 @@
       }
     }
 
-    const prevScroll = container.scrollTop;
-    container.innerHTML = htmlParts.join("");
+    const nextHtml = htmlParts.join("");
+    const nextDomSig = `${nextHtml}@@${Array.from(partialPackages).join("|")}`;
+    if (state.renderedGrabberDomSig === nextDomSig && container.children && container.children.length > 0) {
+      return;
+    }
+    state.renderedGrabberDomSig = nextDomSig;
+    const isGrabberVisible = state.activeView === "grabber";
+    const prevScroll = isGrabberVisible ? (container.scrollTop || 0) : 0;
+    container.innerHTML = nextHtml;
     if (partialPackages.size) {
       container.querySelectorAll("[data-pkg-check]").forEach((chk) => {
         if (partialPackages.has(chk.dataset.pkgCheck)) chk.indeterminate = true;
       });
     }
     container.querySelectorAll("select[data-custom-select='true']").forEach((sel) => enhanceSelect(sel));
-    container.scrollTop = prevScroll;
+    if (isGrabberVisible && prevScroll > 0) {
+      container.scrollTop = prevScroll;
+    }
   }
 
   // ---------------- Render History (Diff-Guarded to Prevent Active-Tick DOM Churn) ----------------
@@ -2775,7 +2956,7 @@
       completed.map((d) => `${d.id}:${d.filename}:${d.total_bytes}:${d.completed_at}:${d.save_dir}:${needsArchivePassword(d) ? 1 : 0}:${d.route_id || ""}:${d.route_label || ""}:${d.error || ""}`).join(",");
     if (sig === state.renderedHistorySig) return;
     state.renderedHistorySig = sig;
-    const prevScroll = container.scrollTop || 0;
+    const prevScroll = state.activeView === "history" ? (container.scrollTop || 0) : 0;
 
     if (!completed.length) {
       const hasFiltered = allCompleted.length > 0;
@@ -3057,7 +3238,8 @@
     }
 
     const bodyEl = $("#inspector-body");
-    const prevScroll = state.renderedInspectorId === item.id && bodyEl ? (bodyEl.scrollTop || 0) : 0;
+    const rawCurScroll = state.renderedInspectorId && bodyEl ? (bodyEl.scrollTop || 0) : 0;
+    const prevScroll = state.renderedInspectorId === item.id ? rawCurScroll : 0;
     state.renderedInspectorId = item.id;
     state.renderedInspectorStatus = item.status;
     state.renderedInspectorCanVerify = showVerifyInsp;
@@ -3145,7 +3327,9 @@
       ${shaBlock}
       <div id="insp-chunks-slot">${chunksHtml}</div>
     `;
-    bodyEl.scrollTop = prevScroll;
+    if (prevScroll > 0 || rawCurScroll > 0) {
+      bodyEl.scrollTop = prevScroll;
+    }
     const initRouteValEl = $("#insp-route-val");
     if (initRouteValEl) initRouteValEl.dataset.prevRoute = initRouteHtml;
 
@@ -3204,7 +3388,7 @@
     const openFileBtn = $("#btn-insp-open-file");
     if (openFileBtn) {
       openFileBtn.onclick = () => {
-        callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch((err) =>
+        callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch((err) =>
           showToast("Open Failed", err.message, "error")
         );
       };
@@ -3212,7 +3396,7 @@
     const openDirBtn = $("#btn-insp-open-folder");
     if (openDirBtn) {
       openDirBtn.onclick = () => {
-        callBackend("open_folder", { path: downloadFolderTarget(item) }).catch((err) =>
+        callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch((err) =>
           showToast("Open Folder Failed", err.message, "error")
         );
       };
@@ -3335,8 +3519,9 @@
     closeContextMenu();
     closeTelemetryPopover();
     $("#modal-title").textContent = title;
+    const prevModalScroll = !wasHidden ? (modalContent.scrollTop || 0) : 0;
     modalContent.innerHTML = html;
-    modalContent.scrollTop = 0;
+    if (prevModalScroll > 0) modalContent.scrollTop = 0;
     $("#modal-backdrop").classList.remove("hidden");
     const focusInModal = modalCard && typeof modalCard.contains === "function" && document.activeElement && modalCard.contains(document.activeElement);
     if (wasHidden || hadFocusInContent || !focusInModal) {
@@ -5005,12 +5190,21 @@
     const isMax = typeof ws === "boolean" ? ws : !!(ws && ws.maximized);
     const isFs = typeof ws === "object" && !!(ws && ws.fullscreen);
     const isTiled = typeof ws === "object" && !!(ws && ws.tiled);
-    document.documentElement.classList.toggle("is-maximized", isMax);
-    document.documentElement.classList.toggle("is-fullscreen", isFs);
-    document.documentElement.classList.toggle("is-tiled", isTiled);
+    const root = document.documentElement;
+    root.classList.toggle("is-maximized", isMax);
+    root.classList.toggle("is-fullscreen", isFs);
+    root.classList.toggle("is-tiled", isTiled);
+    if (root.dataset) {
+      root.dataset.maximized = isMax ? "true" : "false";
+    }
+    if ((isMax || isFs || isTiled) && root.style && /-resize$/i.test(root.style.cursor || "")) {
+      root.style.cursor = "";
+    }
     const maxBtn = $("#btn-win-max");
     if (maxBtn) {
-      maxBtn.title = isMax ? t("win.restore", "Restore") : t("win.maximize", "Maximize");
+      const label = isMax ? t("win.restore", "Restore") : t("win.maximize", "Maximize");
+      maxBtn.title = label;
+      maxBtn.setAttribute("aria-label", label);
       maxBtn.innerHTML = isMax
         ? `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3" y="5" width="7.5" height="7.5" rx="1.6"/><path d="M5.5 5V3.8A1.3 1.3 0 0 1 6.8 2.5h5.4a1.3 1.3 0 0 1 1.3 1.3v5.4a1.3 1.3 0 0 1-1.3 1.3H11"/></svg>`
         : `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.5" y="3.5" width="9" height="9" rx="2"/></svg>`;
@@ -5590,9 +5784,9 @@
           }
           callBackend("download_remove", { id }).catch(onErr);
         } else if (act === "open-file" && item) {
-          callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch(onErr);
+          callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch(onErr);
         } else if (act === "open-folder" && item) {
-          callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr);
+          callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch(onErr);
         }
         return;
       }
@@ -5607,7 +5801,7 @@
       if (!card) return;
       const item = state.downloads.find((d) => d.id === card.dataset.id);
       if (item && item.status === "completed") {
-        callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch((err) =>
+        callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch((err) =>
           showToast("Open Failed", err.message, "error")
         );
       }
@@ -5633,9 +5827,9 @@
         let idx = 1;
         const onErr = (err) => showToast("Action Failed", err.message, "error");
         if (item.status === "completed") {
-          menuItems.push({ idx: idx++, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch(onErr) });
+          menuItems.push({ idx: idx++, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch(onErr) });
         }
-        menuItems.push({ idx: idx++, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr) });
+        menuItems.push({ idx: idx++, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch(onErr) });
         if (item.status === "seeding") {
           menuItems.push({ idx: idx++, label: t("dl.card.stop_seeding", "Stop Seeding & Finish"), run: () => callBackend("torrent_stop_seeding", { id: item.id }).catch(onErr) });
         }
@@ -5702,8 +5896,8 @@
         if (!item) return;
         const onErr = (err) => showToast("Action Failed", err.message, "error");
         showContextMenu(e.clientX, e.clientY, [
-          { idx: 1, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch(onErr) },
-          { idx: 2, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr) },
+          { idx: 1, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch(onErr) },
+          { idx: 2, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch(onErr) },
           { idx: 3, label: t("ctx.inspect_sha", "Inspect & Verify SHA-256"), run: () => inspectDownload(item.id, false) },
           { sep: true },
           {
@@ -5807,7 +6001,7 @@
       if (!card) return;
       const item = state.downloads.find((d) => d.id === card.dataset.id);
       if (item) {
-        callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch((err) =>
+        callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch((err) =>
           showToast("Open Failed", err.message, "error")
         );
       }
@@ -5820,7 +6014,7 @@
         $("#search-history").value = "";
         $$(".cat-filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.catFilter === "all"));
         syncActiveCategoryChips();
-    renderQueueSummary();
+        renderQueueSummary();
         state.renderedDownloadIds = [];
         state.renderedHistorySig = "";
         renderDownloads();
@@ -5835,8 +6029,8 @@
         const item = state.downloads.find((d) => d.id === id);
         if (!item) return;
         const onErr = (err) => showToast("Action Failed", err.message, "error");
-        if (act === "open-file") callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename) }).catch(onErr);
-        else if (act === "open-folder") callBackend("open_folder", { path: downloadFolderTarget(item) }).catch(onErr);
+        if (act === "open-file") callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch(onErr);
+        else if (act === "open-folder") callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch(onErr);
         else if (act === "inspect") inspectDownload(id, false);
         else if (act === "archive-password") openArchivePasswordModal(id);
         else if (act === "redownload") {
@@ -6695,6 +6889,17 @@
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) resetDropOverlay();
     });
+    const dismissOverlaysForStagedDrop = () => {
+      const cmdBackdrop = $("#cmd-palette-backdrop");
+      if (cmdBackdrop && !cmdBackdrop.classList.contains("hidden")) {
+        closeCommandPalette(false);
+      }
+      const modalBackdrop = $("#modal-backdrop");
+      if (modalBackdrop && !modalBackdrop.classList.contains("hidden")) {
+        closeModal(false);
+      }
+    };
+
     window.addEventListener("drop", async (e) => {
       if (state.internalDragging) {
         resetDropOverlay();
@@ -6717,12 +6922,22 @@
       let handledTorrent = false;
       let droppedFilesCount = 0;
       let handledTextFiles = 0;
+      const tooLargeRejected = [];
+      const unsupportedRejected = [];
       if (dt && dt.files && dt.files.length) {
         droppedFilesCount = dt.files.length;
         const chunks = [];
         for (const f of dt.files) {
-          const lowName = (f.name || "").toLowerCase();
-          if (lowName.endsWith(".torrent") && f.size < 10 * 1024 * 1024) {
+          const verdict = classifyDroppedFile(f);
+          if (verdict.kind === "too_large") {
+            tooLargeRejected.push(verdict);
+            continue;
+          }
+          if (verdict.kind === "unsupported_binary") {
+            unsupportedRejected.push(verdict);
+            continue;
+          }
+          if (verdict.kind === "torrent") {
             handledTorrent = true;
             const b64Data = await new Promise((res) => {
               const r = new FileReader();
@@ -6731,19 +6946,21 @@
               r.readAsDataURL(f);
             });
             if (b64Data) {
+              dismissOverlaysForStagedDrop();
               switchView("grabber");
-              callBackend("grab_torrent_b64", { data: b64Data, filename: f.name }).catch((err) =>
-                showToast("Torrent Load Failed", err.message, "error")
+              callBackend("grab_torrent_b64", { data: b64Data, filename: verdict.filename }).catch((err) =>
+                showToast(t("drop.torrent_failed_title", "Torrent Load Failed"), err.message, "error")
               );
             }
             continue;
           }
-          const isTextLike =
-            (f.type && f.type.startsWith("text/")) ||
-            /\.(txt|urls|list|m3u8?|csv|html?|htm|md|log)$/i.test(lowName);
-          if (isTextLike && f.size < 2 * 1024 * 1024) {
+          if (verdict.kind === "text") {
             try {
-              const body = await f.text();
+              const body = await readDroppedTextFile(f);
+              if (body && body.indexOf("\u0000") !== -1) {
+                unsupportedRejected.push(verdict);
+                continue;
+              }
               if (body) {
                 handledTextFiles++;
                 chunks.push(body);
@@ -6753,16 +6970,60 @@
             }
           }
         }
-        if (chunks.length) text = chunks.join("\n");
-        else if (/^(?:file:\/\/|[a-zA-Z]:\\|\/)/i.test(text.trim())) text = "";
+        if (chunks.length) {
+          text = chunks.join("\n");
+        } else {
+          // Strip OS file-manager local paths / file:// URIs so rejected file drops never leak into grab_links
+          const nonLocalLines = text
+            .split(/\r?\n/)
+            .map((ln) => ln.trim())
+            .filter((ln) => ln && !/^(?:file:\/\/|[a-zA-Z]:[\\/]|\/|\\\\)/i.test(ln));
+          text = nonLocalLines.join("\n");
+        }
+      }
+      if (tooLargeRejected.length > 0) {
+        const firstBig = tooLargeRejected[0];
+        showToast(
+          t("drop.file_too_large_title", "File Too Large to Import"),
+          t("drop.file_too_large_msg", "{name} ({size}) exceeds the {limit} import limit.", {
+            name: firstBig.filename || "File",
+            size: formatBytes(firstBig.sizeBytes),
+            limit: formatBytes(firstBig.limitBytes),
+          }),
+          "warning"
+        );
+      }
+      if (
+        unsupportedRejected.length > 0 &&
+        (tooLargeRejected.length === 0 || (!handledTorrent && handledTextFiles === 0 && !text.trim()))
+      ) {
+        if (tooLargeRejected.length === 0) {
+          showToast(
+            t("drop.unsupported_title", "Unsupported File Drop"),
+            t("drop.unsupported_msg", "Drop URLs, magnets, .torrent files (up to 32 MB), or plain-text link lists (up to 16 MB)."),
+            "warning"
+          );
+        }
+      } else if (
+        droppedFilesCount > 0 &&
+        !handledTorrent &&
+        handledTextFiles === 0 &&
+        !text.trim() &&
+        tooLargeRejected.length === 0
+      ) {
+        showToast(
+          t("drop.unsupported_title", "Unsupported File Drop"),
+          t("drop.unsupported_msg", "Drop URLs, magnets, .torrent files (up to 32 MB), or plain-text link lists (up to 16 MB)."),
+          "warning"
+        );
       }
       if (droppedFilesCount > 0 && !handledTorrent && handledTextFiles === 0 && !text.trim()) {
-        showToast("Unsupported File Drop", "Drop URLs, magnets, .torrent files, or plain-text link lists (.txt).", "warning");
         return;
       }
       const trimmedText = text.trim();
       if (trimmedText && !(handledTorrent && /^file:\/\//i.test(trimmedText))) {
         const hasScheme = /(?:https?|ftps?|hxxps?):\/\/|magnet:|mega:|data:/i.test(trimmedText);
+        dismissOverlaysForStagedDrop();
         if (!hasScheme && $("#omnibar-input")) {
           $("#omnibar-input").value = trimmedText;
           syncOmnibarEmptyState();
@@ -6771,7 +7032,7 @@
           switchView("grabber");
         }
         callBackend("grab_links", { text: trimmedText, source: "drop" }).catch((err) =>
-          showToast("Drop Analyze Failed", err.message, "error")
+          showToast(t("drop.analyze_failed_title", "Drop Analyze Failed"), err.message, "error")
         );
       }
     });
@@ -6902,6 +7163,7 @@
       if (e.key === "Escape") {
         const activeDropOverlay = $("#drop-zone-overlay") || $("#drop-overlay");
         if (activeDropOverlay && !activeDropOverlay.classList.contains("hidden")) {
+          e.preventDefault();
           state.dragEnterDepth = 0;
           state.internalDragging = false;
           activeDropOverlay.classList.add("hidden");
@@ -7140,6 +7402,17 @@
       joinSavePath,
       sameSaveDir,
       closeSelectPortal,
+      finiteNonNeg,
+      formatBytes,
+      formatBitrate,
+      formatEta,
+      formatCountdown,
+      MAX_TORRENT_DROP_BYTES,
+      MAX_TEXT_DROP_BYTES,
+      classifyDroppedFile,
+      applyWindowState,
+      downloadFolderTarget,
+      progressVisualState,
     });
   }
 })();

@@ -29,7 +29,17 @@ CREATE_NEW_PROCESS_GROUP: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 
 FOLDERID_DOWNLOADS = "{374DE290-123F-4565-9164-39C4925E467B}"
 
 _JS_RUNTIMES_LOCK = threading.Lock()
-_JS_RUNTIMES_CACHE: tuple[float, bool, dict[str, dict[str, str]]] | None = None
+_JS_RUNTIMES_CACHE: tuple[float, tuple[bool, str, str], dict[str, dict[str, str]]] | None = None
+
+
+def _bind_win32(fn: Any, argtypes: list[Any], restype: Any) -> Any:
+    """Assign explicit 64-bit-safe `.argtypes` and `.restype` onto a Win32 ctypes callable (mock-safe)."""
+    try:
+        fn.argtypes = argtypes
+        fn.restype = restype
+    except (AttributeError, TypeError):
+        pass
+    return fn
 
 
 class _GUID(ctypes.Structure):
@@ -142,8 +152,11 @@ def data_home() -> Path:
         raw_local = (os.environ.get("LOCALAPPDATA") or "").strip()
         if raw_local:
             p = Path(os.path.expandvars(raw_local)).expanduser()
-            if p.is_absolute() or (len(str(p)) >= 2 and str(p)[1] == ":"):
+            if p.is_absolute() or (len(str(p)) >= 2 and str(p)[1] == ":") or str(p).startswith("\\\\"):
                 return p
+        userprofile = (os.environ.get("USERPROFILE") or "").strip()
+        if userprofile:
+            return Path(userprofile) / "AppData" / "Local"
         return Path.home() / "AppData" / "Local"
 
     raw = (os.environ.get("XDG_DATA_HOME") or "").strip()
@@ -162,13 +175,23 @@ def xdg_download_dir() -> Path:
             folder_guid = _GUID.from_buffer_copy(uuid.UUID(FOLDERID_DOWNLOADS).bytes_le)
             path_ptr = ctypes.c_wchar_p()
             try:
-                hr = windll.shell32.SHGetKnownFolderPath(
+                shget = _bind_win32(
+                    windll.shell32.SHGetKnownFolderPath,
+                    [
+                        ctypes.POINTER(_GUID),
+                        ctypes.c_uint32,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_wchar_p),
+                    ],
+                    ctypes.c_int32,
+                )
+                hr = shget(
                     ctypes.byref(folder_guid),
                     0,
                     None,
                     ctypes.byref(path_ptr),
                 )
-                if hr == 0 and path_ptr.value:
+                if int(hr) == 0 and path_ptr.value:
                     return Path(path_ptr.value)
             except Exception:  # noqa: BLE001
                 pass
@@ -176,7 +199,12 @@ def xdg_download_dir() -> Path:
                 try:
                     raw_addr = ctypes.cast(path_ptr, ctypes.c_void_p).value
                     if (raw_addr or path_ptr.value) and hasattr(windll, "ole32"):
-                        windll.ole32.CoTaskMemFree(path_ptr)
+                        cotask_free = _bind_win32(
+                            windll.ole32.CoTaskMemFree,
+                            [ctypes.c_void_p],
+                            None,
+                        )
+                        cotask_free(path_ptr)
                 except Exception:  # noqa: BLE001
                     pass
         userprofile = (os.environ.get("USERPROFILE") or "").strip()
@@ -315,17 +343,31 @@ def _is_executable_file(path: str | Path, *, windows: bool) -> bool:
     return os.access(p, os.X_OK)
 
 
+def _safe_which(cmd: str) -> str | None:
+    """Call `shutil.which(cmd)` safely even when `sys.platform == 'win32'` is simulated on POSIX (`_winapi is None`)."""
+    try:
+        return shutil.which(cmd)
+    except AttributeError:
+        for entry in (os.environ.get("PATH") or "").split(os.pathsep):
+            if not entry:
+                continue
+            cand = os.path.join(entry, cmd)
+            if os.path.isfile(cand) and (cmd.lower().endswith((".exe", ".cmd", ".bat", ".com")) or os.access(cand, os.X_OK)):
+                return cand
+        return None
+
+
 def find_binary(name: str) -> str | None:
     """Locate an executable on PATH or inside platform-standard install prefixes."""
     if not name or os.sep in name or "/" in name or "\\" in name or ".." in name:
         return None
     if _on_windows():
-        found = shutil.which(name)
+        found = _safe_which(name)
         if found:
             return found
         has_ext = name.lower().endswith((".exe", ".cmd", ".bat", ".com"))
         if not has_ext:
-            found_exe = shutil.which(f"{name}.exe")
+            found_exe = _safe_which(f"{name}.exe")
             if found_exe:
                 return found_exe
         names = [name] if has_ext else [f"{name}.exe", name]
@@ -336,7 +378,7 @@ def find_binary(name: str) -> str | None:
                     return str(cand)
         return None
 
-    found = shutil.which(name)
+    found = _safe_which(name)
     if found:
         return found
     extra_bins = [
@@ -380,12 +422,13 @@ def detect_js_runtimes(force_refresh: bool = False) -> dict[str, dict[str, str]]
     """Discover JS runtimes (deno/node/bun/quickjs) across venv, user tool managers, and PATH."""
     global _JS_RUNTIMES_CACHE
     win = _on_windows()
+    cache_sig = (win, str(getattr(sys, "_MEIPASS", "") or ""), str(sys.executable))
     now = time.monotonic()
     with _JS_RUNTIMES_LOCK:
         if (
             not force_refresh
             and _JS_RUNTIMES_CACHE is not None
-            and _JS_RUNTIMES_CACHE[1] == win
+            and _JS_RUNTIMES_CACHE[1] == cache_sig
             and (now - _JS_RUNTIMES_CACHE[0]) < 30.0
         ):
             return {k: dict(v) for k, v in _JS_RUNTIMES_CACHE[2].items()}
@@ -464,9 +507,35 @@ def detect_js_runtimes(force_refresh: bool = False) -> dict[str, dict[str, str]]
             if found:
                 runtimes[runtime_name] = {"path": found}
 
+    if "deno" not in runtimes:
+        try:
+            import deno as _deno_pkg  # type: ignore[import-not-found]
+
+            find_deno_fn = getattr(_deno_pkg, "find_deno_bin", None)
+            if callable(find_deno_fn):
+                deno_bin = str(find_deno_fn() or "").strip()
+                if deno_bin and _is_executable_file(deno_bin, windows=win):
+                    runtimes["deno"] = {"path": deno_bin}
+        except Exception:  # noqa: BLE001
+            pass
+
     with _JS_RUNTIMES_LOCK:
-        _JS_RUNTIMES_CACHE = (time.monotonic(), win, {k: dict(v) for k, v in runtimes.items()})
+        _JS_RUNTIMES_CACHE = (time.monotonic(), cache_sig, {k: dict(v) for k, v in runtimes.items()})
     return runtimes
+
+
+def _normalize_win_shell_path(resolved: Path) -> str:
+    """Strip `\\\\?\\` extended-length prefix for <260-char paths so `explorer.exe /select,` highlights properly."""
+    raw = str(resolved)
+    if raw.startswith("\\\\?\\UNC\\"):
+        cand = "\\\\" + raw[len("\\\\?\\UNC\\") :]
+        if len(cand) < 260:
+            return cand
+    elif raw.startswith("\\\\?\\") and len(raw) >= 6 and raw[5] == ":":
+        cand = raw[4:]
+        if len(cand) < 260:
+            return cand
+    return raw
 
 
 def open_path(path: str | Path) -> bool:
@@ -478,16 +547,17 @@ def open_path(path: str | Path) -> bool:
         return False
     resolved = target.resolve()
     if _on_windows():
+        win_target = _normalize_win_shell_path(resolved)
         startfile = getattr(os, "startfile", None)
         if callable(startfile):
             try:
-                startfile(str(resolved))
+                startfile(win_target)
                 return True
             except OSError:
                 return False
         try:
             subprocess.Popen(
-                ["explorer.exe", str(resolved)],
+                ["explorer.exe", win_target],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -576,9 +646,10 @@ def reveal_in_file_manager(path: str | Path) -> bool:
 
     resolved = target.resolve()
     if _on_windows():
+        win_target = _normalize_win_shell_path(resolved)
         try:
             subprocess.Popen(
-                ["explorer.exe", f"/select,{resolved}"],
+                ["explorer.exe", f"/select,{win_target}"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

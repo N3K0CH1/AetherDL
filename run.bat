@@ -19,21 +19,23 @@ if /i "%~1"=="-V" set "USE_CONSOLE=1"
 if /i "%~1"=="--help" set "USE_CONSOLE=1"
 if /i "%~1"=="-h" set "USE_CONSOLE=1"
 
-if exist "%SCRIPT_DIR%\.venv\Scripts\python.exe" (
-    set "PATH=%SCRIPT_DIR%\.venv\Scripts;%PATH%"
-    if "%USE_CONSOLE%"=="0" if exist "%SCRIPT_DIR%\.venv\Scripts\pythonw.exe" (
-        start "" "%SCRIPT_DIR%\.venv\Scripts\pythonw.exe" -m aether_dl.main %*
-        exit /b 0
-    )
-    "%SCRIPT_DIR%\.venv\Scripts\python.exe" -m aether_dl.main %*
-    exit /b %ERRORLEVEL%
-)
+if exist "%SCRIPT_DIR%\.venv\Scripts\python.exe" goto :run_venv
 
 where py >nul 2>nul
-if %ERRORLEVEL% EQU 0 (
-    py -3 -m aether_dl.main %*
-    exit /b %ERRORLEVEL%
-)
+if %ERRORLEVEL% EQU 0 goto :run_py
 
 python -m aether_dl.main %*
+exit /b %ERRORLEVEL%
+
+:run_venv
+set "PATH=%SCRIPT_DIR%\.venv\Scripts;%PATH%"
+if "%USE_CONSOLE%"=="0" if exist "%SCRIPT_DIR%\.venv\Scripts\pythonw.exe" (
+    start "" "%SCRIPT_DIR%\.venv\Scripts\pythonw.exe" -m aether_dl.main %*
+    exit /b 0
+)
+"%SCRIPT_DIR%\.venv\Scripts\python.exe" -m aether_dl.main %*
+exit /b %ERRORLEVEL%
+
+:run_py
+py -3 -m aether_dl.main %*
 exit /b %ERRORLEVEL%

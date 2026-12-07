@@ -58,7 +58,10 @@ ALL_DOWNLOAD_EXTS = (
 )
 
 
-_WIN32_RESERVED_STEM_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", re.IGNORECASE)
+_WIN32_RESERVED_STEM_RE = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])$",
+    re.IGNORECASE,
+)
 
 
 def _prefix_win32_reserved_stem(name: str) -> str:

@@ -270,6 +270,41 @@ class AetherWindow(_GtkApplicationWindowBase):
             surface.begin_move(device, 1, x, y, timestamp)
         return False
 
+    def window_begin_resize(self, edge: str) -> bool:
+        """Initiate native Wayland/X11 window edge resize using the latest active pointer press serial."""
+        if self.is_maximized() or self.is_fullscreen() or Gdk is None:
+            return False
+        if self._last_press_mono <= 0.0 or (time.monotonic() - self._last_press_mono) > 0.45:
+            return False
+        edge_map = {
+            "n": Gdk.SurfaceEdge.NORTH,
+            "top": Gdk.SurfaceEdge.NORTH,
+            "s": Gdk.SurfaceEdge.SOUTH,
+            "bottom": Gdk.SurfaceEdge.SOUTH,
+            "w": Gdk.SurfaceEdge.WEST,
+            "left": Gdk.SurfaceEdge.WEST,
+            "e": Gdk.SurfaceEdge.EAST,
+            "right": Gdk.SurfaceEdge.EAST,
+            "nw": Gdk.SurfaceEdge.NORTH_WEST,
+            "top-left": Gdk.SurfaceEdge.NORTH_WEST,
+            "ne": Gdk.SurfaceEdge.NORTH_EAST,
+            "top-right": Gdk.SurfaceEdge.NORTH_EAST,
+            "sw": Gdk.SurfaceEdge.SOUTH_WEST,
+            "bottom-left": Gdk.SurfaceEdge.SOUTH_WEST,
+            "se": Gdk.SurfaceEdge.SOUTH_EAST,
+            "bottom-right": Gdk.SurfaceEdge.SOUTH_EAST,
+        }
+        gdk_edge = edge_map.get((edge or "").strip().lower())
+        if gdk_edge is None:
+            return False
+        surface = self.get_surface()
+        device, x, y, timestamp = self._last_press
+        self._last_press_mono = 0.0
+        self._last_press = (None, 0.0, 0.0, 0)
+        if isinstance(surface, Gdk.Toplevel) and device is not None:
+            surface.begin_resize(gdk_edge, device, 1, x, y, timestamp)
+        return False
+
     def _on_realize_bind_toplevel(self, *_args: object) -> None:
         surface = self.get_surface()
         if isinstance(surface, Gdk.Toplevel):
@@ -758,7 +793,18 @@ class AetherApplication(_GtkApplicationBase):
         if args and self._window is not None:
             window = self._window
             resolved_items: list[tuple[str, str, str]] = []
-            _URL_PREFIXES = ("http://", "https://", "ftp://", "ftps://", "magnet:", "data:")
+            _URL_PREFIXES = (
+                "http://",
+                "https://",
+                "hxxp://",
+                "hxxps://",
+                "ftp://",
+                "ftps://",
+                "magnet:",
+                "mega:",
+                "ed2k://",
+                "data:",
+            )
             for arg in args:
                 raw_arg = str(arg or "")
                 low = raw_arg.strip().lower()
@@ -774,27 +820,56 @@ class AetherApplication(_GtkApplicationBase):
                     local_path = None
                 if local_path:
                     resolved_items.append(("path", local_path, raw_arg))
+                elif low.startswith("file://"):
+                    continue
                 else:
                     resolved_items.append(("text", raw_arg, raw_arg))
 
             def _process_cli_args() -> None:
+                _non_link_exts = {
+                    ".iso", ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst",
+                    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".mp3", ".flac", ".wav", ".ogg",
+                    ".exe", ".msi", ".dll", ".pyd", ".sys", ".bin", ".img", ".cab",
+                    ".deb", ".rpm", ".appimage",
+                    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf",
+                }
                 collected: list[str] = []
                 got_torrent = False
                 for kind, val, raw_arg in resolved_items:
                     if kind == "path":
                         p = Path(val)
+                        is_existing_file = False
+                        is_existing_entry = False
                         try:
-                            if p.is_file():
-                                size = p.stat().st_size
-                                if p.suffix.lower() == ".torrent" and size < 10 * 1024 * 1024:
-                                    if window.bridge.grab_torrent_bytes(p.read_bytes(), str(p)) > 0:
-                                        got_torrent = True
-                                    continue
-                                if size < 2 * 1024 * 1024:
-                                    collected.append(p.read_text(encoding="utf-8", errors="replace"))
-                                    continue
+                            is_existing_file = p.is_file()
+                            is_existing_entry = is_existing_file or p.exists()
                         except OSError:
-                            pass
+                            is_existing_file = False
+                            is_existing_entry = False
+
+                        if is_existing_file:
+                            try:
+                                size = p.stat().st_size
+                                ext_low = p.suffix.lower()
+                                if ext_low == ".torrent":
+                                    if size <= 32 * 1024 * 1024:
+                                        if window.bridge.grab_torrent_bytes(p.read_bytes(), str(p)) > 0:
+                                            got_torrent = True
+                                    continue
+                                if ext_low not in _non_link_exts and size <= 16 * 1024 * 1024:
+                                    raw_b = p.read_bytes()
+                                    if raw_b.startswith((b"\xff\xfe", b"\xfe\xff")):
+                                        collected.append(raw_b.decode("utf-16", errors="replace"))
+                                    elif b"\x00" not in raw_b[:4096]:
+                                        enc = "utf-8-sig" if raw_b.startswith(b"\xef\xbb\xbf") else "utf-8"
+                                        collected.append(raw_b.decode(enc, errors="replace"))
+                            except OSError:
+                                pass
+                            # Never leak a rejected local file path into grab_links_from_text
+                            continue
+
+                        if is_existing_entry or raw_arg.strip().lower().startswith("file://"):
+                            continue
                     collected.append(raw_arg)
                 joined = "\n".join(collected)
                 if got_torrent:

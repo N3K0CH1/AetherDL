@@ -31,6 +31,7 @@ from .host_resolvers import HostCooldownDetected, is_file_host, resolve_file_hos
 from .mega_engine import resolve_mega_url
 from .models import GrabbedItem
 from .quotas import host_key_from_url
+from . import torrent_engine as _torrent_engine
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .net_utils import (
     ALL_DOWNLOAD_EXTS,
@@ -193,8 +194,9 @@ URL_REGEX = re.compile(
     re.IGNORECASE,
 )
 B64_CANDIDATE_REGEX = re.compile(
-    r"(?<![A-Za-z0-9+/])(aHR0cHM6Ly[A-Za-z0-9+/=]{8,}|aHR0cDov[A-Za-z0-9+/=]{8,}|ZnRwczovL[w-z0-9+/][A-Za-z0-9+/=]{7,}|ZnRwOi8v[A-Za-z0-9+/=]{8,}|bWFnbmV0Oj[A-Za-z0-9+/=]{8,})(?![A-Za-z0-9+/=])"
+    r"(?<![A-Za-z0-9+/])(aHR0cHM6Ly[A-Za-z0-9+/=]{8,16384}|aHR0cDov[A-Za-z0-9+/=]{8,16384}|ZnRwczovL[w-z0-9+/][A-Za-z0-9+/=]{7,16384}|ZnRwOi8v[A-Za-z0-9+/=]{8,16384}|bWFnbmV0Oj[A-Za-z0-9+/=]{8,16384})(?![A-Za-z0-9+/=])"
 )
+MAX_TORRENT_ANALYSIS_BYTES = 32 * 1024 * 1024  # 32 MiB
 RANGE_PATTERN_REGEX = re.compile(r"\[(\d{1,5})-(\d{1,5})\]")
 _YTDLP_EXTRACT_SEMAPHORE = threading.Semaphore(3)
 _NON_MEDIA_BINARY_EXTS: frozenset[str] = frozenset({
@@ -1769,13 +1771,43 @@ def analyze_url(
     return results
 
 
-def _is_local_torrent_file(raw: str) -> bool:
-    if not raw or raw.lower().startswith(("http://", "https://", "ftp://", "ftps://", "magnet:", "data:")):
-        return False
+def _resolve_local_torrent_candidate(raw: str) -> Path | None:
+    """Resolve a local `.torrent` path or `file://` URI if it exists on disk, else return `None`."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low.startswith(("http://", "https://", "hxxp://", "hxxps://", "ftp://", "ftps://", "magnet:", "data:")):
+        return None
+    if "://" in s and not low.startswith("file://"):
+        return None
     try:
-        return Path(raw).is_file()
+        resolver = getattr(_torrent_engine, "_resolve_local_torrent_path", None)
+        if callable(resolver):
+            cand = Path(resolver(s))
+        elif low.startswith("file:"):
+            parsed = urlparse(s)
+            netloc = unquote(parsed.netloc or "")
+            path_part = unquote(parsed.path or "")
+            if re.match(r"^[A-Za-z]:$", netloc):
+                cand = Path(f"{netloc}{path_part}")
+            elif re.match(r"^/[A-Za-z][:|][\\/]", path_part):
+                cand = Path(f"{path_part[1]}:{path_part[3:]}")
+            elif netloc and netloc.lower() != "localhost":
+                cand = Path(f"\\\\{netloc}{path_part.replace('/', '\\')}" if os.name == "nt" else f"//{netloc}{path_part}")
+            else:
+                cand = Path(path_part)
+        else:
+            cand = Path(s)
+        if cand.suffix.lower() != ".torrent":
+            return None
+        return cand if cand.is_file() else None
     except OSError:
-        return False
+        return None
+
+
+def _is_local_torrent_file(raw: str) -> bool:
+    return _resolve_local_torrent_candidate(raw) is not None
 
 
 def _analyze_url_impl(
@@ -1796,8 +1828,78 @@ def _analyze_url_impl(
     if low.startswith("data:"):
         return _analyze_data_uri(url)
 
-    if low.startswith("magnet:") or (low.endswith(".torrent") and _is_local_torrent_file(url)):
+    if low.startswith("magnet:"):
         return _call_analyze_torrent_source(url, proxy_url=proxy_url)
+
+    local_tor_path = _resolve_local_torrent_candidate(url)
+    if local_tor_path is not None:
+        tor_fname = sanitize_filename(local_tor_path.name, "download.torrent")
+        try:
+            st_size = local_tor_path.stat().st_size
+        except OSError as exc:
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=str(local_tor_path),
+                    filename=tor_fname,
+                    package_name="BitTorrent",
+                    size_bytes=0,
+                    engine="torrent",
+                    category="other",
+                    selected=False,
+                    status="error",
+                    error=f"Could not read .torrent file: {exc}",
+                )
+            ]
+        if st_size > MAX_TORRENT_ANALYSIS_BYTES:
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=str(local_tor_path),
+                    filename=tor_fname,
+                    package_name="BitTorrent",
+                    size_bytes=0,
+                    engine="torrent",
+                    category="other",
+                    selected=False,
+                    status="error",
+                    error="Torrent file exceeds 32 MB limit.",
+                )
+            ]
+        try:
+            with local_tor_path.open("rb") as fh:
+                raw_tor = fh.read(MAX_TORRENT_ANALYSIS_BYTES + 1)
+        except OSError as exc:
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=str(local_tor_path),
+                    filename=tor_fname,
+                    package_name="BitTorrent",
+                    size_bytes=0,
+                    engine="torrent",
+                    category="other",
+                    selected=False,
+                    status="error",
+                    error=f"Could not read .torrent file: {exc}",
+                )
+            ]
+        if len(raw_tor) > MAX_TORRENT_ANALYSIS_BYTES:
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=str(local_tor_path),
+                    filename=tor_fname,
+                    package_name="BitTorrent",
+                    size_bytes=0,
+                    engine="torrent",
+                    category="other",
+                    selected=False,
+                    status="error",
+                    error="Torrent file exceeds 32 MB limit.",
+                )
+            ]
+        return _call_analyze_torrent_source(url, raw_bytes=raw_tor, proxy_url=proxy_url)
 
     parsed_orig = urlparse(url)
     if parsed_orig.scheme.lower() in ("ftp", "ftps"):
@@ -1957,7 +2059,7 @@ def _analyze_url_impl(
             is_torrent_http = (
                 probe["content_type"] == "application/x-bittorrent"
                 or fname.lower().endswith(".torrent")
-            ) and int(probe["content_length"] or 0) <= 10 * 1024 * 1024
+            ) and int(probe["content_length"] or 0) <= MAX_TORRENT_ANALYSIS_BYTES
             if is_torrent_http:
                 try:
                     with _make_analyzer_client(
@@ -1968,16 +2070,26 @@ def _analyze_url_impl(
                         headers={"User-Agent": USER_AGENT},
                         cookies=cookie_jar,
                     ) as t_client:
-                        # Stream with a hard 10 MiB cap: servers that omit/lie about Content-Length must
-                        # never make the analyzer buffer an arbitrarily large body in memory.
-                        torrent_cap = 10 * 1024 * 1024
+                        # Stream with a hard 32 MiB cap + bencode dict header check: servers that omit/lie
+                        # about Content-Length or stream non-torrent bodies must never buffer unbounded RAM.
+                        torrent_cap = MAX_TORRENT_ANALYSIS_BYTES
                         t_body = bytearray()
                         t_ok = False
+                        checked_bencode_head = False
                         with t_client.stream("GET", probe["resolved_url"]) as t_resp:
                             if t_resp.status_code < 400:
                                 t_ok = True
                                 for t_part in t_resp.iter_bytes(chunk_size=65536):
+                                    if not t_part:
+                                        continue
                                     t_body.extend(t_part)
+                                    if not checked_bencode_head:
+                                        head = bytes(t_body[:64]).lstrip()
+                                        if head:
+                                            checked_bencode_head = True
+                                            if not head.startswith(b"d"):
+                                                t_ok = False
+                                                break
                                     if len(t_body) > torrent_cap:
                                         t_ok = False
                                         break

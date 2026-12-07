@@ -41,6 +41,18 @@ class _GUID(ctypes.Structure):
     ]
 
 
+class _WinOverlapped(ctypes.Structure):
+    """Process-wide Win32 OVERLAPPED struct shared by `downloader` and `mega_engine` `WriteFile`/`ReadFile`."""
+
+    _fields_ = [
+        ("Internal", ctypes.c_size_t),
+        ("InternalHigh", ctypes.c_size_t),
+        ("Offset", ctypes.c_uint32),
+        ("OffsetHigh", ctypes.c_uint32),
+        ("hEvent", ctypes.c_void_p),
+    ]
+
+
 def _on_windows() -> bool:
     """Detect Windows runtime (respecting unit tests patching either `sys.platform` or `IS_WINDOWS`)."""
     if IS_WINDOWS != _INIT_IS_WINDOWS:

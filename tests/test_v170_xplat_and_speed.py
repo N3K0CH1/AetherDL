@@ -73,6 +73,10 @@ class V170CrossPlatformAndSpeedTests(unittest.TestCase):
     def test_pwrite_all_short_writes_and_zero_return_guard(self) -> None:
         """POSIX _pwrite_all loops cleanly on short writes in both downloader & mega_engine."""
         payload = os.urandom(100)
+        # Both downloader and mega_engine must share the exact same _WinOverlapped class so
+        # process-global ctypes.windll.kernel32.WriteFile.argtypes never sees a duplicate pointer type
+        self.assertIs(dl_mod._WinOverlapped, mega_mod._WinOverlapped)
+
         for mod in (dl_mod, mega_mod):
             calls: list[tuple[int, bytes, int]] = []
             step_sizes = [1, 7, 13, 29, 50]
@@ -107,6 +111,10 @@ class V170CrossPlatformAndSpeedTests(unittest.TestCase):
         payload = b"Win32-OVERLAPPED- lock-free random write!\x1a\r\n\x00END"
         high_offset = (5 << 32) | 0x89ABCDEF  # > 20 GiB offset exercising Offset & OffsetHigh!
         fake_handle = 0x000001F0C0FFEE00
+
+        # Both downloader and mega_engine must share the exact same _WinOverlapped class so
+        # process-global ctypes.windll.kernel32.WriteFile.argtypes never sees a duplicate pointer type
+        self.assertIs(dl_mod._WinOverlapped, mega_mod._WinOverlapped)
 
         for mod in (dl_mod, mega_mod):
             recorded_writes: list[tuple[int, int, bytes]] = []
@@ -468,7 +476,7 @@ class V170CrossPlatformAndSpeedTests(unittest.TestCase):
         self.assertEqual(res["new_ip"], "203.0.113.55")
         self.assertEqual(
             mock_rec_popen.call_args.args[0],
-            ["cmd.exe", "/d", "/s", "/c", 'rasdial "MyVPN" /disconnect && rasdial "MyVPN"'],
+            'cmd.exe /d /s /c "rasdial "MyVPN" /disconnect && rasdial "MyVPN""',
         )
         self.assertEqual(mock_rec_popen.call_args.kwargs.get("creationflags"), expected_flags)
 

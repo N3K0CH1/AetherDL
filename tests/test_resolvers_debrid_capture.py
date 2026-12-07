@@ -805,7 +805,7 @@ class ResolversDebridCaptureTests(unittest.TestCase):
             time.sleep(0.1)
         bridge.on_capture_completed.assert_called_once_with("G1", "")
         enq_item = bridge.downloader.enqueue_items.call_args[0][0][0]
-        self.assertEqual(enq_item.save_dir, "/tmp/dir1")
+        self.assertEqual(Path(enq_item.save_dir), Path("/tmp/dir1"))
         self.assertEqual(close_seqs, [1])
 
     def test_v150_pass5_mega_folder_redownload_bridge_emit_fresh_snap_and_chromium_unwrap_isolation(self) -> None:

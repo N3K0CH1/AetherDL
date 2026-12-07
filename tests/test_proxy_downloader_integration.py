@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -624,7 +625,7 @@ class ProxyDownloaderIntegrationTests(unittest.TestCase):
             type(self).ip_state_file = str(ip_file)  # type: ignore[attr-defined]
             try:
                 reconnect_cmd = (
-                    f'python3 -c "import time, pathlib; '
+                    f'"{sys.executable}" -c "import time, pathlib; '
                     f"pathlib.Path({str(script_ts_file)!r}).write_text(str(time.monotonic())); "
                     f"pathlib.Path({str(ip_file)!r}).write_text('203.0.113.99')\""
                 )

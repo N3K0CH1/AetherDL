@@ -874,7 +874,7 @@ class Database:
             if self._closed:
                 return []
             rows = self._conn.execute(
-                "SELECT * FROM proxies ORDER BY priority DESC, created_at ASC, id ASC;"
+                "SELECT * FROM proxies ORDER BY priority DESC, created_at ASC, rowid ASC, id ASC;"
             ).fetchall()
         return [self._row_to_proxy_dict(r) for r in rows]
 

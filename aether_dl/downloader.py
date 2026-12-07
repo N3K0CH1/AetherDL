@@ -205,16 +205,7 @@ def _scrub_cookie_header(headers: dict[str, str] | None) -> dict[str, str]:
     }
 
 
-class _WinOverlapped(ctypes.Structure):
-    """Win32 OVERLAPPED structure for lock-free random-access kernel WriteFile/ReadFile calls."""
-
-    _fields_ = [
-        ("Internal", ctypes.c_size_t),
-        ("InternalHigh", ctypes.c_size_t),
-        ("Offset", ctypes.c_uint32),
-        ("OffsetHigh", ctypes.c_uint32),
-        ("hEvent", ctypes.c_void_p),
-    ]
+from .platform_utils import _WinOverlapped
 
 
 def _is_transient_win_lock_error(exc: OSError) -> bool:
@@ -3540,8 +3531,10 @@ class DownloadManager:
                     "message": "Reconnect cancelled",
                 }
 
-            reconnect_argv = (
-                ["cmd.exe", "/d", "/s", "/c", cmd]
+            # On Windows, pass a raw command string so subprocess.list2cmdline does not backslash-escape
+            # inner quotes (cmd.exe /d /s /c strips only the outer quote pair and executes cmd verbatim).
+            reconnect_argv: str | list[str] = (
+                f'cmd.exe /d /s /c "{cmd}"'
                 if os.name == "nt"
                 else ["/bin/sh", "-c", cmd]
             )

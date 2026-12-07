@@ -740,16 +740,7 @@ def parse_mega_time_left(headers: Any) -> int:
     return wait_s
 
 
-class _WinOverlapped(ctypes.Structure):
-    """Win32 OVERLAPPED structure for lock-free random-access kernel WriteFile calls."""
-
-    _fields_ = [
-        ("Internal", ctypes.c_size_t),
-        ("InternalHigh", ctypes.c_size_t),
-        ("Offset", ctypes.c_uint32),
-        ("OffsetHigh", ctypes.c_uint32),
-        ("hEvent", ctypes.c_void_p),
-    ]
+from .platform_utils import _WinOverlapped
 
 
 def _is_transient_win_lock_error(exc: OSError) -> bool:

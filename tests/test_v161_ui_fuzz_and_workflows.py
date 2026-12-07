@@ -612,12 +612,13 @@ class UiFuzzAndWorkflowJscTests(unittest.TestCase):
 
     def test_omnibar_placeholder_never_soft_wraps_mid_bracket(self) -> None:
         css = STYLES_CSS_PATH.read_text(encoding="utf-8")
-        m = re.search(r"#omnibar-input::placeholder\s*\{([^}]*)\}", css)
-        self.assertIsNotNone(m)
-        body = m.group(1)
-        self.assertRegex(body, r"white-space:\s*nowrap")
-        self.assertRegex(body, r"text-overflow:\s*ellipsis")
-        self.assertRegex(body, r"overflow:\s*hidden")
+        for selector in (r"#omnibar-input:placeholder-shown", r"#omnibar-input::placeholder"):
+            m = re.search(rf"{selector}\s*\{{([^}}]*)\}}", css)
+            self.assertIsNotNone(m, selector)
+            body = m.group(1)
+            self.assertRegex(body, r"white-space:\s*nowrap")
+            self.assertRegex(body, r"text-overflow:\s*ellipsis")
+            self.assertRegex(body, r"overflow:\s*hidden")
 
     def test_proxy_remove_last_item_inspector_delete_disarm_and_v161_quota_fields(self) -> None:
         ctx = self._boot("fr")
@@ -1089,11 +1090,19 @@ class HeadlessWebKitGtkWorkflowTests(unittest.TestCase):
                 f"""(() => {{
                   const H = window.__AETHER_HOOK__;
                   const langs = {json.dumps(list(EXPECTED_12_LANGS))};
-                  const phStyle = getComputedStyle(document.querySelector("#omnibar-input"), "::placeholder");
+                  const omnibarEl = document.querySelector("#omnibar-input");
+                  omnibarEl.value = "";
+                  const hostPhStyle = getComputedStyle(omnibarEl);
+                  const phStyle = getComputedStyle(omnibarEl, "::placeholder");
+                  omnibarEl.value = "https://example.org/a\\nhttps://example.org/b";
+                  const filledWhiteSpace = getComputedStyle(omnibarEl).whiteSpace;
+                  omnibarEl.value = "";
                   const computed = {{
-                    textOverflow: phStyle.textOverflow,
-                    whiteSpace: phStyle.whiteSpace,
-                    overflow: phStyle.overflow,
+                    textOverflow: hostPhStyle.textOverflow,
+                    whiteSpace: hostPhStyle.whiteSpace,
+                    overflow: hostPhStyle.overflow,
+                    pseudoWhiteSpace: phStyle.whiteSpace,
+                    filledWhiteSpace,
                   }};
                   const badAttrs = [];
                   const failoverChecks = [];
@@ -1178,6 +1187,9 @@ class HeadlessWebKitGtkWorkflowTests(unittest.TestCase):
             self.assertEqual(res["badAttrs"], [])
             self.assertEqual(res["computed"]["textOverflow"], "ellipsis")
             self.assertEqual(res["computed"]["whiteSpace"], "nowrap")
+            self.assertEqual(res["computed"]["overflow"], "hidden")
+            self.assertEqual(res["computed"]["pseudoWhiteSpace"], "nowrap")
+            self.assertNotEqual(res["computed"]["filledWhiteSpace"], "nowrap")
             self.assertEqual(len(res["failoverChecks"]), 12)
             for chk in res["failoverChecks"]:
                 self.assertTrue(chk["inPlace"], f"[{chk['lang']}] WebKit card rebuilt instead of in-place patch")

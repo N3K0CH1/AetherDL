@@ -1157,6 +1157,14 @@ html[data-theme="light"] .nav-badge.accent {
   user-select: text;
 }
 
+#omnibar-input:placeholder-shown {
+  /* WebKit < 2.46 (e.g. Ubuntu 24.04 LTS) restricts ::placeholder to ::first-line properties
+     and ignores text-overflow/overflow unless applied to the host element while empty. */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 #omnibar-input::placeholder {
   color: var(--text-muted);
   /* rows=1 textarea: never soft-wrap the hint (WebKit breaks after "-" → clipped "…or [01-");

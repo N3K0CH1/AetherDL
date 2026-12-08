@@ -723,8 +723,9 @@ class V170CrossPlatformAndSpeedTests(unittest.TestCase):
 
                 self.assertEqual(fin1["status"], "completed", f"Failed: {fin1.get('error')}")
                 self.assertTrue(bisect_seen_ev.is_set(), f"Expected Chunk 0 tail bisection; ranges={range_requests}")
-                # Unbisected 6 MiB Chunk 0 at 64 KiB / 25ms would take >= 2.40s; bisection cuts it well below 1.9s!
-                self.assertLess(elapsed, 2.1, f"Expected tail bisection speedup (<2.1s vs 2.4s+), took {elapsed:.2f}s")
+                # Unbisected 6 MiB Chunk 0 at 64 KiB / 25ms takes >= 2.40s on Linux (>= 3.0s on 15.6ms Windows timer ticks).
+                max_elapsed = 2.8 if sys.platform == "win32" else 2.1
+                self.assertLess(elapsed, max_elapsed, f"Expected tail bisection speedup (<{max_elapsed:.1f}s), took {elapsed:.2f}s")
                 out1 = tmp1 / "straggler.bin"
                 self.assertEqual(out1.stat().st_size, total_len)
                 self.assertEqual(hashlib.sha256(out1.read_bytes()).hexdigest(), expected_sha256)

@@ -205,11 +205,31 @@
           });
       });
     }
-    if ($("#proxy-advanced-details")) {
-      $("#proxy-advanced-details").addEventListener("toggle", () => {
-        if (state.activeView === "settings") {
-          window.requestAnimationFrame(() => rebalanceSettingsMasonry());
+    ["#proxy-advanced-details", "#torrent-advanced-details"].forEach((detSel) => {
+      const detEl = $(detSel);
+      if (detEl) {
+        detEl.addEventListener("toggle", () => {
+          if (state.activeView === "settings") {
+            window.requestAnimationFrame(() => rebalanceSettingsMasonry());
+          }
+        });
+      }
+    });
+    if ($("#search-settings")) {
+      $("#search-settings").addEventListener("input", (e) => {
+        state.searchSettings = e.target.value;
+        rebalanceSettingsMasonry();
+      });
+    }
+    if ($("#btn-settings-clear-search")) {
+      $("#btn-settings-clear-search").addEventListener("click", () => {
+        state.searchSettings = "";
+        const inp = $("#search-settings");
+        if (inp) {
+          inp.value = "";
+          inp.focus();
         }
+        rebalanceSettingsMasonry();
       });
     }
 

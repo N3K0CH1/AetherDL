@@ -103,8 +103,8 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                 peers_n = max(10, min(500, int(max_peers)))
                 lport = max(1024, min(65535, int(listen_port)))
                 port_range = f"{lport}-{min(65535, lport + 10)}"
-                # Default to fast portable trunc globally; per-download add_* selects falloc for save_dir's actual FS
-                alloc_mode = "trunc"
+                # On Windows NTFS, `trunc` triggers synchronous VDL zero-fill stalls; use `none` there and `trunc` elsewhere.
+                alloc_mode = "none" if sys.platform == "win32" else "trunc"
 
                 cmd = [
                     aria2_bin,
@@ -116,7 +116,10 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                     "--quiet=true",
                     "--async-dns=true",
                     f"--file-allocation={alloc_mode}",
-                    "--disk-cache=64M",
+                    "--disk-cache=128M",
+                    "--split=16",
+                    "--max-connection-per-server=16",
+                    "--min-split-size=4M",
                     f"--enable-dht={dht_str}",
                     f"--bt-enable-lpd={dht_str}",
                     f"--enable-peer-exchange={dht_str}",
@@ -146,6 +149,8 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                     "--bt-stop-timeout=0",
                     f"--stop-with-process={os.getpid()}",
                 ]
+                if sys.platform == "win32":
+                    cmd.append("--socket-recv-buffer-size=2M")
                 if enable_dht:
                     dht_path = _dht_file_path()
                     _ensure_aria2_dht_bootstrapped(dht_path)

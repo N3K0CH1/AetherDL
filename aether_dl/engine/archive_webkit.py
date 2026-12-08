@@ -16,6 +16,7 @@ from typing import Any, Callable
 from ..archives import (
     _OLD_RAR_VOL_RE,
     _PART_RAR_RE,
+    _WINZIP_VOL_RE,
     _ArchivePasswordError,
     _is_extractable_archive_name,
     _split_archive_info,
@@ -47,7 +48,13 @@ class _ArchiveAndWebKitMixin:
         dir_key = str(save_dir.resolve()) if save_dir.exists() else str(save_dir)
         return f"{dir_key}::{info[0]}"
 
-    def _clear_sibling_archive_flags_locked(self, set_key: str, exclude_id: str = "") -> list[DownloadItem]:
+    def _clear_sibling_archive_flags_locked(
+        self,
+        set_key: str,
+        exclude_id: str = "",
+        *,
+        extracted_dir: str = "",
+    ) -> list[DownloadItem]:
         """Mark sibling volumes extracted & clear stale extraction errors across all sibling volumes of `set_key`."""
         if not set_key or "::" not in set_key or set_key.startswith("dir::"):
             return []
@@ -75,6 +82,9 @@ class _ArchiveAndWebKitMixin:
                     changed = True
                 if it.error.startswith("Download saved, but extraction failed:"):
                     it.error = ""
+                    changed = True
+                if extracted_dir and it.extracted_dir != extracted_dir:
+                    it.extracted_dir = extracted_dir
                     changed = True
                 if changed:
                     updated.append(it)
@@ -128,24 +138,13 @@ class _ArchiveAndWebKitMixin:
             if not it:
                 raise ValueError("Download not found")
             init_fname = it.filename or "archive"
-            self._item_passwords[download_id] = pw
-            item_set_k = self._split_set_key_for_item_locked(it)
-            if item_set_k:
-                self._set_passwords[item_set_k] = pw
-            it.password_protected = True
-            if save_to_list:
-                cur = list(getattr(self.settings, "archive_passwords", []) or [])
-                if pw not in cur:
-                    cur.append(pw)
-                    self.settings.archive_passwords = cur
-                    self.db.save_settings(self.settings)
-                    settings_updated = True
-            if it.status == "completed" and (extract_now or bool(it.auto_extract)):
+            want_extract_now = bool(it.status == "completed" and (extract_now or bool(it.auto_extract)))
+            is_split_file = False
+            set_k = ""
+            if want_extract_now:
                 safe_fn = (it.filename or "").strip()
                 save_root = Path(it.save_dir)
                 cand = (save_root / safe_fn) if (safe_fn and safe_fn not in (".", "..")) else Path("")
-                is_split_file = False
-                set_k = ""
                 if safe_fn and safe_fn not in (".", "..") and cand.is_file() and _is_extractable_archive_name(cand.name):
                     sibling_names = {
                         other.filename or ""
@@ -172,11 +171,25 @@ class _ArchiveAndWebKitMixin:
                                 set_k = f"dir::{cand_res}"
                     except OSError:
                         extract_targets = []
+                if not extract_targets and not is_split_file:
+                    raise FileNotFoundError(f"Archive not found on disk: {cand}")
+
+            self._item_passwords[download_id] = pw
+            item_set_k = self._split_set_key_for_item_locked(it)
+            if item_set_k:
+                self._set_passwords[item_set_k] = pw
+            it.password_protected = True
+            if save_to_list:
+                cur = list(getattr(self.settings, "archive_passwords", []) or [])
+                if pw not in cur:
+                    cur.append(pw)
+                    self.settings.archive_passwords = cur
+                    self.db.save_settings(self.settings)
+                    settings_updated = True
+            if want_extract_now:
                 if not extract_targets and is_split_file:
                     # Continuation volume waiting for sibling volumes — keep password saved without false extraction
                     self.db.upsert_download(it)
-                elif not extract_targets:
-                    raise FileNotFoundError(f"Archive not found on disk: {cand}")
                 elif set_k and set_k in self._extracting_sets:
                     already_extracting = True
                     extract_targets = []
@@ -205,6 +218,7 @@ class _ArchiveAndWebKitMixin:
             ) -> None:
                 fname = fallback_name
                 extracted_any = False
+                last_ext_dir = ""
                 try:
                     pwds = self._candidate_passwords_for(download_id)
                     for arc_target in arc_targets:
@@ -217,6 +231,7 @@ class _ArchiveAndWebKitMixin:
                         )
                         if extracted_dir is not None:
                             extracted_any = True
+                            last_ext_dir = str(extracted_dir)
                     with self._lock:
                         item_done = self._items.get(download_id)
                         changed_items: list[DownloadItem] = []
@@ -225,7 +240,15 @@ class _ArchiveAndWebKitMixin:
                             item_done.error = ""
                             if extracted_any:
                                 item_done.auto_extract = True
-                                changed_items.extend(self._clear_sibling_archive_flags_locked(set_key, exclude_id=download_id))
+                                if last_ext_dir:
+                                    item_done.extracted_dir = last_ext_dir
+                                changed_items.extend(
+                                    self._clear_sibling_archive_flags_locked(
+                                        set_key,
+                                        exclude_id=download_id,
+                                        extracted_dir=last_ext_dir,
+                                    )
+                                )
                             changed_items.append(item_done)
                             self.db.upsert_downloads_batch(changed_items)
                             fname = item_done.filename
@@ -379,6 +402,22 @@ class _ArchiveAndWebKitMixin:
                 except OSError:
                     has_old_vol = False
             if has_old_vol:
+                return stem, 1
+        if low.endswith(".zip"):
+            stem = name[:-4].lower()
+            has_zvol = any(
+                (m := _WINZIP_VOL_RE.match(sn)) is not None and m.group("base").lower() == stem
+                for sn in sibling_names
+            )
+            if not has_zvol:
+                try:
+                    has_zvol = any(
+                        p.is_file() and (m := _WINZIP_VOL_RE.match(p.name)) is not None and m.group("base").lower() == stem
+                        for p in save_dir.iterdir()
+                    )
+                except OSError:
+                    has_zvol = False
+            if has_zvol:
                 return stem, 1
         return None
 
@@ -573,7 +612,11 @@ class _ArchiveAndWebKitMixin:
             extract_set_key = ""
             if bool(item.auto_extract) and final_target.is_file() and _is_extractable_archive_name(final_target.name):
                 if split_info is None:
-                    extract_target = final_target
+                    set_k = str(final_target.resolve())
+                    if set_k not in self._extracting_sets:
+                        self._extracting_sets.add(set_k)
+                        extract_set_key = set_k
+                        extract_target = final_target
                 else:
                     set_k = f"{final_target.parent.resolve()}::{split_info[0]}"
                     if set_k not in self._extracting_sets:
@@ -619,8 +662,9 @@ class _ArchiveAndWebKitMixin:
                                 it_enc.password_protected = True
                                 self.db.upsert_download(it_enc)
                     first_pwds = self._candidate_passwords_for(download_id)
+                    wk_ext_dir: Path | None = None
                     try:
-                        extract_archive(
+                        wk_ext_dir = extract_archive(
                             arc_target,
                             passwords=first_pwds,
                             register_proc=lambda p: self._register_extract_proc(p, download_id),
@@ -630,7 +674,7 @@ class _ArchiveAndWebKitMixin:
                     except _ArchivePasswordError:
                         retry_pwds = self._candidate_passwords_for(download_id)
                         if retry_pwds != first_pwds and retry_pwds:
-                            extract_archive(
+                            wk_ext_dir = extract_archive(
                                 arc_target,
                                 passwords=retry_pwds,
                                 register_proc=lambda p: self._register_extract_proc(p, download_id),
@@ -639,14 +683,21 @@ class _ArchiveAndWebKitMixin:
                             )
                         else:
                             raise
+                    wk_ext_str = str(wk_ext_dir) if wk_ext_dir is not None else ""
                     with self._lock:
                         it = self._items.get(download_id)
                         if it and not m_cancel.is_set():
                             it.status = "completed"
                             it.error = ""
                             it.auto_extract = True
+                            if wk_ext_str:
+                                it.extracted_dir = wk_ext_str
                             it.completed_at = time.time()
-                            changed_sibs = self._clear_sibling_archive_flags_locked(set_key, exclude_id=download_id)
+                            changed_sibs = self._clear_sibling_archive_flags_locked(
+                                set_key,
+                                exclude_id=download_id,
+                                extracted_dir=wk_ext_str,
+                            )
                             changed_sibs.append(it)
                             self.db.upsert_downloads_batch(changed_sibs)
                             if self._on_notify and self.settings.notifications:

@@ -626,6 +626,7 @@ def analyze_torrent_source(
     raw_bytes: bytes | None = None,
     *,
     proxy_url: str | None = None,
+    allow_network_cache: bool = True,
 ) -> list[GrabbedItem]:
     """Create a staged GrabbedItem for a magnet:? URI or local .torrent file."""
     missing_err = (
@@ -654,7 +655,7 @@ def analyze_torrent_source(
         sz = meta["size"]
         resolved = url_or_path
         cat = infer_category(fname) if "." in fname else "archive"
-        if not _looks_like_private_magnet(meta.get("trackers") or []):
+        if allow_network_cache and not _looks_like_private_magnet(meta.get("trackers") or []):
             cached_raw = _te_attr(
                 "fetch_magnet_torrent_bytes",
                 fetch_magnet_torrent_bytes,

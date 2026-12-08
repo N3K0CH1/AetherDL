@@ -22,7 +22,9 @@ from urllib.parse import unquote, urlparse
 from ..fs_io import (
     _DownloadCancelled,
     _DownloadPaused,
+    _InsufficientDiskSpaceError,
     _allocated_disk_bytes,
+    _is_disk_full_error,
     _norm_cli_path,
     _safe_host_path,
     _safe_replace,
@@ -52,6 +54,28 @@ from .hooks import (
     ydl_cookie_opts,
 )
 from .limiter import SpeedMeter
+
+
+if hasattr(ftplib, "FTP_TLS"):
+
+    class _ResumingFTP_TLS(ftplib.FTP_TLS):
+        """FTP_TLS subclass resuming the control channel's TLS session on data sockets (required by strict FTPS servers)."""
+
+        def ntransfercmd(self, cmd: str, rest: Any = None) -> tuple[Any, Any]:
+            conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+            if self._prot_p:
+                try:
+                    ctl_sess = getattr(self.sock, "session", None)
+                    if ctl_sess is not None:
+                        conn = self.context.wrap_socket(conn, server_hostname=self.host, session=ctl_sess)
+                    else:
+                        conn = self.context.wrap_socket(conn, server_hostname=self.host)
+                except Exception:
+                    conn.close()
+                    raise
+            return conn, size
+else:
+    _ResumingFTP_TLS = ftplib.FTP  # type: ignore[assignment,misc]
 
 
 class _ProtocolAdaptersMixin:
@@ -846,15 +870,17 @@ class _ProtocolAdaptersMixin:
         remote_path = unquote(parsed.path)
         existing = part_path.stat().st_size if part_path.exists() else 0
 
-        ftp_cls = ftplib.FTP_TLS if parsed.scheme.lower() == "ftps" else ftplib.FTP
+        ftp_cls = _ResumingFTP_TLS if parsed.scheme.lower() == "ftps" else ftplib.FTP
         ftp = ftp_cls()
         ftp_ok = False
+        preallocated = False
+        written = existing
         try:
             ftp.connect(host, port, timeout=20)
             ftp_user = unquote(parsed.username) if parsed.username else "anonymous"
             ftp_pass = unquote(parsed.password) if parsed.password else "anonymous@"
             ftp.login(ftp_user, ftp_pass)
-            if isinstance(ftp, ftplib.FTP_TLS):
+            if hasattr(ftplib, "FTP_TLS") and isinstance(ftp, ftplib.FTP_TLS):
                 ftp.prot_p()
             ftp.voidcmd("TYPE I")
             total_sz = 0
@@ -888,7 +914,7 @@ class _ProtocolAdaptersMixin:
                         conn = ftp.transfercmd(f"RETR {remote_path}")
                     else:
                         raise
-                mode = "ab" if use_rest else "wb"
+                preallocated = False
                 written = existing
                 meter = SpeedMeter()
                 last_persist = time.monotonic()
@@ -898,67 +924,145 @@ class _ProtocolAdaptersMixin:
                 stall_timeout_s = 25.0
                 last_data_ts = time.monotonic()
                 try:
-                    conn.settimeout(2.0)
-                    if hasattr(socket, "IPPROTO_TCP") and hasattr(socket, "TCP_NODELAY"):
-                        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
-
-                with open(part_path, mode, buffering=1024 * 1024) as fp:
                     try:
-                        while not should_stop():
+                        conn.settimeout(2.0)
+                        if hasattr(socket, "IPPROTO_TCP") and hasattr(socket, "TCP_NODELAY"):
+                            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        if hasattr(socket, "SOL_SOCKET") and hasattr(socket, "SO_KEEPALIVE"):
+                            conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                        if sys.platform == "win32" and hasattr(socket, "SOL_SOCKET") and hasattr(socket, "SO_RCVBUF"):
+                            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+                    except OSError:
+                        pass
+
+                    if total_sz > 0 and not use_rest:
+                        try:
+                            pfd = os.open(str(part_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o644)
                             try:
-                                data = conn.recv(262144)
-                            except TimeoutError:
-                                if (time.monotonic() - last_data_ts) >= stall_timeout_s:
-                                    raise RuntimeError("FTP transfer timed out while waiting for data")
-                                continue
-                            if not data:
-                                break
-                            last_data_ts = time.monotonic()
-                            self._limiter.consume(len(data), should_stop)
-                            if should_stop():
-                                break
-                            fp.write(data)
-                            written += len(data)
-                            if not ftp_enc_done:
-                                ftp_head_buf.extend(data[: max(0, 8192 - len(ftp_head_buf))])
-                                if len(ftp_head_buf) >= 64:
-                                    res_enc = self._check_incoming_archive_bytes(
-                                        download_id, bytes(ftp_head_buf), total_bytes=total_sz
-                                    )
-                                    if res_enc is not None or len(ftp_head_buf) >= 8192:
-                                        ftp_enc_done = True
-                            now = time.monotonic()
-                            meter.record(len(data), now)
-                            if (now - last_ui_tick) >= 0.1 or (total_sz > 0 and written >= total_sz):
-                                last_ui_tick = now
-                                bps = meter.sample(now)
-                                eta = int((total_sz - written) / bps) if (total_sz > written and bps > 1) else 0
-                                persist_ftp: tuple[int, int, float, int] | None = None
-                                with self._lock:
-                                    self._last_progress_ts[download_id] = now
-                                    it = self._items.get(download_id)
-                                    if it:
-                                        it.downloaded_bytes = written
-                                        if total_sz > 0:
-                                            it.total_bytes = total_sz
-                                        it.speed_bps = bps
-                                        it.eta_seconds = eta
-                                        if now - last_persist >= 1.5:
-                                            last_persist = now
-                                            persist_ftp = (it.total_bytes, it.downloaded_bytes, it.speed_bps, it.eta_seconds)
-                                if persist_ftp is not None:
-                                    self.db.update_download_progress(
-                                        download_id,
-                                        total_bytes=persist_ftp[0],
-                                        downloaded_bytes=persist_ftp[1],
-                                        speed_bps=persist_ftp[2],
-                                        eta_seconds=persist_ftp[3],
-                                    )
-                                self._emit_update()
+                                os.ftruncate(pfd, 0)
+                                _fast_preallocate(pfd, total_sz)
+                                preallocated = True
+                            finally:
+                                os.close(pfd)
+                        except OSError:
+                            preallocated = False
+                    mode = "ab" if use_rest else ("r+b" if preallocated else "wb")
+
+                    ftp_wbuf = bytearray()
+                    ftp_recv_buf = bytearray(262144)
+                    ftp_recv_mv = memoryview(ftp_recv_buf)
+                    last_ftp_flush = time.monotonic()
+
+                    def _flush_ftp_buf(fp_obj: Any) -> None:
+                        nonlocal written, last_ftp_flush
+                        n_fb = len(ftp_wbuf)
+                        if n_fb <= 0:
+                            return
+                        mv_f = memoryview(ftp_wbuf)
+                        sent_f = 0
+                        try:
+                            while sent_f < n_fb:
+                                wn = fp_obj.write(mv_f[sent_f:])
+                                if not wn or wn <= 0:
+                                    raise OSError("Short FTP write returned 0 bytes")
+                                sent_f += wn
+                        except OSError as io_exc:
+                            written += sent_f
+                            if _is_disk_full_error(io_exc):
+                                raise _InsufficientDiskSpaceError(
+                                    "Disk became full while writing FTP download — free up space and retry."
+                                ) from io_exc
+                            raise
+                        finally:
+                            mv_f.release()
+                            ftp_wbuf.clear()
+                        written += sent_f
+                        last_ftp_flush = time.monotonic()
+
+                    try:
+                        with open(part_path, mode, buffering=0) as fp:
+                            try:
+                                while not should_stop():
+                                    try:
+                                        if hasattr(conn, "recv_into"):
+                                            n_rx = conn.recv_into(ftp_recv_mv)
+                                            if n_rx <= 0:
+                                                break
+                                            rx_view = ftp_recv_mv[:n_rx]
+                                        else:
+                                            data = conn.recv(262144)
+                                            if not data:
+                                                break
+                                            n_rx = len(data)
+                                            rx_view = memoryview(data)
+                                    except TimeoutError:
+                                        if (time.monotonic() - last_data_ts) >= stall_timeout_s:
+                                            raise RuntimeError("FTP transfer timed out while waiting for data")
+                                        continue
+                                    now = time.monotonic()
+                                    last_data_ts = now
+                                    self._limiter.consume(n_rx, should_stop)
+                                    if should_stop():
+                                        break
+                                    ftp_wbuf.extend(rx_view)
+                                    if not ftp_enc_done:
+                                        need_fh = max(0, 8192 - len(ftp_head_buf))
+                                        if need_fh > 0:
+                                            ftp_head_buf.extend(rx_view[:need_fh])
+                                        if len(ftp_head_buf) >= 64:
+                                            res_enc = self._check_incoming_archive_bytes(
+                                                download_id, bytes(ftp_head_buf), total_bytes=total_sz
+                                            )
+                                            if res_enc is not None or len(ftp_head_buf) >= 8192:
+                                                ftp_enc_done = True
+                                    buffered_total = written + len(ftp_wbuf)
+                                    if (
+                                        len(ftp_wbuf) >= self._limiter.effective_flush_bytes(buffered_total)
+                                        or (now - last_ftp_flush) >= 0.1
+                                    ):
+                                        _flush_ftp_buf(fp)
+                                    meter.record(n_rx, now)
+                                    cur_done = written + len(ftp_wbuf)
+                                    if (now - last_ui_tick) >= 0.1 or (total_sz > 0 and cur_done >= total_sz):
+                                        last_ui_tick = now
+                                        bps = meter.sample(now)
+                                        eta = int((total_sz - cur_done) / bps) if (total_sz > cur_done and bps > 1) else 0
+                                        persist_ftp: tuple[int, int, float, int] | None = None
+                                        with self._lock:
+                                            self._last_progress_ts[download_id] = now
+                                            it = self._items.get(download_id)
+                                            if it and it.status == "downloading" and not should_stop():
+                                                it.downloaded_bytes = cur_done
+                                                if total_sz > 0:
+                                                    it.total_bytes = total_sz
+                                                it.speed_bps = bps
+                                                it.eta_seconds = eta
+                                                if now - last_persist >= 1.5:
+                                                    last_persist = now
+                                                    persist_ftp = (it.total_bytes, it.downloaded_bytes, it.speed_bps, it.eta_seconds)
+                                        if persist_ftp is not None:
+                                            self.db.update_download_progress(
+                                                download_id,
+                                                total_bytes=persist_ftp[0],
+                                                downloaded_bytes=persist_ftp[1],
+                                                speed_bps=persist_ftp[2],
+                                                eta_seconds=persist_ftp[3],
+                                            )
+                                        self._emit_update()
+                                _flush_ftp_buf(fp)
+                            finally:
+                                if ftp_wbuf:
+                                    try:
+                                        _flush_ftp_buf(fp)
+                                    except Exception:
+                                        pass
                     finally:
+                        ftp_recv_mv.release()
+                finally:
+                    try:
                         conn.close()
+                    except Exception:
+                        pass
                 if not should_stop():
                     try:
                         ftp.voidresp()
@@ -975,6 +1079,9 @@ class _ProtocolAdaptersMixin:
             if not ftp_ok or should_stop():
                 if part_path.exists():
                     try:
+                        if preallocated and part_path.stat().st_size > written:
+                            with open(part_path, "r+b") as tfp:
+                                tfp.truncate(written)
                         if part_path.stat().st_size == 0:
                             _safe_unlink(part_path)
                     except OSError:
@@ -1121,6 +1228,7 @@ class _ProtocolAdaptersMixin:
         outtmpl = join_fn(safe_dir_tmpl, f"{safe_stem_tmpl}.%(ext)s")
         final_filepath: list[str] = []
         last_persist = [time.monotonic()]
+        last_ydl_ui_tick = [0.0]
         stream_done_by_file: dict[str, int] = {}
         stream_total_by_file: dict[str, int] = {}
         ydl_state_lock = threading.Lock()
@@ -1155,12 +1263,15 @@ class _ProtocolAdaptersMixin:
                         raise _DownloadCancelled()
                     if pause_ev.is_set() or self._stop_manager.is_set():
                         raise _DownloadPaused()
+                now = time.monotonic()
+                if (now - last_ydl_ui_tick[0]) < 0.1 and (agg_total <= 0 or agg_done < agg_total):
+                    return
+                last_ydl_ui_tick[0] = now
                 persist_yd: tuple[int, int, float, int] | None = None
                 with self._lock:
-                    now = time.monotonic()
                     self._last_progress_ts[download_id] = now
                     it = self._items.get(download_id)
-                    if it:
+                    if it and it.status == "downloading" and not ydl_stop():
                         it.downloaded_bytes = agg_done
                         if agg_total > 0:
                             it.total_bytes = max(agg_total, agg_done)
@@ -1219,22 +1330,22 @@ class _ProtocolAdaptersMixin:
             "postprocessor_hooks": [postprocessor_hook],
             "retries": 10,
             "fragment_retries": 10,
-            "buffersize": 262144,
+            "buffersize": 65536 if self._limiter._rate_bps > 0 else 1048576,
             "resize_buffer": False,
             "continuedl": True,
             "socket_timeout": 30,
             "js_runtimes": detect_js_runtimes(),
             "remote_components": ["ejs:github"],
         }
-        if not fmt_choice.startswith("audio_") and not is_live and ffmpeg_ok:
-            ydl_opts["merge_output_format"] = (
-                container if container in ("mp4", "webm", "mkv") else "mp4"
-            )
+        if postprocessors:
+            ydl_opts["postprocessor_args"] = {"ffmpeg": ["-threads", "0"]}
+        if not fmt_choice.startswith("audio_") and not is_live and ffmpeg_ok and container in ("mp4", "webm", "mkv"):
+            ydl_opts["merge_output_format"] = container
         if ffmpeg_ok:
             ffmpeg_bin = find_binary("ffmpeg")
             if ffmpeg_bin:
                 ydl_opts["ffmpeg_location"] = ffmpeg_bin
-        frag_conns = max(1, min(int(self.settings.chunks_per_download), 8))
+        frag_conns = max(1, min(int(self.settings.chunks_per_download), 16))
         if is_live:
             ydl_opts["hls_use_mpegts"] = True
             ydl_opts["hls_prefer_native"] = True
@@ -1255,8 +1366,11 @@ class _ProtocolAdaptersMixin:
         clean_ydl_local = str(local_address or "").strip()
         if norm_ydl_proxy and not is_loopback_url(url):
             ydl_opts["proxy"] = norm_ydl_proxy
-        elif clean_ydl_local and not is_loopback_url(url):
-            ydl_opts["source_address"] = clean_ydl_local
+        else:
+            # Direct mode ignores stale HTTP_PROXY/HTTPS_PROXY env vars
+            ydl_opts["proxy"] = ""
+            if clean_ydl_local and not is_loopback_url(url):
+                ydl_opts["source_address"] = clean_ydl_local
 
         def run_ydl(opts: dict[str, Any]) -> None:
             with ydl_state_lock:

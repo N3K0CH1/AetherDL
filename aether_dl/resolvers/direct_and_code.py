@@ -71,8 +71,8 @@ def _resolve_github(url: str, *, proxy_url: str | None = None) -> list[GrabbedIt
                         content_type=info["content_type"],
                     )
                 ]
-        except Exception:
-            pass
+        except Exception as exc:
+            _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, f"{owner}/{repo}", "GitHub returned a webpage or error instead of raw file.", can_open_browser=True)]
 
     # GitHub Releases page -> GitHub REST API assets (never hijack direct /releases/download/<tag>/<asset> URLs!)
@@ -115,8 +115,8 @@ def _resolve_github(url: str, *, proxy_url: str | None = None) -> list[GrabbedIt
                             for a in assets
                             if a.get("browser_download_url")
                         ]
-        except Exception:
-            pass
+        except Exception as exc:
+            _maybe_reraise_transport_error(exc)
     return []
 
 
@@ -141,8 +141,8 @@ def _resolve_sourceforge(url: str, *, proxy_url: str | None = None) -> list[Grab
                     extra_headers={"User-Agent": "curl/8.5.0"},
                 )
             ]
-    except Exception:
-        pass
+    except Exception as exc:
+        _maybe_reraise_transport_error(exc)
     return []
 
 
@@ -253,8 +253,8 @@ def _resolve_filebin(url: str, *, proxy_url: str | None = None) -> list[GrabbedI
                 items = parse_filebin_response(payload, bin_id) if isinstance(payload, dict) else []
                 if items:
                     return items
-    except Exception:
-        pass
+    except Exception as exc:
+        _maybe_reraise_transport_error(exc)
     return []
 
 
@@ -392,8 +392,8 @@ def _resolve_bunkr_cyberdrop(
                                     supports_range=True,
                                     extra_headers={"Referer": sub_eff},
                                 )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _maybe_reraise_transport_error(exc)
                     return None
 
                 batch = item_pages[:20]
@@ -413,8 +413,8 @@ def _resolve_bunkr_cyberdrop(
                         can_open_browser=True,
                     )
                 ]
-    except Exception:
-        pass
+    except Exception as exc:
+        _maybe_reraise_transport_error(exc)
     return []
 
 

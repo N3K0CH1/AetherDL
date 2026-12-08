@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Callable
 
-from ..fs_io import _pwrite_all, _resolve_facade_attr
+from ..fs_io import _InsufficientDiskSpaceError, _is_disk_full_error, _pwrite_all, _resolve_facade_attr
 from .constants import DYNAMIC_SPLIT_MIN_BYTES
 from .limiter import SpeedMeter
 
@@ -79,6 +79,9 @@ class ChunkPoolCoordinator:
         self.pending_queue: deque[int] = deque(pending_chunks)
         self.min_split_bytes: int | None = int(min_split_bytes) if min_split_bytes is not None else None
         self.max_total_chunks: int | None = int(max_total_chunks) if max_total_chunks is not None else None
+        self.bisect_version: int = 0
+        self.chunk_last_byte_ts: dict[int, float] = {}
+        self.chunk_speed_ewma: dict[int, float] = {}
 
     def notify_all(self) -> None:
         """Wake any backup stealer workers parked on `self.cond`."""
@@ -109,7 +112,7 @@ class ChunkPoolCoordinator:
         meter: SpeedMeter | None = None,
         on_written: Callable[[int, bytes], None] | None = None,
     ) -> tuple[int, int, bool]:
-        """Write `wbuf` at `pos` out-of-lock while guarding `in_flight_end[chunk_idx]` against concurrent bisection.
+        """Write `wbuf` at `pos` zero-copy out-of-lock while guarding `in_flight_end[chunk_idx]` against concurrent bisection.
 
         Returns `(new_pos, current_end, chunk_finished)`.
         """
@@ -123,9 +126,8 @@ class ChunkPoolCoordinator:
             if rem_now <= 0:
                 wbuf.clear()
                 return pos, cur_end, True
-            to_write = bytes(wbuf[:rem_now]) if len(wbuf) > rem_now else bytes(wbuf)
-            wbuf.clear()
-            self.in_flight_end[chunk_idx] = pos + len(to_write)
+            n_write = rem_now if len(wbuf) > rem_now else len(wbuf)
+            self.in_flight_end[chunk_idx] = pos + n_write
         pwrite_fn = _resolve_facade_attr(
             "aether_dl.downloader",
             "_pwrite_all",
@@ -133,22 +135,38 @@ class ChunkPoolCoordinator:
             _ORIG_PWRITE_ALL,
             "aether_dl.fs_io",
         )
+        head_copy = bytes(wbuf[:n_write]) if on_written is not None else None
+        mv = memoryview(wbuf)[:n_write]
         try:
-            pwrite_fn(fd, to_write, pos, fallback_lock=io_fallback_lock)
-        except Exception:
+            pwrite_fn(fd, mv, pos, fallback_lock=io_fallback_lock)
+        except Exception as exc:
+            mv.release()
+            wbuf.clear()
             with self.lock:
                 self.in_flight_end.pop(chunk_idx, None)
+            if isinstance(exc, OSError) and _is_disk_full_error(exc):
+                raise _InsufficientDiskSpaceError(
+                    "Disk became full while writing download — free up space and retry."
+                ) from exc
             raise
+        mv.release()
+        wbuf.clear()
         prev_pos = pos
-        new_pos = pos + len(to_write)
-        if on_written is not None:
-            on_written(prev_pos, to_write)
+        new_pos = pos + n_write
+        if on_written is not None and head_copy is not None:
+            on_written(prev_pos, head_copy)
         now = time.monotonic()
         with self.lock:
             self.chunks[chunk_idx]["current"] = new_pos
             self.in_flight_end.pop(chunk_idx, None)
+            prev_ts = self.chunk_last_byte_ts.get(chunk_idx)
+            self.chunk_last_byte_ts[chunk_idx] = now
+            if prev_ts is not None and (now - prev_ts) >= 0.005:
+                inst = n_write / (now - prev_ts)
+                old_sp = self.chunk_speed_ewma.get(chunk_idx, 0.0)
+                self.chunk_speed_ewma[chunk_idx] = inst if old_sp <= 0.0 else (0.35 * inst + 0.65 * old_sp)
             if meter is not None:
-                meter.record(len(to_write), now)
+                meter.record(n_write, now)
             cur_end = self.chunks[chunk_idx]["end"]
         return new_pos, cur_end, new_pos > cur_end
 
@@ -157,13 +175,62 @@ class ChunkPoolCoordinator:
         *,
         bisect_fn: Callable[..., int | None] = _try_bisect_straggler,
     ) -> int | None:
-        """Bisect the largest remaining active chunk (caller holds `self.lock`)."""
+        """Bisect the largest remaining active chunk (caller holds `self.lock`), with stalled-straggler rescue."""
         kw: dict[str, object] = {"in_flight_end": self.in_flight_end}
         if self.min_split_bytes is not None:
             kw["min_split_bytes"] = self.min_split_bytes
         if self.max_total_chunks is not None:
             kw["max_total_chunks"] = self.max_total_chunks
-        return bisect_fn(self.chunks, **kw)
+        new_id = bisect_fn(self.chunks, **kw)
+        if new_id is not None:
+            self.bisect_version += 1
+            return new_id
+        # Adaptive slow/stalled straggler rescue: if a chunk with >= 512 KiB left is stalled >= 2.5s
+        # or dripping < 15% of active peer speed (ETA > 2.5s), bisect down to 512 KiB.
+        is_default_bisector = bisect_fn is _try_bisect_straggler or (
+            getattr(bisect_fn, "__name__", "") == "_try_bisect_straggler"
+            and _resolve_facade_attr(
+                "aether_dl.downloader",
+                "_try_bisect_straggler",
+                _try_bisect_straggler,
+                _try_bisect_straggler,
+                "aether_dl.engine.chunk_coordinator",
+            )
+            is _try_bisect_straggler
+        )
+        if is_default_bisector and len(self.chunks) < (self.max_total_chunks or 128):
+            now = time.monotonic()
+            active_speeds = sorted(
+                sp for cid, sp in self.chunk_speed_ewma.items()
+                if sp > 0.0 and cid in self.claimed_chunks.values()
+            )
+            median_sp = active_speeds[len(active_speeds) // 2] if active_speeds else 0.0
+            stalled_idx = -1
+            stalled_rem = 0
+            for idx, ch in enumerate(self.chunks):
+                eff_cur = max(ch["current"], self.in_flight_end.get(idx, 0))
+                rem = (ch["end"] - eff_cur) + 1
+                if rem < 512 * 1024:
+                    continue
+                last_ts = self.chunk_last_byte_ts.get(idx)
+                sp = self.chunk_speed_ewma.get(idx, 0.0)
+                is_stalled = last_ts is not None and (now - last_ts) >= 2.5
+                is_dripping = median_sp > 0.0 and sp > 0.0 and sp < (0.15 * median_sp) and (rem / sp) > 2.5
+                if (is_stalled or is_dripping) and rem > stalled_rem:
+                    stalled_rem = rem
+                    stalled_idx = idx
+            if stalled_idx >= 0:
+                victim = self.chunks[stalled_idx]
+                cur = max(victim["current"], self.in_flight_end.get(stalled_idx, 0))
+                old_end = victim["end"]
+                mid = cur + ((old_end - cur + 1) // 2)
+                if cur < mid <= old_end:
+                    victim["end"] = mid - 1
+                    rid = len(self.chunks)
+                    self.chunks.append({"id": rid, "start": mid, "end": old_end, "current": mid})
+                    self.bisect_version += 1
+                    return rid
+        return None
 
     def yield_chunk_to_peer_locked(self, worker_id: int, chunk_idx: int, *, allow: bool = True) -> bool:
         """Hand `chunk_idx` back to `pending_queue` if at least one peer worker is alive (caller holds `self.lock`)."""
@@ -207,7 +274,7 @@ class ChunkPoolCoordinator:
                     bisect_done = sum(ch["current"] - ch["start"] for ch in self.chunks)
                     break
                 if self.claimed_chunks and can_wait_for_peers:
-                    self.cond.wait(timeout=0.1)
+                    self.cond.wait(timeout=0.4)
                     continue
                 self.alive_workers.discard(worker_id)
                 self.cond.notify_all()

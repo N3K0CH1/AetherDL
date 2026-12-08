@@ -146,6 +146,7 @@ class DownloadItem:
     seeding_elapsed_secs: float = 0.0
     route_id: str = "direct"
     route_label: str = ""
+    extracted_dir: str = ""
 
     def to_dict(self, *, for_ui: bool = False) -> dict[str, Any]:
         res_url = self.resolved_url
@@ -199,6 +200,7 @@ class DownloadItem:
             "seeding_elapsed_secs": self.seeding_elapsed_secs,
             "route_id": eff_route_id,
             "route_label": eff_route_label,
+            "extracted_dir": str(self.extracted_dir or ""),
         }
 
     @classmethod
@@ -255,6 +257,7 @@ class DownloadItem:
             seeding_elapsed_secs=max(0.0, _as_float(data.get("seeding_elapsed_secs", 0.0))),
             route_id=(eff_rid := (str(data.get("route_id") or "direct").strip() or "direct")),
             route_label="" if eff_rid == "direct" else _sanitize_route_label(str(data.get("route_label", "") or "")),
+            extracted_dir=str(data.get("extracted_dir", "") or ""),
         )
 
 

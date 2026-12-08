@@ -108,7 +108,8 @@ class Database:
                     uploaded_bytes INTEGER NOT NULL DEFAULT 0,
                     seeding_elapsed_secs REAL NOT NULL DEFAULT 0.0,
                     route_id TEXT NOT NULL DEFAULT 'direct',
-                    route_label TEXT NOT NULL DEFAULT ''
+                    route_label TEXT NOT NULL DEFAULT '',
+                    extracted_dir TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -141,6 +142,7 @@ class Database:
                 ("seeding_elapsed_secs", "REAL NOT NULL DEFAULT 0.0"),
                 ("route_id", "TEXT NOT NULL DEFAULT 'direct'"),
                 ("route_label", "TEXT NOT NULL DEFAULT ''"),
+                ("extracted_dir", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(
@@ -317,6 +319,10 @@ class Database:
                 return
             self._closed = True
             try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception:
+                pass
+            try:
                 self._conn.execute("PRAGMA optimize;")
             except Exception:
                 pass
@@ -336,7 +342,7 @@ class Database:
                     ydl_format_spec, extra_headers_json,
                     host_key, quota_reset_at, seeders, peers, upload_bps, share_ratio, torrent_gid,
                     etag, last_modified, password_protected, uploaded_bytes, seeding_elapsed_secs,
-                    route_id, route_label
+                    route_id, route_label, extracted_dir
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
@@ -347,7 +353,7 @@ class Database:
                     ?, ?,
                     ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
-                    ?, ?
+                    ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     url = excluded.url,
@@ -392,7 +398,8 @@ class Database:
                     uploaded_bytes = excluded.uploaded_bytes,
                     seeding_elapsed_secs = excluded.seeding_elapsed_secs,
                     route_id = excluded.route_id,
-                    route_label = excluded.route_label;
+                    route_label = excluded.route_label,
+                    extracted_dir = excluded.extracted_dir;
                 """
 
     @staticmethod
@@ -443,6 +450,7 @@ class Database:
             float(item.seeding_elapsed_secs),
             (eff_rid := (str(item.route_id or "direct").strip() or "direct")),
             "" if eff_rid == "direct" else _sanitize_route_label(str(item.route_label or "")),
+            str(item.extracted_dir or ""),
         )
 
     def _mark_download_deleted_locked(self, download_id: str) -> None:
@@ -547,12 +555,17 @@ class Database:
         if filename is not None:
             sets.append("filename = ?")
             params.append(str(filename))
+        eff_route_id_norm: str | None = None
         if route_id is not None:
+            eff_route_id_norm = str(route_id or "direct").strip() or "direct"
             sets.append("route_id = ?")
-            params.append(str(route_id or "direct").strip() or "direct")
+            params.append(eff_route_id_norm)
         if route_label is not None:
             sets.append("route_label = ?")
-            params.append(_sanitize_route_label(str(route_label)))
+            params.append("" if eff_route_id_norm == "direct" else _sanitize_route_label(str(route_label)))
+        elif eff_route_id_norm == "direct":
+            sets.append("route_label = ?")
+            params.append("")
         params.append(download_id)
         sql = f"UPDATE downloads SET {', '.join(sets)} WHERE id = ? AND status IN ('downloading', 'seeding');"
         with self._lock:

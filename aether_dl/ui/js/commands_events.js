@@ -211,13 +211,30 @@
   }
 
   function closeAllMenus() {
-    $$(".menu-root.open").forEach((m) => m.classList.remove("open"));
+    $$(".menu-root.open").forEach((m) => {
+      m.classList.remove("open");
+      const trig = m.querySelector(".menu-trigger");
+      if (trig) trig.setAttribute("aria-expanded", "false");
+    });
   }
 
   function wireNavigationAndLists() {
     // Menu bar triggers & dropdowns (including hover-switch & arrow-key navigation)
-    $$(".menu-root").forEach((root) => {
+    const menuRoots = Array.from($$(".menu-root"));
+    menuRoots.forEach((root, rootIdx) => {
       const btn = root.querySelector(".menu-trigger");
+      const openThisMenu = (focusFirst = false) => {
+        closeAllMenus();
+        root.classList.add("open");
+        if (btn) btn.setAttribute("aria-expanded", "true");
+        if (focusFirst) {
+          const dd = root.querySelector(".menu-dropdown");
+          const firstItem = dd ? dd.querySelector(".menu-action:not(:disabled), .menu-pill:not(:disabled)") : null;
+          if (firstItem && typeof firstItem.focus === "function") {
+            try { firstItem.focus({ preventScroll: true }); } catch (_) {}
+          }
+        }
+      };
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         closeSelectPortal();
@@ -225,12 +242,11 @@
         closeTelemetryPopover();
         const wasOpen = root.classList.contains("open");
         closeAllMenus();
-        if (!wasOpen) root.classList.add("open");
+        if (!wasOpen) openThisMenu(false);
       });
       btn.addEventListener("mouseenter", () => {
         if ($$(".menu-root.open").length > 0 && !root.classList.contains("open")) {
-          closeAllMenus();
-          root.classList.add("open");
+          openThisMenu(false);
           try {
             btn.focus({ preventScroll: true });
           } catch (_) {}
@@ -238,6 +254,21 @@
       });
       root.addEventListener("keydown", (e) => {
         if (!root.classList.contains("open")) return;
+        if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+          e.preventDefault();
+          const step = e.key === "ArrowRight" ? 1 : -1;
+          const nextRoot = menuRoots[(rootIdx + step + menuRoots.length) % menuRoots.length];
+          if (nextRoot) {
+            closeAllMenus();
+            nextRoot.classList.add("open");
+            const nb = nextRoot.querySelector(".menu-trigger");
+            if (nb) {
+              nb.setAttribute("aria-expanded", "true");
+              try { nb.focus({ preventScroll: true }); } catch (_) {}
+            }
+          }
+          return;
+        }
         const dd = root.querySelector(".menu-dropdown");
         if (!dd) return;
         const items = Array.from(dd.querySelectorAll(".menu-action:not(:disabled), .menu-pill:not(:disabled)"));
@@ -661,10 +692,9 @@
       callBackend("pick_folder", { initial: state.settings.download_dir })
         .then((res) => {
           if (res && res.path) {
-            callBackend("grabber_set_all_dir", { save_dir: res.path }).catch((err) =>
-              showToast("Folder Error", err.message, "error")
-            );
-            showToast("Folder Updated", `All staged links set to ${res.path}`, "info");
+            callBackend("grabber_set_all_dir", { save_dir: res.path })
+              .then(() => showToast("Folder Updated", `All staged links set to ${res.path}`, "info"))
+              .catch((err) => showToast("Folder Error", err.message, "error"));
           }
         })
         .catch(() => {});
@@ -799,6 +829,10 @@
           callBackend("download_remove", { id }).catch(onErr);
         } else if (act === "open-file" && item) {
           callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch(onErr);
+        } else if (act === "open-extracted" && item) {
+          callBackend("open_folder", { path: item.extracted_dir || downloadFolderTarget(item), id: item.id, extracted: true }).catch(onErr);
+        } else if (act === "inspect" && item) {
+          inspectDownload(item.id, true);
         } else if (act === "open-folder" && item) {
           callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch(onErr);
         }
@@ -806,7 +840,31 @@
       }
       const card = e.target.closest(".dl-card[data-id]");
       if (card) {
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (
+          sel &&
+          !sel.isCollapsed &&
+          String(sel).trim() &&
+          ((sel.anchorNode && card.contains(sel.anchorNode)) ||
+            (sel.focusNode && card.contains(sel.focusNode)))
+        ) {
+          return;
+        }
         inspectDownload(card.dataset.id, true);
+      }
+    });
+    dlList.addEventListener("keydown", (e) => {
+      if (
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        (e.key === "Enter" || e.key === " ") &&
+        e.target &&
+        e.target.classList &&
+        e.target.classList.contains("dl-card")
+      ) {
+        e.preventDefault();
+        inspectDownload(e.target.dataset.id, true);
       }
     });
     dlList.addEventListener("dblclick", (e) => {
@@ -842,6 +900,9 @@
         const onErr = (err) => showToast("Action Failed", err.message, "error");
         if (item.status === "completed") {
           menuItems.push({ idx: idx++, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch(onErr) });
+          if (item.extracted_dir) {
+            menuItems.push({ idx: idx++, label: t("dl.card.open_extracted", "Open Extracted Folder"), run: () => callBackend("open_folder", { path: item.extracted_dir, id: item.id, extracted: true }).catch(onErr) });
+          }
         }
         menuItems.push({ idx: idx++, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch(onErr) });
         if (item.status === "seeding") {
@@ -909,23 +970,28 @@
         const item = state.downloads.find((d) => d.id === histCard.dataset.id);
         if (!item) return;
         const onErr = (err) => showToast("Action Failed", err.message, "error");
-        showContextMenu(e.clientX, e.clientY, [
+        const histItems = [
           { idx: 1, label: t("inspector.open_file", "Open File"), run: () => callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch(onErr) },
-          { idx: 2, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch(onErr) },
-          { idx: 3, label: t("ctx.inspect_sha", "Inspect & Verify SHA-256"), run: () => inspectDownload(item.id, false) },
+        ];
+        if (item.extracted_dir) {
+          histItems.push({ idx: 2, label: t("dl.card.open_extracted", "Open Extracted Folder"), run: () => callBackend("open_folder", { path: item.extracted_dir, id: item.id, extracted: true }).catch(onErr) });
+        }
+        histItems.push(
+          { idx: 3, label: t("inspector.show_folder", "Show in Folder"), run: () => callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch(onErr) },
+          { idx: 4, label: t("ctx.inspect_sha", "Inspect & Verify SHA-256"), run: () => inspectDownload(item.id, false) },
           { sep: true },
           {
-            idx: 4,
+            idx: 5,
             label: t("ctx.copy_source_url", "Copy Source URL"),
             run: () => {
               callBackend("copy_text", { text: item.url }).catch(() => {});
               showToast("Copied", "Source URL copied to clipboard", "success");
             },
           },
-          { idx: 5, label: t("ctx.redownload_copy", "Re-download Copy"), run: () => callBackend("download_redownload", { id: item.id }).catch(onErr) },
+          { idx: 6, label: t("ctx.redownload_copy", "Re-download Copy"), run: () => callBackend("download_redownload", { id: item.id }).catch(onErr) },
           { sep: true },
           {
-            idx: 6,
+            idx: 7,
             label: t("ctx.remove_history", "Remove from History"),
             danger: true,
             run: () => {
@@ -935,8 +1001,9 @@
               }
               callBackend("download_remove", { id: item.id, delete_file: false }).catch(onErr);
             },
-          },
-        ]);
+          }
+        );
+        showContextMenu(e.clientX, e.clientY, histItems);
         return;
       }
 
@@ -1044,6 +1111,7 @@
         if (!item) return;
         const onErr = (err) => showToast("Action Failed", err.message, "error");
         if (act === "open-file") callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch(onErr);
+        else if (act === "open-extracted") callBackend("open_folder", { path: item.extracted_dir || downloadFolderTarget(item), id: item.id, extracted: true }).catch(onErr);
         else if (act === "open-folder") callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch(onErr);
         else if (act === "inspect") inspectDownload(id, false);
         else if (act === "archive-password") openArchivePasswordModal(id);
@@ -1066,12 +1134,50 @@
       }
       const card = e.target.closest("[data-history-card][data-id]");
       if (card) {
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (
+          sel &&
+          !sel.isCollapsed &&
+          String(sel).trim() &&
+          ((sel.anchorNode && card.contains(sel.anchorNode)) ||
+            (sel.focusNode && card.contains(sel.focusNode)))
+        ) {
+          return;
+        }
         inspectDownload(card.dataset.id, true);
       }
     });
 
     // Delegated LinkGrabber events (including Collapsible Packages)
+    $("#history-list").addEventListener("keydown", (e) => {
+      if (
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        (e.key === "Enter" || e.key === " ") &&
+        e.target &&
+        e.target.hasAttribute &&
+        e.target.hasAttribute("data-history-card")
+      ) {
+        e.preventDefault();
+        inspectDownload(e.target.dataset.id, true);
+      }
+    });
     const grabList = $("#grabber-list");
+    grabList.addEventListener("keydown", (e) => {
+      if (
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        (e.key === "Enter" || e.key === " ") &&
+        e.target &&
+        e.target.classList &&
+        e.target.classList.contains("pkg-header")
+      ) {
+        e.preventDefault();
+        e.target.click();
+      }
+    });
     grabList.addEventListener("keydown", (e) => {
       const nameIn = e.target.closest("[data-grab-name]");
       if (nameIn && e.key === "Enter") {
@@ -1244,7 +1350,10 @@
         if (state.collapsedPackages.has(pkgName)) state.collapsedPackages.delete(pkgName);
         else state.collapsedPackages.add(pkgName);
         const grp = pkgToggle.closest(".pkg-group");
-        if (grp) grp.classList.toggle("collapsed");
+        if (grp) {
+          const isNowCollapsed = grp.classList.toggle("collapsed");
+          pkgToggle.setAttribute("aria-expanded", isNowCollapsed ? "false" : "true");
+        }
         return;
       }
       const liveBtn = e.target.closest("[data-grab-live-start]");

@@ -178,7 +178,18 @@
     if (!isNotDisplayHidden(inp)) continue;
     const tp = (inp.getAttribute('type') || inp.type || '').toLowerCase();
     if (tp === 'password') {
-      return JSON.stringify({ state: 'human_gate', reason: 'password_input', url: locHref });
+      const pMeta = (
+        (inp.getAttribute('name') || '') + ' ' +
+        (inp.getAttribute('id') || '') + ' ' +
+        (inp.getAttribute('placeholder') || '') + ' ' +
+        (inp.form ? ((inp.form.getAttribute('action') || '') + ' ' + (inp.form.getAttribute('id') || '') + ' ' + (inp.form.getAttribute('class') || '')) : '')
+      ).toLowerCase();
+      const inChromeNav = Boolean(inp.closest && inp.closest('header, nav, footer, .navbar, .topbar, .site-header, .site-footer, .login-modal, .auth-modal'));
+      const isDownloadPw = /(?:download|file|link|archive|unlock|extract|decryption|dl[_-]?pass)/i.test(pMeta);
+      if (!inChromeNav || isDownloadPw) {
+        return JSON.stringify({ state: 'human_gate', reason: 'password_input', url: locHref });
+      }
+      continue;
     }
     const nm = (inp.getAttribute('name') || '').toLowerCase();
     const meta = (
@@ -1132,11 +1143,8 @@
       return JSON.stringify({ state: 'countdown', seconds: bSecs, host_key: hostKey, url: locHref });
     }
   }
-  if (sawInProgressCta) {
+  if (sawInProgressCta || sawDisabledHighCta) {
     return JSON.stringify({ state: 'in_progress', reason: 'preparing_link', url: locHref });
-  }
-  if (sawDisabledHighCta) {
-    return JSON.stringify({ state: 'countdown', seconds: 1, host_key: hostKey, url: locHref });
   }
 
   // Step E.2: Free/Slow tab or radio selector (e.g., pages showing "Premium" vs "Free Download" tabs before revealing the CTA)

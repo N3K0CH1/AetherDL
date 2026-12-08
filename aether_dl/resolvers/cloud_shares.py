@@ -398,8 +398,8 @@ def _resolve_pcloud(url: str, *, proxy_url: str | None = None) -> list[GrabbedIt
                         items[0].filename = info["filename"]
                     elif not items[0].filename and info["filename"]:
                         items[0].filename = info["filename"]
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _maybe_reraise_transport_error(exc)
                 return items
             return items or [_make_error_item(url, "pCloud", "pCloud returned no files", can_open_browser=True)]
     except Exception as exc:
@@ -614,7 +614,7 @@ def _resolve_nextcloud(url: str, cookies: Any = None, *, proxy_url: str | None =
                         extra_headers=_finalize_probed_headers(client, extra_nc, direct, info["resolved_url"]),
                     )
                 ]
-    except Exception:
-        pass
+    except Exception as exc:
+        _maybe_reraise_transport_error(exc)
     return []
 

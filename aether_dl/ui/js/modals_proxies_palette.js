@@ -272,13 +272,21 @@
     const routeCds = Array.isArray(h.route_cooldowns) ? h.route_cooldowns : [];
     const ps = getProxySummary();
     const coolingProxyRoutes = activeProxyRouteCooldowns(h, nowSec);
-    if (!coolingProxyRoutes.length && (!routeCds.length || ps.total_proxies <= 0)) return "";
+    const hasDualStackDirect = routeCds.some((rc) => rc && (rc.route_id === "direct_ipv4" || rc.route_id === "direct_ipv6") && Number(rc.reset_at || 0) > nowSec);
+    if (!coolingProxyRoutes.length && !hasDualStackDirect && (!routeCds.length || ps.total_proxies <= 0)) return "";
 
-    const directEntry = routeCds.find((rc) => rc && (rc.route_id === "direct" || !rc.route_id));
+    const directEntries = routeCds.filter((rc) => rc && isDirectRouteId(rc.route_id) && Number(rc.reset_at || 0) > nowSec);
+    const directEntry = directEntries.find((rc) => rc.route_id === "direct" || !rc.route_id)
+      || (directEntries.length ? directEntries.reduce((a, b) => (Number(a.reset_at) <= Number(b.reset_at) ? a : b)) : null);
     const directResetAt = directEntry && Number(directEntry.reset_at || 0) > nowSec
       ? Number(directEntry.reset_at)
       : (Number(h.direct_reset_at || 0) > nowSec ? Number(h.direct_reset_at) : 0);
     const directRem = directResetAt > nowSec ? Math.ceil(directResetAt - nowSec) : 0;
+    const directFamSuffix = directEntry && directEntry.route_id === "direct_ipv4"
+      ? " (IPv4)"
+      : directEntry && directEntry.route_id === "direct_ipv6"
+        ? " (IPv6)"
+        : "";
     const cooledStaticIds = new Set();
     routeCds.forEach((rc) => {
       if (rc && rc.route_id && !isDirectRouteId(rc.route_id) && Number(rc.reset_at || 0) > nowSec) {
@@ -310,7 +318,7 @@
       readyProxies = Math.max(0, ps.healthy_proxies - cooledStaticIds.size);
     }
     const directPill = directRem > 0
-      ? `<span class="chip status-quota-wait" data-route-direct-reset="${esc(directResetAt)}">${esc(t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(directRem) }))}</span>`
+      ? `<span class="chip status-quota-wait" data-route-direct-reset="${esc(directResetAt)}" data-route-direct-fam="${esc(directFamSuffix)}">${esc(directFamSuffix ? t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(directRem) }).replace(/(\s*[:：])/, `${directFamSuffix}$1`) : t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(directRem) }))}</span>`
       : `<span class="chip status-completed">${esc(t("quotas.direct_ready", "Direct: Ready"))}</span>`;
     const proxyPill = ps.total_proxies > 0
       ? `<span class="chip chip-route">${esc(t("quotas.proxies_ready", "{count} proxies ready", { count: readyProxies }))}</span>`
@@ -321,12 +329,34 @@
     return `${directPill}${proxyPill}${coolingPill}`;
   }
 
+  function renderQuotasSummaryStrip(allHosts, nowSec) {
+    const cdEl = $("#quota-stat-cooldowns");
+    const useEl = $("#quota-stat-usage");
+    const pxEl = $("#quota-stat-proxies");
+    if (!cdEl && !useEl && !pxEl) return;
+    const coolingCnt = allHosts.filter((h) => hostCooldownResetAt(h, nowSec) > 0).length;
+    const totalUsed = allHosts.reduce((acc, h) => acc + Math.max(0, Number(h.used_bytes || 0)), 0);
+    const ps = getProxySummary();
+    if (cdEl) {
+      cdEl.textContent = String(coolingCnt);
+      cdEl.classList.toggle("has-warn", coolingCnt > 0);
+    }
+    if (useEl) useEl.textContent = formatBytes(totalUsed);
+    if (pxEl) {
+      pxEl.textContent = ps.total_proxies > 0
+        ? t("quotas.stat.proxies_ratio", "{ready} / {total}", { ready: ps.healthy_proxies, total: ps.total_proxies })
+        : t("proxy.badge.direct_only", "Direct Only");
+    }
+  }
+
   function renderQuotasView() {
     const container = $("#quotas-list");
     if (!container) return;
     const nowSec = Date.now() / 1000;
+    const allHosts = (state.quotas && state.quotas.hosts) || [];
+    renderQuotasSummaryStrip(allHosts, nowSec);
     const q = state.searchQuotas.trim().toLowerCase();
-    const hosts = ((state.quotas && state.quotas.hosts) || []).filter((h) => {
+    const hosts = allHosts.filter((h) => {
       const isCooling = hostCooldownResetAt(h, nowSec) > 0;
       if ((state.quotaFilter === "cooldown" || state.quotaFilter === "cooling") && !isCooling) return false;
       if (state.quotaFilter === "used" && Number(h.used_bytes || 0) <= 0 && !isCooling) return false;
@@ -374,12 +404,26 @@
           subEl.innerHTML = nextSub;
         }
         const badgeSlot = card.querySelector('[data-qrole="badge"]');
-        const nextBadge = rem > 0
-          ? `<span class="chip status-quota-wait" data-quota-reset="${esc(hostCooldownResetAt(h, nowSec))}">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) }))}</span>`
-          : `<span class="chip status-completed">${esc(t("quotas.ready", "Ready"))}</span>`;
-        if (badgeSlot && badgeSlot.dataset.prev !== nextBadge) {
-          badgeSlot.dataset.prev = nextBadge;
-          badgeSlot.innerHTML = nextBadge;
+        if (badgeSlot) {
+          const existingCd = badgeSlot.querySelector("span[data-quota-reset]");
+          if (rem > 0) {
+            const ra = hostCooldownResetAt(h, nowSec);
+            const cdText = t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) });
+            if (existingCd) {
+              existingCd.dataset.quotaReset = String(ra);
+              if (existingCd.textContent !== cdText) existingCd.textContent = cdText;
+            } else {
+              badgeSlot.innerHTML = `<span class="chip status-quota-wait" data-quota-reset="${esc(ra)}">${esc(cdText)}</span>`;
+            }
+          } else {
+            const readyText = t("quotas.ready", "Ready");
+            const existingReady = !existingCd ? badgeSlot.querySelector("span.status-completed") : null;
+            if (existingReady) {
+              if (existingReady.textContent !== readyText) existingReady.textContent = readyText;
+            } else {
+              badgeSlot.innerHTML = `<span class="chip status-completed">${esc(readyText)}</span>`;
+            }
+          }
         }
         const routesSlot = card.querySelector('[data-qrole="routes"]');
         if (routesSlot) {
@@ -1141,7 +1185,7 @@
     openModal(
       title,
       `<div class="about-legal-actions" style="margin-top:0">
-         <button type="button" class="glass-btn sm" id="btn-legal-back">${esc(t("legal.back_about", "← Back to About"))}</button>
+         <button type="button" class="glass-btn subtle compact-btn" id="btn-legal-back">${esc(t("legal.back_about", "← Back to About"))}</button>
        </div>
        <pre class="legal-doc-pre" id="legal-doc-pre">${esc(t("legal.loading", "Loading {doc}…", { doc: clean }))}</pre>`
     );
@@ -1162,6 +1206,7 @@
     const dev = state.app.developer || "N3K0CH1";
     const copy = state.app.copyright || "Copyright (C) 2026 N3K0CH1";
     const lic = state.app.license || "GPL-3.0-or-later";
+    const shellLabel = syncPlatformDataset() === "windows" ? "Microsoft Edge WebView2" : "GTK4 + WebKitGTK 6.0";
     // Legal action fallbacks: View License (GPL-3.0) | View Notice &amp; Terms
     openModal(
       t("about.title", "About AetherDL"),
@@ -1176,7 +1221,7 @@
          <span style="font-weight:600;color:var(--text-primary)">${esc(t("about.original_author", "Original Author"))}</span>
          <span class="dev-badge">${esc(dev)}</span>
        </div>
-       <p>Powered by a multi-chunk HTTP/HTTPS &amp; FTP engine, native <strong>MEGA AES-CTR</strong> decryption, transparent host quota timers, <strong>BitTorrent (libtorrent-rasterbar / qBittorrent / Transmission / rTorrent / aria2c)</strong> magnet/.torrent transfers, 30+ file host resolvers with <strong>AllDebrid, Real-Debrid, Debrid-Link, Premiumize &amp; TorBox</strong> acceleration, Chromium/WebKit in-app verification capture, <strong>yt-dlp</strong> (1,000+ streaming platforms &amp; playlists), <strong>FFmpeg</strong> muxing, SHA-256 verification, and automatic archive extraction inside a native GTK4 + WebKitGTK 6.0 shell.</p>
+       <p>Powered by a multi-chunk HTTP/HTTPS &amp; FTP engine, native <strong>MEGA AES-CTR</strong> decryption, transparent host quota timers, <strong>BitTorrent (libtorrent-rasterbar / qBittorrent / Transmission / rTorrent / aria2c)</strong> magnet/.torrent transfers, 30+ file host resolvers with <strong>AllDebrid, Real-Debrid, Debrid-Link, Premiumize &amp; TorBox</strong> acceleration, Chromium/WebKit in-app verification capture, <strong>yt-dlp</strong> (1,000+ streaming platforms &amp; playlists), <strong>FFmpeg</strong> muxing, SHA-256 verification, and automatic archive extraction inside a native ${esc(shellLabel)} shell.</p>
        <div class="about-legal-box">
          <div class="about-legal-head">
            <strong>${esc(copy)}</strong>
@@ -1184,8 +1229,8 @@
          </div>
          <p class="about-legal-copy">AetherDL is free software licensed under the <strong>GNU General Public License v3.0 or later</strong>, with Additional Terms under <strong>Section 5(d) &amp; Section 7(b)/(c)</strong> requiring preservation of attribution to <strong>${esc(dev)}</strong> and clear marking of modified versions (see <code>NOTICE</code>). This program comes with <strong>ABSOLUTELY NO WARRANTY</strong>; you may redistribute it under the terms of GNU GPL v3.0 or later.</p>
          <div class="about-legal-actions">
-           <button type="button" class="glass-btn sm" id="btn-about-license">${esc(t("about.view_license", "View License (GPL-3.0)"))}</button>
-           <button type="button" class="glass-btn sm" id="btn-about-notice">${esc(t("about.view_notice", "View Notice & Terms"))}</button>
+           <button type="button" class="glass-btn subtle compact-btn" id="btn-about-license">${esc(t("about.view_license", "View License (GPL-3.0)"))}</button>
+           <button type="button" class="glass-btn subtle compact-btn" id="btn-about-notice">${esc(t("about.view_notice", "View Notice & Terms"))}</button>
          </div>
        </div>`
     );
@@ -1300,6 +1345,7 @@
     const data = state.updaterData;
     const envInfo = (data && data.environment && typeof data.environment === "object") ? data.environment : {};
     const isFrozen = Boolean(envInfo.frozen || (data && data.frozen));
+    const canUpdateInApp = !isFrozen && envInfo.can_update_in_app !== false;
     const releasesUrl = String(
       envInfo.releases_url ||
       (data && data.releases_url) ||
@@ -1326,7 +1372,7 @@
         <span style="font-size:12.5px;color:var(--text-secondary)">${esc(toolbarStatusText)}</span>
         <div style="display:flex;gap:8px">
           <button class="glass-btn subtle" id="btn-upd-recheck" type="button" ${isBusy ? "disabled" : ""}>${esc(state.updaterChecking ? t("updater.checking_btn", "Checking…") : t("updater.check_again", "Check Again"))}</button>
-          ${!isFrozen && availNames.length ? `<button class="glass-btn primary glow-cta" id="btn-upd-all" type="button" ${isBusy ? "disabled" : ""}>${esc(t("updater.update_all", "Update All ({count})", { count: availNames.length }))}</button>` : ""}
+          ${canUpdateInApp && availNames.length ? `<button class="glass-btn primary glow-cta" id="btn-upd-all" type="button" ${isBusy ? "disabled" : ""}>${esc(t("updater.update_all", "Update All ({count})", { count: availNames.length }))}</button>` : ""}
         </div>
       </div>`;
 
@@ -1350,9 +1396,11 @@
     const pepText = esc(
       t("updater.pep668_warn", "Running outside an isolated virtual environment (PEP 668 system Python). Updates will use your user site-packages directory (--user).")
     ).replace("--user", "<code>--user</code>");
-    const envWarnHtml = !isFrozen && envInfo.externally_managed && !envInfo.in_venv
-      ? `<div class="updater-banner warn">${pepText}</div>`
-      : "";
+    const envWarnHtml = !isFrozen && envInfo.can_update_in_app === false
+      ? `<div class="updater-banner warn">${esc(envInfo.hint || t("updater.readonly_hint", "In-app package updates are disabled for this installation environment."))}</div>`
+      : (!isFrozen && envInfo.externally_managed && !envInfo.in_venv
+        ? `<div class="updater-banner warn">${pepText}</div>`
+        : "");
 
     const rowsHtml = pkgs.length
       ? pkgs.map((p) => {
@@ -1364,10 +1412,12 @@
           if (isFrozen) {
             statusRight = `<span class="chip ${p.current_version ? (p.update_available ? "status-downloading" : "status-completed") : "status-failed"}">${esc(p.current_version ? t("updater.bundled_chip", "Bundled") : t("updater.not_installed", "Not installed"))}</span>`;
           } else if (p.status === "update_available" || p.status === "not_installed") {
-            statusRight = `
+            statusRight = canUpdateInApp
+              ? `
               <button class="glass-btn primary glow-cta" type="button" data-upd-pkg="${esc(p.name)}" ${isBusy ? "disabled" : ""}>
                 ${esc(isUpdating ? t("updater.updating", "Updating…") : p.current_version ? t("updater.update_btn", "Update") : t("updater.install_btn", "Install"))}
-              </button>`;
+              </button>`
+              : `<span class="chip status-downloading">${esc(p.current_version ? t("updater.update_avail_chip", "Update available") : t("updater.not_installed", "Not installed"))}</span>`;
           } else if (p.status === "error") {
             statusRight = `<span class="chip status-failed" title="${esc(redactProxyDisplay(p.error))}">${esc(t("updater.check_failed", "Check failed"))}</span>`;
           } else {

@@ -144,6 +144,7 @@ class DownloadManager(
         self.torrent_rpc = create_torrent_backend(settings.torrent_engine)
         self._single_conn_hosts: set[str] = set()
         self._host_chunk_caps: dict[str, tuple[int, float]] = {}
+        self._host_cap_set_at: dict[str, float] = {}
         self._speed_history: list[float] = [0.0] * 60
         self._peak_speed_bps: float = 0.0
         self._stop_manager = threading.Event()
@@ -242,8 +243,18 @@ class DownloadManager(
                 bool(getattr(prev, "quota_auto_resume", True)),
                 bool(getattr(prev, "dual_stack_failover", True)),
             )
+            prev_auto_extract = bool(getattr(prev, "auto_extract", True))
             self.settings = settings
             self._limiter.set_limit_kbps(settings.speed_limit_kbps)
+            new_auto_extract = bool(getattr(settings, "auto_extract", True))
+            if new_auto_extract != prev_auto_extract:
+                ae_changed: list[DownloadItem] = []
+                for it in self._items.values():
+                    if it.status in ("queued", "downloading", "paused"):
+                        it.auto_extract = new_auto_extract
+                        ae_changed.append(it)
+                if ae_changed:
+                    self.db.upsert_downloads_batch(ae_changed)
             new_proxy_sig = (
                 str(getattr(settings, "proxy_mode", "off") or "off"),
                 bool(getattr(settings, "proxy_bypass_debrid", True)),
@@ -628,9 +639,13 @@ class DownloadManager(
             if not force and (now - self._last_broadcast) < 0.22:
                 return
             self._last_broadcast = now
-        if self._on_update:
+        cb = self._on_update
+        if cb:
             try:
-                self._on_update(self.get_snapshot())
+                if getattr(cb, "_fetches_live_snapshot", False):
+                    cb({})
+                else:
+                    cb(self.get_snapshot())
             except Exception:
                 pass
 
@@ -895,6 +910,14 @@ class DownloadManager(
         self._emit_update(force=True)
         return len(resumed)
 
+    @staticmethod
+    def _reset_stale_failed_bytes_locked(item: DownloadItem) -> None:
+        """Reset stale non-chunked `downloaded_bytes` when a failed item has no `.aetherpart` on disk."""
+        if item.engine in ("http", "mega", "ftp") and not item.chunks:
+            part_cand = Path(item.save_dir) / f"{item.filename}.aetherpart"
+            if not (part_cand.exists() and part_cand.stat().st_size > 0):
+                item.downloaded_bytes = 0
+
     def resume(self, download_id: str) -> None:
         emit = False
         with self._lock:
@@ -908,17 +931,58 @@ class DownloadManager(
                     item.error = "This torrent is already active in your download queue"
                     self.db.upsert_download(item)
                 else:
-                    if item.host_key and self._earliest_item_cooldown(item) > 0.0:
-                        self.quotas.clear_cooldown(item.host_key)
+                    was_failed = item.status == "failed"
+                    self._clear_item_cooldowns_locked(item)
                     item.status = "queued"
                     item.error = ""
                     item.quota_reset_at = 0.0
                     item.speed_bps = 0.0
                     item.upload_bps = 0.0
                     item.eta_seconds = 0
+                    if was_failed:
+                        self._reset_stale_failed_bytes_locked(item)
                     self.db.upsert_download(item)
         if emit:
             self._emit_update(force=True)
+
+    def _clear_item_cooldowns_locked(self, item: DownloadItem) -> None:
+        """Clear cooldowns blocking an explicit user Resume/Retry while keeping 'direct' cooled if a proxy is free."""
+        eff_hk = (
+            item.host_key
+            or host_key_from_url(item.url)
+            or host_key_from_url(item.resolved_url or "")
+        ).strip().lower()
+        if not eff_hk:
+            return
+        now = time.time()
+        earliest_cd = self._earliest_item_cooldown(item)
+        rid = base_proxy_id(item.route_id or "direct")
+        if earliest_cd <= 0.0:
+            # In auto_rotate/always_proxy, a free proxy exists — preserve 'direct' cooldown so the proxy is used.
+            # In proxy_mode="off", clear dual-stack direct family cooldowns when resuming a quota-paused item.
+            if str(getattr(self.settings, "proxy_mode", "off") or "off") == "off" and (
+                float(item.quota_reset_at or 0.0) > now
+                or any(self.quotas.get_active_cooldown(eff_hk, d_rid) > now for d_rid in DUAL_STACK_DIRECT_IDS)
+            ):
+                for d_rid in ("direct", *DUAL_STACK_DIRECT_IDS):
+                    self.quotas.clear_cooldown(eff_hk, route_id=d_rid)
+            return
+        if rid == "direct":
+            for d_rid in ("direct", *DUAL_STACK_DIRECT_IDS):
+                self.quotas.clear_cooldown(eff_hk, route_id=d_rid)
+        else:
+            self.quotas.clear_cooldown(eff_hk, route_id=rid)
+        if self._earliest_item_cooldown(item) > 0.0:
+            cands = self.proxies.candidate_route_ids(
+                self.settings,
+                eff_hk,
+                url=item.url,
+                target_url=self._target_url_for_item(item),
+                is_debrid=self._is_debrid_item(item),
+                allow_dns_lookup=False,
+            )
+            for cand_rid in cands:
+                self.quotas.clear_cooldown(eff_hk, route_id=base_proxy_id(cand_rid))
 
     def retry(self, download_id: str) -> None:
         with self._lock:
@@ -930,8 +994,7 @@ class DownloadManager(
                 item.error = "This torrent is already active in your download queue"
                 self.db.upsert_download(item)
             else:
-                if item.host_key and self._earliest_item_cooldown(item) > 0.0:
-                    self.quotas.clear_cooldown(item.host_key)
+                self._clear_item_cooldowns_locked(item)
                 was_failed = item.status == "failed"
                 item.status = "queued"
                 item.error = ""
@@ -939,10 +1002,8 @@ class DownloadManager(
                 item.speed_bps = 0.0
                 item.upload_bps = 0.0
                 item.eta_seconds = 0
-                if was_failed and item.engine in ("http", "mega", "ftp") and not item.chunks:
-                    part_cand = Path(item.save_dir) / f"{item.filename}.aetherpart"
-                    if not (part_cand.exists() and part_cand.stat().st_size > 0):
-                        item.downloaded_bytes = 0
+                if was_failed:
+                    self._reset_stale_failed_bytes_locked(item)
                 self.db.upsert_download(item)
         self._emit_update(force=True)
 
@@ -1069,12 +1130,15 @@ class DownloadManager(
                         continue
                     if ih:
                         claimed_hashes.add(ih)
+                    was_failed = item.status == "failed"
                     item.status = "queued"
                     item.error = ""
                     item.quota_reset_at = 0.0
                     item.speed_bps = 0.0
                     item.upload_bps = 0.0
                     item.eta_seconds = 0
+                    if was_failed:
+                        self._reset_stale_failed_bytes_locked(item)
                     changed.append(item)
             if changed:
                 self.db.upsert_downloads_batch(changed)
@@ -1098,10 +1162,7 @@ class DownloadManager(
                     item.speed_bps = 0.0
                     item.upload_bps = 0.0
                     item.eta_seconds = 0
-                    if item.engine in ("http", "mega", "ftp") and not item.chunks:
-                        part_cand = Path(item.save_dir) / f"{item.filename}.aetherpart"
-                        if not (part_cand.exists() and part_cand.stat().st_size > 0):
-                            item.downloaded_bytes = 0
+                    self._reset_stale_failed_bytes_locked(item)
                     changed.append(item)
             if changed:
                 self.db.upsert_downloads_batch(changed)
@@ -1527,6 +1588,14 @@ class DownloadManager(
 
         try:
             if not supports_proxy_routing:
+                if engine in ("ftp", "torrent") and self.proxies.is_always_proxy_required(
+                    self.settings, url=raw_url
+                ):
+                    proto_lbl = "FTP/FTPS" if engine == "ftp" else "BitTorrent"
+                    raise NoHealthyProxyError(
+                        f"Always-Proxy mode blocks direct {proto_lbl} transfers to prevent real-IP leaks. "
+                        "Switch Proxy Mode to Auto-Rotate or Off (or exclude this host in Proxy Hosts Filter)."
+                    )
                 with self._lock:
                     it_d = self._items.get(download_id)
                     if it_d and (it_d.route_id != "direct" or it_d.route_label != ""):
@@ -1875,8 +1944,10 @@ class DownloadManager(
                         return
 
                     except Exception as t_exc:
-                        if worker_should_stop():
-                            raise
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        if pause_ev.is_set() or self._stop_manager.is_set():
+                            raise _DownloadPaused()
                         with self._lock:
                             it_after = self._items.get(download_id)
                             bytes_now = int(it_after.downloaded_bytes or 0) if it_after else bytes_before
@@ -1962,6 +2033,7 @@ class DownloadManager(
             extract_targets: list[Path] = []
             extract_set_key = ""
             extracted_ok = False
+            last_extracted_dir = ""
             skip_extract_for_shutdown = self._stop_manager.is_set()
             with self._lock:
                 self._downloaded_ready_ids.add(download_id)
@@ -2038,6 +2110,7 @@ class DownloadManager(
                             )
                             if res_dir is not None:
                                 extracted_ok = True
+                                last_extracted_dir = str(res_dir)
                         except _ArchivePasswordError:
                             retry_pwds = self._candidate_passwords_for(download_id)
                             if retry_pwds != first_pwds and retry_pwds:
@@ -2050,6 +2123,7 @@ class DownloadManager(
                                 )
                                 if res_dir is not None:
                                     extracted_ok = True
+                                    last_extracted_dir = str(res_dir)
                             else:
                                 raise
                 except _DownloadCancelled:
@@ -2091,7 +2165,15 @@ class DownloadManager(
                     if extracted_ok and not extract_warning:
                         item.error = ""
                         item.auto_extract = True
-                        changed_done.extend(self._clear_sibling_archive_flags_locked(extract_set_key, exclude_id=download_id))
+                        if last_extracted_dir:
+                            item.extracted_dir = last_extracted_dir
+                        changed_done.extend(
+                            self._clear_sibling_archive_flags_locked(
+                                extract_set_key,
+                                exclude_id=download_id,
+                                extracted_dir=last_extracted_dir,
+                            )
+                        )
                     elif extract_warning:
                         item.error = extract_warning
                     if final_path and final_path.is_file():

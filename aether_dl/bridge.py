@@ -47,7 +47,7 @@ from .link_analyzer import (
     resolve_grabbed_media_selection,
 )
 from .models import AppSettings, DownloadItem, GrabbedItem, _sanitize_route_label
-from .net_utils import sanitize_filename
+from .net_utils import callable_accepts_kwarg, sanitize_filename
 from .platform_utils import open_external_url, open_path
 from .proxy_manager import (
     DUAL_STACK_DIRECT_IDS,
@@ -80,11 +80,17 @@ def _decode_bounded_torrent_b64(b64_raw: str) -> bytes:
 
 
 def reveal_in_file_manager(path: str | Path) -> bool:
-    """Highlight `path` in the user's file manager, falling back to `reveal_in_folder` if needed."""
+    """Highlight `path` (file or item subfolder) in the user's file manager, falling back to `reveal_in_folder`."""
     fn = getattr(_platform_utils, "reveal_in_file_manager", None) or getattr(
         _platform_utils, "reveal_in_folder", None
     )
     if callable(fn):
+        try:
+            is_dir = Path(path).is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir and callable_accepts_kwarg(fn, "select_dir"):
+            return bool(fn(path, select_dir=True))
         return bool(fn(path))
     return False
 
@@ -158,6 +164,8 @@ class Bridge:
         self._grab_generation = 0
         self._analyzing_count = 0
         self._grab_emit_timer: threading.Timer | None = None
+        self._proxy_emit_lock = threading.Lock()
+        self._proxy_emit_timer: threading.Timer | None = None
         self._shutting_down = False
         self._analyzer_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="aether-grab")
 
@@ -171,6 +179,12 @@ class Bridge:
                 "archive_password_detected", info
             ),
         )
+        dl_pm_init = getattr(self.downloader, "proxies", None)
+        if dl_pm_init is not None and callable(getattr(dl_pm_init, "set_on_change", None)):
+            try:
+                dl_pm_init.set_on_change(self._schedule_proxies_updated)
+            except Exception:
+                pass
 
         # Out-of-the-box non-blocking local VPN/SOCKS5 & OS proxy discovery on real app launches
         if (
@@ -276,18 +290,34 @@ class Bridge:
             payload = self.downloader.get_snapshot()
             self.emit_event("downloads_updated", {**payload, **self._get_disk_usage()})
 
-    def _get_disk_usage(self) -> dict[str, int]:
-        path = Path(self.settings.download_dir)
+    _emit_downloads_update._fetches_live_snapshot = True  # type: ignore[attr-defined]
+
+    def _invalidate_disk_usage_cache(self) -> None:
+        self._disk_usage_cache_ts = 0.0
+
+    def _get_disk_usage(self, *, force: bool = False) -> dict[str, int]:
+        now = time.monotonic()
+        cached_dir = getattr(self, "_disk_usage_cache_dir", "")
+        cur_dir = str(self.settings.download_dir or "")
+        cached_val = getattr(self, "_disk_usage_cache_val", None)
+        cached_ts = float(getattr(self, "_disk_usage_cache_ts", 0.0))
+        if not force and cached_val is not None and cached_dir == cur_dir and (now - cached_ts) < 2.0:
+            return dict(cached_val)
+        path = Path(cur_dir)
         while not path.exists() and path.parent != path:
             path = path.parent
         try:
             usage = shutil.disk_usage(str(path))
-            return {
+            res = {
                 "disk_free_bytes": int(usage.free),
                 "disk_total_bytes": int(usage.total),
             }
         except OSError:
-            return {"disk_free_bytes": 0, "disk_total_bytes": 0}
+            res = {"disk_free_bytes": 0, "disk_total_bytes": 0}
+        self._disk_usage_cache_dir = cur_dir
+        self._disk_usage_cache_val = res
+        self._disk_usage_cache_ts = now
+        return dict(res)
 
     def _run_on_ui(self, fn: Callable[[], Any]) -> None:
         """Schedule `fn` on the UI main thread across WinWindow, GTK4 GLib, and headless environments."""
@@ -342,10 +372,35 @@ class Bridge:
                     return dl_pm2
                 if self._lazy_proxy_mgr is None:
                     self._lazy_proxy_mgr = ProxyManager(self.db, self.downloader.quotas)
+                    self._lazy_proxy_mgr.set_on_change(self._schedule_proxies_updated)
                 return self._lazy_proxy_mgr
         if getattr(self, "_lazy_proxy_mgr", None) is None:
             self._lazy_proxy_mgr = ProxyManager(self.db, self.downloader.quotas)
+            self._lazy_proxy_mgr.set_on_change(self._schedule_proxies_updated)
         return self._lazy_proxy_mgr
+
+    def _schedule_proxies_updated(self) -> None:
+        """Debounced live proxy telemetry emission whenever worker failover/quarantine mutates pool health."""
+        if getattr(self, "_shutting_down", False):
+            return
+        lock = getattr(self, "_proxy_emit_lock", None)
+        if lock is None:
+            return
+        with lock:
+            if getattr(self, "_proxy_emit_timer", None) is not None:
+                return
+            def _fire() -> None:
+                with lock:
+                    self._proxy_emit_timer = None
+                if not getattr(self, "_shutting_down", False):
+                    try:
+                        self._emit_proxies_updated()
+                    except Exception:
+                        pass
+            tm = threading.Timer(0.35, _fire)
+            tm.daemon = True
+            self._proxy_emit_timer = tm
+            tm.start()
 
     @property
     def proxy_manager(self) -> ProxyManager:
@@ -639,6 +694,12 @@ class Bridge:
             if self._grab_emit_timer is not None:
                 self._grab_emit_timer.cancel()
                 self._grab_emit_timer = None
+        pe_lock = getattr(self, "_proxy_emit_lock", None)
+        if pe_lock is not None:
+            with pe_lock:
+                if getattr(self, "_proxy_emit_timer", None) is not None:
+                    self._proxy_emit_timer.cancel()
+                    self._proxy_emit_timer = None
         lazy_pm: ProxyManager | None = None
         lock = getattr(self, "_proxy_mgr_lock", None)
         if lock is not None:
@@ -843,6 +904,11 @@ class Bridge:
             return
 
         if action == "capture_cancel_session":
+            rot_lock = getattr(self, "_capture_rot_lock", None)
+            if rot_lock is not None:
+                with rot_lock:
+                    self._capture_rot_state.clear()
+                    self._capture_cooled_routes.clear()
             cap_mgr = getattr(self.window, "capture_manager", None)
             if cap_mgr is not None and hasattr(cap_mgr, "cancel_active_session"):
                 self._run_on_ui(lambda: cap_mgr.cancel_active_session())
@@ -1400,7 +1466,13 @@ class Bridge:
         orig_q = str(src.get("quality_label") or "")
         is_debrid_dl = orig_q == "Debrid Direct" or str(src.get("package_name") or "").startswith("Debrid (")
         is_fhost = src["engine"] in ("http", "webkit") and is_file_host(src["url"])
-        should_reresolve = is_fhost or is_debrid_dl
+        is_captured_cdn = (
+            not is_debrid_dl
+            and (src["engine"] == "webkit" or orig_q == "Captured" or orig_q.endswith("Stream"))
+            and bool(src.get("url"))
+            and src.get("url") != src.get("resolved_url")
+        )
+        should_reresolve = is_fhost or is_debrid_dl or is_captured_cdn
         if src["engine"] == "mega":
             orig_res = str(src.get("resolved_url") or "")
             resolved_url = orig_res if orig_res.startswith("mega-node://") else ""
@@ -1546,6 +1618,15 @@ class Bridge:
             item_dict = None
         item_fname = str((item_dict or {}).get("filename") or "")
         item_sdir = str((item_dict or {}).get("save_dir") or self.settings.download_dir)
+        want_extracted = bool(payload.get("extracted"))
+        if want_extracted and item_dict is not None:
+            ext_dir_s = str(item_dict.get("extracted_dir") or "").strip()
+            if ext_dir_s:
+                ext_p = Path(ext_dir_s)
+                if ext_p.exists():
+                    if open_path(ext_p):
+                        return {"ok": True}
+                    raise RuntimeError("No file manager found to open extracted folder")
         if not raw_path and item_dict is not None:
             base_dir = Path(item_sdir)
             cand = base_dir / item_fname if item_fname else base_dir
@@ -1660,7 +1741,7 @@ class Bridge:
             self._run_on_ui(lambda: self.window.set_theme_bg(new_settings.theme))
         if new_settings.clipboard_monitor != prev_clip_mon and hasattr(self.window, "set_clipboard_monitor"):
             self._run_on_ui(lambda: self.window.set_clipboard_monitor(bool(new_settings.clipboard_monitor)))
-        if not prev_clip_mon and new_settings.clipboard_monitor and hasattr(self.window, "seed_clipboard_monitor"):
+        elif not prev_clip_mon and new_settings.clipboard_monitor and hasattr(self.window, "seed_clipboard_monitor"):
             self._run_on_ui(self.window.seed_clipboard_monitor)
         result_payload: dict[str, Any] = {
             "settings": settings_dict,
@@ -1854,8 +1935,17 @@ class Bridge:
             not bool(getattr(self.settings, "proxy_bypass_debrid", True))
             and str(getattr(self.settings, "proxy_mode", "off") or "off") != "off"
         ):
+            _DEBRID_API_URLS = {
+                "realdebrid": "https://api.real-debrid.com/",
+                "alldebrid": "https://api.alldebrid.com/",
+                "torbox": "https://api.torbox.app/",
+                "debridlink": "https://debrid-link.com/",
+                "premiumize": "https://www.premiumize.me/",
+            }
+            prov_url = _DEBRID_API_URLS.get(provider.strip().lower(), "")
+            prov_hk = host_key_from_url(prov_url) if prov_url else ""
             try:
-                rt = self._proxy_mgr.select_route(self.settings, is_debrid=True)
+                rt = self._proxy_mgr.select_route(self.settings, host_key=prov_hk, url=prov_url, is_debrid=True)
             except NoHealthyProxyError as exc:
                 return {"ok": False, "message": self._redact_bridge_error(str(exc))}
             if rt.proxy_url:
@@ -2042,9 +2132,17 @@ class Bridge:
             no_healthy_proxy_exc: NoHealthyProxyError | None = None
             bypass_debrid = bool(getattr(self.settings, "proxy_bypass_debrid", True))
             try:
+                is_ftp_scheme = target_url.lower().startswith(("ftp://", "ftps://"))
                 is_non_proxy_scheme = target_url.lower().startswith(("magnet:", "ftp://", "ftps://", "data:"))
                 target_hk = "" if is_non_proxy_scheme else host_key_from_url(target_url)
                 cur_pmode = str(getattr(self.settings, "proxy_mode", "off") or "off")
+                if is_ftp_scheme and cur_pmode == "always_proxy" and self._proxy_mgr.is_always_proxy_required(
+                    self.settings, url=target_url
+                ):
+                    raise NoHealthyProxyError(
+                        "Always-Proxy mode blocks direct FTP/FTPS connections to prevent real-IP leaks. "
+                        "Switch Proxy Mode to Auto-Rotate or Off, or exclude this host in Proxy Hosts Filter."
+                    )
                 use_ds_off = (
                     not is_non_proxy_scheme
                     and cur_pmode == "off"
@@ -2101,12 +2199,27 @@ class Bridge:
                     route_extra_kw["proxy_url"] = selected_route.proxy_url
                 if getattr(selected_route, "local_address", ""):
                     route_extra_kw["local_address"] = selected_route.local_address
+                always_proxy_active = cur_pmode == "always_proxy" and self._proxy_mgr.is_always_proxy_required(
+                    self.settings, url=target_url
+                )
+                policy_kw: dict[str, Any] = {}
+                if no_healthy_proxy_exc is not None and callable_accepts_kwarg(analyze_url, "debrid_only"):
+                    policy_kw["debrid_only"] = True
+                if (
+                    cur_pmode == "always_proxy"
+                    and not selected_route.proxy_url
+                    and callable_accepts_kwarg(analyze_url, "allow_magnet_cache")
+                ):
+                    policy_kw["allow_magnet_cache"] = False
+                if always_proxy_active and callable_accepts_kwarg(analyze_url, "allow_direct_ftp"):
+                    policy_kw["allow_direct_ftp"] = False
                 if route_extra_kw:
                     try:
                         found = analyze_url(
                             target_url,
                             **analyze_kwargs,
                             **route_extra_kw,
+                            **policy_kw,
                             proxy_bypass_debrid=bypass_debrid,
                         )
                     except TypeError:
@@ -2125,6 +2238,7 @@ class Bridge:
                             target_url,
                             **analyze_kwargs,
                             proxy_bypass_debrid=bypass_debrid,
+                            **policy_kw,
                         )
                     except TypeError:
                         found = analyze_url(target_url, **analyze_kwargs)
@@ -2190,7 +2304,37 @@ class Bridge:
                             self._grabbed = [
                                 g for g in self._grabbed if not (g.status == "error" and g.url in ready_urls)
                             ]
-                    direct_enqueue = [self._grabbed_to_download_item(item) for item in ready_items]
+                    cand_dls = [self._grabbed_to_download_item(item) for item in ready_items]
+                    # Prevent accidental double-click / re-paste duplicate active transfers (torrents dedupe by infohash)
+                    active_dl_keys: set[tuple[str, str]] = set()
+                    try:
+                        snap_now = self.downloader.get_snapshot()
+                        for ex in (snap_now.get("items") or []) if isinstance(snap_now, dict) else []:
+                            if (
+                                isinstance(ex, dict)
+                                and ex.get("engine") != "torrent"
+                                and ex.get("status") in ("queued", "downloading", "paused", "extracting")
+                            ):
+                                active_dl_keys.add((str(ex.get("url") or ""), str(ex.get("filename") or "").lower()))
+                    except Exception:
+                        pass
+                    skipped_dups = 0
+                    for cand_dl in cand_dls:
+                        ckey = (cand_dl.url, (cand_dl.filename or "").lower())
+                        if cand_dl.engine != "torrent" and ckey in active_dl_keys:
+                            skipped_dups += 1
+                            continue
+                        direct_enqueue.append(cand_dl)
+                        active_dl_keys.add(ckey)
+                    if skipped_dups and not direct_enqueue:
+                        self.emit_event(
+                            "toast",
+                            {
+                                "type": "info",
+                                "title": "Already in Queue",
+                                "message": "This transfer is already active or queued in Downloads.",
+                            },
+                        )
                 stage_items = error_items if should_instant else found
                 gate_item: GrabbedItem | None = None
                 if stage_items:
@@ -2204,6 +2348,11 @@ class Bridge:
                                 g for g in self._grabbed if not (g.status == "error" and g.url in ready_stage_urls)
                             ]
                         existing_ready_keys = {(g.url, g.resolved_url) for g in self._grabbed if g.status != "error"}
+                        existing_ready_canon = {
+                            (g.url, (g.filename or "").lower())
+                            for g in self._grabbed
+                            if g.status != "error" and g.url
+                        }
                         existing_err_by_url = {g.url: g for g in self._grabbed if g.status == "error"}
                         new_items: list[GrabbedItem] = []
                         for item in stage_items:
@@ -2223,9 +2372,12 @@ class Bridge:
                                     gate_item = item
                             else:
                                 key = (item.url, item.resolved_url)
-                                if key not in existing_ready_keys:
+                                ckey = (item.url, (item.filename or "").lower())
+                                if key not in existing_ready_keys and (not item.url or ckey not in existing_ready_canon):
                                     new_items.append(item)
                                     existing_ready_keys.add(key)
+                                    if item.url:
+                                        existing_ready_canon.add(ckey)
                         if new_items:
                             self._grabbed = new_items + self._grabbed
                 will_auto_open = (
@@ -2564,6 +2716,7 @@ class Bridge:
         replace_dl_id = str(snap.get("replace_download_id") or "")
         route_id = str(snap.get("route_id") or "direct").strip() or "direct"
         skip_preintercept = bool(snap.get("skip_preintercept", False))
+        unwrap_mode_snap = bool(snap.get("unwrap_mode", False))
         eff_hk = (host_key or host_key_from_url(orig_url) or "").strip().lower()
         wait_s = max(1, int(wait_seconds or 1800))
         clean_msg = self._redact_bridge_error(str(message or "Host free download cooldown active"))[:220]
@@ -2648,11 +2801,12 @@ class Bridge:
                 updated_tried.add(next_route.route_id)
                 self._capture_rot_state[rot_key] = (updated_tried, int(cur_cnt) + 1)
 
-            next_ep = (
-                pm.ensure_chromium_proxy_endpoint(next_route)
-                if (not next_route.is_direct and next_route.proxy_url)
-                else None
-            )
+            next_ep: tuple[str, str, str] | None = None
+            if not next_route.is_direct and next_route.proxy_url:
+                try:
+                    next_ep = pm.ensure_chromium_proxy_endpoint(next_route)
+                except Exception:
+                    next_ep = None
             next_label = (
                 "Direct"
                 if next_route.is_direct
@@ -2687,7 +2841,7 @@ class Bridge:
                             grabbed_id=grabbed_id,
                             replace_download_id=replace_dl_id,
                             hidden_first=rot_hidden,
-                            unwrap_mode=False,
+                            unwrap_mode=unwrap_mode_snap,
                             skip_preintercept=skip_preintercept,
                             route_spec=nr,
                             chromium_proxy_endpoint=nep,
@@ -2703,7 +2857,7 @@ class Bridge:
                         grabbed_id=grabbed_id,
                         replace_download_id=replace_dl_id,
                         hidden_first=rot_hidden,
-                        unwrap_mode=False,
+                        unwrap_mode=unwrap_mode_snap,
                         skip_preintercept=skip_preintercept,
                         route_spec=nr,
                         proxy_manager=pm,
@@ -2788,12 +2942,12 @@ class Bridge:
             default_save_dir=saved_dir,
         )
 
-    def on_capture_completed(self, grabbed_id: str = "", replace_download_id: str = "") -> None:
+    def on_capture_completed(self, grabbed_id: str = "", replace_download_id: str = "", orig_url: str = "") -> None:
         """Clean up superseded error card / failed download after in-app capture succeeds."""
         rot_lock = getattr(self, "_capture_rot_lock", None)
         if rot_lock is not None:
             with rot_lock:
-                for rk in (grabbed_id, replace_download_id):
+                for rk in (grabbed_id, replace_download_id, orig_url):
                     if rk:
                         self._capture_rot_state.pop(rk, None)
                         self._capture_cooled_routes.pop(rk, None)

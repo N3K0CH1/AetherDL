@@ -154,7 +154,7 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                         "peer-limit-per-torrent": peers_n,
                         "peer-port": lport,
                         "encryption": "required" if require_encryption else "preferred",
-                        "cache-size-mb": 64,
+                        "cache-size-mb": 128,
                         "upload-slots-per-torrent": 20,
                         "dht-enabled": bool(enable_dht),
                         "pex-enabled": bool(enable_dht),

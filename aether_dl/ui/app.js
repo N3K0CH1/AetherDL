@@ -361,9 +361,12 @@
       if (directRouteEls.length) {
         directRouteEls.forEach((el) => {
           const resetAt = Number(el.dataset.routeDirectReset || 0);
+          const fam = String(el.dataset.routeDirectFam || "");
           const rem = Math.max(0, Math.ceil(resetAt - nowSec));
           const nextText = rem > 0
-            ? t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(rem) })
+            ? (fam
+              ? t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(rem) }).replace(/(\s*[:：])/, `${fam}$1`)
+              : t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(rem) }))
             : t("quotas.direct_ready", "Direct: Ready");
           if (el.textContent !== nextText) {
             el.textContent = nextText;
@@ -446,6 +449,65 @@
         return;
       }
 
+      if (e.key === "Tab") {
+        const telePopEl = $("#telemetry-popover");
+        if (telePopEl && !telePopEl.classList.contains("hidden")) {
+          const focusables = Array.from(
+            telePopEl.querySelectorAll('button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])')
+          ).filter((el) => el.offsetParent !== null);
+          if (focusables.length) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (e.shiftKey && (activeEl === first || !telePopEl.contains(activeEl))) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && (activeEl === last || !telePopEl.contains(activeEl))) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+          return;
+        }
+        const openMenuRoot = $$(".menu-root.open")[0] || null;
+        const hadPortal = !$("#glass-select-portal").classList.contains("hidden");
+        const hadCtx = !$("#context-menu").classList.contains("hidden");
+        if (openMenuRoot || hadPortal || hadCtx) {
+          const menuTrig = openMenuRoot ? openMenuRoot.querySelector(".menu-trigger") : null;
+          const portalTrig = hadPortal && typeof UI.getActiveSelectTrigger === "function" ? UI.getActiveSelectTrigger() : null;
+          closeAllMenus();
+          closeSelectPortal();
+          closeContextMenu(hadCtx);
+          const restoreEl = menuTrig || portalTrig;
+          if (restoreEl && typeof restoreEl.focus === "function") {
+            try { restoreEl.focus({ preventScroll: true }); } catch (_) {}
+          }
+          return;
+        }
+        const drawerEl = $("#inspector-drawer");
+        if (
+          drawerEl &&
+          !drawerEl.classList.contains("hidden") &&
+          typeof window.innerWidth === "number" &&
+          window.innerWidth <= 1260
+        ) {
+          const focusables = Array.from(
+            drawerEl.querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')
+          ).filter((el) => el.offsetParent !== null);
+          if (focusables.length) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (e.shiftKey && (activeEl === first || !drawerEl.contains(activeEl))) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && (activeEl === last || !drawerEl.contains(activeEl))) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+          return;
+        }
+      }
+
       if (e.key === "Escape") {
         const activeDropOverlay = $("#drop-zone-overlay") || $("#drop-overlay");
         if (activeDropOverlay && !activeDropOverlay.classList.contains("hidden")) {
@@ -463,11 +525,12 @@
           ($("#telemetry-popover") && !$("#telemetry-popover").classList.contains("hidden"));
         if (hadPopover) {
           const hadTelePop = !!($("#telemetry-popover") && !$("#telemetry-popover").classList.contains("hidden"));
+          const hadCtx = !!($("#context-menu") && !$("#context-menu").classList.contains("hidden"));
           const openMenuRoot = activeEl && activeEl.closest ? activeEl.closest(".menu-root.open") : null;
           const openMenuTrigger = openMenuRoot ? openMenuRoot.querySelector(".menu-trigger") : null;
           closeAllMenus();
           closeSelectPortal();
-          closeContextMenu();
+          closeContextMenu(hadCtx);
           closeTelemetryPopover(hadTelePop);
           if (openMenuTrigger && typeof openMenuTrigger.focus === "function") {
             try {
@@ -511,6 +574,7 @@
           grabber: "#search-grabber",
           history: "#search-history",
           quotas: "#search-quotas",
+          settings: "#search-settings",
         };
         const sel = searchMap[state.activeView];
         if (!sel) return false;

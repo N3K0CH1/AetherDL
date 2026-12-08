@@ -22,6 +22,7 @@ from ..fs_io import (
     _DownloadPaused,
     _InsufficientDiskSpaceError,
     _allocated_disk_bytes,
+    _is_disk_full_error,
     _safe_replace,
     _safe_unlink,
     _unique_target_path,
@@ -48,7 +49,6 @@ from .constants import (
     HTTP_SLICE_BASE,
     HTTP_SLICE_MAX,
     HTTP_SLICE_MID,
-    HTTP_SLICE_THROTTLED,
     MAX_CHUNK_RETRIES,
     MAX_CHUNKS_PER_DOWNLOAD,
     QUOTA_FLUSH_BYTES,
@@ -73,7 +73,7 @@ class _HttpSingleAndProbeMixin:
 
     def _adaptive_http_slice_bytes(self, transferred_bytes: int = 0) -> int:
         if self._limiter._rate_bps > 0 or int(getattr(self.settings, "speed_limit_kbps", 0) or 0) > 0:
-            return HTTP_SLICE_THROTTLED
+            return self._limiter.effective_flush_bytes(transferred_bytes)
         if transferred_bytes >= 16 * 1024 * 1024:
             return HTTP_SLICE_MAX
         if transferred_bytes >= 2 * 1024 * 1024:
@@ -91,17 +91,24 @@ class _HttpSingleAndProbeMixin:
     ) -> Iterator[bytes]:
         """Yield adaptively scaled slices (64 KiB throttled; 256 KiB -> 512 KiB -> 1 MiB unlimited).
 
-        Honours `remaining_fn` dynamically so bisected straggler chunks never wait to buffer bytes
-        beyond their clamped `end` bound, and flushes slow streams every ~80ms for smooth progress.
+        Uses zero-decoder `iter_raw()` on `identity` streams, calls `remaining_fn` at most once per
+        incoming chunk, and flushes slow streams every ~80ms for smooth progress.
         """
         transferred = max(0, int(initial_offset))
         buf = bytearray()
         first_yielded = False
         last_yield_ts = time.monotonic()
+        use_raw = (
+            isinstance(resp, httpx.Response)
+            and callable(getattr(resp, "iter_raw", None))
+            and (resp.headers.get("content-encoding") or "").strip().lower() in ("", "identity")
+        )
+        raw_iter = resp.iter_raw() if use_raw else resp.iter_bytes()
         try:
-            for chunk in resp.iter_bytes():
+            for chunk in raw_iter:
                 if not chunk:
                     continue
+                rem_budget: int | None = None
                 if remaining_fn is not None:
                     rem_budget = remaining_fn()
                     if rem_budget <= 0:
@@ -124,14 +131,8 @@ class _HttpSingleAndProbeMixin:
                     target = self._adaptive_http_slice_bytes(transferred + len(buf))
                     if not first_yielded and first_slice_cap > 0:
                         target = min(target, first_slice_cap)
-                    if remaining_fn is not None:
-                        rem_now = remaining_fn()
-                        if rem_now <= 0:
-                            out = bytes(buf)
-                            buf.clear()
-                            yield out
-                            return
-                        target = min(target, rem_now)
+                    if rem_budget is not None:
+                        target = min(target, max(1, rem_budget))
                     now_ts = time.monotonic()
                     if (
                         len(buf) < target
@@ -140,13 +141,21 @@ class _HttpSingleAndProbeMixin:
                     ):
                         break
                     take = min(len(buf), target)
-                    out = bytes(buf[:take])
-                    del buf[:take]
+                    if take == len(buf):
+                        out = bytes(buf)
+                        buf.clear()
+                    else:
+                        out = bytes(buf[:take])
+                        del buf[:take]
                     transferred += len(out)
+                    if rem_budget is not None:
+                        rem_budget -= len(out)
                     first_yielded = True
                     last_yield_ts = now_ts
                     yield out
                     if stop_check is not None and stop_check():
+                        return
+                    if rem_budget is not None and rem_budget <= 0:
                         return
         except Exception:
             if buf:
@@ -866,10 +875,48 @@ class _HttpSingleAndProbeMixin:
                 prev = self._host_chunk_caps.get(k)
                 eff_cap = min(prev[0], cap) if (prev is not None and prev[1] > now) else cap
                 self._host_chunk_caps[k] = (eff_cap, exp)
+                set_at_map = getattr(self, "_host_cap_set_at", None)
+                if isinstance(set_at_map, dict):
+                    set_at_map[k] = now
                 if eff_cap <= 1:
                     self._single_conn_hosts.add(k)
                 else:
                     self._single_conn_hosts.discard(k)
+
+    def _record_runtime_host_clean(self, keys: tuple[str, ...]) -> None:
+        """AIMD upward recovery: after a clean transfer with zero 429/503 caps, relax older temporary host caps by +2."""
+        now = time.monotonic()
+        set_at_map = getattr(self, "_host_cap_set_at", None)
+        with self._lock:
+            for raw in keys:
+                k = (raw or "").strip().lower()
+                if not k:
+                    continue
+                prev = self._host_chunk_caps.get(k)
+                if prev is None:
+                    continue
+                cap, exp = prev
+                if exp <= now:
+                    self._host_chunk_caps.pop(k, None)
+                    if isinstance(set_at_map, dict):
+                        set_at_map.pop(k, None)
+                    self._single_conn_hosts.discard(k)
+                    continue
+                # Never immediately undo a cap that was just recorded by this transfer's step-down
+                if isinstance(set_at_map, dict) and (now - set_at_map.get(k, 0.0)) < 15.0:
+                    continue
+                new_cap = cap + 2
+                if new_cap >= MAX_CHUNKS_PER_DOWNLOAD:
+                    self._host_chunk_caps.pop(k, None)
+                    if isinstance(set_at_map, dict):
+                        set_at_map.pop(k, None)
+                    self._single_conn_hosts.discard(k)
+                else:
+                    self._host_chunk_caps[k] = (new_cap, min(exp, now + 300.0))
+                    if isinstance(set_at_map, dict):
+                        set_at_map[k] = now
+                    if new_cap > 1:
+                        self._single_conn_hosts.discard(k)
 
     def _get_runtime_host_cap(self, keys: tuple[str, ...]) -> int | None:
         now = time.monotonic()
@@ -972,18 +1019,35 @@ class _HttpSingleAndProbeMixin:
             nonlocal written, last_flush, last_ui_tick, last_persist, last_quota_flush, enc_checked
             n = len(wbuf)
             if n > 0:
-                raw_bytes = bytes(wbuf)
-                wbuf.clear()
-                fp_obj.write(raw_bytes)
-                written += n
                 if not enc_checked:
-                    head_buf.extend(raw_bytes[: max(0, 8192 - len(head_buf))])
-                    if len(head_buf) >= 64:
-                        res_enc = self._check_incoming_archive_bytes(
-                            download_id, bytes(head_buf), total_bytes=expected_total
-                        )
-                        if res_enc is not None or len(head_buf) >= 8192:
-                            enc_checked = True
+                    need_h = max(0, 8192 - len(head_buf))
+                    if need_h > 0:
+                        head_buf.extend(wbuf[:need_h])
+                mv = memoryview(wbuf)
+                sent = 0
+                try:
+                    while sent < n:
+                        w_n = fp_obj.write(mv[sent:])
+                        if not w_n or w_n <= 0:
+                            raise OSError("Short file write returned 0 bytes")
+                        sent += w_n
+                except OSError as io_exc:
+                    written += sent
+                    if _is_disk_full_error(io_exc):
+                        raise _InsufficientDiskSpaceError(
+                            "Disk became full while writing download — free up space and retry."
+                        ) from io_exc
+                    raise
+                finally:
+                    mv.release()
+                    wbuf.clear()
+                written += sent
+                if not enc_checked and len(head_buf) >= 64:
+                    res_enc = self._check_incoming_archive_bytes(
+                        download_id, bytes(head_buf), total_bytes=expected_total
+                    )
+                    if res_enc is not None or len(head_buf) >= 8192:
+                        enc_checked = True
             now = time.monotonic()
             last_flush = now
             if n > 0:
@@ -1023,7 +1087,7 @@ class _HttpSingleAndProbeMixin:
                 )
             self._emit_update()
 
-        with open(part_path, mode, buffering=1024 * 1024) as fp:
+        with open(part_path, mode, buffering=0) as fp:
             try:
                 for data in chunk_iter:
                     if not data:
@@ -1068,8 +1132,15 @@ class _HttpSingleAndProbeMixin:
         except Exception:
             return False, part_path
         cffi_curl_opts: dict[Any, Any] = {}
+        curl_opt_cls = getattr(curl_cffi, "CurlOpt", None)
+        if curl_opt_cls is not None:
+            buf_opt = getattr(curl_opt_cls, "BUFFERSIZE", None)
+            if buf_opt is not None:
+                cffi_curl_opts[buf_opt] = 524288
+            nodelay_opt = getattr(curl_opt_cls, "TCP_NODELAY", None)
+            if nodelay_opt is not None:
+                cffi_curl_opts[nodelay_opt] = 1
         if clean_local and not norm_cffi_proxy and not is_loopback_url(url):
-            curl_opt_cls = getattr(curl_cffi, "CurlOpt", None)
             ipres_opt = getattr(curl_opt_cls, "IPRESOLVE", None) if curl_opt_cls is not None else None
             if ipres_opt is None:
                 return False, part_path
@@ -1152,12 +1223,15 @@ class _HttpSingleAndProbeMixin:
                     get_kwargs["curl_options"] = dict(cffi_curl_opts)
                 if norm_cffi_proxy and not is_loopback_url(url):
                     get_kwargs["proxies"] = {"http": norm_cffi_proxy, "https": norm_cffi_proxy}
-                elif is_loopback_url(url) or clean_local:
+                else:
+                    # Direct mode must ignore stale HTTP_PROXY/HTTPS_PROXY env vars (consistent with httpx trust_env=False)
                     get_kwargs["proxies"] = {"http": None, "https": None}
                 try:
                     resp = sess.get(url, **get_kwargs)
                 except TypeError as cffi_te:
-                    if not cffi_curl_opts or "curl_options" not in str(cffi_te) or not applied_setopt:
+                    if not cffi_curl_opts or "curl_options" not in str(cffi_te):
+                        return False, part_path
+                    if not applied_setopt and bool(clean_local and not norm_cffi_proxy and not is_loopback_url(url)):
                         return False, part_path
                     get_kwargs.pop("curl_options", None)
                     resp = sess.get(url, **get_kwargs)
@@ -1224,9 +1298,10 @@ class _HttpSingleAndProbeMixin:
                     expected_total = (written + stream_len) if (append_mode and stream_len > 0) else stream_len
                     if expected_total > 0:
                         _ensure_disk_space(part_path.parent, expected_total, already_allocated=written)
+                    cffi_chunk_sz = 65536 if self._limiter._rate_bps > 0 else 524288
                     final_written = self._consume_single_stream_chunks(
                         download_id,
-                        resp.iter_content(chunk_size=262144),
+                        resp.iter_content(chunk_size=cffi_chunk_sz),
                         part_path,
                         append_mode,
                         written,
@@ -1337,7 +1412,7 @@ class _HttpSingleAndProbeMixin:
 
                 try:
                     with client.stream("GET", url, headers=req_headers_no_ck) as resp:
-                        apply_stream_tcp_nodelay(resp)
+                        apply_stream_tcp_nodelay(resp, stop_check=should_stop)
                         if resp.status_code == 416 and existing > 0:
                             cr416 = resp.headers.get("content-range") or ""
                             tot416 = int(cr416.rsplit("/", 1)[-1].strip()) if ("/" in cr416 and cr416.rsplit("/", 1)[-1].strip().isdigit()) else known_total
@@ -1562,10 +1637,12 @@ class _HttpSingleAndProbeMixin:
                 ):
                     raise
                 except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
+                    if should_stop():
+                        break
                     if (proxy_url or local_address) and existing <= initial_existing:
                         raise c_exc
                     attempt += 1
-                    if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                    if attempt > MAX_CHUNK_RETRIES:
                         raise c_exc
                     self._sleep_interruptible(float(attempt), should_stop)
                 except _HtmlResponseError:
@@ -1576,8 +1653,14 @@ class _HttpSingleAndProbeMixin:
                         pass
                     raise
                 except Exception as exc:
+                    if _is_disk_full_error(exc):
+                        raise _InsufficientDiskSpaceError(
+                            "Disk became full while writing download — free up space and retry."
+                        ) from exc
+                    if should_stop():
+                        break
                     attempt += 1
-                    if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                    if attempt > MAX_CHUNK_RETRIES:
                         raise exc
                     self._sleep_interruptible(float(attempt), should_stop)
                 finally:

@@ -699,14 +699,14 @@ def _reveal_via_gdbus(uri: str) -> bool:
         return False
 
 
-def reveal_in_file_manager(path: str | Path) -> bool:
+def reveal_in_file_manager(path: str | Path, *, select_dir: bool = False) -> bool:
     """Highlight `path` inside Explorer (`/select,`) on Windows or FileManager1 D-Bus on Linux."""
     if not str(path).strip():
         return False
     target = Path(path)
     if not target.exists():
         return open_path(target.parent) if target.parent.exists() else False
-    if target.is_dir():
+    if target.is_dir() and not select_dir:
         return open_path(target)
 
     resolved = target.resolve()

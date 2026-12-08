@@ -22,6 +22,7 @@
     const isExtract = d.status === "extracting";
     const isIndet = (d.status === "downloading" && tot <= 0) || isExtract;
     const isEmpty = !isIndet && !isConnecting && pct <= 0.1;
+    const isTiny = !isIndet && !isConnecting && !isEmpty && pct < 2.0;
     const pctText = isExtract
       ? t("dl.status.extracting_ellipsis", "Extracting…")
       : d.status === "seeding"
@@ -29,7 +30,7 @@
         : isIndet
           ? (d.status === "downloading" && cur > 0 ? formatBytes(cur) : "…")
           : `${pct.toFixed(0)}%`;
-    return { pct, isConnecting, isExtract, isIndet, isEmpty, pctText };
+    return { pct, isConnecting, isExtract, isIndet, isEmpty, isTiny, pctText };
   }
 
   function getQueuedRankMap() {
@@ -63,7 +64,8 @@
       return "";
     }
     const spans = d.chunks.map((c) => Math.max(1, Number(c.end || 0) - Number(c.start || 0) + 1));
-    const cols = spans.map((s) => `${s}fr`).join(" ");
+    const totalSpan = spans.reduce((a, b) => a + b, 0) || 1;
+    const cols = spans.map((s) => `${Math.max(0.02, (s / totalSpan) * 100).toFixed(2)}fr`).join(" ");
     return `<div class="chunk-strip" style="grid-template-columns: ${cols}">
       ${d.chunks.map((c, idx) => {
         const span = spans[idx];
@@ -76,7 +78,7 @@
   }
 
   function buildDownloadCardHtml(d, queueRanks) {
-    const { pct, isConnecting, isIndet, isEmpty, pctText } = progressVisualState(d);
+    const { pct, isConnecting, isIndet, isEmpty, isTiny, pctText } = progressVisualState(d);
     const statusLabel = downloadStatusLabel(d, queueRanks);
     const sizeStr = d.total_bytes > 0
       ? `${formatBytes(d.downloaded_bytes)} / ${formatBytes(d.total_bytes)}`
@@ -101,8 +103,12 @@
     const isConfirmingRm = state.removeConfirmId === d.id && (d.status === "downloading" || d.status === "extracting");
     const qualityMeta = d.quality_label && d.quality_label !== "Direct" ? `<span>•</span><span>${esc(d.quality_label)}</span>` : "";
     const bitrateMeta = d.bitrate_kbps > 0 ? `<span>•</span><span class="dl-meta-mono">${esc(formatBitrate(d.bitrate_kbps))}</span>` : "";
+    const hasExtracted = d.status === "completed" && !!(d.extracted_dir && String(d.extracted_dir).trim());
+    const extractedBtnHtml = hasExtracted
+      ? `<button class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>`
+      : "";
     return `
-      <article class="dl-card glass-card status-${esc(d.status)}${inspectedCls}" data-id="${esc(d.id)}" data-status="${esc(d.status)}" data-category="${esc(d.status === "failed" ? "failed" : d.category)}" data-thumb="${esc(d.thumbnail || "")}" data-live="${d.is_live ? "1" : "0"}">
+      <article class="dl-card glass-card status-${esc(d.status)}${inspectedCls}" tabindex="0" data-id="${esc(d.id)}" data-status="${esc(d.status)}" data-can-verify="${canVerifyInApp(d) ? "1" : "0"}" data-has-extracted="${hasExtracted ? "1" : "0"}" data-category="${esc(d.status === "failed" ? "failed" : d.category)}" data-thumb="${esc(d.thumbnail || "")}" data-live="${d.is_live ? "1" : "0"}">
         <div class="dl-top">
           <div class="cat-thumb">${thumbHtml}</div>
           <div class="dl-info">
@@ -129,6 +135,10 @@
           <div class="dl-actions">
             <span class="dl-meta-mono" data-role="pct">${esc(pctText)}</span>
             <span data-role="primary-btn">${primaryActionButtonHtml(d)}</span>
+            <span data-role="extracted-btn">${extractedBtnHtml}</span>
+            <button class="icon-btn dl-inspect-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(t("ctx.inspect_chunks", "Inspect Details"))}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01" stroke-linecap="round"/></svg>
+            </button>
             <button class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(d.status === "completed" ? t("inspector.show_folder", "Show in Folder") : t("history.open_folder", "Open Folder"))}">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
             </button>
@@ -137,7 +147,7 @@
             </button>
           </div>
         </div>
-        <div class="progress-track ${isIndet ? "indeterminate" : ""} ${isConnecting ? "connecting" : ""} ${isEmpty ? "is-empty" : ""}" data-role="track">
+        <div class="progress-track ${isIndet ? "indeterminate" : ""} ${isConnecting ? "connecting" : ""} ${isEmpty ? "is-empty" : ""} ${isTiny ? "is-tiny" : ""}" data-role="track">
           <div class="progress-fill" data-role="fill" style="width:${pct.toFixed(1)}%"></div>
         </div>
         <div data-role="chunks-wrap">${chunkStrip}</div>
@@ -145,11 +155,14 @@
   }
 
   function patchDownloadCard(card, d, queueRanks) {
-    const { pct, isConnecting, isIndet, isEmpty, pctText } = progressVisualState(d);
+    const { pct, isConnecting, isIndet, isEmpty, isTiny, pctText } = progressVisualState(d);
     const prevStatus = card.dataset.status;
     const nextCatAttr = d.status === "failed" ? "failed" : (d.category || "other");
     const nextThumb = d.thumbnail || "";
     const nextLive = d.is_live ? "1" : "0";
+    const nextCanVerify = canVerifyInApp(d) ? "1" : "0";
+    const hasExtracted = d.status === "completed" && !!(d.extracted_dir && String(d.extracted_dir).trim());
+    const nextExtracted = hasExtracted ? "1" : "0";
 
     if (card.dataset.category !== nextCatAttr || card.dataset.thumb !== nextThumb) {
       card.dataset.category = nextCatAttr;
@@ -187,29 +200,49 @@
 
     const statusLabel = downloadStatusLabel(d, queueRanks);
     const chip = card.querySelector('[data-role="status-chip"]');
-    if (prevStatus !== d.status) {
+    if (prevStatus !== d.status || card.dataset.canVerify !== nextCanVerify) {
       card.className = `dl-card glass-card status-${d.status}${state.inspectedId === d.id ? " inspected" : ""}`;
       card.dataset.status = d.status;
+      card.dataset.canVerify = nextCanVerify;
       if (chip) {
         chip.className = `chip status-${d.status}`;
         chip.textContent = statusLabel;
       }
       const pWrap = card.querySelector('[data-role="primary-btn"]');
       if (pWrap) pWrap.innerHTML = primaryActionButtonHtml(d);
+      const folderBtn = card.querySelector('[data-dl-act="open-folder"]');
+      if (folderBtn) {
+        folderBtn.title = d.status === "completed" ? t("inspector.show_folder", "Show in Folder") : t("history.open_folder", "Open Folder");
+      }
     } else if (chip && chip.textContent !== statusLabel) {
       chip.textContent = statusLabel;
+    }
+
+    if (card.dataset.hasExtracted !== nextExtracted) {
+      card.dataset.hasExtracted = nextExtracted;
+      const extWrap = card.querySelector('[data-role="extracted-btn"]');
+      if (extWrap) {
+        extWrap.innerHTML = hasExtracted
+          ? `<button class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>`
+          : "";
+      }
     }
 
     const qWrap = card.querySelector('[data-role="quota-chip-wrap"]');
     if (qWrap) {
       const nowSec = Date.now() / 1000;
       const quotaRem = d.status === "paused" && d.quota_reset_at > nowSec ? Math.ceil(d.quota_reset_at - nowSec) : 0;
-      const qHtml = quotaRem > 0
-        ? `<button type="button" class="chip status-quota-wait clickable" data-dl-act="open-quotas" data-id="${esc(d.id)}" data-quota-reset="${esc(d.quota_reset_at)}" title="Click to view Host Quotas">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(quotaRem) }))}</button>`
-        : "";
-      if (qWrap.dataset.prevQ !== qHtml) {
-        qWrap.dataset.prevQ = qHtml;
-        qWrap.innerHTML = qHtml;
+      const existingQBtn = qWrap.querySelector("button[data-quota-reset]");
+      if (quotaRem > 0) {
+        const qText = t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(quotaRem) });
+        if (existingQBtn) {
+          existingQBtn.dataset.quotaReset = String(d.quota_reset_at);
+          if (existingQBtn.textContent !== qText) existingQBtn.textContent = qText;
+        } else {
+          qWrap.innerHTML = `<button type="button" class="chip status-quota-wait clickable" data-dl-act="open-quotas" data-id="${esc(d.id)}" data-quota-reset="${esc(d.quota_reset_at)}" title="Click to view Host Quotas">${esc(qText)}</button>`;
+        }
+      } else if (existingQBtn || qWrap.innerHTML) {
+        qWrap.innerHTML = "";
       }
     }
 
@@ -276,6 +309,7 @@
       trackEl.classList.toggle("indeterminate", isIndet);
       trackEl.classList.toggle("connecting", isConnecting);
       trackEl.classList.toggle("is-empty", isEmpty);
+      trackEl.classList.toggle("is-tiny", isTiny);
     }
 
     const fillEl = card.querySelector('[data-role="fill"]');
@@ -285,7 +319,8 @@
     if (chunksWrap) {
       if (d.chunks && d.chunks.length > 1 && d.status !== "completed" && d.status !== "extracting") {
         const spans = d.chunks.map((c) => Math.max(1, Number(c.end || 0) - Number(c.start || 0) + 1));
-        const cols = spans.map((s) => `${s}fr`).join(" ");
+        const totalSpan = spans.reduce((a, b) => a + b, 0) || 1;
+        const cols = spans.map((s) => `${Math.max(0.02, (s / totalSpan) * 100).toFixed(2)}fr`).join(" ");
         const stripEl = chunksWrap.querySelector(".chunk-strip");
         const existingSegs = chunksWrap.querySelectorAll(".chunk-seg-fill");
         const existingParents = chunksWrap.querySelectorAll(".chunk-seg");
@@ -360,6 +395,15 @@
               : `<button class="glass-btn primary glow-cta" data-empty-act="paste-grab" type="button">${esc(t("common.paste_clipboard", "Paste from Clipboard"))}</button>
                  <button class="glass-btn subtle" data-empty-act="import-file" type="button">${esc(t("common.import_links_torrent", "Import Links / .torrent…"))}</button>`}
           </div>
+          ${hasFilteredItems ? "" : `
+          <div class="empty-capabilities" aria-hidden="true">
+            <span class="empty-cap-pill">HTTP 32×</span>
+            <span class="empty-cap-pill">MEGA</span>
+            <span class="empty-cap-pill">BitTorrent</span>
+            <span class="empty-cap-pill">yt-dlp</span>
+            <span class="empty-cap-pill">Auto-Extract</span>
+          </div>
+          <div class="empty-kbd-hint">${esc(t("dl.empty.kbd_hint", "Press"))} <kbd>Ctrl+K</kbd> ${esc(t("dl.empty.kbd_hint_tail", "for Command Palette"))}</div>`}
         </div>`;
       return;
     }
@@ -603,11 +647,11 @@
         const pkgRmTip = isGrabFiltered ? "Remove visible files in package" : "Remove entire package";
         htmlParts.push(`
           <section class="pkg-group grabber-pkg glass-surface ${collapsed ? "collapsed" : ""}" data-pkg="${esc(pkgName)}">
-            <div class="pkg-header" data-pkg-toggle="${esc(pkgName)}">
+            <div class="pkg-header" data-pkg-toggle="${esc(pkgName)}" tabindex="0" role="button" aria-expanded="${collapsed ? "false" : "true"}">
               <svg class="pkg-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6" stroke-linecap="round"/></svg>
               <input type="checkbox" class="grab-checkbox" data-pkg-check="${esc(pkgName)}" ${allChecked ? "checked" : ""} ${readyItems.length === 0 ? "disabled" : ""} />
               <span class="pkg-title" title="${esc(pkgName)}">${esc(pkgName)}</span>
-              <span class="chip">${esc(t("grabber.pkg_files", "{count} files", { count: items.length }))}${totalBytes > 0 ? ` • ${items.some((i) => i.size_estimated) ? "~" : ""}${esc(formatBytes(totalBytes))}` : ""}</span>
+              <span class="chip">${selectedInPkg > 0 && selectedInPkg < readyItems.length ? `${selectedInPkg}/${readyItems.length} • ` : ""}${esc(t("grabber.pkg_files", "{count} files", { count: items.length }))}${totalBytes > 0 ? ` • ${items.some((i) => i.size_estimated) ? "~" : ""}${esc(formatBytes(totalBytes))}` : ""}</span>
               ${readyItems.length > 0 ? `<button class="icon-btn" data-pkg-start="${esc(pkgName)}" title="${pkgStartTip}" type="button"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>` : ""}
               <button class="icon-btn" data-pkg-dir="${esc(pkgName)}" title="${pkgDirTip}" type="button">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
@@ -661,7 +705,7 @@
     });
 
     const sig = `${allCompleted.length}|${state.filterCategory}|${q}|${histSort}|${state.lastAppliedEffLang}|` +
-      completed.map((d) => `${d.id}:${d.filename}:${d.total_bytes}:${d.completed_at}:${d.save_dir}:${needsArchivePassword(d) ? 1 : 0}:${d.route_id || ""}:${d.route_label || ""}:${d.error || ""}`).join(",");
+      completed.map((d) => `${d.id}:${d.filename}:${d.total_bytes}:${d.completed_at}:${d.save_dir}:${d.extracted_dir || ""}:${needsArchivePassword(d) ? 1 : 0}:${d.route_id || ""}:${d.route_label || ""}:${d.error || ""}`).join(",");
     if (sig === state.renderedHistorySig) return;
     state.renderedHistorySig = sig;
     const prevScroll = state.activeView === "history" ? (container.scrollTop || 0) : 0;
@@ -681,7 +725,7 @@
     }
 
     container.innerHTML = completed.map((d) => `
-      <div class="grab-card glass-card${state.inspectedId === d.id ? " inspected" : ""}" data-id="${esc(d.id)}" data-history-card="1" data-category="${esc(d.category)}">
+      <div class="grab-card glass-card${state.inspectedId === d.id ? " inspected" : ""}" tabindex="0" data-id="${esc(d.id)}" data-history-card="1" data-category="${esc(d.category)}">
         <div class="cat-thumb">${renderThumb(d)}</div>
         <div class="grab-fields">
           <div class="dl-title-row">
@@ -700,6 +744,7 @@
         </div>
         <div class="grab-controls">
           <button class="glass-btn subtle" data-dl-act="open-file" data-id="${esc(d.id)}">${esc(t("history.open_btn", "Open"))}</button>
+          ${d.extracted_dir ? `<button class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>` : ""}
           <button class="icon-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(t("ctx.inspect_sha", "Inspect & Verify SHA-256"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
           </button>
@@ -841,7 +886,7 @@
     fnEl.textContent = item.filename;
     fnEl.title = item.filename;
 
-    const { pct, isConnecting, isIndet, isEmpty, pctText } = progressVisualState(item);
+    const { pct, isConnecting, isIndet, isEmpty, isTiny, pctText } = progressVisualState(item);
     const mediaProfileStr = [
       item.container && item.container !== "auto" ? item.container.toUpperCase() : "",
       item.codec && item.codec !== "auto" ? item.codec.toUpperCase() : "",
@@ -851,13 +896,15 @@
     const showVerifyInsp = (item.engine === "webkit" && ["paused", "failed"].includes(item.status))
       || (item.status === "failed" && canVerifyInApp(item));
     const hasShaInsp = !!(item.status === "completed" && item.sha256);
+    const hasExtInsp = !!(item.status === "completed" && item.extracted_dir && String(item.extracted_dir).trim());
 
     if (
       !forceRebuild &&
       state.renderedInspectorId === item.id &&
       state.renderedInspectorStatus === item.status &&
       state.renderedInspectorCanVerify === showVerifyInsp &&
-      state.renderedInspectorHasSha === hasShaInsp
+      state.renderedInspectorHasSha === hasShaInsp &&
+      state.renderedInspectorHasExt === hasExtInsp
     ) {
       const statusEl = $("#insp-status-val");
       const bytesEl = $("#insp-bytes-val");
@@ -906,14 +953,16 @@
       if (speedEtaEl) {
         speedEtaEl.textContent = item.status === "downloading"
           ? `${formatSpeed(item.speed_bps)} • ETA ${formatEta(item.eta_seconds)}`
-          : "";
+          : item.status === "seeding"
+            ? `↑ ${formatSpeed(item.upload_bps || 0)} • Ratio ${Number(item.share_ratio || 0).toFixed(2)}`
+            : "";
       }
       if (swarmEl && item.engine === "torrent") {
         swarmEl.textContent = formatSwarmStats(item);
       }
       if (inspPctEl) inspPctEl.textContent = pctText;
       if (inspTrackEl) {
-        inspTrackEl.className = `progress-track insp-progress-track status-${item.status}${isIndet ? " indeterminate" : ""}${isConnecting ? " connecting" : ""}${isEmpty ? " is-empty" : ""}`;
+        inspTrackEl.className = `progress-track insp-progress-track status-${item.status}${isIndet ? " indeterminate" : ""}${isConnecting ? " connecting" : ""}${isEmpty ? " is-empty" : ""}${isTiny ? " is-tiny" : ""}`;
       }
       if (inspFillEl) inspFillEl.style.width = `${pct.toFixed(1)}%`;
 
@@ -952,6 +1001,7 @@
     state.renderedInspectorStatus = item.status;
     state.renderedInspectorCanVerify = showVerifyInsp;
     state.renderedInspectorHasSha = hasShaInsp;
+    state.renderedInspectorHasExt = hasExtInsp;
     const chunksHtml = buildInspectorChunksBlockHtml(item);
 
     const shaVerifyBadge = shaBadgeHtml(item.sha256, state.shaExpected);
@@ -1013,8 +1063,8 @@
           <span class="dl-meta-mono" id="insp-progress-pct">${esc(pctText)}</span>
         </div>
         <div class="insp-value" id="insp-bytes-val">${esc(formatBytes(item.downloaded_bytes))} / ${item.total_bytes > 0 ? esc(formatBytes(item.total_bytes)) : esc(t("common.unknown", "Unknown"))}</div>
-        <div class="dl-meta-mono" id="insp-speed-eta" style="font-size:11.5px;color:var(--accent-cyan)">${item.status === "downloading" ? `${esc(formatSpeed(item.speed_bps))} • ETA ${esc(formatEta(item.eta_seconds))}` : ""}</div>
-        <div class="progress-track insp-progress-track status-${esc(item.status)} ${isIndet ? "indeterminate" : ""} ${isConnecting ? "connecting" : ""} ${isEmpty ? "is-empty" : ""}" id="insp-progress-track">
+        <div class="dl-meta-mono" id="insp-speed-eta" style="font-size:11.5px;color:var(--accent-cyan)">${item.status === "downloading" ? `${esc(formatSpeed(item.speed_bps))} • ETA ${esc(formatEta(item.eta_seconds))}` : item.status === "seeding" ? `↑ ${esc(formatSpeed(item.upload_bps || 0))} • Ratio ${Number(item.share_ratio || 0).toFixed(2)}` : ""}</div>
+        <div class="progress-track insp-progress-track status-${esc(item.status)} ${isIndet ? "indeterminate" : ""} ${isConnecting ? "connecting" : ""} ${isEmpty ? "is-empty" : ""} ${isTiny ? "is-tiny" : ""}" id="insp-progress-track">
           <div class="progress-fill" id="insp-progress-fill" style="width:${pct.toFixed(1)}%"></div>
         </div>
       </div>
@@ -1031,6 +1081,7 @@
       <div class="insp-block">
         <div class="insp-label">${esc(t("inspector.destination", "Destination"))}</div>
         <div class="insp-value" id="insp-dest-val">${esc(joinSavePath(item.save_dir, item.filename))}</div>
+        <button class="glass-btn subtle" style="margin-top:6px" id="btn-insp-copy-path" type="button">${esc(t("inspector.copy_path", "Copy Path"))}</button>
       </div>
       ${shaBlock}
       <div id="insp-chunks-slot">${chunksHtml}</div>
@@ -1045,6 +1096,7 @@
       <div class="insp-label">${esc(t("inspector.controls", "Transfer Controls"))}</div>
       <div class="inspector-footer-actions">
         ${item.status === "completed" ? `<button class="glass-btn primary compact-btn" id="btn-insp-open-file" type="button">${esc(t("inspector.open_file", "Open File"))}</button>` : ""}
+        ${hasExtInsp ? `<button class="glass-btn subtle compact-btn" id="btn-insp-open-extracted" type="button">${esc(t("dl.card.open_extracted", "Open Extracted"))}</button>` : ""}
         ${["downloading", "queued"].includes(item.status) ? `<button class="glass-btn subtle compact-btn" id="btn-insp-pause" type="button">${esc(t("inspector.pause", "Pause"))}</button>` : ""}
         ${item.status === "seeding" ? `<button class="glass-btn subtle compact-btn" id="btn-insp-stop-seeding" type="button">${esc(t("dl.card.stop_seeding", "Stop Seeding"))}</button>` : ""}
         ${item.status === "paused" && item.engine !== "webkit" ? `<button class="glass-btn primary compact-btn" id="btn-insp-resume" type="button">${esc(t("inspector.resume", "Resume"))}</button>` : ""}
@@ -1067,6 +1119,23 @@
       copyBtn.onclick = () => {
         callBackend("copy_text", { text: item.url }).catch(() => {});
         showToast("Copied", "Download URL copied to clipboard", "success");
+      };
+    }
+    const copyPathBtn = $("#btn-insp-copy-path");
+    if (copyPathBtn) {
+      copyPathBtn.onclick = () => {
+        const cur = state.downloads.find((d) => d.id === item.id) || item;
+        callBackend("copy_text", { text: joinSavePath(cur.save_dir, cur.filename) }).catch(() => {});
+        showToast(t("toast.copied", "Copied"), t("inspector.path_copied", "Destination path copied to clipboard"), "success");
+      };
+    }
+    const openExtBtn = $("#btn-insp-open-extracted");
+    if (openExtBtn) {
+      openExtBtn.onclick = () => {
+        const cur = state.downloads.find((d) => d.id === item.id) || item;
+        callBackend("open_folder", { path: cur.extracted_dir || downloadFolderTarget(cur), id: cur.id, extracted: true }).catch((err) =>
+          showToast("Open Folder Failed", err.message, "error")
+        );
       };
     }
     const pauseInspBtn = $("#btn-insp-pause");

@@ -50,8 +50,8 @@
           <nav class="menu-items" role="menubar">
             <!-- File Menu -->
             <div class="menu-root">
-              <button class="menu-trigger" type="button" data-i18n="menu.file">File</button>
-              <div class="menu-dropdown glass-surface">
+              <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.file">File</button>
+              <div class="menu-dropdown glass-surface" role="menu">
                 <button class="menu-action" data-cmd="focus-omnibar">
                   <span data-i18n="menu.file.add_links">Add Links</span><kbd>Ctrl+N</kbd>
                 </button>
@@ -76,8 +76,8 @@
 
             <!-- Downloads Menu -->
             <div class="menu-root">
-              <button class="menu-trigger" type="button" data-i18n="menu.downloads">Downloads</button>
-              <div class="menu-dropdown glass-surface">
+              <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.downloads">Downloads</button>
+              <div class="menu-dropdown glass-surface" role="menu">
                 <button class="menu-action" data-cmd="start-all">
                   <span data-i18n="menu.downloads.start_all">Start / Resume All</span><kbd>F5</kbd>
                 </button>
@@ -106,8 +106,8 @@
 
             <!-- LinkGrabber Menu -->
             <div class="menu-root">
-              <button class="menu-trigger" type="button" data-i18n="menu.grabber">LinkGrabber</button>
-              <div class="menu-dropdown glass-surface">
+              <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.grabber">LinkGrabber</button>
+              <div class="menu-dropdown glass-surface" role="menu">
                 <button class="menu-action" data-cmd="toggle-clipboard">
                   <span data-i18n="menu.grabber.clipboard">Clipboard Monitor</span>
                   <span style="display:flex;align-items:center;gap:8px"><kbd>Ctrl+M</kbd><span class="menu-check" id="menu-check-clip">✓</span></span>
@@ -132,8 +132,8 @@
 
             <!-- Tools Menu -->
             <div class="menu-root">
-              <button class="menu-trigger" type="button" data-i18n="menu.tools">Tools</button>
-              <div class="menu-dropdown glass-surface">
+              <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.tools">Tools</button>
+              <div class="menu-dropdown glass-surface" role="menu">
                 <button class="menu-action" data-cmd="open-cmd-palette">
                   <span data-i18n="menu.tools.cmd_palette">Command Palette…</span><kbd>Ctrl+K</kbd>
                 </button>
@@ -158,8 +158,8 @@
 
             <!-- View Menu -->
             <div class="menu-root">
-              <button class="menu-trigger" type="button" data-i18n="menu.view">View</button>
-              <div class="menu-dropdown glass-surface">
+              <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.view">View</button>
+              <div class="menu-dropdown glass-surface" role="menu">
                 <button class="menu-action" data-cmd="toggle-theme">
                   <span data-i18n="menu.view.toggle_theme">Switch Dark / Light Theme</span><kbd>Ctrl+T</kbd>
                 </button>
@@ -186,8 +186,8 @@
 
             <!-- Help Menu -->
             <div class="menu-root">
-              <button class="menu-trigger" type="button" data-i18n="menu.help">Help</button>
-              <div class="menu-dropdown glass-surface">
+              <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.help">Help</button>
+              <div class="menu-dropdown glass-surface" role="menu">
                 <button class="menu-action" data-cmd="open-shortcuts">
                   <span data-i18n="menu.help.shortcuts">Keyboard Shortcuts</span><kbd>?</kbd>
                 </button>
@@ -197,7 +197,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.version_label">Version</span>
-                  <span class="version-badge" id="menu-version-badge">Version 1.8.3</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.8.4</span>
                 </div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.developer">Developer</span>
@@ -366,12 +366,12 @@
           </div>
 
           <!-- Live Bandwidth Sparkline Widget -->
-          <div class="speed-widget glass-card" id="speed-widget">
+          <div class="speed-widget glass-card" id="speed-widget" data-idle="true">
             <div class="speed-widget-head">
               <span class="speed-widget-title" data-i18n="widget.live_throughput">LIVE THROUGHPUT</span>
               <span class="speed-widget-value" id="widget-speed-val">0 B/s</span>
             </div>
-            <svg class="speed-sparkline" viewBox="0 0 220 62" preserveAspectRatio="none">
+            <svg class="speed-sparkline" viewBox="0 0 216 48" preserveAspectRatio="xMidYMid meet">
               <defs>
                 <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stop-color="var(--accent-cyan)" stop-opacity="0.45"/>
@@ -383,10 +383,12 @@
                   <stop offset="100%" stop-color="var(--accent-pink)"/>
                 </linearGradient>
               </defs>
-              <line id="spark-idle-line" class="spark-idle-line" x1="0" y1="54" x2="220" y2="54" vector-effect="non-scaling-stroke"/>
-              <path id="spark-area" d="M0 62 L220 62 Z" fill="url(#sparkFill)" class="hidden"/>
-              <path id="spark-line" d="M0 60 L220 60" fill="none" stroke="url(#sparkStroke)" stroke-width="2.2" stroke-linecap="round" vector-effect="non-scaling-stroke" class="hidden"/>
-              <circle id="spark-dot" class="spark-dot hidden" cx="216" cy="54" r="3"/>
+              <line class="spark-grid-line" x1="0" y1="16" x2="216" y2="16"/>
+              <line class="spark-grid-line" x1="0" y1="32" x2="216" y2="32"/>
+              <line id="spark-idle-line" class="spark-idle-line" x1="0" y1="42" x2="216" y2="42"/>
+              <path id="spark-area" d="M0 48 L216 48 Z" fill="url(#sparkFill)" class="hidden"/>
+              <path id="spark-line" d="M0 46 L216 46" fill="none" stroke="url(#sparkStroke)" stroke-width="2.1" stroke-linecap="round" class="hidden"/>
+              <circle id="spark-dot" class="spark-dot hidden" cx="212" cy="42" r="2.8"/>
             </svg>
             <div class="speed-widget-meta">
               <span id="widget-active-meta">0 active</span>
@@ -442,7 +444,11 @@
               </button>
             </div>
             <div class="omnibar-actions">
-              <button class="glass-btn subtle" id="btn-paste-grab" title="Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)" type="button">
+              <button class="glass-btn subtle omnibar-paste-btn" id="btn-paste-grab" title="Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)" type="button">
+                <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <rect x="8" y="3" width="8" height="4" rx="1.2"/>
+                  <path d="M16 5h2a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2" stroke-linecap="round"/>
+                </svg>
                 <span data-i18n="omnibar.paste_grab">Paste &amp; Grab</span>
               </button>
               <button class="glass-btn subtle" id="btn-grab-links" title="Inspect &amp; pick formats in LinkGrabber (Enter)" type="button">
@@ -516,16 +522,23 @@
                 </select>
                 <button class="glass-btn subtle hidden" id="btn-grabber-sort-fastest" title="Move Debrid &amp; fast uncapped mirrors to the top" type="button" data-i18n="grabber.fastest_first">Fastest First</button>
                 <button class="glass-btn subtle hidden" id="btn-grabber-batch-dir" title="Set destination folder for all staged items" type="button" data-i18n="grabber.folder_all">Folder for All…</button>
-                <button class="glass-btn subtle hidden" id="btn-grabber-toggle-sel" type="button" data-i18n="grabber.select_all">Select All</button>
                 <button class="glass-btn subtle hidden" id="btn-grabber-retry-failed" title="Re-analyze all failed extraction cards" type="button" data-i18n="dl.retry_failed">Retry Failed</button>
                 <button class="glass-btn subtle btn-danger-outline hidden" id="btn-grabber-clear-errors" title="Remove all failed extraction cards" type="button" data-i18n="grabber.clear_errors">Clear Errors</button>
-                <button class="glass-btn subtle hidden" id="btn-grabber-clear" type="button" data-i18n="grabber.clear">Clear</button>
+              </div>
+            </div>
+            <div class="cards-scroll" id="grabber-list"></div>
+            <div class="grabber-batch-bar glass-surface hidden" id="grabber-batch-bar">
+              <div class="grabber-batch-left">
+                <button class="glass-btn subtle compact-btn hidden" id="btn-grabber-toggle-sel" type="button" data-i18n="grabber.select_all">Select All</button>
+                <span class="grabber-batch-summary" id="grabber-batch-summary"></span>
+              </div>
+              <div class="grabber-batch-right">
+                <button class="glass-btn subtle compact-btn hidden" id="btn-grabber-clear" type="button" data-i18n="grabber.clear">Clear</button>
                 <button class="glass-btn primary glow-cta hidden" id="btn-grabber-start" type="button" disabled>
                   <span><span id="grabber-start-prefix" data-i18n="grabber.start_selected_prefix">Start Selected (</span><span id="grabber-selected-count">0</span><span id="grabber-selected-size"></span>)</span>
                 </button>
               </div>
             </div>
-            <div class="cards-scroll" id="grabber-list"></div>
           </section>
 
           <!-- View: History -->
@@ -567,6 +580,20 @@
               </div>
             </div>
             <div class="cards-scroll">
+              <div class="quotas-summary-strip" id="quotas-summary-strip">
+                <div class="quota-stat-card glass-surface">
+                  <span class="quota-stat-label" data-i18n="quotas.stat.cooldowns">Active Cooldowns</span>
+                  <span class="quota-stat-val" id="quota-stat-cooldowns">0</span>
+                </div>
+                <div class="quota-stat-card glass-surface">
+                  <span class="quota-stat-label" data-i18n="quotas.stat.usage">Rolling Usage</span>
+                  <span class="quota-stat-val" id="quota-stat-usage">0 B</span>
+                </div>
+                <div class="quota-stat-card glass-surface">
+                  <span class="quota-stat-label" data-i18n="quotas.stat.proxies">Healthy Proxy Routes</span>
+                  <span class="quota-stat-val" id="quota-stat-proxies">Direct Only</span>
+                </div>
+              </div>
               <div class="quotas-grid" id="quotas-list"></div>
               <div class="quota-disclaimer" style="margin-top:12px" data-i18n="quotas.disclaimer">Local usage bars track bytes downloaded by this device inside each host's rolling window. Exact cooldown timers come directly from server rate-limit headers (such as MEGA HTTP 509 or HTTP 429 Retry-After). IP-scoped hosts can rotate through your configured Proxy Pool automatically.</div>
             </div>
@@ -577,14 +604,24 @@
             <div class="view-toolbar">
               <div class="filter-pills glass-surface" id="settings-cat-bar">
                 <button class="filter-pill settings-filter-pill active" data-settings-cat="all" data-sgroup="all" type="button"><span data-i18n="settings.cat.all">All</span></button>
-                <button class="filter-pill settings-filter-pill" data-settings-cat="interface" data-sgroup="appearance" type="button"><span data-i18n="settings.cat.interface">Interface</span></button>
-                <button class="filter-pill settings-filter-pill" data-settings-cat="downloads" data-sgroup="general" type="button"><span data-i18n="settings.cat.downloads">Downloads &amp; Speed</span></button>
-                <button class="filter-pill settings-filter-pill" data-settings-cat="network" data-sgroup="browser" type="button"><span data-i18n="settings.cat.network">Proxies &amp; Capture</span></button>
-                <button class="filter-pill settings-filter-pill" data-settings-cat="media" data-sgroup="torrent" type="button"><span data-i18n="settings.cat.media">Media &amp; Torrents</span></button>
-                <button class="filter-pill settings-filter-pill" data-settings-cat="integrations" data-sgroup="debrid" type="button"><span data-i18n="settings.cat.integrations">Integrations</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="interface" data-sgroup="appearance" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2"/></svg><span data-i18n="settings.cat.interface">Interface</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="downloads" data-sgroup="general" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" stroke-linejoin="round"/></svg><span data-i18n="settings.cat.downloads">Downloads &amp; Speed</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="network" data-sgroup="browser" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/></svg><span data-i18n="settings.cat.network">Proxies &amp; Capture</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="media" data-sgroup="torrent" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" stroke-linejoin="round"/></svg><span data-i18n="settings.cat.media">Media &amp; Torrents</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="integrations" data-sgroup="debrid" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z" stroke-linejoin="round"/></svg><span data-i18n="settings.cat.integrations">Integrations</span></button>
+              </div>
+              <div class="toolbar-right">
+                <input type="search" id="search-settings" class="glass-input compact" placeholder="Search settings…" data-i18n-placeholder="settings.search_placeholder" />
               </div>
             </div>
             <div class="settings-scroll">
+              <div class="empty-state glass-surface hidden" id="settings-search-empty">
+                <h3 data-i18n="settings.search_empty_title">No Matching Settings</h3>
+                <p data-i18n="settings.search_empty_desc">No preference matches your search query.</p>
+                <div class="empty-actions">
+                  <button class="glass-btn subtle" id="btn-settings-clear-search" type="button" data-i18n="grabber.clear_search">Clear Search</button>
+                </div>
+              </div>
               <div class="settings-grid">
                 <!-- Appearance & Interface -->
                 <div class="settings-card glass-surface" data-settings-cat="interface">
@@ -794,42 +831,44 @@
 
                   <div class="proxy-list" id="proxy-list"></div>
 
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title" data-i18n="proxy.dual_stack.title">Automatic Dual-Stack Direct Failover (IPv4 / IPv6)</div>
-                      <div class="switch-sub" data-i18n="proxy.dual_stack.sub">Switch automatically between your IPv4 and IPv6 addresses when dual-stack hosts (MEGA, GoFile, Pixeldrain) hit per-IP limits</div>
-                    </div>
-                    <input type="checkbox" id="set-dual-stack-failover" class="glass-switch" checked />
-                  </label>
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title" data-i18n="proxy.auto_discover.title">Auto-Detect Local VPN &amp; System Proxies</div>
-                      <div class="switch-sub" data-i18n="proxy.auto_discover.sub">Automatically discover active local SOCKS5/VPN listeners (Mullvad, Clash, v2rayN, WARP, Tor) and OS proxy settings</div>
-                    </div>
-                    <input type="checkbox" id="set-auto-discover-proxies" class="glass-switch" checked />
-                  </label>
+                  <div class="settings-subpanel">
+                    <label class="switch-row">
+                      <div>
+                        <div class="switch-title" data-i18n="proxy.dual_stack.title">Automatic Dual-Stack Direct Failover (IPv4 / IPv6)</div>
+                        <div class="switch-sub" data-i18n="proxy.dual_stack.sub">Switch automatically between your IPv4 and IPv6 addresses when dual-stack hosts (MEGA, GoFile, Pixeldrain) hit per-IP limits</div>
+                      </div>
+                      <input type="checkbox" id="set-dual-stack-failover" class="glass-switch" checked />
+                    </label>
+                    <label class="switch-row">
+                      <div>
+                        <div class="switch-title" data-i18n="proxy.auto_discover.title">Auto-Detect Local VPN &amp; System Proxies</div>
+                        <div class="switch-sub" data-i18n="proxy.auto_discover.sub">Automatically discover active local SOCKS5/VPN listeners (Mullvad, Clash, v2rayN, WARP, Tor) and OS proxy settings</div>
+                      </div>
+                      <input type="checkbox" id="set-auto-discover-proxies" class="glass-switch" checked />
+                    </label>
 
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title" data-i18n="proxy.bypass_debrid.title">Bypass Proxies for Debrid &amp; Localhost</div>
-                      <div class="switch-sub" data-i18n="proxy.bypass_debrid.sub">Keep unlocked multi-gigabit Debrid CDN streams and local RPC daemons on direct path</div>
-                    </div>
-                    <input type="checkbox" id="set-proxy-bypass-debrid" class="glass-switch" checked />
-                  </label>
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title" data-i18n="proxy.capture_affinity.title">Match Browser Capture to Assigned Proxy</div>
-                      <div class="switch-sub" data-i18n="proxy.capture_affinity.sub">Ensures IP-bound host cookies &amp; download tokens match the transfer's exit IP</div>
-                    </div>
-                    <input type="checkbox" id="set-proxy-capture-affinity" class="glass-switch" checked />
-                  </label>
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title" data-i18n="proxy.flow_assist.title">Guided Capture Flow Assistant</div>
-                      <div class="switch-sub" data-i18n="proxy.flow_assist.sub">Blocks ad popups &amp; clicks routine free-tier steps; halts immediately and surfaces window for any human CAPTCHA check</div>
-                    </div>
-                    <input type="checkbox" id="set-capture-auto-advance" class="glass-switch" checked />
-                  </label>
+                    <label class="switch-row">
+                      <div>
+                        <div class="switch-title" data-i18n="proxy.bypass_debrid.title">Bypass Proxies for Debrid &amp; Localhost</div>
+                        <div class="switch-sub" data-i18n="proxy.bypass_debrid.sub">Keep unlocked multi-gigabit Debrid CDN streams and local RPC daemons on direct path</div>
+                      </div>
+                      <input type="checkbox" id="set-proxy-bypass-debrid" class="glass-switch" checked />
+                    </label>
+                    <label class="switch-row">
+                      <div>
+                        <div class="switch-title" data-i18n="proxy.capture_affinity.title">Match Browser Capture to Assigned Proxy</div>
+                        <div class="switch-sub" data-i18n="proxy.capture_affinity.sub">Ensures IP-bound host cookies &amp; download tokens match the transfer's exit IP</div>
+                      </div>
+                      <input type="checkbox" id="set-proxy-capture-affinity" class="glass-switch" checked />
+                    </label>
+                    <label class="switch-row">
+                      <div>
+                        <div class="switch-title" data-i18n="proxy.flow_assist.title">Guided Capture Flow Assistant</div>
+                        <div class="switch-sub" data-i18n="proxy.flow_assist.sub">Blocks ad popups &amp; clicks routine free-tier steps; halts immediately and surfaces window for any human CAPTCHA check</div>
+                      </div>
+                      <input type="checkbox" id="set-capture-auto-advance" class="glass-switch" checked />
+                    </label>
+                  </div>
 
                   <details class="glass-details" id="proxy-advanced-details">
                     <summary class="glass-details-summary">
@@ -852,9 +891,11 @@
                         </div>
                         <input type="checkbox" id="set-reconnect-wait-active" class="glass-switch" checked />
                       </label>
-                      <div class="input-with-btn">
-                        <input type="text" id="set-reconnect-command" class="glass-input" placeholder="e.g. mullvad reconnect  or  nmcli con down vpn &amp;&amp; nmcli con up vpn" data-i18n-placeholder="proxy.reconnect.placeholder" spellcheck="false" />
-                        <button type="button" class="glass-btn subtle compact-btn" id="btn-reconnect-test" data-i18n="proxy.reconnect.test_btn">Test Reconnect</button>
+                      <div class="setting-row column">
+                        <div class="input-with-btn">
+                          <input type="text" id="set-reconnect-command" class="glass-input" placeholder="e.g. mullvad reconnect  or  nmcli con down vpn &amp;&amp; nmcli con up vpn" data-i18n-placeholder="proxy.reconnect.placeholder" spellcheck="false" />
+                          <button type="button" class="glass-btn subtle compact-btn" id="btn-reconnect-test" data-i18n="proxy.reconnect.test_btn">Test Reconnect</button>
+                        </div>
                       </div>
                     </div>
                   </details>
@@ -1007,48 +1048,55 @@
                       <option value="5">5.0</option>
                     </select>
                   </div>
-                  <div class="setting-row">
-                    <div>
-                      <div class="switch-title" data-i18n="settings.torrent.seed_time">Max Seed Time (minutes)</div>
-                      <div class="switch-sub" data-i18n="settings.torrent.seed_time_sub">0 = Follow Target Seed Ratio only</div>
+                  <details class="glass-details" id="torrent-advanced-details">
+                    <summary class="glass-details-summary">
+                      <span data-i18n="settings.torrent.advanced_title">Advanced Swarm, Port &amp; Seeding Controls</span>
+                    </summary>
+                    <div class="glass-details-body">
+                      <div class="setting-row">
+                        <div>
+                          <div class="switch-title" data-i18n="settings.torrent.seed_time">Max Seed Time (minutes)</div>
+                          <div class="switch-sub" data-i18n="settings.torrent.seed_time_sub">0 = Follow Target Seed Ratio only</div>
+                        </div>
+                        <input type="number" id="set-torrent-seed-time" min="0" step="15" class="glass-input narrow" />
+                      </div>
+                      <div class="setting-row">
+                        <div>
+                          <div class="switch-title" data-i18n="settings.torrent.max_peers">Max Peers per Torrent</div>
+                          <div class="switch-sub" data-i18n="settings.torrent.max_peers_sub">Active swarm connections (10–500)</div>
+                        </div>
+                        <input type="number" id="set-torrent-max-peers" min="10" max="500" step="5" class="glass-input narrow" />
+                      </div>
+                      <div class="setting-row">
+                        <div>
+                          <div class="switch-title" data-i18n="settings.torrent.port">BitTorrent Listen Port</div>
+                          <div class="switch-sub" data-i18n="settings.torrent.port_sub">Incoming TCP/DHT port (1024–65535)</div>
+                        </div>
+                        <input type="number" id="set-torrent-listen-port" min="1024" max="65535" step="1" class="glass-input narrow" />
+                      </div>
+                      <label class="switch-row">
+                        <div>
+                          <div class="switch-title" data-i18n="settings.torrent.dht">Enable DHT, LPD &amp; Peer Exchange</div>
+                          <div class="switch-sub" data-i18n="settings.torrent.dht_sub">Trackerless peer discovery for magnet links &amp; public swarms</div>
+                        </div>
+                        <input type="checkbox" id="set-torrent-enable-dht" class="glass-switch" />
+                      </label>
+                      <label class="switch-row">
+                        <div>
+                          <div class="switch-title" data-i18n="settings.torrent.enc">Require Protocol Encryption</div>
+                          <div class="switch-sub" data-i18n="settings.torrent.enc_sub">Encrypt BitTorrent peer handshakes and streams (RC4)</div>
+                        </div>
+                        <input type="checkbox" id="set-torrent-require-encryption" class="glass-switch" />
+                      </label>
+                      <label class="switch-row">
+                        <div>
+                          <div class="switch-title" data-i18n="settings.torrent.seq">Sequential Piece Download</div>
+                          <div class="switch-sub" data-i18n="settings.torrent.seq_sub">Prioritize head &amp; tail pieces first for previewable media torrents</div>
+                        </div>
+                        <input type="checkbox" id="set-torrent-sequential" class="glass-switch" />
+                      </label>
                     </div>
-                    <input type="number" id="set-torrent-seed-time" min="0" step="15" class="glass-input narrow" />
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <div class="switch-title" data-i18n="settings.torrent.max_peers">Max Peers per Torrent</div>
-                      <div class="switch-sub" data-i18n="settings.torrent.max_peers_sub">Active swarm connections (10–500)</div>
-                    </div>
-                    <input type="number" id="set-torrent-max-peers" min="10" max="500" step="5" class="glass-input narrow" />
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <div class="switch-title" data-i18n="settings.torrent.port">BitTorrent Listen Port</div>
-                      <div class="switch-sub" data-i18n="settings.torrent.port_sub">Incoming TCP/DHT port (1024–65535)</div>
-                    </div>
-                    <input type="number" id="set-torrent-listen-port" min="1024" max="65535" step="1" class="glass-input narrow" />
-                  </div>
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title" data-i18n="settings.torrent.dht">Enable DHT, LPD &amp; Peer Exchange</div>
-                      <div class="switch-sub" data-i18n="settings.torrent.dht_sub">Trackerless peer discovery for magnet links &amp; public swarms</div>
-                    </div>
-                    <input type="checkbox" id="set-torrent-enable-dht" class="glass-switch" />
-                  </label>
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title" data-i18n="settings.torrent.enc">Require Protocol Encryption</div>
-                      <div class="switch-sub" data-i18n="settings.torrent.enc_sub">Encrypt BitTorrent peer handshakes and streams (RC4)</div>
-                    </div>
-                    <input type="checkbox" id="set-torrent-require-encryption" class="glass-switch" />
-                  </label>
-                  <label class="switch-row">
-                    <div>
-                      <div class="switch-title" data-i18n="settings.torrent.seq">Sequential Piece Download</div>
-                      <div class="switch-sub" data-i18n="settings.torrent.seq_sub">Prioritize head &amp; tail pieces first for previewable media torrents</div>
-                    </div>
-                    <input type="checkbox" id="set-torrent-sequential" class="glass-switch" />
-                  </label>
+                  </details>
                 </div>
 
                 <!-- Debrid & Multi-Hoster -->
@@ -1122,7 +1170,7 @@
             </div>
             <div class="telemetry-right">
               <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
-              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.8.3</span>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.8.4</span>
             </div>
           </footer>
         </main>

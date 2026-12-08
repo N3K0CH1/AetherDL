@@ -75,6 +75,10 @@
 }
 
 .filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
   border: none;
   background: transparent;
   color: var(--text-secondary);
@@ -218,9 +222,15 @@ html[data-density="compact"] .cards-scroll {
 [data-role="lock-chip-wrap"]:empty,
 [data-role="route-chip-wrap"]:empty,
 [data-role="quota-chip-wrap"]:empty,
+[data-role="primary-btn"]:empty,
+[data-role="extracted-btn"]:empty,
 [data-role="chunks-wrap"]:empty,
 [data-role="error-line"]:empty {
   display: none;
+}
+[data-role="extracted-btn"] {
+  display: inline-flex;
+  align-items: center;
 }
 
 .dl-card.status-downloading,
@@ -318,10 +328,13 @@ html[data-glow="none"] .dl-card.status-extracting::after {
 .dl-title-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
 }
 
 .dl-filename {
+  flex: 1 1 180px;
+  min-width: 0;
   font-size: 14px;
   font-weight: 650;
   white-space: nowrap;
@@ -403,6 +416,8 @@ html[data-glow="none"] .dl-card.status-extracting::after {
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-word;
+  user-select: text;
+  cursor: text;
 }
 
 .dl-move-top-btn {
@@ -498,27 +513,8 @@ html[data-theme="light"] .progress-track {
   box-shadow: 0 0 calc(14px * var(--glow-strength)) color-mix(in srgb, var(--cat-color) 70%, transparent);
 }
 
-.dl-card.status-downloading .progress-fill {
-  animation: liquidShimmer 2s linear infinite;
-}
-
-.progress-fill::after {
-  content: "";
-  position: absolute;
-  right: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 0 8px #fff, 0 0 14px var(--cat-color);
-  opacity: 0;
-  transition: opacity 0.2s ease;
-}
-
-.dl-card.status-downloading .progress-track:not(.is-empty):not(.indeterminate):not(.connecting) .progress-fill::after,
-.insp-progress-track.status-downloading:not(.is-empty):not(.indeterminate):not(.connecting) .progress-fill::after {
+.dl-card.status-downloading .progress-track:not(.is-empty):not(.is-tiny):not(.indeterminate):not(.connecting) .progress-fill::after,
+.insp-progress-track.status-downloading:not(.is-empty):not(.is-tiny):not(.indeterminate):not(.connecting) .progress-fill::after {
   opacity: 0.92;
 }
 .insp-progress-track.status-downloading:not(.is-empty):not(.indeterminate):not(.connecting) .progress-fill {
@@ -741,6 +737,7 @@ html[data-theme="light"] .progress-track {
   min-width: 0;
   background: transparent;
   border: 1px solid transparent;
+  border-bottom: 1px dashed transparent;
   border-radius: 8px;
   padding: 3px 6px;
   margin-left: -6px;
@@ -749,11 +746,16 @@ html[data-theme="light"] .progress-track {
   font-size: 14px;
   font-weight: 650;
   user-select: text;
+  transition: background 0.16s ease, border-color 0.16s ease;
 }
-.grab-name-input:hover,
+.grab-name-input:hover {
+  background: var(--glass-pill-bg);
+  border-bottom-color: var(--accent-cyan);
+}
 .grab-name-input:focus {
   background: var(--glass-input-bg);
-  border-color: var(--glass-border);
+  border-color: var(--accent-cyan);
+  border-bottom-style: solid;
   outline: none;
 }
 
@@ -837,7 +839,9 @@ html[data-theme="light"] .progress-track {
 
 .settings-grid.single-group {
   grid-template-columns: minmax(0, 1fr);
-  max-width: 760px;
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 .settings-col {

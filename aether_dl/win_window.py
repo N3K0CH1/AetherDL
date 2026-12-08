@@ -178,19 +178,47 @@ def set_windows_app_user_model_id(app_id: str = APP_ID) -> bool:
         return False
 
 
-def acquire_windows_app_mutex(name: str = AETHER_WIN32_MUTEX_NAME) -> int:
-    """Create/open named Win32 mutex so Inno Setup `AppMutex` detects running instances during upgrade/uninstall."""
+def acquire_windows_app_mutex_ex(name: str = AETHER_WIN32_MUTEX_NAME) -> tuple[int, bool]:
+    """Create/open named Win32 mutex and return `(handle, already_exists)` atomically."""
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
     windll = getattr(ctypes, "windll", None)
-    if windll is None or not hasattr(windll, "kernel32"):
-        return 0
-    create_fn = getattr(windll.kernel32, "CreateMutexW", None)
+    k32 = None
+    use_ct_err = False
+    if callable(win_dll_cls) and (os.name == "nt" or sys.platform == "win32"):
+        try:
+            k32 = win_dll_cls("kernel32", use_last_error=True)
+            use_ct_err = True
+        except Exception:  # noqa: BLE001
+            k32 = None
+    if k32 is None and windll is not None and hasattr(windll, "kernel32"):
+        k32 = windll.kernel32
+    if k32 is None:
+        return 0, False
+    create_fn = getattr(k32, "CreateMutexW", None)
     if not callable(create_fn):
-        return 0
+        return 0, False
     try:
         _bind_win32(create_fn, [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p], ctypes.c_void_p)
-        return _ptr_val(create_fn(ctypes.c_void_p(0), 0, name))
+        if use_ct_err:
+            ctypes.set_last_error(0)
+        handle = _ptr_val(create_fn(ctypes.c_void_p(0), 0, name))
+        err = 0
+        if handle:
+            if use_ct_err:
+                err = int(ctypes.get_last_error() or 0)
+            else:
+                gle = getattr(k32, "GetLastError", None)
+                if callable(gle):
+                    err = int(gle() or 0)
+        return handle, bool(handle and err == 183)  # ERROR_ALREADY_EXISTS
     except Exception:  # noqa: BLE001
-        return 0
+        return 0, False
+
+
+def acquire_windows_app_mutex(name: str = AETHER_WIN32_MUTEX_NAME) -> int:
+    """Create/open named Win32 mutex so Inno Setup `AppMutex` detects running instances during upgrade/uninstall."""
+    handle, _exists = acquire_windows_app_mutex_ex(name)
+    return handle
 
 
 def release_windows_app_mutex(handle: int) -> bool:
@@ -1652,14 +1680,27 @@ def run_windows_app(argv: list[str] | None = None) -> int:
     if try_handoff_to_running_instance(eff_argv):
         return 0
 
+    mutex_handle, already_exists = acquire_windows_app_mutex_ex()
+    if already_exists:
+        # A sibling instance owns the named mutex and may still be finishing loopback IPC startup:
+        # poll briefly for handoff before exiting cleanly so rapid double-clicks never launch two instances.
+        handoff_deadline = time.monotonic() + 2.5
+        while time.monotonic() < handoff_deadline:
+            if try_handoff_to_running_instance(eff_argv):
+                break
+            time.sleep(0.08)
+        release_windows_app_mutex(mutex_handle)
+        return 0
+
     if webview is None:
+        release_windows_app_mutex(mutex_handle)
         raise RuntimeError(
             "pywebview is not installed. Run `pip install -r requirements-windows.txt`."
         )
 
     set_windows_app_user_model_id(APP_ID)
     win = WinAetherWindow()
-    win._app_mutex_handle = acquire_windows_app_mutex()
+    win._app_mutex_handle = mutex_handle or acquire_windows_app_mutex()
 
     def _handle_ipc_handoff(args: list[str]) -> None:
         win.focus_window()

@@ -73,6 +73,7 @@ _SPLIT_NUM_RE = re.compile(
     re.IGNORECASE,
 )
 _OLD_RAR_VOL_RE = re.compile(r"^(?P<base>.+?)\.r(?P<num>\d{2})$", re.IGNORECASE)
+_WINZIP_VOL_RE = re.compile(r"^(?P<base>.+?)\.z(?P<num>\d{2})$", re.IGNORECASE)
 _TAR_FILTER_ERR: type[BaseException] = getattr(tarfile, "FilterError", ValueError)
 _TAR_COMPRESSION_ERR: type[BaseException] = getattr(tarfile, "CompressionError", tarfile.ReadError)
 _WIN_MEMBER_RESERVED_RE = re.compile(
@@ -105,6 +106,9 @@ def _split_archive_info(name: str) -> tuple[str, int] | None:
     m = _OLD_RAR_VOL_RE.match(name)
     if m:
         return m.group("base").lower(), int(m.group("num")) + 2
+    m = _WINZIP_VOL_RE.match(name)
+    if m:
+        return m.group("base").lower(), int(m.group("num")) + 1
     return None
 
 
@@ -112,7 +116,7 @@ def _is_extractable_archive_name(name: str) -> bool:
     low = name.lower()
     if low.endswith(ARCHIVE_SUFFIXES):
         return True
-    return bool(_SPLIT_NUM_RE.match(name) or _OLD_RAR_VOL_RE.match(name))
+    return bool(_SPLIT_NUM_RE.match(name) or _OLD_RAR_VOL_RE.match(name) or _WINZIP_VOL_RE.match(name))
 
 
 def _archive_stem(path: Path) -> str:
@@ -779,6 +783,33 @@ _ORIG_SAFE_EXTRACT_ZIP = _safe_extract_zip
 _ORIG_SAFE_EXTRACT_PY7ZR = _safe_extract_py7zr
 
 
+def _merge_staged_tree(stage_dir: Path, dest_dir: Path, *, _dest_root: Path | None = None) -> None:
+    """Move extracted contents from an isolated staging directory into a pre-existing destination folder safely."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    root_res = (_dest_root or dest_dir).resolve()
+    if not dest_dir.resolve().is_relative_to(root_res):
+        raise ValueError("Refusing to merge staged extraction outside destination directory")
+    for child in list(stage_dir.iterdir()):
+        if child.is_symlink():
+            _safe_unlink(child)
+            continue
+        target = dest_dir / child.name
+        if target.is_symlink():
+            _safe_unlink(target)
+        if child.is_dir():
+            if target.exists() and not target.is_dir():
+                _safe_unlink(target)
+            _merge_staged_tree(child, target, _dest_root=root_res)
+            _safe_rmtree(child)
+        else:
+            if target.exists():
+                if target.is_dir():
+                    _safe_rmtree(target)
+                else:
+                    _safe_unlink(target)
+            shutil.move(str(child), str(target))
+
+
 def extract_archive(
     archive_path: Path,
     *,
@@ -786,33 +817,112 @@ def extract_archive(
     register_proc: Callable[[subprocess.Popen[bytes]], None] | None = None,
     unregister_proc: Callable[[subprocess.Popen[bytes]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    _depth: int = 0,
 ) -> Path | None:
     """Auto-extract supported single and multi-part archives into a sibling subfolder."""
     if not archive_path.is_file():
         return None
     name = archive_path.name
-    lower = name.lower()
     if not _is_extractable_archive_name(name):
         return None
 
     split_info = _split_archive_info(name)
     if split_info is not None and split_info[1] > 1:
-        # Continuation volume (.part2.rar, .7z.002, .r00, etc.) — extracted via volume 1
+        # Continuation volume (.part2.rar, .7z.002, .r00, .z01, etc.) — extracted via volume 1
         return None
 
     stem_dir_name = _archive_stem(archive_path)
-    dest_dir = archive_path.parent / stem_dir_name
-    if dest_dir.exists() and not dest_dir.is_dir():
+    parent_res = archive_path.parent.resolve()
+    final_dest_dir = archive_path.parent / stem_dir_name
+    if final_dest_dir.is_symlink() or (final_dest_dir.exists() and not final_dest_dir.is_dir()):
         idx_c = 1
         while True:
             alt_dest = archive_path.parent / (
                 f"{stem_dir_name}_extracted" if idx_c == 1 else f"{stem_dir_name}_extracted_{idx_c}"
             )
-            if not alt_dest.exists() or alt_dest.is_dir():
-                dest_dir = alt_dest
+            if not alt_dest.is_symlink() and (not alt_dest.exists() or alt_dest.is_dir()):
+                final_dest_dir = alt_dest
                 break
             idx_c += 1
-    dest_existed = dest_dir.exists()
+    if not final_dest_dir.resolve().is_relative_to(parent_res):
+        raise ValueError("Refusing to extract archive outside destination directory")
+    dest_existed = final_dest_dir.exists()
+    staged_tmp: Path | None = (
+        archive_path.parent / f".__aether_extract_{uuid.uuid4().hex[:8]}"
+        if dest_existed
+        else None
+    )
+    work_dir = staged_tmp if staged_tmp is not None else final_dest_dir
+    try:
+        res = _extract_archive_into(
+            archive_path,
+            work_dir,
+            dest_existed=False,
+            passwords=passwords,
+            register_proc=register_proc,
+            unregister_proc=unregister_proc,
+            cancel_check=cancel_check,
+        )
+    except BaseException:
+        if staged_tmp is not None and staged_tmp.is_dir():
+            _safe_rmtree(staged_tmp)
+        raise
+
+    if res is None:
+        if staged_tmp is not None and staged_tmp.is_dir():
+            _safe_rmtree(staged_tmp)
+        return None
+
+    if staged_tmp is not None:
+        try:
+            _merge_staged_tree(staged_tmp, final_dest_dir)
+        finally:
+            if staged_tmp.is_dir():
+                _safe_rmtree(staged_tmp)
+
+    # Best-effort bounded nested-archive unwrap (e.g., outer.zip wrapping a single inner.zip/.tar/.7z)
+    if _depth < 2 and final_dest_dir.is_dir():
+        try:
+            entries = [p for p in final_dest_dir.iterdir() if not p.name.startswith(".__aether_")]
+            if (
+                len(entries) == 1
+                and not entries[0].is_symlink()
+                and entries[0].is_file()
+                and _is_extractable_archive_name(entries[0].name)
+                and _split_archive_info(entries[0].name) is None
+            ):
+                try:
+                    extract_archive(
+                        entries[0],
+                        passwords=passwords,
+                        register_proc=register_proc,
+                        unregister_proc=unregister_proc,
+                        cancel_check=cancel_check,
+                        _depth=_depth + 1,
+                    )
+                except (_DownloadCancelled, _InsufficientDiskSpaceError):
+                    raise
+                except Exception:
+                    pass
+        except (_DownloadCancelled, _InsufficientDiskSpaceError):
+            raise
+        except OSError:
+            pass
+    return final_dest_dir
+
+
+def _extract_archive_into(
+    archive_path: Path,
+    dest_dir: Path,
+    *,
+    dest_existed: bool,
+    passwords: list[str] | None = None,
+    register_proc: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    unregister_proc: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path | None:
+    name = archive_path.name
+    lower = name.lower()
 
     def _cleanup_failed_dest() -> None:
         if not dest_existed and dest_dir.is_dir():
@@ -1008,31 +1118,45 @@ def extract_archive(
         return RuntimeError("Archive extraction failed")
 
     if lower.endswith(".zip"):
+        has_winzip_vols = False
+        try:
+            zip_base = archive_path.stem.lower()
+            for sib in archive_path.parent.iterdir():
+                m_wz = _WINZIP_VOL_RE.match(sib.name)
+                if m_wz and m_wz.group("base").lower() == zip_base:
+                    has_winzip_vols = True
+                    break
+        except OSError:
+            pass
+        if has_winzip_vols and not sevenz and not bsdtar_bin:
+            _cleanup_failed_dest()
+            raise RuntimeError("Split .zip/.z01 archives require 7-Zip (7z) or bsdtar to extract")
         unzip_bin = find_binary_fn("unzip")
         unsupported_aes = False
         for pw in candidates:
-            _abort_if_cancelled()
-            _reset_dest_for_attempt()
-            try:
-                extract_zip_fn(archive_path, dest_dir, password=pw, cancel_check=cancel_check)
-                return dest_dir
-            except (_DownloadCancelled, _InsufficientDiskSpaceError):
-                _cleanup_failed_dest()
-                raise
-            except ValueError:
-                _cleanup_failed_dest()
-                raise
-            except NotImplementedError as exc:
-                unsupported_aes = True
-                last_exc = exc
-            except Exception as exc:
+            if not has_winzip_vols:
                 _abort_if_cancelled()
-                last_exc = exc
-                if _is_non_password_fatal(exc):
+                _reset_dest_for_attempt()
+                try:
+                    extract_zip_fn(archive_path, dest_dir, password=pw, cancel_check=cancel_check)
+                    return dest_dir
+                except (_DownloadCancelled, _InsufficientDiskSpaceError):
                     _cleanup_failed_dest()
-                    if isinstance(exc, RuntimeError):
-                        raise
-                    raise RuntimeError(str(exc)) from exc
+                    raise
+                except ValueError:
+                    _cleanup_failed_dest()
+                    raise
+                except NotImplementedError as exc:
+                    unsupported_aes = True
+                    last_exc = exc
+                except Exception as exc:
+                    _abort_if_cancelled()
+                    last_exc = exc
+                    if _is_non_password_fatal(exc):
+                        _cleanup_failed_dest()
+                        if isinstance(exc, RuntimeError):
+                            raise
+                        raise RuntimeError(str(exc)) from exc
 
             if sevenz:
                 _abort_if_cancelled()
@@ -1058,7 +1182,7 @@ def extract_archive(
                     if _is_non_password_fatal(bt_exc):
                         _cleanup_failed_dest()
                         raise
-            if unzip_bin and not unsupported_aes:
+            if unzip_bin and not unsupported_aes and not has_winzip_vols:
                 _abort_if_cancelled()
                 _reset_dest_for_attempt()
                 try:

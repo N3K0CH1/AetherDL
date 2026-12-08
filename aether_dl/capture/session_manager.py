@@ -17,7 +17,7 @@ import uuid
 
 from ..link_analyzer import is_ad_shortener_host
 from ..models import DownloadItem, _sanitize_route_label
-from ..net_utils import USER_AGENT, filename_from_url, sanitize_filename
+from ..net_utils import USER_AGENT, callable_accepts_kwarg, filename_from_url, sanitize_filename
 from .chromium_manager import ChromiumCaptureManager
 from .hooks import (
     _get_glib,
@@ -67,6 +67,7 @@ class CaptureSessionManager:
         self._active_proxy_manager: Any = None
         self._active_chromium_endpoint: tuple[str, str, str] | None = None
         self._session_seq = 0
+        self._cancel_gen = 0
         self._chromium_launch_count = 0
         self._reveal_timer_id: Any = None
         self._settle_timer_id: Any = None
@@ -312,8 +313,13 @@ class CaptureSessionManager:
 
     def cancel_active_session(self) -> bool:
         """Abort the active background capture session cleanly without blocking the UI thread."""
+        with self._lock:
+            self._cancel_gen += 1
         was_open = self.is_window_open()
         self._close_webkit_window()
+        cancel_fn = getattr(self._chromium, "cancel_launch", None)
+        if callable(cancel_fn):
+            cancel_fn()
         if self._chromium.is_running() or self._chromium_launching:
             threading.Thread(
                 target=self._chromium.close_window,
@@ -648,33 +654,46 @@ class CaptureSessionManager:
     ) -> None:
         with self._lock:
             self._chromium_launch_count += 1
+            launch_gen = self._cancel_gen
+        chromium_cgen = getattr(self._chromium, "_launch_cancel_gen", None)
 
         def _worker() -> None:
             try:
-                self._chromium.open_url(
-                    url,
-                    chromium_spec,
-                    save_dir=save_dir,
-                    grabbed_id=grabbed_id,
-                    replace_download_id=replace_download_id,
-                    hidden_first=hidden_first,
-                    unwrap_mode=unwrap_mode,
-                    skip_preintercept=skip_preintercept,
-                    route_spec=route_spec,
-                    proxy_manager=proxy_manager,
-                    chromium_proxy_endpoint=chromium_proxy_endpoint,
-                )
+                with self._lock:
+                    if self._cancel_gen != launch_gen or self._shut_down:
+                        return
+                open_kw: dict[str, Any] = {
+                    "save_dir": save_dir,
+                    "grabbed_id": grabbed_id,
+                    "replace_download_id": replace_download_id,
+                    "hidden_first": hidden_first,
+                    "unwrap_mode": unwrap_mode,
+                    "skip_preintercept": skip_preintercept,
+                    "route_spec": route_spec,
+                    "proxy_manager": proxy_manager,
+                    "chromium_proxy_endpoint": chromium_proxy_endpoint,
+                }
+                if chromium_cgen is not None and callable_accepts_kwarg(self._chromium.open_url, "expected_cancel_gen"):
+                    open_kw["expected_cancel_gen"] = chromium_cgen
+                self._chromium.open_url(url, chromium_spec, **open_kw)
             except Exception as exc:
+                with self._lock:
+                    was_cancelled = self._cancel_gen != launch_gen
+                if was_cancelled or exc.__class__.__name__ == "_CaptureLaunchCancelled":
+                    return
                 if _has_webkit_gtk() and not self._shut_down:
-                    self._run_on_ui(
-                        lambda: self._open_webkit_window(
+                    def _fallback_wk() -> None:
+                        with self._lock:
+                            if self._cancel_gen != launch_gen or self._shut_down:
+                                return
+                        self._open_webkit_window(
                             url,
                             effective_hidden=hidden_first,
                             effective_unwrap=unwrap_mode,
                             chromium_spec=None,
                             route_spec=route_spec,
                         )
-                    )
+                    self._run_on_ui(_fallback_wk)
                 elif not self._shut_down and hasattr(self.bridge, "emit_event"):
                     self.bridge.emit_event(
                         "toast",
@@ -1365,11 +1384,29 @@ class CaptureSessionManager:
                 with self._lock:
                     self._live_downloads.pop(cap_state["id"], None)
                 self._close_webkit_window()
-                self.bridge.on_capture_completed(
-                    cap_state["grabbed_id"],
-                    cap_state["replace_download_id"],
-                )
+                if (
+                    cap_state.get("orig_url")
+                    and not cap_state["grabbed_id"]
+                    and not cap_state["replace_download_id"]
+                    and callable_accepts_kwarg(self.bridge.on_capture_completed, "orig_url")
+                ):
+                    self.bridge.on_capture_completed(
+                        cap_state["grabbed_id"],
+                        cap_state["replace_download_id"],
+                        orig_url=cap_state.get("orig_url", ""),
+                    )
+                else:
+                    self.bridge.on_capture_completed(
+                        cap_state["grabbed_id"],
+                        cap_state["replace_download_id"],
+                    )
                 self.bridge.downloader.enqueue_items([dl_item])
+                force_fn = getattr(self.bridge.downloader, "force_start", None)
+                if callable(force_fn):
+                    try:
+                        force_fn(dl_item.id)
+                    except Exception:
+                        pass
                 self.bridge.emit_event(
                     "toast",
                     {
@@ -1432,10 +1469,22 @@ class CaptureSessionManager:
 
         def _finish_ui_switch() -> bool:
             self._close_webkit_window()
-            self.bridge.on_capture_completed(
-                cap_state["grabbed_id"],
-                cap_state["replace_download_id"],
-            )
+            if (
+                cap_state.get("orig_url")
+                and not cap_state["grabbed_id"]
+                and not cap_state["replace_download_id"]
+                and callable_accepts_kwarg(self.bridge.on_capture_completed, "orig_url")
+            ):
+                self.bridge.on_capture_completed(
+                    cap_state["grabbed_id"],
+                    cap_state["replace_download_id"],
+                    orig_url=cap_state.get("orig_url", ""),
+                )
+            else:
+                self.bridge.on_capture_completed(
+                    cap_state["grabbed_id"],
+                    cap_state["replace_download_id"],
+                )
             if promote_now:
                 self.bridge.downloader.finish_webkit_download(
                     registered.id,
@@ -1484,13 +1533,13 @@ class CaptureSessionManager:
         now = time.monotonic()
         with self._lock:
             cap_state["bytes_received"] += int(data_length)
-            win: list[tuple[float, int]] = cap_state["speed_window"]
-            win.append((now, int(data_length)))
-            cutoff = now - 2.0
-            while win and win[0][0] < cutoff:
-                win.pop(0)
-            span = max(0.25, min(2.0, now - win[0][0])) if len(win) > 1 else 0.5
-            bps = sum(b for _, b in win) / span
+            meter_wk = cap_state.get("_speed_meter")
+            if meter_wk is None:
+                from ..engine.limiter import SpeedMeter
+
+                meter_wk = SpeedMeter()
+                cap_state["_speed_meter"] = meter_wk
+            bps = meter_wk.add(int(data_length), now)
             mode = cap_state.get("handoff_mode")
             dl_item: DownloadItem | None = cap_state.get("dl_item")
             done_b = int(cap_state["bytes_received"])

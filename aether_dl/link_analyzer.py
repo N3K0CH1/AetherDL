@@ -28,7 +28,7 @@ from . import net_utils as _net_utils
 from .cookies import load_cookie_jar, ydl_cookie_opts
 from .debrid import is_debrid_only_host, is_debrid_supported_host, unrestrict_link
 from .host_resolvers import HostCooldownDetected, is_file_host, resolve_file_host
-from .mega_engine import resolve_mega_url
+from .mega_engine import MegaQuotaExceeded, resolve_mega_url
 from .models import GrabbedItem
 from .quotas import host_key_from_url
 from . import torrent_engine as _torrent_engine
@@ -61,10 +61,13 @@ def _call_analyze_torrent_source(
     *,
     raw_bytes: bytes | None = None,
     proxy_url: str | None = None,
+    allow_network_cache: bool = True,
 ) -> list[GrabbedItem]:
     kw: dict[str, Any] = {}
     if raw_bytes is not None:
         kw["raw_bytes"] = raw_bytes
+    if not allow_network_cache and callable_accepts_kwarg(analyze_torrent_source, "allow_network_cache"):
+        kw["allow_network_cache"] = False
     if proxy_url and callable_accepts_kwarg(analyze_torrent_source, "proxy_url"):
         return analyze_torrent_source(url_or_path, proxy_url=proxy_url, **kw)
     return analyze_torrent_source(url_or_path, **kw)
@@ -1334,10 +1337,14 @@ def _ydl_extract(
         ydl_opts["ffmpeg_location"] = ff_bin
     norm_proxy = _normalize_proxy_url(proxy_url)
     eff_local = str((local_address if local_address is not None else _ANALYZER_LOCAL_ADDRESS.get()) or "").strip()
-    if norm_proxy and not _is_loopback_url(url):
+    is_loop = _is_loopback_url(url)
+    if norm_proxy and not is_loop:
         ydl_opts["proxy"] = norm_proxy
-    elif eff_local and not _is_loopback_url(url):
-        ydl_opts["source_address"] = eff_local
+    elif not is_loop:
+        if any(os.environ.get(v) for v in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")):
+            ydl_opts["proxy"] = ""
+        if eff_local:
+            ydl_opts["source_address"] = eff_local
     if cookie_opts:
         ydl_opts.update(cookie_opts)
     try:
@@ -1701,6 +1708,9 @@ def analyze_url(
     proxy_url: str | None = None,
     local_address: str | None = None,
     proxy_bypass_debrid: bool = True,
+    debrid_only: bool = False,
+    allow_magnet_cache: bool = True,
+    allow_direct_ftp: bool = True,
 ) -> list[GrabbedItem]:
     """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, Magnet/.torrent, File Hosts, Media, Webpage) into GrabbedItems."""
     token = _ANALYZER_LOCAL_ADDRESS.set(str(local_address).strip() if local_address else None)
@@ -1716,6 +1726,9 @@ def analyze_url(
             proxy_url=proxy_url,
             local_address=local_address,
             proxy_bypass_debrid=proxy_bypass_debrid,
+            debrid_only=debrid_only,
+            allow_magnet_cache=allow_magnet_cache,
+            allow_direct_ftp=allow_direct_ftp,
         )
     finally:
         _ANALYZER_LOCAL_ADDRESS.reset(token)
@@ -1780,16 +1793,32 @@ def _analyze_url_impl(
     proxy_url: str | None = None,
     local_address: str | None = None,
     proxy_bypass_debrid: bool = True,
+    debrid_only: bool = False,
+    allow_magnet_cache: bool = True,
+    allow_direct_ftp: bool = True,
 ) -> list[GrabbedItem]:
     p_kw = {"proxy_url": proxy_url} if proxy_url else {}
     la_kw = {"local_address": local_address} if local_address else {}
     deb_proxy = proxy_url if not proxy_bypass_debrid else None
+    if debrid_only:
+        # Fail-closed Direct-Debrid path under always_proxy when no healthy proxy exists:
+        # NEVER probe/scrape/resolve the target origin over the real IP; only query the Debrid API if configured.
+        if debrid_provider and debrid_provider != "none" and debrid_api_key.strip():
+            if (
+                is_debrid_only_host(url)
+                or is_file_host(url)
+                or _call_is_debrid_supported(url, debrid_provider, debrid_api_key, proxy_url=deb_proxy)
+            ):
+                deb_item = _call_unrestrict_debrid(debrid_provider, debrid_api_key, url, proxy_url=deb_proxy)
+                if deb_item is not None and deb_item.status == "ready":
+                    return [deb_item]
+        return []
     low = url.lower()
     if low.startswith("data:"):
         return _analyze_data_uri(url)
 
     if low.startswith("magnet:"):
-        return _call_analyze_torrent_source(url, proxy_url=proxy_url)
+        return _call_analyze_torrent_source(url, proxy_url=proxy_url, allow_network_cache=allow_magnet_cache)
 
     local_tor_path = _resolve_local_torrent_candidate(url)
     if local_tor_path is not None:
@@ -1863,16 +1892,63 @@ def _analyze_url_impl(
 
     parsed_orig = urlparse(url)
     if parsed_orig.scheme.lower() in ("ftp", "ftps"):
+        if not allow_direct_ftp:
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=url,
+                    filename=filename_from_url(url) or "ftp_file",
+                    package_name="FTP",
+                    size_bytes=0,
+                    engine="ftp",
+                    category="other",
+                    selected=False,
+                    status="error",
+                    error="Always-Proxy mode blocks direct FTP/FTPS connections to prevent real-IP leaks. Switch Proxy Mode to Auto-Rotate or Off, or exclude this host in Proxy Hosts Filter.",
+                )
+            ]
         return _analyze_ftp(url)
 
     host_orig = (parsed_orig.hostname or "").lower()
     if host_orig in ("mega.nz", "mega.co.nz") or host_orig.endswith((".mega.nz", ".mega.co.nz")):
+        has_debrid = bool(debrid_provider and debrid_provider != "none" and debrid_api_key.strip())
         try:
-            return resolve_mega_url(url, **p_kw, **la_kw)
-        except TypeError as exc:
-            if "local_address" not in str(exc):
-                raise
-            return resolve_mega_url(url, **p_kw)
+            try:
+                mega_items = resolve_mega_url(url, **p_kw, **la_kw)
+            except TypeError as exc:
+                if "local_address" not in str(exc):
+                    raise
+                mega_items = resolve_mega_url(url, **p_kw)
+        except MegaQuotaExceeded as exc:
+            if has_debrid:
+                deb_mega = unrestrict_link(debrid_provider, debrid_api_key, url, proxy_url=deb_proxy)
+                if deb_mega is not None and deb_mega.status == "ready":
+                    return [deb_mega]
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=url,
+                    filename="mega_download",
+                    package_name="MEGA",
+                    size_bytes=0,
+                    engine="mega",
+                    category="other",
+                    selected=False,
+                    status="error",
+                    error=str(exc),
+                    host_key="mega",
+                )
+            ]
+        if (
+            has_debrid
+            and mega_items
+            and all(it.status == "error" for it in mega_items)
+            and any("quota" in (it.error or "").lower() or "bandwidth" in (it.error or "").lower() for it in mega_items)
+        ):
+            deb_mega = unrestrict_link(debrid_provider, debrid_api_key, url, proxy_url=deb_proxy)
+            if deb_mega is not None and deb_mega.status == "ready":
+                return [deb_mega]
+        return mega_items
 
     # Fast-path direct known video/audio hosts before eagerly parsing HTTP cookie jars (yt-dlp uses ydl_cookie_opts),
     # except outbound redirectors such as l.facebook.com / l.instagram.com / out.reddit.com which must unwrap first.
@@ -1907,8 +1983,23 @@ def _analyze_url_impl(
     url = unwrapped_url
     low_unwrapped = url.lower()
     if low_unwrapped.startswith("magnet:"):
-        return _call_analyze_torrent_source(url, proxy_url=proxy_url)
+        return _call_analyze_torrent_source(url, proxy_url=proxy_url, allow_network_cache=allow_magnet_cache)
     if low_unwrapped.startswith(("ftp://", "ftps://")):
+        if not allow_direct_ftp:
+            return [
+                GrabbedItem(
+                    url=url,
+                    resolved_url=url,
+                    filename=filename_from_url(url) or "ftp_file",
+                    package_name="FTP",
+                    size_bytes=0,
+                    engine="ftp",
+                    category="other",
+                    selected=False,
+                    status="error",
+                    error="Always-Proxy mode blocks direct FTP/FTPS connections to prevent real-IP leaks. Switch Proxy Mode to Auto-Rotate or Off, or exclude this host in Proxy Hosts Filter.",
+                )
+            ]
         return _analyze_ftp(url)
 
     # 1. Dedicated file host resolvers (MEGA, MediaFire, Google Drive, GoFile, Pixeldrain, Yandex, pCloud, Debrid, etc.)

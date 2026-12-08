@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import http.cookiejar
 import inspect
 import ipaddress
@@ -13,7 +14,14 @@ import mimetypes
 import os
 import re
 import socket
+try:
+    import ssl
+except ImportError:  # pragma: no cover (e.g. win32 platform spoof on Linux CPython)
+    ssl = None  # type: ignore[assignment]
+import sys
 import threading
+import time
+import weakref
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from urllib.parse import quote, unquote, urlparse
@@ -298,6 +306,15 @@ def _can_reuse_probe_client(client: Any, url: str, norm_proxy: str | None, clean
     return True
 
 
+# Raise httpcore's default 64 KiB read slice to 256 KiB to cut syscall & Python loop overhead at 100+ MB/s.
+try:
+    import httpcore._sync.http11 as _hc_h11
+
+    if getattr(_hc_h11.HTTP11Connection, "READ_NUM_BYTES", 0) < 262144:
+        _hc_h11.HTTP11Connection.READ_NUM_BYTES = 262144
+except Exception:
+    pass
+
 _TCP_NODELAY_OPT: tuple[int, int, int] | None = (
     (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     if hasattr(socket, "IPPROTO_TCP") and hasattr(socket, "TCP_NODELAY")
@@ -305,8 +322,378 @@ _TCP_NODELAY_OPT: tuple[int, int, int] | None = (
 )
 
 
-def configure_client_tcp_nodelay(client: Any) -> Any:
-    """Enable TCP_NODELAY on underlying httpcore connection pools without failing on mock transports."""
+def _build_platform_socket_options() -> list[tuple[int, int, int]]:
+    """Build platform-safe TCP options: TCP_NODELAY + SO_KEEPALIVE everywhere; 2 MiB SO_RCVBUF on Windows ONLY.
+
+    CRITICAL: Never set SO_RCVBUF on Linux (doing so disables kernel TCP auto-tuning up to 32 MiB).
+    """
+    opts: list[tuple[int, int, int]] = []
+    if _TCP_NODELAY_OPT is not None:
+        opts.append(_TCP_NODELAY_OPT)
+    if hasattr(socket, "SOL_SOCKET") and hasattr(socket, "SO_KEEPALIVE"):
+        opts.append((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1))
+    if sys.platform != "win32" and hasattr(socket, "IPPROTO_TCP"):
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15))
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5))
+        if hasattr(socket, "TCP_KEEPCNT"):
+            opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3))
+    if sys.platform == "win32" and hasattr(socket, "SOL_SOCKET") and hasattr(socket, "SO_RCVBUF"):
+        opts.append((socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024))
+    return opts
+
+
+_PLATFORM_SOCKET_OPTIONS: tuple[tuple[int, int, int], ...] = tuple(_build_platform_socket_options())
+
+
+# ── Single-flight 60s DNS Cache & LRU TLS Session Cache (Direct connections only) ──────────
+_DNS_CACHE_TTL_S = 60.0
+_DNS_CACHE_MAX = 512
+_DNS_LOCK = threading.Lock()
+_DNS_CACHE: OrderedDict[tuple[str, int, int], tuple[float, list[Any]]] = OrderedDict()
+_DNS_INFLIGHT: dict[tuple[str, int, int], threading.Event] = {}
+
+_TLS_SESS_MAX = 256
+_TLS_SESS_LOCK = threading.Lock()
+_TLS_SESS_CACHE: weakref.WeakKeyDictionary[Any, OrderedDict[tuple[str, int], Any]] = weakref.WeakKeyDictionary()
+
+
+def _is_ip_literal_or_loopback(host: str) -> bool:
+    h = (host or "").strip().strip("[]").lower()
+    if not h or h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
+def _dns_cache_lookup(host: str, port: int, family: int) -> list[Any]:
+    """Single-flight 60s TTL DNS lookup so 32 cold-start workers issue 1 getaddrinfo instead of 32."""
+    key = (host.lower(), int(port), int(family))
+    now = time.monotonic()
+    while True:
+        with _DNS_LOCK:
+            entry = _DNS_CACHE.get(key)
+            if entry is not None and (now - entry[0]) < _DNS_CACHE_TTL_S:
+                _DNS_CACHE.move_to_end(key)
+                return list(entry[1])
+            inflight = _DNS_INFLIGHT.get(key)
+            if inflight is None:
+                inflight = threading.Event()
+                _DNS_INFLIGHT[key] = inflight
+                is_owner = True
+            else:
+                is_owner = False
+        if not is_owner:
+            inflight.wait(timeout=5.0)
+            now = time.monotonic()
+            with _DNS_LOCK:
+                entry = _DNS_CACHE.get(key)
+                if entry is not None and (now - entry[0]) < _DNS_CACHE_TTL_S:
+                    _DNS_CACHE.move_to_end(key)
+                    return list(entry[1])
+            return socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+        try:
+            infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+            with _DNS_LOCK:
+                _DNS_CACHE[key] = (time.monotonic(), list(infos))
+                _DNS_CACHE.move_to_end(key)
+                while len(_DNS_CACHE) > _DNS_CACHE_MAX:
+                    _DNS_CACHE.popitem(last=False)
+            return infos
+        finally:
+            with _DNS_LOCK:
+                _DNS_INFLIGHT.pop(key, None)
+            inflight.set()
+
+
+def _dns_cache_evict(host: str, port: int, family: int) -> None:
+    key = (host.lower(), int(port), int(family))
+    with _DNS_LOCK:
+        _DNS_CACHE.pop(key, None)
+
+
+def clear_network_caches() -> None:
+    """Clear in-process DNS and TLS session caches (e.g. after IP reconnect or network change)."""
+    with _DNS_LOCK:
+        _DNS_CACHE.clear()
+    with _TLS_SESS_LOCK:
+        _TLS_SESS_CACHE.clear()
+
+
+def _tls_session_get(host: str, port: int, ssl_context: Any) -> Any:
+    key = (host.lower(), int(port))
+    with _TLS_SESS_LOCK:
+        try:
+            bucket = _TLS_SESS_CACHE.get(ssl_context)
+        except TypeError:
+            return None
+        if bucket is None:
+            return None
+        sess = bucket.get(key)
+        if sess is not None:
+            bucket.move_to_end(key)
+        return sess
+
+
+def _tls_session_put(host: str, port: int, ssl_context: Any, sess: Any) -> None:
+    if sess is None or not host or ssl_context is None:
+        return
+    key = (host.lower(), int(port))
+    with _TLS_SESS_LOCK:
+        try:
+            bucket = _TLS_SESS_CACHE.get(ssl_context)
+            if bucket is None:
+                bucket = OrderedDict()
+                _TLS_SESS_CACHE[ssl_context] = bucket
+        except TypeError:
+            return
+        bucket[key] = sess
+        bucket.move_to_end(key)
+        while len(bucket) > _TLS_SESS_MAX:
+            bucket.popitem(last=False)
+
+
+def _tls_session_evict(host: str, port: int, ssl_context: Any) -> None:
+    if not host or ssl_context is None:
+        return
+    key = (host.lower(), int(port))
+    with _TLS_SESS_LOCK:
+        try:
+            bucket = _TLS_SESS_CACHE.get(ssl_context)
+        except TypeError:
+            return
+        if bucket is not None:
+            bucket.pop(key, None)
+
+
+if ssl is not None:
+
+    class _ThreadSafeSSLContext(ssl.SSLContext):
+        """SSLContext subclass preventing httpcore's concurrent set_alpn_protocols() mutation race across worker threads."""
+
+        def __init__(self, protocol: int = ssl.PROTOCOL_TLS_CLIENT) -> None:
+            # ssl.SSLContext.__new__ consumes `protocol`; super().__init__() (object.__init__) takes no arguments.
+            super().__init__()
+            self.options |= getattr(ssl, "OP_NO_COMPRESSION", 0)
+            self._alpn_lock = threading.Lock()
+            self._fixed_alpn: tuple[str, ...] = ()
+
+        def set_alpn_protocols(self, alpn_protocols: Any) -> None:  # type: ignore[override]
+            tup = tuple(alpn_protocols)
+            if tup == self._fixed_alpn:
+                return
+            with self._alpn_lock:
+                if tup == self._fixed_alpn:
+                    return
+                super().set_alpn_protocols(list(tup))
+                self._fixed_alpn = tup
+else:
+    _ThreadSafeSSLContext = None  # type: ignore[assignment,misc]
+
+
+_UNSET_TIMEOUT = object()
+
+try:
+    import httpcore as _httpcore
+    from httpcore._backends.sync import SyncBackend as _BaseSyncBackend, SyncStream as _BaseSyncStream
+    from httpcore._exceptions import (
+        ConnectError as _HCConnectError,
+        ConnectTimeout as _HCConnectTimeout,
+        ReadError as _HCReadError,
+        ReadTimeout as _HCReadTimeout,
+        WriteError as _HCWriteError,
+        WriteTimeout as _HCWriteTimeout,
+        map_exceptions as _hc_map_exceptions,
+    )
+
+    class _FastSyncStream(_BaseSyncStream):
+        """SyncStream with cached settimeout, TLS session resumption, and optional interruptible soft-stall read slices."""
+
+        def __init__(self, sock: socket.socket, *, peer_port: int = 0) -> None:
+            super().__init__(sock)
+            self._last_timeout: Any = _UNSET_TIMEOUT
+            self._peer_port: int = int(peer_port or 0)
+            self._stop_check: Callable[[], bool] | None = None
+            self._stall_timeout_fn: Callable[[], float] | None = None
+
+        def _set_timeout_cached(self, timeout: float | None) -> None:
+            if timeout != self._last_timeout:
+                self._sock.settimeout(timeout)
+                self._last_timeout = timeout
+
+        def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+            stop_fn = self._stop_check
+            stall_fn = self._stall_timeout_fn
+            if stop_fn is None and stall_fn is None:
+                with _hc_map_exceptions({socket.timeout: _HCReadTimeout, OSError: _HCReadError}):
+                    self._set_timeout_cached(timeout)
+                    return self._sock.recv(max_bytes)
+
+            # Slice long blocking reads into <= 2.0s ticks so Pause/Cancel is fast and stalled workers recycle quickly.
+            start = time.monotonic()
+            base_limit = float(timeout) if (timeout is not None and timeout > 0) else 30.0
+            with _hc_map_exceptions({socket.timeout: _HCReadTimeout, OSError: _HCReadError}):
+                while True:
+                    if stop_fn is not None and stop_fn():
+                        raise socket.timeout("Transfer stopped")
+                    eff_limit = base_limit
+                    if stall_fn is not None:
+                        try:
+                            st_val = float(stall_fn())
+                            if st_val > 0.0:
+                                eff_limit = min(eff_limit, st_val)
+                        except Exception:
+                            pass
+                    elapsed = time.monotonic() - start
+                    rem = eff_limit - elapsed
+                    if rem <= 0.0:
+                        raise socket.timeout("Read stalled")
+                    slice_t = min(2.0, max(0.2, rem))
+                    self._set_timeout_cached(slice_t)
+                    try:
+                        return self._sock.recv(max_bytes)
+                    except socket.timeout:
+                        if stop_fn is not None and stop_fn():
+                            raise
+                        if (time.monotonic() - start) >= eff_limit:
+                            raise
+                        continue
+
+        def write(self, buffer: bytes, timeout: float | None = None) -> None:
+            if not buffer:
+                return
+            with _hc_map_exceptions({socket.timeout: _HCWriteTimeout, OSError: _HCWriteError}):
+                self._set_timeout_cached(timeout)
+                mv = memoryview(buffer)
+                total = len(mv)
+                sent = 0
+                while sent < total:
+                    n = self._sock.send(mv[sent:])
+                    if n <= 0:
+                        raise OSError("Socket closed during write")
+                    sent += n
+
+        def start_tls(
+            self,
+            ssl_context: Any,
+            server_hostname: str | None = None,
+            timeout: float | None = None,
+        ) -> Any:
+            if ssl is None or isinstance(self._sock, ssl.SSLSocket):
+                return super().start_tls(ssl_context, server_hostname=server_hostname, timeout=timeout)
+            host_key = str(server_hostname or "")
+            cached_sess = _tls_session_get(host_key, self._peer_port, ssl_context) if host_key else None
+            with _hc_map_exceptions({socket.timeout: _HCConnectTimeout, OSError: _HCConnectError}):
+                try:
+                    self._set_timeout_cached(timeout)
+                    if cached_sess is not None:
+                        try:
+                            sock = ssl_context.wrap_socket(
+                                self._sock, server_hostname=server_hostname, session=cached_sess
+                            )
+                        except ValueError:
+                            _tls_session_evict(host_key, self._peer_port, ssl_context)
+                            sock = ssl_context.wrap_socket(self._sock, server_hostname=server_hostname)
+                        except ssl.SSLError:
+                            _tls_session_evict(host_key, self._peer_port, ssl_context)
+                            raise
+                    else:
+                        sock = ssl_context.wrap_socket(self._sock, server_hostname=server_hostname)
+                except Exception:
+                    self.close()
+                    raise
+            try:
+                sess = getattr(sock, "session", None)
+                if sess is not None and host_key:
+                    _tls_session_put(host_key, self._peer_port, ssl_context, sess)
+            except Exception:
+                pass
+            return _FastSyncStream(sock, peer_port=self._peer_port)
+
+    class _FastSyncBackend(_BaseSyncBackend):
+        """SyncBackend with single-flight 60s DNS caching and TLS session resumption for direct sockets."""
+
+        @staticmethod
+        def _apply_socket_options(sock: socket.socket, opts: list[Any]) -> None:
+            for option in opts:
+                try:
+                    sock.setsockopt(*option)
+                except OSError:
+                    pass
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+        def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: Any = None,
+        ) -> Any:
+            opts = list(socket_options) if socket_options else []
+            source_address = None if local_address is None else (local_address, 0)
+            family = 0
+            if local_address:
+                try:
+                    family = (
+                        socket.AF_INET6
+                        if isinstance(ipaddress.ip_address(local_address.strip("[]")), ipaddress.IPv6Address)
+                        else socket.AF_INET
+                    )
+                except ValueError:
+                    family = 0
+
+            use_cache = not _is_ip_literal_or_loopback(host)
+            with _hc_map_exceptions({socket.timeout: _HCConnectTimeout, OSError: _HCConnectError}):
+                sock: socket.socket | None = None
+                infos = _dns_cache_lookup(host, port, family) if use_cache else socket.getaddrinfo(
+                    host, port, family, socket.SOCK_STREAM
+                )
+                last_err: OSError | None = None
+                for af, socktype, proto, _canon, sa in infos:
+                    cand: socket.socket | None = None
+                    try:
+                        cand = socket.socket(af, socktype, proto)
+                        # Apply SO_RCVBUF / SO_KEEPALIVE / TCP_NODELAY BEFORE connect() so RFC 7323 window scaling negotiates in SYN
+                        self._apply_socket_options(cand, opts)
+                        if timeout is not None:
+                            cand.settimeout(timeout)
+                        if source_address is not None:
+                            cand.bind(source_address)
+                        cand.connect(sa)
+                        sock = cand
+                        break
+                    except OSError as exc:
+                        last_err = exc
+                        if cand is not None:
+                            try:
+                                cand.close()
+                            except OSError:
+                                pass
+                if sock is None:
+                    if use_cache:
+                        _dns_cache_evict(host, port, family)
+                    if last_err is not None:
+                        raise last_err
+                    raise OSError(f"getaddrinfo returned an empty list for {host}:{port}")
+            return _FastSyncStream(sock, peer_port=port)
+
+    _FAST_SYNC_BACKEND = _FastSyncBackend()
+except Exception:
+    _httpcore = None  # type: ignore[assignment]
+    _FastSyncStream = None  # type: ignore[assignment]
+    _FAST_SYNC_BACKEND = None
+
+
+def configure_client_tcp_nodelay(client: Any, *, enable_fast_backend: bool = True) -> Any:
+    """Enable platform-safe TCP options (TCP_NODELAY, SO_KEEPALIVE, Windows SO_RCVBUF) and direct DNS/TLS caching."""
     if client is None or _TCP_NODELAY_OPT is None:
         return client
     transports: list[Any] = []
@@ -323,26 +710,52 @@ def configure_client_tcp_nodelay(client: Any) -> Any:
         if pool is not None and hasattr(pool, "_socket_options"):
             try:
                 existing = list(getattr(pool, "_socket_options", None) or [])
-                if _TCP_NODELAY_OPT not in existing:
-                    existing.append(_TCP_NODELAY_OPT)
+                changed = False
+                for opt in _PLATFORM_SOCKET_OPTIONS:
+                    if opt not in existing:
+                        existing.append(opt)
+                        changed = True
+                if changed:
                     pool._socket_options = existing
+            except Exception:
+                pass
+        if (
+            enable_fast_backend
+            and _FAST_SYNC_BACKEND is not None
+            and pool is not None
+            and type(getattr(pool, "_network_backend", None)).__name__ == "SyncBackend"
+            and type(pool).__name__ == "ConnectionPool"
+        ):
+            try:
+                pool._network_backend = _FAST_SYNC_BACKEND
             except Exception:
                 pass
     return client
 
 
-def apply_stream_tcp_nodelay(resp: Any) -> None:
-    """Apply TCP_NODELAY directly to an active httpx response stream socket when available (safe no-op on mocks)."""
-    if resp is None or _TCP_NODELAY_OPT is None:
+def apply_stream_tcp_nodelay(
+    resp: Any,
+    *,
+    stop_check: Callable[[], bool] | None = None,
+    stall_timeout_fn: Callable[[], float] | None = None,
+) -> None:
+    """Apply TCP_NODELAY and optional interruptible soft-stall hooks to an active httpx response stream."""
+    if resp is None:
         return
     try:
         exts = getattr(resp, "extensions", None)
         net_stream = exts.get("network_stream") if isinstance(exts, dict) else None
-        extra_fn = getattr(net_stream, "get_extra_info", None)
-        raw_sock = extra_fn("socket") if callable(extra_fn) else None
-        setsockopt_fn = getattr(raw_sock, "setsockopt", None)
-        if callable(setsockopt_fn):
-            setsockopt_fn(*_TCP_NODELAY_OPT)
+        if net_stream is not None and (stop_check is not None or stall_timeout_fn is not None):
+            if hasattr(net_stream, "_stop_check"):
+                net_stream._stop_check = stop_check
+            if hasattr(net_stream, "_stall_timeout_fn"):
+                net_stream._stall_timeout_fn = stall_timeout_fn
+        if _TCP_NODELAY_OPT is not None:
+            extra_fn = getattr(net_stream, "get_extra_info", None)
+            raw_sock = extra_fn("socket") if callable(extra_fn) else None
+            setsockopt_fn = getattr(raw_sock, "setsockopt", None)
+            if callable(setsockopt_fn):
+                setsockopt_fn(*_TCP_NODELAY_OPT)
     except Exception:
         pass
 
@@ -352,7 +765,7 @@ _SHARED_SSL_CTX: dict[bool, Any] = {}
 
 
 def _default_ssl_context(http2: bool = False) -> Any:
-    """Return a cached default TLS context so multi-chunk workers never re-load Windows/certifi CA stores."""
+    """Return a cached thread-safe TLS context so multi-chunk workers never reload CA stores or race on ALPN."""
     key = bool(http2)
     cached = _SHARED_SSL_CTX.get(key)
     if cached is not None:
@@ -360,7 +773,25 @@ def _default_ssl_context(http2: bool = False) -> Any:
     with _SSL_CTX_LOCK:
         cached = _SHARED_SSL_CTX.get(key)
         if cached is None:
-            cached = httpx.create_ssl_context(http2=key)
+            try:
+                if ssl is None or _ThreadSafeSSLContext is None:
+                    raise RuntimeError("ssl unavailable")
+                import certifi
+
+                ctx = _ThreadSafeSSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.load_verify_locations(cafile=certifi.where())
+                ctx.check_hostname = True
+                ctx.verify_mode = ssl.CERT_REQUIRED
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.set_alpn_protocols(["h2", "http/1.1"] if key else ["http/1.1"])
+                cached = ctx
+            except Exception:
+                cached = httpx.create_ssl_context()
+                if key:
+                    try:
+                        cached.set_alpn_protocols(["h2", "http/1.1"])
+                    except Exception:
+                        pass
             _SHARED_SSL_CTX[key] = cached
         return cached
 
@@ -372,7 +803,7 @@ def make_http_client(
     target_url: str = "",
     **kwargs: Any,
 ) -> httpx.Client:
-    """Construct an httpx.Client honoring loopback bypass, dual-stack local_address binding, remote-DNS proxy normalization, and TCP_NODELAY."""
+    """Construct an httpx.Client honoring loopback bypass, dual-stack local_address binding, remote-DNS proxy normalization, TCP options, and direct DNS/TLS caching."""
     if "verify" not in kwargs and "SSL_CERT_FILE" not in os.environ and "SSL_CERT_DIR" not in os.environ:
         try:
             kwargs["verify"] = _default_ssl_context(bool(kwargs.get("http2", False)))
@@ -381,12 +812,13 @@ def make_http_client(
     if target_url and is_loopback_url(target_url):
         kwargs["proxy"] = None
         kwargs["trust_env"] = False
-        return configure_client_tcp_nodelay(httpx.Client(**kwargs))
+        return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=True)
     norm_proxy = normalize_proxy_url(proxy_url)
     if norm_proxy is not None:
         kwargs["proxy"] = norm_proxy
         kwargs["trust_env"] = False
-        return configure_client_tcp_nodelay(httpx.Client(**kwargs))
+        # Preserve proxy DNS privacy: disable direct DNS cache backend on proxied clients
+        return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=False)
     clean_local = str(local_address or "").strip()
     if clean_local and "transport" not in kwargs:
         kwargs["proxy"] = None
@@ -403,7 +835,7 @@ def make_http_client(
         if "limits" in kwargs and kwargs["limits"] is not None:
             tr_kwargs["limits"] = kwargs["limits"]
         kwargs["transport"] = httpx.HTTPTransport(**tr_kwargs)
-    return configure_client_tcp_nodelay(httpx.Client(**kwargs))
+    return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=True)
 
 
 def extract_probe_info(resp: httpx.Response) -> dict[str, Any]:

@@ -233,8 +233,9 @@ class RtorrentSessionManager:
                     "network.port_random.set = no\n"
                     f"{fd_limit_rc}"
                     "pieces.memory.max.set = 2048M\n"
-                    "network.receive_buffer.size.set = 4M\n"
-                    "network.send_buffer.size.set = 4M\n"
+                    # Leave receive/send buffers at 0 so Linux kernel TCP auto-tuning scales freely up to tcp_rmem max
+                    "network.receive_buffer.size.set = 0\n"
+                    "network.send_buffer.size.set = 0\n"
                     f"dht.port.set = {lport}\n"
                     f"dht.mode.set = {'on' if enable_dht else 'off'}\n"
                     f"protocol.pex.set = {'yes' if enable_dht else 'no'}\n"

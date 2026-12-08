@@ -382,10 +382,55 @@ def _init_linux_fallocate() -> Any:
 
 _ORIG_LINUX_FALLOCATE = _init_linux_fallocate()
 _LINUX_FALLOCATE = _ORIG_LINUX_FALLOCATE
+_FSCTL_SET_SPARSE = 0x000900C4
+
+
+def _is_disk_full_error(exc: BaseException) -> bool:
+    """Return True when an OSError represents ENOSPC / Windows ERROR_DISK_FULL (112)."""
+    return isinstance(exc, OSError) and (
+        exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
+    )
+
+
+def _mark_windows_sparse(fd: int) -> None:
+    """Mark an NTFS file sparse via FSCTL_SET_SPARSE so high-offset multi-chunk writes never trigger synchronous VDL zero-fills."""
+    if sys.platform != "win32":
+        return
+    try:
+        msvcrt_mod = sys.modules.get("msvcrt")
+        if msvcrt_mod is None:
+            import msvcrt as msvcrt_mod  # type: ignore[import-not-found]
+        get_osf = getattr(msvcrt_mod, "get_osfhandle", None)
+        if not callable(get_osf):
+            return
+        os_handle = get_osf(fd)
+        if not isinstance(os_handle, int) or os_handle in (0, -1):
+            return
+        k32, _ = _get_win32_io_kernel32()
+        dev_io = getattr(k32, "DeviceIoControl", None) if k32 is not None else None
+        if callable(dev_io):
+            if isinstance(dev_io, _CFUNC_PTR_TYPE) and getattr(dev_io, "argtypes", None) is None:
+                with _WIN_IO_LOCK:
+                    if getattr(dev_io, "argtypes", None) is None:
+                        dev_io.argtypes = [
+                            ctypes.c_void_p,
+                            ctypes.c_uint32,
+                            ctypes.c_void_p,
+                            ctypes.c_uint32,
+                            ctypes.c_void_p,
+                            ctypes.c_uint32,
+                            ctypes.POINTER(ctypes.c_uint32),
+                            ctypes.c_void_p,
+                        ]
+                        dev_io.restype = ctypes.c_int
+            bytes_ret = ctypes.c_uint32(0)
+            dev_io(os_handle, _FSCTL_SET_SPARSE, None, 0, None, 0, ctypes.byref(bytes_ret), None)
+    except Exception:
+        pass
 
 
 def _fast_preallocate(fd: int, total_bytes: int) -> None:
-    """Reserve contiguous extents instantly via Linux fallocate(2), falling back safely to ftruncate."""
+    """Reserve extents instantly (Linux fallocate, Windows NTFS FSCTL_SET_SPARSE + ftruncate, macOS F_PREALLOCATE)."""
     if total_bytes <= 0:
         return
     try:
@@ -408,11 +453,28 @@ def _fast_preallocate(fd: int, total_bytes: int) -> None:
                 f"Not enough disk space to preallocate {total_bytes / (1024 * 1024):.1f} MB"
             )
         # EOPNOTSUPP / EINVAL / ENOSYS on exFAT, FAT32, FUSE, tmpfs -> instant fallback to ftruncate
+    if sys.platform == "win32" and cur_size < total_bytes:
+        _mark_windows_sparse(fd)
+    elif sys.platform == "darwin" and cur_size < total_bytes:
+        try:
+            import fcntl
+            import struct
+
+            f_preallocate = getattr(fcntl, "F_PREALLOCATE", 42)
+            # struct fstore { unsigned int fst_flags; int fst_posmode; off_t fst_offset; off_t fst_length; off_t fst_bytesalloc; }
+            fstore = struct.pack("Iiqqq", 0x00000002, 3, 0, int(total_bytes - cur_size), 0)
+            try:
+                fcntl.fcntl(fd, f_preallocate, fstore)
+            except OSError:
+                fstore_all = struct.pack("Iiqqq", 0x00000004, 3, 0, int(total_bytes - cur_size), 0)
+                fcntl.fcntl(fd, f_preallocate, fstore_all)
+        except Exception:
+            pass
     if cur_size != total_bytes:
         try:
             os.ftruncate(fd, total_bytes)
         except OSError as exc:
-            if exc.errno == errno.ENOSPC or getattr(exc, "winerror", 0) == 112:
+            if _is_disk_full_error(exc):
                 raise _InsufficientDiskSpaceError(
                     f"Not enough disk space to allocate {total_bytes / (1024 * 1024):.1f} MB"
                 ) from exc
@@ -473,11 +535,12 @@ def _pwrite_all(
         return written
 
     if os.name == "nt":
-        msvcrt_mod = None
-        try:
-            import msvcrt as msvcrt_mod  # type: ignore[import-not-found]
-        except ImportError:
-            msvcrt_mod = None
+        msvcrt_mod = sys.modules.get("msvcrt")
+        if msvcrt_mod is None:
+            try:
+                import msvcrt as msvcrt_mod  # type: ignore[import-not-found]
+            except ImportError:
+                msvcrt_mod = None
         kernel32, use_ct_err = _get_win32_io_kernel32()
         get_osf = getattr(msvcrt_mod, "get_osfhandle", None) if msvcrt_mod is not None else None
         write_file = getattr(kernel32, "WriteFile", None) if kernel32 is not None else None
@@ -500,17 +563,23 @@ def _pwrite_all(
                 while written < total:
                     cur_off = offset + written
                     step = min(total - written, 0x40000000)
-                    chunk_bytes = bytes(view[written : written + step])
+                    if isinstance(data, bytes) and written == 0 and step == total:
+                        chunk_arg: Any = data
+                    elif use_ct_err and not view.readonly:
+                        chunk_arg = (ctypes.c_char * step).from_buffer(view, written)
+                    else:
+                        chunk_arg = bytes(view[written : written + step])
                     ov = _WinOverlapped()
                     ov.Offset = cur_off & 0xFFFFFFFF
                     ov.OffsetHigh = (cur_off >> 32) & 0xFFFFFFFF
                     n_written = ctypes.c_uint32(0)
+                    ptr_fn = ctypes.byref if use_ct_err else ctypes.pointer
                     ok = write_file(
                         handle_val,
-                        chunk_bytes,
-                        len(chunk_bytes),
-                        ctypes.pointer(n_written),
-                        ctypes.pointer(ov),
+                        chunk_arg,
+                        step,
+                        ptr_fn(n_written),
+                        ptr_fn(ov),
                     )
                     if not ok:
                         win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
@@ -522,7 +591,7 @@ def _pwrite_all(
                                         if tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
                                             get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
                                             get_ov.restype = ctypes.c_int
-                                ok = get_ov(handle_val, ctypes.pointer(ov), ctypes.pointer(n_written), 1)
+                                ok = get_ov(handle_val, ptr_fn(ov), ptr_fn(n_written), 1)
                                 if not ok:
                                     win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
                         if not ok:

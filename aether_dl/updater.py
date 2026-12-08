@@ -598,12 +598,11 @@ def update_packages(
             "--no-input",
             "--disable-pip-version-check",
         ]
-        pip_env: dict[str, str] | None = None
+        pip_env: dict[str, str] = dict(os.environ)
+        for env_k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "PIP_PROXY"):
+            pip_env.pop(env_k, None)
         if eff_pip_proxy:
             base_pip.extend(["--proxy", eff_pip_proxy])
-            pip_env = dict(os.environ)
-            for env_k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "PIP_PROXY"):
-                pip_env.pop(env_k, None)
         output_chunks: list[str] = []
         succeeded_names: list[str] = []
         optional_warnings: list[str] = []

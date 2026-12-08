@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import os
 import secrets
+import sys
 import threading
 import time
 from typing import Any
@@ -42,6 +43,7 @@ class LibtorrentSessionManager:
         self._meta_times: dict[str, tuple[Any, ...]] = {}
         self._private_gids: set[str] = set()
         self._saved_meta_gids: set[str] = set()
+        self._meta_processed_gids: set[str] = set()
         self._sequential_gids: set[str] = set()
         self._seq_applied_gids: set[str] = set()
         self._max_peers = 100
@@ -165,17 +167,25 @@ class LibtorrentSessionManager:
                 "upload_rate_limit": ul_bps,
                 "connections_limit": max(500, peers_n * 4),
                 # High-throughput session tuning (safe for both public and private trackers)
-                "max_queued_disk_bytes": 32 * 1024 * 1024,
+                "max_queued_disk_bytes": 64 * 1024 * 1024,
                 "connection_speed": 150,
                 "max_out_request_queue": 1500,
                 "max_allowed_in_request_queue": 2000,
                 "aio_threads": 8,
                 "hashing_threads": min(4, max(2, cpus // 2)),
                 "cache_size": 4096,  # lt 1.2 only (filtered out automatically on lt 2.0)
+                "write_cache_line_size": 128,
+                "read_cache_line_size": 128,
+                "suggest_mode": 1,
                 "send_buffer_watermark": 3 * 1024 * 1024,
                 "send_buffer_low_watermark": 1024 * 1024,
                 "send_buffer_watermark_factor": 150,
                 "unchoke_slots_limit": 24,
+                "whole_pieces_threshold": 5,
+                "peer_turnover": 8,
+                "peer_turnover_interval": 120,
+                "tracker_receive_timeout": 5,
+                "tracker_completion_timeout": 10,
                 "mixed_mode_algorithm": prefer_tcp_algo,  # prefer_tcp (0) so uTP delay doesn't throttle fast TCP peers
                 "file_pool_size": 500,
                 "checking_mem_usage": 1024,
@@ -184,6 +194,10 @@ class LibtorrentSessionManager:
                 "rate_limit_ip_overhead": False,
                 "alert_mask": 0,
             }
+            if sys.platform == "win32":
+                # Raise Winsock 64 KiB default socket buffers on Windows; leave Linux at 0 for kernel TCP autotuning
+                raw_settings["recv_socket_buffer_size"] = 2 * 1024 * 1024
+                raw_settings["send_socket_buffer_size"] = 1 * 1024 * 1024
             self._apply_enc_settings(lt, raw_settings, bool(require_encryption))
             settings = self._filter_lt_settings(lt, raw_settings)
 
@@ -417,7 +431,10 @@ class LibtorrentSessionManager:
             if is_checking and total > 0 and done >= total:
                 done = max(0, total - 1)
             bt_name = str(getattr(st, "name", "") or "") if has_meta else ""
-            if has_meta:
+            meta_done_gids = self._meta_processed_gids
+            need_seq = gid in self._sequential_gids and gid not in self._seq_applied_gids
+            need_save = gid not in self._saved_meta_gids and gid not in self._private_gids
+            if has_meta and (gid not in meta_done_gids or not bt_name or need_seq or need_save):
                 try:
                     ti_obj = handle.torrent_file()
                     if ti_obj is not None:
@@ -443,6 +460,7 @@ class LibtorrentSessionManager:
                                     save_torrent_bytes_to_disk(raw_gen, overwrite=False)
                             except Exception:
                                 pass
+                        meta_done_gids.add(gid)
                 except Exception:
                     pass
 
@@ -505,6 +523,7 @@ class LibtorrentSessionManager:
             self._meta_times.pop(gid, None)
             self._private_gids.discard(gid)
             self._saved_meta_gids.discard(gid)
+            self._meta_processed_gids.discard(gid)
             self._sequential_gids.discard(gid)
             self._seq_applied_gids.discard(gid)
             handle = self._handles.pop(gid, None)
@@ -613,6 +632,7 @@ class LibtorrentSessionManager:
             self._meta_times.clear()
             self._private_gids.clear()
             self._saved_meta_gids.clear()
+            self._meta_processed_gids.clear()
             self._sequential_gids.clear()
             self._seq_applied_gids.clear()
             self._handles.clear()

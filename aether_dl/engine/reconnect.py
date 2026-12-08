@@ -15,6 +15,7 @@ import httpx
 
 from ..fs_io import _kill_process_tree as _fs_kill_process_tree, _popen_session_kwargs
 from ..models import DownloadItem
+from ..net_utils import clear_network_caches
 from ..proxy_manager import DUAL_STACK_DIRECT_IDS, redact_proxy_secrets
 from ..quotas import is_ip_scoped_quota_host
 from .constants import RECONNECT_MIN_INTERVAL_SECONDS
@@ -379,6 +380,10 @@ class _ReconnectMixin:
                         inv_fn()
                     except Exception:
                         pass
+                try:
+                    clear_network_caches()
+                except Exception:
+                    pass
 
                 woken: list[DownloadItem] = []
                 with self._lock:

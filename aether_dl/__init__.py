@@ -6,7 +6,7 @@
 
 APP_NAME = "AetherDL"
 APP_ID = "dev.n3k0ch1.AetherDL"
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.8.4"
 DEVELOPER = "N3K0CH1"
 TAGLINE = "Universal Download Manager"
 APP_LICENSE = "GPL-3.0-or-later"

@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote, quote_plus, unquote, urlparse, urlsplit
 
 import httpx
@@ -759,6 +759,37 @@ def _pump_bidirectional(
     """Relay bytes bi-directionally between sock_a (client) and sock_b (upstream) until EOF or error."""
     sock_a.setblocking(False)
     sock_b.setblocking(False)
+
+    def _send_all_nonblocking(dst_sock: socket.socket, payload: bytes, timeout_s: float) -> bool:
+        mv = memoryview(payload)
+        total = len(mv)
+        sent = 0
+        deadline = 0.0
+        while sent < total:
+            try:
+                n = dst_sock.send(mv[sent:])
+                if n <= 0:
+                    return False
+                sent += n
+            except BlockingIOError:
+                now_m = time.monotonic()
+                if deadline <= 0.0:
+                    deadline = now_m + timeout_s
+                rem = deadline - now_m
+                if rem <= 0.0:
+                    return False
+                with selectors.DefaultSelector() as wsel:
+                    try:
+                        wsel.register(dst_sock, selectors.EVENT_WRITE)
+                        ready = wsel.select(timeout=rem)
+                    except (OSError, ValueError):
+                        return False
+                if not ready:
+                    return False
+            except OSError:
+                return False
+        return True
+
     open_readers: list[socket.socket] = [sock_a, sock_b]
     with selectors.DefaultSelector() as sel:
         try:
@@ -780,7 +811,7 @@ def _pump_bidirectional(
                     continue
                 dst = sock_b if src is sock_a else sock_a
                 try:
-                    data = src.recv(65536)
+                    data = src.recv(262144)
                 except BlockingIOError:
                     continue
                 except OSError:
@@ -799,12 +830,7 @@ def _pump_bidirectional(
                     if src in open_readers:
                         open_readers.remove(src)
                     break
-                try:
-                    dst.setblocking(True)
-                    dst.settimeout(30.0)
-                    dst.sendall(data)
-                    dst.setblocking(False)
-                except OSError:
+                if not _send_all_nonblocking(dst, data, 30.0):
                     return
 
         # Drain the remaining half-closed direction until EOF or idle timeout. A client that half-closes
@@ -822,19 +848,14 @@ def _pump_bidirectional(
                 if not rdy:
                     break
                 try:
-                    data = rem_src.recv(65536)
+                    data = rem_src.recv(262144)
                 except BlockingIOError:
                     continue
                 except OSError:
                     break
                 if not data:
                     break
-                try:
-                    rem_dst.setblocking(True)
-                    rem_dst.settimeout(10.0)
-                    rem_dst.sendall(data)
-                    rem_dst.setblocking(False)
-                except OSError:
+                if not _send_all_nonblocking(rem_dst, data, 10.0):
                     break
 
 
@@ -1283,6 +1304,37 @@ class ProxyManager:
         self._ds_lock = threading.Lock()
         self._local_ip_cache: tuple[float, dict[str, Any]] | None = None
         self._target_ds_cache: dict[str, tuple[float, tuple[str, ...]]] = {}
+        self._on_change_cb: Callable[[], None] | None = None
+
+    def set_on_change(self, cb: Callable[[], None] | None) -> None:
+        """Register an optional listener notified outside `_lock` when proxy health/quarantine state mutates."""
+        self._on_change_cb = cb
+
+    def _notify_state_change(self) -> None:
+        cb = self._on_change_cb
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def is_always_proxy_required(
+        self,
+        settings: AppSettings,
+        *,
+        url: str = "",
+        host_key: str = "",
+    ) -> bool:
+        """Return True if `always_proxy` mode strictly requires proxying `url` (fail-closed for non-proxied protocols)."""
+        mode = str(getattr(settings, "proxy_mode", "off") or "off").strip().lower()
+        if mode != "always_proxy":
+            return False
+        if url and is_loopback_url(url):
+            return False
+        raw_filter = str(getattr(settings, "proxy_hosts_filter", "") or "").strip()
+        if raw_filter and not self._matches_hosts_filter(raw_filter, host_key, url):
+            return False
+        return True
 
     def state_generation(self, *, now: float | None = None) -> int:
         """Return monotonic generation counter reflecting pool CRUD and quarantine expiry/state transitions."""
@@ -1501,6 +1553,8 @@ class ProxyManager:
         spec = PROXY_PRESETS.get(key)
         if spec is None:
             raise ValueError(f"Unknown proxy preset: {preset_id}")
+        q_cleared = False
+        result: dict[str, Any] | None = None
         with self._lock:
             for cur in self.db.list_proxies():
                 cur_id = str(cur["id"])
@@ -1537,29 +1591,34 @@ class ProxyManager:
                         cur["last_error"] = ""
                         self.db.upsert_proxy(cur)
                         self._state_gen += 1
-                    self.clear_quarantine(cur_id)
-                    return self._to_ui_proxy(cur)
+                    q_cleared = self._clear_quarantine_locked(cur_id)
+                    result = self._to_ui_proxy(cur)
+                    break
 
-            entry = {
-                "id": uuid.uuid4().hex[:12],
-                "label": spec["label"],
-                "scheme": spec["scheme"],
-                "host": spec["host"],
-                "port": int(spec["port"]),
-                "username": spec["username"],
-                "password": spec["password"],
-                "enabled": True,
-                "tor_isolate": bool(spec["tor_isolate"]),
-                "priority": int(spec.get("priority", 0)),
-                "last_ip": "",
-                "last_latency_ms": None,
-                "last_ok_at": 0.0,
-                "last_error": "",
-                "created_at": time.time(),
-            }
-            self.db.upsert_proxy(entry)
-            self._state_gen += 1
-            return self._to_ui_proxy(entry)
+            if result is None:
+                entry = {
+                    "id": uuid.uuid4().hex[:12],
+                    "label": spec["label"],
+                    "scheme": spec["scheme"],
+                    "host": spec["host"],
+                    "port": int(spec["port"]),
+                    "username": spec["username"],
+                    "password": spec["password"],
+                    "enabled": True,
+                    "tor_isolate": bool(spec["tor_isolate"]),
+                    "priority": int(spec.get("priority", 0)),
+                    "last_ip": "",
+                    "last_latency_ms": None,
+                    "last_ok_at": 0.0,
+                    "last_error": "",
+                    "created_at": time.time(),
+                }
+                self.db.upsert_proxy(entry)
+                self._state_gen += 1
+                result = self._to_ui_proxy(entry)
+        if q_cleared:
+            self._notify_state_change()
+        return result
 
     def update_proxy(self, proxy_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
         pid = str(proxy_id or "").strip()
@@ -1606,7 +1665,10 @@ class ProxyManager:
             if "enabled" in patch:
                 target["enabled"] = bool(patch["enabled"])
             if "tor_isolate" in patch:
-                target["tor_isolate"] = bool(patch["tor_isolate"])
+                new_ti = bool(patch["tor_isolate"])
+                if new_ti != bool(target.get("tor_isolate", False)):
+                    target["tor_isolate"] = new_ti
+                    endpoint_changed = True
             if "priority" in patch and patch["priority"] is not None:
                 target["priority"] = int(patch["priority"])
             if "label" in patch and patch["label"] is not None:
@@ -1630,8 +1692,9 @@ class ProxyManager:
             elif enabled_turned_on:
                 target["last_error"] = ""
 
+            q_cleared = False
             if endpoint_changed or enabled_turned_on:
-                self.clear_quarantine(pid)
+                q_cleared = self._clear_quarantine_locked(pid)
             if endpoint_changed or not target["enabled"]:
                 self._close_relays_for_host_port(old_host, old_port)
                 if (target["host"], int(target["port"])) != (old_host, old_port):
@@ -1639,7 +1702,10 @@ class ProxyManager:
 
             self.db.upsert_proxy(target)
             self._state_gen += 1
-            return self._to_ui_proxy(target)
+            ui_proxy = self._to_ui_proxy(target)
+        if q_cleared:
+            self._notify_state_change()
+        return ui_proxy
 
     def remove_proxy(self, proxy_id: str) -> bool:
         pid = str(proxy_id or "").strip()
@@ -1691,19 +1757,29 @@ class ProxyManager:
     def is_quarantined(self, route_or_proxy_id: str) -> bool:
         return self.get_quarantine_remaining(route_or_proxy_id) > 0.0
 
+    def _clear_quarantine_locked(self, proxy_id: str | None = None) -> bool:
+        """Clear failure/quarantine state while caller holds `self._lock`; returns whether state changed."""
+        changed = False
+        if proxy_id is None:
+            if self._failure_counts or self._quarantined_until:
+                self._state_gen += 1
+                changed = True
+            self._failure_counts.clear()
+            self._quarantined_until.clear()
+        else:
+            pid = base_proxy_id(proxy_id)
+            had_f = self._failure_counts.pop(pid, None) is not None
+            had_q = self._quarantined_until.pop(pid, None) is not None
+            if had_f or had_q:
+                self._state_gen += 1
+                changed = True
+        return changed
+
     def clear_quarantine(self, proxy_id: str | None = None) -> None:
         with self._lock:
-            if proxy_id is None:
-                if self._failure_counts or self._quarantined_until:
-                    self._state_gen += 1
-                self._failure_counts.clear()
-                self._quarantined_until.clear()
-            else:
-                pid = base_proxy_id(proxy_id)
-                had_f = self._failure_counts.pop(pid, None) is not None
-                had_q = self._quarantined_until.pop(pid, None) is not None
-                if had_f or had_q:
-                    self._state_gen += 1
+            changed = self._clear_quarantine_locked(proxy_id)
+        if changed:
+            self._notify_state_change()
 
     def report_route_failure(self, route_id: str, error: str = "") -> float:
         """Record a transport/connect failure for route_id with 120s -> 300s -> 900s quarantine backoff."""
@@ -1724,6 +1800,7 @@ class ProxyManager:
                 secrets = [target["password"]] if target["password"] else None
                 target["last_error"] = redact_proxy_secrets(error, secrets)[:300]
                 self.db.upsert_proxy(target)
+        self._notify_state_change()
         return until
 
     def report_route_success(
@@ -1738,15 +1815,18 @@ class ProxyManager:
         if pid == "direct":
             return
         now = time.time()
+        changed = False
         with self._lock:
             had_f = self._failure_counts.pop(pid, None) is not None
             had_q = self._quarantined_until.pop(pid, None) is not None
             if had_f or had_q:
                 self._state_gen += 1
+                changed = True
             target = next((p for p in self.db.list_proxies() if str(p["id"]) == pid), None)
             if target is not None:
                 if target.get("last_error") or exit_ip or latency_ms is not None:
                     self._state_gen += 1
+                    changed = True
                 target["last_ok_at"] = now
                 target["last_error"] = ""
                 if exit_ip:
@@ -1754,6 +1834,8 @@ class ProxyManager:
                 if latency_ms is not None:
                     target["last_latency_ms"] = max(1, int(latency_ms))
                 self.db.upsert_proxy(target)
+        if changed:
+            self._notify_state_change()
 
     def redact_error(self, text: str) -> str:
         """Redact any configured proxy credentials from an error message."""

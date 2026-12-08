@@ -79,25 +79,32 @@ class TokenBucketLimiter:
     def __init__(self, kbps: int = 0) -> None:
         self._lock = threading.Lock()
         self._rate_bps = max(0, kbps) * 1024
-        self._tokens = float(self._rate_bps)
+        self._burst = max(65536.0, float(self._rate_bps) * 0.25) if self._rate_bps > 0 else 0.0
+        self._tokens = self._burst
         self._last = time.monotonic()
 
     def set_limit_kbps(self, kbps: int) -> None:
         with self._lock:
             self._rate_bps = max(0, int(kbps)) * 1024
-            self._tokens = float(self._rate_bps)
+            self._burst = max(65536.0, float(self._rate_bps) * 0.25) if self._rate_bps > 0 else 0.0
+            self._tokens = self._burst
             self._last = time.monotonic()
 
     def effective_flush_bytes(self, transferred_bytes: int = 0) -> int:
-        """Adaptive write coalescing threshold: 256 KiB -> 512 KiB -> 1 MiB unlimited; responsive when throttled."""
+        """Adaptive write coalescing threshold: 256 KiB -> 512 KiB -> 1 MiB unlimited; proportional when throttled."""
         rate = self._rate_bps
+        if transferred_bytes >= 16 * 1024 * 1024:
+            base = HTTP_SLICE_MAX
+        elif transferred_bytes >= 2 * 1024 * 1024:
+            base = HTTP_SLICE_MID
+        else:
+            base = HTTP_SLICE_BASE
         if rate <= 0:
-            if transferred_bytes >= 16 * 1024 * 1024:
-                return HTTP_SLICE_MAX
-            if transferred_bytes >= 2 * 1024 * 1024:
-                return HTTP_SLICE_MID
-            return HTTP_SLICE_BASE
-        return max(16384, min(HTTP_SLICE_THROTTLED, rate // 4))
+            return base
+        # For low limits (<= 1 MiB/s) stay <= 64 KiB for responsive pacing; for high limits scale smoothly up to 1 MiB.
+        if rate <= 1024 * 1024:
+            return max(16384, min(HTTP_SLICE_THROTTLED, rate // 4))
+        return max(HTTP_SLICE_THROTTLED, min(base, rate // 16))
 
     def consume(self, num_bytes: int, stop_check: Callable[[], bool]) -> None:
         if num_bytes <= 0 or self._rate_bps <= 0:
@@ -110,14 +117,15 @@ class TokenBucketLimiter:
                 now = time.monotonic()
                 elapsed = max(0.0, now - self._last)
                 self._last = now
-                self._tokens = min(float(self._rate_bps), self._tokens + elapsed * self._rate_bps)
+                burst = max(65536.0, float(self._rate_bps) * 0.25)
+                self._tokens = min(burst, self._tokens + elapsed * self._rate_bps)
                 if self._tokens >= remaining:
                     self._tokens -= remaining
                     return
                 if self._tokens >= 1.0:
                     remaining -= self._tokens
                     self._tokens = 0.0
-                target_chunk = min(remaining, float(self._rate_bps))
+                target_chunk = min(remaining, burst)
                 needed = target_chunk / self._rate_bps
             if stop_check():
                 return

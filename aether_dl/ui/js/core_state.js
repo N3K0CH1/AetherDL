@@ -45,7 +45,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.8.3",
+      version: "1.8.4",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
@@ -160,6 +160,8 @@
     searchDownloads: "",
     searchGrabber: "",
     searchHistory: "",
+    searchSettings: "",
+    ctxMenuOpenerEl: null,
     inspectedId: null,
     deleteConfirmId: null,
     shaExpected: "",

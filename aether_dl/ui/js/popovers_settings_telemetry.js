@@ -204,15 +204,25 @@
   }
 
   // ---------------- Custom Liquid Glass Context Menu ----------------
-  function closeContextMenu() {
+  function closeContextMenu(restoreFocus = false) {
     const cm = $("#context-menu");
+    const wasOpen = !!(cm && !cm.classList.contains("hidden"));
     if (cm) cm.classList.add("hidden");
+    const opener = state.ctxMenuOpenerEl;
+    state.ctxMenuOpenerEl = null;
+    if (restoreFocus && wasOpen && opener && typeof opener.focus === "function" && document.contains(opener)) {
+      try {
+        opener.focus({ preventScroll: true });
+      } catch (_) {}
+    }
   }
 
   function showContextMenu(x, y, items) {
+    const opener = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
     closeAllMenus();
     closeSelectPortal();
     closeTelemetryPopover();
+    state.ctxMenuOpenerEl = opener;
     const cm = $("#context-menu");
     cm.innerHTML = items
       .map((it) =>
@@ -461,6 +471,10 @@
       ? t("sidebar.clip_active", "Active")
       : t("sidebar.clip_paused", "Paused");
     $("#speed-widget").classList.toggle("hidden", !state.settings.show_speed_graph);
+    const verBadgeEl = $("#menu-version-badge");
+    if (verBadgeEl && state.app && state.app.version) {
+      verBadgeEl.textContent = `${t("menu.help.version_label", "Version")} ${state.app.version}`;
+    }
 
     syncSettingsForm();
     renderTelemetry();
@@ -863,6 +877,10 @@
     const sparkLine = $("#spark-line");
     const sparkArea = $("#spark-area");
     const sparkDot = $("#spark-dot");
+    const speedWidgetEl = $("#speed-widget");
+    if (speedWidgetEl) {
+      speedWidgetEl.dataset.idle = peakHist > 0 ? "false" : "true";
+    }
     if (!(peakHist > 0)) {
       if (idleLine) idleLine.classList.remove("hidden");
       if (sparkLine) sparkLine.classList.add("hidden");
@@ -874,7 +892,7 @@
       if (sparkArea) sparkArea.classList.remove("hidden");
       const maxVal = Math.max(1024, peakHist);
       const w = 216;
-      const h = 56;
+      const h = 44;
       const pts = hist.map((val, i) => {
         const x = (i / Math.max(1, hist.length - 1)) * w;
         const y = h - Math.min(1, val / maxVal) * (h - 6) - 2;
@@ -887,7 +905,7 @@
         const midX = ((p0[0] + p1[0]) / 2).toFixed(1);
         lineD += ` C${midX} ${p0[1].toFixed(1)} ${midX} ${p1[1].toFixed(1)} ${p1[0].toFixed(1)} ${p1[1].toFixed(1)}`;
       }
-      const areaD = `${lineD} L${w} 62 L0 62 Z`;
+      const areaD = `${lineD} L${w} 48 L0 48 Z`;
       if (sparkLine) sparkLine.setAttribute("d", lineD);
       if (sparkArea) sparkArea.setAttribute("d", areaD);
       const last = pts[pts.length - 1];
@@ -1147,19 +1165,96 @@
     if (!ctx) return;
     const { grid, cols, cards } = ctx;
     const group = normalizeSettingsCat(state.settingsGroup || "all");
+    const q = String(state.searchSettings || "").trim().toLowerCase();
     const visibleCards = [];
     const hiddenCards = [];
     cards.forEach((card) => {
       const cardCat = normalizeSettingsCat(card.dataset.settingsCat || "downloads");
-      const match = group === "all" || cardCat === group;
+      let match = q ? true : (group === "all" || cardCat === group);
+      const rows = Array.from(card.querySelectorAll(".setting-row, .switch-row, .theme-picker-row"));
+      const subpanels = Array.from(card.querySelectorAll(".settings-subpanel"));
+      const detailsEls = Array.from(card.querySelectorAll("details.glass-details"));
+      const proxyLists = Array.from(card.querySelectorAll(".proxy-list"));
+      if (q) {
+        const titleEl = card.querySelector(".settings-card-title");
+        const titleMatches = titleEl ? String(titleEl.textContent || "").toLowerCase().includes(q) : false;
+        let anyRowMatch = false;
+        rows.forEach((row) => {
+          if (row.classList.contains("hidden")) {
+            row.classList.remove("setting-search-hidden");
+            return;
+          }
+          const rMatch = titleMatches || String(row.textContent || "").toLowerCase().includes(q);
+          row.classList.toggle("setting-search-hidden", !rMatch);
+          if (rMatch) anyRowMatch = true;
+        });
+        detailsEls.forEach((det) => {
+          const sumEl = det.querySelector("summary");
+          const sumMatches = sumEl ? String(sumEl.textContent || "").toLowerCase().includes(q) : false;
+          if (sumMatches) {
+            Array.from(det.querySelectorAll(".setting-row, .switch-row")).forEach((r) => {
+              if (!r.classList.contains("hidden")) r.classList.remove("setting-search-hidden");
+            });
+            anyRowMatch = true;
+          }
+          const bodyMatch = Array.from(det.querySelectorAll(".setting-row, .switch-row")).some(
+            (r) => !r.classList.contains("hidden") && !r.classList.contains("setting-search-hidden")
+          );
+          if ((bodyMatch || sumMatches) && det.dataset.searchAutoQ !== q) {
+            det.dataset.searchAutoQ = q;
+            if (!det.open) {
+              det.dataset.searchOpened = "1";
+              det.open = true;
+            }
+          }
+          det.classList.toggle("setting-search-hidden", !titleMatches && !bodyMatch && !sumMatches);
+        });
+        subpanels.forEach((sp) => {
+          const hasVisibleChild = Array.from(sp.querySelectorAll(".setting-row, .switch-row")).some(
+            (r) => !r.classList.contains("hidden") && !r.classList.contains("setting-search-hidden")
+          );
+          sp.classList.toggle("setting-search-hidden", !hasVisibleChild);
+        });
+        proxyLists.forEach((pl) => {
+          const bulkInput = card.querySelector("#proxy-bulk-input");
+          const bulkRow = bulkInput && bulkInput.closest ? bulkInput.closest(".setting-row") : null;
+          const bulkVisible = !!(
+            bulkRow &&
+            !bulkRow.classList.contains("hidden") &&
+            !bulkRow.classList.contains("setting-search-hidden")
+          );
+          const hasMatchedProxyRow = Array.from(pl.querySelectorAll(".proxy-row")).some((pr) =>
+            String(pr.textContent || "").toLowerCase().includes(q)
+          );
+          if (hasMatchedProxyRow) anyRowMatch = true;
+          pl.classList.toggle("setting-search-hidden", !titleMatches && !bulkVisible && !hasMatchedProxyRow);
+        });
+        match = match && (titleMatches || anyRowMatch);
+      } else {
+        rows.forEach((row) => row.classList.remove("setting-search-hidden"));
+        subpanels.forEach((sp) => sp.classList.remove("setting-search-hidden"));
+        proxyLists.forEach((pl) => pl.classList.remove("setting-search-hidden"));
+        detailsEls.forEach((det) => {
+          det.classList.remove("setting-search-hidden");
+          delete det.dataset.searchAutoQ;
+          if (det.dataset.searchOpened === "1") {
+            delete det.dataset.searchOpened;
+            det.open = false;
+          }
+        });
+      }
       card.classList.toggle("hidden-group", !match);
       if (match) visibleCards.push(card);
       else hiddenCards.push(card);
     });
+    const emptyEl = $("#settings-search-empty");
+    if (emptyEl) {
+      emptyEl.classList.toggle("hidden", !(q && visibleCards.length === 0));
+    }
 
     const gridW = grid.clientWidth || Math.max(0, window.innerWidth - 280);
     const useTwoCols = visibleCards.length > 1 && gridW >= 740;
-    if (!force && settingsLastTwoCol === useTwoCols && settingsLastGroup === group) {
+    if (!force && !q && settingsLastTwoCol === useTwoCols && settingsLastGroup === group) {
       return;
     }
     settingsLastTwoCol = useTwoCols;
@@ -1197,7 +1292,16 @@
     layoutSettingsMasonry(true);
   }
 
-  function setSettingsGroup(group) {
+  function setSettingsGroup(group, { preserveSearch = false } = {}) {
+    if (settingsLayoutRaf && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(settingsLayoutRaf);
+      settingsLayoutRaf = 0;
+    }
+    if (!preserveSearch && state.searchSettings) {
+      state.searchSettings = "";
+      const sInp = $("#search-settings");
+      if (sInp) sInp.value = "";
+    }
     state.settingsGroup = normalizeSettingsCat(group || "all");
     $$("#view-settings .settings-filter-pill").forEach((p) => {
       const pillCat = normalizeSettingsCat(p.dataset.settingsCat || p.dataset.sgroup || "all");
@@ -1526,11 +1630,25 @@
       grabSizeEl.textContent = selectedBytes > 0 ? ` • ${anyEst ? "~" : ""}${formatBytes(selectedBytes)}` : "";
     }
     const hasGrabbed = state.grabbed.length > 0;
+    const batchBar = $("#grabber-batch-bar");
+    if (batchBar) batchBar.classList.toggle("hidden", !hasGrabbed);
+    const batchSummary = $("#grabber-batch-summary");
+    const exceedsDisk = state.diskFreeBytes > 0 && selectedBytes > state.diskFreeBytes;
+    if (batchSummary && hasGrabbed) {
+      const selStr = t("grabber.batch_summary", "{sel} of {total} ready selected", {
+        sel: selectedReadyCount,
+        total: readyGrabbed.length,
+      });
+      const sizePart = selectedBytes > 0 ? ` • ${anyEst ? "~" : ""}${formatBytes(selectedBytes)}` : "";
+      const diskWarnPart = exceedsDisk
+        ? ` • <span class="disk-warn-inline">${esc(t("grabber.disk_exceeds", "Exceeds {free} free", { free: formatBytes(state.diskFreeBytes) }))}</span>`
+        : "";
+      batchSummary.innerHTML = `${esc(selStr)}${esc(sizePart)}${diskWarnPart}`;
+    }
     const grabStartBtn = $("#btn-grabber-start");
     if (grabStartBtn) {
       grabStartBtn.classList.toggle("hidden", !hasGrabbed);
       grabStartBtn.disabled = selectedReadyCount === 0;
-      const exceedsDisk = state.diskFreeBytes > 0 && selectedBytes > state.diskFreeBytes;
       grabStartBtn.classList.toggle("disk-warn-cta", exceedsDisk);
       const prefixSpan = $("#grabber-start-prefix");
       if (prefixSpan) {

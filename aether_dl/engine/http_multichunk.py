@@ -21,6 +21,7 @@ from ..fs_io import (
     _DownloadCancelled,
     _DownloadPaused,
     _InsufficientDiskSpaceError,
+    _is_disk_full_error,
     _pread_bytes,
     _safe_unlink,
     _unique_target_path,
@@ -232,6 +233,7 @@ class _HttpMultiChunkMixin:
             peak_healthy = [0]
             rejected_workers: set[int] = set()
             hit_concurrency_cap = [False]
+            bisect_rejected = [False]
             range_proven_persisted = [False]
             first_206_ev = threading.Event()
             all_rejected_ev = threading.Event()
@@ -293,6 +295,8 @@ class _HttpMultiChunkMixin:
                                     ):
                                         return False
                                     hit_concurrency_cap[0] = True
+                                    if chunk_idx >= num_chunks:
+                                        bisect_rejected[0] = True
                                 try:
                                     client.close()
                                 except Exception:
@@ -313,7 +317,11 @@ class _HttpMultiChunkMixin:
                                 marked_healthy = False
                                 try:
                                     with client.stream("GET", url, headers=headers) as resp:
-                                        apply_stream_tcp_nodelay(resp)
+                                        apply_stream_tcp_nodelay(
+                                            resp,
+                                            stop_check=chunk_stop,
+                                            stall_timeout_fn=lambda: 10.0 if len(healthy_workers) > 1 else 30.0,
+                                        )
                                         if resp.status_code == 509 or (
                                             resp.status_code == 429 and (resp.headers.get("retry-after") or resp.headers.get("x-mega-time-left"))
                                         ):
@@ -471,8 +479,12 @@ class _HttpMultiChunkMixin:
                                                 else:
                                                     mc_head_done[0] = True
 
+                                        with chunk_lock:
+                                            _cached_bver = coord.bisect_version
+                                            _cached_end = end = c["end"]
+
                                         def _flush_mc() -> bool:
-                                            nonlocal pos, end, last_flush
+                                            nonlocal pos, end, last_flush, _cached_end
                                             had_bytes = bool(wbuf)
                                             pos, end, finished = coord.flush_coalesced_buffer(
                                                 fd,
@@ -483,6 +495,7 @@ class _HttpMultiChunkMixin:
                                                 meter=meter,
                                                 on_written=_on_mc_head_written if chunk_idx == 0 else None,
                                             )
+                                            _cached_end = end
                                             if had_bytes:
                                                 last_flush = time.monotonic()
                                                 if (
@@ -495,7 +508,13 @@ class _HttpMultiChunkMixin:
                                             return finished
 
                                         def _rem_budget_mc() -> int:
-                                            return coord.remaining_bytes_for(chunk_idx, pos + len(wbuf) - skip_bytes)
+                                            nonlocal _cached_bver, _cached_end
+                                            cur_bv = coord.bisect_version
+                                            if cur_bv != _cached_bver:
+                                                with chunk_lock:
+                                                    _cached_end = c["end"]
+                                                    _cached_bver = coord.bisect_version
+                                            return max(0, (_cached_end - (pos + len(wbuf) - skip_bytes)) + 1)
 
                                         try:
                                             for data in self._iter_http_stream(
@@ -516,8 +535,11 @@ class _HttpMultiChunkMixin:
                                                     data = data[skip_bytes:]
                                                     skip_bytes = 0
 
-                                                with chunk_lock:
-                                                    end = c["end"]
+                                                if coord.bisect_version != _cached_bver:
+                                                    with chunk_lock:
+                                                        _cached_end = c["end"]
+                                                        _cached_bver = coord.bisect_version
+                                                end = _cached_end
                                                 remaining = (end - (pos + len(wbuf))) + 1
                                                 if remaining <= 0:
                                                     _flush_mc()
@@ -603,6 +625,13 @@ class _HttpMultiChunkMixin:
                                         raise c_exc
                                     self._sleep_interruptible(float(attempt), chunk_stop)
                                 except Exception as exc:
+                                    if _is_disk_full_error(exc):
+                                        abort_ev.set()
+                                        with chunk_lock:
+                                            work_cond.notify_all()
+                                        raise _InsufficientDiskSpaceError(
+                                            "Disk became full while writing download — free up space and retry."
+                                        ) from exc
                                     attempt += 1
                                     if chunk_stop():
                                         return
@@ -628,7 +657,10 @@ class _HttpMultiChunkMixin:
                                 worker_id,
                                 should_stop=chunk_stop,
                                 can_bisect=lambda: (
-                                    not hit_concurrency_cap[0] and not downshift_ev.is_set() and not abort_ev.is_set()
+                                    not bisect_rejected[0]
+                                    and not downshift_ev.is_set()
+                                    and not abort_ev.is_set()
+                                    and (not hit_concurrency_cap[0] or len(alive_workers) <= peak_healthy[0])
                                 ),
                                 can_wait_for_peers=wait_peers_mc,
                                 bisect_fn=_try_bisect_straggler,
@@ -739,6 +771,8 @@ class _HttpMultiChunkMixin:
                     (host_key, (urlparse(url).hostname or "").lower()),
                     peak_healthy[0],
                 )
+            elif not should_stop() and final_done >= total_bytes:
+                self._record_runtime_host_clean((host_key, (urlparse(url).hostname or "").lower()))
         finally:
             os.close(fd)
 
@@ -984,6 +1018,7 @@ class _HttpMultiChunkMixin:
                         healthy_workers: set[int] = {0}
                         peak_healthy = [1]
                         hit_concurrency_cap = [False]
+                        bisect_rejected_sf = [False]
                         head_buf = bytearray()
                         head_checked = [False]
                         tail_ready = [False]
@@ -1030,16 +1065,22 @@ class _HttpMultiChunkMixin:
                             worker_id: int,
                             initial_chunk_idx: int | None,
                             initially_healthy: bool = False,
+                            reuse_client: httpx.Client | None = None,
                         ) -> None:
                             c_idx = initial_chunk_idx
                             was_self_ok = initially_healthy or (worker_id == 0)
-                            cli_w: httpx.Client | None = None
+                            cli_w: httpx.Client | None = reuse_client
+                            owns_cli_w = reuse_client is None
 
                             def _acquire_next_chunk_sf() -> int | None:
                                 next_idx, bisect_snap_w, bisect_done_w = coord_sf.claim_next_chunk(
                                     worker_id,
                                     should_stop=worker_stop,
-                                    can_bisect=lambda: not hit_concurrency_cap[0] and not probe_rejected[0],
+                                    can_bisect=lambda: (
+                                        not bisect_rejected_sf[0]
+                                        and not probe_rejected[0]
+                                        and (not hit_concurrency_cap[0] or len(alive_stealers) <= peak_healthy[0])
+                                    ),
                                     can_wait_for_peers=was_self_ok,
                                     bisect_fn=_try_bisect_straggler,
                                 )
@@ -1055,17 +1096,20 @@ class _HttpMultiChunkMixin:
                                 return next_idx
 
                             def _yield_chunk_sf(active_idx: int) -> bool:
-                                nonlocal cli_w
+                                nonlocal cli_w, owns_cli_w
                                 with state_lock:
                                     if not coord_sf.yield_chunk_to_peer_locked(worker_id, active_idx):
                                         return False
                                     hit_concurrency_cap[0] = True
+                                    if active_idx >= max_chunks:
+                                        bisect_rejected_sf[0] = True
                                 if cli_w is not None:
                                     try:
                                         cli_w.close()
                                     except Exception:
                                         pass
                                     cli_w = None
+                                    owns_cli_w = False
                                 coord_sf.notify_all()
                                 return True
 
@@ -1083,6 +1127,7 @@ class _HttpMultiChunkMixin:
                                             limits=sf_pool_limits,
                                             cookies=stream_cookies,
                                         )
+                                        owns_cli_w = True
                                     with state_lock:
                                         c = chunks[c_idx]
                                         claimed_chunks[worker_id] = c_idx
@@ -1101,7 +1146,11 @@ class _HttpMultiChunkMixin:
                                         marked = False
                                         try:
                                             with cli_w.stream("GET", stream_url, headers=hdrs_w) as r_w:
-                                                apply_stream_tcp_nodelay(r_w)
+                                                apply_stream_tcp_nodelay(
+                                                    r_w,
+                                                    stop_check=worker_stop,
+                                                    stall_timeout_fn=lambda: 10.0 if len(healthy_workers) > 1 else 30.0,
+                                                )
                                                 if r_w.status_code == 509 or (
                                                     r_w.status_code == 429
                                                     and (r_w.headers.get("retry-after") or r_w.headers.get("x-mega-time-left"))
@@ -1276,6 +1325,16 @@ class _HttpMultiChunkMixin:
                                                 return
                                             self._sleep_interruptible(float(attempt_w), worker_stop)
                                         except Exception as exc_w:
+                                            if _is_disk_full_error(exc_w):
+                                                with state_lock:
+                                                    worker_errors.append(
+                                                        _InsufficientDiskSpaceError(
+                                                            "Disk became full while writing download — free up space and retry."
+                                                        )
+                                                    )
+                                                    abort_ev.set()
+                                                    work_cond.notify_all()
+                                                return
                                             attempt_w += 1
                                             if worker_stop():
                                                 return
@@ -1298,7 +1357,7 @@ class _HttpMultiChunkMixin:
                                         return
                                     c_idx = _acquire_next_chunk_sf()
                             finally:
-                                if cli_w is not None:
+                                if cli_w is not None and owns_cli_w:
                                     try:
                                         cli_w.close()
                                     except Exception:
@@ -1315,6 +1374,7 @@ class _HttpMultiChunkMixin:
                             hdrs_p = dict(stream_hdrs_no_ck)
                             hdrs_p["Range"] = f"bytes={last_start}-{total_bytes - 1}"
                             assigned_tail_id: int | None = None
+                            reused_warm_cli = False
                             try:
                                 with make_http_client(
                                     proxy_url=proxy_url,
@@ -1322,6 +1382,7 @@ class _HttpMultiChunkMixin:
                                     target_url=stream_url,
                                     follow_redirects=True,
                                     timeout=httpx.Timeout(12.0, connect=5.0),
+                                    limits=sf_pool_limits,
                                     cookies=stream_cookies,
                                 ) as cli_p:
                                     probe_client_ref[0] = cli_p
@@ -1380,6 +1441,7 @@ class _HttpMultiChunkMixin:
                                             step_f = rem_front // n_front
                                             split_0_end = (last_start - 1) if n_front == 1 else (pos0_now + step_f - 1)
                                             chunks[0]["end"] = split_0_end
+                                            coord_sf.bisect_version += 1
                                             cursor = split_0_end + 1
                                             for m_idx in range(1, n_front):
                                                 m_end = (last_start - 1) if m_idx == n_front - 1 else (cursor + step_f - 1)
@@ -1399,18 +1461,10 @@ class _HttpMultiChunkMixin:
                                                 claimed_chunks[m_id] = m_id
                                             healthy_workers.add(tail_id)
                                             peak_healthy[0] = max(peak_healthy[0], len(healthy_workers))
-                                            snap_init = [dict(ch) for ch in chunks]
 
-                                        with self._lock:
-                                            it_up = self._items.get(download_id)
-                                            if it_up:
-                                                it_up.supports_range = True
-                                                it_up.chunks = snap_init
-                                                self.db.upsert_download(it_up)
-                                        self._emit_update(force=True)
                                         probe_settled_ev.set()
 
-                                        # Launch middle workers in parallel
+                                        # Launch middle workers FIRST so sockets start connecting before SQLite upsert
                                         for m_idx in middle_ids:
                                             t_mid = threading.Thread(
                                                 target=_steal_range_worker,
@@ -1427,6 +1481,16 @@ class _HttpMultiChunkMixin:
                                                     pending_queue.append(m_idx)
                                                     alive_stealers.discard(m_idx)
                                                     work_cond.notify_all()
+
+                                        with state_lock:
+                                            snap_now = [dict(ch) for ch in chunks]
+                                        with self._lock:
+                                            it_up = self._items.get(download_id)
+                                            if it_up and it_up.status == "downloading" and not worker_stop():
+                                                it_up.supports_range = True
+                                                it_up.chunks = snap_now
+                                                self.db.upsert_download(it_up)
+                                        self._emit_update(force=True)
 
                                         # Reuse this already-open 206 stream for the tail chunk
                                         tail_c = chunks[tail_id]
@@ -1497,8 +1561,27 @@ class _HttpMultiChunkMixin:
                                             with state_lock:
                                                 healthy_workers.discard(tail_id)
 
-                                # Close probe stream & client BEFORE retrying or stealing so we never hold an extra server socket!
-                                if multi_active[0] and assigned_tail_id is not None and not worker_stop():
+                                    # r_p is now closed and its warm keep-alive socket is back in cli_p's pool!
+                                    if multi_active[0] and assigned_tail_id is not None and not worker_stop():
+                                        tail_id_post = assigned_tail_id
+                                        with state_lock:
+                                            end_p_post = chunks[tail_id_post]["end"]
+                                            pos_p_post = chunks[tail_id_post]["current"]
+                                        if pos_p_post > end_p_post:
+                                            if end_p_post == total_bytes - 1:
+                                                tail_ready[0] = True
+                                                _check_tail_archive()
+                                            reused_warm_cli = True
+                                            cli_p.timeout = httpx.Timeout(30.0, connect=10.0)
+                                            _steal_range_worker(
+                                                tail_id_post,
+                                                None,
+                                                initially_healthy=True,
+                                                reuse_client=cli_p,
+                                            )
+
+                                # Close probe stream & client BEFORE retrying an incomplete tail so we never hold an extra server socket!
+                                if not reused_warm_cli and multi_active[0] and assigned_tail_id is not None and not worker_stop():
                                     tail_id_post = assigned_tail_id
                                     with state_lock:
                                         end_p_post = chunks[tail_id_post]["end"]
@@ -1677,11 +1760,18 @@ class _HttpMultiChunkMixin:
                                             break
                                         if need_probe_wait:
                                             waited_probe = True
-                                            probe_settled_ev.wait(timeout=0.45 if os.name == "nt" else 0.05)
+                                            probe_settled_ev.wait(timeout=0.15 if os.name == "nt" else 0.05)
                                 _flush0()
                             except Exception as exc0:
                                 if wbuf0:
-                                    _flush0()
+                                    try:
+                                        _flush0()
+                                    except Exception:
+                                        pass
+                                if isinstance(exc0, _InsufficientDiskSpaceError):
+                                    abort_ev.set()
+                                    with state_lock:
+                                        work_cond.notify_all()
                                 conn0_err = exc0
                             finally:
                                 # Close resp0 & client0 IMMEDIATELY so Connection 0 releases its server slot and pooled sockets
@@ -1800,6 +1890,9 @@ class _HttpMultiChunkMixin:
                                 )
                             raise worker_errors[0]
 
+                        if isinstance(conn0_err, _InsufficientDiskSpaceError):
+                            raise conn0_err
+
                         if not multi_active[0] and (
                             conn0_err is not None or (total_bytes > 0 and final_done < total_bytes)
                         ):
@@ -1824,6 +1917,8 @@ class _HttpMultiChunkMixin:
                             )
                         if multi_active[0] and hit_concurrency_cap[0] and peak_healthy[0] >= 1:
                             self._record_runtime_host_cap(cap_keys, peak_healthy[0])
+                        elif multi_active[0] and not should_stop() and (total_bytes <= 0 or final_done >= total_bytes):
+                            self._record_runtime_host_clean(cap_keys)
                         return None
                 except (
                     _DownloadCancelled,
@@ -1836,14 +1931,22 @@ class _HttpMultiChunkMixin:
                 ):
                     raise
                 except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
+                    if should_stop():
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        raise _DownloadPaused()
                     if proxy_url or local_address:
                         raise c_exc
                     attempt += 1
-                    if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                    if attempt > MAX_CHUNK_RETRIES:
                         raise c_exc
                     self._sleep_interruptible(float(attempt * 1.5), should_stop)
                 except Exception as exc:
+                    if should_stop():
+                        if cancel_ev.is_set():
+                            raise _DownloadCancelled()
+                        raise _DownloadPaused()
                     attempt += 1
-                    if should_stop() or attempt > MAX_CHUNK_RETRIES:
+                    if attempt > MAX_CHUNK_RETRIES:
                         raise exc
                     self._sleep_interruptible(float(attempt * 1.5), should_stop)

@@ -2,6 +2,30 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.4] — 2026-12-08
+
+### Maximum Download Speed & Throughput Engineering, Full-Codebase Cohesion Hardening & Elevated Liquid Glass UI/UX
+
+#### Download Speed & Throughput Optimization
+- **Zero-Overhead TLS, DNS & Direct Socket Pipeline (`aether_dl/net_utils.py`, `aether_dl/engine/limiter.py`, `aether_dl/engine/http_single.py`, `aether_dl/engine/http_multichunk.py`):**
+  - Added a process-wide thread-safe SSLContext cache (`_ThreadSafeSSLContext`) avoiding repeated CA store loads and ALPN mutation races across 1–32 workers, a 60s single-flight DNS cache (eliminating cold-start `getaddrinfo` bursts), a `WeakKeyDictionary`-backed TLS session resumption cache with automatic eviction/retry, and pre-connect `TCP_NODELAY`, `SO_KEEPALIVE`, and Windows 2 MiB `SO_RCVBUF` socket tuning so RFC 7323 TCP Window Scaling negotiates in SYN.
+  - Added 2s interruptible read-slice polling + soft-stall detection (`10s` when peers are healthy, `30s` solo) for rapid Pause/Cancel and dead-worker recovery, adaptive burst write coalescing (128 KiB → 1 MiB unbuffered `memoryview` writes), zero-copy `pwrite` flushes, Stream-First warm probe client reuse, `bisect_version` fast-path hot-loop check, AIMD upward host-cap recovery (preserving fresh step-downs while gradually relaxing older caps), and adaptive 512 KiB stalled/dripping straggler rescue.
+  - Added Windows NTFS sparse preallocation (`FSCTL_SET_SPARSE` + `SetEndOfFile` via `fs_io.py`) to avoid multi-gigabyte synchronous zero-fill stalls, zero-copy `AES-CTR` `update_into()` + up to 6 parallel MEGA Range sockets, 1 MiB coalesced FTP/FTPS transfers with TLS session resumption (`_ResumingFTP_TLS`) and preallocation, `yt-dlp` parallel fragment & 10 MiB HTTP chunks, high-performance BitTorrent session tuning across all 5 backends, and `TCP_NODELAY` + 256 KiB buffers in `LocalSocksHttpRelay`.
+
+#### Full-Codebase Cohesion, Security & Stability Hardening (3 QA Convergence Passes)
+- **Fail-Closed `always_proxy` Privacy Enforcement (`aether_dl/bridge.py`, `aether_dl/link_analyzer.py`, `aether_dl/torrents/discovery.py`, `aether_dl/engine/manager.py`):** Enforced strict real-IP isolation under `always_proxy` across Debrid fallback (`debrid_only=True` never probes/scrapes origins), direct and redirect-unwrapped `ftp://`/`ftps://` links (`allow_direct_ftp=False`), BitTorrent worker execution, and `magnet:` staging (`allow_magnet_cache=False` skips unproxied `itorrents.org` lookups).
+- **Dual-Stack Quotas, Live Proxy Telemetry & Capture Lifecycle (`aether_dl/quotas.py`, `aether_dl/proxy_manager.py`, `aether_dl/engine/manager.py`, `aether_dl/capture/chromium_manager.py`, `aether_dl/capture/session_manager.py`, `aether_dl/resolvers/*`, `aether_dl/win_window.py`):**
+  - Surfaced per-family `direct_ipv4`/`direct_ipv6` cooldowns (`direct_families_cooling`), made explicit user Resume/Retry clear dual-stack direct cooldowns, added re-entrant-safe debounced `proxies_updated` live emissions, added direct MEGA `MegaQuotaExceeded` Debrid fallback, propagated transport errors across resolvers, switched `sendcm`/`datanodes` to streaming POST, and fixed the Windows `CreateMutexW` `ERROR_ALREADY_EXISTS` single-instance race.
+  - Hardened Chromium headless-to-visible promotion (`orig_url_override`, `expected_session_seq`, `same_seq` abort guard), monotonic `_launch_cancel_gen` preventing zombie launches on rapid Cancel, `orig_url` cleanup on `on_capture_completed`, and clean `_DownloadCancelled`/`_DownloadPaused` handling for `stop_check` read timeouts.
+- **Archive Extraction & Disk-Full Safety (`aether_dl/archives.py`, `aether_dl/engine/chunk_coordinator.py`, `aether_dl/engine/http_multichunk.py`, `aether_dl/engine/http_single.py`, `aether_dl/engine/adapters.py`, `aether_dl/models.py`, `aether_dl/database.py`):**
+  - Added WinZip `.z01`+`.zip` split volume detection, temp-staged extraction with recursive symlink stripping and destination-symlink/traversal rejection, bounded single-archive nested unwrap, persisted `extracted_dir` with one-click **Open Extracted** actions, and immediate `ENOSPC` fast-fail + zero-hole FTP/multi-chunk buffer cleanup.
+
+#### Elevated Liquid Glass UI/UX & Accessibility
+- **Workflow & Presentation Upgrades (`aether_dl/ui/*`):** State-adaptive Omnibar, sticky LinkGrabber batch dock (`#grabber-batch-bar`), Host Quotas 3-metric summary strip (`#quotas-summary-strip`) with localized dual-stack IPv4/IPv6 badges across all 12 languages, live Settings search (`#search-settings` via `/` & `Ctrl+F`, auto-expanding matching `<details>` and filtering `#proxy-list`), collapsible BitTorrent advanced `<details>`, Proxy `.settings-subpanel`, **Open Extracted** / **Copy Path** / **Seeding** telemetry across cards, History, Inspector, and context menus, frosted `--dropdown-bg` overlays, Light Pearl hairline polish, unified progress sheen, keyboard navigation (`Tab`/`Escape`/`Enter`/`Space`/arrow keys + inward `:focus-visible` outlines on clipped containers), and 18 new localized keys with 100% parity across all 12 languages (584 keys each).
+- **Expanded Regression Suite (`tests/test_v184_speed_cohesion_and_ui_polish.py`):** Added targeted tests covering `_ThreadSafeSSLContext`, `_FastSyncBackend`/`_FastSyncStream`, `ChunkPoolCoordinator` ENOSPC & stalled-straggler rescue, AIMD host-cap preservation, `always_proxy` fail-closed isolation, dual-stack quotas & live proxy callbacks, split/nested/symlink archive hardening, capture cancel/promotion races, and v1.8.4 UI/UX & i18n upgrades.
+
+---
+
 ## [1.8.3] — 2026-12-08
 
 ### Live Countdown Activity Feedback, Upgraded Autonomous Capture Assistant for Complex Unknown Webpages & Full-Codebase QA Hardening

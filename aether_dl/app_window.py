@@ -613,6 +613,8 @@ class AetherWindow(_GtkApplicationWindowBase):
         )
 
     def send_notification(self, title: str, body: str) -> None:
+        if not bool(getattr(self.settings, "notifications", True)):
+            return
         def _show() -> bool:
             try:
                 if self._notif_ready and Notify is not None:

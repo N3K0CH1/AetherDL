@@ -437,13 +437,23 @@ class QuotaTracker:
                 pct = 100.0
 
             direct_route_ids = ("direct", "direct_ipv4", "direct_ipv6")
-            direct_rc = next((rc for rc in route_cds if rc["route_id"] == "direct"), None)
-            direct_reset = float(direct_rc["reset_at"]) if direct_rc else 0.0
-            direct_rem = int(direct_rc["remaining_seconds"]) if direct_rc else 0
-            if direct_rc is None and not route_cds and remaining > 0:
+            direct_rcs = [rc for rc in route_cds if rc["route_id"] in direct_route_ids]
+            direct_rc = next((rc for rc in direct_rcs if rc["route_id"] == "direct"), None)
+            if direct_rc is not None:
+                direct_reset = float(direct_rc["reset_at"])
+                direct_rem = int(direct_rc["remaining_seconds"])
+            elif direct_rcs:
+                earliest_drc = min(direct_rcs, key=lambda rc: float(rc["reset_at"]))
+                direct_reset = float(earliest_drc["reset_at"])
+                direct_rem = int(earliest_drc["remaining_seconds"])
+            elif not route_cds and remaining > 0:
                 # Legacy DB without per-route rows: host-level cooldown IS the direct route
                 direct_reset = reset_at
                 direct_rem = remaining
+            else:
+                direct_reset = 0.0
+                direct_rem = 0
+            direct_families_cooling = [str(rc["route_id"]) for rc in direct_rcs]
             circuit_bases = {
                 str(rc["route_id"]).split("#", 1)[0]
                 for rc in route_cds
@@ -480,6 +490,7 @@ class QuotaTracker:
                     "route_cooldowns": route_cds,
                     "direct_remaining_seconds": direct_rem,
                     "direct_reset_at": direct_reset if direct_rem > 0 else 0.0,
+                    "direct_families_cooling": direct_families_cooling,
                     "proxy_cooling_count": proxy_cooling,
                     "route_cooling_count": route_cooling,
                     "earliest_reset_at": earliest_reset if route_cooling > 0 else 0.0,

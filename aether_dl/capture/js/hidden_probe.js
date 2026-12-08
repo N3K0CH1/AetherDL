@@ -53,7 +53,18 @@
     if (!isNotDisplayHidden(inp)) continue;
     const tp = (inp.getAttribute('type') || inp.type || '').toLowerCase();
     if (tp === 'password') {
-      return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+      const pMeta = (
+        (inp.getAttribute('name') || '') + ' ' +
+        (inp.getAttribute('id') || '') + ' ' +
+        (inp.getAttribute('placeholder') || '') + ' ' +
+        (inp.form ? ((inp.form.getAttribute('action') || '') + ' ' + (inp.form.getAttribute('id') || '') + ' ' + (inp.form.getAttribute('class') || '')) : '')
+      ).toLowerCase();
+      const inChromeNav = Boolean(inp.closest && inp.closest('header, nav, footer, .navbar, .topbar, .site-header, .site-footer, .login-modal, .auth-modal'));
+      const isDownloadPw = /(?:download|file|link|archive|unlock|extract|decryption|dl[_-]?pass)/i.test(pMeta);
+      if (!inChromeNav || isDownloadPw) {
+        return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+      }
+      continue;
     }
     const nm = (inp.getAttribute('name') || '').toLowerCase();
     const meta = (

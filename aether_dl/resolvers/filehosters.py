@@ -1266,13 +1266,27 @@ def _resolve_sendcm_or_datanodes(
                     if name:
                         data[str(name)] = str(inp.get("value") or "")
                 action = urljoin(page_eff_url, str(form.get("action") or ""))
-                post_r = client.post(
+                loc = ""
+                post_html = ""
+                with client.stream(
+                    "POST",
                     action,
                     data=data,
                     follow_redirects=False,
                     headers={"User-Agent": USER_AGENT, "Referer": page_eff_url},
-                )
-                loc = post_r.headers.get("location")
+                ) as post_r:
+                    loc = str(post_r.headers.get("location") or "")
+                    if not loc:
+                        ct_post = str(post_r.headers.get("content-type") or "").lower()
+                        if "html" in ct_post or "text/" in ct_post or not ct_post:
+                            chunks_p: list[bytes] = []
+                            read_p = 0
+                            for ch_p in post_r.iter_bytes(chunk_size=16384):
+                                chunks_p.append(ch_p)
+                                read_p += len(ch_p)
+                                if read_p >= 524288:
+                                    break
+                            post_html = b"".join(chunks_p).decode("utf-8", errors="replace")
                 if loc:
                     loc = urljoin(page_eff_url, loc)
                 if loc and loc.startswith(("http://", "https://")):
@@ -1295,7 +1309,6 @@ def _resolve_sendcm_or_datanodes(
                             extra_headers=_finalize_probed_headers(client, extra, loc, info["resolved_url"]),
                         )
                     ]
-                post_html = getattr(post_r, "text", "") or ""
                 if post_html:
                     cd_post = _check_html_cooldown(post_html, hkey, label, raise_on_cooldown=raise_on_cooldown)
                     if cd_post:

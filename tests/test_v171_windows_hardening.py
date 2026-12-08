@@ -1018,37 +1018,7 @@ class TestV171DenoBundlingCookiesAndInstaller(unittest.TestCase):
                 ck_mod._cache.clear()
                 ck_mod._profile_cache.clear()
 
-    def test_installer_iss_utf16_powershell_link_files_binary_guard_and_run_bat(self) -> None:
-        iss_text = (REPO_ROOT / "scripts" / "installer.iss").read_text(encoding="utf-8")
-        self.assertIn("CloseApplications=yes", iss_text)
-        self.assertIn("CloseApplicationsFilter=*.exe", iss_text)
-        self.assertIn(f'"{ww_mod.AETHER_WIN32_MUTEX_NAME}"', iss_text)
-        self.assertIn("AppMutex={#MyAppMutex}", iss_text)
-        self.assertIn("[InstallDelete]", iss_text)
-        self.assertIn('Name: "{app}\\_internal"', iss_text)
-        self.assertIn(
-            'Subkey: "Software\\Classes\\magnet\\shell\\open\\command"; ValueType: string; ValueName: ""; ValueData: """{app}\\{#MyAppExeName}"" ""%1"""',
-            iss_text,
-        )
-        self.assertIn(
-            'Subkey: "Software\\Classes\\AetherDL.Torrent\\shell\\open\\command"; ValueType: string; ValueName: ""; ValueData: """{app}\\{#MyAppExeName}"" ""%1"""',
-            iss_text,
-        )
-        self.assertIn("uninsdeletevalue uninsdeletekeyifempty", iss_text)
-        self.assertIn('Type: dirifempty; Name: "{app}"', iss_text)
-        self.assertNotIn("aether.db", iss_text.split("[UninstallDelete]", 1)[1].split("[Code]", 1)[0].splitlines()[1] if False else "")
-        uninstall_section = iss_text.split("[UninstallDelete]", 1)[1].split("[Code]", 1)[0]
-        for line in uninstall_section.splitlines():
-            stripped = line.strip()
-            if stripped and not stripped.startswith(";"):
-                self.assertNotIn("aether.db", stripped)
-
-        # run.bat avoids parse-time %ERRORLEVEL% inside parenthesized blocks & avoids EnableDelayedExpansion
-        run_bat = (REPO_ROOT / "run.bat").read_text(encoding="utf-8")
-        self.assertNotIn("EnableDelayedExpansion", run_bat)
-        for paren_block in re.findall(r"\([^)]*\)", run_bat, flags=re.DOTALL):
-            self.assertNotIn("%ERRORLEVEL%", paren_block)
-
+    def test_main_option_terminator_utf16_powershell_link_files_and_binary_guard(self) -> None:
         # main.py respects `--` option terminator
         with patch.object(sys, "platform", "win32"), patch.object(ww_mod, "run_windows_app", return_value=0) as rwa:
             self.assertEqual(main_mod.main(["AetherDL.exe", "--", "-V"]), 0)

@@ -92,3 +92,22 @@ def load_ui_i18n_translations_dict() -> dict[str, dict[str, str]]:
         chunk, _ = decoder.raw_decode(raw, start)
         merged.update(chunk)
     return merged
+
+
+def parse_css_theme_tokens() -> dict[str, dict[str, str]]:
+    """Parse real `:root`, `html[data-theme="dark"]`, and `html[data-theme="light"]` tokens from `tokens_shell.css`."""
+    tokens_css = (UI_DIR / "css" / "tokens_shell.css").read_text(encoding="utf-8")
+    clean = re.sub(r"/\*.*?\*/", "", tokens_css, flags=re.DOTALL)
+
+    def _extract_block(selector_regex: str) -> dict[str, str]:
+        m = re.search(selector_regex + r"\s*\{([^}]*)\}", clean)
+        assert m is not None, f"Missing CSS theme block matching {selector_regex}"
+        out: dict[str, str] = {}
+        for prop, val in re.findall(r"(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+);", m.group(1)):
+            out[prop.strip()] = val.strip()
+        return out
+
+    root_vars = _extract_block(r":root")
+    dark_vars = {**root_vars, **_extract_block(r'html\[data-theme="dark"\]')}
+    light_vars = {**root_vars, **_extract_block(r'html\[data-theme="light"\]')}
+    return {"root": root_vars, "dark": dark_vars, "light": light_vars}

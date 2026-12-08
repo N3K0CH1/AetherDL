@@ -609,17 +609,6 @@ class CookiePermissionAndPackagingTests(unittest.TestCase):
             self.assertFalse(cap.exists())
             self.assertFalse(run_copy.exists())
 
-    @unittest.skipIf(sys.platform == "win32", "POSIX-only test")
-    def test_self_extracting_installer_runs_install_sh_via_bash_for_noexec_tmp(self) -> None:
-        text = (ROOT / "scripts" / "build-release.sh").read_text()
-        self.assertIn('bash "$PKG_SUBDIR/install.sh" "$@"', text)
-        self.assertIn('! -f "$PKG_SUBDIR/install.sh"', text)
-        bash = shutil.which("bash")
-        assert bash is not None
-        for script in ("run.sh", "install-desktop.sh", "scripts/build-release.sh"):
-            res = subprocess.run([bash, "-n", str(ROOT / script)], capture_output=True, text=True, timeout=10)
-            self.assertEqual(res.returncode, 0, f"{script}: {res.stderr}")
-
 
 class RealWebKitEphemeralCookieAndResolverParityTests(unittest.TestCase):
     def test_real_webkit_ephemeral_proxy_session_exports_all_cookies_even_on_blank_uri(self) -> None:

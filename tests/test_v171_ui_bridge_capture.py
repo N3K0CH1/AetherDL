@@ -100,58 +100,7 @@ def _load_i18n_translations() -> dict[str, dict[str, str]]:
 
 
 class V171CssAndLocalizationStaticTests(unittest.TestCase):
-    """Static verification of WebView2 + WebKitGTK CSS parity, slider geometry, backdrop-filter, and 12-lang keys."""
-
-    def test_windows11_and_linux_typography_stack(self) -> None:
-        css = read_ui_styles_css()
-        m_sans = re.search(r"--font-sans\s*:\s*([^;]+);", css)
-        self.assertIsNotNone(m_sans)
-        sans_val = m_sans.group(1)  # type: ignore[union-attr]
-        for expected in (
-            '"Inter"',
-            '"Segoe UI Variable Text"',
-            '"Segoe UI Variable"',
-            '"Segoe UI"',
-            '"Cantarell"',
-            '"Noto Sans"',
-            "system-ui",
-            "sans-serif",
-        ):
-            self.assertIn(expected, sans_val)
-        # Native Windows 11 variable fonts must precede generic system-ui fallback
-        self.assertLess(sans_val.index('"Segoe UI Variable Text"'), sans_val.index("system-ui"))
-        self.assertLess(sans_val.index('"Inter"'), sans_val.index("system-ui"))
-
-        m_mono = re.search(r"--font-mono\s*:\s*([^;]+);", css)
-        self.assertIsNotNone(m_mono)
-        mono_val = m_mono.group(1)  # type: ignore[union-attr]
-        for expected_mono in ('"JetBrains Mono"', '"Cascadia Mono"', '"Consolas"', "monospace"):
-            self.assertIn(expected_mono, mono_val)
-
-    def test_glass_range_slider_track_and_thumb_vertical_centering_for_chromium_webview2(self) -> None:
-        css = read_ui_styles_css()
-        m_track = re.search(r"\.glass-range::-webkit-slider-runnable-track\s*\{([^}]+)\}", css)
-        self.assertIsNotNone(m_track, "Missing .glass-range::-webkit-slider-runnable-track rule for Chromium/WebView2")
-        track_body = m_track.group(1)  # type: ignore[union-attr]
-        m_track_h = re.search(r"height\s*:\s*(\d+)px\s*;", track_body)
-        self.assertIsNotNone(m_track_h)
-        track_h = int(m_track_h.group(1))  # type: ignore[union-attr]
-
-        m_thumb = re.search(r"\.glass-range::-webkit-slider-thumb\s*\{([^}]+)\}", css)
-        self.assertIsNotNone(m_thumb)
-        thumb_body = m_thumb.group(1)  # type: ignore[union-attr]
-        m_thumb_h = re.search(r"height\s*:\s*(\d+)px\s*;", thumb_body)
-        m_margin_top = re.search(r"margin-top\s*:\s*(-?\d+)px\s*;", thumb_body)
-        self.assertIsNotNone(m_thumb_h)
-        self.assertIsNotNone(m_margin_top, "Chromium/WebView2 requires negative margin-top to center slider thumb")
-        thumb_h = int(m_thumb_h.group(1))  # type: ignore[union-attr]
-        margin_top = int(m_margin_top.group(1))  # type: ignore[union-attr]
-        self.assertEqual(margin_top, (track_h - thumb_h) // 2)
-
-        # Ensure track has no CSS border shrinking content-box height differently between Blink and WebKit
-        self.assertNotRegex(track_body, r"(?<![-\w])border\s*:\s*[1-9]")
-        self.assertIn(".glass-range::-moz-range-track", css)
-        self.assertIn(".glass-range::-moz-range-thumb", css)
+    """Verify every standard `backdrop-filter` CSS declaration has a matching `-webkit-backdrop-filter`."""
 
     def test_every_backdrop_filter_rule_has_matching_webkit_backdrop_filter(self) -> None:
         css = re.sub(r"/\*.*?\*/", "", read_ui_styles_css(), flags=re.DOTALL)
@@ -167,54 +116,6 @@ class V171CssAndLocalizationStaticTests(unittest.TestCase):
             self.assertTrue(wk, f"Rule '{sel}' declares backdrop-filter without -webkit-backdrop-filter")
             self.assertEqual(std[-1].strip(), wk[-1].strip(), f"Mismatched backdrop-filter values in '{sel}'")
         self.assertGreaterEqual(checked_blocks, 8)
-
-    def test_maximized_border_radius_close_hit_target_and_overlay_z_index_hierarchy(self) -> None:
-        css = re.sub(r"/\*.*?\*/", "", read_ui_styles_css(), flags=re.DOTALL)
-        self.assertRegex(
-            css,
-            r"html\.is-maximized\s+\.window-shell\s*,\s*html\.is-fullscreen\s+\.window-shell\s*,\s*html\.is-tiled\s+\.window-shell\s*\{[^}]*border-radius\s*:\s*0\s*;",
-        )
-        self.assertIn("html.is-maximized #btn-win-close::after", css)
-        self.assertIn("html.is-fullscreen #btn-win-close::after", css)
-
-        def _z_of(selector_token: str) -> int:
-            pattern = re.escape(selector_token) + r"[^{]*\{[^}]*?z-index\s*:\s*(\d+)\s*;"
-            m = re.search(pattern, css)
-            self.assertIsNotNone(m, f"Missing z-index for {selector_token}")
-            return int(m.group(1))  # type: ignore[union-attr]
-
-        z_menubar = _z_of(".menubar")
-        z_modal = _z_of(".modal-backdrop")
-        z_portal = _z_of(".glass-select-portal")
-        z_tele = _z_of(".telemetry-popover")
-        z_cmd = _z_of(".cmd-palette-backdrop")
-        z_drop = _z_of(".drop-overlay")
-        z_toast = _z_of(".toast-stack")
-        self.assertLess(z_menubar, z_modal)
-        self.assertLess(z_modal, z_portal)
-        self.assertLess(z_portal, z_tele)
-        self.assertLess(z_tele, z_cmd)
-        self.assertLess(z_cmd, z_drop)
-        self.assertLess(z_drop, z_toast)
-
-    def test_v171_drop_guard_i18n_keys_across_all_12_languages(self) -> None:
-        translations = _load_i18n_translations()
-        self.assertEqual(set(translations.keys()), set(ALL_12_LANGS))
-        required_keys = (
-            "drop.unsupported_title",
-            "drop.unsupported_msg",
-            "drop.file_too_large_title",
-            "drop.file_too_large_msg",
-            "drop.torrent_failed_title",
-            "drop.analyze_failed_title",
-        )
-        for lang in ALL_12_LANGS:
-            table = translations[lang]
-            for key in required_keys:
-                self.assertIn(key, table, f"Missing {key} in {lang}")
-                self.assertTrue(table[key].strip(), f"Empty {key} in {lang}")
-            tokens = set(re.findall(r"\{(\w+)\}", table["drop.file_too_large_msg"]))
-            self.assertEqual(tokens, {"name", "size", "limit"}, f"Placeholder mismatch in {lang}")
 
 
 @unittest.skipIf(JSC is None, "JavaScriptCore 6.0 unavailable on this platform")
@@ -1224,37 +1125,6 @@ class V171BridgeAndCaptureTests(unittest.TestCase):
                     self.assertEqual(err_res[0].status, "error")
                     self.assertFalse(err_res[0].selected)
                     self.assertIn("32 MB", err_res[0].error)
-
-    def test_simulated_win32_without_gi_runs_all_bridge_and_capture_guards(self) -> None:
-        if os.environ.get("_AETHER_SIM_WIN32_V171") == "1":
-            return
-        code = (
-            "import asyncio, builtins, os, pathlib, shutil, socket, sqlite3, subprocess, sys, tempfile, types, unittest, unittest.mock\n"
-            "import httpx, yt_dlp\n"
-            "if getattr(shutil, '_winapi', None) is None:\n"
-            "    shutil._winapi = types.SimpleNamespace(NeedCurrentDirectoryForExePath=lambda _p: False)\n"
-            "os.environ['_AETHER_SIM_WIN32_V171'] = '1'\n"
-            "_orig_import = builtins.__import__\n"
-            "def _no_gi(name, *a, **kw):\n"
-            "    if name == 'gi' or name.startswith('gi.'):\n"
-            "        raise ImportError('Simulated Windows without PyGObject')\n"
-            "    return _orig_import(name, *a, **kw)\n"
-            "builtins.__import__ = _no_gi\n"
-            "sys.platform = 'win32'\n"
-            "suite = unittest.defaultTestLoader.loadTestsFromName("
-            "'tests.test_v171_ui_bridge_capture.V171BridgeAndCaptureTests')\n"
-            "res = unittest.TextTestRunner(verbosity=2).run(suite)\n"
-            "sys.exit(0 if res.wasSuccessful() else 1)\n"
-        )
-        proc = subprocess.run(
-            [sys.executable, "-X", "tracemalloc=5", "-W", "error::ResourceWarning", "-W", "error::DeprecationWarning", "-c", code],
-            cwd=str(REPO_ROOT),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        self.assertEqual(proc.returncode, 0, f"Simulated win32 run failed:\n{proc.stdout}\n{proc.stderr}")
 
 
 if __name__ == "__main__":

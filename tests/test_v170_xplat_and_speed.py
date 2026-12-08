@@ -606,38 +606,6 @@ class V170CrossPlatformAndSpeedTests(unittest.TestCase):
                 self.assertIn("unzip", seen_find_bins)
                 self.assertEqual((out_dir / "hello.txt").read_text(encoding="utf-8"), "world")
 
-    def test_import_engine_modules_with_posix_stdlib_masked_as_none(self) -> None:
-        """Importing downloader, mega_engine, torrent_engine, net_utils, and models must succeed cleanly
-        when POSIX-only modules (`pty`, `termios`, `fcntl`, `resource`, `pwd`, `grp`, `syslog`) are None."""
-        repo_root = str(Path(__file__).resolve().parents[1])
-        code = (
-            "import sys\n"
-            "for m in ('pty', 'termios', 'fcntl', 'resource', 'pwd', 'grp', 'syslog'):\n"
-            "    sys.modules[m] = None\n"
-            "import aether_dl.models as models\n"
-            "import aether_dl.net_utils as net_utils\n"
-            "import aether_dl.mega_engine as mega_engine\n"
-            "import aether_dl.torrent_engine as torrent_engine\n"
-            "import aether_dl.downloader as downloader\n"
-            "assert torrent_engine.has_rtorrent() is False\n"
-            "det = torrent_engine.detect_torrent_engines()\n"
-            "rt = [e for e in det['engines'] if e['id'] == 'rtorrent'][0]\n"
-            "assert rt['available'] is False\n"
-            "print('POSIX_FREE_IMPORT_OK')\n"
-        )
-        env = dict(os.environ)
-        env["PYTHONPATH"] = repo_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        proc = subprocess.run(
-            [sys.executable, "-W", "default", "-c", code],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=15.0,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, f"Subprocess failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
-        self.assertIn("POSIX_FREE_IMPORT_OK", proc.stdout)
-
     # ------------------------------------------------------------------
     # 5. Dynamic End-Game Straggler Tail Bisection (Speed + Pause/Resume)
     # ------------------------------------------------------------------

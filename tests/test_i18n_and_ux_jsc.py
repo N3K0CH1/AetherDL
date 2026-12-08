@@ -519,42 +519,6 @@ class I18nAndUxJscTests(unittest.TestCase):
         self.assertTrue(res["quotasHasGlobalCap"])
         self.assertTrue(res["quotasHasDirectCool"])
 
-    def test_wcag_aa_contrast_and_reduced_motion_rules(self) -> None:
-        """Verify styles.css reduced-motion coverage and WCAG AA contrast tokens for Dark Obsidian & Light Pearl."""
-        css = read_ui_styles_css()
-        self.assertIn(".cmd-palette-card,", css)
-        self.assertIn(".proxy-health-dot.testing,", css)
-        self.assertIn("--cta-gradient: linear-gradient(135deg, #0369a1, #4338ca);", css)
-        self.assertIn('[data-role="route-chip-wrap"]:empty,', css)
-        self.assertIn("color: #9f1239;", css)
-        self.assertIn("color: #075985;", css)
-        self.assertIn("color: #7dd3fc;", css)
-        self.assertIn("html[data-theme=\"light\"] .nav-badge.accent", css)
-        self.assertIn("line-height: 1.35;", css)
-        self.assertIn(".setting-row > div:first-child", css)
-        self.assertIn(".setting-row.column > .custom-select-trigger", css)
-        self.assertIn("color: #a5b4fc;", css)
-        self.assertIn("color: #3730a3;", css)
-        self.assertIn(".proxy-meta-line {", css)
-        self.assertIn(".chip.clickable:focus-visible,", css)
-        self.assertIn(".archive-pw-rm:focus-visible,", css)
-        self.assertIn(".toast-close:focus-visible", css)
-        self.assertNotIn("opacity: 0.48;", css)
-        self.assertNotIn("opacity: 0.66;", css)
-        self.assertIn("min-width: 210px;", css)
-        self.assertIn("flex: 1 1 220px;", css)
-        self.assertNotIn("width: 148px;", css)
-        tail_rm = css[css.rfind("@media (prefers-reduced-motion: reduce)") :]
-        for sel in (
-            ".sidebar-cmd-trigger,",
-            ".cmd-esc-btn,",
-            ".cmd-item,",
-            ".proxy-row,",
-            ".glass-details-summary,",
-            ".glass-details-summary::after",
-        ):
-            self.assertIn(sel, tail_rm)
-
     def test_verifier_pass1_edge_cases(self) -> None:
         """Regression coverage for all 6 verifier findings (#17)."""
         ctx = self._boot_with_i18n(

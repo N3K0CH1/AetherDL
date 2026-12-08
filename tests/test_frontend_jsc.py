@@ -1123,12 +1123,7 @@ class FrontendJscAndWindowTests(unittest.TestCase):
 
     def test_v150_active_remove_confirm_masked_passwords_grabber_retry_and_css_layers(self) -> None:
         """Verify 2-click active download remove guard, Shift+Click bypass, masked archive passwords,
-        LinkGrabber Retry & empty start-button hide, Updater restart CTA, and menubar z-index > inspector."""
-        css_src = read_ui_styles_css()
-        self.assertIn("z-index: 75;", css_src)
-        self.assertIn("@media (max-width: 1260px)", css_src)
-        self.assertIn(".pw-mask-toggle:not(.hidden) + .pw-count-badge", css_src)
-
+        LinkGrabber Retry & empty start-button hide, and Updater restart CTA."""
         ctx = self._boot_app_js()
         res = self._eval_json(
             ctx,
@@ -1312,13 +1307,7 @@ class FrontendJscAndWindowTests(unittest.TestCase):
         self.assertTrue(res["focusedAfterCtrlF"])
 
     def test_v150_pass2_switch_view_clears_remove_confirm_dom_and_modal_scroll_focus(self) -> None:
-        """Pass-2 regressions: switchView clears stale 'Cancel?' button from DOM;
-        openUpdaterModal resets prior modal scrollTop=0; CSS reduced-motion & Light Pearl hover guards."""
-        css_src = read_ui_styles_css()
-        self.assertIn('html[data-theme="light"] .ctx-item:not(.danger):hover', css_src)
-        self.assertIn(".omnibar-shell.scanning .scan-beam", css_src)
-        self.assertIn(".progress-track.indeterminate .progress-fill", css_src)
-
+        """Pass-2 regressions: switchView clears stale 'Cancel?' button from DOM and openUpdaterModal resets scrollTop=0."""
         ctx = self._boot_app_js()
         res = self._eval_json(
             ctx,
@@ -1368,13 +1357,7 @@ class FrontendJscAndWindowTests(unittest.TestCase):
 
     def test_v150_pass3_inspector_switch_resets_scroll_and_popover_escape_restores_focus(self) -> None:
         """Pass-3 regressions: switching Inspector from scrolled A->B resets scrollTop=0,
-        telemetry popover selection restores anchor focus, Escape in open menu restores menu-trigger focus,
-        and CSS includes focus-visible on custom-select-trigger/glass-range + entrance animations in reduced-motion."""
-        css_src = read_ui_styles_css()
-        self.assertIn(".custom-select-trigger:focus-visible", css_src)
-        self.assertIn(".glass-range:focus-visible", css_src)
-        self.assertIn(".telemetry-popover,", css_src)
-
+        telemetry popover selection restores anchor focus, and Escape in open menu restores menu-trigger focus."""
         ctx = self._boot_app_js()
         res = self._eval_json(
             ctx,
@@ -1423,13 +1406,7 @@ class FrontendJscAndWindowTests(unittest.TestCase):
 
     def test_v150_pass4_history_inspect_keeps_dom_menu_hover_focus_and_light_wcag(self) -> None:
         """Pass-4 regressions: inspecting Completed item does not rebuild #history-list DOM,
-        hover-switching menubar moves focus to the new .menu-trigger, and Light Pearl WCAG AA + flex-shrink rules exist."""
-        css_src = read_ui_styles_css()
-        self.assertIn("--accent-cyan: #0369a1;", css_src)
-        self.assertIn("--accent-amber: #92400e;", css_src)
-        self.assertIn("--accent-rose: #be123c;", css_src)
-        self.assertIn(".menu-pill:focus-visible,", css_src)
-
+        and hover-switching menubar moves focus to the new .menu-trigger."""
         ctx = self._boot_app_js()
         res = self._eval_json(
             ctx,

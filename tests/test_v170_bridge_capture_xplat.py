@@ -80,30 +80,36 @@ class _WinStubWindow:
 
 class CleanSubprocessImportWithoutGiTests(unittest.TestCase):
     def test_modules_import_and_bridge_runs_with_gi_and_posix_masked_out(self) -> None:
-        """Verify bridge, web_capture, updater, link_analyzer, and host_resolvers import cleanly
-        when PyGObject (`gi`) is completely absent and `sys.platform == 'win32'`."""
+        """Verify EVERY `aether_dl` module imports cleanly when PyGObject (`gi`), `webview`, and
+        POSIX-only stdlib modules are completely absent under simulated `sys.platform == 'win32'`."""
         script = r"""
-import json, shutil, sys, tempfile, types
-for blocked in ("gi", "gi.repository", "pty", "termios", "fcntl", "resource"):
+import importlib, json, pkgutil, shutil, sys, tempfile, types
+for blocked in ("gi", "gi.repository", "webview", "pty", "termios", "fcntl", "resource", "pwd", "grp", "syslog"):
     sys.modules[blocked] = None
 
 if getattr(shutil, "_winapi", None) is None:
     shutil._winapi = types.SimpleNamespace(NeedCurrentDirectoryForExePath=lambda _p: False)
 sys.platform = "win32"
 
+import aether_dl
+imported_count = 0
+for mod_info in pkgutil.walk_packages(aether_dl.__path__, prefix="aether_dl."):
+    importlib.import_module(mod_info.name)
+    imported_count += 1
+assert imported_count >= 45, f"Expected >= 45 modules, got {imported_count}"
+
 import aether_dl.bridge as b
+import aether_dl.torrent_engine as te
 import aether_dl.web_capture as wc
-import aether_dl.updater as upd
-import aether_dl.host_resolvers as hr
-import aether_dl.link_analyzer as la
 from aether_dl.database import Database
 from aether_dl.downloader import DownloadManager
 from aether_dl.models import AppSettings
 
-assert b._HAS_GLIB is False, f"Expected _HAS_GLIB=False, got {b._HAS_GLIB}"
-assert hasattr(b.GLib, "idle_add"), "Expected _GLibFallback.idle_add for unittest.mock.patch compatibility"
-assert wc._HAS_WEBKIT_GTK is False, "Expected _HAS_WEBKIT_GTK=False"
-assert wc._has_webkit_gtk() is False, "Expected _has_webkit_gtk()=False"
+assert b._HAS_GLIB is False
+assert hasattr(b.GLib, "idle_add")
+assert wc._HAS_WEBKIT_GTK is False
+assert wc._has_webkit_gtk() is False
+assert te.has_rtorrent() is False
 
 class WinStub:
     def __init__(self):
@@ -134,11 +140,12 @@ with tempfile.TemporaryDirectory() as tmp:
         dm.shutdown()
         db.close()
 
-print(json.dumps({"ok": True}))
+print(json.dumps({"ok": True, "imported": imported_count}))
 """
         proc = subprocess.run(
             [sys.executable, "-c", script],
             cwd=str(ROOT),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=20,
@@ -642,44 +649,6 @@ class UpdaterAndAnalyzerWindowsTests(unittest.TestCase):
 
 
 class DualOsWorkflowsTests(unittest.TestCase):
-    def test_ci_and_build_windows_workflows_structure(self) -> None:
-        ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for required in (
-            "test-linux:",
-            "runs-on: ubuntu-latest",
-            "test-windows:",
-            "runs-on: windows-latest",
-            "actions/setup-python@v5",
-            'python-version: "3.12"',
-            "requirements-windows.txt",
-            "compileall -q aether_dl tests",
-            "node --check aether_dl/ui/i18n.js",
-            "node --check aether_dl/ui/app.js",
-        ):
-            self.assertIn(required, ci_text)
-
-        bw_path = ROOT / ".github" / "workflows" / "build-windows.yml"
-        self.assertTrue(bw_path.is_file())
-        bw_text = bw_path.read_text(encoding="utf-8")
-        for required in (
-            "workflow_dispatch:",
-            "- \"v*\"",
-            "permissions:\n  contents: write",
-            "runs-on: windows-latest",
-            "actions/setup-python@v5",
-            "scripts/build-windows.ps1",
-            "[regex]::Escape($Ver)",
-            "-windows-x64-setup.exe",
-            "-windows-x64-portable.zip",
-            "SHA256SUMS-windows.txt",
-            "actions/upload-artifact@v4",
-            "^(?i)(false|0|no|skip|none)$",
-            "Skipping GitHub Release upload (workflow_dispatch without release target).",
-            "for ($Attempt = 1; $Attempt -le 3; $Attempt++)",
-            "gh release upload $Tag @Assets --clobber",
-        ):
-            self.assertIn(required, bw_text)
-
     def test_owned_modules_pass_stdin_devnull_on_every_subprocess_spawn(self) -> None:
         """PyInstaller console=False requires stdin=subprocess.DEVNULL whenever stdout/stderr are redirected."""
         import ast

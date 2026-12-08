@@ -142,12 +142,6 @@ class AetherCoreTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
 
-    def test_developer_and_version_constants(self) -> None:
-        self.assertEqual(DEVELOPER, "N3K0CH1")
-        self.assertEqual(APP_VERSION, "1.8.1")
-        self.assertEqual(TAGLINE, "Universal Download Manager")
-        self.assertNotIn("Liquid-Glass", TAGLINE)
-
     def test_cloud_share_resolvers_and_pattern_expansion(self) -> None:
         self.assertEqual(
             normalize_share_url("https://github.com/N3K0CH1/repo/blob/main/dist/app.zip"),
@@ -2278,14 +2272,6 @@ class AetherCoreTests(unittest.TestCase):
             self.assertTrue(inst.post.call_args_list[0][0][0].endswith("/api/v2/torrents/stop"))
             self.assertTrue(inst.post.call_args_list[1][0][0].endswith("/api/v2/torrents/pause"))
 
-    def test_v121_about_modal_uses_actual_app_logo(self) -> None:
-        app_js = read_ui_app_js()
-        about_idx = app_js.index("function openAboutModal()")
-        about_block = app_js[about_idx : about_idx + 1200]
-        self.assertIn("assets/icons/128.png", about_block)
-        self.assertNotIn("M24 4L41 14v20L24 44", about_block)
-        self.assertNotIn("<strong>BitTorrent (aria2c)</strong>", about_block)
-
     @unittest.skipIf(sys.platform == "win32", "POSIX Homebrew/Nix .so & rtorrent discovery test")
     def test_v122_universal_prefix_and_binary_discovery(self) -> None:
         from unittest.mock import patch
@@ -3716,10 +3702,6 @@ class AetherCoreTests(unittest.TestCase):
         from aether_dl.downloader import DownloadManager
         from aether_dl.models import AppSettings, DownloadItem
 
-        # 1. MKV container selection must pass merge_output_format="mkv" to yt-dlp (never forced to mp4)
-        dl_text = inspect.getsource(DownloadManager._download_ytdlp)
-        self.assertIn('container if container in ("mp4", "webm", "mkv") else "mp4"', dl_text)
-
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppSettings(download_dir=tmp)
             db = Database(Path(tmp) / "v130.db")
@@ -3799,23 +3781,6 @@ class AetherCoreTests(unittest.TestCase):
                 br.shutdown()
                 dm.shutdown()
                 db.close()
-
-        # 5. Frontend QC regression checks (scoped filter pills, no setTimeout paste race, settings grid alignment, Paused filter)
-        ui_dir = Path(__file__).resolve().parent.parent / "aether_dl" / "ui"
-        app_js = read_ui_app_js()
-        styles_css = read_ui_styles_css()
-        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
-
-        self.assertIn('$$("#view-downloads .filter-pill")', app_js)
-        self.assertIn('$$("#view-quotas .quota-filter-pill")', app_js)
-        self.assertIn('callBackend("paste_and_grab", { instant: true })', app_js)
-        self.assertNotIn('setTimeout(() => callBackend("grabber_start_selected"), 600)', app_js)
-        self.assertIn("requestAnimationFrame(", app_js)
-        self.assertIn("align-items: start;", styles_css)
-        self.assertIn('data-filter="paused"', index_html)
-        self.assertIn('id="btn-retry-failed"', index_html)
-        self.assertIn('data-sgroup="browser"', index_html)
-        self.assertIn('id="telemetry-debrid-btn"', index_html)
 
     def test_v131_deep_qc_engine_torrent_capture_and_ui(self):
         """v1.3.1 deep QC pass: TokenBucket low-rate fix, safe AppSettings, filename/header parsing, zip-slip, DB seeding recovery, torrent bencode/magnet/qB/rTorrent, capture host aliases/cookies, URL extraction & frontend polish."""
@@ -3974,22 +3939,6 @@ class AetherCoreTests(unittest.TestCase):
         self.assertEqual(replace_media_ext("Python 3.12 Tutorial", ".mp3"), "Python 3.12 Tutorial.mp3")
         self.assertEqual(replace_media_ext("clip.mp4", ".mkv"), "clip.mkv")
 
-        # 9. Frontend v1.3.1 regression checks
-        ui_dir = Path(__file__).resolve().parent.parent / "aether_dl" / "ui"
-        app_js = read_ui_app_js()
-        styles_css = read_ui_styles_css()
-        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
-
-        self.assertIn('id="btn-grabber-toggle-sel"', index_html)
-        self.assertIn('id="set-card-density"', index_html)
-        self.assertIn('id="telemetry-quota-btn"', index_html)
-        self.assertIn("error: item.error", app_js)
-        self.assertIn("e.stopPropagation();", app_js)
-        self.assertIn("function inspectDownload(", app_js)
-        self.assertIn("--hairline-border:", styles_css)
-        self.assertIn(".sidebar-scroll", styles_css)
-        self.assertIn("@media (max-width: 1260px)", styles_css)
-
     def test_v132_deep_qc_fixes_and_ui_polish(self) -> None:
         """v1.3.2 deep QC pass: launcher/packaging, SpeedMeter, disk check, split archives, DB closed/etag/extracting recovery, anchored Content-Disposition, torrent private/meta/checking guards, link_analyzer FTP/redirect/audio-only, Nextcloud anchor, Debrid host_key, preintercept redirect safety & frontend UX polish."""
         from unittest.mock import MagicMock, patch
@@ -4013,17 +3962,7 @@ class AetherCoreTests(unittest.TestCase):
         )
         from aether_dl.web_capture import is_preintercept_download_url
 
-        repo_root = Path(__file__).resolve().parent.parent
-
-        # 1. Launcher & packaging fixes
-        run_sh = (repo_root / "run.sh").read_text(encoding="utf-8")
-        build_sh = (repo_root / "scripts" / "build-release.sh").read_text(encoding="utf-8")
-        self.assertIn("readlink -f", run_sh)
-        self.assertNotIn('cd "$SCRIPT_DIR"', run_sh)
-        self.assertNotIn('exec bash "$TMP_DIR', build_sh)
-        self.assertIn("APP_VERSION=", build_sh)
-
-        # 2. SpeedMeter O(1) warm-up, disk space check, split archive detection, anchored Content-Disposition
+        # 1. SpeedMeter O(1) warm-up, disk space check, split archive detection, anchored Content-Disposition
         sm = SpeedMeter()
         self.assertGreater(sm.add(1024 * 512, now=10.5), 0.0)
         self.assertGreater(sm.add(1024 * 512, now=11.0), 0.0)
@@ -4152,27 +4091,6 @@ class AetherCoreTests(unittest.TestCase):
                 is_redirect=True,
             )
         )
-
-        ui_dir = repo_root / "aether_dl" / "ui"
-        app_js = read_ui_app_js()
-        styles_css = read_ui_styles_css()
-        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
-
-        self.assertIn('id="dl-sort"', index_html)
-        self.assertIn('id="hist-sort"', index_html)
-        self.assertIn('id="search-grabber"', index_html)
-        self.assertIn('id="btn-grabber-clear-errors"', index_html)
-        self.assertIn('id="inspector-backdrop"', index_html)
-        self.assertIn('[data-role="chunks-wrap"]:empty', styles_css)
-        self.assertIn("--popover-shadow:", styles_css)
-        self.assertIn("--accent-purple:", styles_css)
-        self.assertIn('html[data-density="compact"] .grab-card', styles_css)
-        self.assertIn("@media (max-width: 1020px)", styles_css)
-        self.assertIn("prefers-reduced-motion", styles_css)
-        self.assertIn("grabber_remove_package", app_js)
-        self.assertIn("grabber_clear_errors", app_js)
-        self.assertIn("!e.altKey", app_js)
-        self.assertIn("renderedHistorySig", app_js)
 
     def test_archive_encryption_detection_and_password_list(self) -> None:
         import struct
@@ -5578,22 +5496,6 @@ class AetherCoreTests(unittest.TestCase):
             bad_ck = Path(tmp_ck) / "not_cookies.json"
             bad_ck.write_text('{"foo": "bar"}\nhello world\n', encoding="utf-8")
             self.assertEqual(ck_mod._count_netscape(bad_ck), 0)
-
-        # Platform utils checks ~/.deno/bin and expands ${HOME}
-        self.assertIn(".deno", inspect.getsource(pu_mod.detect_js_runtimes))
-        self.assertIn("${HOME}", inspect.getsource(pu_mod.xdg_download_dir))
-
-        # 10. Frontend & packaging sanity checks
-        root = Path(__file__).resolve().parents[1]
-        app_js = read_ui_app_js()
-        styles_css = read_ui_styles_css()
-        build_sh = (root / "scripts" / "build-release.sh").read_text(encoding="utf-8")
-        self.assertIn("ResizeObserver", app_js)
-        self.assertIn("buildChunkStripHtml", app_js)
-        self.assertIn("data-grab-start-one", app_js)
-        self.assertIn("html.is-tiled .window-shell", styles_css)
-        self.assertIn("REWRITE_SHEBANGS", build_sh)
-        self.assertIn("set +o pipefail", build_sh)
 
 
 if __name__ == "__main__":

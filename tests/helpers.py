@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import http.server
 import io
+import json
 import socketserver
 import struct
 import tempfile
@@ -18,9 +19,73 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
+from aether_dl.bridge import Bridge
 from aether_dl.database import Database
 from aether_dl.downloader import DownloadManager
 from aether_dl.models import AppSettings
+
+
+class StubWindow:
+    """Reusable headless desktop window stub recording evaluated JS, Bridge RPC replies, and emitted UI events."""
+
+    def __init__(self, settings: AppSettings | None = None) -> None:
+        self.settings = settings
+        self.evals: list[str] = []
+        self.replies: list[tuple[str, bool, Any, Any]] = []
+        self.events: list[tuple[str, Any]] = []
+        self.notifications: list[tuple[str, str]] = []
+        self._is_maximized = False
+        self._is_fullscreen = False
+        self._is_tiled = False
+        self._view_lock = threading.Lock()
+        self._pending_view = ""
+        self._pending_toasts: list[dict[str, Any]] = []
+        self._ui_initialized = True
+
+    def run_on_main_thread(self, fn: Callable[[], Any]) -> None:
+        fn()
+
+    def eval_js(self, script: str) -> bool:
+        self.evals.append(script)
+        resp_prefix = "window.AetherBridge && window.AetherBridge.onResponse("
+        ev_prefix = "window.AetherBridge && window.AetherBridge.onEvent("
+        if script.startswith(resp_prefix) and script.endswith(");"):
+            req_id, ok, data, error = json.loads("[" + script[len(resp_prefix) : -2] + "]")
+            self.replies.append((str(req_id), bool(ok), data, error))
+        elif script.startswith(ev_prefix) and script.endswith(");"):
+            ev_name, payload = json.loads("[" + script[len(ev_prefix) : -2] + "]")
+            self.events.append((str(ev_name), payload))
+        return False
+
+    def send_notification(self, title: str, body: str, *_args: object, **_kwargs: object) -> None:
+        self.notifications.append((str(title), str(body)))
+
+    def set_theme_bg(self, _theme: str) -> bool:
+        return False
+
+    def set_clipboard_monitor(self, _enabled: bool) -> None:
+        pass
+
+
+@contextlib.contextmanager
+def managed_bridge(
+    *,
+    tmp_dir: str | Path | None = None,
+    settings_overrides: dict[str, Any] | None = None,
+) -> Any:
+    """Yield `(tmp_root, db, settings, mgr, win, bridge)` and guarantee clean shutdown of all resources."""
+    with managed_download_manager(tmp_dir=tmp_dir, settings_overrides=settings_overrides) as (
+        tmp_root,
+        db,
+        settings,
+        mgr,
+    ):
+        win = StubWindow(settings=settings)
+        bridge = Bridge(win, db, mgr, settings)  # type: ignore[arg-type]
+        try:
+            yield tmp_root, db, settings, mgr, win, bridge
+        finally:
+            bridge.shutdown()
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):

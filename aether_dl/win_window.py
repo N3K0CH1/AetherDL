@@ -182,9 +182,11 @@ def acquire_windows_app_mutex_ex(name: str = AETHER_WIN32_MUTEX_NAME) -> tuple[i
     """Create/open named Win32 mutex and return `(handle, already_exists)` atomically."""
     win_dll_cls = getattr(ctypes, "WinDLL", None)
     windll = getattr(ctypes, "windll", None)
+    lib_loader_cls = getattr(ctypes, "LibraryLoader", None)
+    windll_is_real = lib_loader_cls is not None and isinstance(windll, lib_loader_cls)
     k32 = None
     use_ct_err = False
-    if callable(win_dll_cls) and (os.name == "nt" or sys.platform == "win32"):
+    if windll_is_real and callable(win_dll_cls) and (os.name == "nt" or sys.platform == "win32"):
         try:
             k32 = win_dll_cls("kernel32", use_last_error=True)
             use_ct_err = True

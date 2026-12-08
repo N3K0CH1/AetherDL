@@ -302,7 +302,11 @@ class AetherCaptureWindow:
                         except Exception:
                             pass
                     return True
-                if uri and nav_type == WebKit.NavigationType.OTHER and is_known_ad_url(uri):
+                if (
+                    uri
+                    and nav_type in (WebKit.NavigationType.OTHER, WebKit.NavigationType.LINK_CLICKED)
+                    and is_known_ad_url(uri)
+                ):
                     decision.ignore()
                     self._note_blocked_ad()
                     return True
@@ -317,6 +321,10 @@ class AetherCaptureWindow:
                     cdisp = str(hdrs.get_one("Content-Disposition") or "").lower()
                 ok_status = status == 0 or (200 <= status < 400)
                 if ok_status and ("attachment" in cdisp or (not decision.is_mime_type_supported() and uri)):
+                    if uri and is_known_ad_url(uri):
+                        decision.ignore()
+                        self._note_blocked_ad()
+                        return True
                     decision.download()
                     return True
                 base = self._origin_url or self.current_uri()
@@ -356,10 +364,21 @@ class AetherCaptureWindow:
                     "Ad & popup blocker active • Complete any human check and click Download — AetherDL captures the file and reuses your session automatically."
                 )
             self.url_entry.set_text(clean)
+            self._sync_unwrap_mode_js()
             self.webview.load_uri(clean)
+
+    def _sync_unwrap_mode_js(self) -> None:
+        """Expose `window.__aetherUnwrapMode` so the popup guard allows destination popups in unwrap mode."""
+        try:
+            flag = "true" if self._unwrap_mode else "false"
+            self.webview.evaluate_javascript(f"window.__aetherUnwrapMode = {flag};", -1, None, None, None, None)
+        except Exception:
+            pass
 
     def _on_load_changed(self, _wv: Any, load_event: Any) -> None:
         WebKit = _get_webkit()
+        if load_event in (WebKit.LoadEvent.COMMITTED, WebKit.LoadEvent.FINISHED):
+            self._sync_unwrap_mode_js()
         if load_event == WebKit.LoadEvent.FINISHED and self._on_load_finished is not None:
             try:
                 self._on_load_finished()

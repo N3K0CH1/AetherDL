@@ -431,7 +431,8 @@ class _ReconnectMixin:
             }
         finally:
             self._reconnect_pending = False
-            if temporarily_paused:
+            # During app shutdown, temporarily paused items must stay "paused" in SQLite (never auto-start next launch)
+            if temporarily_paused and not self._stop_manager.is_set():
                 resumed_items: list[DownloadItem] = []
                 with self._lock:
                     for pid in temporarily_paused:

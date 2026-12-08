@@ -62,6 +62,102 @@
     'input[name="cf-turnstile-response"]',
     '[id^="cf-chl-widget-"]'
   ]).join(',');
+  const DIRECT_BIN_EXT_RE = /\.(?:zip|rar|7z|tar|gz|tgz|xz|txz|bz2|zst|iso|dmg|exe|msi|deb|rpm|apk|appimage|bin|pkg|mp4|mkv|webm|avi|mov|mp3|flac|wav|m4a|pdf|epub|\d{3}|r\d{2})$/i;
+
+  // Embedded CAPTCHA widgets whose hidden response field proves the user already solved them.
+  // Full-page interstitials (#challenge-*, "just a moment") and image/text captchas NEVER count as verified,
+  // and unknown widget vendors (Arkose/FunCaptcha/GeeTest) stay gated. We only READ the token; never solve/click.
+  const GATE_INTERSTITIAL_SEL = '#cf-challenge-running, #challenge-running, #challenge-stage, .captcha_code';
+  const GATE_WIDGET_KINDS = [
+    {
+      kind: 'turnstile',
+      sel: 'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], .cf-turnstile, #turnstile-wrapper, input[name="cf-turnstile-response"], [id^="cf-chl-widget-"]',
+      field: 'input[name="cf-turnstile-response"]'
+    },
+    { kind: 'recaptcha', sel: 'iframe[src*="recaptcha"], .g-recaptcha, textarea[name="g-recaptcha-response"]', field: 'textarea[name="g-recaptcha-response"]' },
+    { kind: 'hcaptcha', sel: 'iframe[src*="hcaptcha"], .h-captcha, textarea[name="h-captcha-response"], input[name="h-captcha-response"]', field: 'textarea[name="h-captcha-response"], input[name="h-captcha-response"]' },
+    { kind: 'friendlycaptcha', sel: 'iframe[src*="friendlycaptcha"], .frc-captcha, input[name="frc-captcha-solution"]', field: 'input[name="frc-captcha-solution"]' },
+    { kind: 'altcha', sel: 'altcha-widget, input[name="altcha"]', field: 'input[name="altcha"]' }
+  ];
+  const GATE_WIDGET_FIELD_NAME_RE = /^(?:cf-turnstile-response|g-recaptcha-response|h-captcha-response|frc-captcha-solution|altcha)$/i;
+  const FRC_STATUS_MARKER_RE = /^\.?(?:UNSTARTED|UNFINISHED|FETCHING|SOLVING|EXPIRED|ERROR|RESET|HEADLESS_ERROR)\b/i;
+
+  const _gateMatches = (el, sel) => {
+    try {
+      return !!(el && typeof el.matches === 'function' && el.matches(sel));
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const _gateQuery = (root, sel) => {
+    try {
+      if (root && typeof root.querySelectorAll === 'function') return Array.prototype.slice.call(root.querySelectorAll(sel) || []);
+    } catch (_) {}
+    return [];
+  };
+
+  const isGateFieldSolved = (field, kind) => {
+    if (!field) return false;
+    let val = '';
+    try {
+      val = String(field.value || (field.getAttribute && field.getAttribute('value')) || '').trim();
+    } catch (_) {
+      val = '';
+    }
+    if (kind === 'friendlycaptcha') return val.length > 0 && !FRC_STATUS_MARKER_RE.test(val);
+    if (kind === 'altcha') return val.length > 0;
+    return val.length >= 20;
+  };
+
+  // Per-widget/form-scoped verification: the response field inside the widget, else in the same form,
+  // else in a nearby container (up to 4 ancestors), else the single document-level field of that vendor.
+  const isGateWidgetVerified = (el, deepQuery) => {
+    if (!el) return false;
+    if (_gateMatches(el, GATE_INTERSTITIAL_SEL)) return false;
+    let spec = null;
+    for (let i = 0; i < GATE_WIDGET_KINDS.length; i++) {
+      if (_gateMatches(el, GATE_WIDGET_KINDS[i].sel)) {
+        spec = GATE_WIDGET_KINDS[i];
+        break;
+      }
+    }
+    if (!spec) return false;
+    let field = null;
+    if (_gateMatches(el, spec.field)) {
+      field = el;
+    }
+    if (!field) {
+      const inner = _gateQuery(el, spec.field);
+      if (inner.length > 0) field = inner[0];
+    }
+    if (!field) {
+      let form = null;
+      try { form = el.form || (typeof el.closest === 'function' ? el.closest('form') : null); } catch (_) { form = null; }
+      const inForm = form ? _gateQuery(form, spec.field) : [];
+      if (inForm.length === 1) field = inForm[0];
+      else if (inForm.length > 1) return false;
+    }
+    if (!field) {
+      let cur = el.parentElement || null;
+      for (let depth = 0; cur && depth < 4 && !field; depth++) {
+        const near = _gateQuery(cur, spec.field);
+        if (near.length === 1) field = near[0];
+        else if (near.length > 1) return false;
+        cur = cur.parentElement || null;
+      }
+    }
+    if (!field) {
+      let all = [];
+      try {
+        all = typeof deepQuery === 'function' ? (deepQuery(spec.field, 8) || []) : _gateQuery(document, spec.field);
+      } catch (_) {
+        all = [];
+      }
+      if (all.length === 1) field = all[0];
+    }
+    return isGateFieldSolved(field, spec.kind);
+  };
 
   const isNotDisplayHidden = (el) => {
     if (!el || (el.hasAttribute && el.hasAttribute('hidden'))) return false;

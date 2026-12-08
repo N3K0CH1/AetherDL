@@ -2,6 +2,29 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.5] — 2026-12-08
+
+### Smarter Autonomous Capture Assistant & Full-Codebase Audit Bug-Fix Release
+
+#### Capture Flow Assistant Upgrades (Linux & Windows)
+- **Verified-Widget Resume (`aether_dl/capture/js/domain_gate_prelude.js`, `flow_assistant_probe.js`, `hidden_probe.js`, `chromium_manager.py`, `session_manager.py`):**
+  - Strictly preserves the zero-click human-gate guarantee whenever an unsolved CAPTCHA, Turnstile, reCAPTCHA, hCaptcha, FriendlyCaptcha, or Altcha widget is present, while now detecting when a widget's hidden response token has already been populated (e.g., Cloudflare Turnstile auto-verified or solved by the user) so the assistant automatically resumes countdown tracking and clicks the final download button (`Create Download Link →`, `Download File`, etc.) without staying stuck on `Verification Needed`.
+  - Fixed false `human_gate` triggers from unrelated header/navbar/sidebar login password inputs on public file-hoster download pages, so Linux hidden-first capture no longer pops the browser open prematurely when a page has a top-bar login form.
+- **Circular/SVG Countdown Detection & Live `human_gate` Timer (`aether_dl/capture/js/flow_assistant_probe.js`, `aether_dl/ui/js/core_state.js`, `modals_proxies_palette.js`):**
+  - Prioritizes live visible DOM text over stale `data-seconds` / `data-countdown` attributes, recognizes `0`/`0s`/`00:00` completion cleanly, parses circular/SVG ring timers (`svg text`, `svg tspan`, radial progress counters) while filtering download/view counters, handles verbal (`1 minute 29 seconds`) and `mm:ss` (`01:15`) formats, and forwards live countdown seconds even while in `human_gate` so the activity pill displays the ticking timer badge.
+  - Excluded share-code navigation tabs (`Download link` next to `Code for forums` / `HTML code`) from button scoring so the assistant targets the real download button instead.
+- **Clean Chromium Lifecycle & Browser Safety (`aether_dl/capture/chromium_manager.py`, `session_manager.py`, `webkit_manager.py`, `cdp_client.py`, `policy.py`):**
+  - Added `--hide-crash-restore-bubble`, `--disable-session-crashed-bubble`, profile exit-state normalization, and graceful CDP `Browser.close` before process termination so Chromium never displays a `"Restore pages?"` bubble or extra `"New Tab"` on Linux.
+  - Fixed `--proxy-bypass-list=localhost;127.0.0.1;[::1]` (replacing the inverted `<-loopback>` token), blocked drive-by ad downloads in Chromium `Browser.downloadWillBegin` and WebKitGTK policy decisions, exposed `window.__aetherUnwrapMode` on both engines, guarded Linux headless-vs-visible active-stream conflicts and launch/promotion cancel races, shortened WebKitGTK `.aetherpart` temp filenames against Linux `NAME_MAX`, hardened `CDPClient` socket close/races, and preferred direct `opera.exe` over `launcher.exe` on Windows.
+
+#### Full-Codebase Audit Fixes (71 Findings Across Engine, Bridge, Proxies, Resolvers, Shells & UI)
+- **Download Engine, Disk I/O & Archives (`aether_dl/fs_io.py`, `net_utils.py`, `archives.py`, `mega_engine.py`, `engine/*`):** Fixed Windows `CreateFileW` sparse preallocation `HANDLE` leak, `ChunkPoolCoordinator` `BufferError` during `ENOSPC` cleanup, stale downgraded `.aetherpart` Range-resume guard (while keeping fresh `curl_cffi` partial resumes intact), `_is_debrid_item` CDN detection, engine facade shims, `make_http_client(trust_env=False)` default proxy isolation (with `updater.py` explicitly honoring system proxy env when AetherDL proxy is off and passing `PIP_PROXY` via env instead of argv), `fs_io`/MEGA/FTP/multi-chunk/reconnect error & resource hygiene, and archive extraction edge cases.
+- **Bridge, Debrid, Proxies, Resolvers & Torrents (`aether_dl/bridge.py`, `debrid.py`, `link_analyzer.py`, `proxy_manager.py`, `models.py`, `cookies.py`, `updater.py`, `resolvers/*`, `torrents/aria2.py`):** Fixed duplicate active-download detection (`downloads` snapshot key), Debrid/cookie/proxy/resolver edge cases, aria2 RPC/lifecycle cleanup, and `win_window.py` `file://C:/...` two-slash drive URI parsing + relative IPC file-argument resolution + `scripts/pyinstaller_entry.py` shared stdout/stderr `2>&1` handle guard.
+- **UI, Accessibility & Complete 12-Language i18n Parity (`aether_dl/ui/*`):** Fixed inspector/history/toast/settings UI polish items and added 19 new localized strings across all 12 languages (`en, de, es, fr, pt, it, ru, pl, tr, ja, zh, ko` — 603 keys each with 100% key and `{placeholder}` parity).
+- **Regression Coverage (`tests/test_v185_capture_assistant.py`):** Added targeted tests covering verified CAPTCHA/Turnstile token resume, unverified zero-click gate enforcement, header login password exclusion, SVG ring / verbal / `mm:ss` / live-text countdowns, share-tab exclusion, Chromium launch args, Windows `file://C:/` & IPC path resolution, and `ChunkPoolCoordinator` `ENOSPC` safety.
+
+---
+
 ## [1.8.4] — 2026-12-08
 
 ### Maximum Download Speed & Throughput Engineering, Full-Codebase Cohesion Hardening & Elevated Liquid Glass UI/UX

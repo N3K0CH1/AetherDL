@@ -151,7 +151,7 @@ _CAPTURE_JSC_DOM_SHIM = r"""
       this.parentElement = null;
       this.parentNode = null;
       this._textContent = "";
-      this.value = "";
+      this._value = "";
       this.disabled = false;
       this._rect = { left: 10, top: 10, width: 180, height: 38 };
       const self = this;
@@ -161,6 +161,11 @@ _CAPTURE_JSC_DOM_SHIM = r"""
         get pointerEvents() { return self._styles["pointer-events"] || ""; },
       };
     }
+    get value() {
+      if (this._value) return this._value;
+      return this.tagName === "TEXTAREA" ? this.textContent : "";
+    }
+    set value(v) { this._value = String(v === undefined ? "" : v); }
     get id() { return this._attrs.id || ""; }
     set id(v) { this._attrs.id = String(v); }
     get type() { return this._attrs.type || ""; }
@@ -229,6 +234,9 @@ _CAPTURE_JSC_DOM_SHIM = r"""
     set innerText(v) {
       this._textContent = String(v || "");
       this.children = [];
+    }
+    matches(sel) {
+      return matchSelectorList(this, sel);
     }
     closest(sel) {
       let cur = this;
@@ -816,7 +824,7 @@ class CaptureFlowTests(unittest.TestCase):
         cm = wc.ChromiumCaptureManager(bridge)
         cli_args = cm._build_chromium_launch_args(Path("/tmp/prof"), 9222, proxy_server_arg=srv_arg)
         self.assertIn("--proxy-server=http://127.0.0.1:43123", cli_args)
-        self.assertIn("--proxy-bypass-list=<-loopback>", cli_args)
+        self.assertIn("--proxy-bypass-list=localhost;127.0.0.1;[::1]", cli_args)
         self.assertNotIn("topsecret", " ".join(cli_args))
 
         # Direct route omits --proxy-server

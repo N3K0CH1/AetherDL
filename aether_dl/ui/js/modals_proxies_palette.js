@@ -938,7 +938,7 @@
       }
       const isAct = idx === state.cmdPaletteIndex;
       html += `
-        <button type="button" class="cmd-item${isAct ? " active" : ""}${it.current ? " is-current" : ""}" data-cmd-idx="${idx}" data-cmd-id="${esc(it.id)}" role="option" aria-selected="${isAct ? "true" : "false"}">
+        <button type="button" class="cmd-item${isAct ? " active" : ""}${it.current ? " is-current" : ""}" data-cmd-idx="${idx}" data-cmd-id="${esc(it.id)}" tabindex="-1" role="option" aria-selected="${isAct ? "true" : "false"}">
           <span class="cmd-item-left">
             <span class="cmd-item-dot"></span>
             <span class="cmd-item-label">${esc(it.label)}</span>
@@ -1396,8 +1396,13 @@
     const pepText = esc(
       t("updater.pep668_warn", "Running outside an isolated virtual environment (PEP 668 system Python). Updates will use your user site-packages directory (--user).")
     ).replace("--user", "<code>--user</code>");
+    // The backend hint is English-only: localized UIs must show the translated readonly hint.
+    const readonlyMsg =
+      state.lastAppliedEffLang && state.lastAppliedEffLang !== "en" && window.AetherI18n
+        ? t("updater.readonly_hint", "In-app package updates are disabled for this installation environment.")
+        : (envInfo.hint || t("updater.readonly_hint", "In-app package updates are disabled for this installation environment."));
     const envWarnHtml = !isFrozen && envInfo.can_update_in_app === false
-      ? `<div class="updater-banner warn">${esc(envInfo.hint || t("updater.readonly_hint", "In-app package updates are disabled for this installation environment."))}</div>`
+      ? `<div class="updater-banner warn">${esc(readonlyMsg)}</div>`
       : (!isFrozen && envInfo.externally_managed && !envInfo.in_venv
         ? `<div class="updater-banner warn">${pepText}</div>`
         : "");
@@ -1474,11 +1479,16 @@
     });
   }
 
+  let checkUpdatesInFlight = null;
+
   function runCheckUpdates() {
     state.updaterChecking = true;
     if (state.updaterModalOpen) renderUpdaterModal();
-    callBackend("check_updates")
+    // Re-opening the modal / "Check Again" while a check is pending must not stack RPCs.
+    if (checkUpdatesInFlight) return checkUpdatesInFlight;
+    checkUpdatesInFlight = callBackend("check_updates")
       .then((res) => {
+        checkUpdatesInFlight = null;
         state.updaterChecking = false;
         if (res && Array.isArray(res.packages)) {
           state.updaterData = res;
@@ -1490,10 +1500,12 @@
         if (state.updaterModalOpen) renderUpdaterModal();
       })
       .catch((err) => {
+        checkUpdatesInFlight = null;
         state.updaterChecking = false;
         if (state.updaterModalOpen) renderUpdaterModal();
         showToast("Update Check Failed", err.message, "error");
       });
+    return checkUpdatesInFlight;
   }
 
   function runUpdatePackages(names) {
@@ -1563,6 +1575,10 @@
     } else if (name === "updates_checked") {
       if (payload && Array.isArray(payload.packages)) {
         state.updaterData = payload;
+        payload.packages.forEach((p) => {
+          if (p && p.current_version) state.installedPackages[p.name] = p.current_version;
+        });
+        if (state.updaterModalOpen) renderUpdaterModal();
       }
     } else if (name === "window_state_changed") {
       applyWindowState(payload || {});
@@ -1570,11 +1586,13 @@
       const secs = Math.max(0, Number(payload.seconds) || 0);
       const phase = String(payload.phase || (payload.active ? "loading" : "idle"));
       const prev = state.captureAssistant || {};
+      // Host countdowns and human gates that carry remaining seconds both get a live timer.
+      const timed = phase === "countdown" || (phase === "human_gate" && (secs > 0 || Number(payload.continue_at_ms) > 0));
       const initSecs = Math.max(
         secs,
-        Number(payload.initial_seconds) || (phase === "countdown" && prev.phase === "countdown" ? Number(prev.initial_seconds) || 0 : secs)
+        Number(payload.initial_seconds) || (timed && prev.phase === phase ? Number(prev.initial_seconds) || 0 : secs)
       );
-      const contMs = Number(payload.continue_at_ms) || (phase === "countdown" && secs > 0 ? Date.now() + secs * 1000 : 0);
+      const contMs = Number(payload.continue_at_ms) || (timed && secs > 0 ? Date.now() + secs * 1000 : 0);
       state.captureAssistant = {
         active: !!payload.active,
         hidden: !!payload.hidden,
@@ -1582,8 +1600,8 @@
         host: String(payload.host || ""),
         step: String(payload.step || ""),
         seconds: secs,
-        initial_seconds: phase === "countdown" ? initSecs : 0,
-        continue_at_ms: phase === "countdown" ? contMs : 0,
+        initial_seconds: timed ? initSecs : 0,
+        continue_at_ms: timed ? contMs : 0,
         step_count: Math.max(0, Number(payload.step_count) || 0),
         browser: String(payload.browser || ""),
       };
@@ -1604,14 +1622,14 @@
           openArchivePasswordModal(did, payload);
         } else {
           const msg = hasPwds
-            ? `${fname} is encrypted — will try your saved Archive Passwords on extract.`
-            : `${fname} is encrypted and no Archive Passwords are saved yet.`;
-          showToast("Password-Protected Archive", msg, "warning", {
+            ? t("toast.pw_has_saved", "{name} is encrypted — will try your saved Archive Passwords on extract.", { name: fname })
+            : t("toast.pw_none_saved", "{name} is encrypted and no Archive Passwords are saved yet.", { name: fname });
+          showToast(t("modal.pw.title", "Password-Protected Archive"), msg, "warning", {
             key: `pw:${did}`,
             persistent: true,
             dismissOnClick: true,
             onClick: () => openArchivePasswordModal(did, payload),
-            hint: "Click to enter password →",
+            hint: t("toast.pw_click_hint", "Click to enter password →"),
           });
         }
       }
@@ -1627,15 +1645,15 @@
         (lowTitle.includes("torrent") && !lowTitle.includes("engine"))
       ) {
         if (state.activeView !== "grabber") {
-          opts = { ...(opts || {}), onClick: () => switchView("grabber"), hint: "Click to open LinkGrabber →" };
+          opts = { ...(opts || {}), onClick: () => switchView("grabber"), hint: t("toast.hint_open_grabber", "Click to open LinkGrabber →") };
         }
       } else if (lowTitle.includes("download") || lowTitle.includes("capture")) {
         if (state.activeView !== "downloads") {
-          opts = { ...(opts || {}), onClick: () => switchView("downloads"), hint: "Click to view Downloads →" };
+          opts = { ...(opts || {}), onClick: () => switchView("downloads"), hint: t("toast.hint_view_downloads", "Click to view Downloads →") };
         }
       } else if (lowTitle.includes("quota")) {
         if (state.activeView !== "quotas") {
-          opts = { ...(opts || {}), onClick: () => switchView("quotas"), hint: "Click to inspect Host Quotas →" };
+          opts = { ...(opts || {}), onClick: () => switchView("quotas"), hint: t("toast.hint_open_quotas", "Click to inspect Host Quotas →") };
         }
       }
       showToast(title, msg, payload.type || "info", opts);

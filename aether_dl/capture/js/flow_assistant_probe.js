@@ -110,31 +110,239 @@
     return out;
   };
 
+  const SKIP_TEXT_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1 };
+  // Collect readable text from a shadow root / iframe body without <script>/<style> payloads.
+  const collectRootText = (root, maxChars) => {
+    const out = [];
+    let len = 0;
+    const walk = (node, depth) => {
+      if (!node || len >= maxChars || depth > 40) return;
+      if (node.nodeType === 3) {
+        const v = String(node.nodeValue || '');
+        if (v.trim()) {
+          out.push(v);
+          len += v.length;
+        }
+        return;
+      }
+      const tag = String(node.tagName || '').toUpperCase();
+      if (tag && SKIP_TEXT_TAGS[tag]) return;
+      if ((node.nodeType === 1 || node._isElement) && !isNotDisplayHidden(node)) return;
+      const ch = node.childNodes || node.children || [];
+      if (!ch.length && typeof node.textContent === 'string' && node.nodeType === 1) {
+        const tv = node.textContent;
+        if (tv.trim()) {
+          out.push(tv);
+          len += tv.length;
+        }
+        return;
+      }
+      for (let i = 0; i < ch.length && len < maxChars; i++) walk(ch[i], depth + 1);
+    };
+    try { walk(root, 0); } catch (_) {}
+    return out.join(' ').replace(/\s+/g, ' ').trim();
+  };
+
   const getAllVisibleBodyText = (maxChars = 12000) => {
     let acc = getVisibleBodyText(maxChars);
     for (let rIdx = 1; rIdx < _probeEntries.length && acc.length < maxChars; rIdx++) {
       const entry = _probeEntries[rIdx];
-      if (entry.root === entry.doc && entry.doc && entry.doc !== document && entry.doc.body) {
-        try {
-          const subTxt = String(entry.doc.body.innerText || entry.doc.body.textContent || '').trim();
-          if (subTxt) acc += '\n' + subTxt.slice(0, Math.max(0, maxChars - acc.length));
-        } catch (_) {}
-      }
+      try {
+        let subTxt = '';
+        if (entry.root === entry.doc && entry.doc && entry.doc !== document && entry.doc.body) {
+          const b = entry.doc.body;
+          subTxt = (typeof b.innerText === 'string' && b.innerText.trim())
+            ? b.innerText.trim()
+            : collectRootText(b, maxChars - acc.length);
+        } else if (entry.root && entry.root !== entry.doc) {
+          // Open Shadow DOM root (custom-element download widgets render their timers/prompts here).
+          subTxt = collectRootText(entry.root, maxChars - acc.length);
+        }
+        if (subTxt) acc += '\n' + subTxt.slice(0, Math.max(0, maxChars - acc.length));
+      } catch (_) {}
     }
     return acc.slice(0, maxChars);
+  };
+
+  // elementFromPoint() stops at an open shadow host; descend through nested open shadow roots.
+  const deepElementFromPoint = (doc, x, y) => {
+    let hit = null;
+    try { hit = doc.elementFromPoint(x, y); } catch (_) { return null; }
+    for (let guard = 0; hit && guard < 8; guard++) {
+      const sr = hit.shadowRoot;
+      if (!sr || typeof sr.elementFromPoint !== 'function') break;
+      let inner = null;
+      try { inner = sr.elementFromPoint(x, y); } catch (_) { inner = null; }
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+
+  // True when `host` is a shadow host (directly or transitively) of `el`.
+  const isShadowHostOf = (host, el) => {
+    let cur = el;
+    for (let guard = 0; cur && guard < 12; guard++) {
+      let rn = null;
+      try { rn = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null; } catch (_) { rn = null; }
+      const h = rn && rn.host ? rn.host : null;
+      if (!h) return false;
+      if (h === host) return true;
+      cur = h;
+    }
+    return false;
+  };
+
+  const isVisible = (el) => {
+    if (!el || (el.hasAttribute && el.hasAttribute('hidden'))) return false;
+    let cur = el;
+    while (cur && (cur.nodeType === 1 || cur._isElement)) {
+      if (cur.hasAttribute && cur.hasAttribute('hidden')) return false;
+      const inlineStyle = String((cur.getAttribute && cur.getAttribute('style')) || '').toLowerCase();
+      if (/display\s*:\s*none|visibility\s*:\s*hidden/.test(inlineStyle)) return false;
+      try {
+        const view = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+        const st = view && view.getComputedStyle ? view.getComputedStyle(cur) : null;
+        if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity === '' || st.opacity === undefined ? '1' : st.opacity) === 0)) {
+          return false;
+        }
+      } catch (_) {}
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    return true;
+  };
+
+  // ---- Countdown parsing helpers (defined before Step A so a human_gate payload can carry live seconds) ----
+  const extractSecondsFromText = (text, { requireUnit = false } = {}) => {
+    const t = String(text || '').trim();
+    if (!t || t.length > 140) return 0;
+    if (/\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/.test(t)) return 0;
+    const mmss = t.match(/\b(\d{1,2}):(\d{2})\b/);
+    if (mmss) {
+      // A clock form is authoritative: never fall through and misread "15:00" as 15 seconds.
+      const total = parseInt(mmss[1], 10) * 60 + parseInt(mmss[2], 10);
+      return (total > 0 && total <= 600) ? total : 0;
+    }
+    const minM = t.match(/\b(\d{1,2})\s*(?:minutes?|minuten|minutos|minuti|mins?|m)\b/i);
+    if (minM) {
+      const secAfter = t.slice((minM.index || 0) + minM[0].length).match(/\b(\d{1,2})\s*(?:seconds?|secs?|s|sekunden|secondes|segundos|secondi)\b/i);
+      const total = parseInt(minM[1], 10) * 60 + (secAfter ? parseInt(secAfter[1], 10) : 0);
+      return (total > 0 && total <= 600) ? total : 0;
+    }
+    const re = requireUnit
+      ? /\b(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)\b/i
+      : /\b(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)?\b/i;
+    const m = t.match(re);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n > 0 && n <= 600) return n;
+    }
+    return 0;
+  };
+
+  const COUNTDOWN_FINISHED_RE = /^(?:0+\s*(?:s|sec|secs|seconds?)?|0{1,2}:00)$/i;
+  const RING_TIMER_TEXT_RE = /^(?:\d{1,3}\s*(?:s|sec|secs|seconds?)?|\d{1,2}:\d{2})$/i;
+  const COUNTER_LABEL_RE = /\b(?:downloads|downloaded|views|viewed|visits|visitors|times|likes|shares|comments|stars|votes|followers|members|users|files|pages|items|results|bytes|[kmgt]i?b)\b|%/i;
+  const COUNTER_ATTR_RE = /download|view|visit|like|share|comment|star|vote|follow|member|size|byte|rating|stat|badge|notif|cart|unread/i;
+
+  const getNodeMeta = (node) => {
+    try {
+      return (
+        String(node.id || (node.getAttribute && node.getAttribute('id')) || '') + ' ' +
+        String((node.getAttribute && node.getAttribute('class')) || (typeof node.className === 'string' ? node.className : '') || '') + ' ' +
+        String((node.getAttribute && (node.getAttribute('aria-label') || node.getAttribute('title'))) || '')
+      );
+    } catch (_) {
+      return '';
+    }
+  };
+
+  // Circular/SVG ring timers: only a short bare-integer (or unit / mm:ss) text that is not a counter badge.
+  const isRingTimerNode = (node, txt) => {
+    if (!RING_TIMER_TEXT_RE.test(txt)) return false;
+    try {
+      if (node.closest && node.closest('nav, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"]')) return false;
+    } catch (_) {}
+    if (COUNTER_ATTR_RE.test(getNodeMeta(node))) return false;
+    let cur = node.parentElement || null;
+    for (let depth = 0; cur && depth < 2; depth++) {
+      if (COUNTER_ATTR_RE.test(getNodeMeta(cur))) return false;
+      const pTxt = String(cur.innerText || cur.textContent || '').replace(/\s+/g, ' ').trim();
+      if (pTxt && pTxt.length <= 80 && COUNTER_LABEL_RE.test(pTxt)) return false;
+      cur = cur.parentElement || null;
+    }
+    return true;
+  };
+
+  const readCountdownSeconds = () => {
+    const strictNodes = queryAllDeep(
+      '#countdown, .countdown, #countdown_str, #seconds, .seconds, #sec, .sec, .w-seconds, #dlw, [data-countdown], [data-seconds], [role="timer"], [id*="countdown" i], [class*="countdown" i]',
+      60
+    );
+    const genericNodes = queryAllDeep(
+      '#timer, .timer, #wait_time, #wait, [id*="timer" i], [class*="timer" i], [id*="wait" i]',
+      40
+    );
+    const ringNodes = queryAllDeep(
+      'svg text, svg tspan, .count, [class*="circle" i], [class*="radial" i], [class*="ring" i], [class*="progress" i]',
+      60
+    );
+    const checkNodes = (nodes, mode) => {
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (!isVisible(node)) continue;
+        // Live visible text wins over static data-* attributes (hosts often keep the initial duration there).
+        const txt = String(node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (/\d/.test(txt)) {
+          if (txt.length > 90) continue;
+          if (COUNTDOWN_FINISHED_RE.test(txt)) continue;
+          if (mode === 'ring') {
+            if (txt.length > 8 || !isRingTimerNode(node, txt)) continue;
+            const rn = extractSecondsFromText(txt);
+            if (rn > 0) return rn;
+            continue;
+          }
+          const reqUnit = mode === 'generic' && !/^\d{1,3}$/.test(txt);
+          const n = extractSecondsFromText(txt, { requireUnit: reqUnit });
+          if (n > 0) return n;
+          continue;
+        }
+        if (mode === 'ring') continue;
+        const ds = node.getAttribute && (node.getAttribute('data-seconds') || node.getAttribute('data-countdown'));
+        if (ds && /^\d{1,3}$/.test(String(ds).trim())) {
+          const dn = parseInt(String(ds).trim(), 10);
+          if (dn > 0 && dn <= 600) return dn;
+        }
+      }
+      return 0;
+    };
+    return checkNodes(strictNodes, 'strict') || checkNodes(genericNodes, 'generic') || checkNodes(ringNodes, 'ring');
+  };
+
+  const humanGate = (reason) => {
+    const payload = { state: 'human_gate', reason: reason, url: locHref };
+    try {
+      const liveSecs = readCountdownSeconds();
+      if (liveSecs > 0) payload.seconds = liveSecs;
+    } catch (_) {}
+    return JSON.stringify(payload);
   };
 
   // ---- Step A: Strict Human-Gate Check FIRST (NEVER solve, click, wait out, or bypass!) ----
   // Ignore unrevealed Step-2 modals hidden with display:none/visibility:hidden/[hidden] so Step-1
   // non-CAPTCHA buttons ('Slow Download' / 'Free Download') can advance normally; any non-hidden
   // CAPTCHA/Turnstile/anti-bot element (even 0x0 loading frames) halts immediately with 0 clicks.
-  const strictGateSelectors = GATE_BASE_SELECTORS.concat(['input[type="password"]']).join(',');
-
-  const gateNodes = queryAllDeep(strictGateSelectors, 120);
+  // An embedded widget the USER already solved (its hidden response token is filled) is skipped so the
+  // countdown + clicking resume automatically; interstitials and image/text captchas never count as solved.
+  let sawVerifiedGate = false;
+  const gateNodes = queryAllDeep(GATE_BASE_SELECTORS.join(','), 120);
   for (let i = 0; i < gateNodes.length; i++) {
-    if (isNotDisplayHidden(gateNodes[i])) {
-      return JSON.stringify({ state: 'human_gate', reason: 'gate_selector', url: locHref });
+    if (!isNotDisplayHidden(gateNodes[i])) continue;
+    if (isGateWidgetVerified(gateNodes[i], queryAllDeep)) {
+      sawVerifiedGate = true;
+      continue;
     }
+    return humanGate('gate_selector');
   }
   try {
     const turnstileEls = queryAllDeep('input[name="cf-turnstile-response"], [id^="cf-chl-widget-"]', 60);
@@ -143,16 +351,25 @@
       const checkNode = (tel.tagName === 'INPUT' && (tel.getAttribute('type') || tel.type || '').toLowerCase() === 'hidden')
         ? (tel.parentElement || tel)
         : tel;
-      if (isNotDisplayHidden(checkNode)) {
-        return JSON.stringify({ state: 'human_gate', reason: 'turnstile_widget', url: locHref });
+      if (!isNotDisplayHidden(checkNode)) continue;
+      if (isGateWidgetVerified(tel, queryAllDeep)) {
+        sawVerifiedGate = true;
+        continue;
       }
+      return humanGate('turnstile_widget');
     }
   } catch (_) {}
+  const isWidgetResponseField = (el) => {
+    const nm = String((el && el.getAttribute && el.getAttribute('name')) || '');
+    return GATE_WIDGET_FIELD_NAME_RE.test(nm);
+  };
   try {
     const attrGates = queryAllDeep('img[src*="captcha" i], input[name*="captcha" i]', 60);
     for (let i = 0; i < attrGates.length; i++) {
-      if (isNotDisplayHidden(attrGates[i])) {
-        return JSON.stringify({ state: 'human_gate', reason: 'captcha_attr_selector', url: locHref });
+      const ag = attrGates[i];
+      if (isWidgetResponseField(ag)) continue;
+      if (isNotDisplayHidden(ag)) {
+        return humanGate('captcha_attr_selector');
       }
     }
   } catch (_) {}
@@ -168,30 +385,46 @@
       (im.getAttribute('alt') || '')
     ).toLowerCase();
     if (meta.includes('captcha') || meta.includes('securimage')) {
-      return JSON.stringify({ state: 'human_gate', reason: 'captcha_image', url: locHref });
+      return humanGate('captcha_image');
     }
   }
 
+  // Password fields in site chrome (header/nav/footer/sidebars) or plain account-login forms/drawers are not
+  // download gates unless their metadata says they unlock the file itself.
+  const PW_CHROME_SEL = 'header, nav, footer, aside, .navbar, .topbar, .sidebar, .site-header, .site-footer, .login-modal, .auth-modal, [class*="login" i], [id*="login" i], [class*="signin" i], [class*="sign-in" i]';
+  const LOGIN_FORM_FIELD_SEL = 'input[name="login"], input[name="username"], input[name="user"], input[name="email"], input[type="email"], input[name="op"][value="login"]';
   const inputs = queryAllDeep('input', 200);
   for (let i = 0; i < inputs.length; i++) {
     const inp = inputs[i];
     if (!isNotDisplayHidden(inp)) continue;
     const tp = (inp.getAttribute('type') || inp.type || '').toLowerCase();
     if (tp === 'password') {
+      let pForm = null;
+      try { pForm = inp.form || (inp.closest ? inp.closest('form') : null); } catch (_) { pForm = null; }
+      const fMeta = pForm ? ((pForm.getAttribute('action') || '') + ' ' + (pForm.getAttribute('id') || '') + ' ' + (pForm.getAttribute('class') || '')) : '';
       const pMeta = (
         (inp.getAttribute('name') || '') + ' ' +
         (inp.getAttribute('id') || '') + ' ' +
         (inp.getAttribute('placeholder') || '') + ' ' +
-        (inp.form ? ((inp.form.getAttribute('action') || '') + ' ' + (inp.form.getAttribute('id') || '') + ' ' + (inp.form.getAttribute('class') || '')) : '')
+        fMeta
       ).toLowerCase();
-      const inChromeNav = Boolean(inp.closest && inp.closest('header, nav, footer, .navbar, .topbar, .site-header, .site-footer, .login-modal, .auth-modal'));
+      let inChromeNav = false;
+      try { inChromeNav = Boolean(inp.closest && inp.closest(PW_CHROME_SEL)); } catch (_) { inChromeNav = false; }
+      let isLoginForm = false;
+      try {
+        isLoginForm = Boolean(pForm && (
+          /(?:^|[^a-z])(?:login|log-in|signin|sign-in|auth)(?:$|[^a-z])/i.test(fMeta) ||
+          (pForm.querySelector && pForm.querySelector(LOGIN_FORM_FIELD_SEL))
+        ));
+      } catch (_) { isLoginForm = false; }
       const isDownloadPw = /(?:download|file|link|archive|unlock|extract|decryption|dl[_-]?pass)/i.test(pMeta);
-      if (!inChromeNav || isDownloadPw) {
-        return JSON.stringify({ state: 'human_gate', reason: 'password_input', url: locHref });
+      if ((!inChromeNav && !isLoginForm) || isDownloadPw) {
+        return humanGate('password_input');
       }
       continue;
     }
     const nm = (inp.getAttribute('name') || '').toLowerCase();
+    if (tp === 'hidden' && GATE_WIDGET_FIELD_NAME_RE.test(nm)) continue;
     const meta = (
       nm + ' ' +
       (inp.getAttribute('id') || '') + ' ' +
@@ -199,27 +432,28 @@
       (inp.getAttribute('placeholder') || '')
     ).toLowerCase();
     if (meta.includes('captcha') || (tp !== 'hidden' && nm === 'code')) {
-      return JSON.stringify({ state: 'human_gate', reason: 'captcha_input', url: locHref });
+      return humanGate('captcha_input');
     }
   }
 
   const bodyTextRaw = getAllVisibleBodyText(12000);
   const fullTextLow = ((document.title || '') + '\n' + bodyTextRaw).toLowerCase();
-  const gatePhrases = [
+  // Interstitial / text-captcha phrases always gate; widget prompt phrases ("verify you are human") are
+  // ignored once every embedded widget on the page reports a solved response token.
+  const hardGatePhrases = ['checking your browser', 'just a moment', 'enter the captcha'];
+  const widgetPromptPhrases = [
     'verify you are human',
     'are you a human',
-    'checking your browser',
-    'just a moment',
     'complete the captcha',
     'security check',
     'solve the captcha',
-    'enter the captcha',
     'confirm you are human',
     'human verification'
   ];
+  const gatePhrases = sawVerifiedGate ? hardGatePhrases : hardGatePhrases.concat(widgetPromptPhrases);
   for (let i = 0; i < gatePhrases.length; i++) {
     if (fullTextLow.includes(gatePhrases[i])) {
-      return JSON.stringify({ state: 'human_gate', reason: gatePhrases[i], url: locHref });
+      return humanGate(gatePhrases[i]);
     }
   }
 
@@ -305,7 +539,6 @@
   }
 
   // ---- Step C: Shared Element Safety, URL Validation & Countdown Detection ----
-  const DIRECT_BIN_EXT_RE = /\.(?:zip|rar|7z|tar|gz|tgz|xz|txz|bz2|zst|iso|dmg|exe|msi|deb|rpm|apk|appimage|bin|pkg|mp4|mkv|webm|avi|mov|mp3|flac|wav|m4a|pdf|epub|\d{3}|r\d{2})$/i;
   const DISALLOWED_PATH_RE = /^\/(?:report|report_file|abuse|dmca|login|signin|sign-in|register|signup|sign-up|premium|pricing|plans|upgrade|upload|faq|help|terms|privacy|tos|contact|about|account|user|users|profile|donate|affiliate|reseller|voucher|earn|money|dmca-policy)(?:\/|$|\?)|^\/download\/(?:wait|captcha|index|limit|error|premium|fast)(?:\/|$|\?)/i;
 
   const isAllowedDownloadUrl = (rawHref, baseUrl = locHref) => {
@@ -335,25 +568,6 @@
     } catch (_) {
       return false;
     }
-  };
-
-  const isVisible = (el) => {
-    if (!el || (el.hasAttribute && el.hasAttribute('hidden'))) return false;
-    let cur = el;
-    while (cur && (cur.nodeType === 1 || cur._isElement)) {
-      if (cur.hasAttribute && cur.hasAttribute('hidden')) return false;
-      const inlineStyle = String((cur.getAttribute && cur.getAttribute('style')) || '').toLowerCase();
-      if (/display\s*:\s*none|visibility\s*:\s*hidden/.test(inlineStyle)) return false;
-      try {
-        const view = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
-        const st = view && view.getComputedStyle ? view.getComputedStyle(cur) : null;
-        if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity === '' || st.opacity === undefined ? '1' : st.opacity) === 0)) {
-          return false;
-        }
-      } catch (_) {}
-      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
-    }
-    return true;
   };
 
   const isElementDisabled = (el) => {
@@ -403,7 +617,8 @@
     const lines = raw.split(/\r?\n/).map((ln) => ln.replace(/\s+/g, ' ').trim()).filter(Boolean);
     const full = lines.join(' ');
     const stripDecor = (s) => s
-      .replace(/[\u2190-\u21FF\u2B00-\u2BFF\u2600-\u27BF\uFE0E\uFE0F]+/g, ' ')
+      .replace(/[\u2190-\u21FF\u2B00-\u2BFF\u2600-\u27BF\u27F0-\u27FF\u2900-\u297F\u25A0-\u25FF\u00AB\u00BB\u2039\u203A\uFE0E\uFE0F]+/g, ' ')
+      .replace(/^\s*(?:-+>|=+>|>{1,2})\s*|\s*(?:-+>|=+>|>{1,2})\s*$/g, ' ')
       .replace(/\s*(?:•|\||—|–|-)\s*(?:[\d.,]+\s*[kmgtp]?i?b|slow\s+speed|free\s+user|no\s+limit|unlimited|free)\b.*$/i, '')
       .replace(/\s*\([\d.,]+\s*[kmgtp]?i?b\)\s*$/i, '')
       .replace(/\s+/g, ' ')
@@ -504,6 +719,7 @@
     if (!hitEl || hitEl === targetEl || (typeof targetEl.contains === 'function' && targetEl.contains(hitEl))) {
       return false;
     }
+    if (isShadowHostOf(hitEl, targetEl)) return false;
     const tag = String(hitEl.tagName || '').toUpperCase();
     if (tag === 'IFRAME' || tag === 'HTML' || tag === 'BODY') return false;
     try {
@@ -566,9 +782,9 @@
         if (rect && rect.width >= 2 && rect.height >= 2 && vw > 4 && vh > 4) {
           const lx = Math.max(1, Math.min(vw - 2, rect.left + rect.width / 2));
           const ly = Math.max(1, Math.min(vh - 2, rect.top + rect.height / 2));
-          let hit = ownerDoc.elementFromPoint(lx, ly);
+          let hit = deepElementFromPoint(ownerDoc, lx, ly);
           for (let peel = 0; peel < 3 && hit && neutralizeTransparentOverlay(hit, el, ownerDoc); peel++) {
-            hit = ownerDoc.elementFromPoint(lx, ly);
+            hit = deepElementFromPoint(ownerDoc, lx, ly);
           }
           const hitTag = hit ? String(hit.tagName || '').toUpperCase() : '';
           if (hit && hitTag !== 'IFRAME' && (hit === el || (typeof el.contains === 'function' && el.contains(hit)))) {
@@ -581,9 +797,9 @@
             if (inTopViewport) {
               let topBlocked = false;
               if (ownerDoc !== document && topFrame && typeof document.elementFromPoint === 'function') {
-                let topHit = document.elementFromPoint(cx, cy);
+                let topHit = deepElementFromPoint(document, cx, cy);
                 for (let tPeel = 0; tPeel < 3 && topHit && neutralizeTransparentOverlay(topHit, topFrame, document); tPeel++) {
-                  topHit = document.elementFromPoint(cx, cy);
+                  topHit = deepElementFromPoint(document, cx, cy);
                 }
                 if (topHit && topHit !== topFrame && !(typeof topFrame.contains === 'function' && topFrame.contains(topHit))) {
                   topBlocked = true;
@@ -614,53 +830,15 @@
     return null;
   };
 
-  const extractSecondsFromText = (text, { requireUnit = false } = {}) => {
-    const t = String(text || '').trim();
-    if (!t || t.length > 140) return 0;
-    if (/\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/.test(t)) return 0;
-    const mmss = t.match(/\b(\d{1,2}):(\d{2})\b/);
-    if (mmss) {
-      const total = parseInt(mmss[1], 10) * 60 + parseInt(mmss[2], 10);
-      if (total > 0 && total <= 600) return total;
-    }
-    const re = requireUnit
-      ? /\b(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)\b/i
-      : /\b(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)?\b/i;
-    const m = t.match(re);
-    if (m) {
-      const n = parseInt(m[1], 10);
-      if (n > 0 && n <= 600) return n;
-    }
-    return 0;
-  };
-
-  const readCountdownSeconds = () => {
-    const strictNodes = queryAllDeep(
-      '#countdown, .countdown, #countdown_str, #seconds, .seconds, #sec, .sec, .w-seconds, #dlw, [data-countdown], [data-seconds], [id*="countdown" i], [class*="countdown" i]',
-      60
-    );
-    const genericNodes = queryAllDeep(
-      '#timer, .timer, #wait_time, #wait, [id*="timer" i], [class*="timer" i], [id*="wait" i]',
-      40
-    );
-    const checkNodes = (nodes, generic) => {
-      for (let i = 0; i < nodes.length; i++) {
-        const node = nodes[i];
-        if (!isVisible(node)) continue;
-        const ds = node.getAttribute && (node.getAttribute('data-seconds') || node.getAttribute('data-countdown'));
-        if (ds && /^\d{1,3}$/.test(ds.trim())) {
-          const dn = parseInt(ds.trim(), 10);
-          if (dn > 0 && dn <= 600) return dn;
-        }
-        const txt = String(node.innerText || node.textContent || '').trim();
-        if (!txt || txt.length > 90) continue;
-        const reqUnit = generic && !/^\d{1,3}$/.test(txt);
-        const n = extractSecondsFromText(txt, { requireUnit: reqUnit });
-        if (n > 0) return n;
-      }
-      return 0;
-    };
-    return checkNodes(strictNodes, false) || checkNodes(genericNodes, true);
+  // Seconds embedded in a CTA's own label ("Wait 25s", "Download (12s)", "Please wait 10 seconds").
+  const getLabelEmbeddedSeconds = (el) => {
+    const lbl = getElementLabel(el);
+    if (!lbl || lbl.length > 60) return 0;
+    const kw = lbl.length <= 45 ? lbl.match(EMBEDDED_WAIT_KEYWORD_RE) : null;
+    const pm = !kw ? lbl.match(EMBEDDED_WAIT_PAREN_RE) : null;
+    const raw = parseInt(((kw && kw[1]) || (pm && pm[1]) || '0'), 10);
+    if (raw > 0 && raw <= 600) return raw;
+    return lbl.length <= 45 ? extractSecondsFromText(lbl, { requireUnit: true }) : 0;
   };
 
   const isRapidgator = hostKey === 'rapidgator';
@@ -716,7 +894,7 @@
       'xfs_final_link',
       (el) => {
         const href = (el.getAttribute('href') || '').trim();
-        return !!href && !href.startsWith('#');
+        return !!href && !href.startsWith('#') && !/^javascript:/i.test(href);
       }
     );
     if (xfsFinal) return xfsFinal;
@@ -726,14 +904,13 @@
       const op2Form = (op2Input && op2Input.closest) ? op2Input.closest('form') : (queryAllDeep('form', 1)[0] || null);
       const dlBtn = queryAllDeep('#downloadbtn, button#downloadbtn, input#downloadbtn', 1)[0] ||
         (op2Form ? op2Form.querySelector('button[type="submit"], input[type="submit"], button:not([type="button"])') : null);
-      const cdSecs = readCountdownSeconds();
-      if (dlBtn && isElementDisabled(dlBtn)) {
-        return JSON.stringify({ state: 'countdown', seconds: cdSecs, host_key: hostKey, url: locHref });
+      // Never click early: a live page timer OR a timer embedded in the button label means "wait".
+      const effSecs = readCountdownSeconds() || (dlBtn ? getLabelEmbeddedSeconds(dlBtn) : 0);
+      if (effSecs > 0) {
+        return JSON.stringify({ state: 'countdown', seconds: effSecs, host_key: hostKey, url: locHref });
       }
-      if (cdSecs > 0 && (!dlBtn || !isVisible(dlBtn))) {
-        return JSON.stringify({ state: 'countdown', seconds: cdSecs, host_key: hostKey, url: locHref });
-      }
-      if (dlBtn) {
+      // A disabled button with no visible timer falls through to the generic Step E/E.1 logic.
+      if (dlBtn && !isElementDisabled(dlBtn)) {
         const res = tryClickElement(dlBtn, 'xfs_download2');
         if (res) return res;
       }
@@ -760,9 +937,11 @@
       const val = getElementLabel(el).toLowerCase();
       const inAlc = !!(el.closest && el.closest('form.alc'));
       if (inAlc || val.includes('access to download') || val === 'download') {
-        if (isElementDisabled(el)) {
-          return JSON.stringify({ state: 'countdown', seconds: f1Secs, host_key: hostKey, url: locHref });
+        const effSecs = f1Secs || getLabelEmbeddedSeconds(el);
+        if (effSecs > 0) {
+          return JSON.stringify({ state: 'countdown', seconds: effSecs, host_key: hostKey, url: locHref });
         }
+        if (isElementDisabled(el)) continue;
         const res = tryClickElement(el, '1fichier_submit');
         if (res) return res;
       }
@@ -843,6 +1022,31 @@
     }
     const href = String(el.getAttribute('href') || '').trim().toLowerCase();
     return !href || href === '#' || href.startsWith('#') || href === 'javascript:void(0)' || href === 'javascript:;';
+  };
+
+  // Share/embed/BBCode tab strips ("Download link" | "Code for forums" | "HTML code") are never download CTAs.
+  const SHARE_TAB_SEL = '[role="tab"], [role="tablist"], [data-toggle="tab"], [data-bs-toggle="tab"], [data-toggle="pill"], [data-bs-toggle="pill"], .nav-tabs, .nav-pills, .nav-link';
+  const SHARE_SIBLING_LABEL_RE = /^(?:code\s+for\s+forums?|forum\s+code|html\s+code|bb\s*code|bbcode|embed(?:\s+code)?|markdown)$/i;
+  const isShareTabControl = (el) => {
+    try {
+      if (el.closest && el.closest(SHARE_TAB_SEL)) return true;
+      let cur = el;
+      for (let depth = 0; cur && depth < 2; depth++) {
+        const parent = cur.parentElement || null;
+        if (!parent) break;
+        const sibs = parent.children || [];
+        if (sibs.length <= 12) {
+          for (let s = 0; s < sibs.length; s++) {
+            const sib = sibs[s];
+            if (!sib || sib === cur) continue;
+            const sLbl = String(sib.innerText || sib.textContent || '').replace(/\s+/g, ' ').trim();
+            if (sLbl && sLbl.length <= 40 && SHARE_SIBLING_LABEL_RE.test(sLbl)) return true;
+          }
+        }
+        cur = parent;
+      }
+    } catch (_) {}
+    return false;
   };
 
   const isLargeWrapper = (el) => {
@@ -1010,7 +1214,7 @@
 
   for (let i = 0; i < dynamicCands.length; i++) {
     const el = dynamicCands[i];
-    if (isInsideSiteChrome(el) || isPlaceholderAnchor(el) || isLargeWrapper(el)) continue;
+    if (isInsideSiteChrome(el) || isPlaceholderAnchor(el) || isLargeWrapper(el) || isShareTabControl(el)) continue;
 
     const elLabel = getElementLabel(el);
 

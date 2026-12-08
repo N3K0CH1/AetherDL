@@ -45,7 +45,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.8.4",
+      version: "1.8.5",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
@@ -439,8 +439,11 @@
   }
 
   function renderThumb(item) {
-    if (item && item.thumbnail) {
-      return `<img src="${esc(item.thumbnail)}" referrerpolicy="no-referrer" alt="" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='grid'" /><span class="thumb-fallback" style="display:none">${categoryIcon(item.category)}</span>`;
+    // Only remote http(s) thumbnails: file://, data:, javascript: etc. would let analyzed
+    // metadata load local resources from the file:// WebKitGTK origin.
+    const thumb = item && typeof item.thumbnail === "string" ? item.thumbnail.trim() : "";
+    if (thumb && /^https?:\/\//i.test(thumb)) {
+      return `<img src="${esc(thumb)}" referrerpolicy="no-referrer" alt="" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='grid'" /><span class="thumb-fallback" style="display:none">${categoryIcon(item.category)}</span>`;
     }
     return categoryIcon(item ? item.category : "other");
   }
@@ -677,9 +680,17 @@
     }
   }
 
+  // Phases that carry a live timer: host countdowns, and human gates whose payload
+  // includes remaining seconds (e.g. a verification window that expires).
+  function _isTimedCapturePhase(ca) {
+    if (!ca) return false;
+    if (ca.phase === "countdown") return true;
+    return ca.phase === "human_gate" && (Number(ca.seconds) > 0 || Number(ca.continue_at_ms) > 0);
+  }
+
   function _syncCaptureCountdownTimer() {
     const ca = state.captureAssistant || {};
-    const needTick = !!(ca.active && ca.phase === "countdown" && Number(ca.continue_at_ms) > Date.now());
+    const needTick = !!(ca.active && _isTimedCapturePhase(ca) && Number(ca.continue_at_ms) > Date.now());
     if (!needTick) {
       _stopCaptureCountdownTimer();
       return;
@@ -687,7 +698,7 @@
     if (_capCountdownTimer === null && typeof setInterval === "function") {
       _capCountdownTimer = setInterval(() => {
         const cur = state.captureAssistant || {};
-        if (!cur.active || cur.phase !== "countdown") {
+        if (!cur.active || !_isTimedCapturePhase(cur)) {
           _stopCaptureCountdownTimer();
           return;
         }
@@ -719,7 +730,8 @@
     const host = String(ca.host || "").trim();
     const continueAtMs = Number(ca.continue_at_ms) || 0;
     let secs = Math.max(0, Number(ca.seconds) || 0);
-    if (phase === "countdown" && continueAtMs > 0) {
+    const isTimed = _isTimedCapturePhase(ca);
+    if (isTimed && continueAtMs > 0) {
       secs = Math.max(0, Math.ceil((continueAtMs - Date.now()) / 1000));
     }
     const initSecs = Math.max(secs, Number(ca.initial_seconds) || 0);
@@ -731,7 +743,7 @@
       showBtn.classList.toggle("hidden", !ca.hidden);
     }
     if (cdBadge) {
-      if (isCountdown && secs > 0) {
+      if (isTimed && secs > 0) {
         cdBadge.textContent = formatCaptureCountdown(secs);
         cdBadge.classList.remove("hidden");
       } else {
@@ -740,7 +752,7 @@
       }
     }
     if (progWrap && progBar) {
-      if (isCountdown && initSecs > 0) {
+      if (isTimed && initSecs > 0) {
         const pct = Math.max(4, Math.min(100, Math.round(((initSecs - secs) / initSecs) * 100)));
         progBar.style.width = `${pct}%`;
         progWrap.classList.remove("hidden");

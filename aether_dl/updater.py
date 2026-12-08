@@ -464,8 +464,14 @@ def fetch_latest_pypi_version(
         target_url="https://pypi.org/simple/",
         timeout=httpx.Timeout(10.0, connect=5.0),
         follow_redirects=True,
+        **_updater_env_kw(proxy_url),
     ) as c:
         return _query(c)
+
+
+def _updater_env_kw(proxy_url: str | None) -> dict[str, Any]:
+    """The updater (unlike downloads) honors the system proxy environment when AetherDL's own proxy is off."""
+    return {} if normalize_proxy_url(proxy_url) else {"trust_env": True}
 
 
 def check_package_updates(
@@ -527,6 +533,7 @@ def check_package_updates(
             target_url="https://pypi.org/simple/",
             timeout=httpx.Timeout(8.0, connect=5.0),
             follow_redirects=True,
+            **_updater_env_kw(proxy_url),
         ) as client:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 futures = [pool.submit(check_one, pkg, client) for pkg in MANAGED_PACKAGES]
@@ -599,10 +606,13 @@ def update_packages(
             "--disable-pip-version-check",
         ]
         pip_env: dict[str, str] = dict(os.environ)
-        for env_k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "PIP_PROXY"):
-            pip_env.pop(env_k, None)
         if eff_pip_proxy:
-            base_pip.extend(["--proxy", eff_pip_proxy])
+            # AetherDL's own proxy wins over ambient system proxy env vars; pass it via PIP_PROXY (never argv,
+            # which would expose credentials in the process list). Without an AetherDL proxy, pip keeps honoring
+            # the system/corporate proxy environment.
+            for env_k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "PIP_PROXY"):
+                pip_env.pop(env_k, None)
+            pip_env["PIP_PROXY"] = eff_pip_proxy
         output_chunks: list[str] = []
         succeeded_names: list[str] = []
         optional_warnings: list[str] = []

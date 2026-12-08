@@ -215,8 +215,10 @@ def parse_filebin_response(data: dict[str, Any], bin_id: str) -> list[GrabbedIte
     files = data.get("files") or []
     items: list[GrabbedItem] = []
     for f in files:
-        fname = sanitize_filename(str(f.get("filename") or "file"))
-        dl_url = f"https://filebin.net/{bin_id}/{quote(fname)}"
+        raw_name = str(f.get("filename") or "file")
+        fname = sanitize_filename(raw_name)
+        # The remote URL must use the server's real filename; only the local filename is sanitized
+        dl_url = f"https://filebin.net/{quote(bin_id, safe='')}/{quote(raw_name, safe='')}"
         items.append(
             _make_direct_item(
                 url=dl_url,

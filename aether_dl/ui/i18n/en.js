@@ -592,7 +592,26 @@
       "updater.frozen_banner": "This standalone build bundles Python and core engines inside the executable. Download the latest release from GitHub Releases to update AetherDL and its bundled packages.",
       "updater.open_releases": "Open GitHub Releases",
       "updater.bundled_chip": "Bundled",
-      "settings.torrent.none_sub_win": "No BitTorrent engine found — install qBittorrent, Transmission, or aria2 (winget install Aria2.Aria2)"
+      "settings.torrent.none_sub_win": "No BitTorrent engine found — install qBittorrent, Transmission, or aria2 (winget install Aria2.Aria2)",
+      "dl.card.eta": "ETA {time}",
+      "dl.card.ratio": "Ratio {ratio}",
+      "dl.card.swarm_short": "S: {seeders} P: {peers}",
+      "drop.no_links_title": "No Links Found",
+      "drop.no_links_msg": "The dropped text file contains no http(s)://, ftp://, magnet: or mega: links.",
+      "history.empty_filtered_title": "No Matching Completed Downloads",
+      "history.empty_filtered_desc": "No finished transfers match the active category or search query.",
+      "history.clear_filter": "Clear Filter",
+      "settings.browser.cookies_file_label": "cookies.txt (Netscape format)",
+      "settings.debrid.key_placeholder_provider": "Paste {provider} API key ({url})…",
+      "toast.hint_open_grabber": "Click to open LinkGrabber →",
+      "toast.hint_open_quotas": "Click to inspect Host Quotas →",
+      "toast.hint_view_downloads": "Click to view Downloads →",
+      "toast.pw_click_hint": "Click to enter password →",
+      "toast.pw_has_saved": "{name} is encrypted — will try your saved Archive Passwords on extract.",
+      "toast.pw_none_saved": "{name} is encrypted and no Archive Passwords are saved yet.",
+      "toast.sha_copied": "SHA-256 digest copied to clipboard",
+      "toast.url_copied": "URL copied to clipboard",
+      "settings.browser.none_sub": "No verification browser found — install Google Chrome, Microsoft Edge, or Brave to verify protected links in-app"
     }
   });
 })(typeof globalThis !== "undefined" ? globalThis : window);

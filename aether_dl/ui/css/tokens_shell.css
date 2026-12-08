@@ -252,6 +252,7 @@ html[data-downloading="true"]:not([data-glow="none"]) .window-shell {
     linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
   background-size: 44px 44px;
   mask-image: radial-gradient(circle at 50% 45%, black 35%, transparent 90%);
+  -webkit-mask-image: radial-gradient(circle at 50% 45%, black 35%, transparent 90%);
 }
 
 @keyframes drift1 {
@@ -384,6 +385,22 @@ html[data-theme="light"] .settings-card::before {
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+
+/* The left menu cannot visually shrink (nowrap triggers), so it must never be squeezed
+   into overlapping the right cluster; only the capture pill inside .menubar-right gives way. */
+.menubar-left {
+  flex-shrink: 0;
+}
+
+.menubar-right {
+  flex: 0 1 auto;
+}
+
+.menubar-right > .window-controls,
+.menubar-right > .status-pill,
+.menubar-right > .icon-pill-btn {
+  flex-shrink: 0;
 }
 
 .menubar-drag-spacer {
@@ -730,7 +747,9 @@ html.is-fullscreen #btn-win-close::after {
   border-color: rgba(56, 189, 248, 0.36);
   background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(129, 140, 248, 0.14));
   box-shadow: 0 0 calc(14px * var(--glow-strength)) rgba(56, 189, 248, 0.22);
-  max-width: clamp(190px, 24vw, 390px);
+  flex: 0 1 auto;
+  min-width: 92px;
+  max-width: clamp(150px, 22vw, 360px);
   white-space: nowrap;
 }
 
@@ -1244,6 +1263,8 @@ html[data-theme="light"] .nav-badge.accent {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  row-gap: 7px;
   overflow: hidden;
   transition: border-color 0.25s ease, box-shadow 0.28s ease;
 }
@@ -1290,7 +1311,9 @@ html[data-theme="light"] .nav-badge.accent {
 
 #omnibar-input {
   flex: 1 1 0%;
-  min-width: 0;
+  /* Floor: when the docked Inspector narrows the stage, the shell wraps the action
+     cluster onto a second row instead of collapsing the URL field to 0px. */
+  min-width: 160px;
   width: 0;
   background: transparent;
   border: none;
@@ -1326,6 +1349,7 @@ html[data-theme="light"] .nav-badge.accent {
   align-items: center;
   gap: 7px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 
 .omnibar-utils {

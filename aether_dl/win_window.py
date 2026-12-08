@@ -540,12 +540,14 @@ def _resolve_file_uri_to_path(raw_uri: str) -> Path:
     sp = urlsplit(raw_uri)
     host = (sp.netloc or "").strip()
     if host and host.lower() != "localhost":
+        decoded_unc = unquote(sp.path or "")
+        # `file://C:/Users/...` (two slashes instead of three) puts the drive letter in `netloc`;
+        # handle it before UNC resolution so Windows `url2pathname("//C:/...")` doesn't turn it into `\\C:\...`.
+        if len(host) == 2 and host[1] in (":", "|") and host[0].isalpha():
+            return Path(f"{host[0]}:{decoded_unc}".replace("/", "\\"))
         raw_url_path = f"//{host}{sp.path}"
         if os.name == "nt":
             return Path(url2pathname(raw_url_path))
-        decoded_unc = unquote(sp.path or "")
-        if len(host) == 2 and host[1] in (":", "|") and host[0].isalpha():
-            return Path(f"{host[0]}:{decoded_unc}".replace("/", "\\"))
         rel_unc = decoded_unc.lstrip("/\\").replace("/", "\\")
         return Path(f"\\\\{host}\\{rel_unc}" if rel_unc else f"\\\\{host}")
 
@@ -883,7 +885,19 @@ def try_handoff_to_running_instance(
     if port <= 0 or port > 65535 or not token:
         return False
 
-    args = list((argv or [])[1:])
+    raw_args = list((argv or [])[1:])
+    args: list[str] = []
+    for raw_arg in raw_args:
+        s = str(raw_arg or "")
+        st = s.strip()
+        if st and not st.startswith("-") and "://" not in st and not st.lower().startswith(("magnet:", "mega:")):
+            try:
+                cand = Path(st)
+                if not cand.is_absolute() and cand.exists():
+                    s = str(cand.resolve())
+            except OSError:
+                pass
+        args.append(s)
     body = json.dumps({"args": args}).encode("utf-8")
     conn: http.client.HTTPConnection | None = None
     try:

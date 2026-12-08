@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import time
@@ -425,8 +426,10 @@ class AppSettings:
                 val = default
             else:
                 try:
-                    val = int(float(raw))
-                except (TypeError, ValueError):
+                    fval = float(raw)
+                    # Non-finite ("inf"/"nan"/"1e500") values fall back to the default instead of crashing
+                    val = int(fval) if math.isfinite(fval) else default
+                except (TypeError, ValueError, OverflowError):
                     val = default
             if val < lo:
                 val = lo
@@ -441,7 +444,10 @@ class AppSettings:
             else:
                 try:
                     val = float(raw)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
+                    val = default
+                if not math.isfinite(val):
+                    # inf would persist as invalid JSON and seed forever; nan would poison comparisons
                     val = default
             return max(lo, val)
 

@@ -26,6 +26,7 @@ from ..fs_io import (
     _safe_replace,
     _safe_unlink,
     _unique_target_path,
+    _win_long_fs_path,
 )
 from ..host_resolvers import HostCooldownDetected
 from ..link_analyzer import normalize_share_url
@@ -457,21 +458,17 @@ class _HttpSingleAndProbeMixin:
                     keep_prefix = min(keep_prefix, part_path.stat().st_size)
                 except OSError:
                     keep_prefix = 0
+            # A failed truncate+unlink (e.g. AV/indexer lock) must propagate: clearing chunks over a still-preallocated
+            # zero-filled .aetherpart would let the single-stream path promote it as "completed".
             if keep_prefix > 0 and part_path.exists():
                 try:
                     os.truncate(part_path, keep_prefix)
                 except OSError:
                     keep_prefix = 0
-                    try:
-                        _safe_unlink(part_path)
-                    except OSError:
-                        pass
+                    _safe_unlink(part_path)
             else:
                 keep_prefix = 0
-                try:
-                    _safe_unlink(part_path)
-                except OSError:
-                    pass
+                _safe_unlink(part_path)
             with self._lock:
                 it_tr = self._items.get(download_id)
                 if it_tr:
@@ -602,10 +599,7 @@ class _HttpSingleAndProbeMixin:
                         new_total = int(getattr(ds_exc, "new_total_bytes", 0) or 0)
                         new_etag = str(getattr(ds_exc, "new_etag", "") or "")
                         new_lm = str(getattr(ds_exc, "new_last_modified", "") or "")
-                        try:
-                            _safe_unlink(mc_part)
-                        except OSError:
-                            pass
+                        _safe_unlink(mc_part)  # propagate OSError: never clear chunks over a stale preallocated part
                         part_removed = not mc_part.exists()
                         with self._lock:
                             it = self._items.get(download_id)
@@ -710,10 +704,7 @@ class _HttpSingleAndProbeMixin:
                         except OSError:
                             keep_prefix = 0
                     if keep_prefix == 0:
-                        try:
-                            _safe_unlink(mc_part)
-                        except OSError:
-                            pass
+                        _safe_unlink(mc_part)  # propagate OSError instead of clearing chunks over a preallocated part
                     with self._lock:
                         it = self._items.get(download_id)
                         if it:
@@ -1087,7 +1078,7 @@ class _HttpSingleAndProbeMixin:
                 )
             self._emit_update()
 
-        with open(part_path, mode, buffering=0) as fp:
+        with open(_win_long_fs_path(part_path), mode, buffering=0) as fp:
             try:
                 for data in chunk_iter:
                     if not data:
@@ -1226,15 +1217,57 @@ class _HttpSingleAndProbeMixin:
                 else:
                     # Direct mode must ignore stale HTTP_PROXY/HTTPS_PROXY env vars (consistent with httpx trust_env=False)
                     get_kwargs["proxies"] = {"http": None, "https": None}
-                try:
-                    resp = sess.get(url, **get_kwargs)
-                except TypeError as cffi_te:
-                    if not cffi_curl_opts or "curl_options" not in str(cffi_te):
+
+                def _cffi_get() -> Any:
+                    try:
+                        return sess.get(url, **get_kwargs)
+                    except TypeError as cffi_te:
+                        if not cffi_curl_opts or "curl_options" not in str(cffi_te):
+                            return None
+                        if not applied_setopt and bool(clean_local and not norm_cffi_proxy and not is_loopback_url(url)):
+                            return None
+                        get_kwargs.pop("curl_options", None)
+                        return sess.get(url, **get_kwargs)
+
+                def _cffi_range_verdict(r: Any, cur_existing: int) -> tuple[bool, bool]:
+                    """Return `(acceptable, append_mode)`; a 206 whose Content-Range does not start at the resume offset is rejected."""
+                    if getattr(r, "status_code", 0) != 206:
+                        return True, False
+                    cr_hdr = r.headers.get("content-range") or ""
+                    m_cr0 = re.match(r"bytes\s+(\d+)-", cr_hdr, re.IGNORECASE)
+                    cr_start = int(m_cr0.group(1)) if m_cr0 else None
+                    if cur_existing > 0:
+                        return (cr_start == cur_existing), (cr_start == cur_existing)
+                    return (cr_start in (None, 0)), False
+
+                def _close_quiet(r: Any) -> None:
+                    close_r = getattr(r, "close", None)
+                    if callable(close_r):
+                        try:
+                            close_r()
+                        except Exception:
+                            pass
+
+                resp = _cffi_get()
+                if resp is None:
+                    return False, part_path
+                range_ok, append_mode = _cffi_range_verdict(resp, existing)
+                if not range_ok:
+                    # Mismatched/missing 206 Content-Range on resume: never write a shifted slice at offset 0 —
+                    # reset and retry once without Range.
+                    _close_quiet(resp)
+                    if existing <= 0:
                         return False, part_path
-                    if not applied_setopt and bool(clean_local and not norm_cffi_proxy and not is_loopback_url(url)):
+                    req_headers = {k: v for k, v in req_headers.items() if k.lower() not in ("range", "if-range")}
+                    get_kwargs["headers"] = req_headers
+                    existing = 0
+                    resp = _cffi_get()
+                    if resp is None:
                         return False, part_path
-                    get_kwargs.pop("curl_options", None)
-                    resp = sess.get(url, **get_kwargs)
+                    range_ok, append_mode = _cffi_range_verdict(resp, 0)
+                    if not range_ok:
+                        _close_quiet(resp)
+                        return False, part_path
                 stream_started = False
                 try:
                     if resp.status_code >= 400:
@@ -1246,12 +1279,6 @@ class _HttpSingleAndProbeMixin:
                             return False, part_path
                     self._signal_preintercept_verdict(download_id, True, "ok")
                     stream_started = True
-                    append_mode = False
-                    if resp.status_code == 206 and existing > 0:
-                        cr = resp.headers.get("content-range") or ""
-                        m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
-                        if m_cr and int(m_cr.group(1)) == existing:
-                            append_mode = True
                     written = existing if append_mode else 0
                     clen_raw = resp.headers.get("content-length") or ""
                     stream_len = int(clen_raw) if str(clen_raw).isdigit() else 0
@@ -1357,6 +1384,12 @@ class _HttpSingleAndProbeMixin:
         burst_429_retries = 0
         url_refreshed = False
         force_no_range = False
+        # Honor a caller-passed supports_range=False when a pre-existing part file is already on disk
+        # (e.g. stale/zero-filled preallocated part after a failed downgrade): never let persisted
+        # `it.supports_range` re-enable a Range resume on that stale file until a fresh response restarts it.
+        # When no part file existed on entry, bytes written during this run (e.g. curl_cffi fallback) are fresh.
+        caller_no_range = (not supports_range) and part_path.exists()
+        range_resets = 0
         cd_applied = [False]
         initial_existing = part_path.stat().st_size if (part_path.exists() and supports_range) else 0
         fallback_host = host_key or (urlparse(url).hostname or "").lower() or "http"
@@ -1384,11 +1417,11 @@ class _HttpSingleAndProbeMixin:
                     known_total = it_meta.total_bytes if it_meta else 0
                     if_range_val = (it_meta.etag or it_meta.last_modified) if it_meta else ""
                     has_chunks_meta = bool(it_meta and it_meta.chunks)
-                    if it_meta and it_meta.supports_range:
+                    if it_meta and it_meta.supports_range and not caller_no_range:
                         supports_range = True
                 existing = (
                     0
-                    if force_no_range
+                    if (force_no_range or caller_no_range)
                     else (part_path.stat().st_size if (part_path.exists() and supports_range and not has_chunks_meta) else 0)
                 )
                 if known_total > 0 and existing == known_total and not has_chunks_meta:
@@ -1419,10 +1452,13 @@ class _HttpSingleAndProbeMixin:
                             if tot416 > 0 and existing == tot416:
                                 break
                             if tot416 > 0 and existing > tot416:
+                                range_resets += 1
+                                if range_resets > 3:
+                                    raise RuntimeError("Server repeatedly rejected the resume range (HTTP 416)")
                                 try:
                                     _safe_unlink(part_path)
                                 except OSError:
-                                    pass
+                                    force_no_range = True  # restart without Range ("wb" truncates) instead of looping
                                 with self._lock:
                                     it_r = self._items.get(download_id)
                                     if it_r:
@@ -1541,10 +1577,13 @@ class _HttpSingleAndProbeMixin:
                                 elif int(m_cr.group(1)) == existing:
                                     append_mode = True
                             if not append_mode:
+                                range_resets += 1
+                                if range_resets > 3:
+                                    raise RuntimeError("Server repeatedly returned a mismatched Content-Range (HTTP 206)")
                                 try:
                                     _safe_unlink(part_path)
                                 except OSError:
-                                    pass
+                                    force_no_range = True  # restart without Range ("wb" truncates) instead of looping
                                 with self._lock:
                                     it_r = self._items.get(download_id)
                                     if it_r:
@@ -1561,11 +1600,15 @@ class _HttpSingleAndProbeMixin:
                         # CRITICAL: When restarting from byte 0 (200 OK / If-Range mismatch), unlink stale .aetherpart
                         # BEFORE updating ETag/Last-Modified/total_bytes/DB, BEFORE Content-Disposition rename, and BEFORE _ensure_disk_space!
                         had_stale_part = (not append_mode) and part_path.exists()
+                        stale_part_removed = True
                         if had_stale_part:
                             try:
                                 _safe_unlink(part_path)
                             except OSError:
-                                pass
+                                stale_part_removed = False
+                        if stale_part_removed:
+                            # A fresh full response now (re)writes the part from byte 0: later retries may resume it
+                            caller_no_range = False
 
                         resp_etag = (resp.headers.get("etag") or "").strip()
                         resp_lm = (resp.headers.get("last-modified") or "").strip()

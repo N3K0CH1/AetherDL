@@ -24,8 +24,10 @@ from .cloud_shares import (
 from .common import (
     HostCooldownDetected,
     _RESOLVER_LOCAL_ADDRESS,
+    _RESOLVER_ORIGIN_URL,
     _RESOLVER_RAISE_ON_TRANSPORT,
     _call_probe_http,
+    _guard_resolved_items,
     _hr_attr,
     _is_bunkr_or_cyberdrop,
     _is_viking_mirror,
@@ -98,8 +100,9 @@ def resolve_file_host(
     """Resolve a known file-hosting URL into direct GrabbedItem(s), or None if not matched."""
     token = _RESOLVER_LOCAL_ADDRESS.set(str(local_address).strip() if local_address else None)
     t_tok = _RESOLVER_RAISE_ON_TRANSPORT.set(bool(raise_on_cooldown))
+    o_tok = _RESOLVER_ORIGIN_URL.set(str(url or ""))
     try:
-        return _resolve_file_host_inner(
+        res = _resolve_file_host_inner(
             url,
             debrid_provider=debrid_provider,
             debrid_api_key=debrid_api_key,
@@ -109,7 +112,10 @@ def resolve_file_host(
             proxy_bypass_debrid=proxy_bypass_debrid,
             raise_on_cooldown=raise_on_cooldown,
         )
+        # Resolver-extracted URLs must never steer a remote link at local (loopback) services
+        return _guard_resolved_items(str(url or ""), res)
     finally:
+        _RESOLVER_ORIGIN_URL.reset(o_tok)
         _RESOLVER_RAISE_ON_TRANSPORT.reset(t_tok)
         _RESOLVER_LOCAL_ADDRESS.reset(token)
 

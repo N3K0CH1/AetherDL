@@ -31,6 +31,7 @@ from .host_resolvers import HostCooldownDetected, is_file_host, resolve_file_hos
 from .mega_engine import MegaQuotaExceeded, resolve_mega_url
 from .models import GrabbedItem
 from .quotas import host_key_from_url
+from .resolvers.common import _is_remote_to_loopback, _loopback_guard_hooks
 from . import torrent_engine as _torrent_engine
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .fs_io import _safe_which
@@ -311,14 +312,33 @@ def _should_check_query_redirect(url: str) -> bool:
     return False
 
 
+def unwrap_static_redirects(url: str, max_hops: int = 8) -> str:
+    """Offline-unwrap static query redirectors (l.facebook.com/l.php?u=..., google.com/url?q=...) without network I/O,
+    so proxy route policy can be evaluated against the real destination; never hops remote -> loopback."""
+    current = str(url or "")
+    for _ in range(max_hops):
+        if not current.lower().startswith(("http://", "https://")) or not _should_check_query_redirect(current):
+            break
+        q_next = _extract_static_query_redirect(current)
+        if not q_next or q_next == current or _is_remote_to_loopback(current, q_next):
+            break
+        current = q_next
+    return current
+
+
 def unwrap_redirect_chain(
     url: str,
     cookies: Any = None,
     max_hops: int = 8,
     *,
     proxy_url: str | None = None,
+    proxy_required_check: Any = None,
 ) -> tuple[str, bool]:
-    """Resolve chained shorteners/redirectors statically; return (final_url, needs_interactive_capture)."""
+    """Resolve chained shorteners/redirectors statically; return (final_url, needs_interactive_capture).
+
+    Remote -> loopback hops are never followed (local SSRF guard). Without `proxy_url`, a hop whose
+    host `proxy_required_check(url)` reports as proxy-only is never fetched directly.
+    """
     current = url
     visited: set[str] = set()
     client_cm: Any = None
@@ -331,7 +351,7 @@ def unwrap_redirect_chain(
 
             if _should_check_query_redirect(current):
                 q_next = _extract_static_query_redirect(current)
-                if q_next and q_next != current:
+                if q_next and q_next != current and not _is_remote_to_loopback(current, q_next):
                     current = q_next
                     continue
 
@@ -339,6 +359,13 @@ def unwrap_redirect_chain(
             is_plain = _is_plain_shortener_host(current)
             if not (is_ad or is_plain):
                 break
+            if not proxy_url and callable(proxy_required_check):
+                try:
+                    hop_needs_proxy = bool(proxy_required_check(current))
+                except Exception:
+                    hop_needs_proxy = True
+                if hop_needs_proxy:
+                    break
 
             try:
                 if client is None:
@@ -358,6 +385,8 @@ def unwrap_redirect_chain(
                         ctype = (r.headers.get("content-type") or "").lower()
                         if 300 <= status_code < 400 and loc:
                             nxt = urljoin(current, loc.strip())
+                            if _is_remote_to_loopback(current, nxt):
+                                break
                             if nxt != current:
                                 current = nxt
                                 continue
@@ -376,6 +405,8 @@ def unwrap_redirect_chain(
                     loc = r.headers.get("location")
                     if 300 <= r.status_code < 400 and loc:
                         nxt = urljoin(current, loc.strip())
+                        if _is_remote_to_loopback(current, nxt):
+                            break
                         if nxt != current:
                             current = nxt
                             continue
@@ -385,7 +416,7 @@ def unwrap_redirect_chain(
                         m_ysmm = re.search(r"""var\s+ysmm\s*=\s*['"]([^'"]+)['"]""", body)
                         if m_ysmm:
                             dec = _decode_adfly_ysmm(m_ysmm.group(1))
-                            if dec and dec != current:
+                            if dec and dec != current and not _is_remote_to_loopback(current, dec):
                                 current = dec
                                 continue
                     m_meta = re.search(
@@ -395,7 +426,7 @@ def unwrap_redirect_chain(
                     )
                     if m_meta and is_plain:
                         nxt = urljoin(current, html_lib.unescape(m_meta.group(1).strip()))
-                        if nxt != current:
+                        if nxt != current and not _is_remote_to_loopback(current, nxt):
                             current = nxt
                             continue
             except Exception:
@@ -670,8 +701,24 @@ def _analyze_ftp(url: str) -> list[GrabbedItem]:
     """Probe an FTP/FTPS URL cleanly using ftplib without crashing httpx."""
     parsed = urlparse(url)
     host = parsed.hostname or "ftp"
-    port = parsed.port or 21
     fname = sanitize_filename(PurePosixPath(unquote(parsed.path)).name, "ftp_download.bin")
+    try:
+        port = parsed.port or 21
+    except ValueError:
+        return [
+            GrabbedItem(
+                url=url,
+                resolved_url=url,
+                filename=fname,
+                package_name=host,
+                size_bytes=0,
+                engine="ftp",
+                category="other",
+                selected=False,
+                status="error",
+                error="Invalid FTP port in URL (must be a number between 1 and 65535).",
+            )
+        ]
     size_bytes = 0
     ftp: ftplib.FTP | None = None
     try:
@@ -1268,8 +1315,21 @@ def _apply_size_estimates(item: GrabbedItem, info: dict[str, Any], default_quali
 
 
 def _pick_thumbnail(info: dict[str, Any]) -> str:
-    """Choose a widely compatible, fast-loading thumbnail URL (.jpg/.png preferred over .webp)."""
-    thumbs = [t for t in (info.get("thumbnails") or []) if isinstance(t, dict) and t.get("url")]
+    """Choose a widely compatible, fast-loading thumbnail URL (.jpg/.png preferred over .webp).
+
+    Only absolute http(s) URLs are returned: `file://`, `data:` or other schemes would load local resources
+    inside the UI's privileged WebView origin.
+    """
+
+    def _is_web_url(raw: Any) -> bool:
+        s = str(raw or "").strip()
+        try:
+            p = urlparse(s)
+        except ValueError:
+            return False
+        return (p.scheme or "").lower() in ("http", "https") and bool(p.hostname)
+
+    thumbs = [t for t in (info.get("thumbnails") or []) if isinstance(t, dict) and _is_web_url(t.get("url"))]
 
     def score_thumb(t: dict[str, Any]) -> tuple[int, int, int]:
         u = str(t.get("url") or "").lower()
@@ -1286,7 +1346,7 @@ def _pick_thumbnail(info: dict[str, Any]) -> str:
             return u
 
     raw_thumb = str(info.get("thumbnail") or "")
-    if raw_thumb:
+    if raw_thumb and _is_web_url(raw_thumb):
         if "i.ytimg.com/vi_webp/" in raw_thumb and raw_thumb.endswith(".webp"):
             vid_id = raw_thumb.split("/vi_webp/", 1)[1].split("/", 1)[0]
             return f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
@@ -1507,6 +1567,7 @@ def _scrape_download_links(
     cookies: Any = None,
     *,
     proxy_url: str | None = None,
+    allow_network_cache: bool = True,
 ) -> list[GrabbedItem]:
     """Scan a generic HTML page (directory listings, release pages, media tags) for files."""
     headers = {"User-Agent": USER_AGENT, "Referer": origin_referer(url)}
@@ -1518,6 +1579,7 @@ def _scrape_download_links(
             timeout=httpx.Timeout(12.0, connect=8.0),
             headers=headers,
             cookies=cookies,
+            **_loopback_guard_hooks(url),
         ) as client:
             with client.stream("GET", url) as resp:
                 if resp.status_code >= 400:
@@ -1543,6 +1605,8 @@ def _scrape_download_links(
                 if detect_captcha_or_challenge(html_text, resp.status_code):
                     return []
                 base_url = str(resp.url)
+                if _is_remote_to_loopback(url, base_url):
+                    return []
                 soup = BeautifulSoup(html_text, "lxml")
     except Exception:
         return []
@@ -1570,7 +1634,7 @@ def _scrape_download_links(
             if not raw_ref or not isinstance(raw_ref, str):
                 continue
             raw_ref = raw_ref.strip()
-            if raw_ref.startswith(("#", "javascript:", "mailto:", "data:")):
+            if raw_ref.lower().startswith(("#", "javascript:", "mailto:", "data:")):
                 continue
             if raw_ref.lower().startswith("magnet:?"):
                 if raw_ref not in seen:
@@ -1578,7 +1642,7 @@ def _scrape_download_links(
                     found_magnets.append(raw_ref)
                 continue
             abs_url = normalize_share_url(urljoin(base_url, raw_ref))
-            if abs_url in seen:
+            if abs_url in seen or not _is_scrapable_link(url, abs_url):
                 continue
             has_dl_attr = tag == "a" and el.has_attr("download")
             ext_low = PurePosixPath(unquote(urlparse(abs_url).path)).suffix.lower()
@@ -1616,14 +1680,14 @@ def _scrape_download_links(
         m = re.search(r"url\s*=\s*['\"]?([^'\";\s]+)", content, re.I)
         if m:
             abs_u = normalize_share_url(urljoin(base_url, html_lib.unescape(m.group(1))))
-            if abs_u not in seen and is_direct_extension(abs_u):
+            if abs_u not in seen and is_direct_extension(abs_u) and _is_scrapable_link(url, abs_u):
                 seen.add(abs_u)
                 found_urls.append(abs_u)
 
     items: list[GrabbedItem] = []
     for mag in found_magnets[:15]:
         try:
-            for mt in _call_analyze_torrent_source(mag, proxy_url=proxy_url):
+            for mt in _call_analyze_torrent_source(mag, proxy_url=proxy_url, allow_network_cache=allow_network_cache):
                 mt.package_name = page_title
                 items.append(mt)
         except Exception:
@@ -1662,6 +1726,15 @@ def _scrape_download_links(
 
 
 deep_scan_webpage = _scrape_download_links
+
+
+def _is_scrapable_link(page_url: str, link: str) -> bool:
+    """Only http(s) links (case-insensitive) are scrapable, and a remote page may never point at loopback."""
+    try:
+        scheme = (urlparse(link).scheme or "").lower()
+    except ValueError:
+        return False
+    return scheme in ("http", "https") and not _is_remote_to_loopback(page_url, link)
 
 
 def _call_is_debrid_supported(
@@ -1711,8 +1784,13 @@ def analyze_url(
     debrid_only: bool = False,
     allow_magnet_cache: bool = True,
     allow_direct_ftp: bool = True,
+    proxy_required_check: Any = None,
 ) -> list[GrabbedItem]:
-    """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, Magnet/.torrent, File Hosts, Media, Webpage) into GrabbedItems."""
+    """Analyze any URL (HTTP/HTTPS, FTP/FTPS, Data URI, Magnet/.torrent, File Hosts, Media, Webpage) into GrabbedItems.
+
+    `proxy_required_check(url) -> bool` (Always-Proxy policy) makes analysis fail closed when redirect unwrapping
+    lands on a host/scheme that requires a proxy while no `proxy_url` is active.
+    """
     token = _ANALYZER_LOCAL_ADDRESS.set(str(local_address).strip() if local_address else None)
     try:
         results = _analyze_url_impl(
@@ -1729,6 +1807,7 @@ def analyze_url(
             debrid_only=debrid_only,
             allow_magnet_cache=allow_magnet_cache,
             allow_direct_ftp=allow_direct_ftp,
+            proxy_required_check=proxy_required_check,
         )
     finally:
         _ANALYZER_LOCAL_ADDRESS.reset(token)
@@ -1781,6 +1860,21 @@ def _is_local_torrent_file(raw: str) -> bool:
     return _resolve_local_torrent_candidate(raw) is not None
 
 
+def _policy_error_item(url: str, message: str) -> GrabbedItem:
+    return GrabbedItem(
+        url=url,
+        resolved_url=url,
+        filename=filename_from_url(url) or "blocked_link",
+        package_name=urlparse(url).hostname or "Blocked Link",
+        size_bytes=0,
+        engine="http",
+        category="other",
+        selected=False,
+        status="error",
+        error=message,
+    )
+
+
 def _analyze_url_impl(
     url: str,
     deep_page_scan: bool = True,
@@ -1796,6 +1890,7 @@ def _analyze_url_impl(
     debrid_only: bool = False,
     allow_magnet_cache: bool = True,
     allow_direct_ftp: bool = True,
+    proxy_required_check: Any = None,
 ) -> list[GrabbedItem]:
     p_kw = {"proxy_url": proxy_url} if proxy_url else {}
     la_kw = {"local_address": local_address} if local_address else {}
@@ -1963,7 +2058,27 @@ def _analyze_url_impl(
 
     cookie_jar = load_cookie_jar(cookies_browser, cookies_file)
 
-    unwrapped_url, is_ad_gate = unwrap_redirect_chain(url, cookies=cookie_jar, **p_kw)
+    unwrap_kw: dict[str, Any] = dict(p_kw)
+    if callable(proxy_required_check) and callable_accepts_kwarg(unwrap_redirect_chain, "proxy_required_check"):
+        unwrap_kw["proxy_required_check"] = proxy_required_check
+    pre_unwrap_url = url
+    unwrapped_url, is_ad_gate = unwrap_redirect_chain(url, cookies=cookie_jar, **unwrap_kw)
+    if _is_remote_to_loopback(pre_unwrap_url, unwrapped_url):
+        return [_policy_error_item(pre_unwrap_url, "Blocked: the remote link redirects to a local (loopback) address.")]
+    if unwrapped_url != pre_unwrap_url and not proxy_url and callable(proxy_required_check):
+        try:
+            dest_needs_proxy = bool(proxy_required_check(unwrapped_url))
+        except Exception:
+            dest_needs_proxy = True
+        if dest_needs_proxy:
+            # Fail closed: the redirect destination requires a proxy under Always-Proxy, but none is active
+            return [
+                _policy_error_item(
+                    pre_unwrap_url,
+                    "Always-Proxy mode blocked this link: it redirects to a host that must be proxied, "
+                    "but no proxy route is active for the original link.",
+                )
+            ]
     if is_ad_gate:
         return [
             GrabbedItem(
@@ -2078,6 +2193,8 @@ def _analyze_url_impl(
     except Exception as exc:
         probe = None
         probe_exc = exc
+    if probe is not None and _is_remote_to_loopback(effective_url, str(probe.get("resolved_url") or "")):
+        return [_policy_error_item(url, "Blocked: the remote link redirects to a local (loopback) address.")]
 
     # If host is completely unreachable (DNS/connection/TLS error), try Debrid if supported, else fail honestly
     if probe is None and probe_exc is not None:
@@ -2125,6 +2242,7 @@ def _analyze_url_impl(
                         timeout=httpx.Timeout(12.0, connect=6.0),
                         headers={"User-Agent": USER_AGENT},
                         cookies=cookie_jar,
+                        **_loopback_guard_hooks(effective_url),
                     ) as t_client:
                         # Stream with a hard 32 MiB cap + bencode dict header check: servers that omit/lie
                         # about Content-Length or stream non-torrent bodies must never buffer unbounded RAM.
@@ -2203,7 +2321,12 @@ def _analyze_url_impl(
 
     # 6. Deep HTML page scraping for downloadable assets
     if deep_page_scan and (probe is None or probe["is_html"]):
-        scraped = _scrape_download_links(effective_url, cookies=cookie_jar, **p_kw)
+        scraped = _scrape_download_links(
+            effective_url,
+            cookies=cookie_jar,
+            **p_kw,
+            **({} if allow_magnet_cache else {"allow_network_cache": False}),
+        )
         if scraped:
             return scraped
 

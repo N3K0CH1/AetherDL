@@ -920,11 +920,36 @@ class UpdaterAlwaysProxyAndReconcileAllTests(unittest.TestCase):
                 self.assertNotIn("UltraSecret99", json.dumps(up_res))
                 self.assertEqual(seen_post_chk_proxy, ["socks5h://alice:UltraSecret99@10.0.0.2:1080"])
                 pip_cmd, pip_kw = seen_pip_cmds[0]
-                self.assertIn("--proxy", pip_cmd)
-                px_arg = pip_cmd[pip_cmd.index("--proxy") + 1]
+                # Proxy credentials must never appear in argv: pip receives the relay via PIP_PROXY env
+                self.assertNotIn("--proxy", pip_cmd)
+                px_arg = pip_kw["env"]["PIP_PROXY"]
                 self.assertTrue(px_arg.startswith("http://127.0.0.1:"))
                 self.assertNotIn("HTTP_PROXY", pip_kw["env"])
                 self.assertNotIn("HTTPS_PROXY", pip_kw["env"])
+                self.assertFalse(any("UltraSecret99" in str(a) for a in pip_cmd))
+
+                # Without an AetherDL proxy the updater keeps honoring system proxy env (corporate proxies)
+                seen_pip_cmds.clear()
+                with (
+                    patch.dict(os.environ, {"HTTPS_PROXY": "http://corp-proxy:3128"}),
+                    patch.object(upd_mod, "get_updater_environment", return_value={"can_update_in_app": True, "hint": ""}),
+                    patch.object(upd_mod, "get_installed_versions", return_value={"yt-dlp": "2026.01.01"}),
+                    patch.object(upd_mod.subprocess, "run", side_effect=_fake_subproc_run),
+                    patch.object(upd_mod, "check_package_updates", return_value={"packages": [], "updates_available": 0}),
+                ):
+                    self.assertTrue(upd_mod.update_packages(["yt-dlp"])["ok"])
+                pip_cmd2, pip_kw2 = seen_pip_cmds[0]
+                self.assertNotIn("--proxy", pip_cmd2)
+                self.assertEqual(pip_kw2["env"].get("HTTPS_PROXY"), "http://corp-proxy:3128")
+                self.assertNotIn("PIP_PROXY", pip_kw2["env"])
+                seen_make_client.clear()
+                with (
+                    patch.object(upd_mod, "make_http_client", side_effect=_fake_make_client),
+                    patch.object(upd_mod, "get_installed_versions", return_value={p["name"]: "1.0.0" for p in upd_mod.MANAGED_PACKAGES}),
+                    patch.object(upd_mod, "fetch_latest_pypi_version", return_value="1.0.0"),
+                ):
+                    upd_mod.check_package_updates()
+                self.assertIs(seen_make_client[0].get("trust_env"), True)
             finally:
                 bridge.shutdown()
 

@@ -807,7 +807,7 @@ def _merge_staged_tree(stage_dir: Path, dest_dir: Path, *, _dest_root: Path | No
                     _safe_rmtree(target)
                 else:
                     _safe_unlink(target)
-            shutil.move(str(child), str(target))
+            shutil.move(os.fspath(_win_long_fs_path(child)), os.fspath(_win_long_fs_path(target)))
 
 
 def extract_archive(
@@ -1043,12 +1043,12 @@ def _extract_archive_into(
             unregister_proc=unregister_proc,
         )
 
-    def _run_bsdtar(pw: str) -> None:
+    def _run_bsdtar(pw: str, src: Path | None = None) -> None:
         assert bsdtar_bin is not None
         cmd = [bsdtar_bin]
         if pw:
             cmd.extend(["--passphrase", pw])
-        cmd.extend(["-xf", _norm_cli_path(archive_path), "-C", _norm_cli_path(dest_dir)])
+        cmd.extend(["-xf", _norm_cli_path(src if src is not None else archive_path), "-C", _norm_cli_path(dest_dir)])
         run_cmd_fn(
             cmd,
             register_proc=register_proc,
@@ -1117,6 +1117,67 @@ def _extract_archive_into(
             return RuntimeError(str(last_exc))
         return RuntimeError("Archive extraction failed")
 
+    def _join_byte_split_volumes(base_inner: str) -> Path | None:
+        """Reassemble contiguous `.001/.002/...` byte-split volumes into a hidden temp file (None when absent)."""
+        vols: list[Path] = []
+        vol_idx = 1
+        total_vol_bytes = 0
+        while True:
+            cand_v = archive_path.parent / f"{base_inner}.{vol_idx:03d}"
+            if not cand_v.is_file():
+                if Path(f"{cand_v}.aetherpart").exists() or any(
+                    (archive_path.parent / f"{base_inner}.{later_idx:03d}").exists()
+                    for later_idx in range(vol_idx + 1, vol_idx + 16)
+                ):
+                    _cleanup_failed_dest()
+                    raise RuntimeError(f"Missing split archive volume: {cand_v.name}")
+                break
+            vols.append(cand_v)
+            total_vol_bytes += cand_v.stat().st_size
+            vol_idx += 1
+        if not vols:
+            return None
+        ensure_space_fn(archive_path.parent, total_vol_bytes)
+        safe_inner = sanitize_filename(base_inner, "joined.bin", unquote_name=False)
+        join_prefix = f".__aether_joined_{uuid.uuid4().hex[:8]}_"
+        max_inner_bytes = max(16, 220 - len(join_prefix.encode("utf-8")))
+        if len(safe_inner.encode("utf-8")) > max_inner_bytes:
+            inner_low = safe_inner.lower()
+            inner_ext = ""
+            for me in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
+                if inner_low.endswith(me):
+                    inner_ext = safe_inner[-len(me) :]
+                    break
+            if not inner_ext:
+                _, inner_ext = os.path.splitext(safe_inner)
+                if len(inner_ext.encode("utf-8")) > 24:
+                    inner_ext = ""
+            inner_stem = safe_inner[: len(safe_inner) - len(inner_ext)] if inner_ext else safe_inner
+            trimmed_inner = inner_stem.encode("utf-8")[: max(1, max_inner_bytes - len(inner_ext.encode("utf-8")))].decode("utf-8", errors="ignore").rstrip(" .") or "joined"
+            safe_inner = f"{trimmed_inner}{inner_ext}"
+        joined_tmp = archive_path.parent / f"{join_prefix}{safe_inner}"
+        try:
+            with open(_win_long_fs_path(joined_tmp), "wb") as out_fp:
+                for vp in vols:
+                    if cancel_check is not None and cancel_check():
+                        raise _DownloadCancelled()
+                    with open(_win_long_fs_path(vp), "rb") as in_fp:
+                        while True:
+                            if cancel_check is not None and cancel_check():
+                                raise _DownloadCancelled()
+                            blk = in_fp.read(512 * 1024)
+                            if not blk:
+                                break
+                            out_fp.write(blk)
+        except BaseException:
+            try:
+                _safe_unlink(joined_tmp)
+            except OSError:
+                pass
+            _cleanup_failed_dest()
+            raise
+        return joined_tmp
+
     if lower.endswith(".zip"):
         has_winzip_vols = False
         try:
@@ -1133,6 +1194,7 @@ def _extract_archive_into(
             raise RuntimeError("Split .zip/.z01 archives require 7-Zip (7z) or bsdtar to extract")
         unzip_bin = find_binary_fn("unzip")
         unsupported_aes = False
+        unsupported_method = False
         for pw in candidates:
             if not has_winzip_vols:
                 _abort_if_cancelled()
@@ -1147,8 +1209,12 @@ def _extract_archive_into(
                     _cleanup_failed_dest()
                     raise
                 except NotImplementedError as exc:
-                    unsupported_aes = True
                     last_exc = exc
+                    if is_encrypted or "encrypt" in str(exc).lower():
+                        unsupported_aes = True
+                    else:
+                        # Unencrypted Deflate64/LZMA/Zstd member: an unsupported method, not AES — keep `unzip` eligible
+                        unsupported_method = True
                 except Exception as exc:
                     _abort_if_cancelled()
                     last_exc = exc
@@ -1207,6 +1273,11 @@ def _extract_archive_into(
             raise _ArchivePasswordError(
                 "Archive uses AES encryption; install 7z (p7zip) or bsdtar (libarchive) to extract it"
             )
+        if unsupported_method and not unsupported_aes and not sevenz and not bsdtar_bin and not unzip_bin:
+            _cleanup_failed_dest()
+            raise RuntimeError(
+                "Archive uses an unsupported ZIP compression method (e.g. Deflate64/LZMA/Zstandard); install 7-Zip or bsdtar to extract it"
+            )
         raise _password_failure_error()
 
     is_split_rar_num = bool(re.search(r"\.rar\.\d{3}$", lower))
@@ -1222,61 +1293,67 @@ def _extract_archive_into(
                 "Encrypted RAR archives require 7-Zip or WinRAR (Windows tar.exe / bsdtar cannot decrypt RAR)"
             )
         if unrar or sevenz or bsdtar_bin:
-            for pw in candidates:
-                if unrar and pw != "-":
-                    _abort_if_cancelled()
-                    _reset_dest_for_attempt()
-                    try:
-                        unrar_name = re.split(r"[\\/]", str(unrar))[-1].lower()
-                        norm_arc = _norm_cli_path(archive_path)
-                        norm_dest = _norm_cli_path(dest_dir)
-                        if unrar_name in ("unrar-free", "unrar-free.exe"):
-                            rar_cmd = [unrar, "-x", "-f"]
-                            if pw:
-                                rar_cmd.append(f"-p{pw}")
-                            rar_cmd.extend([norm_arc, norm_dest])
-                        else:
-                            pw_arg = f"-p{pw}" if pw else "-p-"
-                            sep_ch = (
-                                "\\"
-                                if ("\\" in norm_dest or (os.name == "nt" and "nt" in sys.builtin_module_names))
-                                else os.sep
-                            )
-                            dest_with_sep = norm_dest if norm_dest.endswith(("\\", "/")) else (norm_dest + sep_ch)
-                            rar_cmd = [unrar, "x", "-y", "-o+", pw_arg, norm_arc, dest_with_sep]
-                        run_cmd_fn(rar_cmd, register_proc=register_proc, unregister_proc=unregister_proc)
-                        return dest_dir
-                    except Exception as exc:
+            rar_src = archive_path
+            rar_joined: Path | None = None
+            if is_split_rar_num and not sevenz:
+                # Byte-split `.rar.001/.002` (not native RAR volumes): reassemble into a temp `.rar` for unrar/bsdtar
+                m_rar_split = _SPLIT_NUM_RE.match(name)
+                if m_rar_split is not None:
+                    rar_joined = _join_byte_split_volumes(m_rar_split.group("base"))
+                    if rar_joined is not None:
+                        rar_src = rar_joined
+            # 7-Zip natively reassembles `.001` byte-splits, so it must run before unrar on `.rar.NNN`
+            rar_tools = ("7z", "unrar", "bsdtar") if is_split_rar_num else ("unrar", "7z", "bsdtar")
+            try:
+                for pw in candidates:
+                    for tool in rar_tools:
+                        if tool == "unrar" and not (unrar and pw != "-"):
+                            continue
+                        if tool == "7z" and not sevenz:
+                            continue
+                        if tool == "bsdtar" and not (bsdtar_bin and not is_encrypted and not pw):
+                            continue
                         _abort_if_cancelled()
-                        last_exc = exc
-                        if _is_non_password_fatal(exc):
-                            _cleanup_failed_dest()
-                            raise
-                if sevenz:
-                    _abort_if_cancelled()
-                    _reset_dest_for_attempt()
+                        _reset_dest_for_attempt()
+                        try:
+                            if tool == "7z":
+                                _run_7z(pw)
+                            elif tool == "bsdtar":
+                                _run_bsdtar("", rar_src)
+                            else:
+                                assert unrar is not None
+                                unrar_name = re.split(r"[\\/]", str(unrar))[-1].lower()
+                                norm_arc = _norm_cli_path(rar_src)
+                                norm_dest = _norm_cli_path(dest_dir)
+                                if unrar_name in ("unrar-free", "unrar-free.exe"):
+                                    rar_cmd = [unrar, "-x", "-f"]
+                                    if pw:
+                                        rar_cmd.append(f"-p{pw}")
+                                    rar_cmd.extend([norm_arc, norm_dest])
+                                else:
+                                    pw_arg = f"-p{pw}" if pw else "-p-"
+                                    sep_ch = (
+                                        "\\"
+                                        if ("\\" in norm_dest or (os.name == "nt" and "nt" in sys.builtin_module_names))
+                                        else os.sep
+                                    )
+                                    dest_with_sep = norm_dest if norm_dest.endswith(("\\", "/")) else (norm_dest + sep_ch)
+                                    rar_cmd = [unrar, "x", "-y", "-o+", pw_arg, norm_arc, dest_with_sep]
+                                run_cmd_fn(rar_cmd, register_proc=register_proc, unregister_proc=unregister_proc)
+                            return dest_dir
+                        except Exception as exc:
+                            _abort_if_cancelled()
+                            last_exc = exc
+                            if _is_non_password_fatal(exc):
+                                _cleanup_failed_dest()
+                                raise
+                raise _password_failure_error()
+            finally:
+                if rar_joined is not None:
                     try:
-                        _run_7z(pw)
-                        return dest_dir
-                    except Exception as exc:
-                        _abort_if_cancelled()
-                        last_exc = exc
-                        if _is_non_password_fatal(exc):
-                            _cleanup_failed_dest()
-                            raise
-                if bsdtar_bin and not is_encrypted and not pw:
-                    _abort_if_cancelled()
-                    _reset_dest_for_attempt()
-                    try:
-                        _run_bsdtar("")
-                        return dest_dir
-                    except Exception as exc:
-                        _abort_if_cancelled()
-                        last_exc = exc
-                        if _is_non_password_fatal(exc):
-                            _cleanup_failed_dest()
-                            raise
-            raise _password_failure_error()
+                        _safe_unlink(rar_joined)
+                    except OSError:
+                        pass
         raise RuntimeError(
             "No RAR extractor available (install 7-Zip, WinRAR, or ensure Windows System32\\tar.exe / libarchive bsdtar is available)"
         )
@@ -1368,55 +1445,10 @@ def _extract_archive_into(
             # Pure-Python contiguous .001/.002/... byte-split volume reassembly fallback when 7-Zip is absent
             base_inner = m_split_num.group("base")
             if not base_inner.lower().endswith(".rar"):
-                vols: list[Path] = []
-                vol_idx = 1
-                total_vol_bytes = 0
-                while True:
-                    cand_v = archive_path.parent / f"{base_inner}.{vol_idx:03d}"
-                    if not cand_v.is_file():
-                        if Path(f"{cand_v}.aetherpart").exists() or any(
-                            (archive_path.parent / f"{base_inner}.{later_idx:03d}").exists()
-                            for later_idx in range(vol_idx + 1, vol_idx + 16)
-                        ):
-                            _cleanup_failed_dest()
-                            raise RuntimeError(f"Missing split archive volume: {cand_v.name}")
-                        break
-                    vols.append(cand_v)
-                    total_vol_bytes += cand_v.stat().st_size
-                    vol_idx += 1
-                if vols:
-                    ensure_space_fn(archive_path.parent, total_vol_bytes)
-                    safe_inner = sanitize_filename(base_inner, "joined.bin", unquote_name=False)
-                    join_prefix = f".__aether_joined_{uuid.uuid4().hex[:8]}_"
-                    max_inner_bytes = max(16, 220 - len(join_prefix.encode("utf-8")))
-                    if len(safe_inner.encode("utf-8")) > max_inner_bytes:
-                        inner_low = safe_inner.lower()
-                        inner_ext = ""
-                        for me in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
-                            if inner_low.endswith(me):
-                                inner_ext = safe_inner[-len(me) :]
-                                break
-                        if not inner_ext:
-                            _, inner_ext = os.path.splitext(safe_inner)
-                            if len(inner_ext.encode("utf-8")) > 24:
-                                inner_ext = ""
-                        inner_stem = safe_inner[: len(safe_inner) - len(inner_ext)] if inner_ext else safe_inner
-                        trimmed_inner = inner_stem.encode("utf-8")[: max(1, max_inner_bytes - len(inner_ext.encode("utf-8")))].decode("utf-8", errors="ignore").rstrip(" .") or "joined"
-                        safe_inner = f"{trimmed_inner}{inner_ext}"
-                    joined_tmp = archive_path.parent / f"{join_prefix}{safe_inner}"
+                joined_tmp_opt = _join_byte_split_volumes(base_inner)
+                if joined_tmp_opt is not None:
+                    joined_tmp = joined_tmp_opt
                     try:
-                        with open(_win_long_fs_path(joined_tmp), "wb") as out_fp:
-                            for vp in vols:
-                                if cancel_check is not None and cancel_check():
-                                    raise _DownloadCancelled()
-                                with open(_win_long_fs_path(vp), "rb") as in_fp:
-                                    while True:
-                                        if cancel_check is not None and cancel_check():
-                                            raise _DownloadCancelled()
-                                        blk = in_fp.read(512 * 1024)
-                                        if not blk:
-                                            break
-                                        out_fp.write(blk)
                         if not is_encrypted and detect_enc_fn(joined_tmp) is True:
                             is_encrypted = True
                             if not clean_pwds:

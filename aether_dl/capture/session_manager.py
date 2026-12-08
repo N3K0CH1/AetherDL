@@ -73,6 +73,7 @@ class CaptureSessionManager:
         self._settle_timer_id: Any = None
         self._flow_timer_id: Any = None
         self._human_gate_notified_seq = -1
+        self._in_human_gate = False
         self._cooldown_notified_seq = -1
         self._countdown_last_val: int | None = None
         self._countdown_initial_secs: int = 0
@@ -239,6 +240,7 @@ class CaptureSessionManager:
             (self._window is not None and (self._window.is_visible() or self._hidden_mode))
             or self._chromium.is_running()
             or self._chromium_launching
+            or bool(getattr(self._chromium, "_promoting_headless", False))
         )
 
     def _is_auto_advance_enabled(self) -> bool:
@@ -272,8 +274,8 @@ class CaptureSessionManager:
             eff_url = url or (win.current_uri() if win is not None else "") or self._context.get("orig_url", "")
             eff_steps = self._flow_step_count if step_count is None else max(0, int(step_count))
         secs_clean = max(0, int(seconds or 0)) if active else 0
-        init_clean = max(secs_clean, int(initial_seconds or 0)) if (active and phase == "countdown") else 0
-        cont_ms = int((time.time() + secs_clean) * 1000) if (active and phase == "countdown" and secs_clean > 0) else 0
+        init_clean = max(secs_clean, int(initial_seconds or 0)) if (active and phase in ("countdown", "human_gate") and secs_clean > 0) else 0
+        cont_ms = int((time.time() + secs_clean) * 1000) if (active and phase in ("countdown", "human_gate") and secs_clean > 0) else 0
         try:
             self.bridge.emit_event(
                 "capture_assistant_status",
@@ -320,7 +322,11 @@ class CaptureSessionManager:
         cancel_fn = getattr(self._chromium, "cancel_launch", None)
         if callable(cancel_fn):
             cancel_fn()
-        if self._chromium.is_running() or self._chromium_launching:
+        if (
+            self._chromium.is_running()
+            or self._chromium_launching
+            or bool(getattr(self._chromium, "_promoting_headless", False))
+        ):
             threading.Thread(
                 target=self._chromium.close_window,
                 kwargs={"force": True},
@@ -390,6 +396,8 @@ class CaptureSessionManager:
             if page_url and page_url != self._last_observed_url:
                 self._last_observed_url = page_url
                 self._stuck_ticks = 0
+            was_in_gate = bool(self._in_human_gate)
+            self._in_human_gate = state == "human_gate"
         if win is None:
             return
 
@@ -440,7 +448,11 @@ class CaptureSessionManager:
                     self._human_gate_notified_seq = expected_seq
                     need_toast = True
             win.set_banner_text(HUMAN_GATE_BANNER_TEXT)
-            self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url)
+            try:
+                gate_secs = max(0, min(600, int(data.get("seconds") or 0)))
+            except (TypeError, ValueError):
+                gate_secs = 0
+            self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url, seconds=gate_secs)
             if self._hidden_mode:
                 self._reveal_hidden_window()
             elif need_toast or not win.is_visible():
@@ -546,7 +558,8 @@ class CaptureSessionManager:
         had_transient_phase = False
         with self._lock:
             had_transient_phase = bool(
-                self._countdown_last_val is not None
+                was_in_gate
+                or self._countdown_last_val is not None
                 or self._countdown_initial_secs > 0
                 or self._in_progress_ticks > 0
             )
@@ -655,12 +668,13 @@ class CaptureSessionManager:
         with self._lock:
             self._chromium_launch_count += 1
             launch_gen = self._cancel_gen
+            launch_seq = self._session_seq
         chromium_cgen = getattr(self._chromium, "_launch_cancel_gen", None)
 
         def _worker() -> None:
             try:
                 with self._lock:
-                    if self._cancel_gen != launch_gen or self._shut_down:
+                    if self._cancel_gen != launch_gen or self._session_seq != launch_seq or self._shut_down:
                         return
                 open_kw: dict[str, Any] = {
                     "save_dir": save_dir,
@@ -678,13 +692,13 @@ class CaptureSessionManager:
                 self._chromium.open_url(url, chromium_spec, **open_kw)
             except Exception as exc:
                 with self._lock:
-                    was_cancelled = self._cancel_gen != launch_gen
+                    was_cancelled = self._cancel_gen != launch_gen or self._session_seq != launch_seq
                 if was_cancelled or exc.__class__.__name__ == "_CaptureLaunchCancelled":
                     return
                 if _has_webkit_gtk() and not self._shut_down:
                     def _fallback_wk() -> None:
                         with self._lock:
-                            if self._cancel_gen != launch_gen or self._shut_down:
+                            if self._cancel_gen != launch_gen or self._session_seq != launch_seq or self._shut_down:
                                 return
                         self._open_webkit_window(
                             url,
@@ -752,6 +766,7 @@ class CaptureSessionManager:
         route_meta = _extract_route_meta(route_spec)
         with self._lock:
             self._session_seq += 1
+            self._in_human_gate = False
             self._active_route_spec = route_spec
             self._active_proxy_manager = proxy_manager
             self._active_chromium_endpoint = chromium_proxy_endpoint
@@ -773,13 +788,15 @@ class CaptureSessionManager:
                 "proxy_url": route_meta["proxy_url"],
             }
 
+        conflict_kw: dict[str, Any] = {
+            "proxy_manager": proxy_manager,
+            "chromium_proxy_endpoint": chromium_proxy_endpoint,
+        }
+        if callable_accepts_kwarg(self._chromium.would_conflict_active_stream, "want_visible"):
+            conflict_kw["want_visible"] = not want_hidden
         chromium_busy_other_route = (
             chromium_spec is not None
-            and self._chromium.would_conflict_active_stream(
-                route_spec,
-                proxy_manager=proxy_manager,
-                chromium_proxy_endpoint=chromium_proxy_endpoint,
-            )
+            and self._chromium.would_conflict_active_stream(route_spec, **conflict_kw)
         )
 
         if not webkit_ok:
@@ -1232,7 +1249,8 @@ class CaptureSessionManager:
         save_dir: Path = cap_state["save_dir"]
         save_dir.mkdir(parents=True, exist_ok=True)
         target_path = save_dir / fname
-        part_path = save_dir / f"{fname}.{cap_state['id']}.aetherpart"
+        # Short dotfile stem prevents Linux NAME_MAX (255-byte) overflow on long capture filenames.
+        part_path = save_dir / f".aether-wk-{cap_state['id']}.aetherpart"
 
         cap_state["final_url"] = final_url
         cap_state["filename"] = fname

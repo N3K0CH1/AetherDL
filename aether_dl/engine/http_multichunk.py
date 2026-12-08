@@ -25,6 +25,7 @@ from ..fs_io import (
     _pread_bytes,
     _safe_unlink,
     _unique_target_path,
+    _win_long_fs_path,
 )
 from ..mega_engine import parse_retry_after_header
 from ..net_utils import (
@@ -157,7 +158,7 @@ class _HttpMultiChunkMixin:
             raise _DownloadCancelled()
         fd: int | None = None
         try:
-            fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR | _get_o_binary(), 0o644)
+            fd = os.open(os.fspath(_win_long_fs_path(part_path)), os.O_CREAT | os.O_RDWR | _get_o_binary(), 0o644)
             _fast_preallocate(fd, total_bytes)
         except Exception:
             if not reuse_chunks:
@@ -993,7 +994,7 @@ class _HttpMultiChunkMixin:
                             and ar_allows_probe
                         )
 
-                        fd = os.open(str(part_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC | _get_o_binary(), 0o644)
+                        fd = os.open(os.fspath(_win_long_fs_path(part_path)), os.O_CREAT | os.O_RDWR | os.O_TRUNC | _get_o_binary(), 0o644)
                         fd_closed = [False]
                         state_lock = threading.Lock()
                         io_fallback_lock = threading.Lock()

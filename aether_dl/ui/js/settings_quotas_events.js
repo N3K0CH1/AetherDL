@@ -105,13 +105,25 @@
         const chk = e.target.closest("[data-proxy-toggle]");
         if (chk) {
           const pid = chk.dataset.proxyToggle;
+          const wanted = chk.checked;
           const target = state.proxies.find((x) => x.id === pid);
-          if (target) target.enabled = chk.checked;
+          const prevEnabled = target ? target.enabled : !wanted;
+          if (target) target.enabled = wanted;
           renderProxyList();
           renderTelemetry();
-          callBackend("proxy_update", { id: pid, patch: { enabled: chk.checked } })
+          callBackend("proxy_update", { id: pid, patch: { enabled: wanted } })
             .then((res) => applyProxyPayload(res, { mode: "upsert" }))
-            .catch((err) => showToast("Proxy Update Failed", redactProxyDisplay(err.message), "error"));
+            .catch((err) => {
+              // Roll back the optimistic toggle so the list never shows a state the backend rejected.
+              const cur = state.proxies.find((x) => x.id === pid);
+              if (cur && cur.enabled === wanted) {
+                cur.enabled = prevEnabled;
+                state.proxySummary = getProxySummary(true);
+                renderProxyList();
+                renderTelemetry();
+              }
+              showToast("Proxy Update Failed", redactProxyDisplay(err.message), "error");
+            });
         }
       });
       $("#proxy-list").addEventListener("click", (e) => {
@@ -123,13 +135,26 @@
         const rmBtn = e.target.closest("[data-proxy-rm]");
         if (rmBtn) {
           const pid = rmBtn.dataset.proxyRm;
+          const removedIdx = state.proxies.findIndex((x) => x.id === pid);
+          const removed = removedIdx >= 0 ? state.proxies[removedIdx] : null;
           state.proxies = state.proxies.filter((x) => x.id !== pid);
           state.proxySummary = getProxySummary(true);
           renderProxyList();
           renderTelemetry();
           callBackend("proxy_remove", { id: pid })
             .then((res) => applyProxyPayload(res))
-            .catch((err) => showToast("Proxy Remove Failed", redactProxyDisplay(err.message), "error"));
+            .catch((err) => {
+              // Restore the optimistically removed route (unless a backend refresh re-added it).
+              if (removed && !state.proxies.some((x) => x.id === pid)) {
+                const next = state.proxies.slice();
+                next.splice(Math.min(removedIdx, next.length), 0, removed);
+                state.proxies = next;
+                state.proxySummary = getProxySummary(true);
+                renderProxyList();
+                renderTelemetry();
+              }
+              showToast("Proxy Remove Failed", redactProxyDisplay(err.message), "error");
+            });
         }
       });
     }
@@ -315,7 +340,7 @@
     }
     $("#set-default-quality").addEventListener("change", (e) => updateSetting({ default_quality: e.target.value }));
     $("#set-cookies-browser").addEventListener("change", (e) => {
-      setCookiesStatus(t("settings.browser.not_tested", "Not tested yet"), "");
+      setCookiesStatus(t("settings.browser.not_tested", "Not tested yet"), "", "settings.browser.not_tested");
       Promise.resolve(updateSetting({ cookies_browser: e.target.value })).then(() => {
         syncCookiesUi();
         const v = e.target.value;
@@ -453,6 +478,7 @@
         syncDebridUi();
         const stEl = $("#debrid-test-status");
         if (stEl) {
+          if (typeof stEl.setAttribute === "function") stEl.setAttribute("data-i18n", "settings.debrid.enter_key_hint");
           stEl.textContent = t("settings.debrid.enter_key_hint", "Enter key and click Test Key to verify account");
           stEl.style.color = "";
         }
@@ -485,6 +511,8 @@
         if (!keyInput || !btn) return;
         const hidden = keyInput.type === "password";
         keyInput.type = hidden ? "text" : "password";
+        // Keep data-i18n in sync so a language switch re-translates the *current* state.
+        btn.setAttribute("data-i18n", hidden ? "common.hide" : "common.show");
         btn.textContent = hidden ? t("common.hide", "Hide") : t("common.show", "Show");
       });
     }
@@ -493,29 +521,53 @@
         updateSetting({ premium_multi_chunk: e.target.checked })
       );
     }
+    // #debrid-test-status keeps data-i18n only while it shows a translatable string, so a
+    // language switch never resets a live test result back to the "Enter key…" hint.
+    const setDebridStatusKey = (el, key) => {
+      if (!el) return;
+      if (key) {
+        if (typeof el.setAttribute === "function") el.setAttribute("data-i18n", key);
+      } else if (typeof el.removeAttribute === "function") {
+        el.removeAttribute("data-i18n");
+      }
+    };
     if ($("#btn-test-debrid")) {
       $("#btn-test-debrid").addEventListener("click", () => {
         const prov = ($("#set-debrid-provider") && $("#set-debrid-provider").value) || state.settings.debrid_provider;
-        const key = ($("#set-debrid-api-key") && $("#set-debrid-api-key").value.trim()) || state.settings.debrid_api_key || "";
+        // A visible-but-empty field means the user cleared the key: never fall back to the saved one.
+        const keyEl = $("#set-debrid-api-key");
+        const key = keyEl ? String(keyEl.value || "").trim() : String(state.settings.debrid_api_key || "");
         const btn = $("#btn-test-debrid");
         const stEl = $("#debrid-test-status");
-        if (btn) btn.disabled = true;
-        if (stEl) {
-          stEl.textContent = t("settings.debrid.verifying", "Verifying key…");
-          stEl.style.color = "";
-        }
         const needsSave =
           prov !== (state.settings.debrid_provider || "none") ||
           key !== (state.settings.debrid_api_key || "");
+        if (!key) {
+          if (needsSave) updateSetting({ debrid_provider: prov, debrid_api_key: "" });
+          if (stEl) {
+            setDebridStatusKey(stEl, "settings.debrid.enter_key_hint");
+            stEl.textContent = t("settings.debrid.enter_key_hint", "Enter key and click Test Key to verify account");
+            stEl.style.color = "var(--accent-rose)";
+          }
+          return;
+        }
+        if (btn) btn.disabled = true;
+        if (stEl) {
+          setDebridStatusKey(stEl, "settings.debrid.verifying");
+          stEl.textContent = t("settings.debrid.verifying", "Verifying key…");
+          stEl.style.color = "";
+        }
         (needsSave ? updateSetting({ debrid_provider: prov, debrid_api_key: key }) : Promise.resolve()).then(() =>
           callBackend("debrid_test", { provider: prov, api_key: key })
         ).then((res) => {
           if (stEl) {
+            setDebridStatusKey(stEl, res.message ? "" : res.ok ? "settings.debrid.connected" : "dl.status.failed");
             stEl.textContent = res.message || (res.ok ? t("settings.debrid.connected", "Connected") : t("dl.status.failed", "Failed"));
             stEl.style.color = res.ok ? "var(--accent-emerald)" : "var(--accent-rose)";
           }
         }).catch((err) => {
           if (stEl) {
+            setDebridStatusKey(stEl, "");
             stEl.textContent = redactProxyDisplay(err.message);
             stEl.style.color = "var(--accent-rose)";
           }

@@ -613,19 +613,34 @@ def _find_windows_browser_binary(names: tuple[str, ...]) -> str | None:
             hit = _safe_which(wn)
             if hit and Path(hit).is_file():
                 return hit
+        # Prefer direct `opera.exe` (including versioned `<OperaDir>/<version>/opera.exe`) over `launcher.exe`,
+        # because `launcher.exe` spawns a detached child and immediately exits (breaking PID/exit tracking).
+        opera_dirs: list[Path] = []
         if local_app:
-            for sub in (
-                Path(local_app) / "Programs" / "Opera" / "launcher.exe",
-                Path(local_app) / "Programs" / "Opera" / "opera.exe",
-                Path(local_app) / "Programs" / "Opera GX" / "launcher.exe",
-            ):
-                if sub.is_file():
-                    return str(sub)
+            opera_dirs.append(Path(local_app) / "Programs" / "Opera")
+            opera_dirs.append(Path(local_app) / "Programs" / "Opera GX")
         for r in roots:
-            for exe_n in ("launcher.exe", "opera.exe"):
-                cp = Path(r) / "Opera" / exe_n
-                if cp.is_file():
-                    return str(cp)
+            opera_dirs.append(Path(r) / "Opera")
+            opera_dirs.append(Path(r) / "Opera GX")
+        for odir in opera_dirs:
+            direct_exe = odir / "opera.exe"
+            if direct_exe.is_file():
+                return str(direct_exe)
+            if odir.is_dir():
+                try:
+                    ver_bins = sorted(
+                        (p / "opera.exe" for p in odir.iterdir() if p.is_dir() and (p / "opera.exe").is_file()),
+                        key=lambda p: tuple(int(seg) if seg.isdigit() else 0 for seg in p.parent.name.split(".")),
+                        reverse=True,
+                    )
+                    if ver_bins:
+                        return str(ver_bins[0])
+                except OSError:
+                    pass
+        for odir in opera_dirs:
+            launcher_exe = odir / "launcher.exe"
+            if launcher_exe.is_file():
+                return str(launcher_exe)
         return None
 
     for name in names:

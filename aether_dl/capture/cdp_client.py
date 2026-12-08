@@ -117,6 +117,8 @@ class _CdpWebSocket:
 
     def send(self, method: str, params: dict[str, Any] | None = None, session_id: str | None = None) -> int:
         with self._pending_lock:
+            if self._closed:
+                raise RuntimeError("CDP socket closed")
             self._next_id += 1
             cid = self._next_id
         msg: dict[str, Any] = {"id": cid, "method": method, "params": params or {}}
@@ -135,6 +137,8 @@ class _CdpWebSocket:
         ev = threading.Event()
         holder: dict[str, Any] = {}
         with self._pending_lock:
+            if self._closed:
+                raise RuntimeError("CDP socket closed")
             self._next_id += 1
             cid = self._next_id
             self._pending[cid] = (ev, holder)
@@ -211,12 +215,16 @@ class _CdpWebSocket:
         except Exception:
             pass
         finally:
-            self._closed = True
             with self._pending_lock:
+                self._closed = True
                 for _cid, (ev, holder) in list(self._pending.items()):
                     holder["error"] = {"message": "CDP socket disconnected"}
                     ev.set()
                 self._pending.clear()
+            try:
+                self._sock.close()
+            except Exception:
+                pass
             if self._on_disconnect is not None:
                 try:
                     self._on_disconnect()

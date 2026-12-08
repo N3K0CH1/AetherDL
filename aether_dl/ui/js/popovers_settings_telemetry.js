@@ -71,25 +71,33 @@
     if (row) row.classList.toggle("hidden", prov === "none");
     const keyInput = $("#set-debrid-api-key");
     if (keyInput) {
-      const placeholders = {
-        alldebrid: "Paste AllDebrid API key (alldebrid.com/apikeys)…",
-        realdebrid: "Paste Real-Debrid API token (real-debrid.com/apitoken)…",
-        debridlink: "Paste Debrid-Link API key (debrid-link.com/webapp/apikey)…",
-        premiumize: "Paste Premiumize API key (premiumize.me/account)…",
-        torbox: "Paste TorBox API key (torbox.app/settings)…",
+      // Localized: this runs after DOM re-translation, so it must not write English text.
+      const providerHints = {
+        alldebrid: { provider: "AllDebrid", url: "alldebrid.com/apikeys" },
+        realdebrid: { provider: "Real-Debrid", url: "real-debrid.com/apitoken" },
+        debridlink: { provider: "Debrid-Link", url: "debrid-link.com/webapp/apikey" },
+        premiumize: { provider: "Premiumize", url: "premiumize.me/account" },
+        torbox: { provider: "TorBox", url: "torbox.app/settings" },
       };
-      keyInput.placeholder = placeholders[prov] || "Paste API key…";
+      const hint = providerHints[prov];
+      keyInput.placeholder = hint
+        ? t("settings.debrid.key_placeholder_provider", "Paste {provider} API key ({url})…", hint)
+        : t("settings.debrid.key_placeholder", "Paste API key…");
     }
   }
 
-  function setCookiesStatus(text, kind) {
+  function setCookiesStatus(text, kind, i18nKey) {
     const el = $("#cookies-status");
+    // Live results must survive a language switch: only keep data-i18n while the status is
+    // itself a translatable string (otherwise re-translation resets it to "Not tested yet").
+    if (i18nKey && typeof el.setAttribute === "function") el.setAttribute("data-i18n", i18nKey);
+    else if (!i18nKey && typeof el.removeAttribute === "function") el.removeAttribute("data-i18n");
     el.textContent = text;
     el.style.color = kind === "ok" ? "var(--accent-emerald)" : kind === "bad" ? "var(--accent-rose)" : "";
   }
 
   function testCookies() {
-    setCookiesStatus(t("settings.browser.reading_cookies", "Reading cookies…"), "");
+    setCookiesStatus(t("settings.browser.reading_cookies", "Reading cookies…"), "", "settings.browser.reading_cookies");
     callBackend("cookies_test", { source: state.settings.cookies_browser, file: state.settings.cookies_file || "" })
       .then((res) => setCookiesStatus(res.message, res.ok ? "ok" : "bad"))
       .catch((err) => setCookiesStatus(redactProxyDisplay(err.message), "bad"));
@@ -657,12 +665,19 @@
       if (sel._syncCustomLabel) sel._syncCustomLabel();
     }
 
-    if (sub && activeObj) {
-      if (activeObj.id !== "webkit") {
+    const shownObj = activeObj || bestObj || (avail.length ? avail[0] : null);
+    if (sub && !shownObj) {
+      // e.g. Windows with no Chromium-based browser (no WebKitGTK fallback): never stay on "Auto-selecting…".
+      sub.textContent = t(
+        "settings.browser.none_sub",
+        "No verification browser found — install Google Chrome, Microsoft Edge, or Brave to verify protected links in-app"
+      );
+    } else if (sub && shownObj) {
+      if (shownObj.id !== "webkit") {
         sub.textContent = t(
           "settings.browser.active_chromium_sub",
           "Active: {name} • Full Cloudflare Turnstile support; closes automatically once download starts",
-          { name: activeObj.name }
+          { name: shownObj.name }
         );
       } else {
         sub.textContent = t(

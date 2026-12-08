@@ -213,8 +213,9 @@ def is_direct_extension(url: str) -> bool:
 def origin_referer(url: str) -> str:
     """Build a polite origin Referer header for hotlink-protected servers."""
     p = urlparse(url)
-    if p.scheme in ("http", "https") and p.netloc:
-        return f"{p.scheme}://{p.netloc}/"
+    host_port = p.netloc.rpartition("@")[2]  # never leak embedded `user:pass@` credentials into Referer
+    if p.scheme in ("http", "https") and host_port:
+        return f"{p.scheme}://{host_port}/"
     return ""
 
 
@@ -809,6 +810,15 @@ def make_http_client(
             kwargs["verify"] = _default_ssl_context(bool(kwargs.get("http2", False)))
         except Exception:
             pass
+    elif "verify" not in kwargs and ssl is not None and not kwargs.get("trust_env", False):
+        # trust_env=False below must still honor an explicit SSL_CERT_FILE / SSL_CERT_DIR CA bundle
+        try:
+            cafile = os.environ.get("SSL_CERT_FILE") or None
+            capath = None if cafile else (os.environ.get("SSL_CERT_DIR") or None)
+            if cafile or capath:
+                kwargs["verify"] = ssl.create_default_context(cafile=cafile, capath=capath)
+        except Exception:
+            pass
     if target_url and is_loopback_url(target_url):
         kwargs["proxy"] = None
         kwargs["trust_env"] = False
@@ -835,6 +845,8 @@ def make_http_client(
         if "limits" in kwargs and kwargs["limits"] is not None:
             tr_kwargs["limits"] = kwargs["limits"]
         kwargs["transport"] = httpx.HTTPTransport(**tr_kwargs)
+    # Direct policy: ambient HTTP(S)_PROXY/ALL_PROXY env vars must never hijack direct downloads (explicit trust_env=True wins)
+    kwargs.setdefault("trust_env", False)
     return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=True)
 
 
@@ -1233,3 +1245,24 @@ def callable_accepts_kwarg(fn: Callable[..., Any], kw_name: str) -> bool:
             inspect.Parameter.KEYWORD_ONLY,
         )
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+def filter_supported_kwargs(
+    fn: Callable[..., Any],
+    kwargs: dict[str, Any],
+    *,
+    required: tuple[str, ...] = ("proxy_url",),
+) -> dict[str, Any]:
+    """Return the subset of `kwargs` that `fn` accepts, resolved upfront (never via a blind `TypeError` retry).
+
+    Keys in `required` (default: `proxy_url`) are never silently dropped: if `fn` cannot accept a non-None value for
+    one of them, a RuntimeError is raised so a proxied transfer can never fall back to the real IP.
+    """
+    out: dict[str, Any] = {}
+    for key, val in kwargs.items():
+        if callable_accepts_kwarg(fn, key):
+            out[key] = val
+        elif key in required and val is not None:
+            fn_name = getattr(fn, "__name__", None) or type(fn).__name__
+            raise RuntimeError(f"{fn_name}() does not accept {key}; refusing to run without the selected route")
+    return out

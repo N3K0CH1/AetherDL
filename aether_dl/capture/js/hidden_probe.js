@@ -6,12 +6,17 @@
 
 (() => {
   /* __AETHER_CAP_PRELUDE__ */
-  const strictGateSelector = GATE_BASE_SELECTORS.concat(['input[type="password"]']).join(',');
-  const gateNodes = document.querySelectorAll(strictGateSelector);
+  // Embedded widgets the user already solved (filled response token) are skipped; any unsolved visible
+  // widget, interstitial or image/text captcha reveals the window with ZERO clicks.
+  let sawVerifiedGate = false;
+  const gateNodes = document.querySelectorAll(GATE_BASE_SELECTORS.join(','));
   for (let i = 0; i < gateNodes.length; i++) {
-    if (isNotDisplayHidden(gateNodes[i])) {
-      return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+    if (!isNotDisplayHidden(gateNodes[i])) continue;
+    if (isGateWidgetVerified(gateNodes[i])) {
+      sawVerifiedGate = true;
+      continue;
     }
+    return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
   }
   try {
     const turnstileEls = document.querySelectorAll('input[name="cf-turnstile-response"], [id^="cf-chl-widget-"]');
@@ -20,15 +25,20 @@
       const checkNode = (tel.tagName === 'INPUT' && (tel.getAttribute('type') || tel.type || '').toLowerCase() === 'hidden')
         ? (tel.parentElement || tel)
         : tel;
-      if (isNotDisplayHidden(checkNode)) {
-        return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
+      if (!isNotDisplayHidden(checkNode)) continue;
+      if (isGateWidgetVerified(tel)) {
+        sawVerifiedGate = true;
+        continue;
       }
+      return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
     }
   } catch (_) {}
   try {
     const attrGates = document.querySelectorAll('img[src*="captcha" i], input[name*="captcha" i]');
     for (let i = 0; i < attrGates.length; i++) {
-      if (isNotDisplayHidden(attrGates[i])) {
+      const ag = attrGates[i];
+      if (GATE_WIDGET_FIELD_NAME_RE.test(String((ag.getAttribute && ag.getAttribute('name')) || ''))) continue;
+      if (isNotDisplayHidden(ag)) {
         return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
       }
     }
@@ -53,20 +63,34 @@
     if (!isNotDisplayHidden(inp)) continue;
     const tp = (inp.getAttribute('type') || inp.type || '').toLowerCase();
     if (tp === 'password') {
+      let pForm = null;
+      try { pForm = inp.form || (inp.closest ? inp.closest('form') : null); } catch (_) { pForm = null; }
+      const fMeta = pForm ? ((pForm.getAttribute('action') || '') + ' ' + (pForm.getAttribute('id') || '') + ' ' + (pForm.getAttribute('class') || '')) : '';
       const pMeta = (
         (inp.getAttribute('name') || '') + ' ' +
         (inp.getAttribute('id') || '') + ' ' +
         (inp.getAttribute('placeholder') || '') + ' ' +
-        (inp.form ? ((inp.form.getAttribute('action') || '') + ' ' + (inp.form.getAttribute('id') || '') + ' ' + (inp.form.getAttribute('class') || '')) : '')
+        fMeta
       ).toLowerCase();
-      const inChromeNav = Boolean(inp.closest && inp.closest('header, nav, footer, .navbar, .topbar, .site-header, .site-footer, .login-modal, .auth-modal'));
+      let inChromeNav = false;
+      try {
+        inChromeNav = Boolean(inp.closest && inp.closest('header, nav, footer, aside, .navbar, .topbar, .sidebar, .site-header, .site-footer, .login-modal, .auth-modal, [class*="login" i], [id*="login" i], [class*="signin" i], [class*="sign-in" i]'));
+      } catch (_) { inChromeNav = false; }
+      let isLoginForm = false;
+      try {
+        isLoginForm = Boolean(pForm && (
+          /(?:^|[^a-z])(?:login|log-in|signin|sign-in|auth)(?:$|[^a-z])/i.test(fMeta) ||
+          (pForm.querySelector && pForm.querySelector('input[name="login"], input[name="username"], input[name="user"], input[name="email"], input[type="email"], input[name="op"][value="login"]'))
+        ));
+      } catch (_) { isLoginForm = false; }
       const isDownloadPw = /(?:download|file|link|archive|unlock|extract|decryption|dl[_-]?pass)/i.test(pMeta);
-      if (!inChromeNav || isDownloadPw) {
+      if ((!inChromeNav && !isLoginForm) || isDownloadPw) {
         return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
       }
       continue;
     }
     const nm = (inp.getAttribute('name') || '').toLowerCase();
+    if (tp === 'hidden' && GATE_WIDGET_FIELD_NAME_RE.test(nm)) continue;
     const meta = (
       nm + ' ' +
       (inp.getAttribute('id') || '') + ' ' +
@@ -78,6 +102,7 @@
     }
   }
   const txt = ((document.title || '') + '\n' + getVisibleBodyText(8000)).toLowerCase();
+  const widgetPromptPhrases = new Set(['verify you are human', 'are you a human', 'complete the captcha', 'security check', 'solve the captcha']);
   const gatePhrases = [
     'verify you are human',
     'are you a human',
@@ -93,6 +118,7 @@
     'you need access'
   ];
   for (const phrase of gatePhrases) {
+    if (sawVerifiedGate && widgetPromptPhrases.has(phrase)) continue;
     if (txt.includes(phrase)) {
       return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
     }

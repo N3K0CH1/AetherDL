@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Iterable
 import threading
 import time
+import traceback
 from typing import Callable
 
 from ..fs_io import _InsufficientDiskSpaceError, _is_disk_full_error, _pwrite_all, _resolve_facade_attr
@@ -140,10 +141,21 @@ class ChunkPoolCoordinator:
         try:
             pwrite_fn(fd, mv, pos, fallback_lock=io_fallback_lock)
         except Exception as exc:
-            mv.release()
-            wbuf.clear()
-            with self.lock:
-                self.in_flight_end.pop(chunk_idx, None)
+            try:
+                with self.lock:
+                    self.in_flight_end.pop(chunk_idx, None)
+            finally:
+                mv.release()
+                try:
+                    wbuf.clear()
+                except BufferError:
+                    # A traceback frame may still pin a buffer export on `wbuf`; drop those frame locals and retry
+                    # so the original OSError (ENOSPC / I/O) is never masked by a BufferError.
+                    traceback.clear_frames(exc.__traceback__)
+                    try:
+                        wbuf.clear()
+                    except BufferError:
+                        pass
             if isinstance(exc, OSError) and _is_disk_full_error(exc):
                 raise _InsufficientDiskSpaceError(
                     "Disk became full while writing download — free up space and retry."

@@ -22,6 +22,7 @@ import httpx
 
 from ..archives import _ArchivePasswordError, _is_extractable_archive_name
 from ..database import Database
+from ..debrid import is_debrid_cdn_url
 from ..fs_io import (
     _DownloadCancelled,
     _DownloadPaused,
@@ -33,7 +34,7 @@ from ..fs_io import (
 from ..host_resolvers import HostCooldownDetected
 from ..mega_engine import parse_mega_url
 from ..models import AppSettings, DownloadItem
-from ..net_utils import callable_accepts_kwarg, is_loopback_url
+from ..net_utils import callable_accepts_kwarg, filter_supported_kwargs, is_loopback_url
 from ..proxy_manager import (
     DUAL_STACK_DIRECT_IDS,
     NoHealthyProxyError,
@@ -53,7 +54,6 @@ from ..torrent_engine import (
 from .adapters import _ProtocolAdaptersMixin
 from .archive_webkit import _ArchiveAndWebKitMixin
 from .constants import (
-    DEBRID_CDN_HINTS,
     MAX_ROUTE_FAILOVER_HOPS,
     _PermanentHttpError,
     _QuotaCooldownError,
@@ -1113,12 +1113,12 @@ class DownloadManager(
         with self._lock:
             claimed_hashes: set[str] = set()
             changed: list[DownloadItem] = []
-            auto_resume = bool(getattr(self.settings, "quota_auto_resume", True))
             for item in self._items.values():
                 if (item.status in ("failed", "paused")) and item.engine != "webkit":
-                    if item.status == "paused" and item.quota_reset_at > 0.0 and item.host_key and auto_resume:
+                    if item.status == "paused" and item.quota_reset_at > 0.0 and item.host_key:
                         # Keep quota-paused items paused (with a fresh countdown) while EVERY candidate route is still
-                        # cooling down; the scheduler auto-resumes them exactly when the earliest route frees up.
+                        # cooling down; the scheduler auto-resumes them exactly when the earliest route frees up (or, with
+                        # quota_auto_resume=False, the countdown stays visible instead of a silently stuck "queued").
                         cd = self._earliest_item_cooldown(item)
                         if cd > now_wall:
                             if abs(cd - float(item.quota_reset_at)) > 0.5:
@@ -1282,8 +1282,71 @@ class DownloadManager(
             return True
         if item.quality_label == "Captured" and str(item.route_id or "direct").strip() != "direct":
             return False
-        low_res = (item.resolved_url or "").lower()
-        return any(hint in low_res for hint in DEBRID_CDN_HINTS)
+        # Hostname-only exact/suffix match: substring hints in a path/query must never bypass always_proxy
+        return is_debrid_cdn_url(item.resolved_url or "")
+
+    def _safe_reconnect_eligible(self, q_hk: str, raw_url: str) -> bool:
+        """Safe-Gated Reconnect is allowed only when enabled+configured, IP-scoped, and NOT under always_proxy."""
+        cur_proxy_mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
+        return (
+            cur_proxy_mode != "always_proxy"
+            and bool(getattr(self.settings, "reconnect_enabled", False))
+            and bool(str(getattr(self.settings, "reconnect_command", "") or "").strip())
+            and is_ip_scoped_quota_host(q_hk, raw_url)
+        )
+
+    def _reconnect_and_reset_item(
+        self,
+        download_id: str,
+        q_hk: str,
+        raw_url: str,
+        engine: str,
+        is_debrid_item: bool,
+        tried_routes: set[str],
+        worker_should_stop: Callable[[], bool],
+    ) -> bool:
+        """Run Safe-Gated Reconnect; on success clear direct cooldowns and reset IP-bound item state (True = retry)."""
+        rec_res = self._try_safe_reconnect(
+            trigger_download_id=download_id,
+            host_key=q_hk,
+            should_stop=worker_should_stop,
+        )
+        if worker_should_stop():
+            raise _DownloadPaused()
+        if not rec_res.get("ok"):
+            return False
+        inv_fn = getattr(self.proxies, "invalidate_local_ip_cache", None)
+        if callable(inv_fn):
+            inv_fn()
+        for d_rid in ("direct", *DUAL_STACK_DIRECT_IDS):
+            self.quotas.clear_cooldown(q_hk, route_id=d_rid)
+            tried_routes.discard(d_rid)
+        non_ip_locked = (q_hk in ("mega", "pixeldrain")) or (engine == "mega")
+        if not non_ip_locked:
+            stale_part_r: Path | None = None
+            with self._lock:
+                it_rc = self._items.get(download_id)
+                if it_rc is not None:
+                    if it_rc.resolved_url and not it_rc.resolved_url.startswith(("mega-node://", "torrent-")):
+                        it_rc.etag = ""
+                        it_rc.last_modified = ""
+                        if it_rc.quality_label != "Captured" and (is_file_host(raw_url) or is_debrid_item):
+                            it_rc.resolved_url = ""
+                    if it_rc.chunks:
+                        it_rc.supports_range = True
+                    if not it_rc.supports_range and not it_rc.chunks:
+                        stale_part_r = self._active_part_paths.get(download_id) or (
+                            Path(it_rc.save_dir) / f"{it_rc.filename}.aetherpart"
+                        )
+                        it_rc.downloaded_bytes = 0
+                        it_rc.chunks = []
+                    self.db.upsert_download(it_rc)
+            if stale_part_r is not None and stale_part_r.exists():
+                try:
+                    _safe_unlink(stale_part_r)
+                except OSError:
+                    pass
+        return True
 
     def _earliest_item_cooldown(self, item: DownloadItem) -> float:
         eff_hk = (
@@ -1721,43 +1784,34 @@ class DownloadManager(
                             p_kw["proxy_url"] = current_route.proxy_url
                         if getattr(current_route, "local_address", ""):
                             p_kw["local_address"] = current_route.local_address
+                        # Resolve supported route kwargs upfront: an internal TypeError must never trigger an
+                        # unproxied retry, and proxy_url is never dropped (filter_supported_kwargs raises instead).
                         if engine == "mega":
-                            try:
-                                final_path = self._download_mega(
-                                    download_id,
-                                    pause_ev,
-                                    cancel_ev,
-                                    **p_kw,
+                            final_path = self._download_mega(
+                                download_id,
+                                pause_ev,
+                                cancel_ev,
+                                **filter_supported_kwargs(self._download_mega, p_kw),
+                            )
+                        elif engine == "ytdlp":
+                            if _get_yt_dlp() is None:
+                                raise _PermanentHttpError(
+                                    "yt-dlp is not installed — install yt-dlp to download this media link"
                                 )
-                            except TypeError as texc:
-                                if not p_kw or "unexpected keyword argument" not in str(texc):
-                                    raise
-                                final_path = self._download_mega(download_id, pause_ev, cancel_ev)
-                        elif engine == "ytdlp" and _get_yt_dlp() is not None:
-                            try:
-                                final_path = self._download_ytdlp(
-                                    download_id,
-                                    pause_ev,
-                                    cancel_ev,
-                                    **p_kw,
-                                )
-                            except TypeError as texc:
-                                if not p_kw or "unexpected keyword argument" not in str(texc):
-                                    raise
-                                final_path = self._download_ytdlp(download_id, pause_ev, cancel_ev)
+                            final_path = self._download_ytdlp(
+                                download_id,
+                                pause_ev,
+                                cancel_ev,
+                                **filter_supported_kwargs(self._download_ytdlp, p_kw),
+                            )
                         else:
                             try:
-                                try:
-                                    final_path = self._download_http(
-                                        download_id,
-                                        pause_ev,
-                                        cancel_ev,
-                                        **p_kw,
-                                    )
-                                except TypeError as texc:
-                                    if not p_kw or "unexpected keyword argument" not in str(texc):
-                                        raise
-                                    final_path = self._download_http(download_id, pause_ev, cancel_ev)
+                                final_path = self._download_http(
+                                    download_id,
+                                    pause_ev,
+                                    cancel_ev,
+                                    **filter_supported_kwargs(self._download_http, p_kw),
+                                )
                             except _PermanentHttpError as pexc:
                                 if engine == "webkit":
                                     raise RuntimeError(
@@ -1879,56 +1933,11 @@ class DownloadManager(
                             continue
 
                         # All proxy routes exhausted -> try Safe-Gated Reconnect if enabled, IP-scoped, & NOT always_proxy
-                        cur_proxy_mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
-                        if (
-                            reconnect_attempts < 1
-                            and cur_proxy_mode != "always_proxy"
-                            and bool(getattr(self.settings, "reconnect_enabled", False))
-                            and bool(str(getattr(self.settings, "reconnect_command", "") or "").strip())
-                            and is_ip_scoped_quota_host(q_hk, raw_url)
-                        ):
+                        if reconnect_attempts < 1 and self._safe_reconnect_eligible(q_hk, raw_url):
                             reconnect_attempts += 1
-                            rec_res = self._try_safe_reconnect(
-                                trigger_download_id=download_id,
-                                host_key=q_hk,
-                                should_stop=worker_should_stop,
-                            )
-                            if worker_should_stop():
-                                raise _DownloadPaused()
-                            if rec_res.get("ok"):
-                                inv_fn = getattr(self.proxies, "invalidate_local_ip_cache", None)
-                                if callable(inv_fn):
-                                    inv_fn()
-                                for d_rid in ("direct", *DUAL_STACK_DIRECT_IDS):
-                                    self.quotas.clear_cooldown(q_hk, route_id=d_rid)
-                                    tried_routes.discard(d_rid)
-                                non_ip_locked = (q_hk in ("mega", "pixeldrain")) or (engine == "mega")
-                                if not non_ip_locked:
-                                    stale_part_r: Path | None = None
-                                    with self._lock:
-                                        it_rc = self._items.get(download_id)
-                                        if it_rc is not None:
-                                            if it_rc.resolved_url and not it_rc.resolved_url.startswith(("mega-node://", "torrent-")):
-                                                it_rc.etag = ""
-                                                it_rc.last_modified = ""
-                                                if it_rc.quality_label != "Captured" and (
-                                                    is_file_host(raw_url) or is_debrid_item
-                                                ):
-                                                    it_rc.resolved_url = ""
-                                            if it_rc.chunks:
-                                                it_rc.supports_range = True
-                                            if not it_rc.supports_range and not it_rc.chunks:
-                                                stale_part_r = self._active_part_paths.get(download_id) or (
-                                                    Path(it_rc.save_dir) / f"{it_rc.filename}.aetherpart"
-                                                )
-                                                it_rc.downloaded_bytes = 0
-                                                it_rc.chunks = []
-                                            self.db.upsert_download(it_rc)
-                                    if stale_part_r is not None and stale_part_r.exists():
-                                        try:
-                                            _safe_unlink(stale_part_r)
-                                        except OSError:
-                                            pass
+                            if self._reconnect_and_reset_item(
+                                download_id, q_hk, raw_url, engine, is_debrid_item, tried_routes, worker_should_stop
+                            ):
                                 continue
 
                         self._pause_item_on_quota(
@@ -1969,6 +1978,24 @@ class DownloadManager(
                             tried_routes.add(current_route.route_id)
                             tried_routes.add(base_pid)
                             route_hops += 1
+                            if is_ds_addr_err:
+                                # Exclude the broken address family for as long as Direct stays cooled down, so quota
+                                # reconciliation never re-wakes the item into the same gaierror (1s wake/crash loop).
+                                ds_hk = last_quota_state[1] if last_quota_state is not None else eff_hk
+                                if ds_hk:
+                                    ds_until = max(
+                                        self.quotas.get_active_cooldown(ds_hk, "direct"),
+                                        float(last_quota_state[2]) if last_quota_state is not None else 0.0,
+                                    )
+                                    if ds_until > time.time():
+                                        self.quotas.set_cooldown(
+                                            ds_hk,
+                                            max(5.0, ds_until - time.time()),
+                                            reason=(last_quota_state[3] if last_quota_state is not None else "")
+                                            or "Address family unreachable for this host",
+                                            exact=bool(getattr(last_quota_state[0], "exact", False)) if last_quota_state is not None else False,
+                                            route_id=current_route.route_id,
+                                        )
 
                             post_err_target_url = (
                                 ""
@@ -2007,6 +2034,19 @@ class DownloadManager(
                             # If Direct earlier hit quota and the failover proxy was dead, pause on quota cleanly
                             if last_quota_state is not None:
                                 _lq_exc, lq_hk, lq_reset, lq_msg = last_quota_state
+                                # Dual-stack family failure skipped the quota path's reconnect: allow it here first
+                                if (
+                                    is_ds_addr_err
+                                    and reconnect_attempts < 1
+                                    and self._safe_reconnect_eligible(lq_hk, raw_url)
+                                ):
+                                    reconnect_attempts += 1
+                                    if self._reconnect_and_reset_item(
+                                        download_id, lq_hk, raw_url, engine, is_debrid_item, tried_routes, worker_should_stop
+                                    ):
+                                        tried_routes.add(current_route.route_id)  # keep the broken family excluded
+                                        last_quota_state = None
+                                        continue
                                 self._pause_item_on_quota(
                                     download_id,
                                     pause_ev,
@@ -2025,7 +2065,14 @@ class DownloadManager(
                 self._discard_cancelled_output(download_id, final_path, worker_save_dir)
                 return
             torrent_completed = engine == "torrent"
-            if (pause_ev.is_set() or self._stop_manager.is_set()) and not torrent_completed:
+            # A pause/shutdown racing the final `.aetherpart -> target` promotion must not mark the already-promoted
+            # file paused (resume would re-download it as a duplicate "name (1).ext").
+            promoted_output = bool(
+                final_path is not None
+                and not str(final_path).endswith(".aetherpart")
+                and final_path.exists()
+            )
+            if (pause_ev.is_set() or self._stop_manager.is_set()) and not torrent_completed and not promoted_output:
                 raise _DownloadPaused()
 
             # Optional archive auto-extraction (multi-part aware, atomic sibling claim, non-fatal if extraction fails)
@@ -2259,21 +2306,7 @@ class DownloadManager(
             if not still_exists:
                 # A Content-Disposition rename or postprocessor output may differ from initial item.filename: clean all
                 self._discard_cancelled_output(download_id, final_path, worker_save_dir)
-                for tracked_part in tracked_parts:
-                    if tracked_part.exists():
-                        try:
-                            _safe_unlink(tracked_part)
-                        except OSError:
-                            pass
-                for yd_dir, yd_stem in tracked_yd_stems:
-                    try:
-                        for p in yd_dir.iterdir():
-                            if p.is_file() and p.name.startswith(f"{yd_stem}.") and (
-                                p.name.endswith((".part", ".ytdl")) or ".f" in p.name[len(yd_stem) :]
-                            ):
-                                _safe_unlink(p)
-                    except OSError:
-                        pass
+                self._unlink_cancelled_leftovers(tracked_parts, tracked_yd_stems)
             self._record_zero_if_idle()
             self._emit_update(force=True)
             return
@@ -2333,6 +2366,20 @@ class DownloadManager(
                     self._active_part_paths.pop(download_id, None)
                     self._ytdlp_stems.pop(download_id, None)
                     self._last_progress_ts.pop(download_id, None)
+                # Removed while live but exited via a non-_DownloadCancelled path: never leak the bookkeeping
+                # (or leave late part files behind for an item that no longer exists)
+                leftover_part = self._cancelled_parts.pop(download_id, None)
+                leftover_stem = self._cancelled_ytdlp_stems.pop(download_id, None)
+                item_gone = download_id not in self._items
+                if leftover_part is not None and leftover_part in self._active_part_paths.values():
+                    leftover_part = None  # re-claimed by a newer item: never delete its live part file
+                if leftover_stem is not None and leftover_stem in self._ytdlp_stems.values():
+                    leftover_stem = None
+            if item_gone and (leftover_part is not None or leftover_stem is not None):
+                self._unlink_cancelled_leftovers(
+                    [leftover_part] if leftover_part is not None else [],
+                    [leftover_stem] if leftover_stem is not None else [],
+                )
             if engine == "torrent" and not self._stop_manager.is_set():
                 # Complete any deferred BitTorrent backend switch now that this torrent stopped
                 try:
@@ -2340,6 +2387,25 @@ class DownloadManager(
                 except Exception:
                     pass
             self._record_zero_if_idle()
+
+    @staticmethod
+    def _unlink_cancelled_leftovers(parts: list[Path], yd_stems: list[tuple[Path, str]]) -> None:
+        """Best-effort removal of `.aetherpart` files and yt-dlp `.part`/`.ytdl`/format fragments of a removed item."""
+        for tracked_part in parts:
+            if tracked_part.exists():
+                try:
+                    _safe_unlink(tracked_part)
+                except OSError:
+                    pass
+        for yd_dir, yd_stem in yd_stems:
+            try:
+                for p in yd_dir.iterdir():
+                    if p.is_file() and p.name.startswith(f"{yd_stem}.") and (
+                        p.name.endswith((".part", ".ytdl")) or ".f" in p.name[len(yd_stem) :]
+                    ):
+                        _safe_unlink(p)
+            except OSError:
+                pass
 
     def _discard_cancelled_output(self, download_id: str, final_path: Path | None, save_dir: str) -> None:
         """Delete a just-finished output file when the item was removed with delete_file=True mid-finalization."""

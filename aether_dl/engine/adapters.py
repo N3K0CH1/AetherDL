@@ -30,10 +30,11 @@ from ..fs_io import (
     _safe_replace,
     _safe_unlink,
     _unique_target_path,
+    _win_long_fs_path,
 )
 from ..link_analyzer import _SilentYdlLogger
 from ..mega_engine import MegaQuotaExceeded, parse_mega_url
-from ..net_utils import infer_category, is_loopback_url, normalize_proxy_url, sanitize_filename
+from ..net_utils import filter_supported_kwargs, infer_category, is_loopback_url, normalize_proxy_url, sanitize_filename
 from ..torrent_engine import load_torrent_b64_from_resolved
 from .constants import (
     QUOTA_FLUSH_BYTES,
@@ -53,7 +54,16 @@ from .hooks import (
     stream_mega_file,
     ydl_cookie_opts,
 )
+from . import hooks as _engine_hooks
 from .limiter import SpeedMeter
+
+
+def _mega_hook_target(name: str) -> Any:
+    """Return the effective (possibly test-patched) MEGA callable behind a `hooks` facade wrapper for signature checks."""
+    orig = getattr(_engine_hooks, f"_orig_{name}", None)
+    if orig is None:
+        return getattr(_engine_hooks, name)
+    return _engine_hooks._dl_hook(name, orig, "aether_dl.mega_engine")
 
 
 if hasattr(ftplib, "FTP_TLS"):
@@ -159,16 +169,19 @@ class _ProtocolAdaptersMixin:
                         keep_prefix = cur
                         if cur <= int(ch.get("end", -1)):
                             break
-                    try:
-                        if part_path.exists():
-                            keep_prefix = min(keep_prefix, part_path.stat().st_size)
-                            if keep_prefix > 0:
+                    # A failed truncate AND unlink must propagate (chunks stay persisted) rather than clearing
+                    # chunks over a still-preallocated zero-filled part that would later look 100% complete.
+                    if part_path.exists():
+                        keep_prefix = min(keep_prefix, part_path.stat().st_size)
+                        if keep_prefix > 0:
+                            try:
                                 os.truncate(part_path, keep_prefix)
-                            else:
+                            except OSError:
+                                keep_prefix = 0
                                 _safe_unlink(part_path)
                         else:
-                            keep_prefix = 0
-                    except OSError:
+                            _safe_unlink(part_path)
+                    else:
                         keep_prefix = 0
                     item.chunks = []
                     item.downloaded_bytes = keep_prefix
@@ -198,18 +211,13 @@ class _ProtocolAdaptersMixin:
         # Resolve initial node metadata if resolved_url is empty or still points to a mega.nz share webpage
         if not resolved_url or resolved_url == orig_url or parse_mega_url(resolved_url) is not None:
             try:
-                try:
-                    rm_kw = {"local_address": local_address} if local_address else {}
-                    resolved_items = resolve_mega_url(
-                        orig_url,
-                        proxy_url=proxy_url,
-                        raise_on_cooldown=True,
-                        **rm_kw,
-                    )
-                except TypeError as texc:
-                    if "unexpected keyword argument" not in str(texc):
-                        raise
-                    resolved_items = resolve_mega_url(orig_url)
+                rm_kw: dict[str, Any] = {"proxy_url": proxy_url, "raise_on_cooldown": True}
+                if local_address:
+                    rm_kw["local_address"] = local_address
+                # Supported kwargs resolved upfront: never retry unproxied on an internal TypeError
+                resolved_items = resolve_mega_url(
+                    orig_url, **filter_supported_kwargs(_mega_hook_target("resolve_mega_url"), rm_kw)
+                )
             except MegaQuotaExceeded as exc:
                 raise _QuotaCooldownError(exc.wait_seconds, "mega", str(exc), exact=True) from exc
             if not resolved_items:
@@ -279,7 +287,7 @@ class _ProtocolAdaptersMixin:
                 # Parallel mode delivers real chunk-0 bytes via on_head_bytes; never read zero-filled prealloc offset 0!
                 if snap_chunks is None and not head_checked_in_mem[0] and not enc_checked[0] and written >= 64 and part_path.exists():
                     try:
-                        with open(part_path, "rb") as _hfp:
+                        with open(_win_long_fs_path(part_path), "rb") as _hfp:
                             _head = _hfp.read(8192)
                         res_enc = self._check_incoming_archive_bytes(download_id, _head, total_bytes=total_bytes)
                         if res_enc is not None or len(_head) >= 8192:
@@ -371,26 +379,17 @@ class _ProtocolAdaptersMixin:
                 "preallocate_fn": _fast_preallocate,
                 "on_chunks_update": on_chunks_update,
             }
-            try:
-                sm_kw = {"local_address": local_address} if local_address else {}
-                stream_mega_file(
-                    orig_url,
-                    resolved_url,
-                    part_path,
-                    proxy_url=proxy_url,
-                    throttle=self._limiter,
-                    **sm_kw,
-                    **mega_kwargs,
-                )
-            except TypeError as texc:
-                if "unexpected keyword argument" not in str(texc):
-                    raise
-                stream_mega_file(
-                    orig_url,
-                    resolved_url,
-                    part_path,
-                    **mega_kwargs,
-                )
+            sm_kw: dict[str, Any] = {"proxy_url": proxy_url, "throttle": self._limiter}
+            if local_address:
+                sm_kw["local_address"] = local_address
+            # Supported kwargs resolved upfront: never retry unproxied on an internal TypeError
+            stream_mega_file(
+                orig_url,
+                resolved_url,
+                part_path,
+                **filter_supported_kwargs(_mega_hook_target("stream_mega_file"), sm_kw),
+                **mega_kwargs,
+            )
             mega_ok = True
         except MegaQuotaExceeded as exc:
             raise _QuotaCooldownError(exc.wait_seconds, "mega", str(exc), exact=True) from exc
@@ -937,7 +936,7 @@ class _ProtocolAdaptersMixin:
 
                     if total_sz > 0 and not use_rest:
                         try:
-                            pfd = os.open(str(part_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o644)
+                            pfd = os.open(os.fspath(_win_long_fs_path(part_path)), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o644)
                             try:
                                 os.ftruncate(pfd, 0)
                                 _fast_preallocate(pfd, total_sz)
@@ -980,7 +979,7 @@ class _ProtocolAdaptersMixin:
                         last_ftp_flush = time.monotonic()
 
                     try:
-                        with open(part_path, mode, buffering=0) as fp:
+                        with open(_win_long_fs_path(part_path), mode, buffering=0) as fp:
                             try:
                                 while not should_stop():
                                     try:
@@ -1080,7 +1079,7 @@ class _ProtocolAdaptersMixin:
                 if part_path.exists():
                     try:
                         if preallocated and part_path.stat().st_size > written:
-                            with open(part_path, "r+b") as tfp:
+                            with open(_win_long_fs_path(part_path), "r+b") as tfp:
                                 tfp.truncate(written)
                         if part_path.stat().st_size == 0:
                             _safe_unlink(part_path)
@@ -1250,7 +1249,9 @@ class _ProtocolAdaptersMixin:
                 speed = float(d.get("speed") or 0.0)
                 eta = int(d.get("eta") or 0)
                 with ydl_state_lock:
-                    prev_done = stream_done_by_file.get(fn_key, 0)
+                    # First sight of a file key: seed the baseline so a resumed `.part` (resume_len + block) is
+                    # never charged to the global limiter in one burst (stalling every concurrent download).
+                    prev_done = stream_done_by_file.get(fn_key, downloaded)
                     delta = max(0, downloaded - prev_done)
                     stream_done_by_file[fn_key] = downloaded
                     if total > 0:

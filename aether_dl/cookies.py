@@ -415,7 +415,8 @@ def _parse_netscape_cookie_jar(path: Path) -> http.cookiejar.CookieJar | None:
                     discard = True
                 else:
                     expires = exp_int
-            except ValueError:
+            except (ValueError, OverflowError):
+                # Malformed / non-finite ("inf", "1e500", "nan") expiry: keep as session cookie, never abort parsing
                 expires = None
                 discard = True
         c_name: str = name
@@ -736,7 +737,7 @@ def save_capture_cookies(cookies: list[dict[str, Any]]) -> None:
             http_only = bool(item.get("http_only"))
             try:
                 expires = max(0, int(item.get("expires") or 0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 expires = 0
             if expires > 0 and expires < now_ts:
                 merged.pop((domain, path_val, name), None)

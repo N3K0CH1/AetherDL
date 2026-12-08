@@ -100,6 +100,52 @@ _RESOLVER_RAISE_ON_TRANSPORT: contextvars.ContextVar[bool] = contextvars.Context
 )
 
 
+_RESOLVER_ORIGIN_URL: contextvars.ContextVar[str] = contextvars.ContextVar("aether_resolver_origin_url", default="")
+
+
+class LoopbackRedirectBlocked(httpx.RequestError):
+    """Raised when a remote URL redirects/resolves to a loopback address (local SSRF guard)."""
+
+
+def _is_remote_to_loopback(src_url: str, dst_url: str) -> bool:
+    """Return True for a forbidden non-loopback -> loopback transition (`src_url` remote, `dst_url` local)."""
+    return bool(dst_url) and bool(src_url) and _is_loopback_url(str(dst_url)) and not _is_loopback_url(str(src_url))
+
+
+def _loopback_guard_hooks(origin_url: str) -> dict[str, Any]:
+    """httpx Client kwargs installing a request hook that rejects every hop (incl. redirects) to loopback
+    when `origin_url` is remote, so remote pages can never steer requests at local services."""
+    if not origin_url or _is_loopback_url(str(origin_url)):
+        return {}
+
+    def _guard(request: httpx.Request) -> None:
+        if _is_loopback_url(str(request.url)):
+            raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address", request=request)
+
+    return {"event_hooks": {"request": [_guard]}}
+
+
+def _guard_resolved_items(origin_url: str, items: list[GrabbedItem] | None) -> list[GrabbedItem] | None:
+    """Replace resolver outputs pointing a remote origin at loopback with error items."""
+    if not items or not origin_url or _is_loopback_url(origin_url):
+        return items
+    out: list[GrabbedItem] = []
+    for it in items:
+        dst = str(getattr(it, "resolved_url", "") or "") or str(getattr(it, "url", "") or "")
+        if it.status != "error" and _is_remote_to_loopback(origin_url, dst):
+            out.append(
+                _make_error_item(
+                    origin_url,
+                    it.package_name or "File Host",
+                    "Blocked: the remote link resolved to a local (loopback) address.",
+                    can_open_browser=False,
+                )
+            )
+        else:
+            out.append(it)
+    return out
+
+
 def _maybe_reraise_transport_error(exc: Exception, *, raise_on_cooldown: bool = False) -> None:
     """Propagate proxy/connect transport failures during engine download resolution so route failover & quarantine trigger."""
     if (raise_on_cooldown or _RESOLVER_RAISE_ON_TRANSPORT.get()) and isinstance(
@@ -117,6 +163,8 @@ def _make_resolver_client(
 ) -> httpx.Client:
     """Create an httpx.Client using `proxy_url` or `local_address` (delegating to net_utils.make_http_client when present)."""
     eff_local = local_address if local_address is not None else _RESOLVER_LOCAL_ADDRESS.get()
+    if "event_hooks" not in kwargs:
+        kwargs.update(_loopback_guard_hooks(_RESOLVER_ORIGIN_URL.get()))
     eff_httpx = _hr_attr("httpx", httpx, _ORIG_HTTPX)
     fn = getattr(_net_utils, "make_http_client", None)
     if callable(fn) and getattr(_net_utils, "httpx", None) is eff_httpx:
@@ -151,6 +199,8 @@ def _call_probe_http(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Invoke `probe_http` forwarding `proxy_url` / `local_address` safely across mocks and signatures."""
+    if _is_remote_to_loopback(_RESOLVER_ORIGIN_URL.get(), url):
+        raise LoopbackRedirectBlocked("Blocked resolver URL pointing a remote link at a loopback address")
     probe_fn = _hr_attr("probe_http", probe_http, _ORIG_PROBE_HTTP, "aether_dl.net_utils")
     norm_proxy = _normalize_proxy_url(proxy_url)
     eff_local = str((local_address if local_address is not None else _RESOLVER_LOCAL_ADDRESS.get()) or "").strip() or None
@@ -631,6 +681,8 @@ def _fetch_html_or_direct(
     max_html_bytes: int = 4 * 1024 * 1024,
 ) -> tuple[GrabbedItem | None, int, str, str]:
     """Stream-inspect a URL: return a ready GrabbedItem immediately if binary/attachment (never OOMing on multi-GB links), else bounded HTML text."""
+    if _is_remote_to_loopback(_RESOLVER_ORIGIN_URL.get(), url):
+        raise LoopbackRedirectBlocked("Blocked resolver URL pointing a remote link at a loopback address")
     with client.stream("GET", url, headers=headers) as resp:
         info = extract_probe_info(resp)
         if not info["is_html"] and resp.status_code < 400 and (

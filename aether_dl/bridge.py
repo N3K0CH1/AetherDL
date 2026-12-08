@@ -45,6 +45,7 @@ from .link_analyzer import (
     get_engine_status,
     replace_media_ext,
     resolve_grabbed_media_selection,
+    unwrap_static_redirects,
 )
 from .models import AppSettings, DownloadItem, GrabbedItem, _sanitize_route_label
 from .net_utils import callable_accepts_kwarg, sanitize_filename
@@ -432,9 +433,14 @@ class Bridge:
         self.emit_event("proxies_updated", payload)
         return payload
 
-    @staticmethod
-    def _is_debrid_cdn_url(url: str) -> bool:
-        return is_debrid_cdn_url(url)
+    def _debrid_provider_configured(self) -> bool:
+        s = getattr(self, "settings", None)
+        prov = str(getattr(s, "debrid_provider", "none") or "none").strip().lower()
+        return prov != "none" and bool(str(getattr(s, "debrid_api_key", "") or "").strip())
+
+    def _is_debrid_cdn_url(self, url: str) -> bool:
+        # URL-based Debrid proxy bypass only applies when a Debrid account is actually configured
+        return self._debrid_provider_configured() and is_debrid_cdn_url(url)
 
     def _select_capture_route(
         self,
@@ -448,17 +454,17 @@ class Bridge:
     ) -> tuple[RouteSpec, tuple[str, str, str] | None]:
         route = RouteSpec.direct()
         ep: tuple[str, str, str] | None = None
-        if (
-            bool(getattr(self.settings, "proxy_capture_affinity", True))
-            and str(getattr(self.settings, "proxy_mode", "off") or "off") != "off"
-        ):
-            pref_id = str(preferred_route_id or "").strip()
-            if not pref_id and grabbed_id:
+        cap_mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
+        affinity = bool(getattr(self.settings, "proxy_capture_affinity", True))
+        # always_proxy must never open capture on the real IP; affinity only controls route pinning
+        if cap_mode != "off" and (affinity or cap_mode == "always_proxy"):
+            pref_id = str(preferred_route_id or "").strip() if affinity else ""
+            if affinity and not pref_id and grabbed_id:
                 with self._grab_lock:
                     mg = next((g for g in self._grabbed if g.id == grabbed_id), None)
                     if mg is not None and mg.route_id:
                         pref_id = mg.route_id
-            if not pref_id and replace_dl_id:
+            if affinity and not pref_id and replace_dl_id:
                 get_item_fn = getattr(self.downloader, "get_item_dict", None)
                 md_dict = get_item_fn(replace_dl_id, for_ui=False) if callable(get_item_fn) else None
                 if isinstance(md_dict, dict) and md_dict.get("route_id"):
@@ -507,15 +513,14 @@ class Bridge:
 
         return route, ep
 
-    @classmethod
-    def _is_grabbed_debrid_item(cls, g: GrabbedItem) -> bool:
+    def _is_grabbed_debrid_item(self, g: GrabbedItem) -> bool:
         if g.status == "error":
-            return cls._is_debrid_cdn_url(g.resolved_url or "")
+            return self._is_debrid_cdn_url(g.resolved_url or "")
         return (
             g.speed_tier == "debrid"
             or g.package_name.startswith("Debrid (")
             or any(f.get("label") == "Debrid Direct" for f in (g.formats or []))
-            or cls._is_debrid_cdn_url(g.resolved_url or g.url)
+            or self._is_debrid_cdn_url(g.resolved_url or g.url)
         )
 
     def _select_pypi_route_and_pip_proxy(self, *, need_pip_proxy: bool = False) -> tuple[RouteSpec, str]:
@@ -2132,12 +2137,14 @@ class Bridge:
             no_healthy_proxy_exc: NoHealthyProxyError | None = None
             bypass_debrid = bool(getattr(self.settings, "proxy_bypass_debrid", True))
             try:
-                is_ftp_scheme = target_url.lower().startswith(("ftp://", "ftps://"))
-                is_non_proxy_scheme = target_url.lower().startswith(("magnet:", "ftp://", "ftps://", "data:"))
-                target_hk = "" if is_non_proxy_scheme else host_key_from_url(target_url)
+                # Evaluate proxy policy against the real destination of static query redirectors (l.facebook.com/l.php?u=...)
+                route_url = unwrap_static_redirects(target_url)
+                is_ftp_scheme = route_url.lower().startswith(("ftp://", "ftps://"))
+                is_non_proxy_scheme = route_url.lower().startswith(("magnet:", "ftp://", "ftps://", "data:"))
+                target_hk = "" if is_non_proxy_scheme else host_key_from_url(route_url)
                 cur_pmode = str(getattr(self.settings, "proxy_mode", "off") or "off")
                 if is_ftp_scheme and cur_pmode == "always_proxy" and self._proxy_mgr.is_always_proxy_required(
-                    self.settings, url=target_url
+                    self.settings, url=route_url
                 ):
                     raise NoHealthyProxyError(
                         "Always-Proxy mode blocks direct FTP/FTPS connections to prevent real-IP leaks. "
@@ -2154,13 +2161,13 @@ class Bridge:
                     is_debrid_cand = bool(
                         debrid_provider != "none"
                         and debrid_api_key.strip()
-                        and is_debrid_only_host(target_url)
+                        and is_debrid_only_host(route_url)
                     )
                     try:
                         selected_route = self._proxy_mgr.select_route(
                             self.settings,
                             host_key=target_hk,
-                            url=target_url,
+                            url=route_url,
                             is_debrid=is_debrid_cand,
                         )
                     except NoHealthyProxyError as nhp_exc:
@@ -2196,13 +2203,18 @@ class Bridge:
                 }
                 route_extra_kw: dict[str, Any] = {}
                 if selected_route.proxy_url:
-                    route_extra_kw["proxy_url"] = selected_route.proxy_url
-                if getattr(selected_route, "local_address", ""):
+                    if callable_accepts_kwarg(analyze_url, "proxy_url"):
+                        route_extra_kw["proxy_url"] = selected_route.proxy_url
+                    elif cur_pmode == "always_proxy":
+                        raise NoHealthyProxyError("Link analyzer cannot honor the Always-Proxy route; refusing a direct retry.")
+                if getattr(selected_route, "local_address", "") and callable_accepts_kwarg(analyze_url, "local_address"):
                     route_extra_kw["local_address"] = selected_route.local_address
                 always_proxy_active = cur_pmode == "always_proxy" and self._proxy_mgr.is_always_proxy_required(
-                    self.settings, url=target_url
+                    self.settings, url=route_url
                 )
                 policy_kw: dict[str, Any] = {}
+                if callable_accepts_kwarg(analyze_url, "proxy_bypass_debrid"):
+                    policy_kw["proxy_bypass_debrid"] = bypass_debrid
                 if no_healthy_proxy_exc is not None and callable_accepts_kwarg(analyze_url, "debrid_only"):
                     policy_kw["debrid_only"] = True
                 if (
@@ -2213,35 +2225,15 @@ class Bridge:
                     policy_kw["allow_magnet_cache"] = False
                 if always_proxy_active and callable_accepts_kwarg(analyze_url, "allow_direct_ftp"):
                     policy_kw["allow_direct_ftp"] = False
-                if route_extra_kw:
-                    try:
-                        found = analyze_url(
-                            target_url,
-                            **analyze_kwargs,
-                            **route_extra_kw,
-                            **policy_kw,
-                            proxy_bypass_debrid=bypass_debrid,
-                        )
-                    except TypeError:
-                        try:
-                            px_only = {"proxy_url": selected_route.proxy_url} if selected_route.proxy_url else {}
-                            found = analyze_url(
-                                target_url,
-                                **analyze_kwargs,
-                                **px_only,
-                            )
-                        except TypeError:
-                            found = analyze_url(target_url, **analyze_kwargs)
-                else:
-                    try:
-                        found = analyze_url(
-                            target_url,
-                            **analyze_kwargs,
-                            proxy_bypass_debrid=bypass_debrid,
-                            **policy_kw,
-                        )
-                    except TypeError:
-                        found = analyze_url(target_url, **analyze_kwargs)
+                if (
+                    cur_pmode == "always_proxy"
+                    and not selected_route.proxy_url
+                    and callable_accepts_kwarg(analyze_url, "proxy_required_check")
+                ):
+                    pm_ref, s_ref = self._proxy_mgr, self.settings
+                    policy_kw["proxy_required_check"] = lambda u: pm_ref.is_always_proxy_required(s_ref, url=u)
+                # kwargs are filtered upfront: a TypeError raised inside analysis must never trigger an unproxied retry
+                found = analyze_url(target_url, **analyze_kwargs, **route_extra_kw, **policy_kw)
                 if no_healthy_proxy_exc is not None:
                     has_debrid_item = any(
                         it.speed_tier == "debrid"
@@ -2309,7 +2301,7 @@ class Bridge:
                     active_dl_keys: set[tuple[str, str]] = set()
                     try:
                         snap_now = self.downloader.get_snapshot()
-                        for ex in (snap_now.get("items") or []) if isinstance(snap_now, dict) else []:
+                        for ex in (snap_now.get("downloads") or snap_now.get("items") or []) if isinstance(snap_now, dict) else []:
                             if (
                                 isinstance(ex, dict)
                                 and ex.get("engine") != "torrent"
@@ -2766,11 +2758,13 @@ class Bridge:
         pm = self._proxy_mgr
         next_route: RouteSpec | None = None
         cap_tried_routes = set(tried_routes) | set(DUAL_STACK_DIRECT_IDS)
+        cd_mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
+        strict_proxy = cd_mode == "always_proxy"
         can_rotate = (
             rot_count < 3
             and bool(orig_url)
-            and bool(getattr(self.settings, "proxy_capture_affinity", True))
-            and str(getattr(self.settings, "proxy_mode", "off") or "off") != "off"
+            and (bool(getattr(self.settings, "proxy_capture_affinity", True)) or strict_proxy)
+            and cd_mode != "off"
             and pm.has_alternate_route(
                 self.settings,
                 eff_hk,
@@ -2787,9 +2781,11 @@ class Bridge:
                     url=orig_url,
                     is_debrid=self._is_debrid_cdn_url(orig_url),
                     exclude_routes=cap_tried_routes,
-                    allow_direct_fallback=("direct" not in cap_tried_routes),
+                    allow_direct_fallback=(False if (strict_proxy or "direct" in cap_tried_routes) else None),
                 )
-                if cand.route_id not in cap_tried_routes and (not cand.is_direct or "direct" not in cap_tried_routes):
+                if cand.route_id not in cap_tried_routes and (
+                    not cand.is_direct or ("direct" not in cap_tried_routes and not strict_proxy)
+                ):
                     next_route = cand
             except NoHealthyProxyError:
                 next_route = None

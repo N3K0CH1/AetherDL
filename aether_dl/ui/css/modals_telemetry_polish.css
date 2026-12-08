@@ -16,6 +16,9 @@
   display: grid;
   place-items: center;
   padding: 28px;
+  /* Visual feedback only: drag events keep targeting the real element underneath, so
+     pure-text drags onto inputs / open modals can fall through to native insertion. */
+  pointer-events: none;
 }
 
 html[data-theme="light"] .drop-overlay,

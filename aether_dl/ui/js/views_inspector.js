@@ -90,7 +90,7 @@
       ? `<button type="button" class="chip status-quota-wait clickable" data-dl-act="open-quotas" data-id="${esc(d.id)}" data-quota-reset="${esc(d.quota_reset_at)}" title="Click to view Host Quotas">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(quotaRem) }))}</button>`
       : "";
     const torrentMetaHtml = d.engine === "torrent" && (d.status === "downloading" || d.status === "seeding")
-      ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>${esc(t("dl.card.fetching_meta", "Fetching metadata…"))}</span>` : ""}<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
+      ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>${esc(t("dl.card.fetching_meta", "Fetching metadata…"))}</span>` : ""}<span>•</span><span>${esc(t("dl.card.swarm_short", "S: {seeders} P: {peers}", { seeders: d.seeders || 0, peers: d.peers || 0 }))}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>${esc(t("dl.card.ratio", "Ratio {ratio}", { ratio: Number(d.share_ratio).toFixed(2) }))}</span>` : ""}`
       : "";
     const chunkCountBadge = d.status === "downloading" && d.chunks && d.chunks.length > 1
       ? `<span>•</span><span class="chip chip-chunks" title="${d.chunks.length} parallel connections">${d.chunks.length}×</span>`
@@ -124,7 +124,7 @@
               <span>${esc(d.package_name)}</span>
               <span>•</span>
               <span class="dl-meta-mono">${esc(sizeStr)}</span>
-              ${d.status === "downloading" ? `<span>•</span><span class="dl-meta-mono dl-speed-active">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span>ETA ${esc(formatEta(d.eta_seconds))}</span>` : ""}
+              ${d.status === "downloading" ? `<span>•</span><span class="dl-meta-mono dl-speed-active">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span>${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(d.eta_seconds) }))}</span>` : ""}
               ${chunkCountBadge}
               ${qualityMeta}
               ${bitrateMeta}
@@ -258,7 +258,7 @@
     const qualityMeta = d.quality_label && d.quality_label !== "Direct" ? `<span>•</span><span>${esc(d.quality_label)}</span>` : "";
     const bitrateMeta = d.bitrate_kbps > 0 ? `<span>•</span><span class="dl-meta-mono">${esc(formatBitrate(d.bitrate_kbps))}</span>` : "";
     const torrentMetaHtml = d.engine === "torrent" && (d.status === "downloading" || d.status === "seeding")
-      ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>${esc(t("dl.card.fetching_meta", "Fetching metadata…"))}</span>` : ""}<span>•</span><span>S: ${d.seeders || 0} P: ${d.peers || 0}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>Ratio ${Number(d.share_ratio).toFixed(2)}</span>` : ""}`
+      ? `${d.status === "downloading" && !d.total_bytes ? `<span>•</span><span>${esc(t("dl.card.fetching_meta", "Fetching metadata…"))}</span>` : ""}<span>•</span><span>${esc(t("dl.card.swarm_short", "S: {seeders} P: {peers}", { seeders: d.seeders || 0, peers: d.peers || 0 }))}</span>${d.upload_bps > 0 || d.status === "seeding" ? `<span>•</span><span class="dl-meta-mono">↑ ${esc(formatSpeed(d.upload_bps || 0))}</span>` : ""}${d.share_ratio > 0 ? `<span>•</span><span>${esc(t("dl.card.ratio", "Ratio {ratio}", { ratio: Number(d.share_ratio).toFixed(2) }))}</span>` : ""}`
       : "";
     const chunkCountBadge = d.status === "downloading" && d.chunks && d.chunks.length > 1
       ? `<span>•</span><span class="chip chip-chunks" title="${d.chunks.length} parallel connections">${d.chunks.length}×</span>`
@@ -269,7 +269,7 @@
         <span>${esc(d.package_name)}</span>
         <span>•</span>
         <span class="dl-meta-mono">${esc(sizeStr)}</span>
-        ${d.status === "downloading" ? `<span>•</span><span class="dl-meta-mono dl-speed-active">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span>ETA ${esc(formatEta(d.eta_seconds))}</span>` : ""}
+        ${d.status === "downloading" ? `<span>•</span><span class="dl-meta-mono dl-speed-active">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span>${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(d.eta_seconds) }))}</span>` : ""}
         ${chunkCountBadge}
         ${qualityMeta}
         ${bitrateMeta}
@@ -533,7 +533,7 @@
           <button class="icon-btn" data-grab-dir="${esc(g.id)}" title="Save folder: ${esc(g.save_dir || state.settings.download_dir)}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
           </button>
-          <button class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="Remove">
+          <button class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="${esc(t("ctx.remove_grabber", "Remove"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
@@ -715,11 +715,11 @@
       container.innerHTML = `
         <div class="empty-state glass-surface">
           <div class="empty-orb">${categoryIcon("archive")}</div>
-          <h3>${esc(hasFiltered ? t("dl.empty.filtered_title", "No Matching Completed Downloads") : t("history.empty_title", "No Completed Downloads Yet"))}</h3>
+          <h3>${esc(hasFiltered ? t("history.empty_filtered_title", "No Matching Completed Downloads") : t("history.empty_title", "No Completed Downloads Yet"))}</h3>
           <p>${esc(hasFiltered
-            ? t("dl.empty.filtered_desc", "No finished transfers match the active category or search query.")
+            ? t("history.empty_filtered_desc", "No finished transfers match the active category or search query.")
             : t("history.empty_desc", "Finished transfers will appear here with quick open, SHA-256 checksum verification, folder reveal, and re-download controls."))}</p>
-          ${hasFiltered ? `<div class="empty-actions"><button class="glass-btn subtle" data-hist-empty-act="clear-search" type="button">${esc(t("dl.empty.show_all", "Clear Filter"))}</button></div>` : ""}
+          ${hasFiltered ? `<div class="empty-actions"><button class="glass-btn subtle" data-hist-empty-act="clear-search" type="button">${esc(t("history.clear_filter", "Clear Filter"))}</button></div>` : ""}
         </div>`;
       return;
     }
@@ -842,11 +842,44 @@
     }
   }
 
+  // Below 1261px the Inspector floats over the stage like a dialog: move focus into it on
+  // open and give focus back to the opener (card / button) when it closes.
+  let inspectorOpenerEl = null;
+  const isFloatingInspector = () => typeof window.innerWidth === "number" && window.innerWidth <= 1260;
+
+  function restoreInspectorFocus(drawer, wasHidden) {
+    if (wasHidden) return;
+    const opener = inspectorOpenerEl;
+    inspectorOpenerEl = null;
+    const ae = document.activeElement;
+    const focusInside = !!(ae && drawer && typeof drawer.contains === "function" && drawer.contains(ae));
+    if (!focusInside && !isFloatingInspector()) return;
+    if (opener && opener.isConnected !== false && opener.offsetParent !== null && typeof opener.focus === "function") {
+      try {
+        opener.focus({ preventScroll: true });
+      } catch (_) {}
+    }
+  }
+
+  function captureInspectorOpener(drawer) {
+    const ae = document.activeElement;
+    const inside = !!(ae && typeof drawer.contains === "function" && drawer.contains(ae));
+    inspectorOpenerEl = ae && ae !== document.body && !inside ? ae : null;
+    if (!isFloatingInspector()) return;
+    const closeBtn = $("#btn-close-inspector");
+    if (closeBtn && typeof closeBtn.focus === "function") {
+      try {
+        closeBtn.focus({ preventScroll: true });
+      } catch (_) {}
+    }
+  }
+
   function renderInspector(forceRebuild = false) {
     syncInspectedCardHighlight();
     const drawer = $("#inspector-drawer");
     const backdrop = $("#inspector-backdrop");
     const footerEl = $("#inspector-footer");
+    const wasHidden = drawer.classList.contains("hidden");
     if (!state.inspectedId) {
       clearDeleteConfirmTimer();
       state.renderedInspectorId = null;
@@ -859,6 +892,7 @@
         footerEl.innerHTML = "";
       }
       document.documentElement.classList.remove("inspector-docked");
+      restoreInspectorFocus(drawer, wasHidden);
       return;
     }
     const item = state.downloads.find((d) => d.id === state.inspectedId);
@@ -877,11 +911,13 @@
         footerEl.innerHTML = "";
       }
       document.documentElement.classList.remove("inspector-docked");
+      restoreInspectorFocus(drawer, wasHidden);
       return;
     }
     drawer.classList.remove("hidden");
     if (backdrop) backdrop.classList.remove("hidden");
     document.documentElement.classList.add("inspector-docked");
+    if (wasHidden) captureInspectorOpener(drawer);
     const fnEl = $("#insp-filename");
     fnEl.textContent = item.filename;
     fnEl.title = item.filename;
@@ -952,9 +988,9 @@
       }
       if (speedEtaEl) {
         speedEtaEl.textContent = item.status === "downloading"
-          ? `${formatSpeed(item.speed_bps)} • ETA ${formatEta(item.eta_seconds)}`
+          ? `${formatSpeed(item.speed_bps)} • ${t("dl.card.eta", "ETA {time}", { time: formatEta(item.eta_seconds) })}`
           : item.status === "seeding"
-            ? `↑ ${formatSpeed(item.upload_bps || 0)} • Ratio ${Number(item.share_ratio || 0).toFixed(2)}`
+            ? `↑ ${formatSpeed(item.upload_bps || 0)} • ${t("dl.card.ratio", "Ratio {ratio}", { ratio: Number(item.share_ratio || 0).toFixed(2) })}`
             : "";
       }
       if (swarmEl && item.engine === "torrent") {
@@ -1063,7 +1099,7 @@
           <span class="dl-meta-mono" id="insp-progress-pct">${esc(pctText)}</span>
         </div>
         <div class="insp-value" id="insp-bytes-val">${esc(formatBytes(item.downloaded_bytes))} / ${item.total_bytes > 0 ? esc(formatBytes(item.total_bytes)) : esc(t("common.unknown", "Unknown"))}</div>
-        <div class="dl-meta-mono" id="insp-speed-eta" style="font-size:11.5px;color:var(--accent-cyan)">${item.status === "downloading" ? `${esc(formatSpeed(item.speed_bps))} • ETA ${esc(formatEta(item.eta_seconds))}` : item.status === "seeding" ? `↑ ${esc(formatSpeed(item.upload_bps || 0))} • Ratio ${Number(item.share_ratio || 0).toFixed(2)}` : ""}</div>
+        <div class="dl-meta-mono" id="insp-speed-eta" style="font-size:11.5px;color:var(--accent-cyan)">${item.status === "downloading" ? `${esc(formatSpeed(item.speed_bps))} • ${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(item.eta_seconds) }))}` : item.status === "seeding" ? `↑ ${esc(formatSpeed(item.upload_bps || 0))} • ${esc(t("dl.card.ratio", "Ratio {ratio}", { ratio: Number(item.share_ratio || 0).toFixed(2) }))}` : ""}</div>
         <div class="progress-track insp-progress-track status-${esc(item.status)} ${isIndet ? "indeterminate" : ""} ${isConnecting ? "connecting" : ""} ${isEmpty ? "is-empty" : ""} ${isTiny ? "is-tiny" : ""}" id="insp-progress-track">
           <div class="progress-fill" id="insp-progress-fill" style="width:${pct.toFixed(1)}%"></div>
         </div>
@@ -1114,11 +1150,14 @@
       bodyEl.insertAdjacentHTML("beforeend", `<div class="insp-block">${controlsHtml}</div>`);
     }
 
+    // Handlers resolve the live item at click time: fast-path renders (renames, new errors)
+    // don't rebuild the footer, so the `item` captured here can go stale.
+    const liveItem = () => state.downloads.find((d) => d.id === item.id) || item;
     const copyBtn = $("#btn-insp-copy");
     if (copyBtn) {
       copyBtn.onclick = () => {
         callBackend("copy_text", { text: item.url }).catch(() => {});
-        showToast("Copied", "Download URL copied to clipboard", "success");
+        showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success");
       };
     }
     const copyPathBtn = $("#btn-insp-copy-path");
@@ -1165,7 +1204,8 @@
     const openFileBtn = $("#btn-insp-open-file");
     if (openFileBtn) {
       openFileBtn.onclick = () => {
-        callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch((err) =>
+        const cur = liveItem();
+        callBackend("open_file", { path: joinSavePath(cur.save_dir, cur.filename), id: cur.id }).catch((err) =>
           showToast("Open Failed", err.message, "error")
         );
       };
@@ -1173,7 +1213,8 @@
     const openDirBtn = $("#btn-insp-open-folder");
     if (openDirBtn) {
       openDirBtn.onclick = () => {
-        callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch((err) =>
+        const cur = liveItem();
+        callBackend("open_folder", { path: downloadFolderTarget(cur), id: cur.id }).catch((err) =>
           showToast("Open Folder Failed", err.message, "error")
         );
       };
@@ -1181,18 +1222,23 @@
     const calcShaBtn = $("#btn-insp-calc-sha");
     if (calcShaBtn) {
       calcShaBtn.onclick = () => {
-        state.shaComputingId = item.id;
+        const hashId = item.id;
+        state.shaComputingId = hashId;
         renderInspector(true);
-        callBackend("download_compute_sha256", { id: item.id })
+        // The user may have switched to another download (or started hashing it) meanwhile:
+        // only release our own lock and only rebuild the inspector if it still shows this item.
+        const settle = () => {
+          if (state.shaComputingId === hashId) state.shaComputingId = null;
+          if (state.inspectedId === hashId) renderInspector(true);
+        };
+        callBackend("download_compute_sha256", { id: hashId })
           .then((res) => {
-            state.shaComputingId = null;
-            const target = state.downloads.find((d) => d.id === item.id);
-            if (target && res.sha256) target.sha256 = res.sha256;
-            renderInspector(true);
+            const target = state.downloads.find((d) => d.id === hashId);
+            if (target && res && res.sha256) target.sha256 = res.sha256;
+            settle();
           })
           .catch((err) => {
-            state.shaComputingId = null;
-            renderInspector(true);
+            settle();
             showToast("Checksum Error", err.message, "error");
           });
       };
@@ -1201,7 +1247,7 @@
     if (copyShaBtn) {
       copyShaBtn.onclick = () => {
         callBackend("copy_text", { text: item.sha256 }).catch(() => {});
-        showToast("Copied", "SHA-256 digest copied to clipboard", "success");
+        showToast(t("toast.copied", "Copied"), t("toast.sha_copied", "SHA-256 digest copied to clipboard"), "success");
       };
     }
     const shaExpIn = $("#insp-sha-expected");
@@ -1215,19 +1261,21 @@
     const forceBtn = $("#btn-insp-force");
     if (forceBtn) {
       forceBtn.onclick = () => {
-        callBackend("download_force_start", { id: item.id })
-          .then(() => showToast("Force Started", `Starting ${item.filename} immediately`, "info"))
+        const cur = liveItem();
+        callBackend("download_force_start", { id: cur.id })
+          .then(() => showToast("Force Started", `Starting ${cur.filename} immediately`, "info"))
           .catch((err) => showToast("Force Start Failed", err.message, "error"));
       };
     }
     const verifyInspBtn = $("#btn-insp-verify-app");
     if (verifyInspBtn) {
       verifyInspBtn.onclick = () => {
+        const cur = liveItem();
         callBackend("capture_open_url", {
-          url: item.url,
-          download_id: item.id,
-          save_dir: item.save_dir,
-          error: item.error || "",
+          url: cur.url,
+          download_id: cur.id,
+          save_dir: cur.save_dir,
+          error: cur.error || "",
           hidden_first: true,
         }).catch((err) => showToast("Capture Failed", err.message, "error"));
       };
@@ -1235,8 +1283,9 @@
     const redlBtn = $("#btn-insp-redownload");
     if (redlBtn) {
       redlBtn.onclick = () => {
-        callBackend("download_redownload", { id: item.id })
-          .then(() => showToast("Queued", `Re-downloading ${item.filename}`, "info", { onClick: () => switchView("downloads"), hint: "View in Downloads →" }))
+        const cur = liveItem();
+        callBackend("download_redownload", { id: cur.id })
+          .then(() => showToast("Queued", `Re-downloading ${cur.filename}`, "info", { onClick: () => switchView("downloads"), hint: t("toast.hint_view_downloads", "Click to view Downloads →") }))
           .catch((err) => showToast("Re-download Failed", err.message, "error"));
       };
     }
@@ -1263,9 +1312,10 @@
         clearDeleteConfirmTimer();
         state.deleteConfirmId = null;
         state.inspectedId = null;
+        const cur = liveItem();
         renderInspector(false);
-        callBackend("download_remove", { id: item.id, delete_file: true })
-          .then(() => showToast("Deleted", `${item.filename} removed from disk`, "warning"))
+        callBackend("download_remove", { id: cur.id, delete_file: true })
+          .then(() => showToast("Deleted", `${cur.filename} removed from disk`, "warning"))
           .catch((err) => showToast("Delete Failed", err.message, "error"));
       };
     }

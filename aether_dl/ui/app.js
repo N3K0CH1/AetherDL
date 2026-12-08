@@ -91,6 +91,7 @@
     });
 
     // Full-window Drag & Drop URLs or .txt/.torrent files
+    const MAX_SCHEMELESS_DROP_CHARS = 8 * 1024;
     const dropZoneOverlay = $("#drop-zone-overlay") || $("#drop-overlay");
     const setDropOverlayVisible = (visible) => {
       if (!dropZoneOverlay) return;
@@ -141,8 +142,62 @@
     if (dropZoneOverlay) {
       dropZoneOverlay.addEventListener("click", resetDropOverlay);
     }
+    // The overlay is purely visual (pointer-events: none) so drag targets stay the real
+    // elements underneath; a stale overlay is dismissed by the next pointer press.
+    window.addEventListener(
+      "pointerdown",
+      () => {
+        if (dropZoneOverlay && !dropZoneOverlay.classList.contains("hidden")) resetDropOverlay();
+      },
+      true
+    );
+    const TEXT_DROP_INPUT_TYPES = /^(?:text|search|url|email|password|tel|number)?$/i;
+    const isTextOnlyDrag = (e) => {
+      const dt = e && e.dataTransfer;
+      if (!dt) return false;
+      if (dt.files && dt.files.length > 0) return false;
+      if (dt.types && typeof dt.types.length === "number" && dt.types.length > 0) {
+        const types = Array.from(dt.types).map((tName) => String(tName).toLowerCase());
+        if (types.includes("files") || types.includes("application/x-moz-file")) return false;
+      }
+      if (dt.items && dt.items.length > 0) {
+        if (Array.from(dt.items).some((it) => it && it.kind === "file")) return false;
+      }
+      return true;
+    };
+    // Pure-text drags onto editable fields (other than the omnibar) or into an open modal /
+    // Command Palette card keep the native text insertion instead of being hijacked into
+    // LinkGrabber (which also dismissed the modal).
+    const isNativeTextDropTarget = (target) => {
+      if (!target || typeof target.closest !== "function") return false;
+      const editable = target.closest("textarea, input, [contenteditable]");
+      if (editable && editable.id !== "omnibar-input") {
+        const ce = editable.getAttribute ? editable.getAttribute("contenteditable") : null;
+        if (ce !== null && ce !== undefined && String(ce).toLowerCase() !== "false") return true;
+        const tag = String(editable.tagName || "").toLowerCase();
+        if (editable.disabled || editable.readOnly) return false;
+        if (tag === "textarea") return true;
+        if (tag === "input" && TEXT_DROP_INPUT_TYPES.test(String(editable.getAttribute("type") || ""))) return true;
+      }
+      const modalCard = target.closest("#modal-card");
+      if (modalCard) {
+        const mb = $("#modal-backdrop");
+        if (mb && !mb.classList.contains("hidden")) return true;
+      }
+      const cmdCard = target.closest("#cmd-palette-card");
+      if (cmdCard) {
+        const cb = $("#cmd-palette-backdrop");
+        if (cb && !cb.classList.contains("hidden")) return true;
+      }
+      return false;
+    };
+    const isNativeTextDrop = (e) => isTextOnlyDrag(e) && isNativeTextDropTarget(e && e.target);
     window.addEventListener("dragenter", (e) => {
       if (!hasExternalDropItems(e)) return;
+      if (isNativeTextDrop(e)) {
+        setDropOverlayVisible(false);
+        return;
+      }
       e.preventDefault();
       closeAllMenus();
       closeSelectPortal();
@@ -153,7 +208,12 @@
     });
     window.addEventListener("dragover", (e) => {
       if (!hasExternalDropItems(e)) return;
+      if (isNativeTextDrop(e)) {
+        setDropOverlayVisible(false);
+        return;
+      }
       e.preventDefault();
+      if (dropZoneOverlay && dropZoneOverlay.classList.contains("hidden")) setDropOverlayVisible(true);
       if (e.dataTransfer) {
         try {
           e.dataTransfer.dropEffect = "copy";
@@ -192,6 +252,11 @@
         return;
       }
       if (!hasExternalDropItems(e)) {
+        resetDropOverlay();
+        return;
+      }
+      if (isNativeTextDrop(e)) {
+        // Let the browser insert the dragged text into the field under the pointer.
         resetDropOverlay();
         return;
       }
@@ -309,15 +374,27 @@
       const trimmedText = text.trim();
       if (trimmedText && !(handledTorrent && /^file:\/\//i.test(trimmedText))) {
         const hasScheme = /(?:https?|ftps?|hxxps?):\/\/|magnet:|mega:|data:/i.test(trimmedText);
+        if (!hasScheme && handledTextFiles > 0) {
+          // A dropped .txt without any URL scheme is not a link list: never dump it into the omnibar.
+          showToast(
+            t("drop.no_links_title", "No Links Found"),
+            t("drop.no_links_msg", "The dropped text file contains no http(s)://, ftp://, magnet: or mega: links."),
+            "warning"
+          );
+          return;
+        }
         dismissOverlaysForStagedDrop();
+        let payloadText = trimmedText;
         if (!hasScheme && $("#omnibar-input")) {
-          $("#omnibar-input").value = trimmedText;
+          // Scheme-less dragged text (bare hosts/paths): cap the fallback insertion at ~8 KB.
+          payloadText = trimmedText.slice(0, MAX_SCHEMELESS_DROP_CHARS).trim();
+          $("#omnibar-input").value = payloadText;
           syncOmnibarEmptyState();
           $("#omnibar-input").focus();
         } else {
           switchView("grabber");
         }
-        callBackend("grab_links", { text: trimmedText, source: "drop" }).catch((err) =>
+        callBackend("grab_links", { text: payloadText, source: "drop" }).catch((err) =>
           showToast(t("drop.analyze_failed_title", "Drop Analyze Failed"), err.message, "error")
         );
       }
@@ -415,7 +492,7 @@
 
       if (cmdOpen && e.key === "Tab") {
         const focusables = Array.from(
-          $("#cmd-palette-card").querySelectorAll('input:not(:disabled), button:not(:disabled)')
+          $("#cmd-palette-card").querySelectorAll('input:not(:disabled), button:not(:disabled):not([tabindex="-1"])')
         ).filter((el) => el.offsetParent !== null);
         if (focusables.length) {
           const first = focusables[0];
@@ -526,7 +603,13 @@
         if (hadPopover) {
           const hadTelePop = !!($("#telemetry-popover") && !$("#telemetry-popover").classList.contains("hidden"));
           const hadCtx = !!($("#context-menu") && !$("#context-menu").classList.contains("hidden"));
-          const openMenuRoot = activeEl && activeEl.closest ? activeEl.closest(".menu-root.open") : null;
+          // Focus is on <body> after a click on dropdown padding/separators: still return it to
+          // the open menu's trigger instead of dropping keyboard users at the document start.
+          const anyOpenMenuRoot = $$(".menu-root.open")[0] || null;
+          const focusLost = !activeEl || activeEl === document.body || activeEl === document.documentElement;
+          const openMenuRoot =
+            (activeEl && activeEl.closest ? activeEl.closest(".menu-root.open") : null) ||
+            (focusLost ? anyOpenMenuRoot : null);
           const openMenuTrigger = openMenuRoot ? openMenuRoot.querySelector(".menu-trigger") : null;
           closeAllMenus();
           closeSelectPortal();
@@ -564,7 +647,15 @@
         return;
       }
 
-      if (cmdOpen || modalOpen) return;
+      // The floating (<= 1260px) Inspector behaves like a dialog: background shortcuts stay inert.
+      const inspDrawerEl = $("#inspector-drawer");
+      const floatingInspectorOpen = !!(
+        inspDrawerEl &&
+        !inspDrawerEl.classList.contains("hidden") &&
+        typeof window.innerWidth === "number" &&
+        window.innerWidth <= 1260
+      );
+      if (cmdOpen || modalOpen || floatingInspectorOpen) return;
 
       const pureCtrl = e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
       const kLow = e.key.toLowerCase();

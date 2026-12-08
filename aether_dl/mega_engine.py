@@ -28,6 +28,7 @@ from .fs_io import (
     _WinOverlapped,
     _is_disk_full_error,
     _pwrite_all,
+    _win_long_fs_path,
 )
 from .models import GrabbedItem
 from .net_utils import (
@@ -116,6 +117,8 @@ def _make_mega_http_client(
         kwargs["transport"] = httpx.HTTPTransport(**t_kw)
         kwargs["proxy"] = None
         kwargs["trust_env"] = False
+    # Direct policy: ambient HTTP(S)_PROXY env vars must never hijack direct MEGA transfers (explicit trust_env wins)
+    kwargs.setdefault("trust_env", False)
     return configure_client_tcp_nodelay(httpx.Client(**kwargs))
 
 
@@ -712,6 +715,23 @@ def parse_mega_time_left(headers: Any) -> int:
     return wait_s
 
 
+def _pick_primary_parallel_error(errors: list[Exception]) -> Exception:
+    """Choose the root-cause worker error (disk full / permanent / proxy / connect) over secondary ReadTimeouts."""
+    for err_types in (
+        (_InsufficientDiskSpaceError,),
+        (MegaPermanentError,),
+        (httpx.ProxyError,),
+        (httpx.ConnectError, httpx.ConnectTimeout),
+    ):
+        for err in errors:
+            if isinstance(err, err_types):
+                return err
+    for err in errors:
+        if not isinstance(err, httpx.ReadTimeout):
+            return err
+    return errors[0]
+
+
 def _stream_mega_parallel(
     dl_url: str,
     aes_key: bytes,
@@ -765,7 +785,7 @@ def _stream_mega_parallel(
     open_flags = os.O_CREAT | os.O_RDWR | (os.O_TRUNC if base_offset == 0 else 0) | _O_BINARY
     try:
         part_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(part_path), open_flags, 0o644)
+        fd = os.open(os.fspath(_win_long_fs_path(part_path)), open_flags, 0o644)
         if preallocate_fn is not None:
             preallocate_fn(fd, total_size)
         else:
@@ -989,6 +1009,12 @@ def _stream_mega_parallel(
                             break
                         except (MegaQuotaExceeded, _InsufficientDiskSpaceError):
                             raise
+                        except (httpx.TransportError, httpx.TimeoutException, TimeoutError):
+                            # A sibling's abort/downshift (or a user stop) interrupted this socket: exit quietly so a
+                            # synthetic "Transfer stopped" ReadTimeout never masks the real failure.
+                            if w_stop():
+                                return
+                            raise
                 except Exception:
                     abort_ev.set()
                     raise
@@ -1016,10 +1042,11 @@ def _stream_mega_parallel(
             _truncate_to_prefix()
             if downshift_ev.is_set():
                 return False
-            san_err = _sanitize_mega_exc(errors[0], proxy_url)
-            if san_err is not errors[0]:
+            primary_err = _pick_primary_parallel_error(errors)
+            san_err = _sanitize_mega_exc(primary_err, proxy_url)
+            if san_err is not primary_err:
                 raise san_err from None
-            raise errors[0]
+            raise primary_err
 
         final_done = base_offset + sum(ch["current"] - ch["start"] for ch in chunks)
         with cb_lock:
@@ -1233,12 +1260,13 @@ def stream_mega_file(
         if san is not exc:
             raise san from None
         raise
+    force_full_restart = False
     with client_cm as client:
         for attempt in range(3):
             if should_stop():
                 break
             existing = part_path.stat().st_size if part_path.exists() else 0
-            if existing > total_size > 0:
+            if existing > total_size > 0 or force_full_restart:
                 existing = 0
 
             if existing == total_size and total_size > 0:
@@ -1274,16 +1302,34 @@ def stream_mega_file(
                         raise RuntimeError(f"MEGA stream returned HTTP {resp.status_code}")
 
                     append = False
-                    if resp.status_code == 206 and existing > 0:
+                    if resp.status_code == 206:
                         cr = resp.headers.get("content-range") or ""
-                        if not cr:
-                            append = True
+                        m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE) if cr else None
+                        cr_start = int(m_cr.group(1)) if m_cr else None
+                        if existing > 0:
+                            append = (not cr) or cr_start == existing
+                            range_ok = append
                         else:
-                            m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
-                            if m_cr and int(m_cr.group(1)) == existing:
-                                append = True
+                            range_ok = (not cr) or cr_start == 0
+                        if not range_ok:
+                            # Shifted 206 slice: AES-CTR at counter 0 over it would write garbage at offset 0 —
+                            # reset and retry the whole file without Range.
+                            force_full_restart = True
+                            continue
                     offset = existing if append else 0
                     mode = "ab" if append else "wb"
+                    if offset == 0:
+                        try:
+                            pre_restart_sz = part_path.stat().st_size if part_path.exists() else 0
+                        except OSError:
+                            pre_restart_sz = 0
+                        if pre_restart_sz > 0:
+                            # Restarting from byte 0 over a non-empty part: explicit prefix reset so the caller's
+                            # progress/speed/quota accounting restarts from 0 instead of freezing at the old size.
+                            if on_chunks_update is not None:
+                                on_chunks_update([], 0, total_size)
+                            else:
+                                on_chunk(0, total_size)
                     dec, _ = make_ctr_decryptor(aes_key, iv_nonce, offset=offset)
 
                     written = offset
@@ -1349,7 +1395,7 @@ def stream_mega_file(
                             last_flush = now_f
                             on_chunk(written, total_size)
 
-                    with open(part_path, mode, buffering=0) as fp:
+                    with open(_win_long_fs_path(part_path), mode, buffering=0) as fp:
                         try:
                             for enc_chunk in resp.iter_bytes(chunk_size=iter_chunk_sz):
                                 if not enc_chunk:

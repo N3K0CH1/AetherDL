@@ -253,7 +253,27 @@
         }
       });
       root.addEventListener("keydown", (e) => {
-        if (!root.classList.contains("open")) return;
+        if (!root.classList.contains("open")) {
+          // Closed trigger focused: ArrowDown/ArrowUp opens its menu, ArrowLeft/Right roves to
+          // the neighbouring trigger (menubar pattern) without opening it.
+          if (e.target !== btn) return;
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            closeSelectPortal();
+            closeContextMenu();
+            closeTelemetryPopover();
+            openThisMenu(true);
+          } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+            e.preventDefault();
+            const step = e.key === "ArrowRight" ? 1 : -1;
+            const nextRoot = menuRoots[(rootIdx + step + menuRoots.length) % menuRoots.length];
+            const nb = nextRoot ? nextRoot.querySelector(".menu-trigger") : null;
+            if (nb) {
+              try { nb.focus({ preventScroll: true }); } catch (_) {}
+            }
+          }
+          return;
+        }
         if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
           e.preventDefault();
           const step = e.key === "ArrowRight" ? 1 : -1;
@@ -438,6 +458,16 @@
         if (state.activeCount > 0) {
           state.filterStatus = "active";
           $$("#view-downloads .filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.filter === "active"));
+          // Jumping to active transfers must actually show them: drop a conflicting search
+          // query / category filter that would otherwise hide every active card.
+          if (state.searchDownloads) {
+            state.searchDownloads = "";
+            const searchEl = $("#search-downloads");
+            if (searchEl) searchEl.value = "";
+          }
+          if (state.filterCategory && state.filterCategory !== "all") {
+            clearCategoryFilter();
+          }
           state.renderedDownloadIds = [];
           renderDownloads();
         }
@@ -504,6 +534,30 @@
       });
     }
     if ($("#cmd-palette-list")) {
+      // Options are tabindex=-1 (listbox pattern): focus always stays on the search input so
+      // Arrow/Home/End keep working and there is a single highlight. Pointer presses don't move
+      // focus; if an option still gets focus, adopt it as the active row (in place, without a
+      // re-render that would swallow the pending click) and hand focus back to the input.
+      $("#cmd-palette-list").addEventListener("mousedown", (e) => {
+        if (e.target && e.target.closest && e.target.closest("[data-cmd-idx]")) e.preventDefault();
+      });
+      $("#cmd-palette-list").addEventListener("focusin", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest("[data-cmd-idx]") : null;
+        const inp = $("#cmd-palette-input");
+        if (!btn || !inp) return;
+        const idx = Number(btn.dataset.cmdIdx);
+        if (Number.isFinite(idx)) {
+          state.cmdPaletteIndex = idx;
+          $$("#cmd-palette-list [data-cmd-idx]").forEach((el) => {
+            const on = el === btn;
+            el.classList.toggle("active", on);
+            el.setAttribute("aria-selected", on ? "true" : "false");
+          });
+        }
+        try {
+          inp.focus({ preventScroll: true });
+        } catch (_) {}
+      });
       $("#cmd-palette-list").addEventListener("click", (e) => {
         const btn = e.target.closest("[data-cmd-idx]");
         if (btn) {
@@ -939,7 +993,7 @@
           label: t("ctx.copy_source_url", "Copy Source URL"),
           run: () => {
             callBackend("copy_text", { text: item.url }).catch(() => {});
-            showToast("Copied", "Source URL copied to clipboard", "success");
+            showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success");
           },
         });
         menuItems.push({
@@ -985,7 +1039,7 @@
             label: t("ctx.copy_source_url", "Copy Source URL"),
             run: () => {
               callBackend("copy_text", { text: item.url }).catch(() => {});
-              showToast("Copied", "Source URL copied to clipboard", "success");
+              showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success");
             },
           },
           { idx: 6, label: t("ctx.redownload_copy", "Re-download Copy"), run: () => callBackend("download_redownload", { id: item.id }).catch(onErr) },
@@ -1039,7 +1093,7 @@
           label: t("ctx.copy_url", "Copy URL"),
           run: () => {
             callBackend("copy_text", { text: gItem.url }).catch(() => {});
-            showToast("Copied", "URL copied to clipboard", "success");
+            showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success");
           },
         });
         menuItems.push({ sep: true });
@@ -1121,7 +1175,7 @@
             .catch(onErr);
         } else if (act === "copy-url") {
           callBackend("copy_text", { text: item.url }).catch(() => {});
-          showToast("Copied", "URL copied to clipboard", "success");
+          showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success");
         } else if (act === "remove") {
           if (state.removeConfirmId === id) resetRemoveConfirm(false);
           if (state.inspectedId === id) {

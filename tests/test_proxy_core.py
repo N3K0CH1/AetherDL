@@ -772,10 +772,11 @@ class ProxyCoreTests(unittest.TestCase):
             host="127.0.0.1",
             port=self.socks_noauth.port,
         )
-        self.assertEqual(
-            ensure_chromium_proxy_endpoint(noauth_socks_route),
-            (f"socks5://127.0.0.1:{self.socks_noauth.port}", "", ""),
-        )
+        # Unauthenticated SOCKS5 is ALSO served via the local HTTP CONNECT relay so Chromium never resolves DNS locally
+        noauth_ep, noauth_u, noauth_p = ensure_chromium_proxy_endpoint(noauth_socks_route)
+        self.assertTrue(noauth_ep.startswith("http://127.0.0.1:"))
+        self.assertNotEqual(int(urlparse(noauth_ep).port or 0), self.socks_noauth.port)
+        self.assertEqual((noauth_u, noauth_p), ("", ""))
         http_route = RouteSpec(
             route_id="h1",
             label="HTTP",

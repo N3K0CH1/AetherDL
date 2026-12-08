@@ -47,6 +47,13 @@ from .hooks import (
 )
 
 
+def _per_download_file_allocation(save_dir: str) -> str:
+    """Per-download aria2 `file-allocation`: never override the global Windows `none` (NTFS VDL zero-fill stalls)."""
+    if sys.platform == "win32":
+        return "none"
+    return "falloc" if _supports_extent_falloc(save_dir) else "trunc"
+
+
 class Aria2RpcManager(_PooledHttpRpcMixin):
     """Manages an isolated, loopback-only aria2c daemon for BitTorrent transfers."""
 
@@ -214,7 +221,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
         enriched = magnet_url if is_priv else _enrich_magnet_trackers(magnet_url)
         opts: dict[str, Any] = {
             "dir": norm_save_dir,
-            "file-allocation": "falloc" if _supports_extent_falloc(norm_save_dir) else "trunc",
+            "file-allocation": _per_download_file_allocation(norm_save_dir),
         }
         if is_priv:
             opts["bt-enable-lpd"] = "false"
@@ -253,7 +260,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
             b64_payload = torrent_b64
         opts: dict[str, Any] = {
             "dir": norm_save_dir,
-            "file-allocation": "falloc" if _supports_extent_falloc(norm_save_dir) else "trunc",
+            "file-allocation": _per_download_file_allocation(norm_save_dir),
             "rpc-save-upload-metadata": "false",
         }
         if is_priv:

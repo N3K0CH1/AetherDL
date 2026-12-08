@@ -34,9 +34,20 @@
           const u = resolveUrl(raw, window.location.href);
           const h = (u.hostname || '').toLowerCase();
           if (isAdHost(h)) return null;
+          // Ad-shortener unwrap sessions: the cross-domain popup IS the destination (mega.nz, 1fichier...),
+          // so only ad networks are blocked; the native unwrap handlers decide what happens next.
+          if (window.__aetherUnwrapMode === true) {
+            return origOpen.call(window, url, target, features);
+          }
           const p = (u.pathname || '').toLowerCase();
-          const allowCdn = matchesDomainList(h, CDN_DOMAINS) || /\/(?:dl|d|download)\b/.test(p);
+          const q = (u.search || '').toLowerCase();
           const allowAuth = matchesDomainList(h, AUTH_DOMAINS);
+          const isAttachmentQuery = q.includes('content-disposition=attachment') || q.includes('response-content-disposition=attachment');
+          const allowCdn = (
+            matchesDomainList(h, CDN_DOMAINS) ||
+            /\/(?:dl|d|download)\b/.test(p) ||
+            ((DIRECT_BIN_EXT_RE.test(p) || isAttachmentQuery) && !allowAuth)
+          );
           if (h && !allowAuth && !allowCdn && !sameFamily(h, window.location.hostname)) {
             return null;
           }

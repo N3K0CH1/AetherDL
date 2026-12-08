@@ -103,13 +103,19 @@ DEBRID_CDN_HINTS: tuple[str, ...] = (
 
 
 def is_debrid_cdn_url(url: str) -> bool:
-    """Return True if `url` points directly to a known Debrid provider CDN host."""
-    host = (urlparse(url or "").hostname or "").lower()
+    """Return True if `url` points directly to a known Debrid provider CDN host.
+
+    Only exact or dot-suffix matches of DEBRID_CDN_DOMAINS against the parsed
+    hostname count: substring hints (``torbox.attacker.com``, ``/torbox-v2.zip``)
+    must never qualify, because a positive match can bypass ``always_proxy``.
+    """
+    try:
+        host = (urlparse(str(url or "")).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
     if not host:
         return False
-    return any(host == dom or host.endswith(f".{dom}") for dom in DEBRID_CDN_DOMAINS) or any(
-        hint in host for hint in DEBRID_CDN_HINTS
-    )
+    return any(host == dom or host.endswith(f".{dom}") for dom in DEBRID_CDN_DOMAINS)
 
 
 def is_debrid_only_host(url: str) -> bool:

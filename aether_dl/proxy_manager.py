@@ -465,6 +465,19 @@ def _parse_host_port(hostport: str) -> tuple[str, int] | None:
     return host.lower(), port
 
 
+def _validate_proxy_host(raw: Any) -> str:
+    """Validate a bare proxy host (hostname, IPv4 or IPv6) for in-place edits, raising ValueError when invalid."""
+    nh = str(raw or "").strip()
+    if nh.startswith("[") and nh.endswith("]"):
+        nh = nh[1:-1].strip()
+    if not nh or "@" in nh or "[" in nh or "]" in nh:
+        raise ValueError("Invalid proxy host")
+    hp = _parse_host_port(f"[{nh}]:1" if ":" in nh else f"{nh}:1")
+    if hp is None:
+        raise ValueError("Invalid proxy host (use a bare hostname or IP address without port, path or credentials)")
+    return hp[0]
+
+
 def _default_proxy_label(scheme: str, host: str, port: int, tor_isolate: bool) -> str:
     if tor_isolate and _is_loopback_host(host):
         return f"Local Tor ({port})"
@@ -1232,9 +1245,9 @@ def ensure_chromium_proxy_endpoint(
 ) -> tuple[str, str, str]:
     """Return (proxy_server_arg, auth_user, auth_pass) suitable for Chromium --proxy-server.
 
-    Chromium natively handles HTTP/HTTPS proxies (with CDP Fetch.authRequired credentials) and
-    unauthenticated socks5:// proxies, but cannot authenticate RFC 1929 SOCKS5 directly. When a
-    SOCKS5 route carries credentials, this spins up an on-demand 127.0.0.1 HTTP CONNECT relay.
+    Chromium natively handles HTTP/HTTPS proxies (with CDP Fetch.authRequired credentials) but neither
+    authenticates RFC 1929 SOCKS5 nor keeps DNS remote for socks5:// proxies, so every SOCKS5 route is
+    served through an on-demand 127.0.0.1 HTTP CONNECT relay.
     """
     if route is None or route.is_direct or not route.proxy_url:
         return ("", "", "")
@@ -1256,21 +1269,21 @@ def ensure_chromium_proxy_endpoint(
         return ("", "", "")
 
     if scheme in ("socks5", "socks5h"):
-        if username or password:
-            relay_kwargs: dict[str, Any] = {
-                "socks_host": host,
-                "socks_port": port,
-                "username": username,
-                "password": password,
-                "remote_dns": (scheme != "socks5"),
-            }
-            if registry is not None:
-                relay_kwargs["registry"] = registry
-            if lock is not None:
-                relay_kwargs["lock"] = lock
-            relay = _acquire_socks_http_relay(**relay_kwargs)
-            return (relay.proxy_url, "", "")
-        return (f"socks5://{_format_host_for_url(host)}:{port}", "", "")
+        # Always tunnel SOCKS5 through the local HTTP CONNECT relay (authenticated or not): Chromium's native
+        # socks5:// support resolves hostnames via local OS DNS, leaking lookups outside the proxy.
+        relay_kwargs: dict[str, Any] = {
+            "socks_host": host,
+            "socks_port": port,
+            "username": username,
+            "password": password,
+            "remote_dns": (scheme != "socks5"),
+        }
+        if registry is not None:
+            relay_kwargs["registry"] = registry
+        if lock is not None:
+            relay_kwargs["lock"] = lock
+        relay = _acquire_socks_http_relay(**relay_kwargs)
+        return (relay.proxy_url, "", "")
 
     return (f"{scheme}://{_format_host_for_url(host)}:{port}", username, password)
 
@@ -1641,7 +1654,7 @@ class ProxyManager:
                     target["scheme"] = sc
                     endpoint_changed = True
             if "host" in patch and patch["host"]:
-                nh = str(patch["host"]).strip().strip("[]").lower()
+                nh = _validate_proxy_host(patch["host"])
                 if nh != target["host"]:
                     target["host"] = nh
                     endpoint_changed = True
@@ -1695,14 +1708,18 @@ class ProxyManager:
             q_cleared = False
             if endpoint_changed or enabled_turned_on:
                 q_cleared = self._clear_quarantine_locked(pid)
+            relay_endpoints_to_close: list[tuple[str, int]] = []
             if endpoint_changed or not target["enabled"]:
-                self._close_relays_for_host_port(old_host, old_port)
+                relay_endpoints_to_close.append((old_host, old_port))
                 if (target["host"], int(target["port"])) != (old_host, old_port):
-                    self._close_relays_for_host_port(str(target["host"]), int(target["port"]))
+                    relay_endpoints_to_close.append((str(target["host"]), int(target["port"])))
 
             self.db.upsert_proxy(target)
             self._state_gen += 1
             ui_proxy = self._to_ui_proxy(target)
+        # Relay teardown joins threads (up to ~2s each): never do it while holding the pool lock
+        for rh, rp in relay_endpoints_to_close:
+            self._close_relays_for_host_port(rh, rp)
         if q_cleared:
             self._notify_state_change()
         return ui_proxy
@@ -2143,13 +2160,12 @@ class ProxyManager:
                     continue
                 prev = existing_auto.get(aid)
                 if prev is not None:
+                    # A local TCP/SOCKS greeting proves only that the listener is up, not that its upstream
+                    # works: keep last_error, failure counts, quarantine and any user-renamed label intact.
                     merged = dict(prev)
-                    merged["label"] = item["label"]
+                    if not str(prev.get("label") or "").strip():
+                        merged["label"] = item["label"]
                     merged["last_latency_ms"] = item["last_latency_ms"]
-                    merged["last_ok_at"] = now
-                    merged["last_error"] = ""
-                    self._failure_counts.pop(aid, None)
-                    self._quarantined_until.pop(aid, None)
                     self.db.upsert_proxy(merged)
                     if merged.get("enabled", True):
                         active_auto += 1
@@ -2612,19 +2628,21 @@ class ProxyManager:
             }
         except Exception as exc:
             err_msg = redact_proxy_secrets(str(exc) or exc.__class__.__name__, secrets)[:300]
+            report_failure = False
             with self._lock:
                 cur = next((p for p in self.db.list_proxies() if str(p["id"]) == pid), None)
                 if cur is not None:
                     if bool(cur.get("enabled", True)):
-                        self.report_route_failure(pid, err_msg)
-                        cur = next((p for p in self.db.list_proxies() if str(p["id"]) == pid), cur)
+                        report_failure = True
                     else:
                         cur["last_error"] = err_msg
                         self.db.upsert_proxy(cur)
                         self._state_gen += 1
-                    ui_p = self._to_ui_proxy(cur)
-                else:
-                    ui_p = self._to_ui_proxy(target)
+            if report_failure:
+                # report_route_failure() notifies state listeners: never call it while holding self._lock
+                self.report_route_failure(pid, err_msg)
+                cur = next((p for p in self.db.list_proxies() if str(p["id"]) == pid), cur)
+            ui_p = self._to_ui_proxy(cur if cur is not None else target)
             return {
                 "id": pid,
                 "ok": False,

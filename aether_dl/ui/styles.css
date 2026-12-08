@@ -51,6 +51,8 @@
 .sidebar-cmd-trigger:focus-visible,
 .cmd-esc-btn:focus-visible,
 .cmd-item:focus-visible,
+.cap-pill-btn:focus-visible,
+.cap-pill-close:focus-visible,
 .glass-details-summary:focus-visible {
   outline: 2px solid var(--accent-cyan);
   outline-offset: 2px;
@@ -472,19 +474,13 @@ html[data-theme="light"] .filter-pills {
 }
 
 @media (min-width: 1240px) {
-  html:not(.inspector-docked) #view-downloads .view-toolbar {
-    flex-wrap: nowrap;
-  }
+  /* The toolbar keeps flex-wrap: wrap at every width: forcing nowrap squeezed the
+     right-hand cluster into 2-3 cramped rows and overflowed horizontally (docked Inspector,
+     verbose locales). Wrapping drops the whole cluster to its own row instead. */
   #view-downloads #search-downloads {
     min-width: 152px;
     flex: 1 1 164px;
     max-width: 240px;
-  }
-}
-
-@media (min-width: 1520px) {
-  html.inspector-docked #view-downloads .view-toolbar {
-    flex-wrap: nowrap;
   }
 }
 
@@ -538,6 +534,66 @@ html[data-theme="light"] .filter-pills {
   html.inspector-docked .omnibar-utils {
     padding-right: 4px;
     margin-right: 0;
+  }
+}
+
+/* Stage narrower than ~720px (docked Inspector up to ~1320px, or undocked below ~980px):
+   "Paste & Grab" collapses to its clipboard icon (label kept for screen readers) so the
+   URL field keeps room; the shell wraps the remaining actions if it is still too narrow. */
+@media (min-width: 1261px) and (max-width: 1320px) {
+  html.inspector-docked .omnibar-paste-btn > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  html.inspector-docked .omnibar-paste-btn {
+    position: relative;
+    padding-left: 9px;
+    padding-right: 9px;
+  }
+}
+
+@media (max-width: 980px) {
+  .omnibar-paste-btn > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .omnibar-paste-btn {
+    position: relative;
+    padding-left: 9px;
+    padding-right: 9px;
+  }
+}
+
+/* Menubar: keep the frameless window controls on-screen at 960-1120px (verbose locales,
+   active capture pill). Brand text and menu padding compact early; while the capture
+   pill is visible the speed pill drops its "Idle / N active" text (tooltip keeps it). */
+@media (max-width: 1120px) {
+  .brand-name-mini {
+    display: none;
+  }
+  .menu-brand {
+    padding-right: 8px;
+  }
+  .menu-trigger {
+    padding: 5px 8px;
+  }
+  .menubar-drag-spacer {
+    min-width: 16px;
+  }
+  .capture-assistant-pill:not(.hidden) ~ #top-speed-pill #top-active-text,
+  .capture-assistant-pill:not(.hidden) ~ #top-speed-pill .pill-sep {
+    display: none;
+  }
+  .capture-assistant-pill .cap-pill-label {
+    max-width: 150px;
   }
 }
 

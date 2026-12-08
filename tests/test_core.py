@@ -4819,6 +4819,7 @@ class AetherCoreTests(unittest.TestCase):
                         filename="vid_test.mp4",
                         save_dir=tmp,
                         engine="ytdlp",
+                        status="downloading",
                         is_live=False,
                         auto_extract=False,
                     )
@@ -4827,6 +4828,7 @@ class AetherCoreTests(unittest.TestCase):
                         filename="live_test.mp4",
                         save_dir=tmp,
                         engine="ytdlp",
+                        status="downloading",
                         is_live=True,
                         auto_extract=False,
                     )

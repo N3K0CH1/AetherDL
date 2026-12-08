@@ -9,6 +9,17 @@
   const store = (global.__AETHER_I18N_DATA = global.__AETHER_I18N_DATA || {});
   Object.assign(store, {
     "pl": {
+      "cap.pill.tooltip": "Asystent przechwytywania działa w tle",
+      "cap.pill.working": "Asystent przechwytywania…",
+      "cap.pill.loading": "Asystent przechwytywania • {host}",
+      "cap.pill.advancing": "Asystent przechwytywania • {host} • Postęp…",
+      "cap.pill.countdown": "Asystent przechwytywania • {host} ({secs}s)",
+      "cap.pill.capturing": "Asystent przechwytywania • {host} • Przechwytywanie…",
+      "cap.pill.human_gate": "Wymagana weryfikacja • {host}",
+      "cap.pill.cooldown": "Limit hosta • {host}",
+      "cap.pill.show": "Pokaż",
+      "cap.pill.show_title": "Pokaż przeglądarkę przechwytywania",
+      "cap.pill.cancel_title": "Anuluj przechwytywanie",
       "app.brand_tooltip": "AetherDL — Uniwersalny menedżer pobierania",
       "win.drag_hint": "Przeciągnij, aby przesunąć • Kliknij dwukrotnie, aby zmaksymalizować",
       "win.minimize": "Minimalizuj",
@@ -562,6 +573,17 @@
       "settings.torrent.none_sub_win": "Nie znaleziono silnika BitTorrent — zainstaluj qBittorrent, Transmission lub aria2 (winget install Aria2.Aria2)"
     },
     "tr": {
+      "cap.pill.tooltip": "Yakalama Asistanı arka planda çalışıyor",
+      "cap.pill.working": "Yakalama Asistanı…",
+      "cap.pill.loading": "Yakalama Asistanı • {host}",
+      "cap.pill.advancing": "Yakalama Asistanı • {host} • İlerliyor…",
+      "cap.pill.countdown": "Yakalama Asistanı • {host} ({secs}sn)",
+      "cap.pill.capturing": "Yakalama Asistanı • {host} • Yakalanıyor…",
+      "cap.pill.human_gate": "Doğrulama Gerekli • {host}",
+      "cap.pill.cooldown": "Sunucu Bekleme • {host}",
+      "cap.pill.show": "Göster",
+      "cap.pill.show_title": "Yakalama Tarayıcısını Göster",
+      "cap.pill.cancel_title": "Yakalamayı İptal Et",
       "app.brand_tooltip": "AetherDL — Evrensel İndirme Yöneticisi",
       "win.drag_hint": "Taşımak için sürükleyin • Büyütmek için çift tıklayın",
       "win.minimize": "Küçült",

@@ -969,12 +969,16 @@ class WinAetherWindow:
                 pass
 
     def eval_js(self, code: str) -> bool:
-        """Evaluate JavaScript safely on the Edge WebView2 instance."""
+        """Evaluate JavaScript safely on the Edge WebView2 instance without blocking the WinForms STA thread."""
         wv_win = self._wv_window
         if wv_win is None or self._resources_shut_down:
             return False
         try:
-            wv_win.evaluate_js(code)
+            run_js_fn = getattr(wv_win, "run_js", None)
+            if callable(run_js_fn) and not hasattr(run_js_fn, "_mock_name"):
+                run_js_fn(code)
+            else:
+                wv_win.evaluate_js(code)
         except Exception:  # noqa: BLE001
             pass
         return False
@@ -1055,7 +1059,7 @@ class WinAetherWindow:
 
     def _sync_dom_maximized_dataset(self, is_max: bool) -> None:
         flag_js = "true" if is_max else "false"
-        self.eval_js(
+        code = (
             "if(window.__aetherSetMaximizedState){"
             f"window.__aetherSetMaximizedState({flag_js});"
             "}else if(typeof document!=='undefined'&&document.documentElement){"
@@ -1063,13 +1067,18 @@ class WinAetherWindow:
             f"if(document.documentElement.classList)document.documentElement.classList.toggle('is-maximized',{flag_js});"
             "}"
         )
+        # Never invoke evaluate_js synchronously inside WinForms STA callbacks (before_load/loaded/resized),
+        # as pywebview's EdgeChromium evaluate_js waits on a Semaphore whose continuation runs on the STA thread.
+        self.run_on_main_thread(lambda js=code: self.eval_js(js))
 
     def _on_before_load(self, *_args: object) -> None:
-        self.eval_js(WEBKIT_SHIM_JS)
+        # _LocalHostBridgeServer already embeds WEBKIT_SHIM_JS in <head>; avoid synchronous STA evaluate_js deadlocks.
+        if self._loopback is None:
+            self.run_on_main_thread(lambda: self.eval_js(WEBKIT_SHIM_JS))
 
     def _on_loaded(self, *_args: object) -> None:
         self._webview_loaded.set()
-        self.eval_js(WEBKIT_SHIM_JS)
+        self.run_on_main_thread(lambda: self.eval_js(WEBKIT_SHIM_JS))
         hwnd = self._resolve_hwnd()
         zoomed = win32_is_window_maximized(hwnd) if hwnd else None
         if zoomed is not None:

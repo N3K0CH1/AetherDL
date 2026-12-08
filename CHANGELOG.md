@@ -2,6 +2,25 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.2] — 2026-12-08
+
+### Windows Startup & qBittorrent Fixes, Invisible Linux Capture (`--headless=new`), 1st-Attempt Filehoster Capture Fallback, Dynamic Capture Flow Assistant & Live Background Activity Pill
+
+#### Windows Stability & Startup Performance
+- **Eliminated qBittorrent `--version` Error Popup (`aether_dl/torrents/discovery.py`, `aether_dl/torrents/qbittorrent.py`):** On Windows, desktop `qbittorrent.exe` (Qt GUI) rejects `--version` and displays a modal `"Bad command line"` dialog. `_probe_binary_version()` now detects desktop `qbittorrent.exe` and reads its PE `VS_FIXEDFILEINFO` metadata in-process via Win32 `version.dll` with zero subprocess launches, while `QBittorrentRpcManager` omits `--webui-port=` when launching desktop `qbittorrent.exe` (already configured via `qBittorrent.ini`).
+- **Fixed ~30-Second Windows White "Not Responding" Startup Freeze (`aether_dl/win_window.py`, `aether_dl/bridge.py`):** Eliminated synchronous `evaluate_js()` calls inside WinForms STA lifecycle callbacks (`_on_before_load`, `_on_loaded`, `_on_maximized_event`, `_on_restored_event`, `_on_resized_event`), which deadlocked `pywebview`'s EdgeChromium `ExecuteScriptAsync` semaphore on the WinForms UI thread. All DOM state updates now dispatch asynchronously via `aether-win-ui-dispatch`, `eval_js()` prefers non-blocking `run_js()` when available, and `Bridge._build_init_payload()` runs torrent/engine, capture-browser, and package-version probes concurrently.
+
+#### Browser Capture Reliability & Guided Capture Flow Assistant
+- **Truly Invisible Linux Background Capture (`aether_dl/capture/chromium_manager.py`, `aether_dl/bridge.py`):** On Linux (Wayland and X11, where compositors ignore negative `--window-position`), hidden-first Chromium/Chrome/Brave/Edge capture now launches with `--headless=new` and strips `HeadlessChrome/` from `User-Agent`, seamlessly promoting to a visible `--app` window on the same profile only when a human CAPTCHA/verification gate, stall, or manual **"Show"** click occurs. Retrying a failed `Captured` item via **Verify in App** also preserves `hidden_first=True`.
+- **1st-Attempt Filehoster Capture Fix for `fileq.net` & TLS/HTML-Gated Nodes (`aether_dl/capture/chromium_manager.py`, `aether_dl/engine/manager.py`, `aether_dl/engine/http_single.py`, `aether_dl/engine/http_multichunk.py`):** `Fetch.requestPaused` now holds the paused browser request until the virgin HTTP download receives its initial response headers (~100–400ms). Verified binary responses preserve zero-HEAD single-use virgin GETs and abort/close Chromium immediately; if the host returns an HTML webpage or rejects non-browser TLS (such as `fileq.net`), the temporary placeholder item is silently cleaned up (zero failed cards), `mark_preintercept_bypass` is armed, and Chromium's paused request resumes via `Fetch.continueRequest` to complete on the very first attempt.
+- **Dynamic Universal Capture Flow Assistant (`aether_dl/capture/js/flow_assistant_probe.js`, `aether_dl/capture/js/domain_gate_prelude.js`):** Replaced the narrow exact-string fallback with a generalized scoring engine covering unknown and redesigned filehosters: Shadow DOM discovery & visibility traversal, multi-step POST forms, direct binary link scoring, multilingual download CTAs, SPA in-place label-mutation fingerprints (`data-aether-clicked-sig` with click-cap & in-progress text guards), generalized `#seconds`/disabled-button countdown waiting, and expanded upsell/ad/report/app-promo filtering — while strictly preserving zero-click bailout and immediate browser reveal on every CAPTCHA, Turnstile, password, or anti-bot gate.
+- **Live Background Capture Assistant Activity Indicator (`aether_dl/ui/index.html`, `aether_dl/ui/css/tokens_shell.css`, `aether_dl/ui/js/*`, `aether_dl/ui/i18n/*.js`, `aether_dl/bridge.py`, `aether_dl/capture/*`):** Added a Liquid Glass status pill in the top bar whenever the Capture Flow Assistant is active (showing host, live phase, and countdown seconds) with inline **Show** (`capture_reveal_browser`) and **Cancel** (`capture_cancel_session`) controls, localized across all 12 languages.
+
+#### Testing
+- **Expanded Regression Coverage (`tests/test_v182_fixes_and_assistant.py`):** Added 8 targeted regression tests covering Windows `qbittorrent.exe` PE probing & launch flags, async WinForms STA dispatch & parallel `init`, Linux `--headless=new` launch & visible human-gate promotion, live verified pre-intercept binary vs HTML fallback (`fileq.net`), dynamic unknown-hoster Flow Assistant scoring & strict CAPTCHA bailout in JSC 6.0, and the live Capture Assistant UI pill lifecycle (**361 tests** passing in strict zero-warning mode).
+
+---
+
 ## [1.8.1] — 2026-12-08
 
 ### Post-1.8.0 Refactoring Cohesion & Boundary Polish (`ChunkPoolCoordinator` Unification, Cross-Platform `CaptureSessionManager` Split, Shared `window_common`, Capture JS Prelude, `settings_quotas_events.js`), Verified Dead-Code Elimination, Bug Fixes, and 371-Test Dual-OS Suite

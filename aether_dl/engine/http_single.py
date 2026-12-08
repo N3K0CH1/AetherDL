@@ -1177,6 +1177,7 @@ class _HttpSingleAndProbeMixin:
                         cdisp = (resp.headers.get("content-disposition") or "").lower()
                         if "text/html" in ctype and "attachment" not in cdisp:
                             return False, part_path
+                    self._signal_preintercept_verdict(download_id, True, "ok")
                     stream_started = True
                     append_mode = False
                     if resp.status_code == 206 and existing > 0:
@@ -1458,6 +1459,7 @@ class _HttpSingleAndProbeMixin:
                                 raise _HtmlResponseError(
                                     "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
                                 )
+                        self._signal_preintercept_verdict(download_id, True, "ok")
                         append_mode = False
                         cr_mismatch_total = 0
                         if resp.status_code == 206 and existing > 0:

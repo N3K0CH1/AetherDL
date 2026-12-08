@@ -474,6 +474,7 @@
       state.renderedQuotaKeys = [];
       state.renderedInspectorId = null;
       syncOmnibarEmptyState();
+      if (UI.renderCaptureAssistantPill) UI.renderCaptureAssistantPill();
       renderThroughput();
       updateBadges();
       renderDownloads();

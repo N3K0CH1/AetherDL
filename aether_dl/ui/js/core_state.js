@@ -45,7 +45,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.8.1",
+      version: "1.8.2",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
@@ -172,6 +172,7 @@
     renderedInspectorStatus: null,
     renderedInspectorCanVerify: false,
     renderedInspectorHasSha: false,
+    captureAssistant: { active: false, hidden: false, phase: "idle", host: "", step: "", seconds: 0, browser: "" },
   };
 
   // ---------------- Helpers ----------------
@@ -657,5 +658,53 @@
   }
 
 
-  Object.assign(UI, { callBackend, state, $, $$, cssEsc, esc, t, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatSpeed, formatBitrate, formatEta, formatCountdown, MAX_TORRENT_DROP_BYTES, MAX_TEXT_DROP_BYTES, classifyDroppedFile, readDroppedTextFile, safeNumInput, setInputIfUnfocused, syncCookiesBrowserLabels, formatDate, renderThumb, categoryIcon, canVerifyInApp, joinSavePath, sameSaveDir, downloadFolderTarget, primaryActionButtonHtml, dismissToastByKey, showToast });
+  function renderCaptureAssistantPill() {
+    const pill = $("#capture-assistant-pill");
+    const txt = $("#capture-assistant-text");
+    const showBtn = $("#btn-cap-pill-show");
+    if (!pill || !txt) return;
+    const ca = state.captureAssistant || {};
+    if (!ca.active) {
+      pill.classList.add("hidden");
+      pill.classList.remove("is-human-gate");
+      return;
+    }
+    pill.classList.remove("hidden");
+    const phase = String(ca.phase || "loading");
+    const host = String(ca.host || "").trim();
+    const secs = Math.max(0, Number(ca.seconds) || 0);
+    pill.classList.toggle("is-human-gate", phase === "human_gate");
+    if (showBtn) {
+      showBtn.classList.toggle("hidden", !ca.hidden);
+    }
+    let label = "";
+    if (phase === "countdown" && secs > 0) {
+      label = host
+        ? t("cap.pill.countdown", "Capture Assistant • {host} ({secs}s)", { host, secs })
+        : t("cap.pill.working", "Capture Assistant…");
+    } else if (phase === "advancing") {
+      label = host
+        ? t("cap.pill.advancing", "Capture Assistant • {host} • Advancing…", { host })
+        : t("cap.pill.working", "Capture Assistant…");
+    } else if (phase === "capturing") {
+      label = host
+        ? t("cap.pill.capturing", "Capture Assistant • {host} • Capturing…", { host })
+        : t("cap.pill.working", "Capture Assistant…");
+    } else if (phase === "human_gate") {
+      label = host
+        ? t("cap.pill.human_gate", "Verification Needed • {host}", { host })
+        : t("cap.pill.working", "Capture Assistant…");
+    } else if (phase === "cooldown") {
+      label = host
+        ? t("cap.pill.cooldown", "Host Cooldown • {host}", { host })
+        : t("cap.pill.working", "Capture Assistant…");
+    } else {
+      label = host
+        ? t("cap.pill.loading", "Capture Assistant • {host}", { host })
+        : t("cap.pill.working", "Capture Assistant…");
+    }
+    txt.textContent = label;
+  }
+
+  Object.assign(UI, { callBackend, state, $, $$, cssEsc, esc, t, renderCaptureAssistantPill, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatSpeed, formatBitrate, formatEta, formatCountdown, MAX_TORRENT_DROP_BYTES, MAX_TEXT_DROP_BYTES, classifyDroppedFile, readDroppedTextFile, safeNumInput, setInputIfUnfocused, syncCookiesBrowserLabels, formatDate, renderThumb, categoryIcon, canVerifyInApp, joinSavePath, sameSaveDir, downloadFolderTarget, primaryActionButtonHtml, dismissToastByKey, showToast });
 })();

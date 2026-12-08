@@ -8,7 +8,7 @@
 (() => {
   "use strict";
   const UI = (window.AetherUI = window.AetherUI || {});
-  const { callBackend, state, $, $$, cssEsc, esc, t, redactProxyDisplay, formatBytes, formatEta, formatCountdown, dismissToastByKey, showToast, closeSelectPortal, getActiveSelectTrigger, closeContextMenu, closeTelemetryPopover, applyVisualSettings, syncPlatformDataset, syncTorrentEngineUi, syncSettingsForm, updateSetting, renderThroughput, getProxySummary, renderTelemetry, rebalanceSettingsMasonry, setSettingsGroup, switchView, updateBadges, renderDownloads, renderGrabber, renderHistory, renderInspector } = UI;
+  const { callBackend, state, $, $$, cssEsc, esc, t, renderCaptureAssistantPill, redactProxyDisplay, formatBytes, formatEta, formatCountdown, dismissToastByKey, showToast, closeSelectPortal, getActiveSelectTrigger, closeContextMenu, closeTelemetryPopover, applyVisualSettings, syncPlatformDataset, syncTorrentEngineUi, syncSettingsForm, updateSetting, renderThroughput, getProxySummary, renderTelemetry, rebalanceSettingsMasonry, setSettingsGroup, switchView, updateBadges, renderDownloads, renderGrabber, renderHistory, renderInspector } = UI;
   const runCommand = (...args) => UI.runCommand(...args);
   const applyWindowState = (...args) => UI.applyWindowState(...args);
   const closeAllMenus = (...args) => UI.closeAllMenus(...args);
@@ -1516,6 +1516,17 @@
       }
     } else if (name === "window_state_changed") {
       applyWindowState(payload || {});
+    } else if (name === "capture_assistant_status" && payload) {
+      state.captureAssistant = {
+        active: !!payload.active,
+        hidden: !!payload.hidden,
+        phase: String(payload.phase || (payload.active ? "loading" : "idle")),
+        host: String(payload.host || ""),
+        step: String(payload.step || ""),
+        seconds: Math.max(0, Number(payload.seconds) || 0),
+        browser: String(payload.browser || ""),
+      };
+      renderCaptureAssistantPill();
     } else if (name === "navigate_view" && payload && payload.view) {
       switchView(payload.view);
     } else if (name === "archive_password_detected" && payload) {

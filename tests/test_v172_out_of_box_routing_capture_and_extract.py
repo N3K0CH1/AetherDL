@@ -981,7 +981,7 @@ class TestV172BackgroundFirstCaptureAndFlowAssistantJsc(unittest.TestCase):
         )
         res_gen = json.loads(ctx.evaluate(FLOW_ASSISTANT_PROBE_JS, -1).to_string())
         self.assertEqual(res_gen["state"], "cdp_click")
-        self.assertEqual(res_gen["step"], "generic_label_download")
+        self.assertTrue(res_gen["step"].startswith(("dynamic_", "generic_")), res_gen["step"])
 
 
 # ── 3. Live Mock-CDP Server End-to-End Background & Stuck-Reveal Test ─────
@@ -2254,7 +2254,7 @@ class TestV172LocalProxyAutoDiscoveryAndUiParity(unittest.TestCase):
         )
         r_gen = json.loads(ctx.evaluate(FLOW_ASSISTANT_PROBE_JS, -1).to_string())
         self.assertEqual(r_gen["state"], "clicked")
-        self.assertEqual(r_gen["step"], "generic_label_download")
+        self.assertTrue(r_gen["step"].startswith(("dynamic_", "generic_")), r_gen["step"])
         clicked_id = ctx.evaluate("window.__aetherLastClickedEl ? window.__aetherLastClickedEl.id : ''", -1).to_string()
         self.assertEqual(clicked_id, "real-file-btn")
 

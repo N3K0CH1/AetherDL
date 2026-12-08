@@ -166,11 +166,11 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                     qb_cmd = [
                         qb_bin,
                         f"--profile={_normalize_daemon_save_dir(self._tmp_dir)}",
-                        f"--webui-port={self._port}",
                     ]
                     if qb_stem == "qbittorrent-nox":
-                        qb_cmd.append("--confirm-legal-notice")
+                        qb_cmd.extend([f"--webui-port={self._port}", "--confirm-legal-notice"])
                     else:
+                        # Desktop qbittorrent.exe rejects --webui-port; WebUI\Port is already configured in qBittorrent.ini
                         qb_cmd.append("--no-splash")
                     self._proc = subprocess.Popen(
                         qb_cmd,

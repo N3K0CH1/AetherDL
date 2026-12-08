@@ -345,7 +345,7 @@
     const menubar = $(".menubar");
     menubar.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .status-pill")) return;
+      if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .status-pill, .capture-assistant-pill")) return;
       if (!$("#modal-backdrop").classList.contains("hidden")) return;
       closeAllMenus();
       closeSelectPortal();
@@ -354,7 +354,7 @@
       callBackend("window_begin_drag").catch(() => {});
     });
     menubar.addEventListener("dblclick", (e) => {
-      if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .status-pill")) return;
+      if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .status-pill, .capture-assistant-pill")) return;
       callBackend("window_toggle_maximize").catch(() => {});
     });
 
@@ -410,6 +410,21 @@
           state.renderedDownloadIds = [];
           renderDownloads();
         }
+      });
+    }
+
+    const capShowBtn = $("#btn-cap-pill-show");
+    if (capShowBtn) {
+      capShowBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        callBackend("capture_reveal_browser").catch(() => {});
+      });
+    }
+    const capCancelBtn = $("#btn-cap-pill-cancel");
+    if (capCancelBtn) {
+      capCancelBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        callBackend("capture_cancel_session").catch(() => {});
       });
     }
 

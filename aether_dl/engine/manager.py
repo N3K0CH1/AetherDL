@@ -125,6 +125,7 @@ class DownloadManager(
         self._last_progress_ts: dict[str, float] = {}
         self._webkit_cancels: dict[str, Callable[[], None]] = {}
         self._webkit_last_persist: dict[str, float] = {}
+        self._preintercept_verdicts: dict[str, Callable[[bool, str], None]] = {}
         self._backend_lock = threading.Lock()
 
         self._limiter = TokenBucketLimiter(settings.speed_limit_kbps)
@@ -164,6 +165,34 @@ class DownloadManager(
         self._on_notify = on_notify
         self._on_toast = on_toast
         self._on_password_detected = on_password_detected
+
+    def register_preintercept_verdict(
+        self,
+        download_id: str,
+        callback: Callable[[bool, str], None],
+    ) -> None:
+        """Register a one-shot callback fired as soon as the first HTTP response headers confirm binary vs HTML/error."""
+        if not download_id or not callable(callback):
+            return
+        with self._lock:
+            self._preintercept_verdicts[download_id] = callback
+
+    def clear_preintercept_verdict(self, download_id: str) -> None:
+        """Remove an unfired pre-intercept verdict watcher (e.g. if the browser capture caller timed out)."""
+        with self._lock:
+            self._preintercept_verdicts.pop(download_id, None)
+
+    def _signal_preintercept_verdict(self, download_id: str, ok: bool, reason: str = "") -> bool:
+        """Deliver a one-shot pre-intercept verdict if one is registered for `download_id`."""
+        with self._lock:
+            cb = self._preintercept_verdicts.pop(download_id, None)
+        if cb is None:
+            return False
+        try:
+            cb(bool(ok), str(reason or ""))
+        except Exception:
+            pass
+        return True
 
     def _has_active_torrents(self, exclude_id: str | None = None) -> bool:
         with self._lock:
@@ -1436,6 +1465,7 @@ class DownloadManager(
         raw_url: str,
         is_debrid_item: bool,
     ) -> None:
+        self._signal_preintercept_verdict(download_id, True, "quota")
         cand_ids = self.proxies.candidate_route_ids(
             self.settings,
             q_hk,
@@ -2098,6 +2128,7 @@ class DownloadManager(
             self._emit_update(force=True)
 
         except _QuotaCooldownError as qexc:
+            self._signal_preintercept_verdict(download_id, True, "quota")
             q_hk = (qexc.host_key or host_key_from_url(raw_url) or "http").strip().lower()
             clean_qmsg = self._redact_err(qexc, current_route.password)
             reset_ts = self.quotas.set_cooldown(
@@ -2165,6 +2196,29 @@ class DownloadManager(
             return
 
         except Exception as exc:
+            # If this item is an unverified Chromium pre-intercept candidate whose initial HTTP response
+            # returned HTML or an HTTP error (e.g. fileq.net / Cloudflare TLS gate), silently hand control
+            # back to the paused browser request so the 1st capture succeeds without leaving a Failed card.
+            if self._signal_preintercept_verdict(download_id, False, str(exc)):
+                with self._lock:
+                    self._items.pop(download_id, None)
+                    self._pause_flags.pop(download_id, None)
+                    self._cancel_flags.pop(download_id, None)
+                    self._ytdlp_stems.pop(download_id, None)
+                    self._last_progress_ts.pop(download_id, None)
+                    stale_part = self._active_part_paths.pop(download_id, None)
+                try:
+                    self.db.delete_download(download_id)
+                except Exception:
+                    pass
+                if stale_part is not None and stale_part.exists():
+                    try:
+                        _safe_unlink(stale_part)
+                    except OSError:
+                        pass
+                self._record_zero_if_idle()
+                self._emit_update(force=True)
+                return
             with self._lock:
                 item = self._items.get(download_id)
                 if item and not cancel_ev.is_set() and self._pause_flags.get(download_id) is pause_ev:
@@ -2187,6 +2241,7 @@ class DownloadManager(
             self._record_zero_if_idle()
             self._emit_update(force=True)
         finally:
+            self._signal_preintercept_verdict(download_id, False, "aborted")
             with self._lock:
                 self._stop_seed_flags.pop(download_id, None)
                 self._delete_on_cancel.discard(download_id)

@@ -761,7 +761,7 @@ class Bridge:
                 mark_preintercept_bypass(cap_url)
                 if matched_resolved_url:
                     mark_preintercept_bypass(matched_resolved_url)
-            use_hidden = (not skip_preintercept) and hidden_req and should_use_hidden_first(cap_url, err_hint)
+            use_hidden = hidden_req and should_use_hidden_first(cap_url, err_hint)
             unwrap_flag = bool(payload.get("unwrap_mode", False))
             try:
                 route_spec, chromium_ep = self._select_capture_route(
@@ -831,6 +831,24 @@ class Bridge:
                 )
             else:
                 self._reply(req_id, True, {"cleared": True})
+            return
+
+        if action == "capture_reveal_browser":
+            cap_mgr = getattr(self.window, "capture_manager", None)
+            if cap_mgr is not None and hasattr(cap_mgr, "reveal_active_browser"):
+                self._run_on_ui(lambda: cap_mgr.reveal_active_browser())
+                self._reply(req_id, True, {"revealed": True})
+            else:
+                self._reply(req_id, True, {"revealed": False})
+            return
+
+        if action == "capture_cancel_session":
+            cap_mgr = getattr(self.window, "capture_manager", None)
+            if cap_mgr is not None and hasattr(cap_mgr, "cancel_active_session"):
+                self._run_on_ui(lambda: cap_mgr.cancel_active_session())
+                self._reply(req_id, True, {"cancelled": True})
+            else:
+                self._reply(req_id, True, {"cancelled": False})
             return
 
         if action == "quit_app" or action == "window_close":
@@ -1025,10 +1043,21 @@ class Bridge:
             self._reply(req_id, False, error=self._redact_bridge_error(str(exc)))
 
     def _build_init_payload(self, reply_req_id: str | None = None) -> dict[str, Any]:
-        bt_info = detect_torrent_engines(self.settings.torrent_engine)
-        engines_info = get_engine_status(self.settings.torrent_engine, bt_info=bt_info)
-        capture_browsers = detect_capture_browsers(self.settings.capture_browser)
-        installed_pkgs = get_installed_versions()
+        pref_bt = self.settings.torrent_engine
+        pref_cap = self.settings.capture_browser
+
+        def _probe_engines() -> tuple[dict[str, Any], dict[str, Any]]:
+            bt = detect_torrent_engines(pref_bt)
+            eng = get_engine_status(pref_bt, bt_info=bt)
+            return bt, eng
+
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="aether-init") as init_pool:
+            fut_eng = init_pool.submit(_probe_engines)
+            fut_cap = init_pool.submit(detect_capture_browsers, pref_cap)
+            fut_pkgs = init_pool.submit(get_installed_versions)
+            bt_info, engines_info = fut_eng.result()
+            capture_browsers = fut_cap.result()
+            installed_pkgs = fut_pkgs.result()
         disk_usage = self._get_disk_usage()
         pm = self._proxy_mgr
         vlock = getattr(self.window, "_view_lock", None)

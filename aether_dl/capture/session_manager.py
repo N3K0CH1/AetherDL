@@ -241,6 +241,77 @@ class CaptureSessionManager:
         val = getattr(getattr(self.bridge, "settings", None), "capture_auto_advance", True)
         return val if isinstance(val, bool) else True
 
+    @staticmethod
+    def _status_host_from_url(url: str) -> str:
+        host = (urlparse(url or "").hostname or "").lower()
+        if host.startswith("www.") and len(host) > 4:
+            host = host[4:]
+        return host
+
+    def _emit_assistant_status(
+        self,
+        *,
+        active: bool,
+        phase: str = "idle",
+        hidden: bool | None = None,
+        url: str = "",
+        step: str = "",
+        seconds: int = 0,
+    ) -> None:
+        if not hasattr(self.bridge, "emit_event"):
+            return
+        with self._lock:
+            eff_hidden = bool(self._hidden_mode) if hidden is None else bool(hidden)
+            win = self._window
+            eff_url = url or (win.current_uri() if win is not None else "") or self._context.get("orig_url", "")
+        try:
+            self.bridge.emit_event(
+                "capture_assistant_status",
+                {
+                    "active": bool(active),
+                    "hidden": bool(eff_hidden) if active else False,
+                    "phase": str(phase or ("loading" if active else "idle")),
+                    "host": self._status_host_from_url(eff_url) if active else "",
+                    "step": str(step or "") if active else "",
+                    "seconds": max(0, int(seconds or 0)) if active else 0,
+                    "browser": "WebKitGTK" if active else "",
+                },
+            )
+        except Exception:
+            pass
+
+    def reveal_active_browser(self) -> bool:
+        """Reveal the currently active hidden capture browser (Chromium or WebKitGTK) on user request."""
+        if self._chromium.is_running():
+            threading.Thread(
+                target=self._chromium.reveal_window,
+                name="aether-cdp-reveal",
+                daemon=True,
+            ).start()
+            return True
+        if self._window is not None:
+            if self._hidden_mode:
+                self._reveal_hidden_window()
+            else:
+                self._window.present()
+            self._emit_assistant_status(active=True, phase="human_gate", hidden=False)
+            return True
+        return False
+
+    def cancel_active_session(self) -> bool:
+        """Abort the active background capture session cleanly without blocking the UI thread."""
+        was_open = self.is_window_open()
+        self._close_webkit_window()
+        if self._chromium.is_running() or self._chromium_launching:
+            threading.Thread(
+                target=self._chromium.close_window,
+                kwargs={"force": True},
+                name="aether-cdp-cancel",
+                daemon=True,
+            ).start()
+        self._emit_assistant_status(active=False, phase="idle")
+        return was_open
+
     def _start_webkit_flow_assistant(self, expected_seq: int, *, unwrap_mode: bool = False) -> None:
         self._cancel_flow_timer()
         if unwrap_mode or not _has_webkit_gtk() or not self._is_auto_advance_enabled():
@@ -309,6 +380,7 @@ class CaptureSessionManager:
                 self._countdown_last_val = None
                 self._countdown_same_ticks = 0
                 self._stuck_ticks = 0
+            self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=str(data.get("step") or ""))
             return
 
         if state == "human_gate":
@@ -321,6 +393,7 @@ class CaptureSessionManager:
                     self._human_gate_notified_seq = expected_seq
                     need_toast = True
             win.set_banner_text(HUMAN_GATE_BANNER_TEXT)
+            self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url)
             if self._hidden_mode:
                 self._reveal_hidden_window()
             elif need_toast or not win.is_visible():
@@ -364,6 +437,7 @@ class CaptureSessionManager:
 
         if state == "countdown":
             secs = max(0, int(data.get("seconds") or 0))
+            self._emit_assistant_status(active=True, phase="countdown", url=page_url, seconds=secs)
             if secs > 0:
                 win.set_banner_text(
                     f"Host timer active ({secs}s remaining) — AetherDL will advance automatically…"
@@ -409,6 +483,7 @@ class CaptureSessionManager:
         if reveal_stuck and (self._hidden_mode or not win.is_visible()):
             with self._lock:
                 self._stuck_revealed_seq = expected_seq
+            self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url)
             if self._hidden_mode:
                 self._reveal_hidden_window()
             else:
@@ -471,6 +546,7 @@ class CaptureSessionManager:
             self._hidden_mode = False
             self._use_chromium_on_reveal = False
             self._window.present()
+        self._emit_assistant_status(active=True, phase="loading", hidden=eff_hid, url=url)
         with self._lock:
             cur_seq = self._session_seq
         self._start_webkit_flow_assistant(cur_seq, unwrap_mode=effective_unwrap)
@@ -802,6 +878,7 @@ class CaptureSessionManager:
                 return False
         if self._window is not None:
             self._window.present()
+            self._emit_assistant_status(active=True, phase="human_gate", hidden=False)
         return False
 
     @staticmethod
@@ -901,6 +978,7 @@ class CaptureSessionManager:
         self._cancel_hidden_timers()
         self._cancel_flow_timer()
         self._hidden_mode = False
+        self._emit_assistant_status(active=False, phase="idle")
         if win is not None:
             self._export_session_cookies(
                 win.current_uri() or self._context.get("orig_url", ""),
@@ -917,6 +995,7 @@ class CaptureSessionManager:
         self._cancel_flow_timer()
         self._hidden_mode = False
         self._use_chromium_on_reveal = False
+        self._emit_assistant_status(active=False, phase="idle")
         if win is not None:
             self._export_session_cookies(
                 win.current_uri() or self._context.get("orig_url", ""),
@@ -995,6 +1074,7 @@ class CaptureSessionManager:
         self._cancel_hidden_timers()
         self._cancel_flow_timer()
         self._hidden_mode = False
+        self._emit_assistant_status(active=False, phase="idle")
         ctx = dict(self._context or {})
         cap_id = uuid.uuid4().hex[:10]
         referer = self._window.current_uri() if self._window is not None else ctx.get("orig_url", "")

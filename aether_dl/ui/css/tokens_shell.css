@@ -715,6 +715,95 @@ html.is-fullscreen #btn-win-close::after {
   50%      { transform: scale(1.35); opacity: 0.72; }
 }
 
+.capture-assistant-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-primary);
+  border-color: rgba(56, 189, 248, 0.36);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(129, 140, 248, 0.14));
+  box-shadow: 0 0 calc(14px * var(--glow-strength)) rgba(56, 189, 248, 0.22);
+  max-width: 340px;
+  white-space: nowrap;
+}
+
+.capture-assistant-pill.is-human-gate {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.16), rgba(245, 158, 11, 0.12));
+  box-shadow: 0 0 calc(14px * var(--glow-strength)) rgba(251, 191, 36, 0.24);
+}
+
+.cap-pill-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 2px solid rgba(56, 189, 248, 0.28);
+  border-top-color: var(--accent-cyan);
+  animation: capSpin 0.85s linear infinite;
+  flex-shrink: 0;
+}
+
+.capture-assistant-pill.is-human-gate .cap-pill-spinner {
+  border-color: rgba(251, 191, 36, 0.32);
+  border-top-color: var(--accent-amber);
+  animation: pulseGlow 1.4s ease-in-out infinite;
+}
+
+@keyframes capSpin {
+  to { transform: rotate(360deg); }
+}
+
+.cap-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 210px;
+}
+
+.cap-pill-btn {
+  border: 1px solid var(--control-border);
+  background: var(--glass-pill-bg);
+  color: var(--text-primary);
+  border-radius: var(--radius-pill);
+  padding: 2px 8px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.cap-pill-btn:hover {
+  background: var(--glass-card-hover);
+  border-color: var(--glass-border-strong);
+}
+
+.cap-pill-close {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.cap-pill-close:hover {
+  background: rgba(248, 113, 113, 0.22);
+  color: var(--accent-rose);
+}
+
 /* ---------------- WORKSPACE & SIDEBAR ---------------- */
 .workspace {
   position: relative;

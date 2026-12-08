@@ -9,6 +9,17 @@
   const store = (global.__AETHER_I18N_DATA = global.__AETHER_I18N_DATA || {});
   Object.assign(store, {
     "en": {
+      "cap.pill.tooltip": "Capture Flow Assistant is working in the background",
+      "cap.pill.working": "Capture Assistant…",
+      "cap.pill.loading": "Capture Assistant • {host}",
+      "cap.pill.advancing": "Capture Assistant • {host} • Advancing…",
+      "cap.pill.countdown": "Capture Assistant • {host} ({secs}s)",
+      "cap.pill.capturing": "Capture Assistant • {host} • Capturing…",
+      "cap.pill.human_gate": "Verification Needed • {host}",
+      "cap.pill.cooldown": "Host Cooldown • {host}",
+      "cap.pill.show": "Show",
+      "cap.pill.show_title": "Show Capture Browser",
+      "cap.pill.cancel_title": "Cancel Capture",
       "app.brand_tooltip": "AetherDL — Universal Download Manager",
       "win.drag_hint": "Drag to move window • Double-click to maximize",
       "win.minimize": "Minimize",

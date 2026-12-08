@@ -9,6 +9,17 @@
   const store = (global.__AETHER_I18N_DATA = global.__AETHER_I18N_DATA || {});
   Object.assign(store, {
     "ja": {
+      "cap.pill.tooltip": "キャプチャアシスタントがバックグラウンドで動作しています",
+      "cap.pill.working": "キャプチャアシスタント…",
+      "cap.pill.loading": "キャプチャアシスタント • {host}",
+      "cap.pill.advancing": "キャプチャアシスタント • {host} • 進行中…",
+      "cap.pill.countdown": "キャプチャアシスタント • {host} ({secs}秒)",
+      "cap.pill.capturing": "キャプチャアシスタント • {host} • 取得中…",
+      "cap.pill.human_gate": "確認が必要です • {host}",
+      "cap.pill.cooldown": "ホスト待機中 • {host}",
+      "cap.pill.show": "表示",
+      "cap.pill.show_title": "キャプチャブラウザを表示",
+      "cap.pill.cancel_title": "キャプチャをキャンセル",
       "app.brand_tooltip": "AetherDL — ユニバーサルダウンロードマネージャー",
       "win.drag_hint": "ドラッグして移動 • ダブルクリックで最大化",
       "win.minimize": "最小化",
@@ -562,6 +573,17 @@
       "settings.torrent.none_sub_win": "BitTorrent エンジンが見つかりません — qBittorrent、Transmission、または aria2 (winget install Aria2.Aria2) を導入してください"
     },
     "zh": {
+      "cap.pill.tooltip": "捕获助手正在后台运行",
+      "cap.pill.working": "捕获助手…",
+      "cap.pill.loading": "捕获助手 • {host}",
+      "cap.pill.advancing": "捕获助手 • {host} • 处理中…",
+      "cap.pill.countdown": "捕获助手 • {host} ({secs}秒)",
+      "cap.pill.capturing": "捕获助手 • {host} • 捕获中…",
+      "cap.pill.human_gate": "需要验证 • {host}",
+      "cap.pill.cooldown": "主机冷却中 • {host}",
+      "cap.pill.show": "显示",
+      "cap.pill.show_title": "显示捕获浏览器",
+      "cap.pill.cancel_title": "取消捕获",
       "app.brand_tooltip": "AetherDL — 全能下载管理器",
       "win.drag_hint": "拖动以移动窗口 • 双击最大化",
       "win.minimize": "最小化",
@@ -1115,6 +1137,17 @@
       "settings.torrent.none_sub_win": "未找到 BitTorrent 引擎 — 请安装 qBittorrent、Transmission 或 aria2 (winget install Aria2.Aria2)"
     },
     "ko": {
+      "cap.pill.tooltip": "캡처 도우미가 백그라운드에서 실행 중입니다",
+      "cap.pill.working": "캡처 도우미…",
+      "cap.pill.loading": "캡처 도우미 • {host}",
+      "cap.pill.advancing": "캡처 도우미 • {host} • 진행 중…",
+      "cap.pill.countdown": "캡처 도우미 • {host} ({secs}초)",
+      "cap.pill.capturing": "캡처 도우미 • {host} • 캡처 중…",
+      "cap.pill.human_gate": "인증 필요 • {host}",
+      "cap.pill.cooldown": "호스트 대기 중 • {host}",
+      "cap.pill.show": "표시",
+      "cap.pill.show_title": "캡처 브라우저 표시",
+      "cap.pill.cancel_title": "캡처 취소",
       "app.brand_tooltip": "AetherDL — 통합 다운로드 매니저",
       "win.drag_hint": "드래그하여 창 이동 • 더블 클릭하여 최대화",
       "win.minimize": "최소화",

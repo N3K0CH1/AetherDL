@@ -897,6 +897,7 @@ class _HttpMultiChunkMixin:
                                     "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
                                 )
 
+                        self._signal_preintercept_verdict(download_id, True, "ok")
                         stream_url = str(resp0.url) or url
                         raw_clen = (resp0.headers.get("content-length") or "").strip()
                         total_bytes = int(raw_clen) if raw_clen.isdigit() else 0

@@ -697,7 +697,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.8.1")
+                self.assertEqual(init_data["app"]["version"], "1.8.2")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -3191,9 +3191,11 @@ class AetherCoreTests(unittest.TestCase):
                     deadline = time.monotonic() + 2.0
                     while time.monotonic() < deadline and not handle_mock.called:
                         time.sleep(0.02)
-                    fake_ws.send.assert_called_with("Fetch.failRequest", {"requestId": "r2", "errorReason": "Aborted"})
+                    # Verified pre-intercept (v1.8.2): Fetch.requestPaused holds r2 paused and passes
+                    # request_id="r2" into _handle_preintercept_download rather than blindly aborting before verification.
                     handle_mock.assert_called_once()
                     self.assertEqual(handle_mock.call_args[0][0], "https://opaque-storage.net/f8a92b7c")
+                    self.assertEqual(handle_mock.call_args.kwargs.get("request_id"), "r2")
             finally:
                 dm.shutdown()
                 db.close()

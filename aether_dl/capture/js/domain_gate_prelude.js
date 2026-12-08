@@ -70,7 +70,7 @@
           return false;
         }
       } catch (_) {}
-      cur = cur.parentElement;
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
     }
     return true;
   };

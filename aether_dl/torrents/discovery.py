@@ -323,6 +323,78 @@ def has_torrent_engine() -> bool:
     )
 
 
+def _read_windows_pe_file_version(path: str) -> str | None:
+    """Read Windows PE VS_FIXEDFILEINFO version via Win32 version.dll without spawning a GUI binary."""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None or not hasattr(windll, "version"):
+        return None
+    try:
+        ver_dll = windll.version
+        get_size = ver_dll.GetFileVersionInfoSizeW
+        get_size.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32)]
+        get_size.restype = ctypes.c_uint32
+        dummy = ctypes.c_uint32(0)
+        size = int(get_size(path, ctypes.byref(dummy)) or 0)
+        if size <= 0 or size > 4 * 1024 * 1024:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        get_info = ver_dll.GetFileVersionInfoW
+        get_info.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        get_info.restype = ctypes.c_int
+        if not get_info(path, 0, size, buf):
+            return None
+
+        class _VsFixedFileInfo(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", ctypes.c_uint32),
+                ("dwStrucVersion", ctypes.c_uint32),
+                ("dwFileVersionMS", ctypes.c_uint32),
+                ("dwFileVersionLS", ctypes.c_uint32),
+                ("dwProductVersionMS", ctypes.c_uint32),
+                ("dwProductVersionLS", ctypes.c_uint32),
+                ("dwFileFlagsMask", ctypes.c_uint32),
+                ("dwFileFlags", ctypes.c_uint32),
+                ("dwFileOS", ctypes.c_uint32),
+                ("dwFileType", ctypes.c_uint32),
+                ("dwFileSubtype", ctypes.c_uint32),
+                ("dwFileDateMS", ctypes.c_uint32),
+                ("dwFileDateLS", ctypes.c_uint32),
+            ]
+
+        query_val = ver_dll.VerQueryValueW
+        query_val.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        query_val.restype = ctypes.c_int
+        lp_buf = ctypes.c_void_p()
+        u_len = ctypes.c_uint(0)
+        if not query_val(buf, "\\", ctypes.byref(lp_buf), ctypes.byref(u_len)):
+            return None
+        if not lp_buf.value or int(u_len.value) < ctypes.sizeof(_VsFixedFileInfo):
+            return None
+        ffi = ctypes.cast(lp_buf, ctypes.POINTER(_VsFixedFileInfo)).contents
+        if int(ffi.dwSignature) != 0xFEEF04BD:
+            return None
+        major = (int(ffi.dwFileVersionMS) >> 16) & 0xFFFF
+        minor = int(ffi.dwFileVersionMS) & 0xFFFF
+        patch = (int(ffi.dwFileVersionLS) >> 16) & 0xFFFF
+        build = int(ffi.dwFileVersionLS) & 0xFFFF
+        if major == 0 and minor == 0 and patch == 0 and build == 0:
+            return None
+        return f"{major}.{minor}.{patch}" if build == 0 else f"{major}.{minor}.{patch}.{build}"
+    except Exception:
+        return None
+
+
+def _is_windows_gui_qbittorrent(path: str) -> bool:
+    """Return True when `path` points to desktop Windows `qbittorrent.exe` (which pops up a modal error on `--version`)."""
+    stem = os.path.splitext(os.path.basename(path or ""))[0].lower()
+    return (os.name == "nt" or sys.platform == "win32") and stem == "qbittorrent"
+
+
 def _probe_binary_version(cmd: list[str], fallback: str = "Installed") -> str:
     """Run a fast CLI version probe once and cache its parsed version string keyed by binary mtime."""
     exe = cmd[0]
@@ -343,6 +415,14 @@ def _probe_binary_version(cmd: list[str], fallback: str = "Installed") -> str:
     if cached is not None:
         return cached
     ver = fallback
+    if _is_windows_gui_qbittorrent(path):
+        # Desktop Windows qbittorrent.exe (Qt GUI) does NOT accept --version and displays a modal error popup.
+        # Read PE VS_FIXEDFILEINFO metadata in-process instead of spawning the GUI executable.
+        pe_ver = _read_windows_pe_file_version(path)
+        ver = pe_ver or fallback
+        with _VERSION_CACHE_LOCK:
+            _BINARY_VERSION_CACHE[cache_key] = ver
+        return ver
     run_kw: dict[str, Any] = {}
     if os.name == "nt":
         run_kw["creationflags"] = _WIN_CREATE_NO_WINDOW

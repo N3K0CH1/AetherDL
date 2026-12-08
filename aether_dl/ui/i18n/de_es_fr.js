@@ -9,6 +9,17 @@
   const store = (global.__AETHER_I18N_DATA = global.__AETHER_I18N_DATA || {});
   Object.assign(store, {
     "de": {
+      "cap.pill.tooltip": "Der Capture-Assistent arbeitet im Hintergrund",
+      "cap.pill.working": "Capture-Assistent…",
+      "cap.pill.loading": "Capture-Assistent • {host}",
+      "cap.pill.advancing": "Capture-Assistent • {host} • Weiter…",
+      "cap.pill.countdown": "Capture-Assistent • {host} ({secs}s)",
+      "cap.pill.capturing": "Capture-Assistent • {host} • Erfasse…",
+      "cap.pill.human_gate": "Prüfung erforderlich • {host}",
+      "cap.pill.cooldown": "Host-Wartezeit • {host}",
+      "cap.pill.show": "Zeigen",
+      "cap.pill.show_title": "Capture-Browser anzeigen",
+      "cap.pill.cancel_title": "Erfassung abbrechen",
       "app.brand_tooltip": "AetherDL — Universeller Download-Manager",
       "win.drag_hint": "Ziehen zum Verschieben • Doppelklick zum Maximieren",
       "win.minimize": "Minimieren",
@@ -562,6 +573,17 @@
       "settings.torrent.none_sub_win": "Keine BitTorrent-Engine gefunden — installieren Sie qBittorrent, Transmission oder aria2 (winget install Aria2.Aria2)"
     },
     "es": {
+      "cap.pill.tooltip": "El asistente de captura está trabajando en segundo plano",
+      "cap.pill.working": "Asistente de captura…",
+      "cap.pill.loading": "Asistente de captura • {host}",
+      "cap.pill.advancing": "Asistente de captura • {host} • Avanzando…",
+      "cap.pill.countdown": "Asistente de captura • {host} ({secs}s)",
+      "cap.pill.capturing": "Asistente de captura • {host} • Capturando…",
+      "cap.pill.human_gate": "Verificación requerida • {host}",
+      "cap.pill.cooldown": "Espera del servidor • {host}",
+      "cap.pill.show": "Mostrar",
+      "cap.pill.show_title": "Mostrar navegador de captura",
+      "cap.pill.cancel_title": "Cancelar captura",
       "app.brand_tooltip": "AetherDL — Gestor universal de descargas",
       "win.drag_hint": "Arrastra para mover • Doble clic para maximizar",
       "win.minimize": "Minimizar",
@@ -1115,6 +1137,17 @@
       "settings.torrent.none_sub_win": "No se encontró motor BitTorrent — instala qBittorrent, Transmission o aria2 (winget install Aria2.Aria2)"
     },
     "fr": {
+      "cap.pill.tooltip": "L’assistant de capture travaille en arrière-plan",
+      "cap.pill.working": "Assistant de capture…",
+      "cap.pill.loading": "Assistant de capture • {host}",
+      "cap.pill.advancing": "Assistant de capture • {host} • Progression…",
+      "cap.pill.countdown": "Assistant de capture • {host} ({secs}s)",
+      "cap.pill.capturing": "Assistant de capture • {host} • Capture…",
+      "cap.pill.human_gate": "Vérification requise • {host}",
+      "cap.pill.cooldown": "Délai de l’hôte • {host}",
+      "cap.pill.show": "Afficher",
+      "cap.pill.show_title": "Afficher le navigateur de capture",
+      "cap.pill.cancel_title": "Annuler la capture",
       "app.brand_tooltip": "AetherDL — Gestionnaire de téléchargements universel",
       "win.drag_hint": "Glisser pour déplacer • Double-clic pour agrandir",
       "win.minimize": "Réduire",

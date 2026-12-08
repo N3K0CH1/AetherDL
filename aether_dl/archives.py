@@ -397,8 +397,21 @@ def detect_archive_file_encryption(archive_path: Path) -> bool | None:
                 if 0 < next_size <= 16 * 1024 * 1024 and hdr_start + next_size <= size:
                     fp.seek(hdr_start)
                     nh = fp.read(next_size)
-                    if nh and nh[0:1] in (b"\x01", b"\x17"):
+                    if nh and nh[0:1] == b"\x01":
                         return _has_7z_aes_coder(nh)
+                    if nh and nh[0:1] == b"\x17":
+                        if _has_7z_aes_coder(nh):
+                            return True
+                        py7zr_mod = _dl_attr("py7zr", py7zr, _ORIG_PY7ZR)
+                        if py7zr_mod is not None:
+                            try:
+                                with py7zr_mod.SevenZipFile(archive_path, mode="r") as sz_probe:
+                                    if hasattr(sz_probe, "needs_password"):
+                                        return bool(sz_probe.needs_password())
+                            except Exception as sz_exc:
+                                if "password" in type(sz_exc).__name__.lower() or "password" in str(sz_exc).lower():
+                                    return True
+                        return None
                     return None
             if size > 8192:
                 tail_len = min(65536, size)
@@ -679,7 +692,8 @@ def _safe_extract_py7zr(
     with _open_with_win_lock_retry(lambda: py7zr_mod.SevenZipFile(archive_path, mode="r", password=pw_arg)) as szf:
         if cancel_check is not None and cancel_check():
             raise _DownloadCancelled()
-        if hasattr(szf, "needs_password") and szf.needs_password() and not pw_arg:
+        needs_pw = bool(hasattr(szf, "needs_password") and szf.needs_password())
+        if needs_pw and not pw_arg:
             raise _ArchivePasswordError(
                 "Archive is password-protected (add passwords in Settings → Archive Passwords)"
             )
@@ -719,7 +733,14 @@ def _safe_extract_py7zr(
         extract_target: Path | str = (
             _win_long_fs_path(dest_dir, force=True) if (real_nt_fs and max_target_len >= 235) else dest_dir
         )
-        szf.extractall(path=extract_target)
+        try:
+            szf.extractall(path=extract_target)
+        except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError, OSError):
+            raise
+        except Exception as exc:
+            if needs_pw:
+                raise _ArchivePasswordError("Incorrect archive password") from exc
+            raise
 
 
 def _run_extractor_cmd(

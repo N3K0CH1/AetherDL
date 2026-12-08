@@ -9,13 +9,12 @@ from __future__ import annotations
 import ctypes
 import os
 import shlex
-import shutil
-import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -366,20 +365,6 @@ def _is_executable_file(path: str | Path, *, windows: bool) -> bool:
     if windows:
         return p.lower().endswith((".exe", ".cmd", ".bat", ".com"))
     return os.access(p, os.X_OK)
-
-
-def _safe_which(cmd: str) -> str | None:
-    """Call `shutil.which(cmd)` safely even when `sys.platform == 'win32'` is simulated on POSIX (`_winapi is None`)."""
-    try:
-        return shutil.which(cmd)
-    except AttributeError:
-        for entry in (os.environ.get("PATH") or "").split(os.pathsep):
-            if not entry:
-                continue
-            cand = os.path.join(entry, cmd)
-            if os.path.isfile(cand) and (cmd.lower().endswith((".exe", ".cmd", ".bat", ".com")) or os.access(cand, os.X_OK)):
-                return cand
-        return None
 
 
 def find_binary(name: str) -> str | None:
@@ -772,3 +757,32 @@ def reveal_in_file_manager(path: str | Path) -> bool:
 def reveal_in_folder(path: str | Path) -> bool:
     """Backward-compatible alias for `reveal_in_file_manager`."""
     return reveal_in_file_manager(path)
+
+
+def open_external_url(url: str) -> None:
+    """Open an `http://` or `https://` URL in the user's default system browser on Linux or Windows."""
+    ext_url = str(url or "").strip()
+    if not ext_url.lower().startswith(("http://", "https://")):
+        raise ValueError("Only http:// or https:// URLs can be opened in browser")
+    if _on_windows():
+        startfile = getattr(os, "startfile", None)
+        if callable(startfile):
+            try:
+                startfile(ext_url)
+                return
+            except OSError:
+                pass
+        if webbrowser.open(ext_url):
+            return
+        raise RuntimeError("No browser launcher available on Windows")
+    opener = _safe_which("xdg-open") or _safe_which("gio")
+    if not opener:
+        raise RuntimeError("No browser launcher found (xdg-open missing)")
+    cmd = [opener, "open", ext_url] if Path(opener).name == "gio" else [opener, ext_url]
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )

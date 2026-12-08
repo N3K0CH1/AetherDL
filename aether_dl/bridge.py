@@ -11,7 +11,6 @@ import base64
 import json
 import os
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -37,7 +36,7 @@ from . import APP_LICENSE, APP_NAME, APP_VERSION, COPYRIGHT, DEVELOPER, TAGLINE
 from . import platform_utils as _platform_utils
 from .cookies import installed_browsers, prepare as prepare_cookies
 from .database import Database
-from .debrid import invalidate_domain_cache, is_debrid_only_host, test_account as test_debrid_account
+from .debrid import invalidate_domain_cache, is_debrid_cdn_url, is_debrid_only_host, test_account as test_debrid_account
 from .downloader import DownloadManager
 from .link_analyzer import (
     analyze_url,
@@ -49,7 +48,7 @@ from .link_analyzer import (
 )
 from .models import AppSettings, DownloadItem, GrabbedItem, _sanitize_route_label
 from .net_utils import sanitize_filename
-from .platform_utils import open_path
+from .platform_utils import open_external_url, open_path
 from .proxy_manager import (
     DUAL_STACK_DIRECT_IDS,
     NoHealthyProxyError,
@@ -63,9 +62,21 @@ from .quotas import host_key_from_url, is_ip_scoped_quota_host
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .updater import check_package_updates, get_installed_versions, update_packages
 from .web_capture import detect_capture_browsers, mark_preintercept_bypass
+from .window_common import (
+    MAX_TEXT_IMPORT_BYTES,
+    MAX_TORRENT_IMPORT_BYTES,
+    UNSUPPORTED_IMPORT_BINARY_EXTS as _UNSUPPORTED_IMPORT_BINARY_EXTS,
+    decode_bounded_torrent_b64,
+    decode_imported_link_bytes as _decode_imported_link_bytes,
+)
 
 if TYPE_CHECKING:
     from .app_window import AetherWindow
+
+
+def _decode_bounded_torrent_b64(b64_raw: str) -> bytes:
+    """Decode bounded `.torrent` base64 using `bridge.base64.b64decode`."""
+    return decode_bounded_torrent_b64(b64_raw, b64decode_fn=base64.b64decode)
 
 
 def reveal_in_file_manager(path: str | Path) -> bool:
@@ -76,53 +87,6 @@ def reveal_in_file_manager(path: str | Path) -> bool:
     if callable(fn):
         return bool(fn(path))
     return False
-
-
-MAX_TORRENT_IMPORT_BYTES = 32 * 1024 * 1024  # 32 MiB
-MAX_TEXT_IMPORT_BYTES = 16 * 1024 * 1024  # 16 MiB
-_MAX_TORRENT_B64_CHARS = ((MAX_TORRENT_IMPORT_BYTES + 2) // 3) * 4 + 4096
-
-_UNSUPPORTED_IMPORT_BINARY_EXTS: frozenset[str] = frozenset({
-    ".iso", ".img", ".dmg", ".vhd", ".vhdx", ".qcow2",
-    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".lz4", ".cab", ".arj",
-    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".wmv", ".flv", ".m4v", ".ts", ".mts", ".m2ts", ".mpg", ".mpeg",
-    ".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".aiff",
-    ".exe", ".msi", ".msix", ".deb", ".rpm", ".apk", ".aab", ".appimage", ".flatpak", ".snap", ".bin", ".run", ".pkg",
-    ".dll", ".so", ".dylib", ".sys",
-    ".pdf", ".epub", ".mobi", ".djvu", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp",
-    ".sqlite", ".sqlite3", ".db", ".parquet", ".safetensors", ".gguf", ".onnx", ".pt", ".pth", ".whl", ".jar", ".war",
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico", ".psd", ".ai", ".heic", ".avif",
-})
-
-
-def _decode_bounded_torrent_b64(b64_raw: str) -> bytes:
-    """Validate and decode a base64 `.torrent` payload without allocating unbounded RAM."""
-    payload = (b64_raw or "").strip()
-    if "," in payload and payload.lower().startswith("data:"):
-        payload = payload.split(",", 1)[1].strip()
-    if not payload:
-        raise ValueError("Empty torrent payload.")
-    if len(payload) > _MAX_TORRENT_B64_CHARS:
-        raise ValueError("Torrent file exceeds 32 MB limit.")
-    raw = base64.b64decode(payload)
-    if len(raw) > MAX_TORRENT_IMPORT_BYTES:
-        raise ValueError("Torrent file exceeds 32 MB limit.")
-    return raw
-
-
-def _decode_imported_link_bytes(raw_bytes: bytes) -> str | None:
-    """Decode UTF-8 / UTF-8-BOM / UTF-16LE / UTF-16BE / UTF-32 link lists while rejecting binary payloads."""
-    if not raw_bytes:
-        return ""
-    if raw_bytes.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-        decoded = raw_bytes.decode("utf-32", errors="replace")
-        return None if "\x00" in decoded[:4096] else decoded
-    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
-        decoded = raw_bytes.decode("utf-16", errors="replace")
-        return None if "\x00" in decoded[:4096] else decoded
-    if b"\x00" in raw_bytes[:8192]:
-        return None
-    return raw_bytes.decode("utf-8-sig", errors="replace")
 
 
 def _validate_bounded_link_text(raw_text: str) -> str:
@@ -415,22 +379,7 @@ class Bridge:
 
     @staticmethod
     def _is_debrid_cdn_url(url: str) -> bool:
-        host = (urlparse(url or "").hostname or "").lower()
-        if not host:
-            return False
-        return any(
-            host == dom or host.endswith(f".{dom}")
-            for dom in (
-                "real-debrid.com",
-                "rdeb.io",
-                "alldebrid.com",
-                "torbox.app",
-                "debrid-link.com",
-                "debrid.link",
-                "premiumize.me",
-                "energycdn.com",
-            )
-        )
+        return is_debrid_cdn_url(url)
 
     def _select_capture_route(
         self,
@@ -932,16 +881,6 @@ class Bridge:
             self._reply(req_id, True, {})
             return
 
-        if action == "window_set_drag_region":
-            x1 = float(payload.get("x1", 0))
-            x2 = float(payload.get("x2", 0))
-            y1 = float(payload.get("y1", 0))
-            y2 = float(payload.get("y2", 0))
-            if hasattr(self.window, "set_drag_region"):
-                self._run_on_ui(lambda: self.window.set_drag_region(x1, x2, y1, y2))
-            self._reply(req_id, True, {})
-            return
-
         # Run remaining actions off the GTK main thread if needed, or directly when fast
         threading.Thread(
             target=self._dispatch_worker,
@@ -1154,10 +1093,13 @@ class Bridge:
     _RPC_ACTIONS = _RPC_ACTIONS
 
     def _execute_action(self, action: str, payload: dict[str, Any]) -> Any:
-        """Dispatch an RPC action in O(1) via the `@_rpc_action` handler registry."""
+        """Dispatch an RPC action in O(1) via the `@_rpc_action` handler registry while honoring MRO/patching."""
         handler = self._RPC_ACTIONS.get(action)
         if handler is None:
             raise ValueError(f"Unknown action: {action}")
+        bound = getattr(self, getattr(handler, "__name__", ""), None)
+        if callable(bound):
+            return bound(payload)
         return handler(self, payload)
 
     @_rpc_action('init')
@@ -1893,31 +1835,7 @@ class Bridge:
 
     @_rpc_action('open_external_url')
     def _rpc_open_external_url(self, payload: dict[str, Any]) -> Any:
-        ext_url = str(payload.get("url") or "").strip()
-        if not ext_url.lower().startswith(("http://", "https://")):
-            raise ValueError("Only http:// or https:// URLs can be opened in browser")
-        if sys.platform == "win32":
-            startfile = getattr(os, "startfile", None)
-            if callable(startfile):
-                try:
-                    startfile(ext_url)
-                    return {"ok": True}
-                except OSError:
-                    pass
-            if webbrowser.open(ext_url):
-                return {"ok": True}
-            raise RuntimeError("No browser launcher available on Windows")
-        opener = shutil.which("xdg-open") or shutil.which("gio")
-        if not opener:
-            raise RuntimeError("No browser launcher found (xdg-open missing)")
-        cmd = [opener, "open", ext_url] if Path(opener).name == "gio" else [opener, ext_url]
-        subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        open_external_url(str(payload.get("url") or ""))
         return {"ok": True}
 
     @_rpc_action('get_legal_doc')
@@ -1946,10 +1864,6 @@ class Bridge:
             "torrent_engines": bt_info,
             "capture_browsers": detect_capture_browsers(self.settings.capture_browser),
         }
-
-    @_rpc_action('get_installed_packages')
-    def _rpc_get_installed_packages(self, payload: dict[str, Any]) -> Any:
-        return {"installed_packages": get_installed_versions()}
 
     @_rpc_action('check_updates')
     def _rpc_check_updates(self, payload: dict[str, Any]) -> Any:

@@ -24,13 +24,10 @@ import httpx
 from .. import net_utils as _net_utils
 from ..net_utils import sanitize_filename
 from .common import (
-    DEFAULT_DHT_ENTRY_POINT,
     DEFAULT_PUBLIC_TRACKERS,
     DHT_BOOTSTRAP_ROUTERS,
-    MAX_MAGNET_TORRENT_BYTES,
     _MAX_TORRENT_B64_CHARS,
     _atomic_write_bytes,
-    _dht_file_path,
     _max_magnet_torrent_bytes,
     _read_bounded_torrent_bytes,
     _resolve_local_torrent_path,
@@ -691,7 +688,6 @@ def _require_magnet_infohash_hex(magnet_url: str) -> str:
 
 _ORIG_BOOTSTRAP_DHT_NODES = _bootstrap_dht_nodes
 _ORIG_MAKE_TORRENT_HTTP_CLIENT = _make_torrent_http_client
-_LOCAL_MAKE_TORRENT_HTTP_CLIENT = _make_torrent_http_client
 
 
 def _call_bootstrap_dht_nodes(*args: Any, **kwargs: Any) -> tuple[bytes, list[tuple[str, int]]]:

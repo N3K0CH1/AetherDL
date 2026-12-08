@@ -9,15 +9,12 @@ from __future__ import annotations
 import atexit
 from collections import deque
 import contextlib
-import ctypes
-import ctypes.util
 import ntpath
 import os
 import re
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -31,10 +28,10 @@ from ..fs_io import (
     _WIN_CREATE_NEW_PROCESS_GROUP,
     _WIN_CREATE_NO_WINDOW,
     _WIN_LOCK_RETRY_DELAYS,
+    _kill_process_tree,
     _resolve_facade_attr,
     _safe_host_path,
     _safe_rmtree,
-    _safe_which,
 )
 from ..platform_utils import data_home as _platform_data_home
 
@@ -90,38 +87,8 @@ def _popen_daemon_kwargs() -> dict[str, Any]:
 
 
 def _terminate_daemon_proc(proc: subprocess.Popen[bytes] | None, *, grace_timeout: float = 1.5) -> None:
-    """Terminate a BitTorrent child daemon cleanly on both POSIX and Windows."""
-    if proc is None:
-        return
-    if proc.poll() is None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=grace_timeout)
-        except Exception:
-            pass
-    if proc.poll() is None:
-        if os.name == "nt":
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3.0,
-                    check=False,
-                    creationflags=_WIN_CREATE_NO_WINDOW,
-                )
-            except Exception:
-                pass
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        try:
-            proc.wait(timeout=1.0)
-        except Exception:
-            pass
+    """Terminate a BitTorrent child daemon process tree and close stdio pipes cleanly on POSIX and Windows."""
+    _kill_process_tree(proc, term_timeout=grace_timeout, kill_timeout=1.0)
 
 
 def _supports_extent_falloc(path: Path | str | None = None) -> bool:

@@ -6,10 +6,7 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
-import os
-import sys
 import threading
 import time
 from pathlib import Path
@@ -43,8 +40,17 @@ from .bridge import Bridge
 from .database import Database
 from .downloader import DownloadManager
 from .link_analyzer import extract_urls
-from .proxy_manager import NoHealthyProxyError, redact_proxy_secrets
 from .web_capture import CaptureSessionManager
+from .window_common import (
+    CLI_URL_PREFIXES,
+    MAX_TEXT_IMPORT_BYTES,
+    MAX_TORRENT_IMPORT_BYTES,
+    UNSUPPORTED_IMPORT_BINARY_EXTS,
+    decode_imported_link_bytes,
+    notify_torrent_staged_on_window,
+    open_window_capture_session,
+    shutdown_window_subsystems,
+)
 
 _GtkApplicationWindowBase: Any = Gtk.ApplicationWindow if _HAS_GTK else object
 _GtkApplicationBase: Any = Gtk.Application if _HAS_GTK else object
@@ -63,7 +69,6 @@ class AetherWindow(_GtkApplicationWindowBase):
         self.add_css_class("aether-frameless")
         self.set_icon_name(APP_ID)
 
-        self._drag_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._last_press: tuple[Gdk.Device | None, float, float, int] = (None, 0.0, 0.0, 0)
         self._last_press_mono: float = 0.0
         self._last_n_press: int = 1
@@ -344,10 +349,6 @@ class AetherWindow(_GtkApplicationWindowBase):
                 "window_state_changed",
                 {"maximized": is_max, "fullscreen": is_fs, "tiled": is_tiled},
             )
-
-    def set_drag_region(self, x1: float, x2: float, y1: float, y2: float) -> bool:
-        self._drag_rect = (float(x1), float(x2), float(y1), float(y2))
-        return False
 
     def window_minimize(self) -> bool:
         self.minimize()
@@ -643,57 +644,24 @@ class AetherWindow(_GtkApplicationWindowBase):
         route_spec: Any = None,
         chromium_proxy_endpoint: tuple[str, str, str] | None = None,
     ) -> None:
-        eff_route = route_spec
-        eff_ep = chromium_proxy_endpoint
-        pm = getattr(self.bridge, "_proxy_mgr", None)
-        try:
-            if eff_route is None and hasattr(self.bridge, "_select_capture_route"):
-                eff_route, eff_ep = self.bridge._select_capture_route(
-                    url,
-                    grabbed_id=grabbed_id,
-                    replace_dl_id=replace_download_id,
-                )
-            elif eff_route is not None and eff_ep is None and pm is not None:
-                if not getattr(eff_route, "is_direct", True) and getattr(eff_route, "proxy_url", None):
-                    eff_ep = pm.ensure_chromium_proxy_endpoint(eff_route)
-        except NoHealthyProxyError as exc:
-            msg = (
-                self.bridge._redact_bridge_error(str(exc))
-                if hasattr(self.bridge, "_redact_bridge_error")
-                else redact_proxy_secrets(str(exc))
-            )
-            if hasattr(self.bridge, "emit_event"):
-                self.bridge.emit_event(
-                    "toast",
-                    {
-                        "type": "warning",
-                        "title": "Capture Proxy Unavailable",
-                        "message": msg,
-                    },
-                )
-            return
-        self.capture_manager.open_url(
+        open_window_capture_session(
+            self,
             url,
-            save_dir=save_dir or self.settings.download_dir,
+            save_dir=save_dir,
             grabbed_id=grabbed_id,
             replace_download_id=replace_download_id,
             hidden_first=hidden_first,
             unwrap_mode=unwrap_mode,
             skip_preintercept=skip_preintercept,
-            route_spec=eff_route,
-            proxy_manager=pm,
-            chromium_proxy_endpoint=eff_ep,
+            route_spec=route_spec,
+            chromium_proxy_endpoint=chromium_proxy_endpoint,
         )
 
     def clear_capture_session(self, callback: Callable[[], None] | None = None) -> None:
         self.capture_manager.clear_session_data(on_done=callback)
 
     def _shutdown_resources(self) -> None:
-        """Release every child process, socket and DB handle (close + in-app restart before os.execv).
-
-        Each step is isolated so one failing subsystem can never skip the remaining teardown (which
-        would orphan aria2c / qbittorrent-nox / transmission-daemon / rtorrent / Chromium across restart).
-        """
+        """Release every child process, socket and DB handle (close + in-app restart before os.execv)."""
         if self._resources_shut_down:
             return
         self._resources_shut_down = True
@@ -709,27 +677,7 @@ class AetherWindow(_GtkApplicationWindowBase):
                 pass
             self._clip_handler_id = None
 
-        def _capture_teardown() -> None:
-            cm = self.capture_manager
-            fn = getattr(cm, "shutdown", None)
-            if callable(fn):
-                fn()
-            else:
-                cm.close_window(force=True)
-
-        for step in (
-            self.bridge.shutdown,
-            _capture_teardown,
-            self.downloader.shutdown,
-            self.db.close,
-        ):
-            try:
-                step()
-            except Exception as exc:  # noqa: BLE001 - keep tearing down the rest
-                try:
-                    print(f"AetherDL shutdown step failed: {redact_proxy_secrets(str(exc))}", file=sys.stderr)
-                except Exception:
-                    pass
+        shutdown_window_subsystems(self)
         if self._notif_ready and Notify is not None:
             try:
                 Notify.uninit()
@@ -793,22 +741,10 @@ class AetherApplication(_GtkApplicationBase):
         if args and self._window is not None:
             window = self._window
             resolved_items: list[tuple[str, str, str]] = []
-            _URL_PREFIXES = (
-                "http://",
-                "https://",
-                "hxxp://",
-                "hxxps://",
-                "ftp://",
-                "ftps://",
-                "magnet:",
-                "mega:",
-                "ed2k://",
-                "data:",
-            )
             for arg in args:
                 raw_arg = str(arg or "")
                 low = raw_arg.strip().lower()
-                if low.startswith(_URL_PREFIXES):
+                if low.startswith(CLI_URL_PREFIXES):
                     resolved_items.append(("text", raw_arg, raw_arg))
                     continue
                 local_path: str | None = None
@@ -826,13 +762,6 @@ class AetherApplication(_GtkApplicationBase):
                     resolved_items.append(("text", raw_arg, raw_arg))
 
             def _process_cli_args() -> None:
-                _non_link_exts = {
-                    ".iso", ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst",
-                    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".mp3", ".flac", ".wav", ".ogg",
-                    ".exe", ".msi", ".dll", ".pyd", ".sys", ".bin", ".img", ".cab",
-                    ".deb", ".rpm", ".appimage",
-                    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf",
-                }
                 collected: list[str] = []
                 got_torrent = False
                 for kind, val, raw_arg in resolved_items:
@@ -852,20 +781,16 @@ class AetherApplication(_GtkApplicationBase):
                                 size = p.stat().st_size
                                 ext_low = p.suffix.lower()
                                 if ext_low == ".torrent":
-                                    if size <= 32 * 1024 * 1024:
+                                    if size <= MAX_TORRENT_IMPORT_BYTES:
                                         if window.bridge.grab_torrent_bytes(p.read_bytes(), str(p)) > 0:
                                             got_torrent = True
                                     continue
-                                if ext_low not in _non_link_exts and size <= 16 * 1024 * 1024:
-                                    raw_b = p.read_bytes()
-                                    if raw_b.startswith((b"\xff\xfe", b"\xfe\xff")):
-                                        collected.append(raw_b.decode("utf-16", errors="replace"))
-                                    elif b"\x00" not in raw_b[:4096]:
-                                        enc = "utf-8-sig" if raw_b.startswith(b"\xef\xbb\xbf") else "utf-8"
-                                        collected.append(raw_b.decode(enc, errors="replace"))
+                                if ext_low not in UNSUPPORTED_IMPORT_BINARY_EXTS and size <= MAX_TEXT_IMPORT_BYTES:
+                                    decoded = decode_imported_link_bytes(p.read_bytes())
+                                    if decoded is not None:
+                                        collected.append(decoded)
                             except OSError:
                                 pass
-                            # Never leak a rejected local file path into grab_links_from_text
                             continue
 
                         if is_existing_entry or raw_arg.strip().lower().startswith("file://"):
@@ -873,37 +798,7 @@ class AetherApplication(_GtkApplicationBase):
                     collected.append(raw_arg)
                 joined = "\n".join(collected)
                 if got_torrent:
-                    toast_payload = {
-                        "type": "info",
-                        "title": "Torrent Opened",
-                        "message": "Staged .torrent file in LinkGrabber.",
-                    }
-                    emit_nav = False
-                    emit_toast = False
-                    vlock = getattr(window, "_view_lock", None)
-                    if vlock is not None:
-                        with vlock:
-                            if not getattr(window, "_ui_initialized", False):
-                                if not getattr(window, "_pending_view", ""):
-                                    window._pending_view = "grabber"
-                                if hasattr(window, "_pending_toasts"):
-                                    window._pending_toasts.append(toast_payload)
-                            else:
-                                emit_nav = True
-                                emit_toast = True
-                    else:
-                        if not getattr(window, "_ui_initialized", False):
-                            if not getattr(window, "_pending_view", ""):
-                                window._pending_view = "grabber"
-                            if hasattr(window, "_pending_toasts"):
-                                window._pending_toasts.append(toast_payload)
-                        else:
-                            emit_nav = True
-                            emit_toast = True
-                    if emit_nav:
-                        window.bridge.emit_event("navigate_view", {"view": "grabber"})
-                    if emit_toast:
-                        window.bridge.emit_event("toast", toast_payload)
+                    notify_torrent_staged_on_window(window)
                 if joined.strip():
                     window.bridge.grab_links_from_text(joined, source="cli")
 

@@ -76,7 +76,13 @@
 ];
   const LANGUAGE_CODES = SUPPORTED_LANGUAGES.map((l) => l.code);
   const SUPPORTED_SET = new Set(LANGUAGE_CODES);
-  const TRANSLATIONS = Object.assign({}, global.__AETHER_I18N_DATA || {});
+  const TRANSLATIONS = (global.__AETHER_I18N_DATA = global.__AETHER_I18N_DATA || {});
+
+  function registerTranslations(lang, dict) {
+    const code = String(lang || "").trim().toLowerCase();
+    if (!code || !dict || typeof dict !== "object") return;
+    TRANSLATIONS[code] = Object.assign(TRANSLATIONS[code] || {}, dict);
+  }
 
   let currentSetting = "auto";
 
@@ -233,6 +239,7 @@
     SUPPORTED_LANGUAGES,
     LANGUAGE_CODES,
     TRANSLATIONS,
+    registerTranslations,
     detectSystemLanguage,
     setLanguage,
     getLanguage,

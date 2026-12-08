@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import os
 from pathlib import Path
@@ -18,11 +17,10 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import urlparse
 
 import httpx
 
-from ..archives import _ArchivePasswordError, _is_extractable_archive_name, _split_archive_info
+from ..archives import _ArchivePasswordError, _is_extractable_archive_name
 from ..database import Database
 from ..fs_io import (
     _DownloadCancelled,
@@ -30,9 +28,10 @@ from ..fs_io import (
     _InsufficientDiskSpaceError,
     _safe_rmtree,
     _safe_unlink,
+    _signal_process_group,
 )
 from ..host_resolvers import HostCooldownDetected
-from ..mega_engine import MegaPermanentError, MegaQuotaExceeded, parse_mega_url
+from ..mega_engine import parse_mega_url
 from ..models import AppSettings, DownloadItem
 from ..net_utils import callable_accepts_kwarg, is_loopback_url
 from ..proxy_manager import (
@@ -55,9 +54,7 @@ from .adapters import _ProtocolAdaptersMixin
 from .archive_webkit import _ArchiveAndWebKitMixin
 from .constants import (
     DEBRID_CDN_HINTS,
-    MAX_CHUNK_RETRIES,
     MAX_ROUTE_FAILOVER_HOPS,
-    _HtmlResponseError,
     _PermanentHttpError,
     _QuotaCooldownError,
     _scrub_cookie_header,
@@ -70,7 +67,6 @@ from .hooks import (
     extract_archive,
     get_resolve_file_host_fn,
     is_file_host,
-    load_cookie_jar,
     save_torrent_bytes_to_disk,
 )
 from .http_multichunk import _HttpMultiChunkMixin
@@ -1155,13 +1151,7 @@ class DownloadManager(
             if os.name == "nt":
                 self._kill_process_tree(proc)
             else:
-                killpg_fn = getattr(os, "killpg", None)
-                try:
-                    if callable(killpg_fn):
-                        killpg_fn(proc.pid, signal.SIGTERM)
-                    else:
-                        proc.terminate()
-                except Exception:
+                if not _signal_process_group(proc, signal.SIGTERM):
                     try:
                         proc.terminate()
                     except Exception:
@@ -1174,8 +1164,14 @@ class DownloadManager(
             if rem <= 0.05 and not t.is_alive():
                 continue
             t.join(timeout=rem)
+        proc_deadline = time.monotonic() + 1.0
+        accepts_term_kw = callable_accepts_kwarg(self._kill_process_tree, "term_timeout")
         for proc in procs:
-            self._kill_process_tree(proc)
+            if accepts_term_kw:
+                rem_term = max(0.05, proc_deadline - time.monotonic())
+                self._kill_process_tree(proc, term_timeout=rem_term, kill_timeout=0.3)
+            else:
+                self._kill_process_tree(proc)
         with self._backend_lock:
             self.torrent_rpc.shutdown()
         rec_proc = self._reconnect_proc

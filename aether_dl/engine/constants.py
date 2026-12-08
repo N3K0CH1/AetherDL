@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 
+from ..debrid import DEBRID_CDN_HINTS
 from ..net_utils import sanitize_filename
 
 CHUNK_THRESHOLD_BYTES = 1024 * 1024  # 1 MiB
@@ -35,19 +36,6 @@ SINGLE_CONNECTION_HOSTS: frozenset[str] = frozenset({
     "rg.to",
     "nitroflare",
 })
-
-DEBRID_CDN_HINTS: tuple[str, ...] = (
-    "real-debrid",
-    "rdeb.io",
-    "alldebrid",
-    "debrid.it",
-    "torbox",
-    "tb-cdn",
-    "debrid-link",
-    "debrid.link",
-    "premiumize",
-    "energycdn",
-)
 
 
 def _scrub_cookie_header(headers: dict[str, str] | None) -> dict[str, str]:

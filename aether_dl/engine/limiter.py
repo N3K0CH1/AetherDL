@@ -21,9 +21,8 @@ class SpeedMeter:
     _BUCKET_S = 0.05  # 50ms aggregation buckets keep deque <= ~45 entries even at 10 Gbps
     _EWMA_TAU = 0.6
 
-    def __init__(self, window_s: float = 2.0, alpha: float = 0.35) -> None:
+    def __init__(self, window_s: float = 2.0) -> None:
         self._window_s = max(0.5, float(window_s))
-        self._alpha = alpha
         self._samples: deque[list[float]] = deque()
         self._window_bytes: int = 0
         self._start_ts: float | None = None

@@ -68,6 +68,7 @@ from .common import (
 )
 from .discovery import (
     _BINARY_VERSION_CACHE,
+    _LIBTORRENT_IMPORT_FAILED,
     _find_binary,
     _find_qbittorrent_binary,
     _import_libtorrent,
@@ -129,6 +130,7 @@ __all__ = [
     "TransmissionRpcManager",
     "VALID_TORRENT_ENGINES",
     "_BINARY_VERSION_CACHE",
+    "_LIBTORRENT_IMPORT_FAILED",
     "_MAX_TORRENT_B64_CHARS",
     "_PooledHttpRpcMixin",
     "_RECENT_RPC_PORTS",

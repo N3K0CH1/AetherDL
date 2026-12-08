@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,9 +23,8 @@ from ..archives import (
 from ..fs_io import _DownloadCancelled, _safe_replace, _safe_unlink, _unique_target_path
 from ..models import DownloadItem
 from ..net_utils import infer_category
-from .constants import QUOTA_FLUSH_BYTES, _scrub_cookie_header
+from .constants import _scrub_cookie_header
 from .hooks import detect_archive_encryption, detect_archive_file_encryption, extract_archive
-from .limiter import SpeedMeter
 
 
 class _ArchiveAndWebKitMixin:

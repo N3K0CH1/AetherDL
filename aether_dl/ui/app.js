@@ -8,448 +8,54 @@
 (() => {
   "use strict";
   const UI = (window.AetherUI = window.AetherUI || {});
-  const { callBackend, state, $, $$, t, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatBitrate, formatEta, formatCountdown, MAX_TORRENT_DROP_BYTES, MAX_TEXT_DROP_BYTES, classifyDroppedFile, readDroppedTextFile, safeNumInput, syncCookiesBrowserLabels, canVerifyInApp, joinSavePath, sameSaveDir, downloadFolderTarget, showToast, closeSelectPortal, syncCookiesUi, syncDebridUi, setCookiesStatus, testCookies, syncAllCustomSelects, closeContextMenu, closeTelemetryPopover, openTelemetryPopover, applyLanguageIfChanged, applyVisualSettings, syncPlatformDataset, renderArchivePasswordsList, addArchivePasswordsFromInput, resetClearArchivePwConfirm, updateSetting, renderThroughput, getProxySummary, renderTelemetry, needsArchivePassword, isTargetInsideSelection, _placeColumnCardsPreservingFocus, layoutSettingsMasonry, rebalanceSettingsMasonry, setSettingsGroup, setSettingsCategory, switchView, resetAllArmedConfirms, renderQueueSummary, updateBadges, progressVisualState, buildDownloadCardHtml, patchDownloadCard, renderDownloads, renderGrabber, renderHistory, renderInspector, openModal, closeModal, hostCooldownResetAt, renderQuotasView, resetClearProxiesConfirm, applyProxyPayload, renderProxyList, discoverLocalProxies, testAllProxies, testSingleProxy, renderCommandPalette, openCommandPalette, closeCommandPalette, openBatchGeneratorModal, openShortcutsModal, openEnginesModal, renderUpdaterModal, runUpdatePackages, openUpdaterModal, handleBackendEvent, syncOmnibarEmptyState, runCommand, applyWindowState, closeAllMenus, wireNavigationAndLists } = UI;
+  const {
+    callBackend,
+    state,
+    $,
+    $$,
+    t,
+    formatBytes,
+    formatEta,
+    formatCountdown,
+    classifyDroppedFile,
+    readDroppedTextFile,
+    syncCookiesBrowserLabels,
+    showToast,
+    closeSelectPortal,
+    syncAllCustomSelects,
+    closeContextMenu,
+    closeTelemetryPopover,
+    applyLanguageIfChanged,
+    applyVisualSettings,
+    syncPlatformDataset,
+    renderThroughput,
+    getProxySummary,
+    renderTelemetry,
+    switchView,
+    resetAllArmedConfirms,
+    updateBadges,
+    renderDownloads,
+    renderGrabber,
+    renderHistory,
+    renderInspector,
+    closeModal,
+    hostCooldownResetAt,
+    renderQuotasView,
+    renderProxyList,
+    openCommandPalette,
+    closeCommandPalette,
+    openBatchGeneratorModal,
+    openShortcutsModal,
+    handleBackendEvent,
+    syncOmnibarEmptyState,
+    runCommand,
+    applyWindowState,
+    closeAllMenus,
+    wireNavigationAndLists,
+    wireSettingsAndQuotas,
+  } = UI;
 
-  function wireSettingsDropAndShortcuts() {
-    if ($("#btn-proxy-discover-local")) {
-      $("#btn-proxy-discover-local").addEventListener("click", discoverLocalProxies);
-    }
-    if ($("#btn-proxy-test-all")) {
-      $("#btn-proxy-test-all").addEventListener("click", testAllProxies);
-    }
-    if ($("#btn-proxy-clear")) {
-      const clearProxyBtn = $("#btn-proxy-clear");
-      clearProxyBtn.addEventListener("click", () => {
-        const count = state.proxies.length;
-        if (count === 0) return;
-        const now = Date.now();
-        if (state.clearProxiesConfirmUntil > now) {
-          resetClearProxiesConfirm();
-          callBackend("proxy_clear", {})
-            .then((res) => {
-              state.proxies = [];
-              state.proxySummary = getProxySummary(true);
-              applyProxyPayload(res || { proxies: [] });
-            })
-            .catch((err) => showToast("Clear Proxies Failed", redactProxyDisplay(err.message), "error"));
-          return;
-        }
-        state.clearProxiesConfirmUntil = now + 4000;
-        state.clearProxiesConfirmCount = count;
-        clearProxyBtn.textContent = t("proxy.btn_clear_confirm", "Clear All ({count})?", { count });
-        clearProxyBtn.classList.add("btn-danger-outline");
-        setTimeout(() => {
-          if (state.clearProxiesConfirmUntil && Date.now() >= state.clearProxiesConfirmUntil) {
-            resetClearProxiesConfirm();
-          }
-        }, 4100);
-      });
-    }
-    if ($("#proxy-list")) {
-      $("#proxy-list").addEventListener("change", (e) => {
-        const chk = e.target.closest("[data-proxy-toggle]");
-        if (chk) {
-          const pid = chk.dataset.proxyToggle;
-          const target = state.proxies.find((x) => x.id === pid);
-          if (target) target.enabled = chk.checked;
-          renderProxyList();
-          renderTelemetry();
-          callBackend("proxy_update", { id: pid, patch: { enabled: chk.checked } })
-            .then((res) => applyProxyPayload(res, { mode: "upsert" }))
-            .catch((err) => showToast("Proxy Update Failed", redactProxyDisplay(err.message), "error"));
-        }
-      });
-      $("#proxy-list").addEventListener("click", (e) => {
-        const testBtn = e.target.closest("[data-proxy-test]");
-        if (testBtn) {
-          testSingleProxy(testBtn.dataset.proxyTest);
-          return;
-        }
-        const rmBtn = e.target.closest("[data-proxy-rm]");
-        if (rmBtn) {
-          const pid = rmBtn.dataset.proxyRm;
-          state.proxies = state.proxies.filter((x) => x.id !== pid);
-          state.proxySummary = getProxySummary(true);
-          renderProxyList();
-          renderTelemetry();
-          callBackend("proxy_remove", { id: pid })
-            .then((res) => applyProxyPayload(res))
-            .catch((err) => showToast("Proxy Remove Failed", redactProxyDisplay(err.message), "error"));
-        }
-      });
-    }
-    if ($("#set-dual-stack-failover")) {
-      $("#set-dual-stack-failover").addEventListener("change", (e) =>
-        updateSetting({ dual_stack_failover: e.target.checked })
-      );
-    }
-    if ($("#set-auto-discover-proxies")) {
-      $("#set-auto-discover-proxies").addEventListener("change", (e) =>
-        updateSetting({ auto_discover_local_proxies: e.target.checked })
-      );
-    }
-    if ($("#set-proxy-bypass-debrid")) {
-      $("#set-proxy-bypass-debrid").addEventListener("change", (e) =>
-        updateSetting({ proxy_bypass_debrid: e.target.checked })
-      );
-    }
-    if ($("#set-proxy-capture-affinity")) {
-      $("#set-proxy-capture-affinity").addEventListener("change", (e) =>
-        updateSetting({ proxy_capture_affinity: e.target.checked })
-      );
-    }
-    if ($("#set-capture-auto-advance")) {
-      $("#set-capture-auto-advance").addEventListener("change", (e) =>
-        updateSetting({ capture_auto_advance: e.target.checked })
-      );
-    }
-    if ($("#set-proxy-hosts-filter")) {
-      $("#set-proxy-hosts-filter").addEventListener("change", (e) =>
-        updateSetting({ proxy_hosts_filter: e.target.value.trim() })
-      );
-    }
-    if ($("#set-reconnect-enabled")) {
-      $("#set-reconnect-enabled").addEventListener("change", (e) =>
-        updateSetting({ reconnect_enabled: e.target.checked })
-      );
-    }
-    if ($("#set-reconnect-wait-active")) {
-      $("#set-reconnect-wait-active").addEventListener("change", (e) =>
-        updateSetting({ reconnect_wait_for_active: e.target.checked })
-      );
-    }
-    if ($("#set-reconnect-command")) {
-      $("#set-reconnect-command").addEventListener("change", (e) =>
-        updateSetting({ reconnect_command: e.target.value.trim() })
-      );
-    }
-    if ($("#btn-reconnect-test")) {
-      $("#btn-reconnect-test").addEventListener("click", () => {
-        if (state.reconnectingTest) return;
-        const cmdEl = $("#set-reconnect-command");
-        const cmdVal = cmdEl ? cmdEl.value.trim() : (state.settings.reconnect_command || "");
-        const btn = $("#btn-reconnect-test");
-        state.reconnectingTest = true;
-        if (btn) btn.disabled = true;
-        const saveFirst = cmdVal !== (state.settings.reconnect_command || "")
-          ? updateSetting({ reconnect_command: cmdVal })
-          : Promise.resolve();
-        saveFirst
-          .then(() => callBackend("reconnect_test", {}))
-          .then((res) => {
-            showToast(
-              res && res.ok === false ? "Reconnect Failed" : "Reconnect Command Executed",
-              (res && res.message) || "Reconnect test finished.",
-              res && res.ok === false ? "error" : "success"
-            );
-          })
-          .catch((err) => showToast("Reconnect Failed", redactProxyDisplay(err.message), "error"))
-          .finally(() => {
-            state.reconnectingTest = false;
-            if (btn) btn.disabled = false;
-          });
-      });
-    }
-    if ($("#proxy-advanced-details")) {
-      $("#proxy-advanced-details").addEventListener("toggle", () => {
-        if (state.activeView === "settings") {
-          window.requestAnimationFrame(() => rebalanceSettingsMasonry());
-        }
-      });
-    }
-    $("#btn-browse-dir").addEventListener("click", () => {
-      callBackend("pick_folder", { initial: state.settings.download_dir })
-        .then((res) => {
-          if (res && res.path) updateSetting({ download_dir: res.path });
-        })
-        .catch(() => {});
-    });
-    $("#set-auto-extract").addEventListener("change", (e) => updateSetting({ auto_extract: e.target.checked }));
-    if ($("#btn-add-archive-pw")) {
-      $("#btn-add-archive-pw").addEventListener("click", addArchivePasswordsFromInput);
-    }
-    if ($("#set-archive-pw-input")) {
-      const pwArea = $("#set-archive-pw-input");
-      pwArea.addEventListener("input", () => {
-        pwArea.style.height = "auto";
-        pwArea.style.height = `${Math.min(96, Math.max(36, pwArea.scrollHeight))}px`;
-      });
-      pwArea.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.shiftKey) {
-          e.preventDefault();
-          addArchivePasswordsFromInput();
-        }
-      });
-    }
-    if ($("#btn-toggle-archive-pw-mask")) {
-      $("#btn-toggle-archive-pw-mask").addEventListener("click", () => {
-        state.showArchivePasswords = !state.showArchivePasswords;
-        renderArchivePasswordsList();
-      });
-    }
-    if ($("#btn-clear-archive-pw")) {
-      const clearPwBtn = $("#btn-clear-archive-pw");
-      clearPwBtn.addEventListener("click", () => {
-        const now = Date.now();
-        if (state.clearArchivePwConfirmUntil > now) {
-          resetClearArchivePwConfirm();
-          updateSetting({ archive_passwords: [] });
-          return;
-        }
-        state.clearArchivePwConfirmUntil = now + 4000;
-        clearPwBtn.textContent = t("settings.pw.clear_confirm", "Clear All?");
-        clearPwBtn.classList.add("btn-danger-outline");
-        setTimeout(() => {
-          if (state.clearArchivePwConfirmUntil && Date.now() >= state.clearArchivePwConfirmUntil) {
-            resetClearArchivePwConfirm();
-          }
-        }, 4100);
-      });
-    }
-    $("#set-max-concurrent").addEventListener("input", (e) => {
-      if ($("#val-max-concurrent")) $("#val-max-concurrent").textContent = e.target.value;
-      if ($("#pill-max-concurrent")) $("#pill-max-concurrent").textContent = e.target.value;
-    });
-    $("#set-max-concurrent").addEventListener("change", (e) => updateSetting({ max_concurrent: Number(e.target.value) }));
-    $("#set-chunks").addEventListener("input", (e) => {
-      const v = safeNumInput(e.target, 1, 32, 3);
-      if ($("#val-chunks")) $("#val-chunks").textContent = v;
-      if ($("#pill-chunks")) $("#pill-chunks").textContent = v;
-    });
-    $("#set-chunks").addEventListener("change", (e) =>
-      updateSetting({ chunks_per_download: safeNumInput(e.target, 1, 32, 3) })
-    );
-    $("#set-speed-limit").addEventListener("change", (e) =>
-      updateSetting({ speed_limit_kbps: safeNumInput(e.target, 0, null, 0) })
-    );
-    $("#set-clipboard-monitor").addEventListener("change", (e) => updateSetting({ clipboard_monitor: e.target.checked }));
-    $("#set-deep-scan").addEventListener("change", (e) => updateSetting({ deep_page_scan: e.target.checked }));
-    $("#set-auto-start-direct").addEventListener("change", (e) => updateSetting({ auto_start_direct: e.target.checked }));
-    if ($("#set-auto-open-capture")) {
-      $("#set-auto-open-capture").addEventListener("change", (e) => updateSetting({ auto_open_capture: e.target.checked }));
-    }
-    if ($("#set-capture-browser")) {
-      $("#set-capture-browser").addEventListener("change", (e) => updateSetting({ capture_browser: e.target.value }));
-    }
-    if ($("#btn-clear-capture-session")) {
-      $("#btn-clear-capture-session").addEventListener("click", () => {
-        callBackend("capture_clear_session")
-          .then(() => showToast("Capture Session Cleared", "In-app browser verification cookies and cache cleared.", "success"))
-          .catch((err) => showToast("Clear Failed", err.message, "error"));
-      });
-    }
-    $("#set-default-quality").addEventListener("change", (e) => updateSetting({ default_quality: e.target.value }));
-    $("#set-cookies-browser").addEventListener("change", (e) => {
-      setCookiesStatus(t("settings.browser.not_tested", "Not tested yet"), "");
-      Promise.resolve(updateSetting({ cookies_browser: e.target.value })).then(() => {
-        syncCookiesUi();
-        const v = e.target.value;
-        if (v !== "none" && (v !== "file" || state.settings.cookies_file)) testCookies();
-      });
-    });
-    $("#btn-browse-cookies").addEventListener("click", () => {
-      callBackend("pick_cookies_file", {})
-        .then((res) => {
-          if (res && res.path) {
-            $("#set-cookies-file").value = res.path;
-            Promise.resolve(updateSetting({ cookies_file: res.path })).then(testCookies);
-          }
-        })
-        .catch(() => {});
-    });
-    $("#btn-test-cookies").addEventListener("click", testCookies);
-    $("#set-glow-intensity").addEventListener("change", (e) => updateSetting({ glow_intensity: e.target.value }));
-    if ($("#set-card-density")) {
-      $("#set-card-density").addEventListener("change", (e) => updateSetting({ card_density: e.target.value }));
-    }
-    $("#set-notifications").addEventListener("change", (e) => updateSetting({ notifications: e.target.checked }));
-    $("#set-show-graph").addEventListener("change", (e) => updateSetting({ show_speed_graph: e.target.checked }));
-    if ($("#set-quota-auto-resume")) {
-      $("#set-quota-auto-resume").addEventListener("change", (e) => updateSetting({ quota_auto_resume: e.target.checked }));
-    }
-    if ($("#quotas-tab-auto-resume")) {
-      $("#quotas-tab-auto-resume").addEventListener("change", (e) => updateSetting({ quota_auto_resume: e.target.checked }));
-    }
-    $$("#view-quotas .quota-filter-pill").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        $$("#view-quotas .quota-filter-pill").forEach((p) => p.classList.remove("active"));
-        btn.classList.add("active");
-        state.quotaFilter = btn.dataset.qfilter || "all";
-        renderQuotasView();
-      });
-    });
-    if ($("#search-quotas")) {
-      $("#search-quotas").addEventListener("input", (e) => {
-        state.searchQuotas = e.target.value;
-        renderQuotasView();
-      });
-    }
-    if ($("#btn-quotas-refresh")) {
-      $("#btn-quotas-refresh").addEventListener("click", () => {
-        callBackend("quotas_get")
-          .then((snap) => {
-            if (snap) state.quotas = snap;
-            renderTelemetry();
-            updateBadges();
-            renderQuotasView();
-          })
-          .catch((err) => showToast("Quota Refresh Failed", err.message, "error"));
-      });
-    }
-    if ($("#quotas-list")) {
-      $("#quotas-list").addEventListener("click", (e) => {
-        if (e.target.closest("[data-quota-reset-filter]")) {
-          state.quotaFilter = "all";
-          state.searchQuotas = "";
-          if ($("#search-quotas")) $("#search-quotas").value = "";
-          $$("#view-quotas .quota-filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.qfilter === "all"));
-          renderQuotasView();
-          return;
-        }
-        const clr = e.target.closest("[data-clear-quota]");
-        if (clr) {
-          callBackend("quotas_clear_cooldown", { host_key: clr.dataset.clearQuota })
-            .then((snap) => {
-              if (snap) state.quotas = snap;
-              renderTelemetry();
-              updateBadges();
-              renderQuotasView();
-            })
-            .catch((err) => showToast("Clear Cooldown Failed", err.message, "error"));
-          return;
-        }
-        const rst = e.target.closest("[data-reset-quota-usage]");
-        if (rst) {
-          callBackend("quotas_reset_usage", { host_key: rst.dataset.resetQuotaUsage })
-            .then((snap) => {
-              if (snap) state.quotas = snap;
-              renderTelemetry();
-              updateBadges();
-              renderQuotasView();
-            })
-            .catch((err) => showToast("Reset Usage Failed", err.message, "error"));
-        }
-      });
-    }
-    if ($("#set-torrent-engine")) {
-      $("#set-torrent-engine").addEventListener("change", (e) => updateSetting({ torrent_engine: e.target.value }));
-    }
-    if ($("#set-torrent-upload-limit")) {
-      $("#set-torrent-upload-limit").addEventListener("change", (e) =>
-        updateSetting({ torrent_upload_limit_kbps: safeNumInput(e.target, 0, null, 0) })
-      );
-    }
-    if ($("#set-torrent-seed-ratio")) {
-      $("#set-torrent-seed-ratio").addEventListener("change", (e) =>
-        updateSetting({ torrent_seed_ratio: safeNumInput(e.target, 0, null, 0) })
-      );
-    }
-    if ($("#set-torrent-seed-time")) {
-      $("#set-torrent-seed-time").addEventListener("change", (e) =>
-        updateSetting({ torrent_seed_time_mins: safeNumInput(e.target, 0, null, 0) })
-      );
-    }
-    if ($("#set-torrent-max-peers")) {
-      $("#set-torrent-max-peers").addEventListener("change", (e) =>
-        updateSetting({ torrent_max_peers: safeNumInput(e.target, 10, 500, 100) })
-      );
-    }
-    if ($("#set-torrent-listen-port")) {
-      $("#set-torrent-listen-port").addEventListener("change", (e) =>
-        updateSetting({ torrent_listen_port: safeNumInput(e.target, 1024, 65535, 6881) })
-      );
-    }
-    if ($("#set-torrent-enable-dht")) {
-      $("#set-torrent-enable-dht").addEventListener("change", (e) => updateSetting({ torrent_enable_dht: e.target.checked }));
-    }
-    if ($("#set-torrent-require-encryption")) {
-      $("#set-torrent-require-encryption").addEventListener("change", (e) => updateSetting({ torrent_require_encryption: e.target.checked }));
-    }
-    if ($("#set-torrent-sequential")) {
-      $("#set-torrent-sequential").addEventListener("change", (e) => updateSetting({ torrent_sequential: e.target.checked }));
-    }
-    if ($("#set-debrid-provider")) {
-      $("#set-debrid-provider").addEventListener("change", (e) => {
-        updateSetting({ debrid_provider: e.target.value });
-        syncDebridUi();
-        const stEl = $("#debrid-test-status");
-        if (stEl) {
-          stEl.textContent = t("settings.debrid.enter_key_hint", "Enter key and click Test Key to verify account");
-          stEl.style.color = "";
-        }
-      });
-    }
-    let debridKeySaveTimer = null;
-    if ($("#set-debrid-api-key")) {
-      $("#set-debrid-api-key").addEventListener("input", (e) => {
-        if (debridKeySaveTimer) clearTimeout(debridKeySaveTimer);
-        const val = e.target.value.trim();
-        debridKeySaveTimer = setTimeout(() => {
-          debridKeySaveTimer = null;
-          if (val !== (state.settings.debrid_api_key || "")) {
-            updateSetting({ debrid_api_key: val });
-          }
-        }, 600);
-      });
-      $("#set-debrid-api-key").addEventListener("change", (e) => {
-        if (debridKeySaveTimer) {
-          clearTimeout(debridKeySaveTimer);
-          debridKeySaveTimer = null;
-        }
-        updateSetting({ debrid_api_key: e.target.value.trim() });
-      });
-    }
-    if ($("#btn-toggle-debrid-key")) {
-      $("#btn-toggle-debrid-key").addEventListener("click", () => {
-        const keyInput = $("#set-debrid-api-key");
-        const btn = $("#btn-toggle-debrid-key");
-        if (!keyInput || !btn) return;
-        const hidden = keyInput.type === "password";
-        keyInput.type = hidden ? "text" : "password";
-        btn.textContent = hidden ? t("common.hide", "Hide") : t("common.show", "Show");
-      });
-    }
-    if ($("#set-premium-multi-chunk")) {
-      $("#set-premium-multi-chunk").addEventListener("change", (e) =>
-        updateSetting({ premium_multi_chunk: e.target.checked })
-      );
-    }
-    if ($("#btn-test-debrid")) {
-      $("#btn-test-debrid").addEventListener("click", () => {
-        const prov = ($("#set-debrid-provider") && $("#set-debrid-provider").value) || state.settings.debrid_provider;
-        const key = ($("#set-debrid-api-key") && $("#set-debrid-api-key").value.trim()) || state.settings.debrid_api_key || "";
-        const btn = $("#btn-test-debrid");
-        const stEl = $("#debrid-test-status");
-        if (btn) btn.disabled = true;
-        if (stEl) {
-          stEl.textContent = t("settings.debrid.verifying", "Verifying key…");
-          stEl.style.color = "";
-        }
-        const needsSave =
-          prov !== (state.settings.debrid_provider || "none") ||
-          key !== (state.settings.debrid_api_key || "");
-        (needsSave ? updateSetting({ debrid_provider: prov, debrid_api_key: key }) : Promise.resolve()).then(() =>
-          callBackend("debrid_test", { provider: prov, api_key: key })
-        ).then((res) => {
-          if (stEl) {
-            stEl.textContent = res.message || (res.ok ? t("settings.debrid.connected", "Connected") : t("dl.status.failed", "Failed"));
-            stEl.style.color = res.ok ? "var(--accent-emerald)" : "var(--accent-rose)";
-          }
-        }).catch((err) => {
-          if (stEl) {
-            stEl.textContent = redactProxyDisplay(err.message);
-            stEl.style.color = "var(--accent-rose)";
-          }
-        }).finally(() => {
-          if (btn) btn.disabled = false;
-        });
-      });
-    }
-    $("#btn-open-updater").addEventListener("click", () => openUpdaterModal());
-    $$("[data-theme-pick]").forEach((btn) => {
-      btn.addEventListener("click", () => updateSetting({ theme: btn.dataset.themePick }));
-    });
-
+  function wireShellOverlaysDropAndShortcuts() {
     // Inspector & Modal close
     const closeInspector = () => {
       state.inspectedId = null;
@@ -968,7 +574,8 @@
 
   function wireUI() {
     wireNavigationAndLists();
-    wireSettingsDropAndShortcuts();
+    wireSettingsAndQuotas();
+    wireShellOverlaysDropAndShortcuts();
   }
 
   // ---------------- Boot ----------------
@@ -994,7 +601,6 @@
         state.activeCount = data.active_count || 0;
         state.queuedCount = data.queued_count || 0;
         state.diskFreeBytes = data.disk_free_bytes || 0;
-        state.diskTotalBytes = data.disk_total_bytes || 0;
         state.speedHistory = data.speed_history || state.speedHistory;
         state.engines = data.engines || [];
         state.torrentEngines = data.torrent_engines || null;
@@ -1046,60 +652,58 @@
 
   if (typeof window !== "undefined" && typeof window.__AETHER_TEST_HOOK__ === "function") {
     window.__AETHER_TEST_HOOK__({
-      state,
-      t,
-      needsArchivePassword,
-      canVerifyInApp,
-      isTargetInsideSelection,
-      handleBackendEvent,
-      renderUpdaterModal,
-      runUpdatePackages,
-      layoutSettingsMasonry,
-      rebalanceSettingsMasonry,
-      setSettingsGroup,
-      setSettingsCategory,
-      _placeColumnCardsPreservingFocus,
-      renderHistory,
-      renderInspector,
-      renderGrabber,
-      renderThroughput,
-      renderQuotasView,
-      renderProxyList,
-      applyProxyPayload,
-      redactProxyDisplay,
-      routeChipHtml,
-      openCommandPalette,
-      closeCommandPalette,
-      renderCommandPalette,
-      openModal,
-      closeModal,
-      switchView,
-      updateSetting,
-      addArchivePasswordsFromInput,
-      openTelemetryPopover,
-      closeTelemetryPopover,
-      buildDownloadCardHtml,
-      patchDownloadCard,
-      updateBadges,
-      renderQueueSummary,
-      openEnginesModal,
-      syncPlatformDataset,
-      joinSavePath,
-      sameSaveDir,
-      closeSelectPortal,
-      finiteNonNeg,
-      formatBytes,
-      formatBitrate,
-      formatEta,
-      formatCountdown,
-      MAX_TORRENT_DROP_BYTES,
-      MAX_TEXT_DROP_BYTES,
-      classifyDroppedFile,
-      applyWindowState,
-      downloadFolderTarget,
-      progressVisualState,
+      state: UI.state,
+      t: UI.t,
+      needsArchivePassword: UI.needsArchivePassword,
+      canVerifyInApp: UI.canVerifyInApp,
+      isTargetInsideSelection: UI.isTargetInsideSelection,
+      handleBackendEvent: UI.handleBackendEvent,
+      renderUpdaterModal: UI.renderUpdaterModal,
+      runUpdatePackages: UI.runUpdatePackages,
+      layoutSettingsMasonry: UI.layoutSettingsMasonry,
+      rebalanceSettingsMasonry: UI.rebalanceSettingsMasonry,
+      setSettingsGroup: UI.setSettingsGroup,
+      setSettingsCategory: UI.setSettingsCategory,
+      _placeColumnCardsPreservingFocus: UI._placeColumnCardsPreservingFocus,
+      renderHistory: UI.renderHistory,
+      renderInspector: UI.renderInspector,
+      renderGrabber: UI.renderGrabber,
+      renderThroughput: UI.renderThroughput,
+      renderQuotasView: UI.renderQuotasView,
+      renderProxyList: UI.renderProxyList,
+      applyProxyPayload: UI.applyProxyPayload,
+      redactProxyDisplay: UI.redactProxyDisplay,
+      routeChipHtml: UI.routeChipHtml,
+      openCommandPalette: UI.openCommandPalette,
+      closeCommandPalette: UI.closeCommandPalette,
+      renderCommandPalette: UI.renderCommandPalette,
+      openModal: UI.openModal,
+      closeModal: UI.closeModal,
+      switchView: UI.switchView,
+      updateSetting: UI.updateSetting,
+      addArchivePasswordsFromInput: UI.addArchivePasswordsFromInput,
+      openTelemetryPopover: UI.openTelemetryPopover,
+      closeTelemetryPopover: UI.closeTelemetryPopover,
+      buildDownloadCardHtml: UI.buildDownloadCardHtml,
+      patchDownloadCard: UI.patchDownloadCard,
+      updateBadges: UI.updateBadges,
+      renderQueueSummary: UI.renderQueueSummary,
+      openEnginesModal: UI.openEnginesModal,
+      syncPlatformDataset: UI.syncPlatformDataset,
+      joinSavePath: UI.joinSavePath,
+      sameSaveDir: UI.sameSaveDir,
+      closeSelectPortal: UI.closeSelectPortal,
+      finiteNonNeg: UI.finiteNonNeg,
+      formatBytes: UI.formatBytes,
+      formatBitrate: UI.formatBitrate,
+      formatEta: UI.formatEta,
+      formatCountdown: UI.formatCountdown,
+      MAX_TORRENT_DROP_BYTES: UI.MAX_TORRENT_DROP_BYTES,
+      MAX_TEXT_DROP_BYTES: UI.MAX_TEXT_DROP_BYTES,
+      classifyDroppedFile: UI.classifyDroppedFile,
+      applyWindowState: UI.applyWindowState,
+      downloadFolderTarget: UI.downloadFolderTarget,
+      progressVisualState: UI.progressVisualState,
     });
   }
-
-  Object.assign(UI, { wireSettingsDropAndShortcuts, wireUI });
 })();

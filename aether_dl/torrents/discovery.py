@@ -17,7 +17,6 @@ import site
 import subprocess
 import sys
 import threading
-from pathlib import Path
 from typing import Any
 
 try:
@@ -43,8 +42,6 @@ from .bencode import (
     parse_torrent_bytes,
 )
 from .common import (
-    MAX_MAGNET_TORRENT_BYTES,
-    TORRENT_ENGINE_PRIORITY,
     VALID_TORRENT_ENGINES,
     _max_magnet_torrent_bytes,
     _read_bounded_torrent_bytes,
@@ -56,6 +53,33 @@ _VERSION_CACHE_LOCK = threading.Lock()
 _BINARY_VERSION_CACHE: dict[tuple[str, int, str], str] = {}
 _LIBTORRENT_IMPORT_LOCK = threading.Lock()
 _LIBTORRENT_IMPORT_FAILED = False
+_LT_IMPORT_FAILED_BASELINE = False
+
+
+def _sync_libtorrent_import_failed(val: bool) -> None:
+    global _LIBTORRENT_IMPORT_FAILED, _LT_IMPORT_FAILED_BASELINE
+    flag = bool(val)
+    _LIBTORRENT_IMPORT_FAILED = flag
+    _LT_IMPORT_FAILED_BASELINE = flag
+    for mod_name in ("aether_dl.torrent_engine", "aether_dl.torrents"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            setattr(mod, "_LIBTORRENT_IMPORT_FAILED", flag)
+
+
+def _read_libtorrent_import_failed() -> bool:
+    baseline = _LT_IMPORT_FAILED_BASELINE
+    if bool(_LIBTORRENT_IMPORT_FAILED) != baseline:
+        _sync_libtorrent_import_failed(_LIBTORRENT_IMPORT_FAILED)
+        return _LIBTORRENT_IMPORT_FAILED
+    for mod_name in ("aether_dl.torrent_engine", "aether_dl.torrents"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            ext_val = getattr(mod, "_LIBTORRENT_IMPORT_FAILED", baseline)
+            if isinstance(ext_val, bool) and ext_val != baseline:
+                _sync_libtorrent_import_failed(ext_val)
+                return ext_val
+    return _LIBTORRENT_IMPORT_FAILED
 
 _ORIG_PLATFORM_FIND_BINARY = _platform_find_binary
 _ORIG_PLATFORM_SEARCH_PREFIXES = _platform_search_prefixes
@@ -129,7 +153,6 @@ def _find_qbittorrent_binary() -> str | None:
 
 def _import_libtorrent() -> Any | None:
     """Import python-libtorrent (libtorrent-rasterbar) across distro, Homebrew, Nix & user paths."""
-    global _LIBTORRENT_IMPORT_FAILED
     if "libtorrent" in sys.modules:
         return sys.modules["libtorrent"]
     try:
@@ -141,7 +164,7 @@ def _import_libtorrent() -> Any | None:
     with _LIBTORRENT_IMPORT_LOCK:
         if "libtorrent" in sys.modules:
             return sys.modules["libtorrent"]
-        if _LIBTORRENT_IMPORT_FAILED:
+        if _read_libtorrent_import_failed():
             return None
 
         ver = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -218,7 +241,7 @@ def _import_libtorrent() -> Any | None:
                         sys.path.remove(norm)
                     except ValueError:
                         pass
-        _LIBTORRENT_IMPORT_FAILED = True
+        _sync_libtorrent_import_failed(True)
         return None
 
 
@@ -349,10 +372,9 @@ def _probe_binary_version(cmd: list[str], fallback: str = "Installed") -> str:
 
 def detect_torrent_engines(preferred: str = "auto", *, force_refresh: bool = False) -> dict[str, Any]:
     """Probe all supported BitTorrent variants and determine best + active engine."""
-    global _LIBTORRENT_IMPORT_FAILED
     if force_refresh:
         with _LIBTORRENT_IMPORT_LOCK:
-            _LIBTORRENT_IMPORT_FAILED = False
+            _sync_libtorrent_import_failed(False)
     pref = (preferred or "auto").strip().lower()
     if pref not in VALID_TORRENT_ENGINES:
         pref = "auto"

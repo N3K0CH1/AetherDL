@@ -8,7 +8,7 @@
 (() => {
   "use strict";
   const UI = (window.AetherUI = window.AetherUI || {});
-  const { callBackend, state, $, $$, t, redactProxyDisplay, canVerifyInApp, joinSavePath, downloadFolderTarget, showToast, closeSelectPortal, closeContextMenu, showContextMenu, closeTelemetryPopover, openTelemetryPopover, updateSetting, pendingGrabNamePromises, isTargetInsideSelection, layoutSettingsMasonry, setSettingsGroup, syncActiveCategoryChips, clearCategoryFilter, resetRemoveConfirm, switchView, handleClearCompletedClick, handleGrabberClearClick, getVisibleGrabbedItems, renderQueueSummary, updateBadges, getActiveSelectTrigger, renderDownloads, renderGrabber, renderHistory, inspectDownload, renderInspector, openArchivePasswordModal, applyProxyPayload, addProxiesFromBulkInput, testAllProxies, renderCommandPalette, openCommandPalette, closeCommandPalette, executeCommandPaletteSelection, openQuotasModal, openCapturePromptModal, openBatchGeneratorModal, openAboutModal, openShortcutsModal, openEnginesModal, openUpdaterModal } = UI;
+  const { callBackend, state, $, $$, t, canVerifyInApp, joinSavePath, downloadFolderTarget, showToast, closeSelectPortal, closeContextMenu, showContextMenu, closeTelemetryPopover, openTelemetryPopover, updateSetting, pendingGrabNamePromises, isTargetInsideSelection, layoutSettingsMasonry, setSettingsGroup, syncActiveCategoryChips, clearCategoryFilter, resetRemoveConfirm, switchView, handleClearCompletedClick, handleGrabberClearClick, getVisibleGrabbedItems, renderQueueSummary, updateBadges, getActiveSelectTrigger, renderDownloads, renderGrabber, renderHistory, inspectDownload, renderInspector, openArchivePasswordModal, testAllProxies, renderCommandPalette, openCommandPalette, closeCommandPalette, executeCommandPaletteSelection, openQuotasModal, openCapturePromptModal, openBatchGeneratorModal, openAboutModal, openShortcutsModal, openEnginesModal, openUpdaterModal } = UI;
 
   // ---------------- Commands & Event Listeners ----------------
   function syncOmnibarEmptyState() {
@@ -1317,33 +1317,7 @@
           .catch(() => {});
       }
     });
-
-    // Settings controls
-    if ($("#set-language")) {
-      $("#set-language").addEventListener("change", (e) => updateSetting({ language: e.target.value }));
-    }
-    if ($("#set-proxy-mode")) {
-      $("#set-proxy-mode").addEventListener("change", (e) => updateSetting({ proxy_mode: e.target.value }));
-    }
-    $$("[data-proxy-preset]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        callBackend("proxy_add_preset", { preset: btn.dataset.proxyPreset })
-          .then((res) => applyProxyPayload(res, { mode: "upsert" }))
-          .catch((err) => showToast("Preset Error", redactProxyDisplay(err.message), "error"));
-      });
-    });
-    if ($("#btn-proxy-add")) {
-      $("#btn-proxy-add").addEventListener("click", addProxiesFromBulkInput);
-    }
-    if ($("#proxy-bulk-input")) {
-      $("#proxy-bulk-input").addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-          e.preventDefault();
-          addProxiesFromBulkInput();
-        }
-      });
-    }
   }
 
-  Object.assign(UI, { syncOmnibarEmptyState, submitOmnibar, INLINE_MENU_TOGGLES, runCommand, applyWindowState, closeAllMenus, wireNavigationAndLists });
+  Object.assign(UI, { syncOmnibarEmptyState, runCommand, applyWindowState, closeAllMenus, wireNavigationAndLists });
 })();

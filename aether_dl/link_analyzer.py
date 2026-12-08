@@ -14,13 +14,12 @@ import itertools
 import mimetypes
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -36,25 +35,15 @@ from . import torrent_engine as _torrent_engine
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .fs_io import _safe_which
 from .net_utils import (
-    ALL_DOWNLOAD_EXTS,
-    ARCHIVE_EXTS,
-    AUDIO_EXTS,
-    DOCUMENT_EXTS,
-    IMAGE_EXTS,
-    SOFTWARE_EXTS,
     USER_AGENT,
-    VIDEO_EXTS,
     callable_accepts_kwarg,
     detect_captcha_or_challenge,
-    extract_probe_info,
-    extract_proxy_secret_variants as _extract_proxy_secret_variants,
     filename_from_url,
     infer_category,
     is_direct_extension,
     is_loopback_url as _is_loopback_url,
     normalize_proxy_url as _normalize_proxy_url,
     origin_referer,
-    parse_content_disposition,
     probe_http,
     redact_proxy_error as _redact_proxy_error,
     sanitize_filename,
@@ -65,13 +54,6 @@ try:
     import yt_dlp
 except ImportError:  # pragma: no cover
     yt_dlp = None  # type: ignore[assignment]
-
-
-# Re-export net_utils aliases for callers/tests
-_probe_http = probe_http
-_extract_probe_info = extract_probe_info
-_filename_from_url = filename_from_url
-_is_direct_extension = is_direct_extension
 
 
 def _call_analyze_torrent_source(
@@ -561,8 +543,6 @@ def expand_url_pattern(url: str, max_items: int = 200) -> list[str]:
         ranges.append((match, start_n, end_n, width))
 
     # Build literal segments & token lists left-to-right so Cartesian product reads naturally
-    import itertools
-
     literals: list[str] = []
     token_lists: list[list[str]] = []
     pos = 0
@@ -2211,7 +2191,6 @@ def get_engine_status(
 ) -> list[dict[str, Any]]:
     """Return installed engines and CLI tools for Help -> Supported Engines."""
     runtimes = detect_js_runtimes()
-    deno_info = runtimes.get("deno")
     js_label = ", ".join(f"{k} ({Path(v['path']).name})" for k, v in runtimes.items()) if runtimes else "Missing"
 
     engines: list[dict[str, Any]] = [
@@ -2304,7 +2283,7 @@ def get_engine_status(
         {
             "name": "JavaScript Runtime (YouTube EJS)",
             "available": bool(runtimes),
-            "version": "Installed: " + js_label if deno_info or runtimes else "Missing (install deno)",
+            "version": "Installed: " + js_label if runtimes else "Missing (install deno)",
             "role": "Solves YouTube JS challenges so cookie-authenticated downloads work",
         }
     )

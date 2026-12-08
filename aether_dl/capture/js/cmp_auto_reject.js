@@ -5,9 +5,8 @@
  */
 
 (() => {
-  const hasHumanGate = () => !!document.querySelector(
-    'iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"],iframe[src*="hcaptcha"],iframe[src*="recaptcha"],iframe[src*="arkoselabs"],iframe[src*="funcaptcha"],iframe[src*="geetest"],iframe[src*="friendlycaptcha"],.cf-turnstile,.h-captcha,.g-recaptcha,.frc-captcha,altcha-widget,#cf-challenge-running,#challenge-running,#challenge-stage,.captcha_code,input[name="cf-turnstile-response"],[id^="cf-chl-widget-"]'
-  );
+  /* __AETHER_CAP_PRELUDE__ */
+  const hasHumanGate = () => !!document.querySelector(GATE_SEL);
   const clickReject = () => {
     if (hasHumanGate()) return true;
     const els = document.querySelectorAll('button, a, [role="button"]');

@@ -19,6 +19,7 @@ from .js_loader import (
     ANTI_OVERLAY_POPUP_GUARD_JS,
     CHROMIUM_NEW_DOC_GUARD_JS,
     CMP_AUTO_REJECT_JS,
+    CMP_CSS_INJECTOR_JS,
     CMP_HIDE_CSS,
     FLOW_ASSISTANT_PROBE_JS,
     HIDDEN_PROBE_JS,
@@ -57,7 +58,8 @@ from .policy import (
     should_keep_browser_stream,
     should_use_hidden_first,
 )
-from .webkit_manager import AetherCaptureWindow, CaptureSessionManager, _session_dirs
+from .session_manager import CaptureSessionManager
+from .webkit_manager import AetherCaptureWindow, _session_dirs
 
 __all__ = [
     "ANTI_OVERLAY_POPUP_GUARD_JS",
@@ -66,6 +68,7 @@ __all__ = [
     "CDP_BLOCKED_AD_URL_PATTERNS",
     "CHROMIUM_NEW_DOC_GUARD_JS",
     "CMP_AUTO_REJECT_JS",
+    "CMP_CSS_INJECTOR_JS",
     "CMP_HIDE_CSS",
     "CONTENT_BLOCKER_RULES_JSON",
     "CaptureSessionManager",

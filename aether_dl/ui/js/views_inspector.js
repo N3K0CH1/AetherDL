@@ -511,7 +511,7 @@
 
     const setEmptyGrabberHtml = (emptyHtml) => {
       const emptySig = `empty@@${emptyHtml}`;
-      if (state.renderedGrabberDomSig === emptySig && container.children && container.children.length > 0) {
+      if (!force && state.renderedGrabberDomSig === emptySig && container.children && container.children.length > 0) {
         return;
       }
       state.renderedGrabberDomSig = emptySig;
@@ -625,7 +625,7 @@
 
     const nextHtml = htmlParts.join("");
     const nextDomSig = `${nextHtml}@@${Array.from(partialPackages).join("|")}`;
-    if (state.renderedGrabberDomSig === nextDomSig && container.children && container.children.length > 0) {
+    if (!force && state.renderedGrabberDomSig === nextDomSig && container.children && container.children.length > 0) {
       return;
     }
     state.renderedGrabberDomSig = nextDomSig;
@@ -1203,5 +1203,5 @@
   }
 
 
-  Object.assign(UI, { progressVisualState, getQueuedRankMap, downloadStatusLabel, buildChunkStripHtml, buildDownloadCardHtml, patchDownloadCard, renderDownloads, buildGrabberRowHtml, renderGrabber, renderHistory, inspectDownload, syncInspectedCardHighlight, shaBadgeHtml, formatSwarmStats, buildInspectorChunksBlockHtml, clearDeleteConfirmTimer, renderInspector });
+  Object.assign(UI, { progressVisualState, buildChunkStripHtml, buildDownloadCardHtml, patchDownloadCard, renderDownloads, renderGrabber, renderHistory, inspectDownload, clearDeleteConfirmTimer, renderInspector });
 })();

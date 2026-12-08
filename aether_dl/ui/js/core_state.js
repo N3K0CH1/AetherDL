@@ -45,7 +45,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.8.0",
+      version: "1.8.1",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
@@ -141,7 +141,6 @@
     activeCount: 0,
     queuedCount: 0,
     diskFreeBytes: 0,
-    diskTotalBytes: 0,
     speedHistory: new Array(60).fill(0),
     engines: [],
     torrentEngines: null,
@@ -166,6 +165,7 @@
     shaExpected: "",
     shaComputingId: null,
     renderedDownloadIds: [],
+    renderedGrabberDomSig: "",
     renderedHistorySig: "",
     renderedQuotaKeys: [],
     renderedInspectorId: null,
@@ -657,5 +657,5 @@
   }
 
 
-  Object.assign(UI, { callBackend, state, $, $$, cssEsc, esc, formatFallback, t, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatSpeed, formatBitrate, formatEta, formatCountdown, MAX_TORRENT_DROP_BYTES, MAX_TEXT_DROP_BYTES, UNSUPPORTED_BINARY_DROP_EXT_RE, SUPPORTED_TEXT_DROP_EXT_RE, classifyDroppedFile, readDroppedTextFile, safeNumInput, setInputIfUnfocused, syncCookiesBrowserLabels, formatDate, renderThumb, categoryIcon, canVerifyInApp, joinSavePath, normalizeSaveDirForCompare, sameSaveDir, downloadFolderTarget, primaryActionButtonHtml, dismissToastByKey, showToast });
+  Object.assign(UI, { callBackend, state, $, $$, cssEsc, esc, t, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatSpeed, formatBitrate, formatEta, formatCountdown, MAX_TORRENT_DROP_BYTES, MAX_TEXT_DROP_BYTES, classifyDroppedFile, readDroppedTextFile, safeNumInput, setInputIfUnfocused, syncCookiesBrowserLabels, formatDate, renderThumb, categoryIcon, canVerifyInApp, joinSavePath, sameSaveDir, downloadFolderTarget, primaryActionButtonHtml, dismissToastByKey, showToast });
 })();

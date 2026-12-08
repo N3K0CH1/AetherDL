@@ -8,55 +8,7 @@
   if (window.__aetherOverlayGuardInstalled) return;
   window.__aetherOverlayGuardInstalled = true;
 
-  const AD_DOMAINS = [
-    'popads.net', 'popcash.net', 'propellerads.com', 'exoclick.com',
-    'hilltopads.net', 'monetag.com', 'acscdn.com', 'onclickalgo.com',
-    'doubleclick.net', 'googlesyndication.com', 'adnxs.com',
-    'juicyads.com', 'trafficjunky.com'
-  ];
-  const AUTH_DOMAINS = [
-    'cloudflare.com', 'challenges.cloudflare.com', 'hcaptcha.com',
-    'recaptcha.net', 'ddos-guard.net', 'geetest.com', 'arkoselabs.com',
-    'friendlycaptcha.com', 'google.com', 'gstatic.com', 'googleapis.com',
-    'googleusercontent.com', 'microsoftonline.com', 'live.com'
-  ];
-  const CDN_DOMAINS = [
-    'drive.usercontent.google.com', 'objects.githubusercontent.com',
-    'real-debrid.com', 'rdeb.io', 'alldebrid.com', 'torbox.app',
-    'debrid-link.com', 'premiumize.me', 'energycdn.com', 'r2.dev',
-    'r2.cloudflarestorage.com', 'backblazeb2.com', 's3.amazonaws.com',
-    'b-cdn.net', 'fikper-cdn.net', 'fikper-cdn.com'
-  ];
-  const ALIAS_GROUPS = [
-    ['rg.to', 'rapidgator.net'],
-    ['ddl.to', 'ddownload.com'],
-    ['k2s.cc', 'keep2share.cc'],
-    ['send.cm', 'send.now'],
-    ['buzzheavier.com', 'bzzhr.co'],
-    ['katfile.com', 'katfile.cloud', 'katfile.online', 'katfile.biz', 'katfile.cc']
-  ];
-  const GATE_SEL = [
-    'iframe[src*="challenges.cloudflare.com"]',
-    'iframe[src*="turnstile"]',
-    'iframe[src*="hcaptcha"]',
-    'iframe[src*="recaptcha"]',
-    'iframe[src*="arkoselabs"]',
-    'iframe[src*="funcaptcha"]',
-    'iframe[src*="geetest"]',
-    'iframe[src*="friendlycaptcha"]',
-    '.cf-turnstile',
-    '#turnstile-wrapper',
-    '.h-captcha',
-    '.g-recaptcha',
-    '.frc-captcha',
-    'altcha-widget',
-    '#cf-challenge-running',
-    '#challenge-running',
-    '#challenge-stage',
-    '.captcha_code',
-    'input[name="cf-turnstile-response"]',
-    '[id^="cf-chl-widget-"]'
-  ].join(',');
+  /* __AETHER_CAP_PRELUDE__ */
 
   const hasHumanGate = () => {
     try {
@@ -71,65 +23,6 @@
       }
     } catch (_) {}
     return false;
-  };
-
-  const matchesDomainList = (host, list) => {
-    const h = (host || '').toLowerCase();
-    return list.some((d) => h === d || h.endsWith('.' + d));
-  };
-
-  const isAdHost = (host) => {
-    const h = (host || '').toLowerCase();
-    if (!h) return false;
-    if (matchesDomainList(h, AD_DOMAINS)) return true;
-    return /(?:^|\.)[a-z0-9]{7,}\.(?:shop|click|top|buzz)$/i.test(h);
-  };
-
-  const regDomain = (host) => {
-    const h = (host || '').toLowerCase().replace(/\.$/, '');
-    if (!h || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return h;
-    const parts = h.split('.').filter(Boolean);
-    if (parts.length <= 2) return h;
-    const tail2 = parts.slice(-2).join('.');
-    if (['co.uk', 'org.uk', 'com.au', 'co.jp', 'com.br', 'com.sg', 'us.to'].includes(tail2) && parts.length >= 3) {
-      return parts.slice(-3).join('.');
-    }
-    return tail2;
-  };
-
-  const sameFamily = (a, b) => {
-    const ra = regDomain(a);
-    const rb = regDomain(b);
-    if (!ra || !rb || ra === rb) return true;
-    return ALIAS_GROUPS.some((g) => g.includes(ra) && g.includes(rb));
-  };
-
-  const resolveUrl = (raw, base) => {
-    const s = String(raw || '').trim();
-    if (typeof URL === 'function') {
-      return new URL(s, base);
-    }
-    let full = s;
-    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
-      const bm = String(base || '').match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]+)(\/[^?#]*)?/);
-      if (!bm) throw new Error('Invalid base URL');
-      if (s.startsWith('//')) full = bm[1] + s;
-      else if (s.startsWith('/')) full = bm[1] + '//' + bm[2] + s;
-      else {
-        const dir = (bm[3] || '/').replace(/[^/]*$/, '');
-        full = bm[1] + '//' + bm[2] + dir + s;
-      }
-    }
-    const m = full.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/);
-    if (!m) throw new Error('Invalid URL');
-    const hostPort = m[2].replace(/^.*@/, '');
-    const hostname = hostPort.startsWith('[')
-      ? hostPort.slice(0, hostPort.indexOf(']') + 1)
-      : hostPort.split(':')[0];
-    const pathname = m[3] || '/';
-    const search = m[4] || '';
-    const hash = m[5] || '';
-    return { protocol: m[1].toLowerCase(), hostname: hostname.toLowerCase(), pathname, search, hash, href: full };
   };
 
   const origOpen = window.open;

@@ -26,16 +26,12 @@ from ..net_utils import (
     USER_AGENT,
     _cookie_scope_domain,
     callable_accepts_kwarg,
-    detect_captcha_or_challenge,
     extract_probe_info,
-    extract_proxy_secret_variants as _extract_proxy_secret_variants,
     filename_from_url,
     infer_category,
     is_loopback_url as _is_loopback_url,
     normalize_proxy_url as _normalize_proxy_url,
     probe_http,
-    redact_proxy_error as _redact_proxy_error,
-    sanitize_filename,
 )
 from ..quotas import host_key_from_url
 

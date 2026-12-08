@@ -40,8 +40,17 @@ from .downloader import DownloadManager
 from .fs_io import _bind_win32
 from .link_analyzer import extract_urls
 from .platform_utils import CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, data_home
-from .proxy_manager import NoHealthyProxyError, redact_proxy_secrets
 from .web_capture import CaptureSessionManager
+from .window_common import (
+    CLI_URL_PREFIXES as _CLI_URL_PREFIXES,
+    MAX_TEXT_IMPORT_BYTES,
+    MAX_TORRENT_IMPORT_BYTES,
+    UNSUPPORTED_IMPORT_BINARY_EXTS as _NON_LINK_BINARY_EXTS,
+    decode_imported_link_bytes,
+    notify_torrent_staged_on_window,
+    open_window_capture_session,
+    shutdown_window_subsystems,
+)
 
 # Win32 constants for frameless window dragging, 8-edge resizing, DWM styling & Unicode clipboard
 WM_NCLBUTTONDOWN = 0x00A1
@@ -66,15 +75,6 @@ DWMWCP_ROUND = 2
 
 AETHER_WIN32_MUTEX_NAME = "dev.n3k0ch1.AetherDL.Mutex"
 _ORIG_WSTRING_AT = ctypes.wstring_at
-
-_NON_LINK_BINARY_EXTS: frozenset[str] = frozenset(
-    {
-        ".iso", ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst",
-        ".mp4", ".mkv", ".avi", ".mov", ".webm", ".mp3", ".flac", ".wav", ".ogg",
-        ".exe", ".msi", ".dll", ".pyd", ".sys", ".bin", ".img", ".cab",
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf",
-    }
-)
 
 
 def _ptr_val(val: Any) -> int:
@@ -478,15 +478,6 @@ def _normalize_pywebview_file_types(file_types: list[str] | tuple[str, ...] | No
     return tuple(normalized) if normalized else ("All files (*.*)",)
 
 
-def _decode_text_link_bytes(raw: bytes) -> str:
-    """Decode UTF-8, UTF-8-BOM, or Windows PowerShell/Notepad UTF-16LE/BE text link lists cleanly."""
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16", errors="replace")
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return raw.decode("utf-8-sig", errors="replace")
-    return raw.decode("utf-8", errors="replace")
-
-
 def encode_picked_file_for_bridge(path: str | Path) -> tuple[str, str]:
     """Read `.torrent` as `__TORRENT_B64__:<b64>` or text list for `Bridge._handle_imported_file`."""
     p = Path(path)
@@ -495,32 +486,20 @@ def encode_picked_file_for_bridge(path: str | Path) -> tuple[str, str]:
     size = p.stat().st_size
     ext_low = p.suffix.lower()
     if ext_low == ".torrent":
-        if size > 32 * 1024 * 1024:
+        if size > MAX_TORRENT_IMPORT_BYTES:
             raise ValueError("Torrent file exceeds 32 MiB limit.")
         b64 = base64.b64encode(p.read_bytes()).decode("ascii")
         return f"__TORRENT_B64__:{b64}", p.name
     if ext_low in _NON_LINK_BINARY_EXTS:
         raise ValueError(f"Unsupported binary file type: {ext_low}")
-    if size > 16 * 1024 * 1024:
+    if size > MAX_TEXT_IMPORT_BYTES:
         raise ValueError("Link file exceeds 16 MiB limit.")
-    raw = p.read_bytes()
-    if not raw.startswith((b"\xff\xfe", b"\xfe\xff")) and b"\x00" in raw[:4096]:
+    decoded = decode_imported_link_bytes(p.read_bytes())
+    if decoded is None:
         raise ValueError("Selected file appears to be binary rather than a text link list.")
-    return _decode_text_link_bytes(raw), p.name
+    return decoded, p.name
 
 
-_CLI_URL_PREFIXES: tuple[str, ...] = (
-    "http://",
-    "https://",
-    "hxxp://",
-    "hxxps://",
-    "ftp://",
-    "ftps://",
-    "magnet:",
-    "mega:",
-    "ed2k://",
-    "data:",
-)
 _WIN_LOCAL_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 
 
@@ -590,17 +569,16 @@ def process_cli_arguments(window: Any, args: list[str]) -> None:
                 size = cand_p.stat().st_size
                 ext_low = cand_p.suffix.lower()
                 if ext_low == ".torrent":
-                    if size <= 32 * 1024 * 1024:
+                    if size <= MAX_TORRENT_IMPORT_BYTES:
                         if window.bridge.grab_torrent_bytes(cand_p.read_bytes(), str(cand_p)) > 0:
                             got_torrent = True
                     continue
-                if ext_low not in _NON_LINK_BINARY_EXTS and size <= 16 * 1024 * 1024:
-                    raw_b = cand_p.read_bytes()
-                    if raw_b.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" not in raw_b[:4096]:
-                        collected.append(_decode_text_link_bytes(raw_b))
+                if ext_low not in _NON_LINK_BINARY_EXTS and size <= MAX_TEXT_IMPORT_BYTES:
+                    decoded = decode_imported_link_bytes(cand_p.read_bytes())
+                    if decoded is not None:
+                        collected.append(decoded)
             except OSError:
                 pass
-            # Never fall through and leak a rejected local file path into grab_links_from_text
             continue
 
         if is_existing_entry or is_file_uri or _WIN_LOCAL_PATH_RE.match(raw_arg):
@@ -609,31 +587,7 @@ def process_cli_arguments(window: Any, args: list[str]) -> None:
         collected.append(raw_arg)
 
     if got_torrent:
-        toast_payload = {
-            "type": "info",
-            "title": "Torrent Opened",
-            "message": "Staged .torrent file in LinkGrabber.",
-        }
-        emit_nav = False
-        emit_toast = False
-        vlock = getattr(window, "_view_lock", None)
-        if vlock is not None:
-            with vlock:
-                if not getattr(window, "_ui_initialized", False):
-                    if not getattr(window, "_pending_view", ""):
-                        window._pending_view = "grabber"
-                    if hasattr(window, "_pending_toasts"):
-                        window._pending_toasts.append(toast_payload)
-                else:
-                    emit_nav = True
-                    emit_toast = True
-        else:
-            emit_nav = True
-            emit_toast = True
-        if emit_nav:
-            window.bridge.emit_event("navigate_view", {"view": "grabber"})
-        if emit_toast:
-            window.bridge.emit_event("toast", toast_payload)
+        notify_torrent_staged_on_window(window)
 
     joined = "\n".join(collected)
     if joined.strip():
@@ -940,7 +894,6 @@ class WinAetherWindow:
         start_background_services: bool = True,
         instance_path: Path | None = None,
     ) -> None:
-        self._drag_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._resources_shut_down = False
         self._restart_requested = False
         self._is_maximized = False
@@ -1346,10 +1299,6 @@ class WinAetherWindow:
     def window_begin_resize(self, edge: str) -> bool:
         return self.start_resize(edge)
 
-    def set_drag_region(self, x1: float, x2: float, y1: float, y2: float) -> bool:
-        self._drag_rect = (float(x1), float(x2), float(y1), float(y2))
-        return False
-
     def set_theme_bg(self, theme: str) -> bool:
         hwnd = self._resolve_hwnd()
         if hwnd:
@@ -1615,46 +1564,17 @@ class WinAetherWindow:
         route_spec: Any = None,
         chromium_proxy_endpoint: tuple[str, str, str] | None = None,
     ) -> None:
-        eff_route = route_spec
-        eff_ep = chromium_proxy_endpoint
-        pm = getattr(self.bridge, "_proxy_mgr", None)
-        try:
-            if eff_route is None and hasattr(self.bridge, "_select_capture_route"):
-                eff_route, eff_ep = self.bridge._select_capture_route(
-                    url,
-                    grabbed_id=grabbed_id,
-                    replace_dl_id=replace_download_id,
-                )
-            elif eff_route is not None and eff_ep is None and pm is not None:
-                if not getattr(eff_route, "is_direct", True) and getattr(eff_route, "proxy_url", None):
-                    eff_ep = pm.ensure_chromium_proxy_endpoint(eff_route)
-        except NoHealthyProxyError as exc:
-            msg = (
-                self.bridge._redact_bridge_error(str(exc))
-                if hasattr(self.bridge, "_redact_bridge_error")
-                else redact_proxy_secrets(str(exc))
-            )
-            if hasattr(self.bridge, "emit_event"):
-                self.bridge.emit_event(
-                    "toast",
-                    {
-                        "type": "warning",
-                        "title": "Capture Proxy Unavailable",
-                        "message": msg,
-                    },
-                )
-            return
-        self.capture_manager.open_url(
+        open_window_capture_session(
+            self,
             url,
-            save_dir=save_dir or self.settings.download_dir,
+            save_dir=save_dir,
             grabbed_id=grabbed_id,
             replace_download_id=replace_download_id,
             hidden_first=hidden_first,
             unwrap_mode=unwrap_mode,
             skip_preintercept=skip_preintercept,
-            route_spec=eff_route,
-            proxy_manager=pm,
-            chromium_proxy_endpoint=eff_ep,
+            route_spec=route_spec,
+            chromium_proxy_endpoint=chromium_proxy_endpoint,
         )
 
     def clear_capture_session(self, callback: Callable[[], None] | None = None) -> None:
@@ -1680,30 +1600,7 @@ class WinAetherWindow:
             release_windows_app_mutex(self._app_mutex_handle)
             self._app_mutex_handle = 0
 
-        def _capture_teardown() -> None:
-            cm = self.capture_manager
-            fn = getattr(cm, "shutdown", None)
-            if callable(fn):
-                fn()
-            else:
-                cm.close_window(force=True)
-
-        for step in (
-            self.bridge.shutdown,
-            _capture_teardown,
-            self.downloader.shutdown,
-            self.db.close,
-        ):
-            try:
-                step()
-            except Exception as exc:  # noqa: BLE001
-                try:
-                    print(
-                        f"AetherDL shutdown step failed: {redact_proxy_secrets(str(exc))}",
-                        file=sys.stderr,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+        shutdown_window_subsystems(self)
 
     def shutdown_all_resources(self) -> None:
         self._shutdown_resources()

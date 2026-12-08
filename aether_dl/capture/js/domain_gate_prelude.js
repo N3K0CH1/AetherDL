@@ -1,0 +1,162 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 N3K0CH1
+ * Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+ */
+
+  const AD_DOMAINS = [
+    'popads.net', 'popcash.net', 'propellerads.com', 'exoclick.com',
+    'hilltopads.net', 'monetag.com', 'acscdn.com', 'onclickalgo.com',
+    'doubleclick.net', 'googlesyndication.com', 'adnxs.com',
+    'juicyads.com', 'trafficjunky.com'
+  ];
+  const AUTH_DOMAINS = [
+    'cloudflare.com', 'challenges.cloudflare.com', 'hcaptcha.com',
+    'recaptcha.net', 'ddos-guard.net', 'geetest.com', 'arkoselabs.com',
+    'friendlycaptcha.com', 'google.com', 'gstatic.com', 'googleapis.com',
+    'googleusercontent.com', 'microsoftonline.com', 'live.com'
+  ];
+  const CDN_DOMAINS = [
+    'drive.usercontent.google.com', 'objects.githubusercontent.com',
+    'real-debrid.com', 'rdeb.io', 'alldebrid.com', 'debrid.it',
+    'torbox.app', 'tb-cdn.st', 'debrid-link.com', 'debrid.link',
+    'premiumize.me', 'energycdn.com', 'r2.dev',
+    'r2.cloudflarestorage.com', 'backblazeb2.com', 's3.amazonaws.com',
+    'b-cdn.net', 'fikper-cdn.net', 'fikper-cdn.com'
+  ];
+  const ALIAS_GROUPS = [
+    ['rg.to', 'rapidgator.net'],
+    ['ddl.to', 'ddownload.com'],
+    ['k2s.cc', 'keep2share.cc'],
+    ['send.cm', 'send.now'],
+    ['buzzheavier.com', 'bzzhr.co'],
+    ['katfile.com', 'katfile.cloud', 'katfile.online', 'katfile.biz', 'katfile.cc']
+  ];
+  const GATE_BASE_SELECTORS = [
+    'iframe[src*="challenges.cloudflare.com"]',
+    'iframe[src*="turnstile"]',
+    'iframe[src*="hcaptcha"]',
+    'iframe[src*="recaptcha"]',
+    'iframe[src*="arkoselabs"]',
+    'iframe[src*="funcaptcha"]',
+    'iframe[src*="geetest"]',
+    'iframe[src*="friendlycaptcha"]',
+    '.cf-turnstile',
+    '#turnstile-wrapper',
+    '.h-captcha',
+    '.g-recaptcha',
+    '.frc-captcha',
+    'altcha-widget',
+    '#cf-challenge-running',
+    '#challenge-running',
+    '#challenge-stage',
+    '.captcha_code'
+  ];
+  const GATE_SEL = GATE_BASE_SELECTORS.concat([
+    'input[name="cf-turnstile-response"]',
+    '[id^="cf-chl-widget-"]'
+  ]).join(',');
+
+  const isNotDisplayHidden = (el) => {
+    if (!el || (el.hasAttribute && el.hasAttribute('hidden'))) return false;
+    let cur = el;
+    while (cur && (cur.nodeType === 1 || cur._isElement)) {
+      if (cur.hasAttribute && cur.hasAttribute('hidden')) return false;
+      const inlineStyle = String((cur.getAttribute && cur.getAttribute('style')) || '').toLowerCase();
+      if (/display\s*:\s*none|visibility\s*:\s*hidden/.test(inlineStyle)) return false;
+      try {
+        const st = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+        if (st && (st.display === 'none' || st.visibility === 'hidden')) {
+          return false;
+        }
+      } catch (_) {}
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+
+  const getVisibleBodyText = (maxChars = 12000) => {
+    if (!document.body) return '';
+    if (typeof document.body.innerText === 'string' && document.body.innerText.trim().length > 0) {
+      return document.body.innerText.slice(0, maxChars);
+    }
+    const out = [];
+    const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+    const walk = (node) => {
+      if (!node || out.join('').length > maxChars) return;
+      if (node.nodeType === 3) {
+        if (node.nodeValue) out.push(node.nodeValue);
+        return;
+      }
+      if (node._isElement || node.nodeType === 1) {
+        if (skipTags.has((node.tagName || '').toUpperCase())) return;
+        if (!isNotDisplayHidden(node)) return;
+        if (typeof node._textContent === 'string' && node._textContent) {
+          out.push(node._textContent);
+        }
+        const ch = node.childNodes || node.children || [];
+        for (let i = 0; i < ch.length; i++) walk(ch[i]);
+      }
+    };
+    walk(document.body);
+    return out.join(' ').slice(0, maxChars);
+  };
+
+  const matchesDomainList = (host, list) => {
+    const h = (host || '').toLowerCase();
+    return list.some((d) => h === d || h.endsWith('.' + d));
+  };
+
+  const isAdHost = (host) => {
+    const h = (host || '').toLowerCase();
+    if (!h) return false;
+    if (matchesDomainList(h, AD_DOMAINS)) return true;
+    return /(?:^|\.)[a-z0-9]{7,}\.(?:shop|click|top|buzz)$/i.test(h);
+  };
+
+  const regDomain = (host) => {
+    const h = (host || '').toLowerCase().replace(/\.$/, '');
+    if (!h || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return h;
+    const parts = h.split('.').filter(Boolean);
+    if (parts.length <= 2) return h;
+    const tail2 = parts.slice(-2).join('.');
+    if (['co.uk', 'org.uk', 'com.au', 'co.jp', 'com.br', 'com.sg', 'us.to'].includes(tail2) && parts.length >= 3) {
+      return parts.slice(-3).join('.');
+    }
+    return tail2;
+  };
+
+  const sameFamily = (a, b) => {
+    const ra = regDomain(a);
+    const rb = regDomain(b);
+    if (!ra || !rb || ra === rb) return true;
+    return ALIAS_GROUPS.some((g) => g.includes(ra) && g.includes(rb));
+  };
+
+  const resolveUrl = (raw, base) => {
+    const s = String(raw || '').trim();
+    if (typeof URL === 'function') {
+      return new URL(s, base);
+    }
+    let full = s;
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+      const bm = String(base || '').match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]+)(\/[^?#]*)?/);
+      if (!bm) throw new Error('Invalid base URL');
+      if (s.startsWith('//')) full = bm[1] + s;
+      else if (s.startsWith('/')) full = bm[1] + '//' + bm[2] + s;
+      else {
+        const dir = (bm[3] || '/').replace(/[^/]*$/, '');
+        full = bm[1] + '//' + bm[2] + dir + s;
+      }
+    }
+    const m = full.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/);
+    if (!m) throw new Error('Invalid URL');
+    const hostPort = m[2].replace(/^.*@/, '');
+    const hostname = hostPort.startsWith('[')
+      ? hostPort.slice(0, hostPort.indexOf(']') + 1)
+      : hostPort.split(':')[0];
+    const pathname = m[3] || '/';
+    const search = m[4] || '';
+    const hash = m[5] || '';
+    return { protocol: m[1].toLowerCase(), hostname: hostname.toLowerCase(), pathname, search, hash, href: full };
+  };

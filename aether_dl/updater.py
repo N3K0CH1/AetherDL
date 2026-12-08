@@ -11,7 +11,6 @@ import importlib.util
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import sysconfig
@@ -48,8 +47,6 @@ MANAGED_PACKAGES: list[dict[str, str]] = [
     },
     {
         "name": "socksio",
-        "pip_name": "socksio",
-        "import_name": "socksio",
         "role": "SOCKS5 / SOCKS5h Proxy Protocol Engine",
     },
     {

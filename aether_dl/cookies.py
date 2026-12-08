@@ -16,7 +16,6 @@ import errno
 import hashlib
 import http.cookiejar
 import os
-import shutil
 import sys
 import threading
 import time
@@ -153,7 +152,6 @@ BROWSERS: dict[str, tuple[str, str, list[Path]]] = {
 }
 _DEFAULT_ROOT_REFS: dict[str, list[Path]] = {k: v[2] for k, v in BROWSERS.items()}
 
-VALID_SOURCES = ("none", "file", *BROWSERS.keys())
 CACHE_TTL_SECONDS = 120
 FAILED_CACHE_TTL_SECONDS = 60
 

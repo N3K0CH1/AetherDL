@@ -10,15 +10,12 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 import html as html_lib
-import http.cookiejar
-import json
 import re
 import sys
 import threading
 import time
-from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -29,7 +26,6 @@ from ..net_utils import (
     detect_captcha_or_challenge,
     extract_probe_info,
     filename_from_url,
-    infer_category,
     normalize_proxy_url as _normalize_proxy_url,
     redact_proxy_error as _redact_proxy_error,
     sanitize_filename,
@@ -43,18 +39,14 @@ from .common import (
     _call_probe_http,
     _check_html_cooldown,
     _clone_cookies,
-    _export_client_cookies,
     _fetch_html_or_direct,
     _finalize_probed_headers,
     _format_wait_duration,
     _hr_attr,
-    _is_viking_mirror,
-    _looks_like_nextcloud_url,
     _make_direct_item,
     _make_error_item,
     _read_bounded_text,
     _safe_json,
-    _same_site_for_cookies,
     _scoped_cookie_header,
     parse_host_cooldown_seconds,
 )
@@ -326,10 +318,12 @@ def parse_gofile_response(
 
 _GOFILE_WT_LOCK = threading.Lock()
 _GOFILE_WT_CACHE: tuple[float, str] = (0.0, "4fd6sg89d7s6")
-_ORIG_GOFILE_WT_CACHE = _GOFILE_WT_CACHE
 _GOFILE_TOKEN_LOCK = threading.Lock()
 _GOFILE_TOKEN_CACHE: tuple[float, str] = (0.0, "")
-_ORIG_GOFILE_TOKEN_CACHE = _GOFILE_TOKEN_CACHE
+_GOFILE_LAST_SYNCED: dict[str, tuple[float, str]] = {
+    "_GOFILE_WT_CACHE": _GOFILE_WT_CACHE,
+    "_GOFILE_TOKEN_CACHE": _GOFILE_TOKEN_CACHE,
+}
 _GOFILE_PROXY_TOKEN_CACHE: dict[str, tuple[float, str]] = {}
 _GOFILE_PROXY_CACHE_MAX = 64
 _ORIG_GOFILE_PROXY_CACHE_MAX = _GOFILE_PROXY_CACHE_MAX
@@ -338,21 +332,25 @@ _GOFILE_TOKEN_TTL = 600.0
 
 def _sync_gofile_cache_attr(attr_name: str, val: tuple[float, str]) -> None:
     globals()[attr_name] = val
-    hr_mod = sys.modules.get("aether_dl.host_resolvers")
-    if hr_mod is not None:
-        setattr(hr_mod, attr_name, val)
-    pkg_mod = sys.modules.get("aether_dl.resolvers")
-    if pkg_mod is not None:
-        setattr(pkg_mod, attr_name, val)
+    _GOFILE_LAST_SYNCED[attr_name] = val
+    for mod_name in ("aether_dl.host_resolvers", "aether_dl.resolvers"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            setattr(mod, attr_name, val)
 
 
 def _read_gofile_cache_attr(attr_name: str, cur_val: tuple[float, str]) -> tuple[float, str]:
-    hr_mod = sys.modules.get("aether_dl.host_resolvers")
-    if hr_mod is not None:
-        hr_val = getattr(hr_mod, attr_name, cur_val)
-        if isinstance(hr_val, tuple) and len(hr_val) == 2 and hr_val != cur_val:
-            globals()[attr_name] = hr_val
-            return hr_val
+    baseline = _GOFILE_LAST_SYNCED.get(attr_name, cur_val)
+    if cur_val != baseline:
+        _sync_gofile_cache_attr(attr_name, cur_val)
+        return cur_val
+    for mod_name in ("aether_dl.host_resolvers", "aether_dl.resolvers"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            ext_val = getattr(mod, attr_name, baseline)
+            if isinstance(ext_val, tuple) and len(ext_val) == 2 and ext_val != baseline:
+                _sync_gofile_cache_attr(attr_name, ext_val)
+                return ext_val
     return cur_val
 
 

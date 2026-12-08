@@ -64,12 +64,18 @@
     }
   }
 
-  function closeModal() {
+  function closeModal(restoreFocus = true) {
     state.updaterModalOpen = false;
     $("#modal-backdrop").classList.add("hidden");
     const opener = state.modalOpenerEl;
     state.modalOpenerEl = null;
-    if (opener && opener.isConnected !== false && opener.offsetParent !== null && typeof opener.focus === "function") {
+    if (
+      restoreFocus &&
+      opener &&
+      opener.isConnected !== false &&
+      opener.offsetParent !== null &&
+      typeof opener.focus === "function"
+    ) {
       try {
         opener.focus({ preventScroll: true });
       } catch (_) {}
@@ -1482,7 +1488,6 @@
       state.activeCount = payload.active_count || 0;
       state.queuedCount = payload.queued_count || 0;
       if (typeof payload.disk_free_bytes === "number") state.diskFreeBytes = payload.disk_free_bytes;
-      if (typeof payload.disk_total_bytes === "number") state.diskTotalBytes = payload.disk_total_bytes;
       state.speedHistory = payload.speed_history || state.speedHistory;
       if (payload.quotas) state.quotas = payload.quotas;
       renderThroughput();
@@ -1499,7 +1504,6 @@
     } else if (name === "settings_updated") {
       const cleanPayload = { ...(payload || {}) };
       if (typeof cleanPayload.disk_free_bytes === "number") state.diskFreeBytes = cleanPayload.disk_free_bytes;
-      if (typeof cleanPayload.disk_total_bytes === "number") state.diskTotalBytes = cleanPayload.disk_total_bytes;
       delete cleanPayload.disk_free_bytes;
       delete cleanPayload.disk_total_bytes;
       Object.assign(state.settings, cleanPayload);
@@ -1567,5 +1571,5 @@
   }
 
 
-  Object.assign(UI, { openModal, closeModal, archivePasswordDismissKey, openArchivePasswordModal, isDirectRouteId, activeProxyRouteCooldowns, hostCooldownResetAt, hostCooldownRemaining, buildQuotaRoutesHtml, renderQuotasView, resetClearProxiesConfirm, _normalizeProxyResultPatch, _upsertProxyInState, applyProxyPayload, renderProxyList, addProxiesFromBulkInput, discoverLocalProxies, testAllProxies, testSingleProxy, fuzzyMatchScore, getCommandPaletteItems, renderCommandPalette, openCommandPalette, closeCommandPalette, executeCommandPaletteSelection, openQuotasModal, openCapturePromptModal, openBatchGeneratorModal, openLegalDocModal, openAboutModal, openShortcutsModal, engineInstallHintForPlatform, formatEngineVersionForPlatform, openEnginesModal, renderUpdaterModal, runCheckUpdates, runUpdatePackages, openUpdaterModal, handleBackendEvent });
+  Object.assign(UI, { openModal, closeModal, openArchivePasswordModal, hostCooldownResetAt, buildQuotaRoutesHtml, renderQuotasView, resetClearProxiesConfirm, applyProxyPayload, renderProxyList, addProxiesFromBulkInput, discoverLocalProxies, testAllProxies, testSingleProxy, renderCommandPalette, openCommandPalette, closeCommandPalette, executeCommandPaletteSelection, openQuotasModal, openCapturePromptModal, openBatchGeneratorModal, openAboutModal, openShortcutsModal, openEnginesModal, renderUpdaterModal, runUpdatePackages, openUpdaterModal, handleBackendEvent });
 })();

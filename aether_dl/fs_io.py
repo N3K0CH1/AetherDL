@@ -34,6 +34,20 @@ _WIN_LOCK_RETRY_DELAYS: tuple[float, ...] = (0.02, 0.04, 0.08, 0.15, 0.25)
 _FALLBACK_IO_LOCK = threading.Lock()
 
 
+_FACADE_TO_PACKAGE: dict[str, str] = {
+    "aether_dl.downloader": "aether_dl.engine",
+    "aether_dl.torrent_engine": "aether_dl.torrents",
+    "aether_dl.host_resolvers": "aether_dl.resolvers",
+    "aether_dl.web_capture": "aether_dl.capture",
+}
+
+
+def _is_attr_overridden(val: Any, orig_val: Any) -> bool:
+    if isinstance(orig_val, (int, float, str, bytes, tuple, frozenset)):
+        return type(val) is not type(orig_val) or val != orig_val
+    return val is not orig_val
+
+
 def _resolve_facade_attr(
     facade_module: str,
     attr_name: str,
@@ -41,14 +55,22 @@ def _resolve_facade_attr(
     orig_val: Any,
     source_module: Any = None,
 ) -> Any:
-    """Return a test-patched attribute from the caller module, `facade_module`, canonical `source_module`, or `orig_val.__module__`."""
-    if local_val is not orig_val:
+    """Return a test-patched attribute from the caller module, `facade_module`, package `__init__`, or `source_module`."""
+    if _is_attr_overridden(local_val, orig_val):
         return local_val
     mod = sys.modules.get(facade_module)
     if mod is not None:
         facade_val = getattr(mod, attr_name, orig_val)
-        if facade_val is not orig_val:
+        if _is_attr_overridden(facade_val, orig_val):
             return facade_val
+
+    pkg_mod_name = _FACADE_TO_PACKAGE.get(facade_module)
+    if pkg_mod_name:
+        pkg_mod = sys.modules.get(pkg_mod_name)
+        if pkg_mod is not None:
+            pkg_val = getattr(pkg_mod, attr_name, orig_val)
+            if _is_attr_overridden(pkg_val, orig_val):
+                return pkg_val
 
     candidates: list[tuple[Any, str]] = []
     if source_module is not None:
@@ -77,7 +99,7 @@ def _resolve_facade_attr(
         src_mod = sys.modules.get(mod_spec) if isinstance(mod_spec, str) else mod_spec
         if src_mod is not None:
             src_val = getattr(src_mod, target_attr, orig_val)
-            if src_val is not orig_val:
+            if _is_attr_overridden(src_val, orig_val):
                 return src_val
     return local_val
 
@@ -172,10 +194,18 @@ def _safe_host_path(*parts: str | os.PathLike[str]) -> Path:
 
 
 def _safe_which(cmd: str) -> str | None:
-    """Call `shutil.which` safely when tests simulate `sys.platform == 'win32'` on POSIX Python 3.15."""
+    """Call `shutil.which` safely even when `sys.platform == 'win32'` is simulated on POSIX (`_winapi is None`)."""
     try:
         return shutil.which(cmd)
     except AttributeError:
+        for entry in (os.environ.get("PATH") or "").split(os.pathsep):
+            if not entry:
+                continue
+            cand = os.path.join(entry, cmd)
+            if os.path.isfile(cand) and (
+                cmd.lower().endswith((".exe", ".cmd", ".bat", ".com")) or os.access(cand, os.X_OK)
+            ):
+                return cand
         return None
 
 

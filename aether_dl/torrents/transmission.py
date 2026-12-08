@@ -18,7 +18,6 @@ from .bencode import _enrich_magnet_trackers, inject_trackers_into_torrent
 from .common import (
     _PooledHttpRpcMixin,
     _atomic_write_bytes,
-    _free_port as _orig_free_port,
     _normalize_daemon_save_dir,
     _normalized_bt_status,
     _popen_daemon_kwargs,
@@ -26,19 +25,10 @@ from .common import (
     _safe_host_path,
     _safe_rmtree,
     _should_trigger_stall_reannounce,
-    _te_attr,
     _terminate_daemon_proc,
     _tr_dht_cache_path,
 )
-from .discovery import _find_binary as _orig_find_binary
-
-
-def _find_binary(name: str) -> str | None:
-    return _te_attr("_find_binary", _orig_find_binary, _orig_find_binary, "aether_dl.torrents.discovery")(name)
-
-
-def _free_port() -> int:
-    return int(_te_attr("_free_port", _orig_free_port, _orig_free_port, "aether_dl.torrents.common")())
+from .hooks import _find_binary, _free_port
 
 
 class TransmissionRpcManager(_PooledHttpRpcMixin):

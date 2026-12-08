@@ -16,34 +16,24 @@ import socket
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 from ..fs_io import (
     _DownloadCancelled,
     _DownloadPaused,
-    _InsufficientDiskSpaceError,
     _allocated_disk_bytes,
     _norm_cli_path,
     _safe_host_path,
     _safe_replace,
-    _safe_rmtree,
     _safe_unlink,
     _unique_target_path,
 )
 from ..link_analyzer import _SilentYdlLogger
-from ..mega_engine import MegaPermanentError, MegaQuotaExceeded, parse_mega_url
-from ..models import DownloadItem
-from ..net_utils import USER_AGENT, infer_category, is_loopback_url, normalize_proxy_url, sanitize_filename
-from ..proxy_manager import DUAL_STACK_DIRECT_IDS
-from ..torrent_engine import (
-    _normalize_infohash_hex,
-    load_torrent_b64_from_resolved,
-    parse_magnet_url,
-    parse_torrent_bytes,
-)
+from ..mega_engine import MegaQuotaExceeded, parse_mega_url
+from ..net_utils import infer_category, is_loopback_url, normalize_proxy_url, sanitize_filename
+from ..torrent_engine import load_torrent_b64_from_resolved
 from .constants import (
-    COALESCE_WRITE_BYTES,
     QUOTA_FLUSH_BYTES,
     _KNOWN_MEDIA_EXTS,
     _QuotaCooldownError,
@@ -52,14 +42,12 @@ from .constants import (
 from .hooks import (
     _ensure_disk_space,
     _fast_preallocate,
-    _get_o_binary,
     _get_yt_dlp,
     detect_js_runtimes,
     find_binary,
     has_ffmpeg,
     has_torrent_engine,
     resolve_mega_url,
-    save_torrent_bytes_to_disk,
     stream_mega_file,
     ydl_cookie_opts,
 )

@@ -75,6 +75,43 @@ DEBRID_ONLY_DOMAINS = (
 )
 
 
+DEBRID_CDN_DOMAINS: tuple[str, ...] = (
+    "real-debrid.com",
+    "rdeb.io",
+    "alldebrid.com",
+    "debrid.it",
+    "torbox.app",
+    "tb-cdn.st",
+    "debrid-link.com",
+    "debrid.link",
+    "premiumize.me",
+    "energycdn.com",
+)
+
+DEBRID_CDN_HINTS: tuple[str, ...] = (
+    "real-debrid",
+    "rdeb.io",
+    "alldebrid",
+    "debrid.it",
+    "torbox",
+    "tb-cdn",
+    "debrid-link",
+    "debrid.link",
+    "premiumize",
+    "energycdn",
+)
+
+
+def is_debrid_cdn_url(url: str) -> bool:
+    """Return True if `url` points directly to a known Debrid provider CDN host."""
+    host = (urlparse(url or "").hostname or "").lower()
+    if not host:
+        return False
+    return any(host == dom or host.endswith(f".{dom}") for dom in DEBRID_CDN_DOMAINS) or any(
+        hint in host for hint in DEBRID_CDN_HINTS
+    )
+
+
 def is_debrid_only_host(url: str) -> bool:
     """Return True if host is typically CAPTCHA/paywall-locked for free automation."""
     host = (urlparse(url).hostname or "").lower()

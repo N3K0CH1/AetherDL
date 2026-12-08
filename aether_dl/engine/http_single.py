@@ -29,7 +29,6 @@ from ..fs_io import (
 from ..host_resolvers import HostCooldownDetected
 from ..link_analyzer import normalize_share_url
 from ..mega_engine import parse_retry_after_header
-from ..models import DownloadItem
 from ..net_utils import (
     USER_AGENT,
     apply_stream_tcp_nodelay,
@@ -39,7 +38,6 @@ from ..net_utils import (
     normalize_proxy_url,
     origin_referer,
     parse_content_disposition,
-    sanitize_filename,
 )
 from ..quotas import host_key_from_url
 from .constants import (
@@ -59,11 +57,9 @@ from .constants import (
     _PermanentHttpError,
     _QuotaCooldownError,
     _host_matches_token,
-    _scrub_cookie_header,
 )
 from .hooks import (
     _ensure_disk_space,
-    _get_o_binary,
     is_file_host,
     load_cookie_jar,
     make_http_client,

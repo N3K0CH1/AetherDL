@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import threading
 import time
 from typing import Any, Callable
 
@@ -16,7 +15,6 @@ import httpx
 
 from ..fs_io import _kill_process_tree as _fs_kill_process_tree, _popen_session_kwargs
 from ..models import DownloadItem
-from ..net_utils import USER_AGENT
 from ..proxy_manager import redact_proxy_secrets
 from ..quotas import is_ip_scoped_quota_host
 from .constants import RECONNECT_MIN_INTERVAL_SECONDS
@@ -65,9 +63,14 @@ class _ReconnectMixin:
         return bool(item.supports_range)
 
     @staticmethod
-    def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    def _kill_process_tree(
+        proc: subprocess.Popen[bytes],
+        *,
+        term_timeout: float = 1.0,
+        kill_timeout: float = 2.0,
+    ) -> None:
         """Terminate a child process tree cleanly on Windows (`taskkill /F /T /PID`) and POSIX (`killpg`)."""
-        _fs_kill_process_tree(proc, term_timeout=1.0, kill_timeout=2.0)
+        _fs_kill_process_tree(proc, term_timeout=term_timeout, kill_timeout=kill_timeout)
 
     def _try_safe_reconnect(
         self,

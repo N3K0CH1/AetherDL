@@ -35,7 +35,7 @@ Multi-chunk HTTP (up to 32 chunks with End-Game Tail Bisection), 4K media, BitTo
   <img src="docs/screenshots/hero-dark.png" alt="AetherDL Downloads view with the docked Transfer Inspector, multi-chunk progress, proxy route chip and live throughput sparkline" width="100%" />
 </picture>
 
-<sub>This screenshot follows your GitHub theme: <strong>Dark Obsidian</strong> 🌙 in dark mode and <strong>Light Pearl</strong> ☀️ in light mode. Unified Liquid Glass UI on GTK4 + WebKitGTK 6.0 &amp; Windows Edge WebView2, <strong>v1.8.0</strong>.</sub>
+<sub>This screenshot follows your GitHub theme: <strong>Dark Obsidian</strong> 🌙 in dark mode and <strong>Light Pearl</strong> ☀️ in light mode. Unified Liquid Glass UI on GTK4 + WebKitGTK 6.0 &amp; Windows Edge WebView2, <strong>v1.8.1</strong>.</sub>
 
 </div>
 
@@ -50,19 +50,19 @@ Multi-chunk HTTP (up to 32 chunks with End-Game Tail Bisection), 4K media, BitTo
 > **One command, per-user install.** Puts AetherDL in `~/.local/share/aether-dl` with its own Python `.venv`, checks your GTK4 + WebKitGTK 6.0 bindings, and registers desktop + `magnet:` / `.torrent` handlers.
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.0/AetherDL-1.8.0-linux-installer.run && chmod +x AetherDL-1.8.0-linux-installer.run && ./AetherDL-1.8.0-linux-installer.run
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.1/AetherDL-1.8.1-linux-installer.run && chmod +x AetherDL-1.8.1-linux-installer.run && ./AetherDL-1.8.1-linux-installer.run
 ```
 
 ### 🪟 Windows 10 / 11 (x64 — No Admin / UAC Required)
 
 > **Standalone native installer or portable ZIP.** Bundles Python, all download engines, and the frameless **Edge WebView2** shell with Windows 11 DWM rounded corners, Start Menu integration, single-instance CLI forwarding, and `magnet:` / `.torrent` associations.
 
-- **Installer (`.exe`):** [**`AetherDL-1.8.0-windows-x64-setup.exe`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.0/AetherDL-1.8.0-windows-x64-setup.exe) *(installs per-user to `%LOCALAPPDATA%\Programs\AetherDL`, preserves `%LOCALAPPDATA%\aether-dl\aether.db` & downloads on upgrade/uninstall)*
-- **Portable (`.zip`):** [**`AetherDL-1.8.0-windows-x64-portable.zip`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.0/AetherDL-1.8.0-windows-x64-portable.zip) *(extract anywhere and run `AetherDL.exe`)*
+- **Installer (`.exe`):** [**`AetherDL-1.8.1-windows-x64-setup.exe`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.1/AetherDL-1.8.1-windows-x64-setup.exe) *(installs per-user to `%LOCALAPPDATA%\Programs\AetherDL`, preserves `%LOCALAPPDATA%\aether-dl\aether.db` & downloads on upgrade/uninstall)*
+- **Portable (`.zip`):** [**`AetherDL-1.8.1-windows-x64-portable.zip`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.1/AetherDL-1.8.1-windows-x64-portable.zip) *(extract anywhere and run `AetherDL.exe`)*
 
 ```powershell
 # PowerShell one-liner to download & launch the Windows installer:
-Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.0/AetherDL-1.8.0-windows-x64-setup.exe" -OutFile "AetherDL-1.8.0-windows-x64-setup.exe"; .\AetherDL-1.8.0-windows-x64-setup.exe
+Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.1/AetherDL-1.8.1-windows-x64-setup.exe" -OutFile "AetherDL-1.8.1-windows-x64-setup.exe"; .\AetherDL-1.8.1-windows-x64-setup.exe
 ```
 
 <table>
@@ -94,9 +94,9 @@ App launcher / Start Menu entry, single-instance CLI, and `magnet:` / `.torrent`
 <br />
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.0/AetherDL-1.8.0-linux.tar.gz
-tar -xzf AetherDL-1.8.0-linux.tar.gz
-cd AetherDL-1.8.0-linux
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.1/AetherDL-1.8.1-linux.tar.gz
+tar -xzf AetherDL-1.8.1-linux.tar.gz
+cd AetherDL-1.8.1-linux
 ./install.sh            # ./install.sh --check only verifies system dependencies
 ```
 
@@ -109,15 +109,15 @@ cd AetherDL-1.8.0-linux
 
 **Linux:**
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.0/AetherDL-1.8.0-SHA256SUMS.txt
-sha256sum -c --ignore-missing AetherDL-1.8.0-SHA256SUMS.txt
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.1/AetherDL-1.8.1-SHA256SUMS.txt
+sha256sum -c --ignore-missing AetherDL-1.8.1-SHA256SUMS.txt
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.0/AetherDL-1.8.0-SHA256SUMS.txt" -OutFile "AetherDL-1.8.0-SHA256SUMS.txt"
-Get-Content .\AetherDL-1.8.0-SHA256SUMS.txt
-Get-FileHash .\AetherDL-1.8.0-windows-x64-setup.exe -Algorithm SHA256
+Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.1/AetherDL-1.8.1-SHA256SUMS.txt" -OutFile "AetherDL-1.8.1-SHA256SUMS.txt"
+Get-Content .\AetherDL-1.8.1-SHA256SUMS.txt
+Get-FileHash .\AetherDL-1.8.1-windows-x64-setup.exe -Algorithm SHA256
 ```
 
 </details>
@@ -438,18 +438,18 @@ Debrid services such as Real-Debrid and AllDebrid **flag accounts used from many
 </details>
 
 <details>
-<summary><strong>How is the codebase organized? (Modular v1.8.0 Architecture)</strong></summary>
+<summary><strong>How is the codebase organized? (Modular v1.8.1 Architecture)</strong></summary>
 
 <br />
 
 AetherDL is organized into focused, cleanly encapsulated packages across both the Python backend and the WebView frontend:
 
-- **`aether_dl/engine/`** (`manager.py`, `http_single.py`, `http_multichunk.py`, `chunk_coordinator.py`, `adapters.py`, `archive_webkit.py`, `reconnect.py`, `limiter.py`, `hooks.py`, `constants.py`): Queue scheduler, 1–32 chunk HTTP/HTTPS & Stream-First engines, `ChunkPoolCoordinator`, protocol adapters (MEGA, BitTorrent, FTP/FTPS, `yt-dlp`, `data:`), and safe-gated IP reconnect.
-- **`aether_dl/torrents/`** (`common.py`, `bencode.py`, `discovery.py`, `libtorrent_backend.py`, `qbittorrent.py`, `transmission.py`, `rtorrent.py`, `aria2.py`): Pure-Python BitTorrent v1/v2 bencode & magnet codec, DHT bootstrap, and all 5 isolated BitTorrent backends.
+- **`aether_dl/engine/`** (`manager.py`, `http_single.py`, `http_multichunk.py`, `chunk_coordinator.py`, `adapters.py`, `archive_webkit.py`, `reconnect.py`, `limiter.py`, `hooks.py`, `constants.py`): Queue scheduler, 1–32 chunk HTTP/HTTPS & Stream-First engines unified on `ChunkPoolCoordinator`, protocol adapters (MEGA, BitTorrent, FTP/FTPS, `yt-dlp`, `data:`), and safe-gated IP reconnect.
+- **`aether_dl/torrents/`** (`common.py`, `bencode.py`, `discovery.py`, `hooks.py`, `libtorrent_backend.py`, `qbittorrent.py`, `transmission.py`, `rtorrent.py`, `aria2.py`): Pure-Python BitTorrent v1/v2 bencode & magnet codec, DHT bootstrap, and all 5 isolated BitTorrent backends.
 - **`aether_dl/resolvers/`** (`common.py`, `cloud_shares.py`, `filehosters.py`, `direct_and_code.py`, `dispatch.py`): 30+ cloud-share, file-hoster, code-forge, and Debrid resolvers with `ContextVar` dual-stack binding.
-- **`aether_dl/capture/`** (`policy.py`, `cdp_client.py`, `chromium_manager.py`, `webkit_manager.py`, `js_loader.py`, `js/*.js`, `js/*.css`): Background-first Guided Capture Flow Assistant, stdlib RFC 6455 CDP WebSocket client, WebKitGTK 6.0 & Chromium/Edge managers, and standalone linted JS/CSS capture scripts.
+- **`aether_dl/capture/`** (`session_manager.py`, `policy.py`, `hooks.py`, `cdp_client.py`, `chromium_manager.py`, `webkit_manager.py`, `js_loader.py`, `js/*.js`, `js/*.css`): Cross-platform `CaptureSessionManager`, background-first Guided Capture Flow Assistant, stdlib RFC 6455 CDP WebSocket client, WebKitGTK 6.0 & Chromium/Edge managers, and prelude-deduplicated standalone JS/CSS capture scripts.
 - **`aether_dl/fs_io.py` & `aether_dl/archives.py`**: Cross-platform Win32 `OVERLAPPED` / POSIX `pwrite` random-access I/O, Windows Defender retry helpers, process-tree termination, encryption header inspection, and multi-format archive auto-extraction.
-- **`aether_dl/bridge.py`, `aether_dl/app_window.py`, `aether_dl/win_window.py`**: Table-driven `@_rpc_action` O(1) RPC bridge and unified Linux GTK4/WebKitGTK 6.0 + Windows 10/11 Edge WebView2 shells.
+- **`aether_dl/bridge.py`, `aether_dl/window_common.py`, `aether_dl/app_window.py`, `aether_dl/win_window.py`**: Table-driven `@_rpc_action` O(1) RPC bridge, shared bounded link/torrent importers & capture session routing, and unified Linux GTK4/WebKitGTK 6.0 + Windows 10/11 Edge WebView2 shells.
 - **`aether_dl/ui/`** (`index.html`, `js/*.js`, `app.js`, `css/*.css`, `styles.css`, `i18n/*.js`, `i18n.js`): Zero-build modular Liquid Glass frontend and 12-language localization bundle (`file://` and loopback-HTTP compatible).
 
 </details>
@@ -458,7 +458,7 @@ AetherDL is organized into focused, cleanly encapsulated packages across both th
 
 ## 🧪 Testing & Contributing
 
-AetherDL ships with a **361-test dual-OS regression suite that passes with zero warnings** on both **Ubuntu Linux** (`xvfb-run` GTK4 + WebKitGTK 6.0) and **Microsoft Windows** (`windows-latest`). It covers 1–32 chunk HTTP & Dynamic End-Game Tail Bisection, Stream-First splitting, 64-bit Win32 `OVERLAPPED` & POSIX `pwrite` random-access I/O, Windows Edge WebView2 frameless IPC & PyInstaller packaging, out-of-the-box Dual-Stack `IPv4` ↔ `IPv6` Direct Failover & RFC 1928 local VPN/proxy auto-discovery, real local SOCKS5 and HTTP-CONNECT proxy servers, mid-file failover and MEGA AES-CTR crash-safe prefix truncation, BitTorrent engines across Linux & Windows, cross-platform archive auto-extraction & encryption detection, SQLite tombstone & transaction atomicity, resolvers and Debrid, background-first Guided Capture Flow Assistant & CDP trusted clicks, and 12-language workflow fuzzing across **JavaScriptCore 6.0** and headless **GTK4 + WebKitGTK 6.0**.
+AetherDL ships with a **371-test dual-OS regression suite that passes with zero warnings** on both **Ubuntu Linux** (`xvfb-run` GTK4 + WebKitGTK 6.0) and **Microsoft Windows** (`windows-latest`). It covers 1–32 chunk HTTP & Dynamic End-Game Tail Bisection, Stream-First splitting, 64-bit Win32 `OVERLAPPED` & POSIX `pwrite` random-access I/O, Windows Edge WebView2 frameless IPC & PyInstaller packaging, out-of-the-box Dual-Stack `IPv4` ↔ `IPv6` Direct Failover & RFC 1928 local VPN/proxy auto-discovery, real local SOCKS5 and HTTP-CONNECT proxy servers, mid-file failover and MEGA AES-CTR crash-safe prefix truncation, BitTorrent engines across Linux & Windows, cross-platform archive auto-extraction & encryption detection, SQLite tombstone & transaction atomicity, resolvers and Debrid, background-first Guided Capture Flow Assistant & CDP trusted clicks, and 12-language workflow fuzzing across **JavaScriptCore 6.0** and headless **GTK4 + WebKitGTK 6.0**.
 
 ```bash
 .venv/bin/python -W error -m compileall -q aether_dl tests

@@ -612,20 +612,6 @@ class Database:
                     self._conn.execute("DELETE FROM downloads WHERE status = 'completed';")
             return ids
 
-    def has_setting(self, key: str) -> bool:
-        """Return True if `key` has been explicitly persisted in the `settings` table."""
-        clean_k = str(key or "").strip()
-        if not clean_k:
-            return False
-        with self._lock:
-            if self._closed:
-                return False
-            row = self._conn.execute(
-                "SELECT 1 FROM settings WHERE key = ? LIMIT 1;",
-                (clean_k,),
-            ).fetchone()
-        return row is not None
-
     def get_meta_flag(self, key: str) -> bool:
         """Read an internal boolean metadata flag (not overwritten by `save_settings`)."""
         clean_k = f"_meta_{str(key or '').strip()}"
@@ -710,17 +696,6 @@ class Database:
                     self._conn.execute("DELETE FROM quota_events WHERE ts < ?;", (now - 48 * 3600,))
             if prune:
                 self._last_quota_prune = mono
-
-    def get_rolling_quota_bytes(self, host: str, window_seconds: int) -> int:
-        cutoff = time.time() - max(1, int(window_seconds))
-        with self._lock:
-            if self._closed:
-                return 0
-            row = self._conn.execute(
-                "SELECT COALESCE(SUM(bytes), 0) AS total FROM quota_events WHERE host = ? AND ts >= ?;",
-                (host, cutoff),
-            ).fetchone()
-        return int(row["total"] if row else 0)
 
     def get_rolling_quota_totals(self, host_windows: dict[str, int]) -> dict[str, int]:
         """Compute rolling transferred bytes across all hosts using indexed SQL aggregation."""

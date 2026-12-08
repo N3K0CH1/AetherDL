@@ -7,13 +7,16 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
 import threading
 import time
 from typing import Callable
 
-from ..fs_io import _pwrite_all
+from ..fs_io import _pwrite_all, _resolve_facade_attr
 from .constants import DYNAMIC_SPLIT_MIN_BYTES
 from .limiter import SpeedMeter
+
+_ORIG_PWRITE_ALL = _pwrite_all
 
 
 def _try_bisect_straggler(
@@ -54,24 +57,40 @@ def _try_bisect_straggler(
 
 
 class ChunkPoolCoordinator:
-    """Reusable thread-safe coordinator for out-of-lock `pwrite` flushing and dynamic straggler work-stealing."""
+    """Thread-safe coordinator for out-of-lock `pwrite` flushing, peer yielding, and dynamic straggler work-stealing."""
 
     def __init__(
         self,
         chunks: list[dict[str, int]],
         *,
         lock: threading.Lock | None = None,
-        min_split_bytes: int = DYNAMIC_SPLIT_MIN_BYTES,
-        max_total_chunks: int = 128,
+        initial_workers: Iterable[int] = (),
+        pending_chunks: Iterable[int] = (),
+        min_split_bytes: int | None = None,
+        max_total_chunks: int | None = None,
     ) -> None:
         self.chunks = chunks
         self.lock = lock if lock is not None else threading.Lock()
         self.cond = threading.Condition(self.lock)
         self.in_flight_end: dict[int, int] = {}
-        self.pending_queue: deque[int] = deque()
-        self.claimed_chunks: dict[int, int] = {}
-        self.min_split_bytes = int(min_split_bytes)
-        self.max_total_chunks = int(max_total_chunks)
+        init_list = list(initial_workers)
+        self.alive_workers: set[int] = set(init_list)
+        self.claimed_chunks: dict[int, int] = {w_id: w_id for w_id in init_list}
+        self.pending_queue: deque[int] = deque(pending_chunks)
+        self.min_split_bytes: int | None = int(min_split_bytes) if min_split_bytes is not None else None
+        self.max_total_chunks: int | None = int(max_total_chunks) if max_total_chunks is not None else None
+
+    def notify_all(self) -> None:
+        """Wake any backup stealer workers parked on `self.cond`."""
+        with self.lock:
+            self.cond.notify_all()
+
+    def has_other_alive_workers_locked(self, worker_id: int) -> bool:
+        """Return True if at least one peer worker other than `worker_id` is still alive (caller holds `self.lock`)."""
+        for wid in self.alive_workers:
+            if wid != worker_id:
+                return True
+        return False
 
     def remaining_bytes_for(self, chunk_idx: int, buffered_offset: int) -> int:
         """Return remaining unread byte budget for `chunk_idx` given `pos + len(wbuf)`."""
@@ -88,7 +107,7 @@ class ChunkPoolCoordinator:
         *,
         io_fallback_lock: threading.Lock,
         meter: SpeedMeter | None = None,
-        bisect_fn: Callable[..., int | None] = _try_bisect_straggler,
+        on_written: Callable[[int, bytes], None] | None = None,
     ) -> tuple[int, int, bool]:
         """Write `wbuf` at `pos` out-of-lock while guarding `in_flight_end[chunk_idx]` against concurrent bisection.
 
@@ -107,13 +126,23 @@ class ChunkPoolCoordinator:
             to_write = bytes(wbuf[:rem_now]) if len(wbuf) > rem_now else bytes(wbuf)
             wbuf.clear()
             self.in_flight_end[chunk_idx] = pos + len(to_write)
+        pwrite_fn = _resolve_facade_attr(
+            "aether_dl.downloader",
+            "_pwrite_all",
+            _pwrite_all,
+            _ORIG_PWRITE_ALL,
+            "aether_dl.fs_io",
+        )
         try:
-            _pwrite_all(fd, to_write, pos, fallback_lock=io_fallback_lock)
+            pwrite_fn(fd, to_write, pos, fallback_lock=io_fallback_lock)
         except Exception:
             with self.lock:
                 self.in_flight_end.pop(chunk_idx, None)
             raise
+        prev_pos = pos
         new_pos = pos + len(to_write)
+        if on_written is not None:
+            on_written(prev_pos, to_write)
         now = time.monotonic()
         with self.lock:
             self.chunks[chunk_idx]["current"] = new_pos
@@ -129,9 +158,65 @@ class ChunkPoolCoordinator:
         bisect_fn: Callable[..., int | None] = _try_bisect_straggler,
     ) -> int | None:
         """Bisect the largest remaining active chunk (caller holds `self.lock`)."""
-        return bisect_fn(
-            self.chunks,
-            min_split_bytes=self.min_split_bytes,
-            max_total_chunks=self.max_total_chunks,
-            in_flight_end=self.in_flight_end,
-        )
+        kw: dict[str, object] = {"in_flight_end": self.in_flight_end}
+        if self.min_split_bytes is not None:
+            kw["min_split_bytes"] = self.min_split_bytes
+        if self.max_total_chunks is not None:
+            kw["max_total_chunks"] = self.max_total_chunks
+        return bisect_fn(self.chunks, **kw)
+
+    def yield_chunk_to_peer_locked(self, worker_id: int, chunk_idx: int, *, allow: bool = True) -> bool:
+        """Hand `chunk_idx` back to `pending_queue` if at least one peer worker is alive (caller holds `self.lock`)."""
+        if not allow or not self.has_other_alive_workers_locked(worker_id):
+            return False
+        self.claimed_chunks.pop(worker_id, None)
+        self.pending_queue.append(chunk_idx)
+        self.alive_workers.discard(worker_id)
+        return True
+
+    def claim_next_chunk(
+        self,
+        worker_id: int,
+        *,
+        should_stop: Callable[[], bool],
+        can_bisect: Callable[[], bool],
+        can_wait_for_peers: bool,
+        bisect_fn: Callable[..., int | None] = _try_bisect_straggler,
+    ) -> tuple[int | None, list[dict[str, int]] | None, int]:
+        """Claim the next queued or bisected chunk for `worker_id`, waiting briefly for active peers if eligible."""
+        bisect_snap: list[dict[str, int]] | None = None
+        bisect_done = 0
+        next_idx: int | None = None
+        with self.lock:
+            self.claimed_chunks.pop(worker_id, None)
+            self.cond.notify_all()
+            while True:
+                if should_stop():
+                    self.alive_workers.discard(worker_id)
+                    self.cond.notify_all()
+                    break
+                if self.pending_queue:
+                    next_idx = self.pending_queue.popleft()
+                    self.claimed_chunks[worker_id] = next_idx
+                    break
+                cand_bisect = self.bisect_largest_locked(bisect_fn=bisect_fn) if can_bisect() else None
+                if cand_bisect is not None:
+                    next_idx = cand_bisect
+                    self.claimed_chunks[worker_id] = next_idx
+                    bisect_snap = [dict(ch) for ch in self.chunks]
+                    bisect_done = sum(ch["current"] - ch["start"] for ch in self.chunks)
+                    break
+                if self.claimed_chunks and can_wait_for_peers:
+                    self.cond.wait(timeout=0.1)
+                    continue
+                self.alive_workers.discard(worker_id)
+                self.cond.notify_all()
+                break
+        return next_idx, bisect_snap, bisect_done
+
+    def release_worker(self, worker_id: int) -> None:
+        """Unclaim any chunk held by `worker_id`, mark it exited, and wake waiting peers."""
+        with self.lock:
+            self.claimed_chunks.pop(worker_id, None)
+            self.alive_workers.discard(worker_id)
+            self.cond.notify_all()

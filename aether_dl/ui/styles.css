@@ -4,4 +4,428 @@
  * Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
  */
 
-/* Entry stylesheet loaded after `css/tokens_shell.css`, `css/views_cards.css`, and `css/modals_telemetry_polish.css`. */
+/* ---------------- SPECULAR GLASS, RESPONSIVE BREAKPOINTS & ACCESSIBILITY LAYER ---------------- */
+#top-speed-text,
+#widget-speed-val,
+.nav-badge,
+.pill-count,
+.chip.status-quota-wait {
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-btn:focus-visible,
+.cat-filter-btn:focus-visible,
+.filter-pill:focus-visible,
+.glass-btn:focus-visible,
+.icon-btn:focus-visible,
+.win-btn:focus-visible,
+.menu-trigger:focus-visible,
+.menu-action:focus-visible,
+.menu-pill:focus-visible,
+.ctx-item:focus-visible,
+.portal-opt:focus-visible,
+.status-pill:focus-visible,
+.icon-pill-btn:focus-visible,
+.quick-toggle-card:focus-visible,
+.active-cat-chip:focus-visible,
+.grab-name-input:focus-visible,
+.glass-switch:focus-visible,
+.grab-checkbox:focus-visible,
+.telemetry-link:focus-visible,
+.theme-preview-card:focus-visible,
+.custom-select-trigger:focus-visible,
+.glass-range:focus-visible,
+.chip.clickable:focus-visible,
+.archive-pw-rm:focus-visible,
+.toast-close:focus-visible,
+.sidebar-cmd-trigger:focus-visible,
+.cmd-esc-btn:focus-visible,
+.cmd-item:focus-visible,
+.glass-details-summary:focus-visible {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 2px;
+}
+
+.dl-card,
+.grabber-pkg,
+.pkg-group,
+.quota-card,
+.quota-tab-card,
+.settings-card {
+  box-shadow:
+    inset 0 1px 0.5px var(--card-specular-refraction),
+    inset 0 2px 10px -4px var(--card-specular-rim),
+    inset 0 -1px 0.5px var(--specular-bottom),
+    var(--card-shadow);
+}
+
+html[data-theme="light"] .dl-card,
+html[data-theme="light"] .grabber-pkg,
+html[data-theme="light"] .pkg-group,
+html[data-theme="light"] .quota-card,
+html[data-theme="light"] .quota-tab-card,
+html[data-theme="light"] .settings-card {
+  box-shadow:
+    inset 0 1px 0.5px var(--card-specular-refraction),
+    inset 0 2px 12px -4px var(--card-specular-rim),
+    inset 0 -1px 0.5px var(--specular-bottom),
+    var(--card-shadow);
+}
+
+.dl-card.status-downloading,
+.dl-card.status-extracting {
+  box-shadow:
+    inset 0 1px 0.5px color-mix(in srgb, var(--cat-color) 42%, var(--card-specular-refraction)),
+    inset 0 2px 10px -4px var(--card-specular-rim),
+    0 0 calc(20px * var(--glow-strength)) color-mix(in srgb, var(--cat-color) 20%, transparent),
+    var(--card-shadow);
+}
+
+/* Optical progress sheen on active downloading cards */
+.dl-card[data-status="downloading"] .progress-fill {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.44),
+    0 0 calc(14px * var(--glow-strength)) color-mix(in srgb, var(--cat-color) 70%, transparent);
+}
+
+.dl-card[data-status="downloading"] .progress-fill::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background-image: linear-gradient(
+    108deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.38) 48%,
+    rgba(255, 255, 255, 0.12) 56%,
+    transparent 78%
+  );
+  background-size: 220% 100%;
+  background-repeat: no-repeat;
+  animation: opticalProgressSheen 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes opticalProgressSheen {
+  0%   { background-position: 140% 0; }
+  100% { background-position: -120% 0; }
+}
+
+html[data-glow="none"] .dl-card[data-status="downloading"] .progress-fill::before {
+  display: none;
+  animation: none;
+}
+
+/* Live Queue Summary Pill in Downloads Toolbar */
+#view-downloads .filter-pill {
+  padding: 5px 9px;
+  font-size: 11.8px;
+}
+
+#view-downloads .toolbar-right .glass-btn {
+  padding: 6px 11px;
+  font-size: 12px;
+}
+
+.dl-queue-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4.5px 10px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.2px;
+  font-weight: 650;
+  line-height: 1.25;
+  white-space: nowrap;
+  background: rgba(12, 22, 46, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  color: #e0f2fe;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 4px 14px rgba(2, 6, 18, 0.26);
+}
+
+.dl-queue-summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #7dd3fc;
+  box-shadow: 0 0 calc(8px * var(--glow-strength)) rgba(56, 189, 248, 0.65);
+  flex-shrink: 0;
+}
+
+html[data-theme="light"] .dl-queue-summary {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(3, 105, 161, 0.34);
+  color: #0c4a6e;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    0 3px 10px rgba(15, 23, 42, 0.06);
+}
+
+html[data-theme="light"] .dl-queue-summary::before {
+  background: #0369a1;
+  box-shadow: none;
+}
+
+/* Platform-Aware CLI Quick-Install Hints & Standalone Frozen Updater Banner */
+.engines-platform-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 13px;
+  border-radius: 13px;
+  background: rgba(12, 20, 42, 0.84);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #e2e8f0;
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+html[data-theme="light"] .engines-platform-hint {
+  background: rgba(241, 246, 255, 0.96);
+  border-color: rgba(3, 105, 161, 0.28);
+  color: #1e293b;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+.engines-platform-title {
+  font-size: 11.5px;
+  font-weight: 720;
+  letter-spacing: 0.02em;
+  color: #f8fafc;
+}
+
+html[data-theme="light"] .engines-platform-title {
+  color: #0f172a;
+}
+
+.engines-cli-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.engines-cli-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: rgba(8, 13, 28, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  color: #bae6fd;
+  user-select: text;
+}
+
+html[data-theme="light"] .engines-cli-code {
+  background: #ffffff;
+  border-color: rgba(3, 105, 161, 0.32);
+  color: #0c4a6e;
+}
+
+.engine-install-hint {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #bae6fd;
+  user-select: text;
+}
+
+html[data-theme="light"] .engine-install-hint {
+  color: #0c4a6e;
+}
+
+.updater-banner.frozen-banner {
+  background: rgba(12, 25, 52, 0.9);
+  border-color: rgba(56, 189, 248, 0.42);
+  color: #e0f2fe;
+}
+
+html[data-theme="light"] .updater-banner.frozen-banner {
+  background: rgba(224, 242, 254, 0.94);
+  border-color: rgba(3, 105, 161, 0.38);
+  color: #0c4a6e;
+}
+
+/* Responsive Breakpoints */
+.inspector-backdrop {
+  display: none;
+}
+
+@media (min-width: 1100px) {
+  #view-downloads .view-toolbar {
+    flex-wrap: nowrap;
+  }
+  #view-downloads #search-downloads {
+    min-width: 152px;
+    flex: 1 1 164px;
+    max-width: 240px;
+  }
+}
+
+@media (max-width: 1260px) {
+  .inspector-backdrop:not(.hidden) {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 55;
+    background: var(--backdrop-scrim);
+    border-radius: var(--radius-xl);
+  }
+  .inspector-drawer:not(.hidden) {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    width: min(340px, 88%);
+    background: var(--dropdown-bg);
+    box-shadow: var(--popover-shadow), inset 0 1px 0 var(--specular-top);
+  }
+}
+
+@media (max-width: 1460px) {
+  html.inspector-docked .telemetry-ver {
+    display: none;
+  }
+  html.inspector-docked .telemetry-bar {
+    gap: 8px;
+    padding: 7px 12px;
+  }
+  html.inspector-docked .telemetry-left {
+    gap: 5px;
+  }
+  html.inspector-docked .telemetry-link {
+    padding: 2px 4px;
+    font-size: 11px;
+  }
+}
+
+@media (min-width: 1261px) and (max-width: 1480px) {
+  html.inspector-docked .omnibar-actions {
+    gap: 5px;
+  }
+  html.inspector-docked .omnibar-actions .glass-btn {
+    padding: 7px 10px;
+    font-size: 12px;
+    gap: 5px;
+  }
+  html.inspector-docked .omnibar-utils {
+    padding-right: 4px;
+    margin-right: 0;
+  }
+}
+
+@media (max-width: 1120px) {
+  .telemetry-ver {
+    display: none;
+  }
+  .omnibar-actions {
+    gap: 5px;
+  }
+  .omnibar-actions .glass-btn {
+    padding: 7px 10px;
+    font-size: 12px;
+    gap: 5px;
+  }
+  .omnibar-utils {
+    padding-right: 4px;
+    margin-right: 0;
+  }
+}
+
+@media (max-height: 700px) {
+  .inspector-drawer {
+    padding: 12px 14px;
+    gap: 8px;
+  }
+  .inspector-head {
+    padding-bottom: 8px;
+  }
+  .inspector-footer {
+    padding-top: 8px;
+    gap: 5px;
+  }
+}
+
+@media (max-width: 1020px) {
+  .brand-name-mini {
+    display: none;
+  }
+  .menu-brand {
+    padding-right: 8px;
+  }
+  .menu-trigger {
+    padding: 5px 8px;
+    font-size: 12.2px;
+  }
+  .menubar-drag-spacer {
+    min-width: 16px;
+  }
+  .sidebar {
+    width: 214px;
+    padding: 12px 8px;
+  }
+  .sidebar-cmd-trigger {
+    padding: 6px 8px;
+    gap: 5px;
+    font-size: 11.2px;
+  }
+  .cmd-trigger-kbd {
+    padding: 1px 4px;
+    font-size: 9.5px;
+  }
+}
+
+/* Unified Reduced-Motion Accessibility Layer */
+@media (prefers-reduced-motion: reduce) {
+  .aurora-orb,
+  .pulse-dot.active,
+  .spinner-dot,
+  .view-pane.active,
+  .inspector-drawer,
+  .modal-card,
+  .sidebar-cmd-trigger,
+  .cmd-palette-card,
+  .cmd-esc-btn,
+  .cmd-item,
+  .proxy-row,
+  .proxy-health-dot.testing,
+  .glass-details-summary,
+  .glass-details-summary::after,
+  .toast,
+  .telemetry-popover,
+  .menu-dropdown,
+  .glass-select-portal,
+  .context-menu,
+  .omnibar-shell.scanning .scan-beam,
+  .progress-track.connecting::before,
+  .progress-track.indeterminate .progress-fill,
+  .dl-card.status-downloading .progress-fill,
+  .dl-card[data-status="downloading"] .progress-fill,
+  .dl-card[data-status="downloading"] .progress-fill::before,
+  .dl-card.status-seeding .progress-fill,
+  .dl-card.status-extracting .progress-fill,
+  .insp-progress-track.status-downloading .progress-fill,
+  .insp-progress-track.status-seeding .progress-fill,
+  .insp-progress-track.status-extracting .progress-fill,
+  .drop-zone-overlay,
+  .drop-zone-frame,
+  .drop-portal-ring,
+  .dl-queue-summary {
+    animation: none !important;
+    transition: none !important;
+  }
+  .dl-card[data-status="downloading"] .progress-fill::before {
+    display: none !important;
+    opacity: 0 !important;
+  }
+  .sidebar-cmd-trigger:hover {
+    transform: none !important;
+  }
+}

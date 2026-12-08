@@ -18,6 +18,8 @@ from PyInstaller.utils.hooks import (
 )
 
 ROOT_DIR = Path(SPECPATH).resolve()
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 bundled_datas = [
     (str(ROOT_DIR / "aether_dl" / "ui"), "aether_dl/ui"),
@@ -105,6 +107,7 @@ if staged_win_bin.is_dir():
 hidden_imports = [
     "aether_dl",
     "aether_dl.main",
+    "aether_dl.window_common",
     "aether_dl.win_window",
     "aether_dl.bridge",
     "aether_dl.database",

@@ -105,7 +105,7 @@ jobs:
         run: |
           node --check aether_dl/ui/i18n.js
           node --check aether_dl/ui/app.js
-          $JsFiles = @(Get-ChildItem -Path "aether_dl/ui", "aether_dl/capture/js" -Filter "*.js" -Recurse | Select-Object -ExpandProperty FullName)
+          $JsFiles = @(Get-ChildItem -Path "aether_dl/ui", "aether_dl/capture/js" -Filter "*.js" -Recurse | Where-Object { $_.Name -notin @("i18n.js", "app.js") } | Select-Object -ExpandProperty FullName)
           foreach ($JsPath in $JsFiles) {
             node --check $JsPath
             if ($LASTEXITCODE -ne 0) { throw "node --check failed for $JsPath" }

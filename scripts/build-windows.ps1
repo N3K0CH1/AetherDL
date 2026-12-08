@@ -110,7 +110,8 @@ if ($DenoPath -and (Test-Path -LiteralPath $DenoPath)) {
 $IcoPath = Join-Path $RootDir "assets\icons\aether.ico"
 if (-not (Test-Path -LiteralPath $IcoPath)) {
     Write-Host "==> Generating assets/icons/aether.ico via Pillow..."
-    & $PythonExe -c "import io, struct; from pathlib import Path; from PIL import Image; d=Path('assets/icons'); frames=[(s, (lambda b: (Image.open(d/f'{s}.png').convert('RGBA').save(b, format='PNG'), b.getvalue())[1])(io.BytesIO())) for s in (16,32,48,64,128,256)]; off=6+16*len(frames); ent=bytearray(); pay=bytearray(); [(ent.extend(struct.pack('<BBBBHHII', 0 if s>=256 else s, 0 if s>=256 else s, 0, 0, 1, 32, len(p), off+len(pay))), pay.extend(p)) for s,p in frames]; (d/'aether.ico').write_bytes(struct.pack('<HHH',0,1,len(frames))+bytes(ent)+bytes(pay))"
+    $IconsDir = Split-Path -Parent $IcoPath
+    & $PythonExe -c "import io, struct, sys; from pathlib import Path; from PIL import Image; d=Path(sys.argv[1]); frames=[(s, (lambda b: (Image.open(d/f'{s}.png').convert('RGBA').save(b, format='PNG'), b.getvalue())[1])(io.BytesIO())) for s in (16,32,48,64,128,256)]; off=6+16*len(frames); ent=bytearray(); pay=bytearray(); [(ent.extend(struct.pack('<BBBBHHII', 0 if s>=256 else s, 0 if s>=256 else s, 0, 0, 1, 32, len(p), off+len(pay))), pay.extend(p)) for s,p in frames]; (d/'aether.ico').write_bytes(struct.pack('<HHH',0,1,len(frames))+bytes(ent)+bytes(pay))" $IconsDir
     if ($LASTEXITCODE -ne 0) { throw "Failed to generate aether.ico" }
 }
 

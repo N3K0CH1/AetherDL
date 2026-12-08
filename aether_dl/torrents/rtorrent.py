@@ -42,13 +42,8 @@ from .common import (
     _rt_dht_cache_path,
     _safe_rmtree,
     _should_trigger_stall_reannounce,
-    _te_attr,
 )
-from .discovery import _find_binary as _orig_find_binary
-
-
-def _find_binary(name: str) -> str | None:
-    return _te_attr("_find_binary", _orig_find_binary, _orig_find_binary, "aether_dl.torrents.discovery")(name)
+from .hooks import _find_binary
 
 
 class RtorrentSessionManager:

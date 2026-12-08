@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -22,9 +21,7 @@ from ..fs_io import (
     _DownloadCancelled,
     _DownloadPaused,
     _InsufficientDiskSpaceError,
-    _allocated_disk_bytes,
     _pread_bytes,
-    _pwrite_all,
     _safe_unlink,
     _unique_target_path,
 )
@@ -34,11 +31,10 @@ from ..net_utils import (
     infer_category,
     merge_cookie_header_into_jar,
     parse_content_disposition,
-    sanitize_filename,
 )
+from .chunk_coordinator import ChunkPoolCoordinator
 from .constants import (
     CHUNK_THRESHOLD_BYTES,
-    DYNAMIC_SPLIT_MIN_BYTES,
     HTTP_SLICE_THROTTLED,
     MAX_CHUNK_RETRIES,
     MAX_CHUNKS_PER_DOWNLOAD,
@@ -49,14 +45,12 @@ from .constants import (
     _PermanentHttpError,
     _QuotaCooldownError,
     _host_matches_token,
-    _scrub_cookie_header,
 )
 from .hooks import (
     _ensure_disk_space,
     _fast_preallocate,
     _get_o_binary,
     _try_bisect_straggler,
-    is_file_host,
     make_http_client,
 )
 from .limiter import SpeedMeter
@@ -64,6 +58,42 @@ from .limiter import SpeedMeter
 
 class _HttpMultiChunkMixin:
     """Executes parallel Range multi-chunk transfers and Stream-First dynamic mid-stream splitting."""
+
+    def _persist_bisected_chunks(
+        self,
+        download_id: str,
+        total_bytes: int,
+        snap_chunks: list[dict[str, int]],
+        done_now: int,
+        last_persist: list[float],
+        should_abort_fn: Callable[[], bool],
+    ) -> None:
+        now_b = time.monotonic()
+        bps_b = 0.0
+        eta_b = 0
+        should_persist = False
+        with self._lock:
+            it_b = self._items.get(download_id)
+            if it_b and it_b.status == "downloading" and not should_abort_fn():
+                it_b.chunks = snap_chunks
+                it_b.downloaded_bytes = done_now
+                bps_b = float(it_b.speed_bps or 0.0)
+                eta_b = int(it_b.eta_seconds or 0)
+                last_persist[0] = now_b
+                should_persist = True
+        if not should_persist:
+            return
+        try:
+            self.db.update_download_progress(
+                download_id,
+                total_bytes=total_bytes,
+                downloaded_bytes=done_now,
+                speed_bps=bps_b,
+                eta_seconds=eta_b,
+                chunks=snap_chunks,
+            )
+        except Exception:
+            pass
 
     def _run_multi_chunk_http(
         self,
@@ -189,11 +219,14 @@ class _HttpMultiChunkMixin:
                         it_pb.chunks = [dict(ch) for ch in chunks]
                         self.db.upsert_download(it_pb)
             initial_workers = active_ids_init[: max(1, num_chunks)]
-            pending_queue: deque[int] = deque(active_ids_init[len(initial_workers) :])
-            alive_workers: set[int] = set(initial_workers)
-            claimed_chunks: dict[int, int] = {w_id: w_id for w_id in initial_workers}
-            work_cond = threading.Condition(chunk_lock)
-            in_flight_end: dict[int, int] = {}
+            coord = ChunkPoolCoordinator(
+                chunks,
+                lock=chunk_lock,
+                initial_workers=initial_workers,
+                pending_chunks=active_ids_init[len(initial_workers) :],
+            )
+            alive_workers = coord.alive_workers
+            work_cond = coord.cond
             healthy_workers: set[int] = set()
             ever_healthy: set[int] = set()
             peak_healthy = [0]
@@ -214,34 +247,6 @@ class _HttpMultiChunkMixin:
 
             def chunk_stop() -> bool:
                 return should_stop() or downshift_ev.is_set() or abort_ev.is_set()
-
-            def _persist_bisected_chunks_mc(snap_chunks: list[dict[str, int]], done_now: int) -> None:
-                now_b = time.monotonic()
-                bps_b = 0.0
-                eta_b = 0
-                should_persist = False
-                with self._lock:
-                    it_b = self._items.get(download_id)
-                    if it_b and it_b.status == "downloading" and not (monitor_stop.is_set() or chunk_stop()):
-                        it_b.chunks = snap_chunks
-                        it_b.downloaded_bytes = done_now
-                        bps_b = float(it_b.speed_bps or 0.0)
-                        eta_b = int(it_b.eta_seconds or 0)
-                        last_persist[0] = now_b
-                        should_persist = True
-                if not should_persist:
-                    return
-                try:
-                    self.db.update_download_progress(
-                        download_id,
-                        total_bytes=total_bytes,
-                        downloaded_bytes=done_now,
-                        speed_bps=bps_b,
-                        eta_seconds=eta_b,
-                        chunks=snap_chunks,
-                    )
-                except Exception:
-                    pass
 
             def _maybe_check_mc_tail() -> None:
                 with chunk_lock:
@@ -281,19 +286,18 @@ class _HttpMultiChunkMixin:
                             def _yield_chunk_to_survivors() -> bool:
                                 assert chunk_idx is not None
                                 with chunk_lock:
-                                    can_y = bool(ever_healthy) and len(alive_workers - {worker_id}) > 0
-                                    if not can_y:
+                                    if not coord.yield_chunk_to_peer_locked(
+                                        worker_id,
+                                        chunk_idx,
+                                        allow=bool(ever_healthy),
+                                    ):
                                         return False
-                                    claimed_chunks.pop(worker_id, None)
-                                    pending_queue.append(chunk_idx)
                                     hit_concurrency_cap[0] = True
-                                    alive_workers.discard(worker_id)
                                 try:
                                     client.close()
                                 except Exception:
                                     pass
-                                with chunk_lock:
-                                    work_cond.notify_all()
+                                coord.notify_all()
                                 return True
 
                             while True:
@@ -454,35 +458,10 @@ class _HttpMultiChunkMixin:
                                         wbuf = bytearray()
                                         last_flush = time.monotonic()
 
-                                        def _flush_mc() -> bool:
-                                            nonlocal pos, end, last_flush
-                                            if not wbuf:
-                                                with chunk_lock:
-                                                    end = c["end"]
-                                                return pos > end
-                                            with chunk_lock:
-                                                cur_end = c["end"]
-                                                end = cur_end
-                                                rem_now = (cur_end - pos) + 1
-                                                if rem_now <= 0:
-                                                    wbuf.clear()
-                                                    return True
-                                                to_write = bytes(wbuf[:rem_now]) if len(wbuf) > rem_now else bytes(wbuf)
-                                                wbuf.clear()
-                                                in_flight_end[chunk_idx] = pos + len(to_write)
-                                            try:
-                                                _pwrite_all(fd, to_write, pos, fallback_lock=io_fallback_lock)
-                                            except Exception:
-                                                with chunk_lock:
-                                                    in_flight_end.pop(chunk_idx, None)
-                                                raise
-                                            prev_pos = pos
-                                            pos += len(to_write)
-                                            last_flush = time.monotonic()
-
+                                        def _on_mc_head_written(prev_pos: int, written: bytes) -> None:
                                             if chunk_idx == 0 and not mc_head_done[0] and prev_pos < 8192:
                                                 if prev_pos == len(mc_head_buf):
-                                                    mc_head_buf.extend(to_write[: max(0, 8192 - len(mc_head_buf))])
+                                                    mc_head_buf.extend(written[: max(0, 8192 - len(mc_head_buf))])
                                                     if len(mc_head_buf) >= 64:
                                                         res_enc = self._check_incoming_archive_bytes(
                                                             download_id, bytes(mc_head_buf), total_bytes=total_bytes
@@ -492,19 +471,31 @@ class _HttpMultiChunkMixin:
                                                 else:
                                                     mc_head_done[0] = True
 
-                                            with chunk_lock:
-                                                c["current"] = pos
-                                                in_flight_end.pop(chunk_idx, None)
-                                                meter.record(len(to_write), last_flush)
-                                                end = c["end"]
-                                            if chunk_idx == 0 and pos >= min(8192, total_bytes) and mc_tail_ready[0] and not mc_tail_done[0]:
-                                                _maybe_check_mc_tail()
-                                            return pos > end
+                                        def _flush_mc() -> bool:
+                                            nonlocal pos, end, last_flush
+                                            had_bytes = bool(wbuf)
+                                            pos, end, finished = coord.flush_coalesced_buffer(
+                                                fd,
+                                                chunk_idx,
+                                                pos,
+                                                wbuf,
+                                                io_fallback_lock=io_fallback_lock,
+                                                meter=meter,
+                                                on_written=_on_mc_head_written if chunk_idx == 0 else None,
+                                            )
+                                            if had_bytes:
+                                                last_flush = time.monotonic()
+                                                if (
+                                                    chunk_idx == 0
+                                                    and pos >= min(8192, total_bytes)
+                                                    and mc_tail_ready[0]
+                                                    and not mc_tail_done[0]
+                                                ):
+                                                    _maybe_check_mc_tail()
+                                            return finished
 
                                         def _rem_budget_mc() -> int:
-                                            with chunk_lock:
-                                                cur_e = c["end"]
-                                            return max(0, (cur_e - (pos + len(wbuf) - skip_bytes)) + 1)
+                                            return coord.remaining_bytes_for(chunk_idx, pos + len(wbuf) - skip_bytes)
 
                                         try:
                                             for data in self._iter_http_stream(
@@ -627,45 +618,28 @@ class _HttpMultiChunkMixin:
 
                             if yielded_chunk or chunk_stop():
                                 return
-                            bisect_snap_mc: list[dict[str, int]] | None = None
-                            bisect_done_mc = 0
                             with chunk_lock:
-                                claimed_chunks.pop(worker_id, None)
-                                work_cond.notify_all()
-                                while True:
-                                    if chunk_stop():
-                                        chunk_idx = None
-                                        alive_workers.discard(worker_id)
-                                        work_cond.notify_all()
-                                        break
-                                    if pending_queue:
-                                        chunk_idx = pending_queue.popleft()
-                                        claimed_chunks[worker_id] = chunk_idx
-                                        break
-                                    next_bisect: int | None = None
-                                    if not hit_concurrency_cap[0] and not downshift_ev.is_set() and not abort_ev.is_set():
-                                        next_bisect = _try_bisect_straggler(chunks, in_flight_end=in_flight_end)
-                                    if next_bisect is not None:
-                                        chunk_idx = next_bisect
-                                        claimed_chunks[worker_id] = chunk_idx
-                                        bisect_snap_mc = [dict(ch) for ch in chunks]
-                                        bisect_done_mc = sum(ch["current"] - ch["start"] for ch in chunks)
-                                        break
-                                    # Stay parked as backup while peer stealers finish/establish their claimed chunks
-                                    if claimed_chunks and (worker_id in ever_healthy):
-                                        work_cond.wait(timeout=0.1)
-                                        continue
-                                    chunk_idx = None
-                                    alive_workers.discard(worker_id)
-                                    work_cond.notify_all()
-                                    break
+                                wait_peers_mc = worker_id in ever_healthy
+                            chunk_idx, bisect_snap_mc, bisect_done_mc = coord.claim_next_chunk(
+                                worker_id,
+                                should_stop=chunk_stop,
+                                can_bisect=lambda: (
+                                    not hit_concurrency_cap[0] and not downshift_ev.is_set() and not abort_ev.is_set()
+                                ),
+                                can_wait_for_peers=wait_peers_mc,
+                                bisect_fn=_try_bisect_straggler,
+                            )
                             if bisect_snap_mc is not None:
-                                _persist_bisected_chunks_mc(bisect_snap_mc, bisect_done_mc)
+                                self._persist_bisected_chunks(
+                                    download_id,
+                                    total_bytes,
+                                    bisect_snap_mc,
+                                    bisect_done_mc,
+                                    last_persist,
+                                    lambda: monitor_stop.is_set() or chunk_stop(),
+                                )
                 finally:
-                    with chunk_lock:
-                        claimed_chunks.pop(worker_id, None)
-                        alive_workers.discard(worker_id)
-                        work_cond.notify_all()
+                    coord.release_worker(worker_id)
 
             last_recorded = [initial_done]
 
@@ -802,7 +776,7 @@ class _HttpMultiChunkMixin:
         cd_applied = [False]
         fallback_host = host_key or (urlparse(url).hostname or "").lower() or "http"
 
-        raw_hdrs0, eff_cookies = merge_cookie_header_into_jar(
+        _, eff_cookies = merge_cookie_header_into_jar(
             self._http_headers(url, extra_headers), cookies, url
         )
 
@@ -996,11 +970,12 @@ class _HttpMultiChunkMixin:
                         monitor_stop = threading.Event()
                         worker_errors: list[Exception] = []
                         spawned_threads: list[threading.Thread] = []
-                        pending_queue: deque[int] = deque()
-                        alive_stealers: set[int] = {0}
-                        claimed_chunks: dict[int, int] = {0: 0}
-                        work_cond = threading.Condition(state_lock)
-                        in_flight_end: dict[int, int] = {}
+                        coord_sf = ChunkPoolCoordinator(chunks, lock=state_lock, initial_workers=[0])
+                        pending_queue = coord_sf.pending_queue
+                        alive_stealers = coord_sf.alive_workers
+                        claimed_chunks = coord_sf.claimed_chunks
+                        work_cond = coord_sf.cond
+                        in_flight_end = coord_sf.in_flight_end
                         healthy_workers: set[int] = {0}
                         peak_healthy = [1]
                         hit_concurrency_cap = [False]
@@ -1026,34 +1001,6 @@ class _HttpMultiChunkMixin:
 
                         def worker_stop() -> bool:
                             return should_stop() or abort_ev.is_set()
-
-                        def _persist_bisected_chunks_sf(snap_chunks: list[dict[str, int]], done_now: int) -> None:
-                            now_b = time.monotonic()
-                            bps_b = 0.0
-                            eta_b = 0
-                            should_persist = False
-                            with self._lock:
-                                it_b = self._items.get(download_id)
-                                if it_b and it_b.status == "downloading" and not (monitor_stop.is_set() or worker_stop()):
-                                    it_b.chunks = snap_chunks
-                                    it_b.downloaded_bytes = done_now
-                                    bps_b = float(it_b.speed_bps or 0.0)
-                                    eta_b = int(it_b.eta_seconds or 0)
-                                    last_persist[0] = now_b
-                                    should_persist = True
-                            if not should_persist:
-                                return
-                            try:
-                                self.db.update_download_progress(
-                                    download_id,
-                                    total_bytes=total_bytes,
-                                    downloaded_bytes=done_now,
-                                    speed_bps=bps_b,
-                                    eta_seconds=eta_b,
-                                    chunks=snap_chunks,
-                                )
-                            except Exception:
-                                pass
 
                         def _check_tail_archive() -> None:
                             if tail_checked[0] or total_bytes <= 0:
@@ -1084,58 +1031,37 @@ class _HttpMultiChunkMixin:
                             cli_w: httpx.Client | None = None
 
                             def _acquire_next_chunk_sf() -> int | None:
-                                bisect_snap_w: list[dict[str, int]] | None = None
-                                bisect_done_w = 0
-                                next_idx: int | None = None
-                                with state_lock:
-                                    claimed_chunks.pop(worker_id, None)
-                                    work_cond.notify_all()
-                                    while True:
-                                        if worker_stop():
-                                            alive_stealers.discard(worker_id)
-                                            work_cond.notify_all()
-                                            break
-                                        if pending_queue:
-                                            next_idx = pending_queue.popleft()
-                                            claimed_chunks[worker_id] = next_idx
-                                            break
-                                        cand_bisect: int | None = None
-                                        if not hit_concurrency_cap[0] and not probe_rejected[0]:
-                                            cand_bisect = _try_bisect_straggler(chunks, in_flight_end=in_flight_end)
-                                        if cand_bisect is not None:
-                                            next_idx = cand_bisect
-                                            claimed_chunks[worker_id] = next_idx
-                                            bisect_snap_w = [dict(ch) for ch in chunks]
-                                            bisect_done_w = sum(ch["current"] - ch["start"] for ch in chunks)
-                                            break
-                                        if claimed_chunks and was_self_ok:
-                                            work_cond.wait(timeout=0.1)
-                                            continue
-                                        alive_stealers.discard(worker_id)
-                                        work_cond.notify_all()
-                                        break
+                                next_idx, bisect_snap_w, bisect_done_w = coord_sf.claim_next_chunk(
+                                    worker_id,
+                                    should_stop=worker_stop,
+                                    can_bisect=lambda: not hit_concurrency_cap[0] and not probe_rejected[0],
+                                    can_wait_for_peers=was_self_ok,
+                                    bisect_fn=_try_bisect_straggler,
+                                )
                                 if bisect_snap_w is not None:
-                                    _persist_bisected_chunks_sf(bisect_snap_w, bisect_done_w)
+                                    self._persist_bisected_chunks(
+                                        download_id,
+                                        total_bytes,
+                                        bisect_snap_w,
+                                        bisect_done_w,
+                                        last_persist,
+                                        lambda: monitor_stop.is_set() or worker_stop(),
+                                    )
                                 return next_idx
 
                             def _yield_chunk_sf(active_idx: int) -> bool:
                                 nonlocal cli_w
                                 with state_lock:
-                                    can_yield_w = len(alive_stealers - {worker_id}) > 0
-                                    if not can_yield_w:
+                                    if not coord_sf.yield_chunk_to_peer_locked(worker_id, active_idx):
                                         return False
-                                    claimed_chunks.pop(worker_id, None)
-                                    pending_queue.append(active_idx)
                                     hit_concurrency_cap[0] = True
-                                    alive_stealers.discard(worker_id)
                                 if cli_w is not None:
                                     try:
                                         cli_w.close()
                                     except Exception:
                                         pass
                                     cli_w = None
-                                with state_lock:
-                                    work_cond.notify_all()
+                                coord_sf.notify_all()
                                 return True
 
                             try:
@@ -1243,39 +1169,21 @@ class _HttpMultiChunkMixin:
 
                                                 def _flush_w() -> bool:
                                                     nonlocal pos, end, last_flush_w
-                                                    if not wbuf_w:
-                                                        with state_lock:
-                                                            end = c["end"]
-                                                        return pos > end
-                                                    with state_lock:
-                                                        cur_end_w = c["end"]
-                                                        end = cur_end_w
-                                                        rem_now = (cur_end_w - pos) + 1
-                                                        if rem_now <= 0:
-                                                            wbuf_w.clear()
-                                                            return True
-                                                        to_write = bytes(wbuf_w[:rem_now]) if len(wbuf_w) > rem_now else bytes(wbuf_w)
-                                                        wbuf_w.clear()
-                                                        in_flight_end[c_idx] = pos + len(to_write)
-                                                    try:
-                                                        _pwrite_all(fd, to_write, pos, fallback_lock=io_fallback_lock)
-                                                    except Exception:
-                                                        with state_lock:
-                                                            in_flight_end.pop(c_idx, None)
-                                                        raise
-                                                    pos += len(to_write)
-                                                    last_flush_w = time.monotonic()
-                                                    with state_lock:
-                                                        c["current"] = pos
-                                                        in_flight_end.pop(c_idx, None)
-                                                        meter.record(len(to_write), last_flush_w)
-                                                        end = c["end"]
-                                                    return pos > end
+                                                    had_w = bool(wbuf_w)
+                                                    pos, end, fin_w = coord_sf.flush_coalesced_buffer(
+                                                        fd,
+                                                        c_idx,
+                                                        pos,
+                                                        wbuf_w,
+                                                        io_fallback_lock=io_fallback_lock,
+                                                        meter=meter,
+                                                    )
+                                                    if had_w:
+                                                        last_flush_w = time.monotonic()
+                                                    return fin_w
 
                                                 def _rem_budget_w() -> int:
-                                                    with state_lock:
-                                                        cur_e = c["end"]
-                                                    return max(0, (cur_e - (pos + len(wbuf_w))) + 1)
+                                                    return coord_sf.remaining_bytes_for(c_idx, pos + len(wbuf_w))
 
                                                 try:
                                                     for data_w in self._iter_http_stream(
@@ -1386,10 +1294,7 @@ class _HttpMultiChunkMixin:
                                         cli_w.close()
                                     except Exception:
                                         pass
-                                with state_lock:
-                                    claimed_chunks.pop(worker_id, None)
-                                    alive_stealers.discard(worker_id)
-                                    work_cond.notify_all()
+                                coord_sf.release_worker(worker_id)
 
                         def _probe_and_scale() -> None:
                             probe_len = max(65536, total_bytes // max_chunks)
@@ -1523,39 +1428,21 @@ class _HttpMultiChunkMixin:
 
                                         def _flush_p() -> bool:
                                             nonlocal pos_p, end_p, last_flush_p
-                                            if not wbuf_p:
-                                                with state_lock:
-                                                    end_p = tail_c["end"]
-                                                return pos_p > end_p
-                                            with state_lock:
-                                                cur_end_p = tail_c["end"]
-                                                end_p = cur_end_p
-                                                rem_now = (cur_end_p - pos_p) + 1
-                                                if rem_now <= 0:
-                                                    wbuf_p.clear()
-                                                    return True
-                                                to_write = bytes(wbuf_p[:rem_now]) if len(wbuf_p) > rem_now else bytes(wbuf_p)
-                                                wbuf_p.clear()
-                                                in_flight_end[tail_id] = pos_p + len(to_write)
-                                            try:
-                                                _pwrite_all(fd, to_write, pos_p, fallback_lock=io_fallback_lock)
-                                            except Exception:
-                                                with state_lock:
-                                                    in_flight_end.pop(tail_id, None)
-                                                raise
-                                            pos_p += len(to_write)
-                                            last_flush_p = time.monotonic()
-                                            with state_lock:
-                                                tail_c["current"] = pos_p
-                                                in_flight_end.pop(tail_id, None)
-                                                meter.record(len(to_write), last_flush_p)
-                                                end_p = tail_c["end"]
-                                            return pos_p > end_p
+                                            had_p = bool(wbuf_p)
+                                            pos_p, end_p, fin_p = coord_sf.flush_coalesced_buffer(
+                                                fd,
+                                                tail_id,
+                                                pos_p,
+                                                wbuf_p,
+                                                io_fallback_lock=io_fallback_lock,
+                                                meter=meter,
+                                            )
+                                            if had_p:
+                                                last_flush_p = time.monotonic()
+                                            return fin_p
 
                                         def _rem_budget_p() -> int:
-                                            with state_lock:
-                                                cur_e = tail_c["end"]
-                                            return max(0, (cur_e - (pos_p + len(wbuf_p))) + 1)
+                                            return coord_sf.remaining_bytes_for(tail_id, pos_p + len(wbuf_p))
 
                                         try:
                                             for data_p in self._iter_http_stream(
@@ -1636,10 +1523,7 @@ class _HttpMultiChunkMixin:
                             finally:
                                 probe_client_ref[0] = None
                                 if multi_active[0] and assigned_tail_id is not None:
-                                    with state_lock:
-                                        claimed_chunks.pop(assigned_tail_id, None)
-                                        alive_stealers.discard(assigned_tail_id)
-                                        work_cond.notify_all()
+                                    coord_sf.release_worker(assigned_tail_id)
 
                         def monitor_progress() -> None:
                             while not (monitor_stop.is_set() or worker_stop()):
@@ -1713,50 +1597,36 @@ class _HttpMultiChunkMixin:
                         wbuf0 = bytearray()
                         last_flush0 = time.monotonic()
 
-                        def _flush0() -> bool:
-                            nonlocal pos0, last_flush0
-                            if not wbuf0:
-                                with state_lock:
-                                    return pos0 > chunks[0]["end"]
-                            with state_lock:
-                                cur_end0 = chunks[0]["end"]
-                                rem_now = (cur_end0 - pos0) + 1
-                                if rem_now <= 0:
-                                    wbuf0.clear()
-                                    return True
-                                to_write = bytes(wbuf0[:rem_now]) if len(wbuf0) > rem_now else bytes(wbuf0)
-                                wbuf0.clear()
-                                in_flight_end[0] = pos0 + len(to_write)
-                            try:
-                                _pwrite_all(fd, to_write, pos0, fallback_lock=io_fallback_lock)
-                            except Exception:
-                                with state_lock:
-                                    in_flight_end.pop(0, None)
-                                raise
-                            prev_pos0 = pos0
-                            pos0 += len(to_write)
-                            last_flush0 = time.monotonic()
+                        def _on_sf_head_written(prev_pos0: int, written0: bytes) -> None:
                             if not head_checked[0] and prev_pos0 < 8192:
-                                head_buf.extend(to_write[: max(0, 8192 - len(head_buf))])
+                                head_buf.extend(written0[: max(0, 8192 - len(head_buf))])
                                 if len(head_buf) >= 64:
                                     res_enc = self._check_incoming_archive_bytes(
                                         download_id, bytes(head_buf), total_bytes=total_bytes
                                     )
                                     if res_enc is not None or len(head_buf) >= 8192:
                                         head_checked[0] = True
-                            with state_lock:
-                                chunks[0]["current"] = pos0
-                                in_flight_end.pop(0, None)
-                                meter.record(len(to_write), last_flush0)
-                                cur_end0 = chunks[0]["end"]
-                            if pos0 >= min(8192, total_bytes) and tail_ready[0] and not tail_checked[0]:
-                                _check_tail_archive()
-                            return pos0 > cur_end0
+
+                        def _flush0() -> bool:
+                            nonlocal pos0, last_flush0
+                            had0 = bool(wbuf0)
+                            pos0, _, fin0 = coord_sf.flush_coalesced_buffer(
+                                fd,
+                                0,
+                                pos0,
+                                wbuf0,
+                                io_fallback_lock=io_fallback_lock,
+                                meter=meter,
+                                on_written=_on_sf_head_written,
+                            )
+                            if had0:
+                                last_flush0 = time.monotonic()
+                                if pos0 >= min(8192, total_bytes) and tail_ready[0] and not tail_checked[0]:
+                                    _check_tail_archive()
+                            return fin0
 
                         def _rem_budget_0() -> int:
-                            with state_lock:
-                                cur_e0 = chunks[0]["end"]
-                            return max(0, (cur_e0 - (pos0 + len(wbuf0))) + 1)
+                            return coord_sf.remaining_bytes_for(0, pos0 + len(wbuf0))
 
                         try:
                             try:
@@ -1836,10 +1706,7 @@ class _HttpMultiChunkMixin:
                                 else:
                                     _steal_range_worker(0, None, initially_healthy=True)
                             else:
-                                with state_lock:
-                                    claimed_chunks.pop(0, None)
-                                    alive_stealers.discard(0)
-                                    work_cond.notify_all()
+                                coord_sf.release_worker(0)
 
                             # Wait for probe & all spawned middle workers before closing fd
                             if probe_thread is not None:

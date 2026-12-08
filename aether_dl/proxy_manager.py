@@ -238,19 +238,6 @@ class RouteSpec:
             local_address=addr or "::",
         )
 
-    def to_ui_dict(self) -> dict[str, Any]:
-        secrets = [self.password] if self.password else None
-        return {
-            "route_id": self.route_id,
-            "label": redact_proxy_secrets(self.label, secrets),
-            "redacted_url": redact_proxy_secrets(self.redacted_url, secrets),
-            "is_direct": self.is_direct,
-            "scheme": self.scheme,
-            "host": self.host,
-            "port": self.port,
-            "local_address": self.local_address,
-        }
-
 
 def _is_usable_global_ipv6(addr_str: str) -> bool:
     """Return True if `addr_str` is a routable global unicast IPv6 address (excluding loopback, link-local, ULA, 6to4, Teredo)."""
@@ -1195,7 +1182,12 @@ def _shutdown_global_relays() -> None:
 atexit.register(_shutdown_global_relays)
 
 
-def ensure_chromium_proxy_endpoint(route: RouteSpec) -> tuple[str, str, str]:
+def ensure_chromium_proxy_endpoint(
+    route: RouteSpec,
+    *,
+    registry: dict[tuple[str, int, str, str, bool], LocalSocksHttpRelay] | None = None,
+    lock: threading.Lock | None = None,
+) -> tuple[str, str, str]:
     """Return (proxy_server_arg, auth_user, auth_pass) suitable for Chromium --proxy-server.
 
     Chromium natively handles HTTP/HTTPS proxies (with CDP Fetch.authRequired credentials) and
@@ -1218,16 +1210,23 @@ def ensure_chromium_proxy_endpoint(route: RouteSpec) -> tuple[str, str, str]:
             username = unquote(parsed.username)
         if not password and parsed.password:
             password = unquote(parsed.password)
+    if not scheme or not host or port <= 0:
+        return ("", "", "")
 
     if scheme in ("socks5", "socks5h"):
         if username or password:
-            relay = _acquire_socks_http_relay(
-                socks_host=host,
-                socks_port=port,
-                username=username,
-                password=password,
-                remote_dns=(scheme != "socks5"),
-            )
+            relay_kwargs: dict[str, Any] = {
+                "socks_host": host,
+                "socks_port": port,
+                "username": username,
+                "password": password,
+                "remote_dns": (scheme != "socks5"),
+            }
+            if registry is not None:
+                relay_kwargs["registry"] = registry
+            if lock is not None:
+                relay_kwargs["lock"] = lock
+            relay = _acquire_socks_http_relay(**relay_kwargs)
             return (relay.proxy_url, "", "")
         return (f"socks5://{_format_host_for_url(host)}:{port}", "", "")
 
@@ -2428,27 +2427,7 @@ class ProxyManager:
 
     def ensure_chromium_proxy_endpoint(self, route: RouteSpec) -> tuple[str, str, str]:
         """Return (proxy_server_arg, auth_user, auth_pass) managed by this ProxyManager instance."""
-        if route is None or route.is_direct or not route.proxy_url:
-            return ("", "", "")
-        scheme = (route.scheme or "").strip().lower()
-        host = route.host
-        port = int(route.port or 0)
-        username = route.username or ""
-        password = route.password or ""
-        if scheme in ("socks5", "socks5h"):
-            if username or password:
-                relay = _acquire_socks_http_relay(
-                    socks_host=host,
-                    socks_port=port,
-                    username=username,
-                    password=password,
-                    remote_dns=(scheme != "socks5"),
-                    registry=self._relays,
-                    lock=self._relay_lock,
-                )
-                return (relay.proxy_url, "", "")
-            return (f"socks5://{_format_host_for_url(host)}:{port}", "", "")
-        return (f"{scheme}://{_format_host_for_url(host)}:{port}", username, password)
+        return ensure_chromium_proxy_endpoint(route, registry=self._relays, lock=self._relay_lock)
 
     def _close_relays_for_host_port(self, host: str, port: int) -> None:
         to_close: list[LocalSocksHttpRelay] = []

@@ -469,6 +469,7 @@
       // data-i18n DOM re-translation overwrites armed "Confirm…?" labels; disarm so state never desyncs from UI.
       resetAllArmedConfirms();
       state.renderedDownloadIds = [];
+      state.renderedGrabberDomSig = "";
       state.renderedHistorySig = "";
       state.renderedQuotaKeys = [];
       state.renderedInspectorId = null;
@@ -739,11 +740,9 @@
     $("#set-auto-extract").checked = !!state.settings.auto_extract;
     renderArchivePasswordsList();
     $("#set-max-concurrent").value = state.settings.max_concurrent;
-    if ($("#val-max-concurrent")) $("#val-max-concurrent").textContent = state.settings.max_concurrent;
     if ($("#pill-max-concurrent")) $("#pill-max-concurrent").textContent = state.settings.max_concurrent;
     const clampedChunks = Math.max(1, Math.min(32, Math.round(Number(state.settings.chunks_per_download) || 3)));
     $("#set-chunks").value = clampedChunks;
-    if ($("#val-chunks")) $("#val-chunks").textContent = clampedChunks;
     if ($("#pill-chunks")) $("#pill-chunks").textContent = clampedChunks;
     setInputIfUnfocused("#set-speed-limit", state.settings.speed_limit_kbps);
     $("#set-clipboard-monitor").checked = !!state.settings.clipboard_monitor;
@@ -800,7 +799,13 @@
     syncAllCustomSelects();
   }
 
-  function updateSetting(patch) {
+  function updateSetting(patch, val) {
+    if (typeof patch === "string" && patch) {
+      patch = { [patch]: val };
+    }
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      return Promise.resolve(null);
+    }
     Object.assign(state.settings, patch);
     applyVisualSettings();
     return callBackend("update_settings", patch)
@@ -1057,7 +1062,7 @@
     const grid = $("#view-settings .settings-grid");
     if (!grid) return null;
     if (!settingsCardsOrder) {
-      settingsCardsOrder = Array.from(grid.querySelectorAll(".settings-card[data-settings-cat], .settings-card[data-settings-group]"));
+      settingsCardsOrder = Array.from(grid.querySelectorAll(".settings-card[data-settings-cat]"));
     }
     if (!settingsCols) {
       const c0 = document.createElement("div");
@@ -1144,7 +1149,7 @@
     const visibleCards = [];
     const hiddenCards = [];
     cards.forEach((card) => {
-      const cardCat = normalizeSettingsCat(card.dataset.settingsCat || card.dataset.settingsGroup || "downloads");
+      const cardCat = normalizeSettingsCat(card.dataset.settingsCat || "downloads");
       const match = group === "all" || cardCat === group;
       card.classList.toggle("hidden-group", !match);
       if (match) visibleCards.push(card);
@@ -1684,5 +1689,5 @@
     return activeSelectTrigger;
   }
 
-  Object.assign(UI, { closeSelectPortal, syncCookiesUi, engineLabel, syncDebridUi, setCookiesStatus, testCookies, enhanceSelect, syncAllCustomSelects, closeContextMenu, showContextMenu, closeTelemetryPopover, openTelemetryPopover, syncMaximizeButtonLabel, applyLanguageIfChanged, applyVisualSettings, normalizePlatform, syncPlatformDataset, syncTorrentEngineUi, syncCaptureBrowserUi, renderArchivePasswordsList, addArchivePasswordsFromInput, resetClearArchivePwConfirm, syncSettingsForm, updateSetting, renderThroughput, DEBRID_LABELS, getProxySummary, renderTelemetry, pendingGrabNamePromises, _isMultipartPendingSibling, needsArchivePassword, isTargetInsideSelection, normalizeSettingsCat, ensureSettingsMasonryCols, _placeColumnCardsPreservingFocus, layoutSettingsMasonry, rebalanceSettingsMasonry, setSettingsGroup, setSettingsCategory, CATEGORY_LABELS, categoryDisplayLabel, syncActiveCategoryChips, clearCategoryFilter, resetRemoveConfirm, switchView, resetClearDoneConfirm, resetAllArmedConfirms, handleClearCompletedClick, resetGrabberClearConfirm, handleGrabberClearClick, getVisibleGrabbedItems, renderQueueSummary, updateBadges, getActiveSelectTrigger });
+  Object.assign(UI, { closeSelectPortal, syncCookiesUi, engineLabel, syncDebridUi, setCookiesStatus, testCookies, enhanceSelect, syncAllCustomSelects, closeContextMenu, showContextMenu, closeTelemetryPopover, openTelemetryPopover, applyLanguageIfChanged, applyVisualSettings, syncPlatformDataset, syncTorrentEngineUi, renderArchivePasswordsList, addArchivePasswordsFromInput, resetClearArchivePwConfirm, syncSettingsForm, updateSetting, renderThroughput, getProxySummary, renderTelemetry, pendingGrabNamePromises, needsArchivePassword, isTargetInsideSelection, _placeColumnCardsPreservingFocus, layoutSettingsMasonry, rebalanceSettingsMasonry, setSettingsGroup, setSettingsCategory, syncActiveCategoryChips, clearCategoryFilter, resetRemoveConfirm, switchView, resetAllArmedConfirms, handleClearCompletedClick, handleGrabberClearClick, getVisibleGrabbedItems, renderQueueSummary, updateBadges, getActiveSelectTrigger });
 })();

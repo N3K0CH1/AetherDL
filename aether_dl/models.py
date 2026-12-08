@@ -98,28 +98,6 @@ def default_download_dir() -> str:
 
 
 @dataclass
-class ChunkState:
-    """Progress state of a single HTTP byte-range chunk."""
-
-    id: int
-    start: int
-    end: int
-    current: int
-
-    def to_dict(self) -> dict[str, int]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ChunkState":
-        return cls(
-            id=int(data.get("id", 0)),
-            start=int(data.get("start", 0)),
-            end=int(data.get("end", 0)),
-            current=int(data.get("current", 0)),
-        )
-
-
-@dataclass
 class DownloadItem:
     """Represents a queued, active, paused, completed, or failed download."""
 

@@ -620,6 +620,7 @@ class V171JscFrontendTests(unittest.TestCase):
         self.assertEqual(res["cursorCleared"], "")
         self.assertEqual(res["titleEn"], "Restore")
         self.assertEqual(res["ariaEn"], "Restore")
+        self.assertEqual(res["titleDe"], "Wiederherstellen")
         self.assertNotEqual(res["titleDe"], res["titleRestoredDe"])
         self.assertEqual(res["titleDe"], res["ariaDe"])
         self.assertTrue(res["isMaxOff"])

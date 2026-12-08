@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from ..cookies import save_capture_cookies as _orig_save_capture_cookies
 from ..fs_io import (
     _WIN_CREATE_NEW_PROCESS_GROUP as _CREATE_NEW_PROCESS_GROUP,
     _WIN_CREATE_NO_WINDOW as _CREATE_NO_WINDOW,
@@ -31,10 +30,19 @@ from ..models import DownloadItem, _sanitize_route_label
 from ..net_utils import USER_AGENT, filename_from_url, is_direct_extension, sanitize_filename
 from .cdp_client import (
     _CdpWebSocket as _OrigCdpWebSocket,
-    _chromium_capture_root as _orig_chromium_capture_root,
-    _free_local_port as _orig_free_local_port,
     _is_internal_browser_url,
-    _terminate_process_tree as _orig_terminate_process_tree,
+)
+from .hooks import (
+    _chromium_capture_root,
+    _free_local_port,
+    _probe_with_optional_proxy,
+    _terminate_process_tree,
+    _wc_hook,
+    is_preintercept_download_url,
+    save_capture_cookies,
+    should_handoff_to_http,
+    should_keep_browser_stream,
+    should_use_hidden_first,
 )
 from .js_loader import CHROMIUM_NEW_DOC_GUARD_JS, FLOW_ASSISTANT_PROBE_JS
 from .policy import (
@@ -45,26 +53,16 @@ from .policy import (
     _extract_route_meta,
     _guess_preintercept_filename,
     _make_capture_download_item,
-    _probe_with_optional_proxy as _orig_probe_with_optional_proxy,
     _resolve_chromium_proxy_endpoint,
     is_allowed_capture_navigation,
     is_known_ad_url,
     is_preintercept_bypassed,
-    is_preintercept_download_url as _orig_is_preintercept_download_url,
-    should_handoff_to_http as _orig_should_handoff_to_http,
-    should_keep_browser_stream as _orig_should_keep_browser_stream,
-    should_use_hidden_first as _orig_should_use_hidden_first,
 )
 
 if TYPE_CHECKING:
     from ..bridge import Bridge
 
 _ORIG_HTTPX = httpx
-
-
-def _wc_hook(attr_name: str, orig_val: Any, source_module: str | None = None) -> Any:
-    return _resolve_facade_attr("aether_dl.web_capture", attr_name, orig_val, orig_val, source_module)
-
 
 _CdpWebSocket = _OrigCdpWebSocket
 
@@ -80,62 +78,6 @@ def _make_cdp_websocket(*args: Any, **kwargs: Any) -> _OrigCdpWebSocket:
     return cls(*args, **kwargs)
 
 
-def _chromium_capture_root() -> Path:
-    fn = _wc_hook("_chromium_capture_root", _orig_chromium_capture_root, "aether_dl.capture.cdp_client")
-    return fn()
-
-
-def _free_local_port() -> int:
-    fn = _wc_hook("_free_local_port", _orig_free_local_port, "aether_dl.capture.cdp_client")
-    return int(fn())
-
-
-def _terminate_process_tree(proc: Any, **kwargs: Any) -> None:
-    fn = _wc_hook("_terminate_process_tree", _orig_terminate_process_tree, "aether_dl.capture.cdp_client")
-    fn(proc, **kwargs)
-
-
-def save_capture_cookies(cookies: list[dict[str, Any]]) -> Any:
-    fn = _wc_hook("save_capture_cookies", _orig_save_capture_cookies, "aether_dl.cookies")
-    return fn(cookies)
-
-
-def _probe_with_optional_proxy(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    return _wc_hook("_probe_with_optional_proxy", _orig_probe_with_optional_proxy, "aether_dl.capture.policy")(
-        *args, **kwargs
-    )
-
-
-def is_preintercept_download_url(*args: Any, **kwargs: Any) -> bool:
-    return bool(
-        _wc_hook("is_preintercept_download_url", _orig_is_preintercept_download_url, "aether_dl.capture.policy")(
-            *args, **kwargs
-        )
-    )
-
-
-def should_handoff_to_http(*args: Any, **kwargs: Any) -> bool:
-    return bool(
-        _wc_hook("should_handoff_to_http", _orig_should_handoff_to_http, "aether_dl.capture.policy")(*args, **kwargs)
-    )
-
-
-def should_keep_browser_stream(*args: Any, **kwargs: Any) -> bool:
-    return bool(
-        _wc_hook("should_keep_browser_stream", _orig_should_keep_browser_stream, "aether_dl.capture.policy")(
-            *args, **kwargs
-        )
-    )
-
-
-def should_use_hidden_first(*args: Any, **kwargs: Any) -> bool:
-    return bool(
-        _wc_hook("should_use_hidden_first", _orig_should_use_hidden_first, "aether_dl.capture.policy")(
-            *args, **kwargs
-        )
-    )
-
-
 class ChromiumCaptureManager:
     """Persistent real Chromium --app capture browser with Chrome DevTools download interception."""
 
@@ -147,7 +89,6 @@ class ChromiumCaptureManager:
         self._launch_lock = threading.Lock()
         self._proc: subprocess.Popen[Any] | None = None
         self._ws: _CdpWebSocket | None = None
-        self._cdp_port = 0
         self._user_agent = USER_AGENT
         self._browser_short_name = "Chrome"
         self._primary_target_id = ""
@@ -564,29 +505,27 @@ class ChromiumCaptureManager:
                 if ephemeral_dir is not None:
                     _safe_rmtree(ephemeral_dir)
 
-            ver_info: dict[str, Any] | None = None
-            deadline = time.monotonic() + 10.0
-            eff_httpx = _wc_hook("httpx", _ORIG_HTTPX, "aether_dl.capture.chromium_manager")
-            with eff_httpx.Client(trust_env=False, timeout=0.5) as cdp_http:
-                while time.monotonic() < deadline:
-                    if proc.poll() is not None or self._shut_down:
-                        break
-                    try:
-                        r = cdp_http.get(f"http://127.0.0.1:{cdp_port}/json/version")
-                        if r.status_code == 200:
-                            ver_info = r.json()
-                            break
-                    except Exception:
-                        time.sleep(0.05)
-
-            if self._shut_down:
-                _reap_failed_proc()
-                raise RuntimeError("Capture browser manager is shut down")
-            if not ver_info or not ver_info.get("webSocketDebuggerUrl"):
-                _reap_failed_proc()
-                raise RuntimeError("Timed out connecting to Chromium DevTools Protocol")
-
             try:
+                ver_info: dict[str, Any] | None = None
+                deadline = time.monotonic() + 10.0
+                eff_httpx = _wc_hook("httpx", _ORIG_HTTPX, "aether_dl.capture.chromium_manager")
+                with eff_httpx.Client(trust_env=False, timeout=0.5) as cdp_http:
+                    while time.monotonic() < deadline:
+                        if proc.poll() is not None or self._shut_down:
+                            break
+                        try:
+                            r = cdp_http.get(f"http://127.0.0.1:{cdp_port}/json/version")
+                            if r.status_code == 200:
+                                ver_info = r.json()
+                                break
+                        except Exception:
+                            time.sleep(0.05)
+
+                if self._shut_down:
+                    raise RuntimeError("Capture browser manager is shut down")
+                if not ver_info or not ver_info.get("webSocketDebuggerUrl"):
+                    raise RuntimeError("Timed out connecting to Chromium DevTools Protocol")
+
                 ws_holder: list[_CdpWebSocket | None] = [None]
                 ws = _make_cdp_websocket(
                     str(ver_info["webSocketDebuggerUrl"]),
@@ -595,14 +534,13 @@ class ChromiumCaptureManager:
                     timeout=5.0,
                 )
                 ws_holder[0] = ws
-            except Exception:
+            except BaseException:
                 _reap_failed_proc()
                 raise
 
             with self._lock:
                 self._proc = proc
                 self._ws = ws
-                self._cdp_port = cdp_port
                 self._ephemeral_profile_dir = ephemeral_dir
                 self._user_agent = str(ver_info.get("User-Agent") or USER_AGENT)
                 self._active_proxy_sig = desired_sig
@@ -1952,7 +1890,6 @@ class ChromiumCaptureManager:
             if cap_state.get("cancelled"):
                 return
             init_total = int(cap_state["total_bytes"])
-            init_done = int(cap_state["bytes_received"])
             early_fail = str(cap_state.get("failed_early") or "")
         if probe_info is not None and not probe_info.get("is_html") and int(probe_info.get("status_code") or 500) < 400:
             p_len = int(probe_info.get("content_length") or 0)

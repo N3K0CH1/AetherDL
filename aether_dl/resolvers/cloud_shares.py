@@ -6,17 +6,9 @@
 
 from __future__ import annotations
 
-import base64
-from concurrent.futures import ThreadPoolExecutor
-import html as html_lib
-import http.cookiejar
-import json
 import re
-import threading
-import time
-from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -27,8 +19,6 @@ from ..net_utils import (
     detect_captcha_or_challenge,
     extract_probe_info,
     filename_from_url,
-    infer_category,
-    normalize_proxy_url as _normalize_proxy_url,
     redact_proxy_error as _redact_proxy_error,
     sanitize_filename,
 )
@@ -39,20 +29,13 @@ from .common import (
     _call_make_resolver_client as _make_resolver_client,
     _call_probe_http,
     _check_html_cooldown,
-    _clone_cookies,
-    _export_client_cookies,
     _fetch_html_or_direct,
     _finalize_probed_headers,
-    _hr_attr,
-    _is_viking_mirror,
-    _looks_like_nextcloud_url,
     _make_direct_item,
     _make_error_item,
     _read_bounded_text,
     _safe_json,
-    _same_site_for_cookies,
     _scoped_cookie_header,
-    parse_host_cooldown_seconds,
 )
 
 

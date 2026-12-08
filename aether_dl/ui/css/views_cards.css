@@ -394,15 +394,6 @@ html[data-glow="none"] .dl-card.status-extracting::after {
   font-weight: 650;
 }
 
-.dl-error-text {
-  color: var(--accent-rose);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
-}
-
 .dl-error-line {
   font-size: 11.8px;
   line-height: 1.38;

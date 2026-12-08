@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
-import errno
 import json
 import os
 import re
@@ -17,29 +16,22 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import urlparse
 
 import httpx
 
 from . import net_utils as _net_utils
 from .fs_io import (
     _O_BINARY,
-    _WIN_GET_OV_ARGTYPES,
     _WIN_IO_ARGTYPES,
-    _WIN_LOCK_RETRY_DELAYS,
     _WinOverlapped,
-    _is_transient_win_lock_error,
     _pwrite_all,
-    _safe_replace,
-    _safe_unlink,
-    _win32_last_error,
 )
 from .models import GrabbedItem
 from .net_utils import (
     USER_AGENT,
     apply_stream_tcp_nodelay,
     configure_client_tcp_nodelay,
-    extract_proxy_secret_variants as _extract_proxy_secret_variants,
     infer_category,
     is_loopback_url as _is_loopback_url,
     normalize_proxy_url as _normalize_proxy_url,
@@ -74,12 +66,10 @@ class MegaPermanentError(RuntimeError):
 _MEGA_PERMANENT_CODES = frozenset({-2, -9, -11, -14, -16})
 MEGA_FOLDER_MAX_ITEMS = 500
 MEGA_MULTI_CHUNK_THRESHOLD = 2 * 1024 * 1024  # 2 MiB
-MEGA_COALESCE_BYTES = 256 * 1024  # 256 KiB
 MEGA_STREAM_CHUNK_THROTTLED = 64 * 1024  # 64 KiB responsive slices under speed limit
 MEGA_STREAM_CHUNK_BASE = 256 * 1024  # 256 KiB initial high-throughput slice
 MEGA_STREAM_CHUNK_MID = 512 * 1024  # 512 KiB mid-scale slice
 MEGA_STREAM_CHUNK_MAX = 1024 * 1024  # 1 MiB peak high-throughput slice
-_MEGA_FALLBACK_IO_LOCK = threading.Lock()
 
 
 def _sanitize_mega_exc(exc: Exception, proxy_url: str | None) -> Exception:
@@ -840,7 +830,6 @@ def _stream_mega_parallel(
                 c = chunks[chunk_idx]
                 end = c["end"]
                 pos = c["current"]
-                span_bytes = max(1, (end - pos) + 1)
                 dec, _ = make_ctr_decryptor(aes_key, iv_nonce, offset=pos)
                 buf = bytearray()
                 last_flush = time.monotonic()
@@ -1005,9 +994,6 @@ def _stream_mega_parallel(
             except Exception:
                 pass
         os.close(fd)
-
-
-_download_mega_parallel = _stream_mega_parallel
 
 
 def stream_mega_file(

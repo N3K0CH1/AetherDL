@@ -38,9 +38,9 @@
 
     <div class="app-frame">
       <!-- Unified Top Liquid Glass Title & Menu Bar -->
-      <header class="menubar glass-surface" data-drag-region="true">
-        <div class="menubar-left" data-drag-region="true">
-          <div class="menu-brand" data-drag-region="true" title="AetherDL — Universal Download Manager" data-i18n-title="app.brand_tooltip">
+      <header class="menubar glass-surface">
+        <div class="menubar-left">
+          <div class="menu-brand" title="AetherDL — Universal Download Manager" data-i18n-title="app.brand_tooltip">
             <div class="brand-prism-mini">
               <img src="../../assets/icons/64.png" alt="AetherDL" class="brand-logo-img" />
             </div>
@@ -49,7 +49,7 @@
 
           <nav class="menu-items" role="menubar">
             <!-- File Menu -->
-            <div class="menu-root" data-menu="file">
+            <div class="menu-root">
               <button class="menu-trigger" type="button" data-i18n="menu.file">File</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="focus-omnibar">
@@ -75,7 +75,7 @@
             </div>
 
             <!-- Downloads Menu -->
-            <div class="menu-root" data-menu="downloads">
+            <div class="menu-root">
               <button class="menu-trigger" type="button" data-i18n="menu.downloads">Downloads</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="start-all">
@@ -105,7 +105,7 @@
             </div>
 
             <!-- LinkGrabber Menu -->
-            <div class="menu-root" data-menu="grabber">
+            <div class="menu-root">
               <button class="menu-trigger" type="button" data-i18n="menu.grabber">LinkGrabber</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="toggle-clipboard">
@@ -131,7 +131,7 @@
             </div>
 
             <!-- Tools Menu -->
-            <div class="menu-root" data-menu="tools">
+            <div class="menu-root">
               <button class="menu-trigger" type="button" data-i18n="menu.tools">Tools</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="open-cmd-palette">
@@ -157,7 +157,7 @@
             </div>
 
             <!-- View Menu -->
-            <div class="menu-root" data-menu="view">
+            <div class="menu-root">
               <button class="menu-trigger" type="button" data-i18n="menu.view">View</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="toggle-theme">
@@ -185,7 +185,7 @@
             </div>
 
             <!-- Help Menu -->
-            <div class="menu-root" data-menu="help">
+            <div class="menu-root">
               <button class="menu-trigger" type="button" data-i18n="menu.help">Help</button>
               <div class="menu-dropdown glass-surface">
                 <button class="menu-action" data-cmd="open-shortcuts">
@@ -197,7 +197,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.version_label">Version</span>
-                  <span class="version-badge" id="menu-version-badge">Version 1.8.0</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.8.1</span>
                 </div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.developer">Developer</span>
@@ -208,7 +208,7 @@
           </nav>
         </div>
 
-        <div class="menubar-drag-spacer" id="menubar-drag-spacer" data-drag-region="true" title="Drag to move window • Double-click to maximize" data-i18n-title="win.drag_hint"></div>
+        <div class="menubar-drag-spacer" id="menubar-drag-spacer" title="Drag to move window • Double-click to maximize" data-i18n-title="win.drag_hint"></div>
 
         <div class="menubar-right">
           <button type="button" class="status-pill glass-pill" id="top-speed-pill" title="Aggregate active download speed — click to jump to active downloads" data-i18n-title="top.speed_pill_title" aria-label="View active downloads" data-i18n-aria="top.speed_pill_title">
@@ -403,7 +403,7 @@
         <main class="main-stage">
           <!-- Universal Omnibar -->
           <section class="omnibar-shell glass-surface" id="omnibar-shell">
-            <div class="scan-beam" id="omnibar-scan-beam"></div>
+            <div class="scan-beam"></div>
             <div class="omnibar-icon" title="Universal Link Engine">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke-linecap="round"/>
@@ -579,7 +579,7 @@
             <div class="settings-scroll">
               <div class="settings-grid">
                 <!-- Appearance & Interface -->
-                <div class="settings-card glass-surface" data-settings-cat="interface" data-settings-group="appearance">
+                <div class="settings-card glass-surface" data-settings-cat="interface">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2"/></svg></span>
                     <span data-i18n="settings.appearance.title">Appearance &amp; Interface</span>
@@ -654,7 +654,7 @@
                 </div>
 
                 <!-- Destination & Storage -->
-                <div class="settings-card glass-surface" data-settings-cat="downloads" data-settings-group="general">
+                <div class="settings-card glass-surface" data-settings-cat="downloads">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg></span>
                     <span data-i18n="settings.storage.title">Storage &amp; Extraction</span>
@@ -676,7 +676,7 @@
                 </div>
 
                 <!-- Speed & Parallelism -->
-                <div class="settings-card glass-surface" data-settings-cat="downloads" data-settings-group="general">
+                <div class="settings-card glass-surface" data-settings-cat="downloads">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" stroke-linejoin="round"/></svg></span>
                     <span data-i18n="settings.speed.title">Speed &amp; Multi-Chunk Engine</span>
@@ -718,7 +718,7 @@
                 </div>
 
                 <!-- Archive Passwords -->
-                <div class="settings-card glass-surface" data-settings-cat="downloads" data-settings-group="general">
+                <div class="settings-card glass-surface" data-settings-cat="downloads">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
                     <span data-i18n="settings.pw.title">Archive Passwords</span>
@@ -737,7 +737,7 @@
                 </div>
 
                 <!-- Proxies & IP Rotation -->
-                <div class="settings-card glass-surface" data-settings-cat="network" data-settings-group="browser" id="settings-card-proxies">
+                <div class="settings-card glass-surface" data-settings-cat="network">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Z"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></svg></span>
                     <span data-i18n="proxy.card_title">Proxies &amp; IP Rotation</span>
@@ -853,7 +853,7 @@
                 </div>
 
                 <!-- Browser Capture & Cookies -->
-                <div class="settings-card glass-surface" data-settings-cat="network" data-settings-group="browser">
+                <div class="settings-card glass-surface" data-settings-cat="network">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></span>
                     <span data-i18n="settings.browser.title">Browser Capture &amp; Cookies</span>
@@ -918,7 +918,7 @@
                 </div>
 
                 <!-- LinkGrabber & Media -->
-                <div class="settings-card glass-surface" data-settings-cat="media" data-settings-group="general">
+                <div class="settings-card glass-surface" data-settings-cat="media">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>
                     <span data-i18n="settings.media.title">LinkGrabber &amp; Media</span>
@@ -964,7 +964,7 @@
                 </div>
 
                 <!-- BitTorrent Engine -->
-                <div class="settings-card glass-surface" data-settings-cat="media" data-settings-group="torrent">
+                <div class="settings-card glass-surface" data-settings-cat="media">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8" stroke-linecap="round"/></svg></span>
                     <span data-i18n="settings.torrent.title">BitTorrent Engine</span>
@@ -1044,7 +1044,7 @@
                 </div>
 
                 <!-- Debrid & Multi-Hoster -->
-                <div class="settings-card glass-surface" data-settings-cat="integrations" data-settings-group="debrid">
+                <div class="settings-card glass-surface" data-settings-cat="integrations">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z" stroke-linejoin="round"/></svg></span>
                     <span data-i18n="settings.debrid.title">Debrid &amp; Multi-Hoster</span>
@@ -1082,7 +1082,7 @@
                 </div>
 
                 <!-- Package & Engine Updates -->
-                <div class="settings-card glass-surface" data-settings-cat="integrations" data-settings-group="general">
+                <div class="settings-card glass-surface" data-settings-cat="integrations">
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></span>
                     <span data-i18n="settings.updater.title">Package &amp; Engine Updates</span>
@@ -1114,7 +1114,7 @@
             </div>
             <div class="telemetry-right">
               <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
-              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.8.0</span>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.8.1</span>
             </div>
           </footer>
         </main>
@@ -1206,6 +1206,7 @@
   <script src="js/views_inspector.js"></script>
   <script src="js/modals_proxies_palette.js"></script>
   <script src="js/commands_events.js"></script>
+  <script src="js/settings_quotas_events.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

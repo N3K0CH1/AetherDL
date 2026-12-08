@@ -11,7 +11,6 @@ import os
 import secrets
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 from .bencode import (
@@ -23,32 +22,12 @@ from .bencode import (
 from .common import (
     DEFAULT_PUBLIC_TRACKERS,
     _atomic_write_bytes,
-    _lt_dht_state_path as _orig_lt_dht_state_path,
     _normalize_daemon_save_dir,
     _normalized_bt_status,
     _register_daemon_atexit,
     _should_trigger_stall_reannounce,
-    _te_attr,
 )
-from .discovery import _import_libtorrent as _orig_import_libtorrent
-
-
-def _import_libtorrent() -> Any:
-    return _te_attr(
-        "_import_libtorrent",
-        _orig_import_libtorrent,
-        _orig_import_libtorrent,
-        "aether_dl.torrents.discovery",
-    )()
-
-
-def _lt_dht_state_path() -> Path:
-    return _te_attr(
-        "_lt_dht_state_path",
-        _orig_lt_dht_state_path,
-        _orig_lt_dht_state_path,
-        "aether_dl.torrents.common",
-    )()
+from .hooks import _import_libtorrent, _lt_dht_state_path
 
 
 class LibtorrentSessionManager:

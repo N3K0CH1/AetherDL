@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlparse
 
-from ..debrid import is_debrid_only_host
+from ..debrid import DEBRID_CDN_DOMAINS, is_debrid_only_host
 from ..fs_io import _resolve_facade_attr, _safe_which
 from ..host_resolvers import is_file_host
 from ..link_analyzer import is_ad_shortener_host
@@ -185,13 +185,7 @@ _PREINTERCEPT_TOKEN_QUERY_KEYS = ("key", "token", "hash", "sig", "expires", "dow
 _PREINTERCEPT_CDN_HOSTS = (
     "drive.usercontent.google.com",
     "objects.githubusercontent.com",
-    "real-debrid.com",
-    "rdeb.io",
-    "alldebrid.com",
-    "torbox.app",
-    "debrid-link.com",
-    "premiumize.me",
-    "energycdn.com",
+    *DEBRID_CDN_DOMAINS,
     "r2.dev",
     "r2.cloudflarestorage.com",
     "backblazeb2.com",

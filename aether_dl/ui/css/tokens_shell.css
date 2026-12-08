@@ -24,7 +24,6 @@
 
   --radius-xl: 22px;
   --radius-lg: 16px;
-  --radius-md: 13px;
   --radius-sm: 10px;
   --radius-pill: 999px;
 
@@ -44,7 +43,6 @@ html[data-theme="dark"] {
   --cta-gradient-vivid: linear-gradient(135deg, #0369a1, #3730a3, #9d174d);
 
   --glass-bg: rgba(14, 21, 41, 0.56);
-  --glass-bg-elevated: rgba(18, 27, 52, 0.8);
   --glass-card-bg: rgba(20, 30, 56, 0.5);
   --glass-card-hover: rgba(28, 42, 76, 0.68);
   --glass-input-bg: rgba(9, 15, 32, 0.78);
@@ -99,7 +97,6 @@ html[data-theme="light"] {
   --accent-purple: #7e22ce;
 
   --glass-bg: rgba(255, 255, 255, 0.64);
-  --glass-bg-elevated: rgba(255, 255, 255, 0.86);
   --glass-card-bg: rgba(255, 255, 255, 0.72);
   --glass-card-hover: rgba(255, 255, 255, 0.9);
   --glass-input-bg: rgba(240, 246, 255, 0.92);
@@ -630,11 +627,6 @@ html.is-fullscreen #btn-win-close::after {
   box-shadow: 0 0 calc(12px * var(--glow-strength)) rgba(56, 189, 248, 0.45);
 }
 
-.developer-credit-item {
-  background: linear-gradient(135deg, rgba(56, 189, 248, 0.12), rgba(244, 114, 182, 0.12));
-  border: 1px solid var(--glass-border);
-}
-
 .menu-meta-row {
   display: flex;
   align-items: center;
@@ -679,6 +671,7 @@ html.is-fullscreen #btn-win-close::after {
   font-size: 12.5px;
   font-weight: 550;
   color: var(--text-primary);
+  white-space: nowrap;
   cursor: pointer;
   transition: all 0.2s var(--ease-spring);
 }
@@ -696,10 +689,6 @@ html.is-fullscreen #btn-win-close::after {
   background: var(--glass-card-hover);
 }
 
-.icon-pill-btn {
-  cursor: pointer;
-  font-family: inherit;
-}
 .icon-pill-btn:hover {
   transform: translateY(-1px);
   border-color: var(--glass-border-strong);
@@ -944,18 +933,6 @@ html[data-theme="light"] .nav-badge.accent {
   color: var(--text-muted);
   flex-shrink: 0;
 }
-
-.logo-orb {
-  width: 44px;
-  height: 44px;
-  border-radius: 14px;
-  display: grid;
-  place-items: center;
-  background: linear-gradient(145deg, rgba(56, 189, 248, 0.22), rgba(129, 140, 248, 0.24));
-  border: 1px solid var(--glass-border-strong);
-  box-shadow: 0 0 calc(24px * var(--glow-strength)) rgba(56, 189, 248, 0.35);
-}
-.logo-orb svg { width: 30px; height: 30px; }
 
 /* Live Throughput Widget */
 .speed-widget {
@@ -1489,15 +1466,6 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .glass-input.compact {
   padding: 7px 12px;
-  min-width: 210px;
-  flex: 1 1 220px;
-  max-width: 320px;
-}
-
-#search-downloads,
-#search-grabber,
-#search-history,
-#search-quotas {
   min-width: 210px;
   flex: 1 1 220px;
   max-width: 320px;

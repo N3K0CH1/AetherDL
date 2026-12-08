@@ -19,7 +19,6 @@ from typing import Any
 
 from .bencode import (
     _enrich_magnet_trackers,
-    _ensure_aria2_dht_bootstrapped as _orig_ensure_aria2_dht,
     _is_raw_torrent_private,
     _looks_like_private_magnet,
     _normalize_infohash_hex,
@@ -30,10 +29,7 @@ from .bencode import (
 from .common import (
     DEFAULT_DHT_ENTRY_POINT,
     DEFAULT_PUBLIC_TRACKERS,
-    MAX_MAGNET_TORRENT_BYTES,
     _PooledHttpRpcMixin,
-    _dht_file_path as _orig_dht_file_path,
-    _free_port as _orig_free_port,
     _max_magnet_torrent_bytes,
     _normalize_daemon_save_dir,
     _popen_daemon_kwargs,
@@ -41,33 +37,14 @@ from .common import (
     _register_daemon_atexit,
     _safe_host_path,
     _supports_extent_falloc,
-    _te_attr,
     _terminate_daemon_proc,
 )
-from .discovery import _find_binary as _orig_find_binary
-
-
-def _find_binary(name: str) -> str | None:
-    return _te_attr("_find_binary", _orig_find_binary, _orig_find_binary, "aether_dl.torrents.discovery")(name)
-
-
-def _free_port() -> int:
-    return int(_te_attr("_free_port", _orig_free_port, _orig_free_port, "aether_dl.torrents.common")())
-
-
-def _dht_file_path() -> Path:
-    return _te_attr("_dht_file_path", _orig_dht_file_path, _orig_dht_file_path, "aether_dl.torrents.common")()
-
-
-def _ensure_aria2_dht_bootstrapped(*args: Any, **kwargs: Any) -> bool:
-    return bool(
-        _te_attr(
-            "_ensure_aria2_dht_bootstrapped",
-            _orig_ensure_aria2_dht,
-            _orig_ensure_aria2_dht,
-            "aether_dl.torrents.bencode",
-        )(*args, **kwargs)
-    )
+from .hooks import (
+    _dht_file_path,
+    _ensure_aria2_dht_bootstrapped,
+    _find_binary,
+    _free_port,
+)
 
 
 class Aria2RpcManager(_PooledHttpRpcMixin):

@@ -13,28 +13,88 @@
 
   /* __AETHER_CAP_PRELUDE__ */
 
-  // Discover Light DOM + open Shadow DOM roots ONCE per probe tick for fast, low-overhead deep queries.
-  const _probeRoots = [document];
+  // Discover Light DOM + open Shadow DOM roots + accessible same-origin iframe documents ONCE per probe tick.
+  // Each entry tracks { root, doc, frameEl, parentEntry } so live CDP viewport coordinates stay accurate after scrolling.
+  const _probeEntries = [{ root: document, doc: document, frameEl: null, parentEntry: null }];
+  const _docEntryMap = typeof WeakMap === 'function' ? new WeakMap() : null;
+  if (_docEntryMap) {
+    try { _docEntryMap.set(document, _probeEntries[0]); } catch (_) {}
+  }
   try {
     const _rootSeen = typeof Set === 'function' ? new Set([document]) : null;
-    for (let rIdx = 0; rIdx < _probeRoots.length && _probeRoots.length < 32; rIdx++) {
-      const r = _probeRoots[rIdx];
+    for (let rIdx = 0; rIdx < _probeEntries.length && _probeEntries.length < 32; rIdx++) {
+      const entry = _probeEntries[rIdx];
+      const r = entry.root;
       const all = r && r.querySelectorAll ? r.querySelectorAll('*') : [];
-      for (let i = 0; i < all.length && _probeRoots.length < 32; i++) {
-        const sr = all[i] && all[i].shadowRoot;
+      for (let i = 0; i < all.length && _probeEntries.length < 32; i++) {
+        const node = all[i];
+        if (!node) continue;
+        const sr = node.shadowRoot;
         if (sr && (!_rootSeen || !_rootSeen.has(sr))) {
           if (_rootSeen) _rootSeen.add(sr);
-          _probeRoots.push(sr);
+          _probeEntries.push({ root: sr, doc: entry.doc, frameEl: entry.frameEl, parentEntry: entry.parentEntry });
+        }
+        const tag = String(node.tagName || '').toUpperCase();
+        if (tag === 'IFRAME' && isNotDisplayHidden(node)) {
+          try {
+            const cdoc = node.contentDocument;
+            if (cdoc && cdoc.documentElement && (!_rootSeen || !_rootSeen.has(cdoc))) {
+              const subEntry = { root: cdoc, doc: cdoc, frameEl: node, parentEntry: entry };
+              if (_rootSeen) _rootSeen.add(cdoc);
+              if (_docEntryMap) {
+                try { _docEntryMap.set(cdoc, subEntry); } catch (_) {}
+              }
+              _probeEntries.push(subEntry);
+            }
+          } catch (_) {}
         }
       }
     }
   } catch (_) {}
 
+  const getLiveFrameOffset = (docEntry) => {
+    let ox = 0;
+    let oy = 0;
+    let cur = docEntry;
+    let guard = 0;
+    while (cur && cur.frameEl && guard < 12) {
+      guard++;
+      const f = cur.frameEl;
+      try {
+        const fRect = typeof f.getBoundingClientRect === 'function' ? f.getBoundingClientRect() : null;
+        if (fRect) {
+          ox += (fRect.left || 0) + (f.clientLeft || 0);
+          oy += (fRect.top || 0) + (f.clientTop || 0);
+          const fView = (f.ownerDocument && f.ownerDocument.defaultView) || window;
+          const st = fView && fView.getComputedStyle ? fView.getComputedStyle(f) : null;
+          if (st) {
+            ox += parseFloat(st.paddingLeft || '0') || 0;
+            oy += parseFloat(st.paddingTop || '0') || 0;
+          }
+        }
+      } catch (_) {}
+      cur = cur.parentEntry || null;
+    }
+    return { x: ox, y: oy };
+  };
+
+  const getTopFrameElement = (docEntry) => {
+    let cur = docEntry;
+    let topFrame = null;
+    let guard = 0;
+    while (cur && cur.frameEl && guard < 12) {
+      guard++;
+      topFrame = cur.frameEl;
+      cur = cur.parentEntry || null;
+    }
+    return topFrame;
+  };
+
   const queryAllDeep = (selector, maxNodes = 400) => {
     const out = [];
     const seen = typeof Set === 'function' ? new Set() : null;
-    for (let rIdx = 0; rIdx < _probeRoots.length && out.length < maxNodes; rIdx++) {
-      const root = _probeRoots[rIdx];
+    for (let rIdx = 0; rIdx < _probeEntries.length && out.length < maxNodes; rIdx++) {
+      const root = _probeEntries[rIdx].root;
       try {
         const list = root && root.querySelectorAll ? root.querySelectorAll(selector) : [];
         for (let i = 0; i < list.length && out.length < maxNodes; i++) {
@@ -48,6 +108,20 @@
       } catch (_) {}
     }
     return out;
+  };
+
+  const getAllVisibleBodyText = (maxChars = 12000) => {
+    let acc = getVisibleBodyText(maxChars);
+    for (let rIdx = 1; rIdx < _probeEntries.length && acc.length < maxChars; rIdx++) {
+      const entry = _probeEntries[rIdx];
+      if (entry.root === entry.doc && entry.doc && entry.doc !== document && entry.doc.body) {
+        try {
+          const subTxt = String(entry.doc.body.innerText || entry.doc.body.textContent || '').trim();
+          if (subTxt) acc += '\n' + subTxt.slice(0, Math.max(0, maxChars - acc.length));
+        } catch (_) {}
+      }
+    }
+    return acc.slice(0, maxChars);
   };
 
   // ---- Step A: Strict Human-Gate Check FIRST (NEVER solve, click, wait out, or bypass!) ----
@@ -118,7 +192,7 @@
     }
   }
 
-  const bodyTextRaw = getVisibleBodyText(12000);
+  const bodyTextRaw = getAllVisibleBodyText(12000);
   const fullTextLow = ((document.title || '') + '\n' + bodyTextRaw).toLowerCase();
   const gatePhrases = [
     'verify you are human',
@@ -157,8 +231,8 @@
   };
 
   const hostKey = inferHostKey(locHost);
-  const hasXfsOp1 = !!document.querySelector('form input[name="op"][value="download1"], input[name="op"][value="download1"]');
-  const hasXfsOp2 = !!document.querySelector('form input[name="op"][value="download2"], input[name="op"][value="download2"]');
+  const hasXfsOp1 = queryAllDeep('form input[name="op"][value="download1"], input[name="op"][value="download1"]', 2).length > 0;
+  const hasXfsOp2 = queryAllDeep('form input[name="op"][value="download2"], input[name="op"][value="download2"]', 2).length > 0;
 
   // ---- Step B: Host Cooldown / Quota DOM Detection ----
   const parseDurationSeconds = (segment) => {
@@ -223,11 +297,11 @@
   const DIRECT_BIN_EXT_RE = /\.(?:zip|rar|7z|tar|gz|tgz|xz|txz|bz2|zst|iso|dmg|exe|msi|deb|rpm|apk|appimage|bin|pkg|mp4|mkv|webm|avi|mov|mp3|flac|wav|m4a|pdf|epub|\d{3}|r\d{2})$/i;
   const DISALLOWED_PATH_RE = /^\/(?:report|report_file|abuse|dmca|login|signin|sign-in|register|signup|sign-up|premium|pricing|plans|upgrade|upload|faq|help|terms|privacy|tos|contact|about|account|user|users|profile|donate|affiliate|reseller|voucher|earn|money|dmca-policy)(?:\/|$|\?)|^\/download\/(?:wait|captcha|index|limit|error|premium|fast)(?:\/|$|\?)/i;
 
-  const isAllowedDownloadUrl = (rawHref) => {
+  const isAllowedDownloadUrl = (rawHref, baseUrl = locHref) => {
     const clean = String(rawHref || '').trim();
     if (!clean || clean === '#' || clean.toLowerCase().startsWith('javascript:')) return true;
     try {
-      const u = resolveUrl(clean, locHref);
+      const u = resolveUrl(clean, baseUrl || locHref);
       const scheme = (u.protocol || '').toLowerCase();
       if (scheme !== 'http:' && scheme !== 'https:') return false;
       const th = (u.hostname || '').toLowerCase();
@@ -239,7 +313,6 @@
         return true;
       }
       if (CDN_DOMAINS.some((d) => th === d || th.endsWith('.' + d))) return true;
-      // Allow cross-domain storage nodes when URL clearly ends in a binary file extension or has download disposition
       if (DIRECT_BIN_EXT_RE.test(pLow) && !matchesDomainList(th, AUTH_DOMAINS)) {
         return true;
       }
@@ -261,7 +334,8 @@
       const inlineStyle = String((cur.getAttribute && cur.getAttribute('style')) || '').toLowerCase();
       if (/display\s*:\s*none|visibility\s*:\s*hidden/.test(inlineStyle)) return false;
       try {
-        const st = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+        const view = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+        const st = view && view.getComputedStyle ? view.getComputedStyle(cur) : null;
         if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity === '' || st.opacity === undefined ? '1' : st.opacity) === 0)) {
           return false;
         }
@@ -279,7 +353,8 @@
     const cls = String(el.className || (el.getAttribute && el.getAttribute('class')) || '').toLowerCase();
     if (/(?:^|\s)(?:disabled|is-disabled|btn-disabled)(?:\s|$)/.test(cls)) return true;
     try {
-      const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const st = view && view.getComputedStyle ? view.getComputedStyle(el) : null;
       if (st && st.pointerEvents === 'none') return true;
     } catch (_) {}
     return false;
@@ -294,15 +369,59 @@
   ];
   const BANNED_TOKEN_RE = /(?:^|[^a-z0-9])(?:premium|fast|high[-_ ]?speed|turbo|vip|pro|upgrade|register|sign[-_ ]?up|sign[-_ ]?in|login|log[-_ ]?in|vpn|pricing|plans|voucher|reseller|purchase|subscribe|dmca|abuse|affiliate|sponsor|extension|idm)(?:$|[^a-z0-9])|(?:fast|turbo|vip|pro|vpn)[-_ ]?(?:download|dl|speed|access|member|account|plan|btn|link)/i;
   const BANNED_LABEL_RE = /(?:^|[^a-z0-9])(?:report|abuse|dmca|upload|share|embed|delete|remove|flag|bookmark|favorite|comment|edit)(?:$|[^a-z0-9])/i;
-  const IN_PROGRESS_LABEL_RE = /^(?:downloading|preparing|loading|generating|starting|waiting|please\s+wait|processing)\b|\.{2,}$|…$/i;
+  const IN_PROGRESS_LABEL_RE = /^(?:downloading|preparing|loading|generating|starting|waiting|please\s+wait|processing|creating\s+link)\b|\.{2,}$|…$/i;
+  const EMBEDDED_WAIT_KEYWORD_RE = /\b(?:wait|please\s+wait|download\s+in|ready\s+in|available\s+in|starting\s+in|warten|patienter|espere|aguarde)\b[^\d]{0,12}(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)?\b/i;
+  const EMBEDDED_WAIT_PAREN_RE = /\((\d{1,3})\s*s(?:ec(?:s|onds?)?)?\)\s*$/i;
 
-  const getElementLabel = (el) => {
+  const getElementRawText = (el) => {
     if (!el) return '';
     const tag = (el.tagName || '').toUpperCase();
     if (tag === 'INPUT') return String(el.value || el.getAttribute('value') || '').trim();
-    const txt = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const txt = String(el.innerText || el.textContent || '').trim();
     if (txt) return txt;
     return String(el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+  };
+
+  const getElementLabel = (el) => getElementRawText(el).replace(/\s+/g, ' ').trim();
+
+  // Extract clean primary-line & metadata-stripped CTA variants so multi-line buttons like
+  // "FREE DOWNLOAD\nSlow speed • 1.6 GB" or "Download\n(512 MB)" match cleanly.
+  const getCtaLabelVariants = (el) => {
+    const raw = getElementRawText(el);
+    if (!raw) return [];
+    const lines = raw.split(/\r?\n/).map((ln) => ln.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const full = lines.join(' ');
+    const stripDecor = (s) => s
+      .replace(/[\u2190-\u21FF\u2B00-\u2BFF\u2600-\u27BF\uFE0E\uFE0F]+/g, ' ')
+      .replace(/\s*(?:•|\||—|–|-)\s*(?:[\d.,]+\s*[kmgtp]?i?b|slow\s+speed|free\s+user|no\s+limit|unlimited|free)\b.*$/i, '')
+      .replace(/\s*\([\d.,]+\s*[kmgtp]?i?b\)\s*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const out = [];
+    const pushUniq = (v) => { if (v && !out.includes(v)) out.push(v); };
+    pushUniq(full);
+    pushUniq(stripDecor(full));
+    if (lines.length > 1) {
+      pushUniq(lines[0]);
+      pushUniq(stripDecor(lines[0]));
+    }
+    return out;
+  };
+
+  const getElementHref = (el) => {
+    if (!el || !el.getAttribute) return '';
+    return String(
+      el.getAttribute('href') ||
+      el.getAttribute('hx-get') ||
+      el.getAttribute('hx-post') ||
+      el.getAttribute('formaction') ||
+      el.getAttribute('data-href') ||
+      el.getAttribute('data-url') ||
+      el.getAttribute('data-download-url') ||
+      el.getAttribute('data-file-url') ||
+      el.getAttribute('data-link') ||
+      ''
+    ).trim();
   };
 
   const isSafeFreeElement = (el, { allowDisabled = false } = {}) => {
@@ -315,13 +434,12 @@
     const cls = String(el.className || (el.getAttribute && el.getAttribute('class')) || '');
     const id = String(el.id || (el.getAttribute && el.getAttribute('id')) || '');
     const nameAttr = String((el.getAttribute && el.getAttribute('name')) || '');
-    const rawHref = String(
-      (el.getAttribute && (el.getAttribute('href') || el.getAttribute('hx-get') || el.getAttribute('hx-post') || el.getAttribute('formaction'))) || ''
-    ).trim();
+    const elBaseUrl = (el.ownerDocument && el.ownerDocument.URL) || locHref;
+    const rawHref = getElementHref(el);
     let hrefInspect = rawHref;
     if (rawHref && !rawHref.startsWith('#') && !rawHref.toLowerCase().startsWith('javascript:')) {
       try {
-        const u = resolveUrl(rawHref, locHref);
+        const u = resolveUrl(rawHref, elBaseUrl);
         const p = u.pathname || '/';
         const segs = p.split('/').filter(Boolean);
         let pathForInspect = p;
@@ -343,18 +461,18 @@
     if (BANNED_TOKEN_RE.test(hay)) return false;
     if (label && BANNED_LABEL_RE.test(label.toLowerCase())) return false;
     if (!allowDisabled && label && IN_PROGRESS_LABEL_RE.test(label.trim())) return false;
-    if (rawHref && !isAllowedDownloadUrl(rawHref)) return false;
+    if (rawHref && !isAllowedDownloadUrl(rawHref, elBaseUrl)) return false;
     const form = el.closest ? el.closest('form') : null;
     if (form) {
       const action = String(form.getAttribute('action') || '').trim();
-      if (action && !isAllowedDownloadUrl(action)) return false;
+      if (action && !isAllowedDownloadUrl(action, elBaseUrl)) return false;
     }
     return true;
   };
 
   const getClickSignature = (el) => {
     const lbl = getElementLabel(el).toLowerCase().slice(0, 80);
-    const href = String((el.getAttribute && (el.getAttribute('href') || el.getAttribute('hx-get') || el.getAttribute('hx-post') || el.getAttribute('formaction'))) || '').trim();
+    const href = getElementHref(el);
     const form = el.closest ? el.closest('form') : null;
     const fAct = form ? String(form.getAttribute('action') || '').trim() : '';
     const opIn = form && form.querySelector ? form.querySelector('input[name="op"]') : null;
@@ -370,6 +488,42 @@
     return prevSig === null || prevSig === '' || prevSig === sig;
   };
 
+  // Neutralize transparent non-CAPTCHA clickjacking overlays covering our verified download CTA
+  const neutralizeTransparentOverlay = (hitEl, targetEl, doc) => {
+    if (!hitEl || hitEl === targetEl || (typeof targetEl.contains === 'function' && targetEl.contains(hitEl))) {
+      return false;
+    }
+    const tag = String(hitEl.tagName || '').toUpperCase();
+    if (tag === 'IFRAME' || tag === 'HTML' || tag === 'BODY') return false;
+    try {
+      if ((hitEl.matches && hitEl.matches(GATE_SEL)) || (hitEl.querySelector && hitEl.querySelector(GATE_SEL))) {
+        return false;
+      }
+      const view = (doc && doc.defaultView) || window;
+      const st = view && view.getComputedStyle ? view.getComputedStyle(hitEl) : null;
+      if (!st) return false;
+      const pos = String(st.position || '').toLowerCase();
+      if (pos !== 'fixed' && pos !== 'absolute') return false;
+      const r = typeof hitEl.getBoundingClientRect === 'function' ? hitEl.getBoundingClientRect() : null;
+      const vw = view.innerWidth || 1040;
+      const vh = view.innerHeight || 760;
+      if (!r || (r.width * r.height) < (vw * vh * 0.45)) return false;
+      const opacity = parseFloat(st.opacity === '' || st.opacity === undefined ? '1' : st.opacity);
+      const txt = String(hitEl.innerText || hitEl.textContent || '').trim();
+      const bg = String(st.backgroundColor || '').toLowerCase();
+      const isTransparent = opacity <= 0.15 || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)';
+      if (isTransparent && txt.length === 0 && hitEl.style) {
+        if (typeof hitEl.style.setProperty === 'function') {
+          hitEl.style.setProperty('pointer-events', 'none', 'important');
+        } else {
+          hitEl.style.pointerEvents = 'none';
+        }
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+
   let sawAlreadyClicked = false;
   const tryClickElement = (el, step) => {
     if (!isSafeFreeElement(el)) return null;
@@ -383,21 +537,51 @@
     el.setAttribute('data-aether-clicked-sig', sig);
     el.setAttribute('data-aether-click-count', String(nextClicks));
     window.__aetherLastClickedEl = el;
-    if (window.__aetherCdpTrustedClick === true && typeof el.getBoundingClientRect === 'function' && typeof document.elementFromPoint === 'function') {
+    const ownerDoc = el.ownerDocument || document;
+    const docEntry = (_docEntryMap && _docEntryMap.get(ownerDoc)) || { frameEl: null, parentEntry: null };
+    if (window.__aetherCdpTrustedClick === true && typeof el.getBoundingClientRect === 'function' && typeof ownerDoc.elementFromPoint === 'function') {
       try {
+        const topFrame = getTopFrameElement(docEntry);
+        if (topFrame && typeof topFrame.scrollIntoView === 'function') {
+          topFrame.scrollIntoView({ block: 'center', inline: 'center' });
+        }
         if (typeof el.scrollIntoView === 'function') {
           el.scrollIntoView({ block: 'center', inline: 'center' });
         }
         const rect = el.getBoundingClientRect();
-        const vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 0;
-        const vh = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 0;
+        const ownerWin = ownerDoc.defaultView || window;
+        const vw = ownerWin.innerWidth || (ownerDoc.documentElement ? ownerDoc.documentElement.clientWidth : 0) || 0;
+        const vh = ownerWin.innerHeight || (ownerDoc.documentElement ? ownerDoc.documentElement.clientHeight : 0) || 0;
         if (rect && rect.width >= 2 && rect.height >= 2 && vw > 4 && vh > 4) {
-          const cx = Math.max(1, Math.min(vw - 2, rect.left + rect.width / 2));
-          const cy = Math.max(1, Math.min(vh - 2, rect.top + rect.height / 2));
-          const hit = document.elementFromPoint(cx, cy);
+          const lx = Math.max(1, Math.min(vw - 2, rect.left + rect.width / 2));
+          const ly = Math.max(1, Math.min(vh - 2, rect.top + rect.height / 2));
+          let hit = ownerDoc.elementFromPoint(lx, ly);
+          for (let peel = 0; peel < 3 && hit && neutralizeTransparentOverlay(hit, el, ownerDoc); peel++) {
+            hit = ownerDoc.elementFromPoint(lx, ly);
+          }
           const hitTag = hit ? String(hit.tagName || '').toUpperCase() : '';
           if (hit && hitTag !== 'IFRAME' && (hit === el || (typeof el.contains === 'function' && el.contains(hit)))) {
-            return JSON.stringify({ state: 'cdp_click', step: step, x: Math.round(cx), y: Math.round(cy), url: locHref });
+            const off = getLiveFrameOffset(docEntry);
+            const cx = Math.round(lx + off.x);
+            const cy = Math.round(ly + off.y);
+            const topVw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 0;
+            const topVh = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 0;
+            const inTopViewport = topVw > 4 && topVh > 4 && cx >= 1 && cx <= topVw - 2 && cy >= 1 && cy <= topVh - 2;
+            if (inTopViewport) {
+              let topBlocked = false;
+              if (ownerDoc !== document && topFrame && typeof document.elementFromPoint === 'function') {
+                let topHit = document.elementFromPoint(cx, cy);
+                for (let tPeel = 0; tPeel < 3 && topHit && neutralizeTransparentOverlay(topHit, topFrame, document); tPeel++) {
+                  topHit = document.elementFromPoint(cx, cy);
+                }
+                if (topHit && topHit !== topFrame && !(typeof topFrame.contains === 'function' && topFrame.contains(topHit))) {
+                  topBlocked = true;
+                }
+              }
+              if (!topBlocked) {
+                return JSON.stringify({ state: 'cdp_click', step: step, x: cx, y: cy, url: locHref });
+              }
+            }
           }
         }
       } catch (_) {}
@@ -419,15 +603,19 @@
     return null;
   };
 
-  const extractSecondsFromText = (text) => {
+  const extractSecondsFromText = (text, { requireUnit = false } = {}) => {
     const t = String(text || '').trim();
     if (!t || t.length > 140) return 0;
+    if (/\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/.test(t)) return 0;
     const mmss = t.match(/\b(\d{1,2}):(\d{2})\b/);
     if (mmss) {
       const total = parseInt(mmss[1], 10) * 60 + parseInt(mmss[2], 10);
       if (total > 0 && total <= 600) return total;
     }
-    const m = t.match(/(\d{1,3})\s*(?:s|sec|secs|seconds?)?\b/i);
+    const re = requireUnit
+      ? /\b(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)\b/i
+      : /\b(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)?\b/i;
+    const m = t.match(re);
     if (m) {
       const n = parseInt(m[1], 10);
       if (n > 0 && n <= 600) return n;
@@ -436,22 +624,32 @@
   };
 
   const readCountdownSeconds = () => {
-    const cdNodes = queryAllDeep(
-      '#countdown, .countdown, #countdown_str, #seconds, .seconds, .w-seconds, #dlw, #timer, .timer, #wait_time, #wait, [data-countdown], [data-seconds], [id*="countdown" i], [class*="countdown" i]',
+    const strictNodes = queryAllDeep(
+      '#countdown, .countdown, #countdown_str, #seconds, .seconds, #sec, .sec, .w-seconds, #dlw, [data-countdown], [data-seconds], [id*="countdown" i], [class*="countdown" i]',
       60
     );
-    for (let i = 0; i < cdNodes.length; i++) {
-      const node = cdNodes[i];
-      if (!isVisible(node)) continue;
-      const ds = node.getAttribute && (node.getAttribute('data-seconds') || node.getAttribute('data-countdown'));
-      if (ds && /^\d{1,3}$/.test(ds.trim())) {
-        const dn = parseInt(ds.trim(), 10);
-        if (dn > 0 && dn <= 600) return dn;
+    const genericNodes = queryAllDeep(
+      '#timer, .timer, #wait_time, #wait, [id*="timer" i], [class*="timer" i], [id*="wait" i]',
+      40
+    );
+    const checkNodes = (nodes, generic) => {
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (!isVisible(node)) continue;
+        const ds = node.getAttribute && (node.getAttribute('data-seconds') || node.getAttribute('data-countdown'));
+        if (ds && /^\d{1,3}$/.test(ds.trim())) {
+          const dn = parseInt(ds.trim(), 10);
+          if (dn > 0 && dn <= 600) return dn;
+        }
+        const txt = String(node.innerText || node.textContent || '').trim();
+        if (!txt || txt.length > 90) continue;
+        const reqUnit = generic && !/^\d{1,3}$/.test(txt);
+        const n = extractSecondsFromText(txt, { requireUnit: reqUnit });
+        if (n > 0) return n;
       }
-      const n = extractSecondsFromText(node.innerText || node.textContent || '');
-      if (n > 0) return n;
-    }
-    return 0;
+      return 0;
+    };
+    return checkNodes(strictNodes, false) || checkNodes(genericNodes, true);
   };
 
   const isRapidgator = hostKey === 'rapidgator';
@@ -459,7 +657,7 @@
   const isXfsHost = (
     hasXfsOp1 ||
     hasXfsOp2 ||
-    !!document.querySelector('a#dl_link') ||
+    queryAllDeep('a#dl_link', 1).length > 0 ||
     [
       'dailyuploads', 'katfile', 'usersdrive', 'sendcm',
       'datanodes', 'uploady', 'clicknupload', 'ddownload', 'mexashare', 'fileq'
@@ -490,7 +688,7 @@
     if (rgSlow) return rgSlow;
 
     const rgFreeRe = /^(slow|free|regular)\s*(speed\s*)?download$/i;
-    const rgCands = document.querySelectorAll('a, button, input[type="button"], input[type="submit"]');
+    const rgCands = queryAllDeep('a, button, input[type="button"], input[type="submit"]', 120);
     for (let i = 0; i < rgCands.length; i++) {
       const el = rgCands[i];
       if (rgFreeRe.test(getElementLabel(el))) {
@@ -513,9 +711,9 @@
     if (xfsFinal) return xfsFinal;
 
     if (hasXfsOp2) {
-      const op2Input = document.querySelector('form input[name="op"][value="download2"], input[name="op"][value="download2"]');
-      const op2Form = (op2Input && op2Input.closest) ? op2Input.closest('form') : document.querySelector('form');
-      const dlBtn = document.querySelector('#downloadbtn, button#downloadbtn, input#downloadbtn') ||
+      const op2Input = queryAllDeep('form input[name="op"][value="download2"], input[name="op"][value="download2"]', 1)[0] || null;
+      const op2Form = (op2Input && op2Input.closest) ? op2Input.closest('form') : (queryAllDeep('form', 1)[0] || null);
+      const dlBtn = queryAllDeep('#downloadbtn, button#downloadbtn, input#downloadbtn', 1)[0] ||
         (op2Form ? op2Form.querySelector('button[type="submit"], input[type="submit"], button:not([type="button"])') : null);
       const cdSecs = readCountdownSeconds();
       if (dlBtn && isElementDisabled(dlBtn)) {
@@ -545,7 +743,7 @@
     if (f1Final) return f1Final;
 
     const f1Secs = readCountdownSeconds();
-    const f1Submits = document.querySelectorAll('form.alc input[type="submit"], form.alc button[type="submit"], form input[type="submit"]');
+    const f1Submits = queryAllDeep('form.alc input[type="submit"], form.alc button[type="submit"], form input[type="submit"]', 40);
     for (let i = 0; i < f1Submits.length; i++) {
       const el = f1Submits[i];
       const val = getElementLabel(el).toLowerCase();
@@ -624,7 +822,11 @@
       el.hasAttribute('hx-post') ||
       el.hasAttribute('download') ||
       el.hasAttribute('data-download') ||
-      el.hasAttribute('data-url')
+      el.hasAttribute('data-href') ||
+      el.hasAttribute('data-url') ||
+      el.hasAttribute('data-download-url') ||
+      el.hasAttribute('data-file-url') ||
+      el.hasAttribute('data-link')
     )) {
       return false;
     }
@@ -639,8 +841,9 @@
       if (el.querySelectorAll && el.querySelectorAll('a, button, input').length > 1) return true;
       if (typeof el.getBoundingClientRect === 'function') {
         const r = el.getBoundingClientRect();
-        const vw = window.innerWidth || 1040;
-        const vh = window.innerHeight || 760;
+        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const vw = (view && view.innerWidth) || 1040;
+        const vh = (view && view.innerHeight) || 760;
         if (r && r.width > 0 && r.height > 0 && (r.width * r.height) > (vw * vh * 0.45)) return true;
       }
     } catch (_) {}
@@ -649,7 +852,7 @@
 
   const STRONG_CTA_RE = /^(?:(?:free|slow|slow\s+speed|regular|normal|standard|basic|direct|manual|alternative|mirror|primary)\s+)?(?:download|get\s+file|save\s+file)(?:\s+(?:now|file|anyway|link|here|for\s+free|with\s+free))?$|^(?:create|generate|get|prepare|unlock|open|start|begin|continue\s+to|proceed\s+to|click\s+(?:here\s+)?to|ready\s+to|access\s+to)\s+(?:free\s+|direct\s+|your\s+)?(?:download(?:\s+link)?|link|file)$|^(?:herunterladen|kostenloser\s+download|langsam(?:er)?\s+download|t[ée]l[ée]charger|t[ée]l[ée]chargement\s+gratuit|descargar|descarga\s+(?:gratuita|lenta|normal)|scarica|baixar|pobierz|скачать|ダウンロード|下载|다운로드)$/i;
   const DOWNLOAD_WITH_META_RE = /^(?:free\s+|direct\s+|slow\s+)?download(?:\s+(?:now|file|anyway))?(?:\s+[^\s]{1,60})?(?:\s*\([\d.,]+\s*[kmgtp]?i?b\))?$/i;
-  const CONTINUE_STEP_RE = /^(?:continue|proceed|next\s*step|go\s+to\s+download|i\s+want\s+to\s+download|get\s+file)$/i;
+  const CONTINUE_STEP_RE = /^(?:continue|proceed|next\s*step|go\s+to\s+download|i\s+want\s+to\s+download|get\s+file|direct\s+link|click\s+here|restart\s+download|manual\s+download|mirror\s*1)$/i;
   const STRONG_ATTR_RE = /(?:^|[^a-z])(?:download[-_ ]?btn|dl[-_ ]?(?:btn|link|button|free)|btn[-_ ]?(?:download|dl|free)|method[-_ ]?free|free[-_ ]?download|slow[-_ ]?download|downloadbutton|downloadbtn|uc[-_ ]?download[-_ ]?link|create[-_ ]?link|generate[-_ ]?link|direct[-_ ]?download)(?:$|[^a-z])/i;
   const DOWNLOAD_HREF_HINT_RE = /(?:\/(?:d|dl|download|downloads|get|file-download|api\/files?)\/|[?&](?:download|dl|attachment|token|key)=)/i;
   const FILE_FORM_HIDDEN_RE = /^(?:op|id|file_id|fileid|file|hash|rand|token|_token|method_free|dl|key|code|fname)$/i;
@@ -675,18 +878,17 @@
   const scoreCandidate = (el) => {
     const tag = (el.tagName || '').toUpperCase();
     const label = getElementLabel(el);
+    const variants = getCtaLabelVariants(el);
     const normLbl = label.replace(/\s+/g, ' ').trim();
     const lowLbl = normLbl.toLowerCase();
-    const rawHref = String(
-      (el.getAttribute && (el.getAttribute('href') || el.getAttribute('hx-get') || el.getAttribute('hx-post') || el.getAttribute('formaction'))) || ''
-    ).trim();
+    const rawHref = getElementHref(el);
     const idClsName = (
       String(el.id || '') + ' ' +
       String(el.className || (el.getAttribute && el.getAttribute('class')) || '') + ' ' +
       String((el.getAttribute && el.getAttribute('name')) || '')
     );
     const onclickAttr = String((el.getAttribute && el.getAttribute('onclick')) || '');
-    const hasDownloadAttr = !!(el.hasAttribute && (el.hasAttribute('download') || el.hasAttribute('data-download')));
+    const hasDownloadAttr = !!(el.hasAttribute && (el.hasAttribute('download') || el.hasAttribute('data-download') || el.hasAttribute('data-download-url')));
     const form = el.closest ? el.closest('form') : null;
     const inDlForm = isDownloadPostForm(form);
     const inDlContainer = !!(
@@ -697,8 +899,9 @@
     let score = 0;
     let reason = 'cta';
     let hasDirectLink = false;
+    let hasHrefHint = false;
 
-    if (normLbl.length > 85) {
+    if (normLbl.length > 95) {
       score -= 80;
     }
 
@@ -710,7 +913,7 @@
     }
     if (rawHref && !rawHref.startsWith('#') && !rawHref.toLowerCase().startsWith('javascript:')) {
       try {
-        const u = resolveUrl(rawHref, locHref);
+        const u = resolveUrl(rawHref, (el.ownerDocument && el.ownerDocument.URL) || locHref);
         const pLow = (u.pathname || '/').toLowerCase();
         if (DIRECT_BIN_EXT_RE.test(pLow)) {
           score += 120;
@@ -719,6 +922,7 @@
         } else if (DOWNLOAD_HREF_HINT_RE.test(pLow + (u.search || ''))) {
           score += 60;
           reason = 'download_href';
+          hasHrefHint = true;
         }
         if (CDN_DOMAINS.some((d) => u.hostname === d || u.hostname.endsWith('.' + d))) {
           score += 55;
@@ -726,19 +930,19 @@
       } catch (_) {}
     }
 
-    // 2. Semantic CTA text scoring (English + multilingual)
-    if (normLbl && STRONG_CTA_RE.test(normLbl)) {
+    // 2. Semantic CTA text scoring across full + primary-line + metadata-stripped variants (English + multilingual)
+    if (variants.some((v) => STRONG_CTA_RE.test(v))) {
       score += 100;
       reason = 'strong_label';
-    } else if (normLbl && DOWNLOAD_WITH_META_RE.test(normLbl)) {
+    } else if (variants.some((v) => DOWNLOAD_WITH_META_RE.test(v))) {
       score += 85;
       reason = 'download_label';
-    } else if (normLbl && CONTINUE_STEP_RE.test(normLbl) && inDlContainer) {
+    } else if (variants.some((v) => CONTINUE_STEP_RE.test(v)) && (inDlContainer || hasHrefHint || hasDirectLink)) {
       score += 75;
       reason = 'continue_step';
     } else if (
       lowLbl &&
-      lowLbl.length <= 42 &&
+      lowLbl.length <= 48 &&
       (lowLbl.includes('download') || lowLbl.includes('herunterladen') || lowLbl.includes('télécharger') || lowLbl.includes('descargar'))
     ) {
       score += 50;
@@ -752,7 +956,7 @@
     if ((el.getAttribute && (el.getAttribute('hx-get') || el.getAttribute('hx-post') || '')).toLowerCase().includes('download')) {
       score += 50;
     }
-    if (onclickAttr && /download|getlink|createlink|startdl/i.test(onclickAttr)) {
+    if (onclickAttr && /download|getlink|createlink|startdl|location\.href/i.test(onclickAttr)) {
       score += 40;
     }
     if (inDlForm && (
@@ -778,11 +982,11 @@
     return { score, reason, hasDirectLink };
   };
 
-  // First check for any active countdown timer (standalone node OR disabled high-scoring download CTA)
+  // First check for any active countdown timer (standalone node OR disabled/waiting high-scoring download CTA)
   const genericSecs = readCountdownSeconds();
   const dynamicCands = queryAllDeep(
-    'a, button, input[type="submit"], input[type="button"], [role="button"], [hx-get], [hx-post], [data-download], [onclick]',
-    300
+    'a, button, input[type="submit"], input[type="button"], [role="button"], [hx-get], [hx-post], [data-download], [data-download-url], [data-href], [data-url], [onclick]',
+    320
   );
 
   let bestEl = null;
@@ -791,19 +995,45 @@
   let bestHasDirectLink = false;
   let disabledCountdownSecs = 0;
   let sawDisabledHighCta = false;
+  let sawInProgressCta = false;
 
   for (let i = 0; i < dynamicCands.length; i++) {
     const el = dynamicCands[i];
     if (isInsideSiteChrome(el) || isPlaceholderAnchor(el) || isLargeWrapper(el)) continue;
+
+    const elLabel = getElementLabel(el);
 
     if (isElementDisabled(el)) {
       if (isSafeFreeElement(el, { allowDisabled: true })) {
         const dRes = scoreCandidate(el);
         if (dRes.score >= 55) {
           sawDisabledHighCta = true;
-          const ds = extractSecondsFromText(getElementLabel(el));
+          const ds = extractSecondsFromText(elLabel);
           if (ds > disabledCountdownSecs) disabledCountdownSecs = ds;
+          if (IN_PROGRESS_LABEL_RE.test(elLabel)) sawInProgressCta = true;
         }
+      }
+      continue;
+    }
+
+    // Check enabled CTA buttons whose label itself shows a live countdown (e.g. "Wait 12s", "Download (10s)")
+    if (elLabel && elLabel.length <= 60 && isSafeFreeElement(el, { allowDisabled: true })) {
+      const kwMatch = elLabel.length <= 45 ? elLabel.match(EMBEDDED_WAIT_KEYWORD_RE) : null;
+      const parenMatch = !kwMatch ? elLabel.match(EMBEDDED_WAIT_PAREN_RE) : null;
+      if (kwMatch || (parenMatch && (scoreCandidate(el).score >= 45 || el.getAttribute('data-aether-clicked') === '1'))) {
+        const ws = parseInt(((kwMatch && kwMatch[1]) || (parenMatch && parenMatch[1]) || '0'), 10);
+        if (ws > 0 && ws <= 600) {
+          if (ws > disabledCountdownSecs) disabledCountdownSecs = ws;
+          continue;
+        }
+      }
+    }
+
+    // Detect active AJAX/preparing button text without double-clicking
+    if (elLabel && IN_PROGRESS_LABEL_RE.test(elLabel.trim()) && isSafeFreeElement(el, { allowDisabled: true })) {
+      const pRes = scoreCandidate(el);
+      if (pRes.score >= 45 || el.getAttribute('data-aether-clicked') === '1') {
+        sawInProgressCta = true;
       }
       continue;
     }
@@ -811,7 +1041,6 @@
     if (!isSafeFreeElement(el)) continue;
     const res = scoreCandidate(el);
     if (res.score >= 70 && res.score > bestScore) {
-      // Skip already-clicked unchanged candidates when selecting the best clickable target
       const sig = getClickSignature(el);
       if (isElementAlreadyClicked(el, sig)) {
         sawAlreadyClicked = true;
@@ -821,6 +1050,65 @@
       bestEl = el;
       bestReason = res.reason;
       bestHasDirectLink = !!res.hasDirectLink;
+    }
+  }
+
+  // Step E.1: Check for a Terms-of-Service checkbox (STRICTLY NEVER any human/captcha/bot checkbox!)
+  // when a download CTA is disabled waiting for TOS agreement.
+  const getCheckboxLabelText = (cb) => {
+    const parts = [];
+    try {
+      if (cb.labels && cb.labels.length > 0) {
+        for (let l = 0; l < cb.labels.length; l++) {
+          parts.push(String(cb.labels[l].innerText || cb.labels[l].textContent || ''));
+        }
+      }
+    } catch (_) {}
+    if (parts.length === 0 && cb.closest) {
+      const wrapLabel = cb.closest('label');
+      if (wrapLabel) parts.push(String(wrapLabel.innerText || wrapLabel.textContent || ''));
+    }
+    if (parts.length === 0 && cb.id) {
+      const oDoc = cb.ownerDocument || document;
+      try {
+        const allLbls = oDoc.querySelectorAll ? oDoc.querySelectorAll('label[for]') : [];
+        for (let l = 0; l < allLbls.length; l++) {
+          if (String(allLbls[l].getAttribute('for') || '') === String(cb.id)) {
+            parts.push(String(allLbls[l].innerText || allLbls[l].textContent || ''));
+          }
+        }
+      } catch (_) {}
+    }
+    if (parts.length === 0 && cb.parentElement) {
+      const pInputs = cb.parentElement.querySelectorAll ? cb.parentElement.querySelectorAll('input') : [];
+      if (pInputs.length <= 1) {
+        parts.push(String(cb.parentElement.innerText || cb.parentElement.textContent || ''));
+      }
+    }
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
+  };
+
+  if (sawDisabledHighCta && !bestEl && disabledCountdownSecs === 0 && genericSecs === 0) {
+    const tosForbiddenRe = /human|robot|captcha|verify|cloudflare|turnstile|bot|challenge|newsletter|marketing|subscribe|email|notify|remember|account|login|register|premium|promo|offer/i;
+    const tosAllowRe = /\b(?:terms|tos|conditions|agree|accept\s+(?:the\s+)?terms|rules|policy)\b/i;
+    const cbs = queryAllDeep('input[type="checkbox"]', 30);
+    for (let i = 0; i < cbs.length; i++) {
+      const cb = cbs[i];
+      if (!isVisible(cb) || isElementDisabled(cb) || cb.checked || cb.getAttribute('data-aether-clicked') === '1') continue;
+      const lblTxt = getCheckboxLabelText(cb);
+      const fullMeta = (
+        String(cb.name || '') + ' ' +
+        String(cb.id || '') + ' ' +
+        String((cb.getAttribute && cb.getAttribute('aria-label')) || '') + ' ' +
+        lblTxt
+      );
+      if (tosForbiddenRe.test(fullMeta)) continue;
+      if (tosAllowRe.test(fullMeta)) {
+        cb.setAttribute('data-aether-clicked', '1');
+        cb.setAttribute('data-aether-click-count', '1');
+        cb.click();
+        return JSON.stringify({ state: 'clicked', step: 'dynamic_tos_checkbox', url: locHref });
+      }
     }
   }
 
@@ -835,17 +1123,106 @@
     if (clicked) return clicked;
   }
 
-  // Check visible body text for short countdown messages if no button was clickable yet
-  if (!bestEl) {
-    const bodyWaitMatch = bodyTextRaw.match(/(?:please\s+wait|wait|ready\s+in|download\s+(?:will\s+start|available)\s+in)\s+(\d{1,3})\s*(?:s|sec|secs|seconds?)\b/i);
-    if (bodyWaitMatch) {
-      const bSecs = parseInt(bodyWaitMatch[1], 10);
-      if (bSecs > 0 && bSecs <= 600) {
-        return JSON.stringify({ state: 'countdown', seconds: bSecs, host_key: hostKey, url: locHref });
+  // Check visible body text for short countdown messages (English + multilingual) or disabled/preparing CTAs
+  // BEFORE attempting tab switches or modal dismissals (so an active download modal countdown is never closed).
+  const bodyWaitMatch = bodyTextRaw.match(/(?:please\s+wait|wait|ready\s+in|download\s+(?:will\s+start|available|ready)\s+in|bitte\s+warten(?:\s+sie)?|veuillez\s+patienter|espere|aguarde|подождите)\s*[:\s]*(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos|секунд)\b/i);
+  if (bodyWaitMatch) {
+    const bSecs = parseInt(bodyWaitMatch[1], 10);
+    if (bSecs > 0 && bSecs <= 600) {
+      return JSON.stringify({ state: 'countdown', seconds: bSecs, host_key: hostKey, url: locHref });
+    }
+  }
+  if (sawInProgressCta) {
+    return JSON.stringify({ state: 'in_progress', reason: 'preparing_link', url: locHref });
+  }
+  if (sawDisabledHighCta) {
+    return JSON.stringify({ state: 'countdown', seconds: 1, host_key: hostKey, url: locHref });
+  }
+
+  // Step E.2: Free/Slow tab or radio selector (e.g., pages showing "Premium" vs "Free Download" tabs before revealing the CTA)
+  const isTabOrRadioActive = (tEl) => {
+    if (!tEl) return false;
+    if (tEl.getAttribute('aria-selected') === 'true' || tEl.getAttribute('aria-current') === 'true' || tEl.checked) {
+      return true;
+    }
+    const cls = String(tEl.className || (tEl.getAttribute && tEl.getAttribute('class')) || '');
+    if (/(?:^|\s)(?:active|is-active|selected|is-selected|current)(?:\s|$)/i.test(cls)) {
+      return true;
+    }
+    const tag = String(tEl.tagName || '').toUpperCase();
+    if (tag === 'LABEL') {
+      if (tEl.control && tEl.control.checked) return true;
+      if (tEl.querySelector && tEl.querySelector('input:checked')) return true;
+      const forId = String(tEl.getAttribute('for') || '').trim();
+      if (forId) {
+        const oDoc = tEl.ownerDocument || document;
+        const target = oDoc && typeof oDoc.getElementById === 'function' ? oDoc.getElementById(forId) : null;
+        if (target && target.checked) return true;
       }
     }
-    if (sawDisabledHighCta) {
-      return JSON.stringify({ state: 'countdown', seconds: 1, host_key: hostKey, url: locHref });
+    return false;
+  };
+
+  {
+    const tabSelectors = queryAllDeep('[role="tab"], input[type="radio"], label, .tab, .nav-link', 80);
+    const freeTabRe = /^(?:free|slow|regular|standard|basic)\s*(?:download|user|access|mode)?$/i;
+    for (let i = 0; i < tabSelectors.length; i++) {
+      const tEl = tabSelectors[i];
+      if (isInsideSiteChrome(tEl) || !isVisible(tEl) || isElementDisabled(tEl)) continue;
+      if (isTabOrRadioActive(tEl)) continue;
+      const tLbl = getElementLabel(tEl);
+      if (freeTabRe.test(tLbl) && isSafeFreeElement(tEl)) {
+        const res = tryClickElement(tEl, 'dynamic_free_tab');
+        if (res) return res;
+      }
+    }
+  }
+
+  // Step E.3: Non-CAPTCHA, non-auth, non-download dismissible overlay/modal notice blocking the page (prefer Reject/Close; never auto-Accept cookies)
+  {
+    const modals = queryAllDeep('[role="dialog"], .modal, .popup, [class*="cookie" i], [class*="consent" i]', 20);
+    const rejectDismissRe = /^(?:reject\s+all|reject|decline|deny|close|dismiss|no\s+thanks|not\s+now|×|x)$/i;
+    const softDismissRe = /^(?:continue|ok|got\s+it)$/i;
+    for (let m = 0; m < modals.length; m++) {
+      const dlg = modals[m];
+      if (!isVisible(dlg)) continue;
+      if (dlg.querySelector && dlg.querySelector('input[type="password"], input[type="email"]')) continue;
+      const dTxt = String(dlg.innerText || dlg.textContent || '').toLowerCase();
+      if (/captcha|verify you are human|sign in|log in|login|register/.test(dTxt)) continue;
+      if (/\b\d{1,3}\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)\b/i.test(dTxt)) continue;
+      const btns = dlg.querySelectorAll ? dlg.querySelectorAll('button, a, [role="button"]') : [];
+      let hasDownloadCtaInModal = false;
+      for (let b = 0; b < btns.length; b++) {
+        if (isVisible(btns[b]) && isSafeFreeElement(btns[b], { allowDisabled: true }) && scoreCandidate(btns[b]).score >= 70) {
+          hasDownloadCtaInModal = true;
+          break;
+        }
+      }
+      if (hasDownloadCtaInModal) continue;
+      const dlgMeta = (String(dlg.id || '') + ' ' + String(dlg.className || '') + ' ' + dTxt.slice(0, 200)).toLowerCase();
+      const isConsentBanner = /(?:cookie|consent|gdpr|privacy)/.test(dlgMeta);
+      // Pass 1: Strictly prefer Reject / Decline / Close / Dismiss
+      for (let b = 0; b < btns.length; b++) {
+        const btn = btns[b];
+        if (!isVisible(btn) || isElementDisabled(btn)) continue;
+        const bLbl = getElementLabel(btn);
+        if (rejectDismissRe.test(bLbl) && isSafeFreeElement(btn)) {
+          const res = tryClickElement(btn, 'dynamic_dismiss_modal');
+          if (res) return res;
+        }
+      }
+      // Pass 2: For non-consent promo/notice modals only, allow Continue / OK / Got it
+      if (!isConsentBanner) {
+        for (let b = 0; b < btns.length; b++) {
+          const btn = btns[b];
+          if (!isVisible(btn) || isElementDisabled(btn)) continue;
+          const bLbl = getElementLabel(btn);
+          if (softDismissRe.test(bLbl) && isSafeFreeElement(btn)) {
+            const res = tryClickElement(btn, 'dynamic_dismiss_modal');
+            if (res) return res;
+          }
+        }
+      }
     }
   }
 

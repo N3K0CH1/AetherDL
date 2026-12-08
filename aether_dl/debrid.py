@@ -392,7 +392,14 @@ def test_account(provider: str, api_key: str, *, proxy_url: str | None = None) -
     return {"ok": False, "message": f"Unknown provider: {provider}"}
 
 
-def unrestrict_link(provider: str, api_key: str, url: str, *, proxy_url: str | None = None) -> GrabbedItem | None:
+def unrestrict_link(
+    provider: str,
+    api_key: str,
+    url: str,
+    *,
+    proxy_url: str | None = None,
+    raise_on_transport_error: bool = False,
+) -> GrabbedItem | None:
     """Resolve a host link through an authenticated Debrid provider."""
     prov = (provider or "none").lower()
     key = (api_key or "").strip()
@@ -612,6 +619,10 @@ def unrestrict_link(provider: str, api_key: str, url: str, *, proxy_url: str | N
             if not direct:
                 raise RuntimeError(f"{_PROVIDER_LABELS.get(prov, prov.upper())}: Provider did not return a direct download URL")
     except Exception as exc:
+        if raise_on_transport_error and isinstance(
+            exc, (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout)
+        ):
+            raise
         label = _PROVIDER_LABELS.get(prov, prov.upper())
         return GrabbedItem(
             url=url,

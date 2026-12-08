@@ -1262,9 +1262,24 @@ def extract_archive(
                     vol_idx += 1
                 if vols:
                     ensure_space_fn(archive_path.parent, total_vol_bytes)
-                    joined_tmp = archive_path.parent / (
-                        f".__aether_joined_{uuid.uuid4().hex[:8]}_{sanitize_filename(base_inner, 'joined.bin', unquote_name=False)}"
-                    )
+                    safe_inner = sanitize_filename(base_inner, "joined.bin", unquote_name=False)
+                    join_prefix = f".__aether_joined_{uuid.uuid4().hex[:8]}_"
+                    max_inner_bytes = max(16, 220 - len(join_prefix.encode("utf-8")))
+                    if len(safe_inner.encode("utf-8")) > max_inner_bytes:
+                        inner_low = safe_inner.lower()
+                        inner_ext = ""
+                        for me in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
+                            if inner_low.endswith(me):
+                                inner_ext = safe_inner[-len(me) :]
+                                break
+                        if not inner_ext:
+                            _, inner_ext = os.path.splitext(safe_inner)
+                            if len(inner_ext.encode("utf-8")) > 24:
+                                inner_ext = ""
+                        inner_stem = safe_inner[: len(safe_inner) - len(inner_ext)] if inner_ext else safe_inner
+                        trimmed_inner = inner_stem.encode("utf-8")[: max(1, max_inner_bytes - len(inner_ext.encode("utf-8")))].decode("utf-8", errors="ignore").rstrip(" .") or "joined"
+                        safe_inner = f"{trimmed_inner}{inner_ext}"
+                    joined_tmp = archive_path.parent / f"{join_prefix}{safe_inner}"
                     try:
                         with open(_win_long_fs_path(joined_tmp), "wb") as out_fp:
                             for vp in vols:

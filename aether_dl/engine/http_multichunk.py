@@ -591,7 +591,9 @@ class _HttpMultiChunkMixin:
                                             yielded_chunk = True
                                             return
                                     attempt += 1
-                                    if chunk_stop() or attempt > MAX_CHUNK_RETRIES:
+                                    if chunk_stop():
+                                        return
+                                    if attempt > MAX_CHUNK_RETRIES:
                                         if _yield_chunk_to_survivors():
                                             yielded_chunk = True
                                             return
@@ -602,7 +604,9 @@ class _HttpMultiChunkMixin:
                                     self._sleep_interruptible(float(attempt), chunk_stop)
                                 except Exception as exc:
                                     attempt += 1
-                                    if chunk_stop() or attempt > MAX_CHUNK_RETRIES:
+                                    if chunk_stop():
+                                        return
+                                    if attempt > MAX_CHUNK_RETRIES:
                                         if _yield_chunk_to_survivors():
                                             yielded_chunk = True
                                             return
@@ -730,7 +734,7 @@ class _HttpMultiChunkMixin:
                 raise RuntimeError(
                     f"Incomplete multi-chunk transfer ({final_done} / {total_bytes} bytes received)"
                 )
-            if hit_concurrency_cap[0] and peak_healthy[0] >= 1:
+            if not should_stop() and hit_concurrency_cap[0] and peak_healthy[0] >= 1:
                 self._record_runtime_host_cap(
                     (host_key, (urlparse(url).hostname or "").lower()),
                     peak_healthy[0],
@@ -1259,7 +1263,9 @@ class _HttpMultiChunkMixin:
                                                     yielded = True
                                                     return
                                             attempt_w += 1
-                                            if worker_stop() or attempt_w > MAX_CHUNK_RETRIES:
+                                            if worker_stop():
+                                                return
+                                            if attempt_w > MAX_CHUNK_RETRIES:
                                                 if _yield_chunk_sf(c_idx):
                                                     yielded = True
                                                     return
@@ -1271,7 +1277,9 @@ class _HttpMultiChunkMixin:
                                             self._sleep_interruptible(float(attempt_w), worker_stop)
                                         except Exception as exc_w:
                                             attempt_w += 1
-                                            if worker_stop() or attempt_w > MAX_CHUNK_RETRIES:
+                                            if worker_stop():
+                                                return
+                                            if attempt_w > MAX_CHUNK_RETRIES:
                                                 if _yield_chunk_sf(c_idx):
                                                     yielded = True
                                                     return

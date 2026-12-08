@@ -35,7 +35,7 @@ Multi-chunk HTTP (up to 32 chunks with End-Game Tail Bisection), 4K media, BitTo
   <img src="docs/screenshots/hero-dark.png" alt="AetherDL Downloads view with the docked Transfer Inspector, multi-chunk progress, proxy route chip and live throughput sparkline" width="100%" />
 </picture>
 
-<sub>This screenshot follows your GitHub theme: <strong>Dark Obsidian</strong> 🌙 in dark mode and <strong>Light Pearl</strong> ☀️ in light mode. Unified Liquid Glass UI on GTK4 + WebKitGTK 6.0 &amp; Windows Edge WebView2, <strong>v1.8.2</strong>.</sub>
+<sub>This screenshot follows your GitHub theme: <strong>Dark Obsidian</strong> 🌙 in dark mode and <strong>Light Pearl</strong> ☀️ in light mode. Unified Liquid Glass UI on GTK4 + WebKitGTK 6.0 &amp; Windows Edge WebView2, <strong>v1.8.3</strong>.</sub>
 
 </div>
 
@@ -50,19 +50,19 @@ Multi-chunk HTTP (up to 32 chunks with End-Game Tail Bisection), 4K media, BitTo
 > **One command, per-user install.** Puts AetherDL in `~/.local/share/aether-dl` with its own Python `.venv`, checks your GTK4 + WebKitGTK 6.0 bindings, and registers desktop + `magnet:` / `.torrent` handlers.
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.2/AetherDL-1.8.2-linux-installer.run && chmod +x AetherDL-1.8.2-linux-installer.run && ./AetherDL-1.8.2-linux-installer.run
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.3/AetherDL-1.8.3-linux-installer.run && chmod +x AetherDL-1.8.3-linux-installer.run && ./AetherDL-1.8.3-linux-installer.run
 ```
 
 ### 🪟 Windows 10 / 11 (x64 — No Admin / UAC Required)
 
 > **Standalone native installer or portable ZIP.** Bundles Python, all download engines, and the frameless **Edge WebView2** shell with Windows 11 DWM rounded corners, Start Menu integration, single-instance CLI forwarding, and `magnet:` / `.torrent` associations.
 
-- **Installer (`.exe`):** [**`AetherDL-1.8.2-windows-x64-setup.exe`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.2/AetherDL-1.8.2-windows-x64-setup.exe) *(installs per-user to `%LOCALAPPDATA%\Programs\AetherDL`, preserves `%LOCALAPPDATA%\aether-dl\aether.db` & downloads on upgrade/uninstall)*
-- **Portable (`.zip`):** [**`AetherDL-1.8.2-windows-x64-portable.zip`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.2/AetherDL-1.8.2-windows-x64-portable.zip) *(extract anywhere and run `AetherDL.exe`)*
+- **Installer (`.exe`):** [**`AetherDL-1.8.3-windows-x64-setup.exe`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.3/AetherDL-1.8.3-windows-x64-setup.exe) *(installs per-user to `%LOCALAPPDATA%\Programs\AetherDL`, preserves `%LOCALAPPDATA%\aether-dl\aether.db` & downloads on upgrade/uninstall)*
+- **Portable (`.zip`):** [**`AetherDL-1.8.3-windows-x64-portable.zip`**](https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.3/AetherDL-1.8.3-windows-x64-portable.zip) *(extract anywhere and run `AetherDL.exe`)*
 
 ```powershell
 # PowerShell one-liner to download & launch the Windows installer:
-Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.2/AetherDL-1.8.2-windows-x64-setup.exe" -OutFile "AetherDL-1.8.2-windows-x64-setup.exe"; .\AetherDL-1.8.2-windows-x64-setup.exe
+Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.3/AetherDL-1.8.3-windows-x64-setup.exe" -OutFile "AetherDL-1.8.3-windows-x64-setup.exe"; .\AetherDL-1.8.3-windows-x64-setup.exe
 ```
 
 <table>
@@ -94,9 +94,9 @@ App launcher / Start Menu entry, single-instance CLI, and `magnet:` / `.torrent`
 <br />
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.2/AetherDL-1.8.2-linux.tar.gz
-tar -xzf AetherDL-1.8.2-linux.tar.gz
-cd AetherDL-1.8.2-linux
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.3/AetherDL-1.8.3-linux.tar.gz
+tar -xzf AetherDL-1.8.3-linux.tar.gz
+cd AetherDL-1.8.3-linux
 ./install.sh            # ./install.sh --check only verifies system dependencies
 ```
 
@@ -109,15 +109,15 @@ cd AetherDL-1.8.2-linux
 
 **Linux:**
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.2/AetherDL-1.8.2-SHA256SUMS.txt
-sha256sum -c --ignore-missing AetherDL-1.8.2-SHA256SUMS.txt
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.3/AetherDL-1.8.3-SHA256SUMS.txt
+sha256sum -c --ignore-missing AetherDL-1.8.3-SHA256SUMS.txt
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.2/AetherDL-1.8.2-SHA256SUMS.txt" -OutFile "AetherDL-1.8.2-SHA256SUMS.txt"
-Get-Content .\AetherDL-1.8.2-SHA256SUMS.txt
-Get-FileHash .\AetherDL-1.8.2-windows-x64-setup.exe -Algorithm SHA256
+Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v1.8.3/AetherDL-1.8.3-SHA256SUMS.txt" -OutFile "AetherDL-1.8.3-SHA256SUMS.txt"
+Get-Content .\AetherDL-1.8.3-SHA256SUMS.txt
+Get-FileHash .\AetherDL-1.8.3-windows-x64-setup.exe -Algorithm SHA256
 ```
 
 </details>
@@ -438,7 +438,7 @@ Debrid services such as Real-Debrid and AllDebrid **flag accounts used from many
 </details>
 
 <details>
-<summary><strong>How is the codebase organized? (Modular v1.8.2 Architecture)</strong></summary>
+<summary><strong>How is the codebase organized? (Modular v1.8.3 Architecture)</strong></summary>
 
 <br />
 

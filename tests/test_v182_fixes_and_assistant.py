@@ -554,7 +554,8 @@ class TestV182DynamicFlowAssistantAndUiStatusPillJsc(unittest.TestCase):
             -1,
         )
         r_busy = json.loads(ctx.evaluate(FLOW_ASSISTANT_PROBE_JS, -1).to_string())
-        self.assertEqual(r_busy["state"], "idle")
+        self.assertEqual(r_busy["state"], "in_progress")
+        self.assertEqual(ctx.evaluate("__clickedElements.length", -1).to_int32(), 0)
 
         # 4. Localized German unknown hoster ("Herunterladen") with external storage .rar link
         ctx.evaluate(
@@ -658,7 +659,7 @@ class TestV182DynamicFlowAssistantAndUiStatusPillJsc(unittest.TestCase):
         self.assertFalse(res1["pillHidden"])
         self.assertFalse(res1["showHidden"])
         self.assertFalse(res1["humanGate"])
-        self.assertEqual(res1["text"], "Capture Assistant • fileq.net (7s)")
+        self.assertEqual(res1["text"], "Continuing in 7s • fileq.net")
 
         # 2. Human gate -> warm warning state & Show button hidden (browser already revealed)
         res2 = json.loads(

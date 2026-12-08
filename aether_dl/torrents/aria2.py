@@ -381,6 +381,9 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                     raw_meta = _read_bounded_torrent_bytes(mf, _max_magnet_torrent_bytes())
                     if raw_meta and not _is_raw_torrent_private(raw_meta):
                         save_torrent_bytes_to_disk(raw_meta, mf.stem, overwrite=False)
+            except (OSError, ValueError):
+                pass
+            try:
                 mf.unlink(missing_ok=True)
             except OSError:
                 pass

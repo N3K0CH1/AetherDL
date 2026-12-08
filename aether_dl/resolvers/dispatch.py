@@ -24,6 +24,7 @@ from .cloud_shares import (
 from .common import (
     HostCooldownDetected,
     _RESOLVER_LOCAL_ADDRESS,
+    _RESOLVER_RAISE_ON_TRANSPORT,
     _call_probe_http,
     _hr_attr,
     _is_bunkr_or_cyberdrop,
@@ -31,6 +32,7 @@ from .common import (
     _looks_like_nextcloud_url,
     _make_direct_item,
     _make_error_item,
+    _maybe_reraise_transport_error,
     _resolve_generic_direct as _orig_resolve_generic_direct,
 )
 from .direct_and_code import (
@@ -74,9 +76,12 @@ def _call_unrestrict_debrid(
     proxy_url: str | None = None,
 ) -> GrabbedItem | None:
     unrestrict_fn = _disp("unrestrict_link", _orig_unrestrict_link, "aether_dl.debrid")
+    kw: dict[str, Any] = {}
     if proxy_url and callable_accepts_kwarg(unrestrict_fn, "proxy_url"):
-        return unrestrict_fn(provider, api_key, url, proxy_url=proxy_url)
-    return unrestrict_fn(provider, api_key, url)
+        kw["proxy_url"] = proxy_url
+    if _RESOLVER_RAISE_ON_TRANSPORT.get() and callable_accepts_kwarg(unrestrict_fn, "raise_on_transport_error"):
+        kw["raise_on_transport_error"] = True
+    return unrestrict_fn(provider, api_key, url, **kw)
 
 
 def resolve_file_host(
@@ -92,6 +97,7 @@ def resolve_file_host(
 ) -> list[GrabbedItem] | None:
     """Resolve a known file-hosting URL into direct GrabbedItem(s), or None if not matched."""
     token = _RESOLVER_LOCAL_ADDRESS.set(str(local_address).strip() if local_address else None)
+    t_tok = _RESOLVER_RAISE_ON_TRANSPORT.set(bool(raise_on_cooldown))
     try:
         return _resolve_file_host_inner(
             url,
@@ -104,6 +110,7 @@ def resolve_file_host(
             raise_on_cooldown=raise_on_cooldown,
         )
     finally:
+        _RESOLVER_RAISE_ON_TRANSPORT.reset(t_tok)
         _RESOLVER_LOCAL_ADDRESS.reset(token)
 
 
@@ -271,7 +278,8 @@ def _resolve_file_host_inner(
                         ]
                     else:
                         direct = str(p_short.get("resolved_url") or url)
-                except Exception:
+                except Exception as exc:
+                    _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                     direct = url
             if res is None:
                 p_dir = urlparse(direct)

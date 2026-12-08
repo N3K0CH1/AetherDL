@@ -9,11 +9,15 @@
   const store = (global.__AETHER_I18N_DATA = global.__AETHER_I18N_DATA || {});
   Object.assign(store, {
     "en": {
+      "cap.pill.countdown_continue": "Continuing in {time} • {host}",
+      "cap.pill.countdown_continue_nohost": "Continuing in {time}…",
+      "cap.pill.countdown_now": "Continuing now • {host}",
+      "cap.pill.countdown_tooltip": "Host timer active on {host} — Capture Assistant will automatically continue in {time}",
+      "cap.pill.preparing": "Preparing link… • {host}",
       "cap.pill.tooltip": "Capture Flow Assistant is working in the background",
       "cap.pill.working": "Capture Assistant…",
       "cap.pill.loading": "Capture Assistant • {host}",
       "cap.pill.advancing": "Capture Assistant • {host} • Advancing…",
-      "cap.pill.countdown": "Capture Assistant • {host} ({secs}s)",
       "cap.pill.capturing": "Capture Assistant • {host} • Capturing…",
       "cap.pill.human_gate": "Verification Needed • {host}",
       "cap.pill.cooldown": "Host Cooldown • {host}",

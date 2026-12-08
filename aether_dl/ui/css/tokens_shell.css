@@ -716,6 +716,8 @@ html.is-fullscreen #btn-win-close::after {
 }
 
 .capture-assistant-pill {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -727,8 +729,53 @@ html.is-fullscreen #btn-win-close::after {
   border-color: rgba(56, 189, 248, 0.36);
   background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(129, 140, 248, 0.14));
   box-shadow: 0 0 calc(14px * var(--glow-strength)) rgba(56, 189, 248, 0.22);
-  max-width: 340px;
+  max-width: 390px;
   white-space: nowrap;
+}
+
+.capture-assistant-pill.is-countdown {
+  border-color: rgba(56, 189, 248, 0.52);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.18), rgba(99, 102, 241, 0.16));
+}
+
+.cap-pill-countdown {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  color: #e0f2fe;
+  background: rgba(7, 89, 133, 0.72);
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  flex-shrink: 0;
+}
+
+html[data-theme="light"] .cap-pill-countdown {
+  color: #075985;
+  background: rgba(255, 255, 255, 0.86);
+  border-color: rgba(2, 132, 199, 0.42);
+}
+
+.cap-pill-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgba(56, 189, 248, 0.14);
+  pointer-events: none;
+}
+
+.cap-pill-progress-bar {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--accent-cyan), var(--accent-indigo));
+  transition: width 0.9s linear;
 }
 
 .capture-assistant-pill.is-human-gate {

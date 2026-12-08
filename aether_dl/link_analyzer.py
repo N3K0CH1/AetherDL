@@ -667,7 +667,7 @@ def _analyze_ftp(url: str) -> list[GrabbedItem]:
     """Probe an FTP/FTPS URL cleanly using ftplib without crashing httpx."""
     parsed = urlparse(url)
     host = parsed.hostname or "ftp"
-    port = parsed.port or (990 if parsed.scheme.lower() == "ftps" else 21)
+    port = parsed.port or 21
     fname = sanitize_filename(PurePosixPath(unquote(parsed.path)).name, "ftp_download.bin")
     size_bytes = 0
     ftp: ftplib.FTP | None = None
@@ -675,7 +675,9 @@ def _analyze_ftp(url: str) -> list[GrabbedItem]:
         ftp_cls = ftplib.FTP_TLS if parsed.scheme.lower() == "ftps" else ftplib.FTP
         ftp = ftp_cls()
         ftp.connect(host, port, timeout=8)
-        ftp.login(parsed.username or "anonymous", parsed.password or "anonymous@")
+        ftp_user = unquote(parsed.username) if parsed.username else "anonymous"
+        ftp_pass = unquote(parsed.password) if parsed.password else "anonymous@"
+        ftp.login(ftp_user, ftp_pass)
         if isinstance(ftp, ftplib.FTP_TLS):
             ftp.prot_p()
         ftp.voidcmd("TYPE I")

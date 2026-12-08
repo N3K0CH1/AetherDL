@@ -1013,6 +1013,17 @@ _HOST_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
 )
 
 
+_GENERIC_SLD_NAMES: frozenset[str] = frozenset({
+    "files", "file", "cloud", "drive", "download", "downloads", "media",
+    "video", "share", "data", "cdn", "link", "links", "site", "page",
+    "host", "server", "storage", "upload", "uploads", "free", "direct",
+    "example", "localhost", "test", "app", "web", "content", "static",
+})
+
+
+_AD_SLD_FALLBACK_TLDS: frozenset[str] = frozenset({"shop", "click", "top", "buzz"})
+
+
 def _same_host_family(reg_a: str, reg_b: str) -> bool:
     if reg_a == reg_b:
         return True
@@ -1020,6 +1031,17 @@ def _same_host_family(reg_a: str, reg_b: str) -> bool:
         if reg_a in group and reg_b in group:
             return True
     if ("bunkr" in reg_a and "bunkr" in reg_b) or ("cyberdrop" in reg_a and "cyberdrop" in reg_b):
+        return True
+    sld_a, tld_a = reg_a.split(".", 1) if "." in reg_a else ("", "")
+    sld_b, tld_b = reg_b.split(".", 1) if "." in reg_b else ("", "")
+    if (
+        sld_a
+        and sld_a == sld_b
+        and len(sld_a) >= 4
+        and sld_a not in _GENERIC_SLD_NAMES
+        and tld_a not in _AD_SLD_FALLBACK_TLDS
+        and tld_b not in _AD_SLD_FALLBACK_TLDS
+    ):
         return True
     return False
 
@@ -1037,6 +1059,8 @@ def is_allowed_capture_navigation(target_url: str, base_url: str) -> bool:
         return False
     host = (parsed.hostname or "").lower()
     if not host:
+        return False
+    if is_known_ad_url(clean):
         return False
     if any(host == dom or host.endswith(f".{dom}") for dom in _ALLOWED_AUTH_CHALLENGE_SUFFIXES):
         return True

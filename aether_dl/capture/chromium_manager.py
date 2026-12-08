@@ -124,8 +124,12 @@ class ChromiumCaptureManager:
         self._human_gate_notified_seq = -1
         self._cooldown_notified_seq = -1
         self._countdown_last_val: int | None = None
+        self._countdown_initial_secs: int = 0
         self._countdown_same_ticks = 0
         self._countdown_stall_revealed_seq = -1
+        self._flow_step_count = 0
+        self._next_poll_interval: float = 1.15
+        self._in_progress_ticks = 0
         self._stuck_ticks = 0
         self._blank_ticks = 0
         self._stuck_revealed_seq = -1
@@ -218,6 +222,8 @@ class ChromiumCaptureManager:
         url: str = "",
         step: str = "",
         seconds: int = 0,
+        initial_seconds: int = 0,
+        step_count: int | None = None,
     ) -> None:
         if not hasattr(self.bridge, "emit_event"):
             return
@@ -225,6 +231,10 @@ class ChromiumCaptureManager:
             eff_hidden = bool(self._window_hidden or self._headless_mode) if hidden is None else bool(hidden)
             eff_url = url or self._current_url or self._context.get("orig_url", "")
             bname = self._browser_short_name or "Chrome"
+            eff_steps = self._flow_step_count if step_count is None else max(0, int(step_count))
+        secs_clean = max(0, int(seconds or 0)) if active else 0
+        init_clean = max(secs_clean, int(initial_seconds or 0)) if (active and phase == "countdown") else 0
+        cont_ms = int((time.time() + secs_clean) * 1000) if (active and phase == "countdown" and secs_clean > 0) else 0
         try:
             self.bridge.emit_event(
                 "capture_assistant_status",
@@ -234,7 +244,10 @@ class ChromiumCaptureManager:
                     "phase": str(phase or ("loading" if active else "idle")),
                     "host": self._status_host_from_url(eff_url) if active else "",
                     "step": str(step or "") if active else "",
-                    "seconds": max(0, int(seconds or 0)) if active else 0,
+                    "seconds": secs_clean,
+                    "initial_seconds": init_clean,
+                    "continue_at_ms": cont_ms,
+                    "step_count": eff_steps if active else 0,
                     "browser": bname if active else "",
                 },
             )
@@ -476,7 +489,11 @@ class ChromiumCaptureManager:
                     self._window_minimized = False
                     self._window_hidden = True
                 self._countdown_last_val = None
+                self._countdown_initial_secs = 0
                 self._countdown_same_ticks = 0
+                self._flow_step_count = 0
+                self._next_poll_interval = 0.85
+                self._in_progress_ticks = 0
                 self._stuck_ticks = 0
                 self._blank_ticks = 0
                 self._last_observed_url = ""
@@ -799,7 +816,12 @@ class ChromiumCaptureManager:
         ).start()
 
     def _flow_assistant_loop(self, expected_seq: int, stop_event: threading.Event) -> None:
-        while not stop_event.wait(1.2):
+        while True:
+            with self._lock:
+                wait_s = max(0.45, min(1.5, float(self._next_poll_interval or 1.15)))
+                self._next_poll_interval = 1.15
+            if stop_event.wait(wait_s):
+                return
             with self._lock:
                 if (
                     self._shut_down
@@ -993,8 +1015,12 @@ class ChromiumCaptureManager:
         if state == "cdp_click":
             with self._lock:
                 self._countdown_last_val = None
+                self._countdown_initial_secs = 0
                 self._countdown_same_ticks = 0
+                self._in_progress_ticks = 0
                 self._stuck_ticks = 0
+                self._flow_step_count += 1
+                self._next_poll_interval = 0.65
             self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=str(data.get("step") or ""))
             if ws is not None and sid:
                 cx = int(data.get("x") or 0)
@@ -1005,9 +1031,33 @@ class ChromiumCaptureManager:
         if state == "clicked":
             with self._lock:
                 self._countdown_last_val = None
+                self._countdown_initial_secs = 0
                 self._countdown_same_ticks = 0
+                self._in_progress_ticks = 0
                 self._stuck_ticks = 0
+                self._flow_step_count += 1
+                self._next_poll_interval = 0.65
             self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=str(data.get("step") or ""))
+            return
+
+        if state == "in_progress":
+            with self._lock:
+                self._countdown_last_val = None
+                self._countdown_initial_secs = 0
+                self._countdown_same_ticks = 0
+                self._in_progress_ticks += 1
+                # Give AJAX link-generation / preparing spinners up to ~12s before counting toward stuck
+                if self._in_progress_ticks > 10:
+                    self._stuck_ticks += 1
+                else:
+                    self._stuck_ticks = 0
+                should_reveal_prog = bool(self._stuck_ticks >= 7 and self._stuck_revealed_seq != expected_seq)
+            self._emit_assistant_status(active=True, phase="preparing", url=page_url, step=reason)
+            if should_reveal_prog and ws is not None and self._is_window_hidden_or_minimized(ws, tid):
+                with self._lock:
+                    self._stuck_revealed_seq = expected_seq
+                self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url)
+                self._restore_and_focus_window(ws, tid, sid)
             return
 
         if state == "human_gate":
@@ -1015,7 +1065,9 @@ class ChromiumCaptureManager:
             need_restore = False
             with self._lock:
                 self._countdown_last_val = None
+                self._countdown_initial_secs = 0
                 self._countdown_same_ticks = 0
+                self._in_progress_ticks = 0
                 self._stuck_ticks = 0
                 was_headless = bool(self._headless_mode)
                 suppressed_url = self._suppress_human_gate_toast_url
@@ -1048,7 +1100,9 @@ class ChromiumCaptureManager:
             fire_hook = False
             with self._lock:
                 self._countdown_last_val = None
+                self._countdown_initial_secs = 0
                 self._countdown_same_ticks = 0
+                self._in_progress_ticks = 0
                 self._stuck_ticks = 0
                 if self._cooldown_notified_seq != expected_seq:
                     self._cooldown_notified_seq = expected_seq
@@ -1070,30 +1124,58 @@ class ChromiumCaptureManager:
 
         if state == "countdown":
             secs = max(0, int(data.get("seconds") or 0))
-            self._emit_assistant_status(active=True, phase="countdown", url=page_url, seconds=secs)
             should_check_stall = False
             with self._lock:
                 self._stuck_ticks = 0
+                self._in_progress_ticks = 0
+                if self._countdown_initial_secs <= 0 or secs > self._countdown_initial_secs:
+                    self._countdown_initial_secs = secs
+                init_secs = self._countdown_initial_secs
                 if self._countdown_last_val == secs:
                     self._countdown_same_ticks += 1
                 else:
                     self._countdown_last_val = secs
                     self._countdown_same_ticks = 1
+                # Poll promptly right as a 1-second timer finishes; otherwise keep >=1.05s so 1Hz timers always tick
+                self._next_poll_interval = 0.65 if (secs <= 1 and self._countdown_same_ticks == 1) else 1.05
                 if (
                     self._countdown_same_ticks >= 3
                     and self._countdown_stall_revealed_seq != expected_seq
                 ):
                     should_check_stall = True
+            self._emit_assistant_status(
+                active=True,
+                phase="countdown",
+                url=page_url,
+                seconds=secs,
+                initial_seconds=init_secs,
+            )
             if should_check_stall and ws is not None and self._is_window_hidden_or_minimized(ws, tid):
                 with self._lock:
                     self._countdown_stall_revealed_seq = expected_seq
+                self._emit_assistant_status(
+                    active=True,
+                    phase="countdown",
+                    hidden=False,
+                    url=page_url,
+                    seconds=secs,
+                    initial_seconds=init_secs,
+                )
                 self._restore_and_focus_window(ws, tid, sid)
             return
 
         should_reveal_stuck = False
+        had_transient_phase = False
         with self._lock:
+            had_transient_phase = bool(
+                self._countdown_last_val is not None
+                or self._countdown_initial_secs > 0
+                or self._in_progress_ticks > 0
+            )
             self._countdown_last_val = None
+            self._countdown_initial_secs = 0
             self._countdown_same_ticks = 0
+            self._in_progress_ticks = 0
             if state in ("idle", "already_clicked"):
                 if reason == "blank_page":
                     self._blank_ticks += 1
@@ -1118,6 +1200,8 @@ class ChromiumCaptureManager:
                         "message": "Automatic capture could not find the next button — complete the step in the browser window.",
                     },
                 )
+        elif had_transient_phase:
+            self._emit_assistant_status(active=True, phase="loading", url=page_url)
 
     def _hide_window_offscreen(self, ws: Any, target_id: str) -> None:
         if self._headless_mode or ws is None or getattr(ws, "_closed", True) or not target_id:

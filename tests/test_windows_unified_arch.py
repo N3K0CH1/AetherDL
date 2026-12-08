@@ -218,11 +218,11 @@ class TestWindowsPlatformUtilsAndCookies(unittest.TestCase):
                 self.assertTrue(pu_mod.reveal_in_file_manager(folder))
                 self.assertEqual(len(started), 2)
 
-                # File passed to reveal_in_file_manager invokes explorer.exe /select,<file> with CREATE_NO_WINDOW
+                # File passed to reveal_in_file_manager invokes explorer.exe /select, <file> with CREATE_NO_WINDOW
                 self.assertTrue(pu_mod.reveal_in_file_manager(target_file))
                 popen_mock.assert_called_once()
                 cmd_args = popen_mock.call_args[0][0]
-                self.assertEqual(cmd_args, ["explorer.exe", f"/select,{target_file.resolve()}"])
+                self.assertEqual(cmd_args, ["explorer.exe", "/select,", str(target_file.resolve())])
                 self.assertEqual(
                     popen_mock.call_args[1].get("creationflags"),
                     pu_mod.CREATE_NO_WINDOW,

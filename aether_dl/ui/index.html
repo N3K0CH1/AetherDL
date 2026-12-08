@@ -197,7 +197,7 @@
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.version_label">Version</span>
-                  <span class="version-badge" id="menu-version-badge">Version 1.8.2</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.8.3</span>
                 </div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.developer">Developer</span>
@@ -214,8 +214,10 @@
           <div class="capture-assistant-pill glass-pill hidden" id="capture-assistant-pill" role="status" aria-live="polite" title="Capture Flow Assistant is working in the background" data-i18n-title="cap.pill.tooltip">
             <span class="cap-pill-spinner" aria-hidden="true"></span>
             <span class="cap-pill-label" id="capture-assistant-text" data-i18n="cap.pill.working">Capture Assistant…</span>
+            <span class="cap-pill-countdown hidden" id="capture-assistant-countdown" aria-hidden="true"></span>
             <button type="button" class="cap-pill-btn" id="btn-cap-pill-show" title="Show Capture Browser" data-i18n="cap.pill.show" data-i18n-title="cap.pill.show_title">Show</button>
             <button type="button" class="cap-pill-close" id="btn-cap-pill-cancel" title="Cancel Capture" data-i18n-title="cap.pill.cancel_title" aria-label="Cancel Capture" data-i18n-aria="cap.pill.cancel_title">×</button>
+            <span class="cap-pill-progress hidden" id="capture-assistant-progress" aria-hidden="true"><span class="cap-pill-progress-bar" id="capture-assistant-progress-bar"></span></span>
           </div>
           <button type="button" class="status-pill glass-pill" id="top-speed-pill" title="Aggregate active download speed — click to jump to active downloads" data-i18n-title="top.speed_pill_title" aria-label="View active downloads" data-i18n-aria="top.speed_pill_title">
             <span class="pulse-dot" id="top-active-dot"></span>
@@ -1120,7 +1122,7 @@
             </div>
             <div class="telemetry-right">
               <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
-              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.8.2</span>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.8.3</span>
             </div>
           </footer>
         </main>

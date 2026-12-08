@@ -748,10 +748,16 @@ def _stream_mega_parallel(
         c_end = (total_size - 1) if idx == eff_workers - 1 else (c_start + step - 1)
         chunks.append({"id": idx, "start": c_start, "end": c_end, "current": c_start})
 
+    def _snapshot_chunks() -> list[dict[str, int]]:
+        snap = [dict(ch) for ch in chunks]
+        if base_offset > 0:
+            snap.insert(0, {"id": -1, "start": 0, "end": base_offset - 1, "current": base_offset})
+        return snap
+
     cb_lock = threading.Lock()
     if on_chunks_update is not None:
         with cb_lock:
-            on_chunks_update([dict(ch) for ch in chunks], base_offset, total_size)
+            on_chunks_update(_snapshot_chunks(), base_offset, total_size)
 
     fd: int | None = None
     open_flags = os.O_CREAT | os.O_RDWR | (os.O_TRUNC if base_offset == 0 else 0) | _O_BINARY
@@ -862,7 +868,7 @@ def _stream_mega_parallel(
                             last_report[0] = now_t
                             report_done = base_offset + sum(ch["current"] - ch["start"] for ch in chunks)
                             if on_chunks_update is not None:
-                                snap_ch = [dict(ch) for ch in chunks]
+                                snap_ch = _snapshot_chunks()
                     if report_done is not None:
                         with cb_lock:
                             if on_chunks_update is not None and snap_ch is not None:

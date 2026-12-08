@@ -848,9 +848,9 @@ class _ProtocolAdaptersMixin:
 
         ftp_cls = ftplib.FTP_TLS if parsed.scheme.lower() == "ftps" else ftplib.FTP
         ftp = ftp_cls()
-        ftp.connect(host, port, timeout=20)
         ftp_ok = False
         try:
+            ftp.connect(host, port, timeout=20)
             ftp_user = unquote(parsed.username) if parsed.username else "anonymous"
             ftp_pass = unquote(parsed.password) if parsed.password else "anonymous@"
             ftp.login(ftp_user, ftp_pass)
@@ -1056,7 +1056,9 @@ class _ProtocolAdaptersMixin:
                 unique_hint = save_dir / f"{base_stem}{ext_hint}"
                 stem = base_stem
             else:
-                unique_hint = _unique_target_path(save_dir, f"{base_stem}{ext_hint}", reserved=reserved)
+                # Cap yt-dlp stem to <= 190 UTF-8 bytes so yt-dlp's `.f251.webm.part` / `.temp.mkv` suffixes never hit ENAMETOOLONG
+                capped_base = base_stem.encode("utf-8")[:190].decode("utf-8", errors="ignore").rstrip(" .") or "media"
+                unique_hint = _unique_target_path(save_dir, f"{capped_base}{ext_hint}", reserved=reserved)
                 stem = unique_hint.name[: -len(ext_hint)]
                 item.filename = unique_hint.name
                 self.db.upsert_download(item)

@@ -1517,13 +1517,24 @@
     } else if (name === "window_state_changed") {
       applyWindowState(payload || {});
     } else if (name === "capture_assistant_status" && payload) {
+      const secs = Math.max(0, Number(payload.seconds) || 0);
+      const phase = String(payload.phase || (payload.active ? "loading" : "idle"));
+      const prev = state.captureAssistant || {};
+      const initSecs = Math.max(
+        secs,
+        Number(payload.initial_seconds) || (phase === "countdown" && prev.phase === "countdown" ? Number(prev.initial_seconds) || 0 : secs)
+      );
+      const contMs = Number(payload.continue_at_ms) || (phase === "countdown" && secs > 0 ? Date.now() + secs * 1000 : 0);
       state.captureAssistant = {
         active: !!payload.active,
         hidden: !!payload.hidden,
-        phase: String(payload.phase || (payload.active ? "loading" : "idle")),
+        phase,
         host: String(payload.host || ""),
         step: String(payload.step || ""),
-        seconds: Math.max(0, Number(payload.seconds) || 0),
+        seconds: secs,
+        initial_seconds: phase === "countdown" ? initSecs : 0,
+        continue_at_ms: phase === "countdown" ? contMs : 0,
+        step_count: Math.max(0, Number(payload.step_count) || 0),
         browser: String(payload.browser || ""),
       };
       renderCaptureAssistantPill();

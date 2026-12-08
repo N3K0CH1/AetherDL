@@ -100,7 +100,7 @@ for c in cands:
         print(str(c.resolve()))
         break
 '@
-$DenoPath = (& $PythonExe -c $DenoLookupCode).Trim()
+$DenoPath = ([string](& $PythonExe -c $DenoLookupCode | Out-String)).Trim()
 if ($DenoPath -and (Test-Path -LiteralPath $DenoPath)) {
     Copy-Item -LiteralPath $DenoPath -Destination (Join-Path $WinBinDir "deno.exe") -Force
     Write-Host "==> Staged bundled deno.exe from $DenoPath"

@@ -33,6 +33,7 @@ from .common import (
     _hr_attr,
     _make_direct_item,
     _make_error_item,
+    _maybe_reraise_transport_error,
     _resolve_generic_direct as _orig_resolve_generic_direct,
     _safe_json,
 )
@@ -203,6 +204,7 @@ def _resolve_archive_org(url: str, *, proxy_url: str | None = None) -> list[Grab
                     if items:
                         return items
     except Exception as exc:
+        _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "Archive.org", f"Archive.org metadata error: {_redact_proxy_error(str(exc), proxy_url)}")]
     return []
 
@@ -478,6 +480,7 @@ def _resolve_modrinth(url: str, *, proxy_url: str | None = None) -> list[Grabbed
                 if items:
                     return items
     except Exception as exc:
+        _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "Modrinth", f"Modrinth error: {_redact_proxy_error(str(exc), proxy_url)}")]
     return []
 

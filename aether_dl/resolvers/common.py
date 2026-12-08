@@ -95,6 +95,17 @@ _STRONG_COOLDOWN_CONTEXT_RE = re.compile(
 _RESOLVER_LOCAL_ADDRESS: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "aether_resolver_local_address", default=None
 )
+_RESOLVER_RAISE_ON_TRANSPORT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aether_resolver_raise_on_transport", default=False
+)
+
+
+def _maybe_reraise_transport_error(exc: Exception, *, raise_on_cooldown: bool = False) -> None:
+    """Propagate proxy/connect transport failures during engine download resolution so route failover & quarantine trigger."""
+    if (raise_on_cooldown or _RESOLVER_RAISE_ON_TRANSPORT.get()) and isinstance(
+        exc, (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout)
+    ):
+        raise exc
 
 
 def _make_resolver_client(
@@ -701,7 +712,7 @@ def _resolve_generic_direct(
                     content_type=info["content_type"],
                 )
             ]
-    except Exception:
-        pass
+    except Exception as exc:
+        _maybe_reraise_transport_error(exc)
     return []
 

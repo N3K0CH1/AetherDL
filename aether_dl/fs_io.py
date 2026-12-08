@@ -156,17 +156,60 @@ def _bind_win32(fn: Any, argtypes: list[Any], restype: Any) -> Any:
     return fn
 
 
-def _win32_last_error(kernel32: Any) -> int:
+_WIN_IO_LOCK = threading.Lock()
+_WIN_KERNEL32_IO: Any = None
+
+
+def _get_win32_io_kernel32() -> tuple[Any, bool]:
+    """Return `(kernel32, use_ctypes_last_error)` using a private `WinDLL(..., use_last_error=True)` on real Windows."""
+    global _WIN_KERNEL32_IO
+    windll_obj = getattr(ctypes, "windll", None)
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    lib_loader_cls = getattr(ctypes, "LibraryLoader", None)
+    if (
+        sys.platform == "win32"
+        and callable(win_dll_cls)
+        and lib_loader_cls is not None
+        and isinstance(windll_obj, lib_loader_cls)
+    ):
+        if _WIN_KERNEL32_IO is None:
+            with _WIN_IO_LOCK:
+                if _WIN_KERNEL32_IO is None:
+                    k32 = win_dll_cls("kernel32", use_last_error=True)
+                    _bind_win32(k32.WriteFile, list(_WIN_IO_ARGTYPES), ctypes.c_int)
+                    _bind_win32(k32.ReadFile, list(_WIN_IO_ARGTYPES), ctypes.c_int)
+                    _bind_win32(k32.GetOverlappedResult, list(_WIN_GET_OV_ARGTYPES), ctypes.c_int)
+                    _WIN_KERNEL32_IO = k32
+        return _WIN_KERNEL32_IO, True
+    kernel32 = getattr(windll_obj, "kernel32", None) if windll_obj is not None else None
+    return kernel32, False
+
+
+def _win32_last_error(kernel32: Any, *, use_ctypes_last_error: bool = False) -> int:
+    get_ct_err = getattr(ctypes, "get_last_error", None)
+    if use_ctypes_last_error and callable(get_ct_err):
+        ct_val = int(get_ct_err() or 0)
+        if ct_val:
+            return ct_val
     get_err = getattr(kernel32, "GetLastError", None)
     if callable(get_err):
         if isinstance(get_err, _CFUNC_PTR_TYPE) and getattr(get_err, "argtypes", None) is None:
-            get_err.argtypes = []
-            get_err.restype = ctypes.c_uint32
+            with _WIN_IO_LOCK:
+                if getattr(get_err, "argtypes", None) is None:
+                    get_err.argtypes = []
+                    get_err.restype = ctypes.c_uint32
         err_val = int(get_err() or 0)
         if err_val:
             return err_val
-    get_ct_err = getattr(ctypes, "get_last_error", None)
     return int((get_ct_err() if callable(get_ct_err) else 0) or 0)
+
+
+def _raise_win32_io_error(win_err: int, msg: str) -> None:
+    if win_err == 112:  # ERROR_DISK_FULL
+        raise OSError(errno.ENOSPC, "No space left on device")
+    if sys.platform == "win32" and win_err:
+        raise OSError(None, msg, None, win_err)
+    raise OSError(errno.EIO, msg)
 
 
 def _is_transient_win_lock_error(exc: OSError) -> bool:
@@ -435,8 +478,7 @@ def _pwrite_all(
             import msvcrt as msvcrt_mod  # type: ignore[import-not-found]
         except ImportError:
             msvcrt_mod = None
-        windll_obj = getattr(ctypes, "windll", None)
-        kernel32 = getattr(windll_obj, "kernel32", None) if windll_obj is not None else None
+        kernel32, use_ct_err = _get_win32_io_kernel32()
         get_osf = getattr(msvcrt_mod, "get_osfhandle", None) if msvcrt_mod is not None else None
         write_file = getattr(kernel32, "WriteFile", None) if kernel32 is not None else None
         if callable(get_osf) and callable(write_file):
@@ -449,9 +491,11 @@ def _pwrite_all(
             ptr_mask = (1 << ptr_bits) - 1
             handle_val = (os_handle & ptr_mask) if (isinstance(os_handle, int) and not isinstance(os_handle, bool)) else 0
             if handle_val not in (0, ptr_mask):
-                if isinstance(write_file, _CFUNC_PTR_TYPE) and tuple(getattr(write_file, "argtypes", ()) or ()) != _WIN_IO_ARGTYPES:
-                    write_file.argtypes = list(_WIN_IO_ARGTYPES)
-                    write_file.restype = ctypes.c_int
+                if not use_ct_err and isinstance(write_file, _CFUNC_PTR_TYPE) and tuple(getattr(write_file, "argtypes", ()) or ()) != _WIN_IO_ARGTYPES:
+                    with _WIN_IO_LOCK:
+                        if tuple(getattr(write_file, "argtypes", ()) or ()) != _WIN_IO_ARGTYPES:
+                            write_file.argtypes = list(_WIN_IO_ARGTYPES)
+                            write_file.restype = ctypes.c_int
                 use_fallback = False
                 while written < total:
                     cur_off = offset + written
@@ -469,24 +513,24 @@ def _pwrite_all(
                         ctypes.pointer(ov),
                     )
                     if not ok:
-                        win_err = _win32_last_error(kernel32)
+                        win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
                         if win_err == 997:  # ERROR_IO_PENDING
                             get_ov = getattr(kernel32, "GetOverlappedResult", None)
                             if callable(get_ov):
-                                if isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
-                                    get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
-                                    get_ov.restype = ctypes.c_int
+                                if not use_ct_err and isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                    with _WIN_IO_LOCK:
+                                        if tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                            get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
+                                            get_ov.restype = ctypes.c_int
                                 ok = get_ov(handle_val, ctypes.pointer(ov), ctypes.pointer(n_written), 1)
                                 if not ok:
-                                    win_err = _win32_last_error(kernel32)
+                                    win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
                         if not ok:
                             if written == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
                                 use_fallback = True
                                 break
-                            if win_err == 112:  # ERROR_DISK_FULL
-                                raise OSError(errno.ENOSPC, "No space left on device")
-                            raise OSError(
-                                win_err or errno.EIO,
+                            _raise_win32_io_error(
+                                win_err,
                                 f"Win32 WriteFile failed at offset {cur_off} (WinError {win_err})",
                             )
                     step_n = int(n_written.value)
@@ -532,8 +576,7 @@ def _pread_bytes(
             import msvcrt as msvcrt_mod  # type: ignore[import-not-found]
         except ImportError:
             msvcrt_mod = None
-        windll_obj = getattr(ctypes, "windll", None)
-        kernel32 = getattr(windll_obj, "kernel32", None) if windll_obj is not None else None
+        kernel32, use_ct_err = _get_win32_io_kernel32()
         get_osf = getattr(msvcrt_mod, "get_osfhandle", None) if msvcrt_mod is not None else None
         read_file = getattr(kernel32, "ReadFile", None) if kernel32 is not None else None
         if callable(get_osf) and callable(read_file):
@@ -546,9 +589,11 @@ def _pread_bytes(
             ptr_mask = (1 << ptr_bits) - 1
             handle_val = (os_handle & ptr_mask) if (isinstance(os_handle, int) and not isinstance(os_handle, bool)) else 0
             if handle_val not in (0, ptr_mask):
-                if isinstance(read_file, _CFUNC_PTR_TYPE) and tuple(getattr(read_file, "argtypes", ()) or ()) != _WIN_IO_ARGTYPES:
-                    read_file.argtypes = list(_WIN_IO_ARGTYPES)
-                    read_file.restype = ctypes.c_int
+                if not use_ct_err and isinstance(read_file, _CFUNC_PTR_TYPE) and tuple(getattr(read_file, "argtypes", ()) or ()) != _WIN_IO_ARGTYPES:
+                    with _WIN_IO_LOCK:
+                        if tuple(getattr(read_file, "argtypes", ()) or ()) != _WIN_IO_ARGTYPES:
+                            read_file.argtypes = list(_WIN_IO_ARGTYPES)
+                            read_file.restype = ctypes.c_int
                 use_fallback = False
                 out = bytearray()
                 while len(out) < size:
@@ -561,24 +606,26 @@ def _pread_bytes(
                     n_read = ctypes.c_uint32(0)
                     ok = read_file(handle_val, raw_buf, step, ctypes.pointer(n_read), ctypes.pointer(ov))
                     if not ok:
-                        win_err = _win32_last_error(kernel32)
+                        win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
                         if win_err == 997:  # ERROR_IO_PENDING
                             get_ov = getattr(kernel32, "GetOverlappedResult", None)
                             if callable(get_ov):
-                                if isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
-                                    get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
-                                    get_ov.restype = ctypes.c_int
+                                if not use_ct_err and isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                    with _WIN_IO_LOCK:
+                                        if tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                            get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
+                                            get_ov.restype = ctypes.c_int
                                 ok = get_ov(handle_val, ctypes.pointer(ov), ctypes.pointer(n_read), 1)
                                 if not ok:
-                                    win_err = _win32_last_error(kernel32)
+                                    win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
                         if not ok:
                             if win_err == 38:  # ERROR_HANDLE_EOF
                                 break
                             if len(out) == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
                                 use_fallback = True
                                 break
-                            raise OSError(
-                                win_err or errno.EIO,
+                            _raise_win32_io_error(
+                                win_err,
                                 f"Win32 ReadFile failed at offset {cur_off} (WinError {win_err})",
                             )
                     step_n = int(n_read.value)
@@ -600,26 +647,26 @@ def _pread_bytes(
         return bytes(out)
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate `text` on a valid UTF-8 codepoint boundary so its UTF-8 encoding is <= `max_bytes`."""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore").rstrip(" .")
+
+
 def _unique_target_path(
     save_dir: Path,
     filename: str,
     reserved: set[str] | None = None,
 ) -> Path:
-    """Return a non-colliding file path in `save_dir`."""
+    """Return a non-colliding file path in `save_dir` guaranteed to leave headroom for `.aetherpart` (<= 255 UTF-8 bytes)."""
     save_dir.mkdir(parents=True, exist_ok=True)
     safe_name = sanitize_filename(filename, "download", unquote_name=False)
+    max_name_bytes = 255 - len(".aetherpart")
     res_low = reserved or set()
-
-    def _is_free(path: Path) -> bool:
-        return (
-            path.name.lower() not in res_low
-            and not path.exists()
-            and not Path(f"{path}.aetherpart").exists()
-        )
-
-    candidate = save_dir / safe_name
-    if _is_free(candidate):
-        return candidate
 
     lower = safe_name.lower()
     stem = safe_name
@@ -632,9 +679,29 @@ def _unique_target_path(
     else:
         stem, suffix = os.path.splitext(safe_name)
 
+    if len(suffix.encode("utf-8")) > 40:
+        suffix = _truncate_utf8_bytes(suffix, 40)
+    if len(f"{stem}{suffix}".encode("utf-8")) > max_name_bytes:
+        stem = _truncate_utf8_bytes(stem, max(1, max_name_bytes - len(suffix.encode("utf-8")))) or "download"
+        safe_name = f"{stem}{suffix}"
+
+    def _is_free(path: Path) -> bool:
+        return (
+            path.name.lower() not in res_low
+            and not path.exists()
+            and not Path(f"{path}.aetherpart").exists()
+        )
+
+    candidate = save_dir / safe_name
+    if _is_free(candidate):
+        return candidate
+
     counter = 1
     while True:
-        alt = save_dir / f"{stem} ({counter}){suffix}"
+        tag_suf = f" ({counter}){suffix}"
+        max_stem_bytes = max(1, max_name_bytes - len(tag_suf.encode("utf-8")))
+        trimmed_stem = _truncate_utf8_bytes(stem, max_stem_bytes) or "download"
+        alt = save_dir / f"{trimmed_stem}{tag_suf}"
         if _is_free(alt):
             return alt
         counter += 1

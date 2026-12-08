@@ -29,8 +29,14 @@
     ['ddl.to', 'ddownload.com'],
     ['k2s.cc', 'keep2share.cc'],
     ['send.cm', 'send.now'],
+    ['yadi.sk', 'yandex.com', 'yandex.ru'],
+    ['katfile.com', 'katfile.cloud', 'katfile.online', 'katfile.biz', 'katfile.cc'],
+    ['vikingfile.com', 'vik1ngf1le.online', 'vik1ngf1le.site', 'vikingf1le.us.to', 'vikingfile.org'],
+    ['qiwi.gg', 'spyderrock.com', 'qiwi.lol'],
     ['buzzheavier.com', 'bzzhr.co'],
-    ['katfile.com', 'katfile.cloud', 'katfile.online', 'katfile.biz', 'katfile.cc']
+    ['1drv.ms', 'live.com', 'sharepoint.com', 'onedrive.com'],
+    ['dropbox.com', 'dropboxusercontent.com'],
+    ['box.com', 'boxcloud.com']
   ];
   const GATE_BASE_SELECTORS = [
     'iframe[src*="challenges.cloudflare.com"]',
@@ -65,7 +71,8 @@
       const inlineStyle = String((cur.getAttribute && cur.getAttribute('style')) || '').toLowerCase();
       if (/display\s*:\s*none|visibility\s*:\s*hidden/.test(inlineStyle)) return false;
       try {
-        const st = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+        const view = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+        const st = view && view.getComputedStyle ? view.getComputedStyle(cur) : null;
         if (st && (st.display === 'none' || st.visibility === 'hidden')) {
           return false;
         }
@@ -126,11 +133,42 @@
     return tail2;
   };
 
+  const GENERIC_SLD_NAMES = new Set([
+    'files', 'file', 'cloud', 'drive', 'download', 'downloads', 'media',
+    'video', 'share', 'data', 'cdn', 'link', 'links', 'site', 'page',
+    'host', 'server', 'storage', 'upload', 'uploads', 'free', 'direct',
+    'example', 'localhost', 'test', 'app', 'web', 'content', 'static'
+  ]);
+
+  const AD_SLD_FALLBACK_TLDS = new Set(['shop', 'click', 'top', 'buzz']);
+
   const sameFamily = (a, b) => {
     const ra = regDomain(a);
     const rb = regDomain(b);
     if (!ra || !rb || ra === rb) return true;
-    return ALIAS_GROUPS.some((g) => g.includes(ra) && g.includes(rb));
+    if (ALIAS_GROUPS.some((g) => g.includes(ra) && g.includes(rb))) return true;
+    if ((ra.includes('bunkr') && rb.includes('bunkr')) || (ra.includes('cyberdrop') && rb.includes('cyberdrop'))) {
+      return true;
+    }
+    const dotA = ra.indexOf('.');
+    const dotB = rb.indexOf('.');
+    const sldA = dotA > 0 ? ra.slice(0, dotA) : '';
+    const sldB = dotB > 0 ? rb.slice(0, dotB) : '';
+    const tldA = dotA > 0 ? ra.slice(dotA + 1) : '';
+    const tldB = dotB > 0 ? rb.slice(dotB + 1) : '';
+    if (
+      sldA &&
+      sldA === sldB &&
+      sldA.length >= 4 &&
+      !GENERIC_SLD_NAMES.has(sldA) &&
+      !AD_SLD_FALLBACK_TLDS.has(tldA) &&
+      !AD_SLD_FALLBACK_TLDS.has(tldB) &&
+      !isAdHost(a) &&
+      !isAdHost(b)
+    ) {
+      return true;
+    }
+    return false;
   };
 
   const resolveUrl = (raw, base) => {

@@ -9,11 +9,15 @@
   const store = (global.__AETHER_I18N_DATA = global.__AETHER_I18N_DATA || {});
   Object.assign(store, {
     "de": {
+      "cap.pill.countdown_continue": "Weiter in {time} • {host}",
+      "cap.pill.countdown_continue_nohost": "Weiter in {time}…",
+      "cap.pill.countdown_now": "Wird fortgesetzt • {host}",
+      "cap.pill.countdown_tooltip": "Host-Timer auf {host} aktiv — der Capture-Assistent macht in {time} automatisch weiter",
+      "cap.pill.preparing": "Link wird vorbereitet… • {host}",
       "cap.pill.tooltip": "Der Capture-Assistent arbeitet im Hintergrund",
       "cap.pill.working": "Capture-Assistent…",
       "cap.pill.loading": "Capture-Assistent • {host}",
       "cap.pill.advancing": "Capture-Assistent • {host} • Weiter…",
-      "cap.pill.countdown": "Capture-Assistent • {host} ({secs}s)",
       "cap.pill.capturing": "Capture-Assistent • {host} • Erfasse…",
       "cap.pill.human_gate": "Prüfung erforderlich • {host}",
       "cap.pill.cooldown": "Host-Wartezeit • {host}",
@@ -573,11 +577,15 @@
       "settings.torrent.none_sub_win": "Keine BitTorrent-Engine gefunden — installieren Sie qBittorrent, Transmission oder aria2 (winget install Aria2.Aria2)"
     },
     "es": {
+      "cap.pill.countdown_continue": "Continuando en {time} • {host}",
+      "cap.pill.countdown_continue_nohost": "Continuando en {time}…",
+      "cap.pill.countdown_now": "Continuando ahora • {host}",
+      "cap.pill.countdown_tooltip": "Temporizador activo en {host} — el asistente continuará automáticamente en {time}",
+      "cap.pill.preparing": "Preparando enlace… • {host}",
       "cap.pill.tooltip": "El asistente de captura está trabajando en segundo plano",
       "cap.pill.working": "Asistente de captura…",
       "cap.pill.loading": "Asistente de captura • {host}",
       "cap.pill.advancing": "Asistente de captura • {host} • Avanzando…",
-      "cap.pill.countdown": "Asistente de captura • {host} ({secs}s)",
       "cap.pill.capturing": "Asistente de captura • {host} • Capturando…",
       "cap.pill.human_gate": "Verificación requerida • {host}",
       "cap.pill.cooldown": "Espera del servidor • {host}",
@@ -1137,11 +1145,15 @@
       "settings.torrent.none_sub_win": "No se encontró motor BitTorrent — instala qBittorrent, Transmission o aria2 (winget install Aria2.Aria2)"
     },
     "fr": {
+      "cap.pill.countdown_continue": "Suite dans {time} • {host}",
+      "cap.pill.countdown_continue_nohost": "Suite dans {time}…",
+      "cap.pill.countdown_now": "Poursuite en cours • {host}",
+      "cap.pill.countdown_tooltip": "Minuteur actif sur {host} — l’assistant continuera automatiquement dans {time}",
+      "cap.pill.preparing": "Préparation du lien… • {host}",
       "cap.pill.tooltip": "L’assistant de capture travaille en arrière-plan",
       "cap.pill.working": "Assistant de capture…",
       "cap.pill.loading": "Assistant de capture • {host}",
       "cap.pill.advancing": "Assistant de capture • {host} • Progression…",
-      "cap.pill.countdown": "Assistant de capture • {host} ({secs}s)",
       "cap.pill.capturing": "Assistant de capture • {host} • Capture…",
       "cap.pill.human_gate": "Vérification requise • {host}",
       "cap.pill.cooldown": "Délai de l’hôte • {host}",

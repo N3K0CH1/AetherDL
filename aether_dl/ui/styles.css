@@ -417,7 +417,10 @@ html[data-theme="light"] .updater-banner.frozen-banner {
   .drop-zone-overlay,
   .drop-zone-frame,
   .drop-portal-ring,
-  .dl-queue-summary {
+  .dl-queue-summary,
+  .cap-pill-spinner,
+  .capture-assistant-pill.is-human-gate .cap-pill-spinner,
+  .cap-pill-progress-bar {
     animation: none !important;
     transition: none !important;
   }

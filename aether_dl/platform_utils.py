@@ -714,7 +714,7 @@ def reveal_in_file_manager(path: str | Path) -> bool:
         win_target = _normalize_win_shell_path(resolved)
         try:
             subprocess.Popen(
-                ["explorer.exe", f"/select,{win_target}"],
+                ["explorer.exe", "/select,", win_target],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

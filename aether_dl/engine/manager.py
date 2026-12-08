@@ -1881,13 +1881,14 @@ class DownloadManager(
                             it_after = self._items.get(download_id)
                             bytes_now = int(it_after.downloaded_bytes or 0) if it_after else bytes_before
                         made_progress = bytes_now > bytes_before
-                        if current_route.route_id != "direct" and self._is_proxy_transport_error(
-                            t_exc, made_progress=made_progress
+                        is_ds_addr_err = (
+                            current_route.route_id in DUAL_STACK_DIRECT_IDS
+                            and self._is_target_addr_family_error(t_exc)
+                        )
+                        if current_route.route_id != "direct" and (
+                            is_ds_addr_err
+                            or self._is_proxy_transport_error(t_exc, made_progress=made_progress)
                         ):
-                            is_ds_addr_err = (
-                                current_route.route_id in DUAL_STACK_DIRECT_IDS
-                                and self._is_target_addr_family_error(t_exc)
-                            )
                             if not is_ds_addr_err:
                                 self.proxies.report_route_failure(
                                     current_route.route_id,

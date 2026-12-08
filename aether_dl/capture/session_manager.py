@@ -74,8 +74,11 @@ class CaptureSessionManager:
         self._human_gate_notified_seq = -1
         self._cooldown_notified_seq = -1
         self._countdown_last_val: int | None = None
+        self._countdown_initial_secs: int = 0
         self._countdown_same_ticks = 0
         self._countdown_stall_revealed_seq = -1
+        self._flow_step_count = 0
+        self._in_progress_ticks = 0
         self._stuck_ticks = 0
         self._blank_ticks = 0
         self._stuck_revealed_seq = -1
@@ -257,6 +260,8 @@ class CaptureSessionManager:
         url: str = "",
         step: str = "",
         seconds: int = 0,
+        initial_seconds: int = 0,
+        step_count: int | None = None,
     ) -> None:
         if not hasattr(self.bridge, "emit_event"):
             return
@@ -264,6 +269,10 @@ class CaptureSessionManager:
             eff_hidden = bool(self._hidden_mode) if hidden is None else bool(hidden)
             win = self._window
             eff_url = url or (win.current_uri() if win is not None else "") or self._context.get("orig_url", "")
+            eff_steps = self._flow_step_count if step_count is None else max(0, int(step_count))
+        secs_clean = max(0, int(seconds or 0)) if active else 0
+        init_clean = max(secs_clean, int(initial_seconds or 0)) if (active and phase == "countdown") else 0
+        cont_ms = int((time.time() + secs_clean) * 1000) if (active and phase == "countdown" and secs_clean > 0) else 0
         try:
             self.bridge.emit_event(
                 "capture_assistant_status",
@@ -273,7 +282,10 @@ class CaptureSessionManager:
                     "phase": str(phase or ("loading" if active else "idle")),
                     "host": self._status_host_from_url(eff_url) if active else "",
                     "step": str(step or "") if active else "",
-                    "seconds": max(0, int(seconds or 0)) if active else 0,
+                    "seconds": secs_clean,
+                    "initial_seconds": init_clean,
+                    "continue_at_ms": cont_ms,
+                    "step_count": eff_steps if active else 0,
                     "browser": "WebKitGTK" if active else "",
                 },
             )
@@ -378,16 +390,45 @@ class CaptureSessionManager:
         if state in ("clicked", "cdp_click"):
             with self._lock:
                 self._countdown_last_val = None
+                self._countdown_initial_secs = 0
                 self._countdown_same_ticks = 0
+                self._in_progress_ticks = 0
                 self._stuck_ticks = 0
+                self._flow_step_count += 1
             self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=str(data.get("step") or ""))
+            return
+
+        if state == "in_progress":
+            reveal_prog = False
+            with self._lock:
+                self._countdown_last_val = None
+                self._countdown_initial_secs = 0
+                self._countdown_same_ticks = 0
+                self._in_progress_ticks += 1
+                if self._in_progress_ticks > 10:
+                    self._stuck_ticks += 1
+                else:
+                    self._stuck_ticks = 0
+                if self._stuck_ticks >= 7 and self._stuck_revealed_seq != expected_seq:
+                    reveal_prog = True
+            self._emit_assistant_status(active=True, phase="preparing", url=page_url, step=reason)
+            if reveal_prog and (self._hidden_mode or not win.is_visible()):
+                with self._lock:
+                    self._stuck_revealed_seq = expected_seq
+                self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url)
+                if self._hidden_mode:
+                    self._reveal_hidden_window()
+                else:
+                    win.present()
             return
 
         if state == "human_gate":
             need_toast = False
             with self._lock:
                 self._countdown_last_val = None
+                self._countdown_initial_secs = 0
                 self._countdown_same_ticks = 0
+                self._in_progress_ticks = 0
                 self._stuck_ticks = 0
                 if self._human_gate_notified_seq != expected_seq:
                     self._human_gate_notified_seq = expected_seq
@@ -413,13 +454,16 @@ class CaptureSessionManager:
             fire_hook = False
             with self._lock:
                 self._countdown_last_val = None
+                self._countdown_initial_secs = 0
                 self._countdown_same_ticks = 0
+                self._in_progress_ticks = 0
                 self._stuck_ticks = 0
                 if self._cooldown_notified_seq != expected_seq:
                     self._cooldown_notified_seq = expected_seq
                     fire_hook = True
             if fire_hook:
                 self._cancel_flow_timer()
+                self._emit_assistant_status(active=True, phase="cooldown", url=page_url)
                 host_key = str(data.get("host_key") or "")
                 wait_seconds = max(1, int(data.get("wait_seconds") or 1800))
                 message = str(data.get("message") or "Host free download cooldown active")
@@ -437,7 +481,6 @@ class CaptureSessionManager:
 
         if state == "countdown":
             secs = max(0, int(data.get("seconds") or 0))
-            self._emit_assistant_status(active=True, phase="countdown", url=page_url, seconds=secs)
             if secs > 0:
                 win.set_banner_text(
                     f"Host timer active ({secs}s remaining) — AetherDL will advance automatically…"
@@ -445,6 +488,10 @@ class CaptureSessionManager:
             reveal_stall = False
             with self._lock:
                 self._stuck_ticks = 0
+                self._in_progress_ticks = 0
+                if self._countdown_initial_secs <= 0 or secs > self._countdown_initial_secs:
+                    self._countdown_initial_secs = secs
+                init_secs = self._countdown_initial_secs
                 if self._countdown_last_val == secs:
                     self._countdown_same_ticks += 1
                 else:
@@ -455,21 +502,52 @@ class CaptureSessionManager:
                     and self._countdown_stall_revealed_seq != expected_seq
                 ):
                     reveal_stall = True
+            self._emit_assistant_status(
+                active=True,
+                phase="countdown",
+                url=page_url,
+                seconds=secs,
+                initial_seconds=init_secs,
+            )
             if reveal_stall:
                 if self._hidden_mode:
                     with self._lock:
                         self._countdown_stall_revealed_seq = expected_seq
+                    self._emit_assistant_status(
+                        active=True,
+                        phase="countdown",
+                        hidden=False,
+                        url=page_url,
+                        seconds=secs,
+                        initial_seconds=init_secs,
+                    )
                     self._reveal_hidden_window()
                 elif not win.is_visible():
                     with self._lock:
                         self._countdown_stall_revealed_seq = expected_seq
+                    self._emit_assistant_status(
+                        active=True,
+                        phase="countdown",
+                        hidden=False,
+                        url=page_url,
+                        seconds=secs,
+                        initial_seconds=init_secs,
+                    )
                     win.present()
             return
 
         reveal_stuck = False
+        had_transient_phase = False
         with self._lock:
+            had_transient_phase = bool(
+                self._countdown_last_val is not None
+                or self._countdown_initial_secs > 0
+                or self._in_progress_ticks > 0
+            )
             self._countdown_last_val = None
+            self._countdown_initial_secs = 0
             self._countdown_same_ticks = 0
+            self._in_progress_ticks = 0
             if state in ("idle", "already_clicked"):
                 if reason == "blank_page":
                     self._blank_ticks += 1
@@ -497,6 +575,8 @@ class CaptureSessionManager:
                         "message": "Automatic capture could not find the next button — complete the step in the browser window.",
                     },
                 )
+        elif had_transient_phase:
+            self._emit_assistant_status(active=True, phase="loading", url=page_url)
 
     def _open_webkit_window(
         self,
@@ -657,7 +737,10 @@ class CaptureSessionManager:
             self._active_proxy_manager = proxy_manager
             self._active_chromium_endpoint = chromium_proxy_endpoint
             self._countdown_last_val = None
+            self._countdown_initial_secs = 0
             self._countdown_same_ticks = 0
+            self._flow_step_count = 0
+            self._in_progress_ticks = 0
             self._stuck_ticks = 0
             self._blank_ticks = 0
             self._last_observed_url = ""
@@ -760,7 +843,13 @@ class CaptureSessionManager:
             self._session_seq += 1
             cur_seq = self._session_seq
             self._countdown_last_val = None
+            self._countdown_initial_secs = 0
             self._countdown_same_ticks = 0
+            self._flow_step_count = 0
+            self._in_progress_ticks = 0
+            self._stuck_ticks = 0
+            self._blank_ticks = 0
+            self._last_observed_url = ""
             self._context["orig_url"] = url
             self._context["grabbed_id"] = ""
             self._context["replace_download_id"] = ""

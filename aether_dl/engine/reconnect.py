@@ -15,7 +15,7 @@ import httpx
 
 from ..fs_io import _kill_process_tree as _fs_kill_process_tree, _popen_session_kwargs
 from ..models import DownloadItem
-from ..proxy_manager import redact_proxy_secrets
+from ..proxy_manager import DUAL_STACK_DIRECT_IDS, redact_proxy_secrets
 from ..quotas import is_ip_scoped_quota_host
 from .constants import RECONNECT_MIN_INTERVAL_SECONDS
 from .hooks import make_http_client
@@ -281,13 +281,21 @@ class _ReconnectMixin:
                 if os.name == "nt"
                 else ["/bin/sh", "-c", cmd]
             )
-            proc = subprocess.Popen(
-                reconnect_argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **_popen_session_kwargs(),
-            )
+            try:
+                proc = subprocess.Popen(
+                    reconnect_argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    **_popen_session_kwargs(),
+                )
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "old_ip": old_ip,
+                    "new_ip": "",
+                    "message": f"Failed to start reconnect command: {self._redact_err(exc)}",
+                }
             self._reconnect_proc = proc
             out_b: bytes = b""
             err_b: bytes = b""
@@ -353,15 +361,24 @@ class _ReconnectMixin:
                     self._sleep_interruptible(float(self._reconnect_poll_interval), stop_fn)
 
             if new_ip and new_ip != old_ip:
-                # Clear 'direct' cooldowns on IP-scoped hosts and wake any quota-paused sibling transfers
+                # Clear 'direct' and dual-stack direct ('direct_ipv4'/'direct_ipv6') cooldowns on IP-scoped hosts,
+                # invalidate cached local IP families, and wake any quota-paused sibling transfers.
+                direct_routes = ("direct", *DUAL_STACK_DIRECT_IDS)
                 cleared_hosts: set[str] = set()
                 for rc in self.db.get_all_host_route_cooldowns():
-                    if rc["route_id"] == "direct" and is_ip_scoped_quota_host(str(rc["host_key"])):
+                    if rc["route_id"] in direct_routes and is_ip_scoped_quota_host(str(rc["host_key"])):
                         cleared_hosts.add(str(rc["host_key"]))
                 if host_key and is_ip_scoped_quota_host(host_key):
                     cleared_hosts.add(host_key)
                 for ch_hk in cleared_hosts:
-                    self.quotas.clear_cooldown(ch_hk, route_id="direct")
+                    for dr_id in direct_routes:
+                        self.quotas.clear_cooldown(ch_hk, route_id=dr_id)
+                inv_fn = getattr(getattr(self, "proxies", None), "invalidate_local_ip_cache", None)
+                if callable(inv_fn):
+                    try:
+                        inv_fn()
+                    except Exception:
+                        pass
 
                 woken: list[DownloadItem] = []
                 with self._lock:

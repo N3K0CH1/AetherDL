@@ -9,11 +9,15 @@
   const store = (global.__AETHER_I18N_DATA = global.__AETHER_I18N_DATA || {});
   Object.assign(store, {
     "pl": {
+      "cap.pill.countdown_continue": "Kontynuacja za {time} • {host}",
+      "cap.pill.countdown_continue_nohost": "Kontynuacja za {time}…",
+      "cap.pill.countdown_now": "Kontynuowanie… • {host}",
+      "cap.pill.countdown_tooltip": "Odliczanie na {host} aktywne — asystent automatycznie przejdzie dalej za {time}",
+      "cap.pill.preparing": "Przygotowywanie linku… • {host}",
       "cap.pill.tooltip": "Asystent przechwytywania działa w tle",
       "cap.pill.working": "Asystent przechwytywania…",
       "cap.pill.loading": "Asystent przechwytywania • {host}",
       "cap.pill.advancing": "Asystent przechwytywania • {host} • Postęp…",
-      "cap.pill.countdown": "Asystent przechwytywania • {host} ({secs}s)",
       "cap.pill.capturing": "Asystent przechwytywania • {host} • Przechwytywanie…",
       "cap.pill.human_gate": "Wymagana weryfikacja • {host}",
       "cap.pill.cooldown": "Limit hosta • {host}",
@@ -573,11 +577,15 @@
       "settings.torrent.none_sub_win": "Nie znaleziono silnika BitTorrent — zainstaluj qBittorrent, Transmission lub aria2 (winget install Aria2.Aria2)"
     },
     "tr": {
+      "cap.pill.countdown_continue": "{time} sonra devam • {host}",
+      "cap.pill.countdown_continue_nohost": "{time} sonra devam…",
+      "cap.pill.countdown_now": "Devam ediliyor • {host}",
+      "cap.pill.countdown_tooltip": "{host} bekleme sayacı aktif — asistan {time} sonra otomatik devam edecek",
+      "cap.pill.preparing": "Bağlantı hazırlanıyor… • {host}",
       "cap.pill.tooltip": "Yakalama Asistanı arka planda çalışıyor",
       "cap.pill.working": "Yakalama Asistanı…",
       "cap.pill.loading": "Yakalama Asistanı • {host}",
       "cap.pill.advancing": "Yakalama Asistanı • {host} • İlerliyor…",
-      "cap.pill.countdown": "Yakalama Asistanı • {host} ({secs}sn)",
       "cap.pill.capturing": "Yakalama Asistanı • {host} • Yakalanıyor…",
       "cap.pill.human_gate": "Doğrulama Gerekli • {host}",
       "cap.pill.cooldown": "Sunucu Bekleme • {host}",

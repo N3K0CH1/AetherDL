@@ -9,11 +9,15 @@
   const store = (global.__AETHER_I18N_DATA = global.__AETHER_I18N_DATA || {});
   Object.assign(store, {
     "ja": {
+      "cap.pill.countdown_continue": "{time}後に続行 • {host}",
+      "cap.pill.countdown_continue_nohost": "{time}後に続行…",
+      "cap.pill.countdown_now": "まもなく続行 • {host}",
+      "cap.pill.countdown_tooltip": "{host} の待機タイマーが作動中 — {time}後に自動で続行します",
+      "cap.pill.preparing": "リンクを準備中… • {host}",
       "cap.pill.tooltip": "キャプチャアシスタントがバックグラウンドで動作しています",
       "cap.pill.working": "キャプチャアシスタント…",
       "cap.pill.loading": "キャプチャアシスタント • {host}",
       "cap.pill.advancing": "キャプチャアシスタント • {host} • 進行中…",
-      "cap.pill.countdown": "キャプチャアシスタント • {host} ({secs}秒)",
       "cap.pill.capturing": "キャプチャアシスタント • {host} • 取得中…",
       "cap.pill.human_gate": "確認が必要です • {host}",
       "cap.pill.cooldown": "ホスト待機中 • {host}",
@@ -573,11 +577,15 @@
       "settings.torrent.none_sub_win": "BitTorrent エンジンが見つかりません — qBittorrent、Transmission、または aria2 (winget install Aria2.Aria2) を導入してください"
     },
     "zh": {
+      "cap.pill.countdown_continue": "{time}后继续 • {host}",
+      "cap.pill.countdown_continue_nohost": "{time}后继续…",
+      "cap.pill.countdown_now": "正在继续 • {host}",
+      "cap.pill.countdown_tooltip": "{host} 等待计时中 — 捕获助手将在 {time} 后自动继续",
+      "cap.pill.preparing": "正在准备链接… • {host}",
       "cap.pill.tooltip": "捕获助手正在后台运行",
       "cap.pill.working": "捕获助手…",
       "cap.pill.loading": "捕获助手 • {host}",
       "cap.pill.advancing": "捕获助手 • {host} • 处理中…",
-      "cap.pill.countdown": "捕获助手 • {host} ({secs}秒)",
       "cap.pill.capturing": "捕获助手 • {host} • 捕获中…",
       "cap.pill.human_gate": "需要验证 • {host}",
       "cap.pill.cooldown": "主机冷却中 • {host}",
@@ -1137,11 +1145,15 @@
       "settings.torrent.none_sub_win": "未找到 BitTorrent 引擎 — 请安装 qBittorrent、Transmission 或 aria2 (winget install Aria2.Aria2)"
     },
     "ko": {
+      "cap.pill.countdown_continue": "{time} 후 계속 • {host}",
+      "cap.pill.countdown_continue_nohost": "{time} 후 계속…",
+      "cap.pill.countdown_now": "지금 계속 진행 • {host}",
+      "cap.pill.countdown_tooltip": "{host} 대기 타이머 작동 중 — {time} 후 자동으로 계속됩니다",
+      "cap.pill.preparing": "링크 준비 중… • {host}",
       "cap.pill.tooltip": "캡처 도우미가 백그라운드에서 실행 중입니다",
       "cap.pill.working": "캡처 도우미…",
       "cap.pill.loading": "캡처 도우미 • {host}",
       "cap.pill.advancing": "캡처 도우미 • {host} • 진행 중…",
-      "cap.pill.countdown": "캡처 도우미 • {host} ({secs}초)",
       "cap.pill.capturing": "캡처 도우미 • {host} • 캡처 중…",
       "cap.pill.human_gate": "인증 필요 • {host}",
       "cap.pill.cooldown": "호스트 대기 중 • {host}",

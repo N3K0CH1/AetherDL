@@ -45,7 +45,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.8.2",
+      version: "1.8.3",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
@@ -172,7 +172,7 @@
     renderedInspectorStatus: null,
     renderedInspectorCanVerify: false,
     renderedInspectorHasSha: false,
-    captureAssistant: { active: false, hidden: false, phase: "idle", host: "", step: "", seconds: 0, browser: "" },
+    captureAssistant: { active: false, hidden: false, phase: "idle", host: "", step: "", seconds: 0, initial_seconds: 0, continue_at_ms: 0, step_count: 0, browser: "" },
   };
 
   // ---------------- Helpers ----------------
@@ -658,33 +658,119 @@
   }
 
 
+  let _capCountdownTimer = null;
+
+  function formatCaptureCountdown(secs) {
+    const s = Math.max(0, Math.round(Number(secs) || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem > 0 ? `${m}m ${rem < 10 ? "0" : ""}${rem}s` : `${m}m`;
+  }
+
+  function _stopCaptureCountdownTimer() {
+    if (_capCountdownTimer !== null) {
+      clearInterval(_capCountdownTimer);
+      _capCountdownTimer = null;
+    }
+  }
+
+  function _syncCaptureCountdownTimer() {
+    const ca = state.captureAssistant || {};
+    const needTick = !!(ca.active && ca.phase === "countdown" && Number(ca.continue_at_ms) > Date.now());
+    if (!needTick) {
+      _stopCaptureCountdownTimer();
+      return;
+    }
+    if (_capCountdownTimer === null && typeof setInterval === "function") {
+      _capCountdownTimer = setInterval(() => {
+        const cur = state.captureAssistant || {};
+        if (!cur.active || cur.phase !== "countdown") {
+          _stopCaptureCountdownTimer();
+          return;
+        }
+        renderCaptureAssistantPill();
+      }, 1000);
+    }
+  }
+
   function renderCaptureAssistantPill() {
     const pill = $("#capture-assistant-pill");
     const txt = $("#capture-assistant-text");
     const showBtn = $("#btn-cap-pill-show");
+    const cdBadge = $("#capture-assistant-countdown");
+    const progWrap = $("#capture-assistant-progress");
+    const progBar = $("#capture-assistant-progress-bar");
     if (!pill || !txt) return;
     const ca = state.captureAssistant || {};
     if (!ca.active) {
+      _stopCaptureCountdownTimer();
       pill.classList.add("hidden");
       pill.classList.remove("is-human-gate");
+      pill.classList.remove("is-countdown");
+      if (cdBadge) cdBadge.classList.add("hidden");
+      if (progWrap) progWrap.classList.add("hidden");
       return;
     }
     pill.classList.remove("hidden");
     const phase = String(ca.phase || "loading");
     const host = String(ca.host || "").trim();
-    const secs = Math.max(0, Number(ca.seconds) || 0);
+    const continueAtMs = Number(ca.continue_at_ms) || 0;
+    let secs = Math.max(0, Number(ca.seconds) || 0);
+    if (phase === "countdown" && continueAtMs > 0) {
+      secs = Math.max(0, Math.ceil((continueAtMs - Date.now()) / 1000));
+    }
+    const initSecs = Math.max(secs, Number(ca.initial_seconds) || 0);
+    const isCountdown = phase === "countdown";
+
     pill.classList.toggle("is-human-gate", phase === "human_gate");
+    pill.classList.toggle("is-countdown", isCountdown);
     if (showBtn) {
       showBtn.classList.toggle("hidden", !ca.hidden);
     }
+    if (cdBadge) {
+      if (isCountdown && secs > 0) {
+        cdBadge.textContent = formatCaptureCountdown(secs);
+        cdBadge.classList.remove("hidden");
+      } else {
+        cdBadge.textContent = "";
+        cdBadge.classList.add("hidden");
+      }
+    }
+    if (progWrap && progBar) {
+      if (isCountdown && initSecs > 0) {
+        const pct = Math.max(4, Math.min(100, Math.round(((initSecs - secs) / initSecs) * 100)));
+        progBar.style.width = `${pct}%`;
+        progWrap.classList.remove("hidden");
+      } else {
+        progBar.style.width = "0%";
+        progWrap.classList.add("hidden");
+      }
+    }
+
     let label = "";
-    if (phase === "countdown" && secs > 0) {
-      label = host
-        ? t("cap.pill.countdown", "Capture Assistant • {host} ({secs}s)", { host, secs })
-        : t("cap.pill.working", "Capture Assistant…");
+    let tip = t("cap.pill.tooltip", "Capture Flow Assistant is working in the background");
+    if (isCountdown) {
+      if (secs > 0) {
+        const timeStr = formatCaptureCountdown(secs);
+        label = host
+          ? t("cap.pill.countdown_continue", "Continuing in {time} • {host}", { time: timeStr, host })
+          : t("cap.pill.countdown_continue_nohost", "Continuing in {time}…", { time: timeStr });
+        tip = host
+          ? t("cap.pill.countdown_tooltip", "Host timer active on {host} — Capture Assistant will automatically continue in {time}", { host, time: timeStr })
+          : tip;
+      } else {
+        label = host
+          ? t("cap.pill.countdown_now", "Continuing now • {host}", { host })
+          : t("cap.pill.working", "Capture Assistant…");
+      }
     } else if (phase === "advancing") {
       label = host
         ? t("cap.pill.advancing", "Capture Assistant • {host} • Advancing…", { host })
+        : t("cap.pill.working", "Capture Assistant…");
+    } else if (phase === "preparing") {
+      label = host
+        ? t("cap.pill.preparing", "Preparing link… • {host}", { host })
         : t("cap.pill.working", "Capture Assistant…");
     } else if (phase === "capturing") {
       label = host
@@ -704,7 +790,11 @@
         : t("cap.pill.working", "Capture Assistant…");
     }
     txt.textContent = label;
+    if (typeof pill.setAttribute === "function") {
+      pill.setAttribute("title", tip);
+    }
+    _syncCaptureCountdownTimer();
   }
 
-  Object.assign(UI, { callBackend, state, $, $$, cssEsc, esc, t, renderCaptureAssistantPill, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatSpeed, formatBitrate, formatEta, formatCountdown, MAX_TORRENT_DROP_BYTES, MAX_TEXT_DROP_BYTES, classifyDroppedFile, readDroppedTextFile, safeNumInput, setInputIfUnfocused, syncCookiesBrowserLabels, formatDate, renderThumb, categoryIcon, canVerifyInApp, joinSavePath, sameSaveDir, downloadFolderTarget, primaryActionButtonHtml, dismissToastByKey, showToast });
+  Object.assign(UI, { callBackend, state, $, $$, cssEsc, esc, t, formatCaptureCountdown, renderCaptureAssistantPill, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatSpeed, formatBitrate, formatEta, formatCountdown, MAX_TORRENT_DROP_BYTES, MAX_TEXT_DROP_BYTES, classifyDroppedFile, readDroppedTextFile, safeNumInput, setInputIfUnfocused, syncCookiesBrowserLabels, formatDate, renderThumb, categoryIcon, canVerifyInApp, joinSavePath, sameSaveDir, downloadFolderTarget, primaryActionButtonHtml, dismissToastByKey, showToast });
 })();

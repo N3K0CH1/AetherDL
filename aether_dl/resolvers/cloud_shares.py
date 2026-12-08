@@ -33,6 +33,7 @@ from .common import (
     _finalize_probed_headers,
     _make_direct_item,
     _make_error_item,
+    _maybe_reraise_transport_error,
     _read_bounded_text,
     _safe_json,
     _scoped_cookie_header,
@@ -198,6 +199,7 @@ def _resolve_gdrive(url: str, cookies: Any = None, *, proxy_url: str | None = No
             if final_err is not None:
                 return [final_err]
     except Exception as exc:
+        _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "Google Drive", f"Google Drive probe failed: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
     return [
@@ -295,6 +297,7 @@ def _resolve_yandex_disk(url: str, *, proxy_url: str | None = None) -> list[Grab
             if items:
                 return items
     except Exception as exc:
+        _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "Yandex Disk", f"Yandex Disk error: {_redact_proxy_error(str(exc), proxy_url)}")]
     return [_make_error_item(url, "Yandex Disk", "Could not locate downloadable Yandex Disk file")]
 
@@ -400,6 +403,7 @@ def _resolve_pcloud(url: str, *, proxy_url: str | None = None) -> list[GrabbedIt
                 return items
             return items or [_make_error_item(url, "pCloud", "pCloud returned no files", can_open_browser=True)]
     except Exception as exc:
+        _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "pCloud", f"pCloud error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
 
@@ -455,6 +459,7 @@ def _resolve_swisstransfer(url: str, *, proxy_url: str | None = None) -> list[Gr
             if items:
                 return items
     except Exception as exc:
+        _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "SwissTransfer", f"SwissTransfer error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
     return [_make_error_item(url, "SwissTransfer", "No downloadable files found in SwissTransfer link", can_open_browser=True)]
 
@@ -558,6 +563,7 @@ def _resolve_box_or_mailru_or_viking(
     except HostCooldownDetected:
         raise
     except Exception as exc:
+        _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, host, f"{host} error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
     return [_make_error_item(url, host, f"Could not extract direct download link from {host}.", can_open_browser=True)]
 

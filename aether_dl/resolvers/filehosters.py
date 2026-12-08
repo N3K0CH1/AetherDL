@@ -45,6 +45,7 @@ from .common import (
     _hr_attr,
     _make_direct_item,
     _make_error_item,
+    _maybe_reraise_transport_error,
     _read_bounded_text,
     _safe_json,
     _scoped_cookie_header,
@@ -131,8 +132,8 @@ def _resolve_mediafire_file(
             "MediaFire returned a webpage instead of the file — click 'Verify in App' to download.",
             can_open_browser=True,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
 
     fname = filename_from_url(direct)
     return _make_direct_item(
@@ -210,6 +211,7 @@ def _resolve_mediafire(
                                     file_page, sub_cli, cookies=local_cookies, proxy_url=proxy_url
                                 )
                         except Exception as exc:
+                            _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                             return _make_error_item(
                                 file_page,
                                 f"MediaFire ({folder_key})",
@@ -247,6 +249,7 @@ def _resolve_mediafire(
             except HostCooldownDetected:
                 raise
             except Exception as exc:
+                _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                 return [_make_error_item(url, "MediaFire", f"MediaFire folder error: {_redact_proxy_error(str(exc), proxy_url)}")]
 
         mf_file_fn = _hr_attr(
@@ -425,8 +428,8 @@ def _get_gofile_wt(client: httpx.Client) -> str:
             if m:
                 val = m.group(1)
                 fetched = True
-    except Exception:
-        pass
+    except Exception as exc:
+        _maybe_reraise_transport_error(exc)
     if fetched:
         with _GOFILE_WT_LOCK:
             _sync_gofile_cache_attr("_GOFILE_WT_CACHE", (now, val))
@@ -538,6 +541,7 @@ def _resolve_gofile(url: str, cookies: Any = None, *, proxy_url: str | None = No
             status = res_json.get("status", "unknown")
             return [_make_error_item(url, "GoFile", f"GoFile returned status: {status}", can_open_browser=True)]
     except Exception as exc:
+        _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "GoFile", f"GoFile error: {_redact_proxy_error(str(exc), proxy_url)}")]
 
 
@@ -627,6 +631,7 @@ def _resolve_pixeldrain(
             except HostCooldownDetected:
                 raise
             except Exception as exc:
+                _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                 return [_make_error_item(url, "Pixeldrain", f"Pixeldrain error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
             return [_make_error_item(url, "Pixeldrain", "Pixeldrain returned a webpage or unavailable file — click 'Verify in App' to download.", can_open_browser=True)]
 
@@ -658,6 +663,7 @@ def _resolve_pixeldrain(
                 if items:
                     return items
             except Exception as exc:
+                _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                 return [_make_error_item(url, "Pixeldrain", f"Pixeldrain list error: {_redact_proxy_error(str(exc), proxy_url)}")]
     return []
 
@@ -764,6 +770,7 @@ def _resolve_buzzheavier(
     except HostCooldownDetected:
         raise
     except Exception as exc:
+        _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, "Buzzheavier", f"Buzzheavier error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
 
@@ -848,10 +855,12 @@ def _resolve_krakenfiles(
                     )
                 ]
             except Exception as exc:
+                _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                 return [_make_error_item(url, "Krakenfiles", f"Krakenfiles probe failed: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
     except HostCooldownDetected:
         raise
     except Exception as exc:
+        _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, "Krakenfiles", f"Krakenfiles error: {_redact_proxy_error(str(exc), proxy_url)}")]
 
 
@@ -948,6 +957,7 @@ def _resolve_workupload(
     except HostCooldownDetected:
         raise
     except Exception as exc:
+        _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, "Workupload", f"Workupload error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
 
@@ -1003,6 +1013,7 @@ def _resolve_fuckingfast(url: str, cookies: Any = None, *, proxy_url: str | None
                 )
             ]
     except Exception as exc:
+        _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "FuckingFast", f"FuckingFast error: {_redact_proxy_error(str(exc), proxy_url)}")]
 
 
@@ -1147,6 +1158,7 @@ def _resolve_1fichier(
     except HostCooldownDetected:
         raise
     except Exception as exc:
+        _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, "1Fichier", f"1Fichier error: {_redact_proxy_error(str(exc), proxy_url)}")]
 
 
@@ -1205,6 +1217,7 @@ def _resolve_qiwigg(url: str, cookies: Any = None, *, proxy_url: str | None = No
                 )
             ]
     except Exception as exc:
+        _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "Qiwi.gg", f"Qiwi.gg error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 
 
@@ -1294,5 +1307,6 @@ def _resolve_sendcm_or_datanodes(
     except HostCooldownDetected:
         raise
     except Exception as exc:
+        _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, label, f"{label} error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
 

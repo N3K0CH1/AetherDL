@@ -32,6 +32,7 @@ from ..mega_engine import parse_retry_after_header
 from ..net_utils import (
     USER_AGENT,
     apply_stream_tcp_nodelay,
+    callable_accepts_kwarg,
     infer_category,
     is_loopback_url,
     merge_cookie_header_into_jar,
@@ -253,21 +254,17 @@ class _HttpSingleAndProbeMixin:
                     from ..debrid import unrestrict_link
 
                     if proxy_url:
-                        try:
-                            deb_item = unrestrict_link(
-                                self.settings.debrid_provider,
-                                self.settings.debrid_api_key,
-                                orig_url,
-                                proxy_url=proxy_url,
-                            )
-                        except TypeError as texc:
-                            if "unexpected keyword argument" not in str(texc):
-                                raise
-                            deb_item = unrestrict_link(
-                                self.settings.debrid_provider,
-                                self.settings.debrid_api_key,
-                                orig_url,
-                            )
+                        deb_kw: dict[str, Any] = {}
+                        if callable_accepts_kwarg(unrestrict_link, "proxy_url"):
+                            deb_kw["proxy_url"] = proxy_url
+                        if callable_accepts_kwarg(unrestrict_link, "raise_on_transport_error"):
+                            deb_kw["raise_on_transport_error"] = True
+                        deb_item = unrestrict_link(
+                            self.settings.debrid_provider,
+                            self.settings.debrid_api_key,
+                            orig_url,
+                            **deb_kw,
+                        )
                     else:
                         deb_item = unrestrict_link(
                             self.settings.debrid_provider,
@@ -511,21 +508,17 @@ class _HttpSingleAndProbeMixin:
                     from ..debrid import unrestrict_link
 
                     if proxy_url:
-                        try:
-                            deb_item = unrestrict_link(
-                                self.settings.debrid_provider,
-                                self.settings.debrid_api_key,
-                                orig_url,
-                                proxy_url=proxy_url,
-                            )
-                        except TypeError as texc:
-                            if "unexpected keyword argument" not in str(texc):
-                                raise
-                            deb_item = unrestrict_link(
-                                self.settings.debrid_provider,
-                                self.settings.debrid_api_key,
-                                orig_url,
-                            )
+                        deb_kw_ref: dict[str, Any] = {}
+                        if callable_accepts_kwarg(unrestrict_link, "proxy_url"):
+                            deb_kw_ref["proxy_url"] = proxy_url
+                        if callable_accepts_kwarg(unrestrict_link, "raise_on_transport_error"):
+                            deb_kw_ref["raise_on_transport_error"] = True
+                        deb_item = unrestrict_link(
+                            self.settings.debrid_provider,
+                            self.settings.debrid_api_key,
+                            orig_url,
+                            **deb_kw_ref,
+                        )
                     else:
                         deb_item = unrestrict_link(
                             self.settings.debrid_provider,
@@ -550,7 +543,7 @@ class _HttpSingleAndProbeMixin:
                             it.extra_headers = new_hdrs
                             self.db.upsert_download(it)
                     return new_u, new_hdrs
-            except _QuotaCooldownError:
+            except (_QuotaCooldownError, httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout):
                 raise
             except Exception:
                 pass
@@ -1288,6 +1281,7 @@ class _HttpSingleAndProbeMixin:
         attempt = 0
         burst_429_retries = 0
         url_refreshed = False
+        force_no_range = False
         cd_applied = [False]
         initial_existing = part_path.stat().st_size if (part_path.exists() and supports_range) else 0
         fallback_host = host_key or (urlparse(url).hostname or "").lower() or "http"
@@ -1317,7 +1311,11 @@ class _HttpSingleAndProbeMixin:
                     has_chunks_meta = bool(it_meta and it_meta.chunks)
                     if it_meta and it_meta.supports_range:
                         supports_range = True
-                existing = part_path.stat().st_size if (part_path.exists() and supports_range and not has_chunks_meta) else 0
+                existing = (
+                    0
+                    if force_no_range
+                    else (part_path.stat().st_size if (part_path.exists() and supports_range and not has_chunks_meta) else 0)
+                )
                 if known_total > 0 and existing == known_total and not has_chunks_meta:
                     break
                 if known_total > 0 and existing > known_total:
@@ -1429,21 +1427,17 @@ class _HttpSingleAndProbeMixin:
                             )
                             if cffi_ok:
                                 break
-                        if existing > 0 and "Range" in req_headers and resp.status_code in (403, 416, 503) and not should_stop():
-                            supports_range = False
-                            try:
-                                _safe_unlink(part_path)
-                            except OSError:
-                                pass
-                            with self._lock:
-                                it_r = self._items.get(download_id)
-                                if it_r:
-                                    it_r.supports_range = False
-                                    it_r.downloaded_bytes = 0
-                                    it_r.total_bytes = 0
-                                    it_r.etag = ""
-                                    it_r.last_modified = ""
-                                    self.db.upsert_download(it_r)
+                        # If a host rejects a Range resume with 403/416 (or repeatedly rejects Range with 503 after
+                        # transient retries), probe once without Range BEFORE touching .aetherpart or SQLite (so
+                        # transient 503 blips or expired-URL 403 never wipe partial progress!).
+                        if (
+                            existing > 0
+                            and "Range" in req_headers
+                            and not force_no_range
+                            and not should_stop()
+                            and (resp.status_code in (403, 416) or (resp.status_code == 503 and attempt >= 2))
+                        ):
+                            force_no_range = True
                             continue
                         if resp.status_code == 407 and proxy_url:
                             raise httpx.ProxyError("HTTP 407 Proxy Authentication Required")
@@ -1500,13 +1494,18 @@ class _HttpSingleAndProbeMixin:
 
                         resp_etag = (resp.headers.get("etag") or "").strip()
                         resp_lm = (resp.headers.get("last-modified") or "").strip()
-                        if "bytes" in (resp.headers.get("accept-ranges") or "").lower() or resp.status_code == 206:
+                        resp_accepts_bytes = "bytes" in (resp.headers.get("accept-ranges") or "").lower() or resp.status_code == 206
+                        if resp_accepts_bytes:
                             supports_range = True
+                        elif force_no_range:
+                            supports_range = False
                         with self._lock:
                             it_r = self._items.get(download_id)
                             if it_r:
-                                if supports_range and not it_r.supports_range:
+                                if resp_accepts_bytes and not it_r.supports_range:
                                     it_r.supports_range = True
+                                elif force_no_range and not resp_accepts_bytes:
+                                    it_r.supports_range = False
                                 if not append_mode and (existing > 0 or had_stale_part):
                                     it_r.downloaded_bytes = 0
                                     it_r.total_bytes = stream_len

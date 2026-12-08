@@ -11,7 +11,7 @@ import hashlib
 import ipaddress
 import os
 import re
-import select
+import selectors
 import socket
 import socketserver
 import struct
@@ -760,61 +760,82 @@ def _pump_bidirectional(
     sock_a.setblocking(False)
     sock_b.setblocking(False)
     open_readers: list[socket.socket] = [sock_a, sock_b]
-    while len(open_readers) == 2:
-        readable, _, exceptional = select.select(open_readers, [], open_readers, idle_timeout)
-        if exceptional or not readable:
-            break
-        for src in readable:
-            dst = sock_b if src is sock_a else sock_a
-            try:
-                data = src.recv(65536)
-            except BlockingIOError:
-                continue
-            except OSError:
-                return
-            if not data:
-                try:
-                    dst.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-                if stop_on_b_eof and src is sock_b:
-                    return
-                open_readers.remove(src)
-                break
-            try:
-                dst.setblocking(True)
-                dst.settimeout(30.0)
-                dst.sendall(data)
-                dst.setblocking(False)
-            except OSError:
-                return
+    with selectors.DefaultSelector() as sel:
+        try:
+            sel.register(sock_a, selectors.EVENT_READ)
+            sel.register(sock_b, selectors.EVENT_READ)
+        except (OSError, ValueError):
+            return
 
-    # Drain the remaining half-closed direction until EOF or idle timeout. A client that half-closes
-    # (SHUT_WR) right after sending its request must still receive the COMPLETE response, even when the
-    # origin takes longer than a few hundred ms to answer or streams for longer than a few seconds.
-    if len(open_readers) == 1:
-        rem_src = open_readers[0]
-        rem_dst = sock_b if rem_src is sock_a else sock_a
-        drain_idle = max(0.5, float(idle_timeout))
-        while True:
-            rdy, _, exc = select.select([rem_src], [], [rem_src], drain_idle)
-            if exc or not rdy:
-                break
+        while len(open_readers) == 2:
             try:
-                data = rem_src.recv(65536)
-            except BlockingIOError:
-                continue
-            except OSError:
+                events = sel.select(timeout=idle_timeout)
+            except (OSError, ValueError):
+                return
+            if not events:
                 break
-            if not data:
-                break
-            try:
-                rem_dst.setblocking(True)
-                rem_dst.settimeout(10.0)
-                rem_dst.sendall(data)
-                rem_dst.setblocking(False)
-            except OSError:
-                break
+            for key, _mask in events:
+                src = key.fileobj
+                if not isinstance(src, socket.socket):
+                    continue
+                dst = sock_b if src is sock_a else sock_a
+                try:
+                    data = src.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    try:
+                        sel.unregister(src)
+                    except (KeyError, ValueError, OSError):
+                        pass
+                    if stop_on_b_eof and src is sock_b:
+                        return
+                    if src in open_readers:
+                        open_readers.remove(src)
+                    break
+                try:
+                    dst.setblocking(True)
+                    dst.settimeout(30.0)
+                    dst.sendall(data)
+                    dst.setblocking(False)
+                except OSError:
+                    return
+
+        # Drain the remaining half-closed direction until EOF or idle timeout. A client that half-closes
+        # (SHUT_WR) right after sending its request must still receive the COMPLETE response, even when the
+        # origin takes longer than a few hundred ms to answer or streams for longer than a few seconds.
+        if len(open_readers) == 1:
+            rem_src = open_readers[0]
+            rem_dst = sock_b if rem_src is sock_a else sock_a
+            drain_idle = max(0.5, float(idle_timeout))
+            while True:
+                try:
+                    rdy = sel.select(timeout=drain_idle)
+                except (OSError, ValueError):
+                    break
+                if not rdy:
+                    break
+                try:
+                    data = rem_src.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                try:
+                    rem_dst.setblocking(True)
+                    rem_dst.settimeout(10.0)
+                    rem_dst.sendall(data)
+                    rem_dst.setblocking(False)
+                except OSError:
+                    break
 
 
 class _RelayTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -1078,7 +1099,7 @@ class LocalSocksHttpRelay:
             rebuilt = ("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1") + initial_body
             upstream_sock.sendall(rebuilt)
             _pump_bidirectional(client_sock, upstream_sock, stop_on_b_eof=True)
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             if upstream_sock is not None:
@@ -2546,7 +2567,14 @@ class ProxyManager:
         workers = min(6, len(targets))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="aether-proxy-probe") as pool:
             futures = [pool.submit(self.test_proxy, str(p["id"]), timeout, probe_url) for p in targets]
-            return [f.result() for f in futures]
+            results: list[dict[str, Any]] = []
+            for f in futures:
+                try:
+                    results.append(f.result())
+                except KeyError:
+                    # Proxy was deleted concurrently while the batch probe was running; skip cleanly.
+                    continue
+            return results
 
     def get_summary(self, settings: AppSettings) -> dict[str, Any]:
         """Return compact proxy pool health summary for UI telemetry and settings."""

@@ -139,36 +139,37 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                 if not ready:
                     self._cleanup_failed_start()
                     raise RuntimeError("Timed out waiting for transmission-daemon RPC")
+                newly_started = True
+            else:
+                newly_started = False
 
-            dl_val = max(0, int(dl_limit_kbps))
-            ul_val = max(0, int(ul_limit_kbps))
-            try:
-                self._rpc_call(
-                    "session-set",
-                    {
-                        "speed-limit-down-enabled": dl_val > 0,
-                        "speed-limit-down": dl_val,
-                        "speed-limit-up-enabled": ul_val > 0,
-                        "speed-limit-up": ul_val,
-                        "peer-limit-global": max(500, peers_n * 4),
-                        "peer-limit-per-torrent": peers_n,
-                        "peer-port": lport,
-                        "encryption": "required" if require_encryption else "preferred",
-                        "cache-size-mb": 128,
-                        "upload-slots-per-torrent": 20,
-                        "dht-enabled": bool(enable_dht),
-                        "pex-enabled": bool(enable_dht),
-                        "lpd-enabled": bool(enable_dht),
-                        "utp-enabled": True,
-                        "download-queue-enabled": False,
-                        "seed-queue-enabled": False,
-                        "queue-stalled-enabled": False,
-                        "port-forwarding-enabled": True,
-                        "rename-partial-files": False,
-                    },
-                )
-            except Exception:
-                pass
+        if newly_started:
+            with self._settings_rpc_lock:
+                try:
+                    self._rpc_call(
+                        "session-set",
+                        {
+                            "cache-size-mb": 128,
+                            "upload-slots-per-torrent": 20,
+                            "utp-enabled": True,
+                            "download-queue-enabled": False,
+                            "seed-queue-enabled": False,
+                            "queue-stalled-enabled": False,
+                            "port-forwarding-enabled": True,
+                            "rename-partial-files": False,
+                        },
+                    )
+                except Exception:
+                    pass
+        self.update_global_limits(
+            dl_limit_kbps=dl_limit_kbps,
+            ul_limit_kbps=ul_limit_kbps,
+            max_peers=peers_n,
+            sequential=sequential,
+            enable_dht=enable_dht,
+            require_encryption=require_encryption,
+            listen_port=lport,
+        )
 
     def _rpc_call(self, method: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"method": method}
@@ -271,9 +272,9 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
         is_checking = tr_status in (1, 2)  # CHECK_WAIT / CHECK
         if is_checking and total > 0 and completed >= total:
             completed = max(0, total - 1)
-        is_finished = (not is_checking) and (bool(t.get("isFinished", False)) or (total > 0 and left == 0))
         meta_pct = t.get("metadataPercentComplete")
         has_meta = True if meta_pct is None else (float(meta_pct) >= 1.0)
+        is_finished = has_meta and (not is_checking) and (bool(t.get("isFinished", False)) or (total > 0 and left == 0))
 
         if tr_status == 0 and is_finished:
             a_status = "complete"

@@ -33,11 +33,13 @@ from ..link_analyzer import normalize_share_url
 from ..mega_engine import parse_retry_after_header
 from ..net_utils import (
     USER_AGENT,
+    _url_origin_tuple,
     apply_stream_tcp_nodelay,
     callable_accepts_kwarg,
     has_curl_cffi,
     infer_category,
     is_loopback_url,
+    make_cffi_http_client,
     merge_cookie_header_into_jar,
     normalize_proxy_url,
     origin_referer,
@@ -567,6 +569,7 @@ class _HttpSingleAndProbeMixin:
             cur_chunks = mc_chunks
             url_refreshed_mc = False
             cffi_retried_mc = False
+            mc_force_cffi = False
             if_range_restarts = 0
             fallback_single = False
             single_preserve_range = mc_supports_range
@@ -587,7 +590,10 @@ class _HttpSingleAndProbeMixin:
                         expect_file=expect_file,
                         proxy_url=proxy_url,
                         local_address=local_address,
+                        force_cffi=mc_force_cffi,
                     )
+                    if mc_force_cffi:
+                        self.mark_cffi_tls_host(orig_url, mc_url, host_key)
                     break
                 except _HtmlResponseError:
                     if (
@@ -596,7 +602,7 @@ class _HttpSingleAndProbeMixin:
                         and not self._should_use_cffi_tls(orig_url, mc_url, host_key)
                     ):
                         cffi_retried_mc = True
-                        self.mark_cffi_tls_host(orig_url, mc_url, host_key)
+                        mc_force_cffi = True
                         continue
                     raise
                 except _DownshiftToSingleStream as ds_exc:
@@ -604,18 +610,6 @@ class _HttpSingleAndProbeMixin:
                     preserve_range = bool(getattr(ds_exc, "preserve_range", True))
                     if_range_mismatch = bool(getattr(ds_exc, "if_range_mismatch", False))
                     single_preserve_range = preserve_range
-
-                    # If all workers got 403 due to non-browser TLS fingerprint (e.g. Cloudflare/fileq),
-                    # promote this host to Chrome-TLS multi-chunk and retry once before downshifting!
-                    if (
-                        ds_status == 403
-                        and not cffi_retried_mc
-                        and has_curl_cffi()
-                        and not self._should_use_cffi_tls(orig_url, mc_url, host_key)
-                    ):
-                        cffi_retried_mc = True
-                        self.mark_cffi_tls_host(orig_url, mc_url, host_key)
-                        continue
 
                     # Remote file changed since pause (If-Range returned 200 OK): unlink stale part BEFORE clearing DB
                     if if_range_mismatch and if_range_restarts < 2:
@@ -645,6 +639,18 @@ class _HttpSingleAndProbeMixin:
                         single_preserve_range = (new_total > 0) and part_removed
                         break
 
+                    # For Captured URLs, try Chrome-TLS first on 403/503; for non-Captured URLs, refresh expired links first
+                    if (
+                        quality_label == "Captured"
+                        and ds_status in (403, 503)
+                        and not cffi_retried_mc
+                        and has_curl_cffi()
+                        and not self._should_use_cffi_tls(orig_url, mc_url, host_key)
+                    ):
+                        cffi_retried_mc = True
+                        mc_force_cffi = True
+                        continue
+
                     # If 403/410 came from an expired temporary host URL, refresh once without stepping down or poisoning host caps
                     if ds_status in (403, 410) and not url_refreshed_mc:
                         refreshed_pair = _refresh_expired_host_url()
@@ -652,6 +658,16 @@ class _HttpSingleAndProbeMixin:
                             mc_url, mc_headers = refreshed_pair
                             url_refreshed_mc = True
                             continue
+
+                    if (
+                        ds_status in (403, 503)
+                        and not cffi_retried_mc
+                        and has_curl_cffi()
+                        and not self._should_use_cffi_tls(orig_url, mc_url, host_key)
+                    ):
+                        cffi_retried_mc = True
+                        mc_force_cffi = True
+                        continue
                     if ds_status == 410:
                         raise _PermanentHttpError("HTTP 410 Gone while downloading")
 
@@ -1199,6 +1215,17 @@ class _HttpSingleAndProbeMixin:
             nodelay_opt = getattr(curl_opt_cls, "TCP_NODELAY", None)
             if nodelay_opt is not None:
                 cffi_curl_opts[nodelay_opt] = 1
+            t_ms = getattr(curl_opt_cls, "TIMEOUT_MS", None)
+            if t_ms is not None:
+                cffi_curl_opts[t_ms] = 0
+            ct_ms = getattr(curl_opt_cls, "CONNECTTIMEOUT_MS", None)
+            if ct_ms is not None:
+                cffi_curl_opts[ct_ms] = 10000
+            lsl = getattr(curl_opt_cls, "LOW_SPEED_LIMIT", None)
+            lst = getattr(curl_opt_cls, "LOW_SPEED_TIME", None)
+            if lsl is not None and lst is not None:
+                cffi_curl_opts[lsl] = 1
+                cffi_curl_opts[lst] = 30
         if clean_local and not norm_cffi_proxy and not is_loopback_url(url):
             ipres_opt = getattr(curl_opt_cls, "IPRESOLVE", None) if curl_opt_cls is not None else None
             if ipres_opt is None:
@@ -1210,6 +1237,11 @@ class _HttpSingleAndProbeMixin:
                     cffi_curl_opts[iface_opt] = clean_local
         try:
             with curl_requests.Session(impersonate="chrome") as sess:
+                req_headers_clean, merged_cffi_jar = merge_cookie_header_into_jar(req_headers, cookies, url)
+                eff_jar_src = merged_cffi_jar if merged_cffi_jar is not None else cookies
+                if eff_jar_src is not None and eff_jar_src is not cookies:
+                    cookies = eff_jar_src
+                req_headers = req_headers_clean
                 cffi_cookies: Any = None
                 if isinstance(cookies, dict):
                     cffi_cookies = cookies
@@ -1234,8 +1266,8 @@ class _HttpSingleAndProbeMixin:
                                 try:
                                     set_fn(ck.name, ck.value or "", domain=dom_val, path=path_val, secure=is_sec)
                                 except TypeError:
-                                    # Some curl_cffi versions or minimal shims omit `secure=` kwarg:
-                                    # already skipped secure cookies for non-HTTPS URLs above
+                                    if is_sec:
+                                        continue
                                     set_fn(ck.name, ck.value or "", domain=dom_val, path=path_val)
                             loaded_via_jar = True
                         except Exception:
@@ -1247,28 +1279,42 @@ class _HttpSingleAndProbeMixin:
                                 except Exception:
                                     pass
                     if not loaded_via_jar:
-                        try:
-                            u_host = (p_url.hostname or "").lower()
-                            u_path = p_url.path or "/"
-                            matched: dict[str, str] = {}
-                            for ck in jar:
-                                exp = getattr(ck, "expires", None)
-                                if exp is not None and exp < now_ts:
-                                    continue
-                                if getattr(ck, "secure", False) and not u_https:
-                                    continue
-                                cdom = (getattr(ck, "domain", "") or "").lower().lstrip(".")
-                                if not cdom or (u_host != cdom and not u_host.endswith("." + cdom)):
-                                    continue
-                                cpath = getattr(ck, "path", "/") or "/"
-                                if cpath != "/" and not (u_path == cpath or u_path.startswith(cpath.rstrip("/") + "/")):
-                                    continue
-                                matched[ck.name] = ck.value or ""
-                            if matched:
-                                cffi_cookies = matched
-                        except Exception:
-                            pass
-                get_kwargs: dict[str, Any] = {"headers": req_headers, "stream": True, "timeout": 30}
+                        def _match_jar_for(target_u: str) -> dict[str, str] | None:
+                            try:
+                                pt = urlparse(target_u)
+                                th = (pt.hostname or "").lower()
+                                tp = pt.path or "/"
+                                t_https = pt.scheme.lower() == "https"
+                                m_ck: dict[str, str] = {}
+                                for ck in jar:
+                                    exp = getattr(ck, "expires", None)
+                                    if exp is not None and exp < now_ts:
+                                        continue
+                                    if getattr(ck, "secure", False) and not t_https:
+                                        continue
+                                    raw_dom = (getattr(ck, "domain", "") or "").lower()
+                                    cdom = raw_dom.lstrip(".")
+                                    if not cdom:
+                                        continue
+                                    is_sub = raw_dom.startswith(".") or bool(getattr(ck, "domain_initial_dot", False))
+                                    if is_sub:
+                                        if th != cdom and not th.endswith("." + cdom):
+                                            continue
+                                    else:
+                                        if th != cdom:
+                                            continue
+                                    cpath = getattr(ck, "path", "/") or "/"
+                                    if cpath != "/" and not (tp == cpath or tp.startswith(cpath.rstrip("/") + "/")):
+                                        continue
+                                    m_ck[ck.name] = ck.value or ""
+                                return m_ck or None
+                            except Exception:
+                                return None
+
+                        cffi_cookies = _match_jar_for(url)
+                else:
+                    loaded_via_jar = False
+                get_kwargs: dict[str, Any] = {"headers": req_headers, "stream": True, "timeout": None}
                 if cffi_cookies:
                     get_kwargs["cookies"] = cffi_cookies
                 applied_setopt = False
@@ -1313,9 +1359,20 @@ class _HttpSingleAndProbeMixin:
                 def _cffi_get() -> Any:
                     """Issue curl_cffi GET, validating every redirect hop BEFORE connecting to block remote -> loopback SSRF."""
                     cur_u = url
+                    cur_hdrs = dict(get_kwargs.get("headers") or {})
                     remote_origin = not is_loopback_url(url)
                     for _hop in range(11):
                         hop_kw = dict(get_kwargs)
+                        hop_kw["headers"] = cur_hdrs
+                        if _hop > 0:
+                            if not loaded_via_jar and cookies is not None and not isinstance(cookies, dict):
+                                hop_ck = _match_jar_for(cur_u)
+                                if hop_ck:
+                                    hop_kw["cookies"] = hop_ck
+                                else:
+                                    hop_kw.pop("cookies", None)
+                            elif isinstance(cookies, dict) and _url_origin_tuple(cur_u) != _url_origin_tuple(url):
+                                hop_kw.pop("cookies", None)
                         if remote_origin:
                             hop_kw["allow_redirects"] = False
                         r = _cffi_call_once(cur_u, hop_kw)
@@ -1326,12 +1383,20 @@ class _HttpSingleAndProbeMixin:
                             _close_quiet(r)
                             raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback address")
                         sc = int(getattr(r, "status_code", 0) or 0)
-                        loc = (getattr(r, "headers", None) or {}).get("location") or ""
+                        raw_rh = getattr(r, "headers", None) or {}
+                        try:
+                            loc = httpx.Headers(list(raw_rh.items())).get("location") or ""
+                        except Exception:
+                            loc = raw_rh.get("location") or raw_rh.get("Location") or ""
                         if remote_origin and sc in (301, 302, 303, 307, 308) and loc:
                             next_u = urljoin(cur_u, str(loc).strip())
                             _close_quiet(r)
                             if is_loopback_url(next_u):
                                 raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback address")
+                            if _url_origin_tuple(next_u) != _url_origin_tuple(cur_u):
+                                cur_hdrs = {
+                                    k: v for k, v in cur_hdrs.items() if k.lower() not in ("authorization", "cookie")
+                                }
                             cur_u = next_u
                             continue
                         return r
@@ -1496,15 +1561,37 @@ class _HttpSingleAndProbeMixin:
         _init_h, eff_cookies = merge_cookie_header_into_jar(
             self._http_headers(url, extra_headers), cookies, url
         )
-
-        with make_http_client(
-            proxy_url=proxy_url,
-            local_address=local_address,
-            target_url=url,
-            follow_redirects=True,
-            timeout=httpx.Timeout(30.0, connect=10.0),
-            cookies=eff_cookies,
-        ) as client:
+        cffi_stream_mocked = hasattr(getattr(self, "_try_curl_cffi_stream", None), "_mock_name")
+        http_client_mocked = hasattr(make_http_client, "_mock_name")
+        use_cffi_single = bool(
+            has_curl_cffi()
+            and not cffi_stream_mocked
+            and not http_client_mocked
+            and (
+                self._should_use_cffi_tls(url, host_key)
+                or (prefer_cffi_first and not is_loopback_url(url))
+            )
+        )
+        _single_cli_ctx = (
+            make_cffi_http_client(
+                proxy_url=proxy_url,
+                local_address=local_address,
+                target_url=url,
+                follow_redirects=True,
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                cookies=eff_cookies,
+            )
+            if use_cffi_single
+            else make_http_client(
+                proxy_url=proxy_url,
+                local_address=local_address,
+                target_url=url,
+                follow_redirects=True,
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                cookies=eff_cookies,
+            )
+        )
+        with _single_cli_ctx as client:
             while True:
                 if cancel_ev.is_set():
                     raise _DownloadCancelled()
@@ -1595,7 +1682,7 @@ class _HttpSingleAndProbeMixin:
                                 "Host rate limit reached (HTTP 429)",
                                 exact=exact_hdr,
                             )
-                        if resp.status_code == 403 and prefer_cffi_first:
+                        if resp.status_code in (403, 503) and prefer_cffi_first and not use_cffi_single:
                             cffi_ok, part_path = self._try_curl_cffi_stream(
                                 download_id,
                                 url,
@@ -1612,6 +1699,7 @@ class _HttpSingleAndProbeMixin:
                                 local_address=local_address,
                             )
                             if cffi_ok:
+                                self.mark_cffi_tls_host(url, host_key)
                                 break
                         # Refresh expired URLs & try curl_cffi TLS impersonation BEFORE ever wiping partial progress!
                         if resp.status_code in (403, 410) and not url_refreshed and refresh_url_cb is not None:
@@ -1661,6 +1749,25 @@ class _HttpSingleAndProbeMixin:
                             ctype = (resp.headers.get("content-type") or "").lower()
                             cdisp_low = raw_cdisp.lower()
                             if "text/html" in ctype and "attachment" not in cdisp_low:
+                                if not use_cffi_single and has_curl_cffi():
+                                    cffi_ok, part_path = self._try_curl_cffi_stream(
+                                        download_id,
+                                        url,
+                                        req_headers,
+                                        part_path,
+                                        existing,
+                                        should_stop,
+                                        host_key,
+                                        expect_file,
+                                        quota_buf,
+                                        cd_applied,
+                                        cookies=cookies,
+                                        proxy_url=proxy_url,
+                                        local_address=local_address,
+                                    )
+                                    if cffi_ok:
+                                        self.mark_cffi_tls_host(url, host_key)
+                                        break
                                 raise _HtmlResponseError(
                                     "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
                                 )

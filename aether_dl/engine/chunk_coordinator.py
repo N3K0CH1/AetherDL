@@ -165,8 +165,6 @@ class ChunkPoolCoordinator:
         wbuf.clear()
         prev_pos = pos
         new_pos = pos + n_write
-        if on_written is not None and head_copy is not None:
-            on_written(prev_pos, head_copy)
         now = time.monotonic()
         with self.lock:
             self.chunks[chunk_idx]["current"] = new_pos
@@ -180,6 +178,8 @@ class ChunkPoolCoordinator:
             if meter is not None:
                 meter.record(n_write, now)
             cur_end = self.chunks[chunk_idx]["end"]
+        if on_written is not None and head_copy is not None:
+            on_written(prev_pos, head_copy)
         return new_pos, cur_end, new_pos > cur_end
 
     def bisect_largest_locked(

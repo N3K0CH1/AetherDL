@@ -287,7 +287,9 @@ def get_provider_domains(provider: str, api_key: str = "", *, proxy_url: str | N
             prev = _DOMAINS_CACHE.get(cache_key)
             if not frozen and prev is not None and prev[1] and (now_done - prev[0]) < _DOMAINS_TTL_OK:
                 return prev[1]
-            _DOMAINS_CACHE[cache_key] = (now_done, frozen)
+            # Avoid poisoning the global domain cache when a transient proxy failure returns empty
+            if frozen or not proxy_url:
+                _DOMAINS_CACHE[cache_key] = (now_done, frozen)
         return frozen
 
 
@@ -547,9 +549,9 @@ def unrestrict_link(
                             if first_f:
                                 if first_f.get("id") is not None:
                                     file_id = str(first_f.get("id"))
-                                if not fname and (first_f.get("short_name") or first_f.get("name")):
+                                if first_f.get("short_name") or first_f.get("name"):
                                     fname = sanitize_filename(str(first_f.get("short_name") or first_f.get("name") or ""), "")
-                                if not size and first_f.get("size"):
+                                if first_f.get("size"):
                                     size = _safe_int(first_f.get("size"))
                         if not fname and w_item.get("name"):
                             fname = sanitize_filename(str(w_item.get("name") or ""), "")

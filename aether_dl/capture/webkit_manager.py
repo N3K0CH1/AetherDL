@@ -135,6 +135,8 @@ class AetherCaptureWindow:
         settings.set_enable_developer_extras(False)
 
         ucm = WebKit.UserContentManager()
+        self._ucm = ucm
+        self._unwrap_script: Any = None
         try:
             # Use human-gate-aware CMP CSS injector so CAPTCHA / Turnstile pages are never altered
             ucm.add_script(
@@ -388,10 +390,32 @@ class AetherCaptureWindow:
             self.webview.load_uri(clean)
 
     def _sync_unwrap_mode_js(self) -> None:
-        """Expose `window.__aetherUnwrapMode` so the popup guard allows destination popups in unwrap mode."""
+        """Expose `window.__aetherUnwrapMode` at document START (before anti_overlay_guard) and on the live page."""
+        WebKit = _get_webkit()
+        flag = "true" if self._unwrap_mode else "false"
+        src = f"window.__aetherUnwrapMode = {flag};"
         try:
-            flag = "true" if self._unwrap_mode else "false"
-            self.webview.evaluate_javascript(f"window.__aetherUnwrapMode = {flag};", -1, None, None, None, None)
+            ucm = getattr(self, "_ucm", None)
+            if ucm is not None and WebKit is not None:
+                prev_script = getattr(self, "_unwrap_script", None)
+                if prev_script is not None and hasattr(ucm, "remove_script"):
+                    try:
+                        ucm.remove_script(prev_script)
+                    except Exception:
+                        pass
+                new_script = WebKit.UserScript(
+                    src,
+                    WebKit.UserContentInjectedFrames.TOP_FRAME,
+                    WebKit.UserScriptInjectionTime.START,
+                    None,
+                    None,
+                )
+                ucm.add_script(new_script)
+                self._unwrap_script = new_script
+        except Exception:
+            pass
+        try:
+            self.webview.evaluate_javascript(src, -1, None, None, None, None)
         except Exception:
             pass
 

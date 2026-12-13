@@ -403,7 +403,8 @@ class TestCdpResponseInterceptionAndHeaders(unittest.TestCase):
         ), patch.object(mgr, "close_window"):
             mgr._handle_download_begin(cap_state)
 
-        self.assertEqual(captured_probe_hdrs.get("Sec-CH-UA"), '"Google Chrome";v="131"')
+        # Sec-CH-UA* is intentionally stripped so curl_cffi's impersonated TLS/Client-Hint profile stays consistent
+        self.assertIsNone(captured_probe_hdrs.get("Sec-CH-UA"))
         self.assertEqual(captured_probe_hdrs.get("Sec-Fetch-Site"), "same-site")
         self.assertEqual(captured_probe_hdrs.get("Accept-Language"), "de-DE,de;q=0.9")
         bridge.downloader.mark_cffi_tls_host.assert_called_once_with(
@@ -589,8 +590,8 @@ class TestPopunderRetryAndOverlayPeeling(unittest.TestCase):
           fakeNow += 400; // total 500ms since click 1 (>= 350ms popup retry cooldown)
           const r3 = runProbe();
 
-          // 4. Silent no-op swallow: after 1900ms with static DOM, bounded retry #3 fires
-          fakeNow += 1900;
+          // 4. Silent no-op swallow: after 5100ms (>= 5000ms settle window) with static DOM, bounded retry #3 fires
+          fakeNow += 5100;
           const r4 = runProbe();
 
           // 5. Hard cap at 3 clicks: even 5000ms later, click #4 is refused (already_clicked)

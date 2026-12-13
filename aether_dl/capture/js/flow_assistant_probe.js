@@ -294,6 +294,7 @@
         // Live visible text wins over static data-* attributes (hosts often keep the initial duration there).
         const txt = String(node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
         if (/\d/.test(txt)) {
+          try { if (node.setAttribute) node.setAttribute('data-aether-saw-live-timer', '1'); } catch (_) {}
           if (txt.length > 90) continue;
           if (COUNTDOWN_FINISHED_RE.test(txt)) continue;
           if (mode === 'ring') {
@@ -308,6 +309,8 @@
           continue;
         }
         if (mode === 'ring') continue;
+        // If live numeric text was previously observed and the host cleared it to "", the timer finished.
+        if (node.getAttribute && node.getAttribute('data-aether-saw-live-timer') === '1') continue;
         const ds = node.getAttribute && (node.getAttribute('data-seconds') || node.getAttribute('data-countdown'));
         if (ds && /^\d{1,3}$/.test(String(ds).trim())) {
           const dn = parseInt(String(ds).trim(), 10);
@@ -716,31 +719,45 @@
       const markNav = () => { window.__aetherNavPendingAt = Date.now(); };
       window.addEventListener('beforeunload', markNav);
       window.addEventListener('pagehide', markNav);
+      if (document && typeof document.addEventListener === 'function') {
+        document.addEventListener('submit', markNav, true);
+      }
     } catch (_) {}
   }
 
   const MAX_SAME_SIG_CLICKS = 3;
+  const MAX_TOTAL_NODE_CLICKS = 6;
   const POPUP_RETRY_COOLDOWN_MS = 350;
-  const NOOP_RETRY_COOLDOWN_MS = 1800;
+  const NOOP_RETRY_COOLDOWN_MS = 5000;
+  const NAV_PENDING_TTL_MS = 6000;
 
   const isElementAlreadyClicked = (el, sig) => {
     if (!el || el.getAttribute('data-aether-clicked') !== '1') return false;
+    const totalClicks = parseInt(el.getAttribute('data-aether-total-clicks') || el.getAttribute('data-aether-click-count') || '1', 10) || 1;
+    if (totalClicks >= MAX_TOTAL_NODE_CLICKS) return true;
     const clicks = parseInt(el.getAttribute('data-aether-click-count') || '1', 10) || 1;
     const prevSig = el.getAttribute('data-aether-clicked-sig');
     if (prevSig !== null && prevSig !== '' && prevSig !== sig) {
-      // Button label/href/form changed (e.g. Step 1 -> Step 2 on reused node)
-      return clicks >= 4;
+      // Button label/href/form changed (e.g. Step 1 -> Step 2 on reused node): allow fresh click budget
+      return false;
     }
     if (clicks >= MAX_SAME_SIG_CLICKS) return true;
     const clickedAt = parseInt(el.getAttribute('data-aether-clicked-at') || '0', 10) || 0;
     if (clickedAt <= 0) return true;
     const now = Date.now();
-    const navPendingAt = Number(window.__aetherNavPendingAt || 0) || 0;
-    if (navPendingAt >= clickedAt) return true;
     const popupBlockedAt = Number(window.__aetherPopupBlockedAt || 0) || 0;
-    if (popupBlockedAt >= (clickedAt - 200) && (now - clickedAt) >= POPUP_RETRY_COOLDOWN_MS) {
+    const navPendingAt = Number(window.__aetherNavPendingAt || 0) || 0;
+    const navStillFresh = navPendingAt >= clickedAt && (now - navPendingAt) < NAV_PENDING_TTL_MS;
+    if (popupBlockedAt >= (clickedAt - 200) && (now - clickedAt) >= POPUP_RETRY_COOLDOWN_MS && popupBlockedAt >= navPendingAt) {
       // A popunder/ad popup intercepted the prior click and was blocked/closed -> retry immediately
       return false;
+    }
+    if (navStillFresh) return true;
+    // Never blindly re-submit a POST/verified-gate form on slow server TTFB (could burn Turnstile/CSRF tokens)
+    const ownerForm = el.closest ? el.closest('form') : null;
+    if (ownerForm) {
+      const fMethod = String(ownerForm.getAttribute('method') || '').toUpperCase();
+      if (fMethod === 'POST' || sawVerifiedGate) return true;
     }
     if ((now - clickedAt) >= NOOP_RETRY_COOLDOWN_MS) {
       // Page stayed completely unchanged after click (silent popunder preventDefault) -> bounded retry
@@ -825,10 +842,16 @@
       sawAlreadyClicked = true;
       return null;
     }
-    const nextClicks = (parseInt(el.getAttribute('data-aether-click-count') || '0', 10) || 0) + 1;
+    const prevSigClick = el.getAttribute('data-aether-clicked-sig');
+    const prevSameSig = (prevSigClick !== null && prevSigClick !== '' && prevSigClick === sig);
+    const nextClicks = prevSameSig
+      ? ((parseInt(el.getAttribute('data-aether-click-count') || '0', 10) || 0) + 1)
+      : 1;
+    const nextTotal = (parseInt(el.getAttribute('data-aether-total-clicks') || el.getAttribute('data-aether-click-count') || '0', 10) || 0) + 1;
     el.setAttribute('data-aether-clicked', '1');
     el.setAttribute('data-aether-clicked-sig', sig);
     el.setAttribute('data-aether-click-count', String(nextClicks));
+    el.setAttribute('data-aether-total-clicks', String(nextTotal));
     el.setAttribute('data-aether-clicked-at', String(Date.now()));
     window.__aetherLastClickedEl = el;
     const ownerDoc = el.ownerDocument || document;
@@ -968,7 +991,7 @@
 
     if (hasXfsOp2) {
       const op2Input = queryAllDeep('form input[name="op"][value="download2"], input[name="op"][value="download2"]', 1)[0] || null;
-      const op2Form = (op2Input && op2Input.closest) ? op2Input.closest('form') : (queryAllDeep('form', 1)[0] || null);
+      const op2Form = (op2Input && op2Input.closest) ? op2Input.closest('form') : null;
       const dlBtn = queryAllDeep('#downloadbtn, button#downloadbtn, input#downloadbtn', 1)[0] ||
         (op2Form ? op2Form.querySelector('button[type="submit"], input[type="submit"], button:not([type="button"])') : null);
       // Never click early: a live page timer OR a timer embedded in the button label means "wait".

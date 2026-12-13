@@ -252,14 +252,19 @@ def _registrable_domain(hostname: str) -> str:
     return tail2
 
 
-def _preintercept_bypass_key(url: str) -> str:
-    host = (urlparse(url or "").hostname or "").lower()
-    return _registrable_domain(host) if host else ""
+def _preintercept_bypass_key(url: str, *, exact: bool = False) -> str:
+    p = urlparse(url or "")
+    host = (p.hostname or "").lower()
+    if not host:
+        return ""
+    if exact:
+        return f"url::{(p.scheme or 'https').lower()}://{host}{p.path or '/'}"
+    return _registrable_domain(host)
 
 
-def mark_preintercept_bypass(url: str) -> None:
-    """Temporarily bypass Chromium Fetch pre-intercept for a host after a Captured HTTP handoff failed."""
-    key = _preintercept_bypass_key(url)
+def mark_preintercept_bypass(url: str, *, exact: bool = False) -> None:
+    """Temporarily bypass Chromium Fetch pre-intercept for a host (or exact URL path when `exact=True`)."""
+    key = _preintercept_bypass_key(url, exact=exact)
     if not key:
         return
     with _PREINTERCEPT_BYPASS_LOCK:
@@ -267,19 +272,24 @@ def mark_preintercept_bypass(url: str) -> None:
 
 
 def is_preintercept_bypassed(url: str) -> bool:
-    """Return True if pre-intercept is temporarily bypassed for url's registrable domain."""
-    key = _preintercept_bypass_key(url)
-    if not key:
+    """Return True if pre-intercept is temporarily bypassed for url's exact path or registrable domain."""
+    dom_key = _preintercept_bypass_key(url, exact=False)
+    url_key = _preintercept_bypass_key(url, exact=True)
+    if not dom_key and not url_key:
         return False
     now = time.monotonic()
     with _PREINTERCEPT_BYPASS_LOCK:
-        exp = _PREINTERCEPT_BYPASS.get(key)
-        if exp is None:
-            return False
-        if now >= exp:
-            _PREINTERCEPT_BYPASS.pop(key, None)
-            return False
-        return True
+        for key in (url_key, dom_key):
+            if not key:
+                continue
+            exp = _PREINTERCEPT_BYPASS.get(key)
+            if exp is None:
+                continue
+            if now >= exp:
+                _PREINTERCEPT_BYPASS.pop(key, None)
+            else:
+                return True
+        return False
 
 
 def is_known_ad_url(url: str) -> bool:
@@ -353,7 +363,7 @@ def is_preintercept_download_url(
     orig_parsed = urlparse(orig_url or "")
     orig_host = (orig_parsed.hostname or "").lower()
     orig_path = (orig_parsed.path or "/").lower()
-    if orig_host and host == orig_host and path_low == orig_path:
+    if orig_host and host == orig_host and path_low == orig_path and (parsed.query or "") == (orig_parsed.query or ""):
         return False
 
     is_cdn_host = any(host == dom or host.endswith(f".{dom}") for dom in _PREINTERCEPT_CDN_HOSTS)
@@ -946,8 +956,9 @@ def _resolve_chromium_proxy_endpoint(
                 ep = _pm_mod.ensure_chromium_proxy_endpoint(route_spec)
                 if isinstance(ep, tuple) and len(ep) == 3:
                     return (str(ep[0] or "").strip(), str(ep[1] or ""), str(ep[2] or ""))
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"Failed starting local HTTP CONNECT relay for Chromium SOCKS5 route: {exc}") from exc
+        raise RuntimeError("Chromium authenticated SOCKS5 proxy route requires local HTTP CONNECT relay")
     cli_scheme = "socks5" if scheme in ("socks5", "socks5h", "socks") else (scheme if scheme in ("http", "https") else "http")
     hp = _format_host_port(meta["host"], meta["port"])
     return (f"{cli_scheme}://{hp}", user, pw)
@@ -1057,6 +1068,8 @@ def _probe_with_optional_proxy(
         kw["proxy_url"] = clean_proxy
     if callable_accepts_kwarg(probe_fn, "allow_cffi_fallback"):
         kw["allow_cffi_fallback"] = True
+    if callable_accepts_kwarg(probe_fn, "prefer_cffi"):
+        kw["prefer_cffi"] = True
     return probe_fn(url, **kw)
 
 

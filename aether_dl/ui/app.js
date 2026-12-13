@@ -389,11 +389,17 @@
         dismissOverlaysForStagedDrop();
         let payloadText = trimmedText;
         if (!hasScheme && $("#omnibar-input")) {
+          if (state.activeView === "settings" || state.activeView === "quotas" || state.activeView === "history") {
+            switchView("downloads");
+          }
           // Scheme-less dragged text (bare hosts/paths): cap the fallback insertion at ~8 KB.
           payloadText = trimmedText.slice(0, MAX_SCHEMELESS_DROP_CHARS).trim();
-          $("#omnibar-input").value = payloadText;
+          const omni = $("#omnibar-input");
+          omni.value = payloadText;
+          omni.style.height = "auto";
+          omni.style.height = Math.min(omni.scrollHeight || 0, 120) + "px";
           syncOmnibarEmptyState();
-          $("#omnibar-input").focus();
+          omni.focus();
         } else {
           switchView("grabber");
         }

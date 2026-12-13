@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, unquote_to_bytes, urlparse
 
 from ..fs_io import (
     _DownloadCancelled,
@@ -114,7 +114,7 @@ class _ProtocolAdaptersMixin:
 
         header, _, payload = url.partition(",")
         is_b64 = ";base64" in header.lower()
-        raw = base64.b64decode(unquote(payload)) if is_b64 else unquote(payload).encode("utf-8")
+        raw = base64.b64decode(unquote(payload)) if is_b64 else unquote_to_bytes(payload)
         _ensure_disk_space(save_dir, len(raw))
         if cancel_ev.is_set():
             raise _DownloadCancelled()

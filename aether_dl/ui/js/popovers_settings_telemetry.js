@@ -846,6 +846,8 @@
     syncAllCustomSelects();
   }
 
+  let settingsUpdateSeq = 0;
+
   function updateSetting(patch, val) {
     if (typeof patch === "string" && patch) {
       patch = { [patch]: val };
@@ -853,10 +855,16 @@
     if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
       return Promise.resolve(null);
     }
+    const seq = ++settingsUpdateSeq;
+    const prevVals = {};
+    for (const k of Object.keys(patch)) {
+      prevVals[k] = state.settings[k];
+    }
     Object.assign(state.settings, patch);
     applyVisualSettings();
     return callBackend("update_settings", patch)
       .then((res) => {
+        if (seq !== settingsUpdateSeq) return res;
         if (res && res.engines) state.engines = res.engines;
         if (res && res.torrent_engines) {
           state.torrentEngines = res.torrent_engines;
@@ -875,7 +883,13 @@
         }
         return res;
       })
-      .catch((e) => showToast("Settings Error", e.message, "error"));
+      .catch((e) => {
+        if (seq === settingsUpdateSeq) {
+          Object.assign(state.settings, prevVals);
+          applyVisualSettings();
+        }
+        showToast("Settings Error", e.message, "error");
+      });
   }
 
   // ---------------- Live Sparkline & Telemetry ----------------

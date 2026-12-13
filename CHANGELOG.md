@@ -2,6 +2,35 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.9] — 2026-12-13
+
+### Native Multi-Chunk Fileq / Cloudflare Capture Fixes & Full-Codebase Audit Pass
+
+#### Fileq & Cloudflare-Protected Hoster Native Multi-Chunk Capture
+- **Eliminated `curl_cffi` Streaming Cutoffs & Cloudflare Header Mismatches (`aether_dl/net_utils.py`, `aether_dl/engine/http_multichunk.py`, `aether_dl/engine/http_single.py`):**
+  - Replaced `curl_cffi`'s wall-clock `timeout=(conn, read)` (which mapped to libcurl `CURLOPT_TIMEOUT_MS` and killed large multi-chunk transfers at 12 s / 30 s) with `timeout=None` + `CurlOpt.TIMEOUT_MS=0`, `CONNECTTIMEOUT_MS`, and `LOW_SPEED_LIMIT=1` / `LOW_SPEED_TIME=read_s` stall-only timeouts across both `CurlCffiHttpClient` and `_try_curl_cffi_stream()`.
+  - Stripped conflicting `Sec-CH-UA*` headers and `HeadlessChrome/` UA tokens when `curl_cffi` impersonates Chrome TLS/HTTP2, plus navigation-only headers (`Sec-Fetch-User`, `Upgrade-Insecure-Requests`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`) on `HEAD`/Range requests, and preserved redirect-hop `Set-Cookie` tokens via `resolved_cookie_header`.
+  - Enabled `prefer_cffi=True` in capture handoff probes (`_probe_with_optional_proxy`) and Stream-First Connection 0 (`quality_label == "Captured"`), added HTTP `503` promotion to Chrome-TLS `curl_cffi`, and deferred `mark_cffi_tls_host()` until binary headers are confirmed.
+  - Added cross-thread `_in_flight` deferred close on `CurlCffiHttpClient`, host-only vs subdomain cookie scoping without stripping `secure=True`, cross-origin `Cookie`/`Authorization` stripping on redirects, and `httpx.ProxyError` classification for libcurl proxy failures.
+- **CDP `POST -> 302 -> GET`, Subframe Attachments & Exact Pre-Intercept Bypass (`aether_dl/capture/chromium_manager.py`, `aether_dl/capture/policy.py`, `aether_dl/bridge.py`):**
+  - Populated `_recent_requests[req_id]` at `Response` stage too so `POST op=download2 -> 302 -> GET` redirects preserve `redirect_from_method == "POST"`, allowed `Response`-stage attachment interception in subframes, and handled `responseErrorReason` cleanly.
+  - Scoped negative-verdict and retry pre-intercept bypasses with `exact=True` (URL-specific instead of coarse registrable domain) so a single intermediate HTML page never poisons subsequent `*.fileq.net` CDN download URLs for 300 s.
+  - Passed full Chrome `userAgentMetadata` in `Emulation.setUserAgentOverride` (`--headless=new`), added same-host cached header fallback in `_handle_download_begin`, cancelled unverified 0-byte items on verdict timeout while resuming Chromium seamlessly, and guarded `_bind_allowed_target` / popup activation / `session_seq`-scoped status emissions.
+
+#### Full-Codebase Reliability, Security, Capture & UI Bug Fixes
+- **Engine, MEGA, Archives & Storage (`aether_dl/mega_engine.py`, `aether_dl/archives.py`, `aether_dl/engine/chunk_coordinator.py`, `aether_dl/engine/adapters.py`, `aether_dl/engine/manager.py`, `aether_dl/database.py`):**
+  - Prevented `stream_mega_file()` from silently returning success after repeated shifted HTTP 206 responses and fixed partial unbuffered `FileIO` write loops.
+  - Fixed `.7z` `kEncodedHeader` (`0x17`) encryption detection, read-only `py7zr` `f_entry.filename` rename on Windows, split-archive cancellation/fatal checks, `BaseException` cleanup of temporary joined archives, non-base64 `data:` URI binary decoding via `unquote_to_bytes()`, lock-ordered chunk coordinator updates, quota reconnect state cleanup, and `_recover_interrupted()` cookie scrubbing & disk size sync.
+- **Capture Assistant & WebKitGTK (`aether_dl/capture/js/flow_assistant_probe.js`, `domain_gate_prelude.js`, `webkit_manager.py`, `session_manager.py`):**
+  - Prevented cleared countdown nodes with static `data-seconds` from looping, skipped silent no-op double-submits on POST/verified-gate forms (raising `NOOP_RETRY_COOLDOWN_MS` to 5 s with `submit` hook & 6 s nav-pending TTL), removed unrelated search-form fallback in XFS `op=download2`, synced multi-label TLDs in `regDomain()`, and closed idle Chromium when routing to WebKitGTK.
+- **Bridge, Proxies, Cookies, Debrid, Updater, Resolvers & Torrents (`aether_dl/bridge.py`, `proxy_manager.py`, `cookies.py`, `debrid.py`, `updater.py`, `resolvers/`, `torrents/`):**
+  - Avoided blocking DNS lookups on capture route selection (`allow_dns_lookup=False`), validated capture availability/route support before mutating bypass state, fixed `_rpc_open_folder()` when `filename` does not exist on disk, invalidated Debrid domain cache on proxy changes, preserved `#` in proxy passwords while fixing `@` in `#fragment` labels, preserved shared-host active SOCKS5 relays, sanitized Netscape cookie control chars & float expiries, skipped PEP 691 `"yanked": ""` packages, added `MM:SS` cooldown matching & host-only cookie export in resolvers, fixed GoFile missing `#CHILD_ID` handling & MediaFire folder cooldown propagation, fixed `libtorrent`/`transmission` live runtime settings & `has_meta` completion guard, and fixed `bool` bencoding (`i1e`/`i0e`).
+- **Frontend UI & CSS (`aether_dl/ui/app.js`, `js/*.js`, `styles.css`):**
+  - Added warning toast on Paste & Grab when clipboard has no valid URLs, reconciled unfocused LinkGrabber filename edits & whitespace clears, added monotonic sequence & rollback on failed `updateSetting()`, switched away from Settings/Quotas/History on scheme-less drops into omnibar, added double-submit guard on Browser Capture modal, supported multi-token Cartesian ranges in Batch Pattern Generator, tracked concurrent SHA-256 hashes per item (`Set`), pruned stale `collapsedPackages`, and preserved `.dl-card.inspected` highlight ring in light/active states.
+- **Regression Coverage (`tests/test_v189_audit_and_fileq_fixes.py`):** Added 15 new regression tests covering Chrome-TLS streaming timeouts, CDP `POST -> 302` & subframe interception, exact bypass isolation, flow assistant POST/countdown hardening, MEGA shifted 206, 7z `0x17` headers, binary `data:` URIs, DB recovery scrubbing, proxy fragment/password parsing, Netscape cookie sanitization, PEP 691 yanked checks, `MM:SS` cooldowns, bencode bools, and folder opening (425/425 tests passing).
+
+---
+
 ## [1.8.8] — 2026-12-13
 
 ### Native Chrome-TLS Multi-Chunk Capture (`curl-cffi`), CDP Response-Stage Interception & Popunder Click-Retry

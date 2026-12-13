@@ -372,8 +372,10 @@ def detect_archive_encryption(
                 nh = tail_bytes[hdr_start - tail_start : hdr_end - tail_start]
         if not nh:
             return None
-        if nh[0:1] in (b"\x01", b"\x17"):
+        if nh[0:1] == b"\x01":
             return _has_7z_aes_coder(nh)
+        if nh[0:1] == b"\x17":
+            return True if _has_7z_aes_coder(nh) else None
         return None
 
     return None
@@ -731,7 +733,14 @@ def _safe_extract_py7zr(
             if is_win_mode and raw_fn:
                 san_fn, fn_changed = _sanitize_archive_member_for_windows(raw_fn)
                 if fn_changed and san_fn:
-                    f_entry.filename = san_fn
+                    f_info = getattr(f_entry, "_file_info", None)
+                    if isinstance(f_info, dict):
+                        f_info["filename"] = san_fn
+                    else:
+                        try:
+                            f_entry.filename = san_fn
+                        except AttributeError:
+                            pass
         ensure_space(dest_dir, total_uncompressed)
         if cancel_check is not None and cancel_check():
             raise _DownloadCancelled()
@@ -1393,6 +1402,7 @@ def _extract_archive_into(
                                             if inner_ok:
                                                 break
                                         if not inner_ok:
+                                            is_encrypted = is_encrypted or bool(inner_enc)
                                             last_exc = inner_last
                                             _cleanup_failed_dest()
                                             raise _password_failure_error()
@@ -1563,7 +1573,10 @@ def _extract_archive_into(
                                 except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
                                     raise
                                 except Exception as z_exc:
+                                    _abort_if_cancelled()
                                     last_exc = z_exc
+                                    if _is_non_password_fatal(z_exc):
+                                        raise
                                     if bsdtar_bin and (pw or not is_encrypted):
                                         _reset_dest_for_attempt()
                                         try:
@@ -1578,7 +1591,10 @@ def _extract_archive_into(
                                             )
                                             break
                                         except Exception as b_exc:
+                                            _abort_if_cancelled()
                                             last_exc = b_exc
+                                            if _is_non_password_fatal(b_exc):
+                                                raise
                             else:
                                 raise _password_failure_error()
                         elif joined_low.endswith(
@@ -1616,7 +1632,10 @@ def _extract_archive_into(
                                     except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
                                         raise
                                     except Exception as p7_exc:
+                                        _abort_if_cancelled()
                                         last_exc = p7_exc
+                                        if _is_non_password_fatal(p7_exc):
+                                            raise
                                 if bsdtar_bin and not is_encrypted and not pw:
                                     _reset_dest_for_attempt()
                                     try:
@@ -1627,12 +1646,15 @@ def _extract_archive_into(
                                         )
                                         break
                                     except Exception as b_exc:
+                                        _abort_if_cancelled()
                                         last_exc = b_exc
+                                        if _is_non_password_fatal(b_exc):
+                                            raise
                             else:
                                 raise _password_failure_error()
                         else:
                             raise RuntimeError("No 7-Zip / bsdtar extractor available for split archive")
-                    except Exception:
+                    except BaseException:
                         try:
                             _safe_unlink(joined_tmp)
                         except OSError:

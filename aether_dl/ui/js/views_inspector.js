@@ -673,6 +673,14 @@
     const nextHtml = htmlParts.join("");
     const nextDomSig = `${nextHtml}@@${Array.from(partialPackages).join("|")}`;
     if (!force && state.renderedGrabberDomSig === nextDomSig && container.children && container.children.length > 0) {
+      const byId = new Map(state.grabbed.map((g) => [g.id, g]));
+      container.querySelectorAll("[data-grab-name]").forEach((inp) => {
+        if (document.activeElement === inp) return;
+        const g = byId.get(inp.dataset.grabName);
+        if (g && typeof g.filename === "string" && inp.value !== g.filename) {
+          inp.value = g.filename;
+        }
+      });
       return;
     }
     closeGrabberSelectPortalIfOwned();
@@ -1055,8 +1063,8 @@
                   <span id="insp-sha-badge">${shaVerifyBadge}</span>
                 </div>
                 <input type="text" class="glass-input" id="insp-sha-expected" placeholder="${esc(t("inspector.sha_placeholder", "Paste expected SHA-256 to compare…"))}" value="${esc(state.shaExpected)}" style="margin-top:4px;font-size:12px" />`
-             : `<button class="glass-btn subtle" id="btn-insp-calc-sha" ${state.shaComputingId === item.id ? "disabled" : ""}>
-                  ${esc(state.shaComputingId === item.id ? t("inspector.sha_computing", "Computing SHA-256…") : t("inspector.sha_compute", "Compute SHA-256 Checksum"))}
+             : `<button class="glass-btn subtle" id="btn-insp-calc-sha" ${state.shaComputingIds.has(item.id) ? "disabled" : ""}>
+                  ${esc(state.shaComputingIds.has(item.id) ? t("inspector.sha_computing", "Computing SHA-256…") : t("inspector.sha_compute", "Compute SHA-256 Checksum"))}
                 </button>`}
          </div>`
       : "";
@@ -1227,12 +1235,11 @@
     if (calcShaBtn) {
       calcShaBtn.onclick = () => {
         const hashId = item.id;
-        state.shaComputingId = hashId;
+        if (state.shaComputingIds.has(hashId)) return;
+        state.shaComputingIds.add(hashId);
         renderInspector(true);
-        // The user may have switched to another download (or started hashing it) meanwhile:
-        // only release our own lock and only rebuild the inspector if it still shows this item.
         const settle = () => {
-          if (state.shaComputingId === hashId) state.shaComputingId = null;
+          state.shaComputingIds.delete(hashId);
           if (state.inspectedId === hashId) renderInspector(true);
         };
         callBackend("download_compute_sha256", { id: hashId })

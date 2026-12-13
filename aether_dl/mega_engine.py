@@ -1314,6 +1314,9 @@ def stream_mega_file(
                         if not range_ok:
                             # Shifted 206 slice: AES-CTR at counter 0 over it would write garbage at offset 0 —
                             # reset and retry the whole file without Range.
+                            last_exc = RuntimeError(
+                                "MEGA server repeatedly returned a mismatched Content-Range (HTTP 206)"
+                            )
                             force_full_restart = True
                             continue
                     offset = existing if append else 0
@@ -1372,14 +1375,22 @@ def stream_mega_file(
                                 plain_chunk = dec.update(bytes(enc_buf))
                                 enc_buf.clear()
                                 n_plain = len(plain_chunk)
+                                mv_fb = memoryview(plain_chunk)
                                 try:
-                                    fp_obj.write(plain_chunk)
+                                    sent = 0
+                                    while sent < n_plain:
+                                        wn = fp_obj.write(mv_fb[sent:])
+                                        if not wn or wn <= 0:
+                                            raise OSError("Short MEGA write returned 0 bytes")
+                                        sent += wn
                                 except OSError as io_exc:
+                                    mv_fb.release()
                                     if _is_disk_full_error(io_exc):
                                         raise _InsufficientDiskSpaceError(
                                             "Disk became full while writing MEGA download — free up space and retry."
                                         ) from io_exc
                                     raise
+                                mv_fb.release()
                                 head_slice = plain_chunk[: max(0, 8192 - len(head_buf))] if (
                                     not head_sent and on_head_bytes is not None and written < 8192
                                 ) else b""
@@ -1472,8 +1483,8 @@ def stream_mega_file(
                         return filename, total_size
                     time.sleep(0.15)
 
-    if last_exc is not None and not should_stop():
-        raise last_exc
+    if not should_stop():
+        raise last_exc if last_exc is not None else RuntimeError("MEGA stream did not complete")
     return filename, total_size
 
 

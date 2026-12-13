@@ -231,6 +231,44 @@ class LibtorrentSessionManager:
                             pass
             else:
                 self._safe_apply_lt_settings(self._ses, lt, settings)
+                for g, h in list(self._handles.items()):
+                    try:
+                        if not h.is_valid():
+                            continue
+                        if hasattr(h, "set_max_connections"):
+                            h.set_max_connections(peers_n)
+                        if sequential:
+                            self._sequential_gids.add(g)
+                            self._enable_sequential(h, lt)
+                        else:
+                            self._sequential_gids.discard(g)
+                            self._seq_applied_gids.discard(g)
+                            self._disable_sequential(h, lt)
+                    except Exception:
+                        pass
+
+    @staticmethod
+    def _disable_sequential(handle: Any, lt: Any) -> None:
+        if lt is not None and hasattr(lt, "torrent_flags") and hasattr(lt.torrent_flags, "sequential_download") and hasattr(handle, "unset_flags"):
+            handle.unset_flags(lt.torrent_flags.sequential_download)
+        elif hasattr(handle, "set_sequential_download"):
+            handle.set_sequential_download(False)
+        try:
+            if hasattr(handle, "torrent_file") and hasattr(handle, "piece_priority"):
+                ti = handle.torrent_file()
+                if ti is not None:
+                    num_p = int(ti.num_pieces())
+                    plen = max(16384, int(ti.piece_length()))
+                    head_n = min(num_p, max(1, (4 * 1024 * 1024 + plen - 1) // plen))
+                    tail_n = min(num_p, max(1, (2 * 1024 * 1024 + plen - 1) // plen))
+                    for p_idx in range(head_n):
+                        if handle.piece_priority(p_idx) == 7:
+                            handle.piece_priority(p_idx, 4)
+                    for p_idx in range(max(head_n, num_p - tail_n), num_p):
+                        if handle.piece_priority(p_idx) == 7:
+                            handle.piece_priority(p_idx, 4)
+        except Exception:
+            pass
 
     @staticmethod
     def _enable_sequential(handle: Any, lt: Any) -> None:
@@ -589,10 +627,8 @@ class LibtorrentSessionManager:
                                 self._enable_sequential(h, lt)
                         else:
                             self._sequential_gids.discard(g)
-                            if lt is not None and hasattr(lt, "torrent_flags") and hasattr(lt.torrent_flags, "sequential_download") and hasattr(h, "unset_flags"):
-                                h.unset_flags(lt.torrent_flags.sequential_download)
-                            elif hasattr(h, "set_sequential_download"):
-                                h.set_sequential_download(False)
+                            self._seq_applied_gids.discard(g)
+                            self._disable_sequential(h, lt)
                     except Exception:
                         pass
             self._safe_apply_lt_settings(self._ses, lt, patch)

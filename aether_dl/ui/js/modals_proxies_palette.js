@@ -1081,22 +1081,32 @@
     const inp = $("#capture-url-input");
     const openBtn = $("#btn-cap-open");
     const capSeq = modalSessionSeq;
+    let submitting = false;
     const submit = () => {
+      if (submitting) return;
       const url = inp.value.trim();
       if (!url) return;
+      submitting = true;
       if (openBtn) openBtn.disabled = true;
       callBackend("capture_open_url", { url })
         .then(() => {
+          submitting = false;
           if (modalSessionSeq === capSeq) closeModal();
         })
         .catch((e) => {
+          submitting = false;
           if (openBtn && openBtn.isConnected !== false) openBtn.disabled = false;
           showToast("Capture Error", redactProxyDisplay(e.message), "error");
         });
     };
     $("#btn-cap-cancel").onclick = closeModal;
     openBtn.onclick = submit;
-    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submit();
+      }
+    });
     setTimeout(() => inp.focus(), 40);
   }
 
@@ -1121,9 +1131,14 @@
     let validPattern = false;
     const updatePreview = () => {
       const val = patIn.value.trim();
-      const hasValidScheme = /^(?:https?|ftps?|hxxps?):\/\/\S+/i.test(val);
-      const m = val.match(/\[(\d{1,5})-(\d{1,5})\]/);
-      if (!m || !hasValidScheme) {
+      const hasValidScheme = /^(?:https?|ftps?|hxxps?):\/\/\S+$/i.test(val);
+      const tokenRe = /\[(\d{1,5})-(\d{1,5})\]/g;
+      const tokens = [];
+      let tm;
+      while ((tm = tokenRe.exec(val)) !== null) {
+        tokens.push({ raw: tm[0], index: tm.index, s: Number(tm[1]), e: Number(tm[2]), w: tm[1].startsWith("0") ? tm[1].length : 0 });
+      }
+      if (!tokens.length || !hasValidScheme) {
         validPattern = false;
         grabBtn.disabled = true;
         dlBtn.disabled = true;
@@ -1134,26 +1149,42 @@
             : t("modal.batch.hint_token", "Add a range token like [01-10] inside the URL.");
         return;
       }
-      const s = Number(m[1]);
-      const e = Number(m[2]);
-      const w = m[1].startsWith("0") ? m[1].length : 0;
-      if (e < s || e - s + 1 > 200) {
-        validPattern = false;
-        grabBtn.disabled = true;
-        dlBtn.disabled = true;
-        preview.textContent = t("modal.batch.hint_range", "Range must be between 1 and 200 items.");
-        return;
+      let totalCount = 1;
+      for (const tk of tokens) {
+        const span = tk.e - tk.s + 1;
+        if (tk.e < tk.s || span < 1 || totalCount * span > 200) {
+          validPattern = false;
+          grabBtn.disabled = true;
+          dlBtn.disabled = true;
+          preview.textContent = t("modal.batch.hint_range", "Range must be between 1 and 200 items.");
+          return;
+        }
+        totalCount *= span;
       }
       validPattern = true;
       grabBtn.disabled = false;
       dlBtn.disabled = false;
       const sample = [];
-      for (let i = s; i <= Math.min(e, s + 4); i++) {
-        const tok = w ? String(i).padStart(w, "0") : String(i);
-        sample.push(val.replace(m[0], tok));
+      const curVals = tokens.map((tk) => tk.s);
+      for (let n = 0; n < Math.min(totalCount, 5); n++) {
+        let out = "";
+        let cursor = 0;
+        for (let idx = 0; idx < tokens.length; idx++) {
+          const tk = tokens[idx];
+          out += val.slice(cursor, tk.index);
+          out += tk.w ? String(curVals[idx]).padStart(tk.w, "0") : String(curVals[idx]);
+          cursor = tk.index + tk.raw.length;
+        }
+        out += val.slice(cursor);
+        sample.push(out);
+        for (let idx = tokens.length - 1; idx >= 0; idx--) {
+          curVals[idx]++;
+          if (curVals[idx] <= tokens[idx].e) break;
+          curVals[idx] = tokens[idx].s;
+        }
       }
-      if (e - s + 1 > 5) {
-        sample.push(t("modal.batch.total_urls", "… ({count} total URLs)", { count: e - s + 1 }));
+      if (totalCount > 5) {
+        sample.push(t("modal.batch.total_urls", "… ({count} total URLs)", { count: totalCount }));
       }
       preview.innerHTML = sample.map((l) => `<div>${esc(l)}</div>`).join("");
     };
@@ -1578,6 +1609,12 @@
     } else if (name === "grabber_updated") {
       state.grabbed = payload.grabbed || [];
       state.analyzingCount = payload.analyzing_count || 0;
+      if (state.collapsedPackages && state.collapsedPackages.size) {
+        const livePkgs = new Set(state.grabbed.map((g) => g.package_name || "General"));
+        for (const p of Array.from(state.collapsedPackages)) {
+          if (!livePkgs.has(p)) state.collapsedPackages.delete(p);
+        }
+      }
       updateBadges();
       renderGrabber(false);
     } else if (name === "settings_updated") {

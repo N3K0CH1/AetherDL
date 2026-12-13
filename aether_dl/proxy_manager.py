@@ -517,65 +517,72 @@ def parse_proxy_line(line: str) -> dict[str, Any] | None:
             return None
 
         # Support non-standard provider export format: scheme://host:port:user:pass (never split '#' in pass!)
-        if "@" not in rest and rest.startswith("["):
-            m_v6_4 = re.match(r"^\[([^\]]+)\]:(\d+):([^:]*):(.*)$", rest)
-            if m_v6_4:
-                hp = _parse_host_port(f"[{m_v6_4.group(1)}]:{m_v6_4.group(2)}")
-                if hp is None:
-                    return None
-                host, port = hp
-                username = m_v6_4.group(3)
-                password = m_v6_4.group(4)
-            else:
-                if "#" in rest:
-                    rest, frag = rest.split("#", 1)
+        m_v6_4 = re.match(r"^\[([^\]]+)\]:(\d+):([^:]*):(.*)$", rest) if rest.startswith("[") else None
+        m_v4_4 = (
+            re.match(r"^([^:@/#]+):(\d+):([^:@/#]*):(.*)$", rest)
+            if (not rest.startswith("[") and rest.count(":") >= 3)
+            else None
+        )
+        if m_v6_4 is not None:
+            hp = _parse_host_port(f"[{m_v6_4.group(1)}]:{m_v6_4.group(2)}")
+            if hp is None:
+                return None
+            host, port = hp
+            username = m_v6_4.group(3)
+            password = m_v6_4.group(4)
+        elif m_v4_4 is not None:
+            hp = _parse_host_port(f"{m_v4_4.group(1)}:{m_v4_4.group(2)}")
+            if hp is None:
+                return None
+            host, port = hp
+            username = m_v4_4.group(3)
+            password = m_v4_4.group(4)
+        else:
+            # Strip trailing #fragment ONLY when the prefix before '#' is already a valid authority[/path]
+            # so literal '#' inside passwords (socks5://user:p#ss@host:port) is preserved while '@' inside
+            # fragments (http://host:port#tag@office) is never misparsed as userinfo@hostport.
+            def _is_valid_authority_prefix(prefix: str) -> bool:
+                if "@" in prefix:
+                    _u, _after_at = prefix.rsplit("@", 1)
+                    _hp_cand = _after_at.split("/", 1)[0].strip()
+                    return _parse_host_port(_hp_cand) is not None
+                _hp_cand = prefix.split("/", 1)[0].strip()
+                return _parse_host_port(_hp_cand) is not None
+
+            search_end = len(rest)
+            while True:
+                h_idx = rest.rfind("#", 0, search_end)
+                if h_idx < 0:
+                    break
+                cand_prefix = rest[:h_idx].strip()
+                if _is_valid_authority_prefix(cand_prefix):
+                    frag = rest[h_idx + 1 :]
+                    rest = cand_prefix
                     if not custom_label and frag.strip():
                         custom_label = frag.strip()
-                rest_hp = rest.split("/", 1)[0].strip()
-                hp = _parse_host_port(rest_hp)
+                    break
+                search_end = h_idx
+
+            if "@" in rest:
+                userinfo, hostport = rest.rsplit("@", 1)
+                if "/" in hostport:
+                    hostport = hostport.split("/", 1)[0]
+                hp = _parse_host_port(hostport.strip())
                 if hp is None:
                     return None
                 host, port = hp
-        elif "@" not in rest and not rest.startswith("[") and rest.count(":") >= 3:
-            cparts = rest.split(":", 3)
-            if cparts[1].isdigit():
-                hp = _parse_host_port(f"{cparts[0]}:{cparts[1]}")
+                if ":" in userinfo:
+                    u_raw, p_raw = userinfo.split(":", 1)
+                else:
+                    u_raw, p_raw = userinfo, ""
+                username = unquote(u_raw)
+                password = unquote(p_raw)
+            else:
+                authority = rest.split("/", 1)[0].strip()
+                hp = _parse_host_port(authority)
                 if hp is None:
                     return None
                 host, port = hp
-                username = cparts[2]
-                password = cparts[3]
-            else:
-                return None
-        elif "@" in rest:
-            userinfo, hostport = rest.rsplit("@", 1)
-            if "#" in hostport:
-                hostport, frag = hostport.split("#", 1)
-                if not custom_label and frag.strip():
-                    custom_label = frag.strip()
-            if "/" in hostport:
-                hostport = hostport.split("/", 1)[0]
-            hp = _parse_host_port(hostport)
-            if hp is None:
-                return None
-            host, port = hp
-            if ":" in userinfo:
-                u_raw, p_raw = userinfo.split(":", 1)
-            else:
-                u_raw, p_raw = userinfo, ""
-            username = unquote(u_raw)
-            password = unquote(p_raw)
-        else:
-            if "#" in rest:
-                rest, frag = rest.split("#", 1)
-                if not custom_label and frag.strip():
-                    custom_label = frag.strip()
-            if "/" in rest:
-                rest = rest.split("/", 1)[0]
-            hp = _parse_host_port(rest)
-            if hp is None:
-                return None
-            host, port = hp
     elif "@" in raw:
         userinfo, hostport = raw.rsplit("@", 1)
         hp = _parse_host_port(hostport)
@@ -2359,7 +2366,7 @@ class ProxyManager:
             self._dual_stack_route_ids(
                 settings, eff_hk, url, target_url=target_url, now=now, allow_dns_lookup=allow_dns_lookup
             )
-            if mode == "auto_rotate"
+            if (mode == "auto_rotate" and any(ds_id not in excluded for ds_id in DUAL_STACK_DIRECT_IDS))
             else []
         )
 
@@ -2558,14 +2565,46 @@ class ProxyManager:
         to_close: list[LocalSocksHttpRelay] = []
         h_low = host.lower()
         p_int = int(port)
+        active_creds: set[tuple[str, str]] = set()
+        has_active_rotating = False
+        try:
+            with self._lock:
+                for p in self.db.list_proxies():
+                    if not p.get("enabled", True):
+                        continue
+                    if str(p.get("host") or "").lower() != h_low or int(p.get("port") or 0) != p_int:
+                        continue
+                    u_str = str(p.get("username") or "")
+                    pw_str = str(p.get("password") or "")
+                    active_creds.add((u_str, pw_str))
+                    if "{" in u_str or "{" in pw_str:
+                        has_active_rotating = True
+        except Exception:
+            pass
+
+        def _should_keep(k: tuple[str, int, str, str, bool]) -> bool:
+            if (k[2], k[3]) in active_creds:
+                return True
+            if has_active_rotating:
+                return True
+            return False
+
         with self._relay_lock:
-            keys = [k for k in self._relays if k[0].lower() == h_low and int(k[1]) == p_int]
+            keys = [
+                k
+                for k in self._relays
+                if k[0].lower() == h_low and int(k[1]) == p_int and not _should_keep(k)
+            ]
             for k in keys:
                 r = self._relays.pop(k, None)
                 if r is not None:
                     to_close.append(r)
         with _GLOBAL_RELAY_LOCK:
-            g_keys = [k for k in _GLOBAL_RELAYS if k[0].lower() == h_low and int(k[1]) == p_int]
+            g_keys = [
+                k
+                for k in _GLOBAL_RELAYS
+                if k[0].lower() == h_low and int(k[1]) == p_int and not _should_keep(k)
+            ]
             for k in g_keys:
                 gr = _GLOBAL_RELAYS.pop(k, None)
                 if gr is not None:

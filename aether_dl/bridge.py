@@ -480,6 +480,7 @@ class Bridge:
                 is_debrid=self._is_debrid_cdn_url(url),
                 exclude_routes=cap_excluded,
                 preferred_route_id="" if pref_id in DUAL_STACK_DIRECT_IDS else pref_id,
+                allow_dns_lookup=False,
             )
             if route.route_id in DUAL_STACK_DIRECT_IDS:
                 route = RouteSpec.direct()
@@ -683,6 +684,7 @@ class Bridge:
 
     def _reconcile_all_proxy_routes(self) -> None:
         """Reconcile both LinkGrabber staged items and DownloadManager items/quotas on proxy changes."""
+        invalidate_domain_cache()
         self._reconcile_grabbed_routes()
         reconcile_dl = getattr(self.downloader, "reconcile_proxy_routes", None)
         if callable(reconcile_dl):
@@ -823,12 +825,13 @@ class Bridge:
                     if match_d.get("quality_label") == "Captured":
                         skip_preintercept = True
                         matched_resolved_url = str(match_d.get("resolved_url") or "")
-            if skip_preintercept:
-                mark_preintercept_bypass(cap_url)
-                if matched_resolved_url:
-                    mark_preintercept_bypass(matched_resolved_url)
             use_hidden = hidden_req and should_use_hidden_first(cap_url, err_hint)
             unwrap_flag = bool(payload.get("unwrap_mode", False))
+            has_open_win = hasattr(self.window, "open_capture_window")
+            has_cap_mgr = getattr(self.window, "capture_manager", None) is not None
+            if not has_open_win and not has_cap_mgr:
+                self._reply(req_id, False, error="Capture browser is unavailable in this environment.")
+                return
             try:
                 route_spec, chromium_ep = self._select_capture_route(
                     cap_url,
@@ -842,10 +845,32 @@ class Bridge:
             except Exception as exc:
                 self._reply(req_id, False, error=self._redact_bridge_error(str(exc)))
                 return
+            cur_cap_mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
+            if has_open_win:
+                open_fn_check = self.window.open_capture_window
+                if not callable_accepts_kwarg(open_fn_check, "route_spec") and (
+                    not route_spec.is_direct or cur_cap_mode == "always_proxy"
+                ):
+                    err_msg = "Capture window cannot honor the selected proxy route; refusing direct launch."
+                    self.emit_event(
+                        "toast",
+                        {
+                            "type": "error",
+                            "title": "Capture Proxy Error",
+                            "message": err_msg,
+                        },
+                    )
+                    self._reply(req_id, False, error=err_msg)
+                    return
+            if skip_preintercept:
+                if matched_resolved_url:
+                    mark_preintercept_bypass(matched_resolved_url, exact=True)
+                elif payload.get("skip_preintercept"):
+                    mark_preintercept_bypass(cap_url, exact=True)
             eff_save = str(payload.get("save_dir") or self.settings.download_dir)
 
             def _open_cap() -> bool:
-                if hasattr(self.window, "open_capture_window"):
+                if has_open_win:
                     open_fn = self.window.open_capture_window
                     cap_kw: dict[str, Any] = {
                         "save_dir": eff_save,
@@ -855,24 +880,12 @@ class Bridge:
                         "unwrap_mode": unwrap_flag,
                         "skip_preintercept": skip_preintercept,
                     }
-                    cur_cap_mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
-                    accepts_route = callable_accepts_kwarg(open_fn, "route_spec")
-                    if accepts_route:
+                    if callable_accepts_kwarg(open_fn, "route_spec"):
                         cap_kw["route_spec"] = route_spec
-                    elif not route_spec.is_direct or cur_cap_mode == "always_proxy":
-                        self.emit_event(
-                            "toast",
-                            {
-                                "type": "error",
-                                "title": "Capture Proxy Error",
-                                "message": "Capture window cannot honor the selected proxy route; refusing direct launch.",
-                            },
-                        )
-                        return False
                     if callable_accepts_kwarg(open_fn, "chromium_proxy_endpoint"):
                         cap_kw["chromium_proxy_endpoint"] = chromium_ep
                     open_fn(cap_url, **cap_kw)
-                elif getattr(self.window, "capture_manager", None) is not None:
+                elif has_cap_mgr:
                     self.window.capture_manager.open_url(
                         cap_url,
                         save_dir=eff_save,
@@ -887,8 +900,7 @@ class Bridge:
                     )
                 return False
 
-            if hasattr(self.window, "open_capture_window") or getattr(self.window, "capture_manager", None) is not None:
-                self._run_on_ui(_open_cap)
+            self._run_on_ui(_open_cap)
             self._reply(req_id, True, {"opened": True, "route_id": route_spec.route_id})
             return
 
@@ -1651,12 +1663,15 @@ class Bridge:
         path = Path(raw_path or self.settings.download_dir)
         if not path.exists() and path.suffix.lower() == ".torrent" and path.with_suffix("").exists():
             path = path.with_suffix("")
+        matched_item = False
         if extra_fname and path.is_dir():
             cand_f = path / extra_fname
             if cand_f.exists():
                 path = cand_f
+                matched_item = True
             elif cand_f.suffix.lower() == ".torrent" and cand_f.with_suffix("").exists():
                 path = cand_f.with_suffix("")
+                matched_item = True
         if path.is_file():
             if reveal_in_file_manager(path):
                 return {"ok": True}
@@ -1665,7 +1680,7 @@ class Bridge:
             raise RuntimeError("No file manager found to reveal this file")
         is_item_dir = False
         if path.is_dir():
-            if extra_fname:
+            if matched_item:
                 is_item_dir = True
             elif item_dict is not None:
                 item_save_dir = Path(item_sdir)
@@ -2250,9 +2265,12 @@ class Bridge:
                 found = analyze_url(target_url, **analyze_kwargs, **route_extra_kw, **policy_kw)
                 if no_healthy_proxy_exc is not None:
                     has_debrid_item = any(
-                        it.speed_tier == "debrid"
-                        or it.package_name.startswith("Debrid (")
-                        or any(f.get("label") == "Debrid Direct" for f in (it.formats or []))
+                        it.status != "error"
+                        and (
+                            it.speed_tier == "debrid"
+                            or it.package_name.startswith("Debrid (")
+                            or any(f.get("label") == "Debrid Direct" for f in (it.formats or []))
+                        )
                         for it in found
                     )
                     if not has_debrid_item:
@@ -2266,7 +2284,7 @@ class Bridge:
                 for item in found:
                     if not item.save_dir:
                         item.save_dir = target_save_dir
-                    item_is_debrid = (
+                    item_is_debrid = item.status != "error" and (
                         item.speed_tier == "debrid"
                         or item.package_name.startswith("Debrid (")
                         or any(f.get("label") == "Debrid Direct" for f in (item.formats or []))
@@ -2685,7 +2703,7 @@ class Bridge:
                     grabbed_id=grabbed_id,
                     reset_rotation_state=True,
                 )
-            except NoHealthyProxyError as exc:
+            except Exception as exc:
                 self.emit_event(
                     "toast",
                     {
@@ -2796,6 +2814,7 @@ class Bridge:
                     is_debrid=self._is_debrid_cdn_url(orig_url),
                     exclude_routes=cap_tried_routes,
                     allow_direct_fallback=(False if (strict_proxy or "direct" in cap_tried_routes) else None),
+                    allow_dns_lookup=False,
                 )
                 if cand.route_id not in cap_tried_routes and (
                     not cand.is_direct or ("direct" not in cap_tried_routes and not strict_proxy)
@@ -2804,6 +2823,22 @@ class Bridge:
             except NoHealthyProxyError:
                 next_route = None
 
+        next_ep: tuple[str, str, str] | None = None
+        if next_route is not None and not next_route.is_direct and next_route.proxy_url:
+            try:
+                next_ep = pm.ensure_chromium_proxy_endpoint(next_route)
+            except Exception as exc:
+                self.emit_event(
+                    "toast",
+                    {
+                        "type": "warning",
+                        "title": "Capture Proxy Rotation Failed",
+                        "message": self._redact_bridge_error(str(exc), extra_route=next_route)[:200],
+                    },
+                )
+                next_route = None
+                next_ep = None
+
         if next_route is not None:
             with self._capture_rot_lock:
                 cur_tried, cur_cnt = self._capture_rot_state.get(rot_key, (tried_routes, rot_count))
@@ -2811,12 +2846,6 @@ class Bridge:
                 updated_tried.add(next_route.route_id)
                 self._capture_rot_state[rot_key] = (updated_tried, int(cur_cnt) + 1)
 
-            next_ep: tuple[str, str, str] | None = None
-            if not next_route.is_direct and next_route.proxy_url:
-                try:
-                    next_ep = pm.ensure_chromium_proxy_endpoint(next_route)
-                except Exception:
-                    next_ep = None
             next_label = (
                 "Direct"
                 if next_route.is_direct

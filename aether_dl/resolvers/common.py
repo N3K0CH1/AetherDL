@@ -77,7 +77,7 @@ _COOLDOWN_CUE_RE = re.compile(
         |(?:cooldown|wait\s+time|waiting\s+time)(?:\s+timer)?(?:\s+is)?(?:\s+active)?\s*[:\-–—]?\s*(?:wait\s+)?
     )\s*:?\s*
     (?P<dur>
-        (?:\d{1,2}:\d{2}:\d{2})
+        (?:\d{1,2}:\d{2}(?::\d{2})?)(?!\d)
         |(?:\d+\s*(?:hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b
             (?:[\s,]+(?:and\s+)?\d+\s*(?:hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b){0,2})
     )""",
@@ -508,10 +508,21 @@ def _export_client_cookies(client: httpx.Client, target_url: str, *extra_hosts: 
             cname = str(getattr(c, "name", "") or "")
             if not cname:
                 continue
-            dom = str(getattr(c, "domain", "") or "").lstrip(".").lower()
+            raw_dom = str(getattr(c, "domain", "") or "").lower()
+            dom = raw_dom.lstrip(".")
             if not dom:
                 continue
-            if not any(h == dom or h.endswith(f".{dom}") for h in allowed_hosts):
+            is_host_only = not (
+                getattr(c, "domain_initial_dot", False)
+                or raw_dom.startswith(".")
+                or getattr(c, "domain_specified", False)
+            )
+            host_matches = (
+                (lambda h, d=dom: h == d)
+                if is_host_only
+                else (lambda h, d=dom: h == d or h.endswith(f".{d}"))
+            )
+            if not any(host_matches(h) for h in allowed_hosts):
                 continue
             exp = getattr(c, "expires", None)
             if exp is not None and exp < now_ts:
@@ -519,11 +530,15 @@ def _export_client_cookies(client: httpx.Client, target_url: str, *extra_hosts: 
             if getattr(c, "secure", False) and not target_is_https:
                 continue
             cpath = str(getattr(c, "path", "/") or "/")
-            if target_host and (target_host == dom or target_host.endswith(f".{dom}")):
+            matches_target_host = bool(target_host and host_matches(target_host))
+            if matches_target_host:
                 if cpath != "/" and not (
                     target_path == cpath or target_path.startswith(cpath.rstrip("/") + "/")
                 ):
                     continue
+            elif cpath != "/":
+                # When matching only via extra_hosts (e.g. parent page host), skip path-scoped cookies
+                continue
             matched.append((len(cpath), len(dom), cname, str(getattr(c, "value", "") or "")))
     except Exception:
         return ""

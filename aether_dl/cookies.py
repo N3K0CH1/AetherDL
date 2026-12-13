@@ -15,6 +15,7 @@ import copy
 import errno
 import hashlib
 import http.cookiejar
+import math
 import os
 import sys
 import threading
@@ -727,16 +728,28 @@ def save_capture_cookies(cookies: list[dict[str, Any]]) -> None:
                         str(ck.value or ""),
                     )
         for item in cookies:
-            domain = str(item.get("domain") or "").strip()
-            name = str(item.get("name") or "").strip()
-            if not domain or not name:
+            raw_domain = str(item.get("domain") or "").strip()
+            raw_name = str(item.get("name") or "").strip()
+            if not raw_domain or not raw_name:
                 continue
-            path_val = str(item.get("path") or "/") or "/"
+            if any(ch in raw_domain for ch in ("\t", "\r", "\n")) or any(ch in raw_name for ch in ("\t", "\r", "\n")):
+                continue
+            domain = raw_domain
+            name = raw_name
+            path_val = (
+                str(item.get("path") or "/")
+                .replace("\t", "")
+                .replace("\r", "")
+                .replace("\n", "")
+                .strip()
+                or "/"
+            )
             val = str(item.get("value") or "").replace("\t", " ").replace("\r", "").replace("\n", "")
             secure = bool(item.get("secure"))
             http_only = bool(item.get("http_only"))
             try:
-                expires = max(0, int(item.get("expires") or 0))
+                exp_f = float(item.get("expires") or 0)
+                expires = max(0, int(exp_f)) if math.isfinite(exp_f) else 0
             except (TypeError, ValueError, OverflowError):
                 expires = 0
             if expires > 0 and expires < now_ts:

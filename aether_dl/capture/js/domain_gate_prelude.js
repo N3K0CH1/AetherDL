@@ -234,7 +234,16 @@
     const parts = h.split('.').filter(Boolean);
     if (parts.length <= 2) return h;
     const tail2 = parts.slice(-2).join('.');
-    if (['co.uk', 'org.uk', 'com.au', 'co.jp', 'com.br', 'com.sg', 'us.to'].includes(tail2) && parts.length >= 3) {
+    const MULTI_LABEL_TLDS = [
+      'co.uk', 'org.uk', 'ac.uk', 'gov.uk',
+      'com.au', 'net.au', 'org.au',
+      'co.jp', 'ne.jp', 'or.jp',
+      'com.br', 'net.br', 'org.br',
+      'co.nz', 'co.za', 'co.in', 'com.cn', 'com.tw', 'com.hk', 'com.sg',
+      'com.mx', 'com.ar', 'com.tr', 'com.ua', 'com.pl',
+      'us.to'
+    ];
+    if (MULTI_LABEL_TLDS.includes(tail2) && parts.length >= 3) {
       return parts.slice(-3).join('.');
     }
     return tail2;

@@ -84,6 +84,7 @@
           .then((r) => {
             if (r && r.count > 0) switchView("grabber");
             else if (!r || r.empty_clipboard) showToast("Clipboard Empty", "No URLs found in your clipboard.", "warning");
+            else showToast("No Valid URLs Found", "Clipboard did not contain any supported links.", "warning");
           })
           .catch((err) => showToast("Paste Failed", err.message, "error"));
         break;
@@ -1299,8 +1300,13 @@
       if (nameIn) {
         const gid = nameIn.dataset.grabName;
         const gItem = state.grabbed.find((x) => x.id === gid);
-        if (gItem) gItem.filename = nameIn.value;
-        const p = callBackend("grabber_update_item", { id: gid, filename: nameIn.value })
+        const trimmedName = String(nameIn.value || "").trim();
+        if (!trimmedName) {
+          if (gItem) nameIn.value = gItem.filename || "";
+          return;
+        }
+        if (gItem) gItem.filename = trimmedName;
+        const p = callBackend("grabber_update_item", { id: gid, filename: trimmedName })
           .catch(() => {})
           .finally(() => {
             if (pendingGrabNamePromises.get(gid) === p) pendingGrabNamePromises.delete(gid);

@@ -23,6 +23,7 @@ from bs4 import BeautifulSoup
 from ..models import GrabbedItem
 from ..net_utils import (
     USER_AGENT,
+    callable_accepts_kwarg,
     detect_captcha_or_challenge,
     extract_probe_info,
     filename_from_url,
@@ -215,9 +216,12 @@ def _resolve_mediafire(
                                     _ORIG_RESOLVE_MEDIAFIRE_FILE,
                                     "aether_dl.resolvers.filehosters",
                                 )
-                                resolved_item = mf_file_fn(
-                                    file_page, sub_cli, cookies=local_cookies, proxy_url=proxy_url
-                                )
+                                mf_kw: dict[str, Any] = {"cookies": local_cookies, "proxy_url": proxy_url}
+                                if callable_accepts_kwarg(mf_file_fn, "raise_on_cooldown"):
+                                    mf_kw["raise_on_cooldown"] = raise_on_cooldown
+                                resolved_item = mf_file_fn(file_page, sub_cli, **mf_kw)
+                        except HostCooldownDetected:
+                            raise
                         except Exception as exc:
                             _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                             return _make_error_item(
@@ -508,7 +512,7 @@ def _resolve_gofile(url: str, cookies: Any = None, *, proxy_url: str | None = No
                 return [_make_error_item(url, "GoFile", "GoFile folder is password-protected — click 'Verify in App' to unlock and download.", can_open_browser=True)]
 
             root_pkg = sanitize_filename(str(root_data.get("name") or "GoFile"), "GoFile")
-            items = parse_gofile_response(res_json, token, clean_page_url)
+            items = parse_gofile_response(res_json, token, clean_page_url, force_fragment=bool(wanted_child))
 
             # Recurse into nested GoFile subfolders (bounded depth & count)
             visited_folders: set[str] = {content_id}
@@ -545,6 +549,14 @@ def _resolve_gofile(url: str, cookies: Any = None, *, proxy_url: str | None = No
                     matched = [it for it in items if it.url.endswith(f"#{wanted_child}")]
                     if matched:
                         return matched
+                    return [
+                        _make_error_item(
+                            url,
+                            "GoFile",
+                            f"GoFile item #{wanted_child} was not found in this folder.",
+                            can_open_browser=True,
+                        )
+                    ]
                 return items
             status = res_json.get("status", "unknown")
             return [_make_error_item(url, "GoFile", f"GoFile returned status: {status}", can_open_browser=True)]

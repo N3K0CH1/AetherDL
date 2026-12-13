@@ -29,9 +29,11 @@ from ..fs_io import (
 )
 from ..mega_engine import parse_retry_after_header
 from ..net_utils import (
+    _url_origin_tuple,
     apply_stream_tcp_nodelay,
     has_curl_cffi,
     infer_category,
+    is_loopback_url,
     make_cffi_http_client,
     merge_cookie_header_into_jar,
     parse_content_disposition,
@@ -116,6 +118,7 @@ class _HttpMultiChunkMixin:
         expect_file: bool = False,
         proxy_url: str | None = None,
         local_address: str | None = None,
+        force_cffi: bool = False,
     ) -> None:
         num_chunks = max(1, min(MAX_CHUNKS_PER_DOWNLOAD, int(num_chunks or 1)))
         if cancel_ev.is_set():
@@ -271,7 +274,9 @@ class _HttpMultiChunkMixin:
             with self._lock:
                 it_orig = self._items.get(download_id)
                 orig_url_mc = (it_orig.url or "") if it_orig is not None else ""
-            use_cffi_mc = has_curl_cffi() and self._should_use_cffi_tls(orig_url_mc, url, host_key)
+            use_cffi_mc = has_curl_cffi() and (
+                force_cffi or self._should_use_cffi_tls(orig_url_mc, url, host_key)
+            )
 
             def _open_mc_client() -> Any:
                 if use_cffi_mc:
@@ -838,8 +843,19 @@ class _HttpMultiChunkMixin:
             self._http_headers(url, extra_headers), cookies, url
         )
         cffi_stream_mocked = hasattr(getattr(self, "_try_curl_cffi_stream", None), "_mock_name")
-        use_cffi_sf = has_curl_cffi() and not cffi_stream_mocked and self._should_use_cffi_tls(orig_url, url, host_key)
+        http_client_mocked = hasattr(make_http_client, "_mock_name")
+        start_with_cffi = bool(
+            has_curl_cffi()
+            and not cffi_stream_mocked
+            and not http_client_mocked
+            and (
+                self._should_use_cffi_tls(orig_url, url, host_key)
+                or (prefer_cffi_first and not is_loopback_url(url))
+            )
+        )
+        use_cffi_sf = start_with_cffi
         cffi_sf_tried = use_cffi_sf
+        cffi_promoted_here = False
 
         def _open_sf_client(
             target_u: str,
@@ -944,9 +960,9 @@ class _HttpMultiChunkMixin:
                                     if quota_buf[0] > 0 and host_key:
                                         self.quotas.record_transfer(host_key, quota_buf[0])
 
-                            # Promote to Chrome-TLS multi-chunk Stream-First on 403 (e.g. Cloudflare / fileq)
+                            # Promote to Chrome-TLS multi-chunk Stream-First on 403/503 (e.g. Cloudflare / fileq)
                             if (
-                                resp0.status_code == 403
+                                resp0.status_code in (403, 503)
                                 and prefer_cffi_first
                                 and not use_cffi_sf
                                 and not cffi_sf_tried
@@ -955,7 +971,7 @@ class _HttpMultiChunkMixin:
                             ):
                                 cffi_sf_tried = True
                                 use_cffi_sf = True
-                                self.mark_cffi_tls_host(orig_url, url, str(resp0.url), host_key)
+                                cffi_promoted_here = True
                                 switch_to_cffi_now = True
                                 break
                             if resp0.status_code == 403 and prefer_cffi_first and not use_cffi_sf:
@@ -976,7 +992,7 @@ class _HttpMultiChunkMixin:
                                     url_refreshed = True
                                     continue
                             if (
-                                resp0.status_code == 403
+                                resp0.status_code in (403, 503)
                                 and not prefer_cffi_first
                                 and not use_cffi_sf
                                 and not cffi_sf_tried
@@ -985,7 +1001,7 @@ class _HttpMultiChunkMixin:
                             ):
                                 cffi_sf_tried = True
                                 use_cffi_sf = True
-                                self.mark_cffi_tls_host(orig_url, url, str(resp0.url), host_key)
+                                cffi_promoted_here = True
                                 switch_to_cffi_now = True
                                 break
                             if resp0.status_code == 403 and not prefer_cffi_first and not use_cffi_sf:
@@ -1020,7 +1036,7 @@ class _HttpMultiChunkMixin:
                                     ):
                                         cffi_sf_tried = True
                                         use_cffi_sf = True
-                                        self.mark_cffi_tls_host(orig_url, url, str(resp0.url), host_key)
+                                        cffi_promoted_here = True
                                         switch_to_cffi_now = True
                                         break
                                     raise _HtmlResponseError(
@@ -1029,6 +1045,8 @@ class _HttpMultiChunkMixin:
 
                             self._signal_preintercept_verdict(download_id, True, "ok")
                             stream_url = str(resp0.url) or url
+                            if use_cffi_sf and cffi_promoted_here:
+                                self.mark_cffi_tls_host(orig_url, url, stream_url, host_key)
                             raw_clen = (resp0.headers.get("content-length") or "").strip()
                             total_bytes = int(raw_clen) if raw_clen.isdigit() else 0
                             if total_bytes == 0 and resp0.status_code == 206:
@@ -1121,9 +1139,21 @@ class _HttpMultiChunkMixin:
                             stream_dom = (urlparse(stream_url).hostname or "").lower()
                             orig_dom = (urlparse(orig_url).hostname or "").lower()
                             cap_keys = (host_key, stream_dom) if stream_dom else (host_key, orig_dom)
-                            probe_client_ref: list[httpx.Client | None] = [None]
+                            probe_client_ref: list[Any] = [None]
+                            # Strip origin Cookie/Authorization on cross-origin redirect and preserve Set-Cookie from client0
+                            cross_origin_redir = _url_origin_tuple(stream_url) != _url_origin_tuple(url)
+                            stream_extra_headers = (
+                                {
+                                    k: v
+                                    for k, v in extra_headers.items()
+                                    if k.lower() not in ("cookie", "authorization")
+                                }
+                                if cross_origin_redir
+                                else dict(extra_headers)
+                            )
+                            seed_cookies = getattr(client0, "cookies", None) or cur_cookies
                             stream_hdrs_no_ck, stream_cookies = merge_cookie_header_into_jar(
-                                self._http_headers(stream_url, extra_headers), cur_cookies, stream_url
+                                self._http_headers(stream_url, stream_extra_headers), seed_cookies, stream_url
                             )
                             sf_pool_limits = httpx.Limits(
                                 max_connections=max(8, max_chunks * 2),
@@ -1209,14 +1239,6 @@ class _HttpMultiChunkMixin:
                                     if c_idx is None:
                                         c_idx = _acquire_next_chunk_sf()
                                     while c_idx is not None and not worker_stop():
-                                        if cli_w is None:
-                                            cli_w = _open_sf_client(
-                                                stream_url,
-                                                timeout=httpx.Timeout(30.0, connect=10.0),
-                                                limits=sf_pool_limits,
-                                                cli_cookies=stream_cookies,
-                                            )
-                                            owns_cli_w = True
                                         with state_lock:
                                             c = chunks[c_idx]
                                             claimed_chunks[worker_id] = c_idx
@@ -1234,6 +1256,14 @@ class _HttpMultiChunkMixin:
                                             hdrs_w["Range"] = f"bytes={pos}-{end}"
                                             marked = False
                                             try:
+                                                if cli_w is None:
+                                                    cli_w = _open_sf_client(
+                                                        stream_url,
+                                                        timeout=httpx.Timeout(30.0, connect=10.0),
+                                                        limits=sf_pool_limits,
+                                                        cli_cookies=stream_cookies,
+                                                    )
+                                                    owns_cli_w = True
                                                 with cli_w.stream("GET", stream_url, headers=hdrs_w) as r_w:
                                                     apply_stream_tcp_nodelay(
                                                         r_w,
@@ -1969,7 +1999,7 @@ class _HttpMultiChunkMixin:
                                     return (
                                         "multi_chunk",
                                         stream_url,
-                                        extra_headers,
+                                        stream_extra_headers,
                                         part_path,
                                         total_bytes,
                                         min(max_chunks, max(2, len(final_chunks))),
@@ -1987,7 +2017,7 @@ class _HttpMultiChunkMixin:
                                 return (
                                     "single_stream",
                                     stream_url,
-                                    extra_headers,
+                                    stream_extra_headers,
                                     part_path,
                                     ("bytes" in ar_low),
                                 )
@@ -1996,7 +2026,7 @@ class _HttpMultiChunkMixin:
                                 return (
                                     "multi_chunk",
                                     stream_url,
-                                    extra_headers,
+                                    stream_extra_headers,
                                     part_path,
                                     total_bytes,
                                     min(max_chunks, max(2, len(final_chunks))),

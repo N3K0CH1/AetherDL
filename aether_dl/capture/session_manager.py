@@ -871,6 +871,19 @@ class CaptureSessionManager:
             )
             return
 
+        if not chromium_busy_other_route and (
+            self._chromium.is_running() or self._chromium_launching
+        ):
+            cancel_fn = getattr(self._chromium, "cancel_launch", None)
+            if callable(cancel_fn):
+                cancel_fn()
+            threading.Thread(
+                target=self._chromium.close_window,
+                kwargs={"force": False},
+                name="aether-cdp-close-switch",
+                daemon=True,
+            ).start()
+
         self._open_webkit_window(
             url,
             effective_hidden=want_hidden,
@@ -1210,8 +1223,11 @@ class CaptureSessionManager:
         ctx = dict(self._context or {})
         cap_id = uuid.uuid4().hex[:10]
         referer = self._window.current_uri() if self._window is not None else ctx.get("orig_url", "")
+        with self._lock:
+            cur_wk_seq = self._session_seq
         cap_state: dict[str, Any] = {
             "id": cap_id,
+            "session_seq": cur_wk_seq,
             "wk_dl": wk_dl,
             "wk_session": _session,
             "orig_url": ctx.get("orig_url", "") or referer,
@@ -1368,7 +1384,10 @@ class CaptureSessionManager:
                     except Exception:
                         pass
             if resolved_url != final_url:
-                if exported_cookies is not None:
+                probe_ck = str(probe_info.get("resolved_cookie_header") or "").strip()
+                if probe_ck:
+                    extra_headers["Cookie"] = probe_ck
+                elif exported_cookies is not None:
                     refreshed_ck = _cookie_header_for_url(exported_cookies, resolved_url)
                     if refreshed_ck:
                         extra_headers["Cookie"] = refreshed_ck
@@ -1415,7 +1434,9 @@ class CaptureSessionManager:
                         pass
                 with self._lock:
                     self._live_downloads.pop(cap_state["id"], None)
-                self._close_webkit_window()
+                    same_wk_seq = self._session_seq == int(cap_state.get("session_seq") or 0)
+                if same_wk_seq:
+                    self._close_webkit_window()
                 if (
                     cap_state.get("orig_url")
                     and not cap_state["grabbed_id"]
@@ -1500,7 +1521,10 @@ class CaptureSessionManager:
             self.bridge.downloader.update_webkit_progress(registered.id, done_bytes, tot_bytes, 0.0)
 
         def _finish_ui_switch() -> bool:
-            self._close_webkit_window()
+            with self._lock:
+                same_wk_seq = self._session_seq == int(cap_state.get("session_seq") or 0)
+            if same_wk_seq:
+                self._close_webkit_window()
             if (
                 cap_state.get("orig_url")
                 and not cap_state["grabbed_id"]

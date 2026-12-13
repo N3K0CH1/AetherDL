@@ -356,7 +356,11 @@ def _select_compatible_simple_version(pkg_name: str, payload: dict[str, Any]) ->
     )
     best: tuple[Any, str] | None = None
     for f in files:
-        if not isinstance(f, dict) or f.get("yanked"):
+        if not isinstance(f, dict):
+            continue
+        # PEP 691: yanked is False when not yanked, or True / str (including "") when yanked
+        yanked = f.get("yanked")
+        if isinstance(yanked, str) or bool(yanked):
             continue
         fname = str(f.get("filename") or "")
         ver_raw = ""

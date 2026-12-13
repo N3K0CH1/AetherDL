@@ -159,7 +159,7 @@ def _bencode_raw(val: Any) -> bytes:
     if isinstance(val, _RawBencode):
         return val.raw
     if isinstance(val, int):
-        return f"i{val}e".encode("ascii")
+        return f"i{int(val)}e".encode("ascii")
     if isinstance(val, bytes):
         return f"{len(val)}:".encode("ascii") + val
     if isinstance(val, str):

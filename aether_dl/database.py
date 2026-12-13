@@ -273,7 +273,7 @@ class Database:
         """Reset interrupted downloads on startup without forcing completed archives to re-download."""
         with self._lock:
             extracting_rows = self._conn.execute(
-                "SELECT id, save_dir, filename FROM downloads WHERE status = 'extracting';"
+                "SELECT id, save_dir, filename, extra_headers_json, total_bytes, downloaded_bytes FROM downloads WHERE status = 'extracting';"
             ).fetchall()
             for r in extracting_rows:
                 try:
@@ -287,15 +287,34 @@ class Database:
                     ):
                         fpath = Path(str(r["save_dir"])) / fname
                         if fpath.exists():
+                            scrubbed_hdrs = "{}"
+                            try:
+                                raw_h = json.loads(str(r["extra_headers_json"] or "{}"))
+                                if isinstance(raw_h, dict):
+                                    scrubbed_hdrs = json.dumps(
+                                        {k: v for k, v in raw_h.items() if str(k).lower() not in ("cookie", "authorization")}
+                                    )
+                            except Exception:
+                                scrubbed_hdrs = "{}"
+                            tot_b = int(r["total_bytes"] or 0)
+                            done_b = int(r["downloaded_bytes"] or 0)
+                            if fpath.is_file():
+                                fsz = fpath.stat().st_size
+                                if fsz > 0:
+                                    tot_b = max(tot_b, fsz)
+                                    done_b = tot_b
                             self._conn.execute(
                                 """
                                 UPDATE downloads
                                 SET status = 'completed', speed_bps = 0.0, upload_bps = 0.0, eta_seconds = 0,
                                     completed_at = COALESCE(completed_at, ?),
+                                    extra_headers_json = ?,
+                                    total_bytes = ?,
+                                    downloaded_bytes = ?,
                                     error = CASE WHEN error = '' THEN 'Archive extraction was interrupted — file is complete' ELSE error END
                                 WHERE id = ?;
                                 """,
-                                (time.time(), str(r["id"])),
+                                (time.time(), scrubbed_hdrs, tot_b, done_b, str(r["id"])),
                             )
                             continue
                 except OSError:

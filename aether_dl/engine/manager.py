@@ -1589,12 +1589,15 @@ class DownloadManager(
         clean_msg: str,
         raw_url: str,
         is_debrid_item: bool,
+        *,
+        target_url: str = "",
     ) -> None:
         self._signal_preintercept_verdict(download_id, True, "quota")
         cand_ids = self.proxies.candidate_route_ids(
             self.settings,
             q_hk,
             url=raw_url,
+            target_url=target_url or raw_url,
             is_debrid=is_debrid_item,
         )
         earliest_ts = self.quotas.get_earliest_cooldown(q_hk, cand_ids) or reset_ts
@@ -1947,6 +1950,7 @@ class DownloadManager(
                             if self._reconnect_and_reset_item(
                                 download_id, q_hk, raw_url, engine, is_debrid_item, tried_routes, worker_should_stop
                             ):
+                                last_quota_state = None
                                 continue
 
                         self._pause_item_on_quota(
@@ -1958,6 +1962,7 @@ class DownloadManager(
                             clean_qmsg,
                             raw_url,
                             is_debrid_item,
+                            target_url=cur_target_url,
                         )
                         return
 
@@ -2088,6 +2093,7 @@ class DownloadManager(
             extract_warning = ""
             extract_targets: list[Path] = []
             extract_set_key = ""
+            check_enc_path: Path | None = None
             extracted_ok = False
             last_extracted_dir = ""
             skip_extract_for_shutdown = self._stop_manager.is_set()
@@ -2131,9 +2137,14 @@ class DownloadManager(
                     and final_path.is_file()
                     and _is_extractable_archive_name(final_path.name)
                 ):
-                    # Detect encryption on completed archives even when auto_extract=False
-                    if detect_archive_file_encryption(final_path) is True:
-                        item.password_protected = True
+                    check_enc_path = final_path
+            if check_enc_path is not None and not extract_targets:
+                # Detect encryption on completed archives outside self._lock (disk/py7zr I/O)
+                if detect_archive_file_encryption(check_enc_path) is True:
+                    with self._lock:
+                        it_enc0 = self._items.get(download_id)
+                        if it_enc0 and not it_enc0.password_protected:
+                            it_enc0.password_protected = True
             if extract_targets:
                 with self._lock:
                     item = self._items.get(download_id)

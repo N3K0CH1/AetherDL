@@ -18,7 +18,9 @@ from unittest.mock import patch
 from aether_dl.capture.chromium_manager import ChromiumCaptureManager
 from aether_dl.engine.chunk_coordinator import ChunkPoolCoordinator
 from aether_dl.fs_io import _InsufficientDiskSpaceError
+from aether_dl.net_utils import LoopbackRedirectBlocked, make_http_client, probe_http
 from aether_dl.win_window import _resolve_file_uri_to_path, try_handoff_to_running_instance
+import httpx
 from tests.test_capture_flow import _eval_flow_probe
 
 
@@ -235,6 +237,59 @@ class AuditFixesV185Tests(unittest.TestCase):
         # wbuf must be cleared safely after memoryview release (no BufferError) and in_flight_end cleaned up
         self.assertEqual(len(wbuf), 0)
         self.assertNotIn(0, coord.in_flight_end)
+
+    def test_remote_to_loopback_redirect_blocked_before_connect(self) -> None:
+        """make_http_client & probe_http block remote -> loopback redirects BEFORE sending a request to 127.0.0.1."""
+        seen_hosts: list[str] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            seen_hosts.append(req.url.host or "")
+            if req.url.host == "remote.example":
+                return httpx.Response(302, headers={"Location": "http://127.0.0.1:8080/api/v2/auth/login"})
+            return httpx.Response(200, text="should never be reached")
+
+        transport = httpx.MockTransport(_handler)
+        with make_http_client(
+            target_url="https://remote.example/dl",
+            transport=transport,
+            follow_redirects=True,
+        ) as cli:
+            with self.assertRaises(LoopbackRedirectBlocked):
+                probe_http("https://remote.example/dl", client=cli)
+        # The local loopback endpoint must NEVER have been contacted
+        self.assertEqual(seen_hosts, ["remote.example"])
+
+    def test_hidden_modal_turnstile_and_pie_ring_and_recaptcha_input_compat(self) -> None:
+        """Hidden login Turnstile does not poison visible verified widget; .pie-timer & input g-recaptcha-response work."""
+        token = "0.verified-turnstile-compat-token-1234567890"
+        html_hidden_dup = (
+            '<div class="login-modal" style="display:none"><div class="cf-turnstile">'
+            '  <input type="hidden" name="cf-turnstile-response" value=""></div></div>'
+            '<main><form method="POST">'
+            '  <iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/t"></iframe>'
+            f'  <div class="widget-wrap"><input type="hidden" name="cf-turnstile-response" value="{token}"></div>'
+            '  <button id="downloadbtn" type="submit">Create Download Link →</button>'
+            '</form></main>'
+        )
+        res_dup, _ = _eval_flow_probe("https://usersdrive.com/dup", html_hidden_dup)
+        self.assertIn(res_dup["state"], ("clicked", "cdp_click"))
+
+        html_compat = (
+            '<form method="POST">'
+            f'  <div class="g-recaptcha"><input type="hidden" name="g-recaptcha-response" value="{token}"></div>'
+            '  <button id="downloadbtn" type="submit">Download File</button>'
+            '</form>'
+        )
+        res_compat, _ = _eval_flow_probe("https://host.example/compat", html_compat)
+        self.assertIn(res_compat["state"], ("clicked", "cdp_click"))
+
+        html_pie = (
+            '<div class="pie-timer"><span>6</span></div>'
+            '<button id="downloadbtn" disabled="disabled">Create Download Link</button>'
+        )
+        res_pie, _ = _eval_flow_probe("https://usersdrive.com/pie", html_pie)
+        self.assertEqual(res_pie["state"], "countdown")
+        self.assertEqual(res_pie["seconds"], 6)
 
 
 if __name__ == "__main__":

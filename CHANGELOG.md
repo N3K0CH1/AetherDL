@@ -2,6 +2,19 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.6] — 2026-12-13
+
+### Audit Verification Follow-Up: Pre-Connect Loopback SSRF Blocking, Stream-First Stop Hygiene & Capture Assistant Hardening
+
+- **Stream-First Instant Stop/Pause Interruption (`aether_dl/engine/http_multichunk.py`):** Completed the remaining M3 fix by passing `stop_check` into `apply_stream_tcp_nodelay()` on both the initial Stream-First response (`resp0`) and the parallel tail probe (`r_p`), preventing stalled connections from blocking Pause/Cancel/Shutdown for up to 12–30 seconds.
+- **Pre-Connect Remote → Loopback Redirect Guard (`aether_dl/net_utils.py`, `aether_dl/resolvers/common.py`, `aether_dl/link_analyzer.py`, `aether_dl/engine/http_single.py`):** Completed the C7 SSRF guard so `make_http_client()` automatically attaches a pre-request hook raising `LoopbackRedirectBlocked` for any remote target *before* an HTTP redirect can ever connect to `127.0.0.1` / `localhost` / `::1`, propagated cleanly out of `probe_http()` and `link_analyzer.py` (with an additional post-redirect guard in `_try_curl_cffi_stream()`).
+- **Capture Flow Assistant Edge-Case Hardening (`aether_dl/capture/js/domain_gate_prelude.js`, `aether_dl/capture/js/flow_assistant_probe.js`):**
+  - Filtered document-level fallback widget lookup by visible container so a hidden login-modal Turnstile widget never blocks a verified visible download widget, added `input[name="g-recaptcha-response"]` compatibility-mode support (plus `TEXTAREA` text fallback), and expanded circular-timer detection to `.pie`/`.donut`/`.dial`/`.clock`/`.counter` elements while preserving strict counter-badge filtering.
+- **Inspector Live-Item Checksum Closures (`aether_dl/ui/js/views_inspector.js`):** Completed M26 by switching `btn-insp-copy-sha` and `insp-sha-expected` handlers from stale `item.sha256` closures to `liveItem().sha256`.
+- **Regression Coverage (`tests/test_v185_capture_assistant.py`):** Added unit tests covering pre-connect `LoopbackRedirectBlocked` in `make_http_client()` / `probe_http()`, hidden-modal + verified download Turnstile, `input[name="g-recaptcha-response"]` compatibility mode, and `.pie-timer` circular countdown parsing.
+
+---
+
 ## [1.8.5] — 2026-12-08
 
 ### Smarter Autonomous Capture Assistant & Full-Codebase Audit Bug-Fix Release

@@ -284,8 +284,8 @@
       40
     );
     const ringNodes = queryAllDeep(
-      'svg text, svg tspan, .count, [class*="circle" i], [class*="radial" i], [class*="ring" i], [class*="progress" i]',
-      60
+      'svg text, svg tspan, .count, [class*="circle" i], [class*="radial" i], [class*="ring" i], [class*="progress" i], [class*="pie" i], [class*="donut" i], [class*="dial" i], [class*="clock" i], [class*="counter" i], [id*="counter" i]',
+      80
     );
     const checkNodes = (nodes, mode) => {
       for (let i = 0; i < nodes.length; i++) {

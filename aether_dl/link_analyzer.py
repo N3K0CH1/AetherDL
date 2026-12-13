@@ -31,7 +31,7 @@ from .host_resolvers import HostCooldownDetected, is_file_host, resolve_file_hos
 from .mega_engine import MegaQuotaExceeded, resolve_mega_url
 from .models import GrabbedItem
 from .quotas import host_key_from_url
-from .resolvers.common import _is_remote_to_loopback, _loopback_guard_hooks
+from .resolvers.common import LoopbackRedirectBlocked, _is_remote_to_loopback, _loopback_guard_hooks
 from . import torrent_engine as _torrent_engine
 from .torrent_engine import analyze_torrent_source, detect_torrent_engines
 from .fs_io import _safe_which
@@ -2193,7 +2193,9 @@ def _analyze_url_impl(
     except Exception as exc:
         probe = None
         probe_exc = exc
-    if probe is not None and _is_remote_to_loopback(effective_url, str(probe.get("resolved_url") or "")):
+    if isinstance(probe_exc, LoopbackRedirectBlocked) or (
+        probe is not None and _is_remote_to_loopback(effective_url, str(probe.get("resolved_url") or ""))
+    ):
         return [_policy_error_item(url, "Blocked: the remote link redirects to a local (loopback) address.")]
 
     # If host is completely unreachable (DNS/connection/TLS error), try Debrid if supported, else fail honestly

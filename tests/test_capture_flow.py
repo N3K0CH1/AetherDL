@@ -125,7 +125,8 @@ _CAPTURE_JSC_DOM_SHIM = r"""
   function matchSelectorList(el, selectorList) {
     const parts = String(selectorList || "").split(",").map((s) => s.trim()).filter(Boolean);
     for (const part of parts) {
-      const chain = part.split(/\s+/).filter(Boolean);
+      // Split descendant combinators only outside [...] so `[class*="timer" i]` stays a single token.
+      const chain = part.match(/(?:\[[^\]]*\]|[^\s\[])+/g) || [];
       if (!chain.length) continue;
       if (!matchSingleSelector(el, chain[chain.length - 1])) continue;
       let cur = el.parentElement;

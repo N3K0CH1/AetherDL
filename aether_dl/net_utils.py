@@ -797,6 +797,32 @@ def _default_ssl_context(http2: bool = False) -> Any:
         return cached
 
 
+class LoopbackRedirectBlocked(httpx.RequestError):
+    """Raised when a remote URL attempts to redirect or resolve to a loopback address (local SSRF guard)."""
+
+
+def _attach_remote_loopback_guard(kwargs: dict[str, Any], target_url: str) -> None:
+    """Install a pre-request hook blocking remote -> loopback hops whenever `target_url` is non-loopback."""
+    if not target_url or is_loopback_url(target_url):
+        return
+
+    def _guard_loopback(request: httpx.Request) -> None:
+        if is_loopback_url(str(request.url)):
+            raise LoopbackRedirectBlocked(
+                "Blocked redirect from a remote URL to a loopback address",
+                request=request,
+            )
+
+    existing_hooks = kwargs.get("event_hooks")
+    merged: dict[str, list[Any]] = {}
+    if isinstance(existing_hooks, dict):
+        for hk, hlist in existing_hooks.items():
+            merged[hk] = list(hlist) if isinstance(hlist, (list, tuple)) else []
+    req_hooks = merged.get("request") or []
+    merged["request"] = [_guard_loopback, *req_hooks]
+    kwargs["event_hooks"] = merged
+
+
 def make_http_client(
     *,
     proxy_url: str | None = None,
@@ -823,6 +849,8 @@ def make_http_client(
         kwargs["proxy"] = None
         kwargs["trust_env"] = False
         return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=True)
+    # Any client opened for a remote target must never follow redirects onto local loopback services
+    _attach_remote_loopback_guard(kwargs, target_url)
     norm_proxy = normalize_proxy_url(proxy_url)
     if norm_proxy is not None:
         kwargs["proxy"] = norm_proxy
@@ -1024,6 +1052,8 @@ def probe_http(
                 resp = cli.head(url, headers=ref_h)
             if resp.status_code in (400, 403, 404, 405, 500, 501, 502, 503):
                 resp = None
+        except LoopbackRedirectBlocked:
+            raise
         except httpx.HTTPError:
             resp = None
 
@@ -1093,6 +1123,8 @@ def probe_http(
                                 if range_info["filename"]:
                                     merged["filename"] = range_info["filename"]
                             return merged
+            except LoopbackRedirectBlocked:
+                raise
             except httpx.HTTPError:
                 pass
         return head_info

@@ -1246,7 +1246,8 @@
     const copyShaBtn = $("#btn-insp-copy-sha");
     if (copyShaBtn) {
       copyShaBtn.onclick = () => {
-        callBackend("copy_text", { text: item.sha256 }).catch(() => {});
+        const cur = liveItem();
+        callBackend("copy_text", { text: cur.sha256 }).catch(() => {});
         showToast(t("toast.copied", "Copied"), t("toast.sha_copied", "SHA-256 digest copied to clipboard"), "success");
       };
     }
@@ -1255,7 +1256,8 @@
       shaExpIn.oninput = (ev) => {
         state.shaExpected = ev.target.value;
         const badgeEl = $("#insp-sha-badge");
-        if (badgeEl) badgeEl.innerHTML = shaBadgeHtml(item.sha256, state.shaExpected);
+        const cur = liveItem();
+        if (badgeEl) badgeEl.innerHTML = shaBadgeHtml(cur.sha256, state.shaExpected);
       };
     }
     const forceBtn = $("#btn-insp-force");

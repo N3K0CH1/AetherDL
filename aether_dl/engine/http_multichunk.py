@@ -842,7 +842,7 @@ class _HttpMultiChunkMixin:
                         pass
                 try:
                     with client0.stream("GET", url, headers=req_headers_no_ck) as resp0:
-                        apply_stream_tcp_nodelay(resp0)
+                        apply_stream_tcp_nodelay(resp0, stop_check=should_stop)
                         if resp0.status_code == 509:
                             hdrs = dict(resp0.headers)
                             wait_s, exact_hdr = parse_retry_after_header(hdrs)
@@ -1388,7 +1388,7 @@ class _HttpMultiChunkMixin:
                                 ) as cli_p:
                                     probe_client_ref[0] = cli_p
                                     with cli_p.stream("GET", stream_url, headers=hdrs_p) as r_p:
-                                        apply_stream_tcp_nodelay(r_p)
+                                        apply_stream_tcp_nodelay(r_p, stop_check=lambda: should_stop() or abort_ev.is_set())
                                         valid_206 = False
                                         if r_p.status_code == 206:
                                             cr_p = r_p.headers.get("content-range") or ""

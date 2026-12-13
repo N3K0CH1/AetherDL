@@ -74,7 +74,11 @@
       sel: 'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], .cf-turnstile, #turnstile-wrapper, input[name="cf-turnstile-response"], [id^="cf-chl-widget-"]',
       field: 'input[name="cf-turnstile-response"]'
     },
-    { kind: 'recaptcha', sel: 'iframe[src*="recaptcha"], .g-recaptcha, textarea[name="g-recaptcha-response"]', field: 'textarea[name="g-recaptcha-response"]' },
+    {
+      kind: 'recaptcha',
+      sel: 'iframe[src*="recaptcha"], .g-recaptcha, textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"]',
+      field: 'textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"]'
+    },
     { kind: 'hcaptcha', sel: 'iframe[src*="hcaptcha"], .h-captcha, textarea[name="h-captcha-response"], input[name="h-captcha-response"]', field: 'textarea[name="h-captcha-response"], input[name="h-captcha-response"]' },
     { kind: 'friendlycaptcha', sel: 'iframe[src*="friendlycaptcha"], .frc-captcha, input[name="frc-captcha-solution"]', field: 'input[name="frc-captcha-solution"]' },
     { kind: 'altcha', sel: 'altcha-widget, input[name="altcha"]', field: 'input[name="altcha"]' }
@@ -101,7 +105,9 @@
     if (!field) return false;
     let val = '';
     try {
-      val = String(field.value || (field.getAttribute && field.getAttribute('value')) || '').trim();
+      const rawVal = field.value || (field.getAttribute && field.getAttribute('value')) ||
+        (String(field.tagName || '').toUpperCase() === 'TEXTAREA' ? field.textContent : '');
+      val = String(rawVal || '').trim();
     } catch (_) {
       val = '';
     }
@@ -153,6 +159,11 @@
         all = typeof deepQuery === 'function' ? (deepQuery(spec.field, 8) || []) : _gateQuery(document, spec.field);
       } catch (_) {
         all = [];
+      }
+      if (all.length > 1) {
+        // Ignore hidden login-modal widgets when checking document-level fallback fields.
+        const vis = all.filter((f) => isNotDisplayHidden((f && f.parentElement) || f));
+        if (vis.length > 0) all = vis;
       }
       if (all.length === 1) field = all[0];
     }

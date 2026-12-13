@@ -23,6 +23,7 @@ from ..debrid import DEBRID_ONLY_DOMAINS
 from ..fs_io import _resolve_facade_attr
 from ..models import GrabbedItem
 from ..net_utils import (
+    LoopbackRedirectBlocked,
     USER_AGENT,
     _cookie_scope_domain,
     callable_accepts_kwarg,
@@ -101,10 +102,6 @@ _RESOLVER_RAISE_ON_TRANSPORT: contextvars.ContextVar[bool] = contextvars.Context
 
 
 _RESOLVER_ORIGIN_URL: contextvars.ContextVar[str] = contextvars.ContextVar("aether_resolver_origin_url", default="")
-
-
-class LoopbackRedirectBlocked(httpx.RequestError):
-    """Raised when a remote URL redirects/resolves to a loopback address (local SSRF guard)."""
 
 
 def _is_remote_to_loopback(src_url: str, dst_url: str) -> bool:

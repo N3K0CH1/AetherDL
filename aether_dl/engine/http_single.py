@@ -1251,6 +1251,10 @@ class _HttpSingleAndProbeMixin:
                 resp = _cffi_get()
                 if resp is None:
                     return False, part_path
+                final_cffi_url = str(getattr(resp, "url", "") or "")
+                if final_cffi_url and is_loopback_url(final_cffi_url) and not is_loopback_url(url):
+                    _close_quiet(resp)
+                    raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback address")
                 range_ok, append_mode = _cffi_range_verdict(resp, existing)
                 if not range_ok:
                     # Mismatched/missing 206 Content-Range on resume: never write a shifted slice at offset 0 —

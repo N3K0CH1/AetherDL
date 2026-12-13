@@ -260,10 +260,25 @@ def _decode_adfly_ysmm(ysmm: str) -> str | None:
     return None
 
 
+def _safe_url_hostname(raw_url: str, default: str = "") -> str:
+    """Return a clean hostname (no embedded `user:pass@` credentials and IPv6-safe)."""
+    try:
+        host = (urlparse(str(raw_url or "")).hostname or "").strip().strip("[]")
+        return host or default
+    except ValueError:
+        return default
+
+
 def _extract_static_query_redirect(url: str) -> str | None:
     parsed = urlparse(url)
     qs = parse_qs(parsed.query)
-    for key in ("url", "u", "r", "target", "dest", "redirect", "to"):
+    host = (parsed.hostname or "").lower()
+    keys: tuple[str, ...] = (
+        ("q", "url", "u", "r", "target", "dest", "redirect", "to")
+        if (host in ("www.google.com", "google.com") and parsed.path.rstrip("/") == "/url")
+        else ("url", "u", "r", "target", "dest", "redirect", "to")
+    )
+    for key in keys:
         vals = qs.get(key) or []
         for raw_v in vals:
             val = unquote(raw_v).strip()
@@ -1540,7 +1555,7 @@ def _analyze_with_ytdlp(
     size_bytes = 0 if is_live else int(info.get("filesize") or info.get("filesize_approx") or 0)
     category = "audio" if (default_quality.startswith("audio_") or info.get("vcodec") == "none") else "video"
     thumb = _pick_thumbnail(info)
-    uploader = str(info.get("uploader") or info.get("channel") or urlparse(url).netloc)
+    uploader = str(info.get("uploader") or info.get("channel") or _safe_url_hostname(url))
     single = GrabbedItem(
         url=url,
         resolved_url=str(info.get("webpage_url") or url),
@@ -1612,9 +1627,10 @@ def _scrape_download_links(
         return []
 
     title_tag = soup.find("title")
+    safe_host = _safe_url_hostname(url)
     page_title = sanitize_filename(
-        title_tag.get_text(strip=True) if title_tag else urlparse(url).netloc,
-        urlparse(url).netloc or "Web Page",
+        title_tag.get_text(strip=True) if title_tag else safe_host,
+        safe_host or "Web Page",
     )[:64]
 
     found_urls: list[str] = []
@@ -2171,7 +2187,7 @@ def _analyze_url_impl(
     has_debrid = bool(debrid_provider and debrid_provider != "none" and (debrid_api_key or "").strip())
     effective_url = normalize_share_url(url)
     parsed = urlparse(effective_url)
-    host_pkg = parsed.netloc.split(":")[0] or parsed_orig.netloc.split(":")[0] or "Direct Downloads"
+    host_pkg = _safe_url_hostname(effective_url) or _safe_url_hostname(url) or "Direct Downloads"
 
     # 3. Streaming manifests (.m3u8/.mpd)
     path_lower = unquote(parsed.path).lower()

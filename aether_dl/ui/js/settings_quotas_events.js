@@ -472,8 +472,12 @@
     if ($("#set-torrent-sequential")) {
       $("#set-torrent-sequential").addEventListener("change", (e) => updateSetting({ torrent_sequential: e.target.checked }));
     }
+    let debridTestSeq = 0;
     if ($("#set-debrid-provider")) {
       $("#set-debrid-provider").addEventListener("change", (e) => {
+        debridTestSeq += 1;
+        const testBtn = $("#btn-test-debrid");
+        if (testBtn) testBtn.disabled = false;
         updateSetting({ debrid_provider: e.target.value });
         syncDebridUi();
         const stEl = $("#debrid-test-status");
@@ -533,6 +537,7 @@
     };
     if ($("#btn-test-debrid")) {
       $("#btn-test-debrid").addEventListener("click", () => {
+        const seq = ++debridTestSeq;
         const prov = ($("#set-debrid-provider") && $("#set-debrid-provider").value) || state.settings.debrid_provider;
         // A visible-but-empty field means the user cleared the key: never fall back to the saved one.
         const keyEl = $("#set-debrid-api-key");
@@ -560,19 +565,21 @@
         (needsSave ? updateSetting({ debrid_provider: prov, debrid_api_key: key }) : Promise.resolve()).then(() =>
           callBackend("debrid_test", { provider: prov, api_key: key })
         ).then((res) => {
+          if (seq !== debridTestSeq) return;
           if (stEl) {
             setDebridStatusKey(stEl, res.message ? "" : res.ok ? "settings.debrid.connected" : "dl.status.failed");
             stEl.textContent = res.message || (res.ok ? t("settings.debrid.connected", "Connected") : t("dl.status.failed", "Failed"));
             stEl.style.color = res.ok ? "var(--accent-emerald)" : "var(--accent-rose)";
           }
         }).catch((err) => {
+          if (seq !== debridTestSeq) return;
           if (stEl) {
             setDebridStatusKey(stEl, "");
             stEl.textContent = redactProxyDisplay(err.message);
             stEl.style.color = "var(--accent-rose)";
           }
         }).finally(() => {
-          if (btn) btn.disabled = false;
+          if (btn && seq === debridTestSeq) btn.disabled = false;
         });
       });
     }

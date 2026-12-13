@@ -1719,6 +1719,14 @@ class DownloadManager(
                     except NoHealthyProxyError as nhp_exc:
                         if last_quota_state is not None:
                             _lq_exc, lq_hk, lq_reset, lq_msg = last_quota_state
+                            # If Direct hit quota and every failover proxy became unavailable, try safe reconnect first
+                            if reconnect_attempts < 1 and self._safe_reconnect_eligible(lq_hk, raw_url):
+                                reconnect_attempts += 1
+                                if self._reconnect_and_reset_item(
+                                    download_id, lq_hk, raw_url, engine, is_debrid_item, tried_routes, worker_should_stop
+                                ):
+                                    last_quota_state = None
+                                    continue
                             self._pause_item_on_quota(
                                 download_id,
                                 pause_ev,
@@ -2031,20 +2039,20 @@ class DownloadManager(
                                         self.db.upsert_download(it_pf)
                                 continue
 
-                            # If Direct earlier hit quota and the failover proxy was dead, pause on quota cleanly
+                            # If Direct earlier hit quota and the failover route (proxy or IPv6) failed, allow safe
+                            # reconnect once before pausing on quota.
                             if last_quota_state is not None:
                                 _lq_exc, lq_hk, lq_reset, lq_msg = last_quota_state
-                                # Dual-stack family failure skipped the quota path's reconnect: allow it here first
                                 if (
-                                    is_ds_addr_err
-                                    and reconnect_attempts < 1
+                                    reconnect_attempts < 1
                                     and self._safe_reconnect_eligible(lq_hk, raw_url)
                                 ):
                                     reconnect_attempts += 1
                                     if self._reconnect_and_reset_item(
                                         download_id, lq_hk, raw_url, engine, is_debrid_item, tried_routes, worker_should_stop
                                     ):
-                                        tried_routes.add(current_route.route_id)  # keep the broken family excluded
+                                        if is_ds_addr_err:
+                                            tried_routes.add(current_route.route_id)  # keep the broken family excluded
                                         last_quota_state = None
                                         continue
                                 self._pause_item_on_quota(

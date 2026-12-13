@@ -2166,6 +2166,12 @@ class ProxyManager:
                     if not str(prev.get("label") or "").strip():
                         merged["label"] = item["label"]
                     merged["last_latency_ms"] = item["last_latency_ms"]
+                    # Rotate password when OS system proxy env vars changed credentials for the same user@host:port
+                    if str(prev.get("password") or "") != str(item.get("password") or ""):
+                        merged["password"] = item["password"]
+                        merged["last_error"] = ""
+                        self._clear_quarantine_locked(aid)
+                        to_close_stale.append(hp)
                     self.db.upsert_proxy(merged)
                     if merged.get("enabled", True):
                         active_auto += 1

@@ -306,7 +306,7 @@ class CaptureSessionManager:
             return True
         if self._window is not None:
             if self._hidden_mode:
-                self._reveal_hidden_window()
+                self._reveal_hidden_window(emit_status=False)
             else:
                 self._window.present()
             self._emit_assistant_status(active=True, phase="human_gate", hidden=False)
@@ -431,7 +431,7 @@ class CaptureSessionManager:
                     self._stuck_revealed_seq = expected_seq
                 self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url)
                 if self._hidden_mode:
-                    self._reveal_hidden_window()
+                    self._reveal_hidden_window(emit_status=False)
                 else:
                     win.present()
             return
@@ -454,7 +454,7 @@ class CaptureSessionManager:
                 gate_secs = 0
             self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url, seconds=gate_secs)
             if self._hidden_mode:
-                self._reveal_hidden_window()
+                self._reveal_hidden_window(emit_status=False)
             elif need_toast or not win.is_visible():
                 win.present()
             if need_toast:
@@ -539,7 +539,7 @@ class CaptureSessionManager:
                         seconds=secs,
                         initial_seconds=init_secs,
                     )
-                    self._reveal_hidden_window()
+                    self._reveal_hidden_window(emit_status=False)
                 elif not win.is_visible():
                     with self._lock:
                         self._countdown_stall_revealed_seq = expected_seq
@@ -582,7 +582,7 @@ class CaptureSessionManager:
                 self._stuck_revealed_seq = expected_seq
             self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url)
             if self._hidden_mode:
-                self._reveal_hidden_window()
+                self._reveal_hidden_window(emit_status=False)
             else:
                 win.present()
             if hasattr(self.bridge, "emit_event"):
@@ -955,7 +955,7 @@ class CaptureSessionManager:
             self._cancel_timer_handle(self._reveal_timer_id)
         self._reveal_timer_id = self._schedule_timer_ms(1500, self._reveal_hidden_window)
 
-    def _reveal_hidden_window(self) -> bool:
+    def _reveal_hidden_window(self, *, emit_status: bool = True) -> bool:
         self._cancel_hidden_timers()
         self._hidden_mode = False
         use_chrom = self._use_chromium_on_reveal
@@ -1003,7 +1003,8 @@ class CaptureSessionManager:
                 return False
         if self._window is not None:
             self._window.present()
-            self._emit_assistant_status(active=True, phase="human_gate", hidden=False)
+            if emit_status:
+                self._emit_assistant_status(active=True, phase="human_gate", hidden=False)
         return False
 
     @staticmethod

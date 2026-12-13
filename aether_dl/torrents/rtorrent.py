@@ -37,6 +37,7 @@ from .bencode import (
 )
 from .common import (
     _atomic_write_bytes,
+    _normalize_daemon_save_dir,
     _normalized_bt_status,
     _register_daemon_atexit,
     _rt_dht_cache_path,
@@ -351,7 +352,8 @@ class RtorrentSessionManager:
                 "rTorrent does not support pure BitTorrent v2 torrents/magnets (use libtorrent or qBittorrent)."
             )
         enriched = _enrich_magnet_trackers(magnet_url)
-        safe_dir = save_dir.replace("\\", "\\\\").replace('"', '\\"')
+        norm_save_dir = _normalize_daemon_save_dir(save_dir)
+        safe_dir = norm_save_dir.replace("\\", "\\\\").replace('"', '\\"')
         self._scgi_call("load.start", "", enriched, f'd.directory.set="{safe_dir}"')
         try:
             self._scgi_call("d.start", info_hash)
@@ -360,7 +362,7 @@ class RtorrentSessionManager:
         now = time.monotonic()
         with self._lock:
             self._meta_times[info_hash] = (now, 0.0)
-            self._save_dirs[info_hash] = str(save_dir)
+            self._save_dirs[info_hash] = norm_save_dir
         return info_hash
 
     def add_torrent_b64(self, torrent_b64: str, save_dir: str, sequential: bool = False) -> str:
@@ -370,7 +372,8 @@ class RtorrentSessionManager:
             raise RuntimeError(
                 "rTorrent does not support pure BitTorrent v2 torrents/magnets (use libtorrent or qBittorrent)."
             )
-        safe_dir = save_dir.replace("\\", "\\\\").replace('"', '\\"')
+        norm_save_dir = _normalize_daemon_save_dir(save_dir)
+        safe_dir = norm_save_dir.replace("\\", "\\\\").replace('"', '\\"')
         self._scgi_call("load.raw_start", "", xmlrpc.client.Binary(raw), f'd.directory.set="{safe_dir}"')
         try:
             self._scgi_call("d.start", info_hash)
@@ -379,7 +382,7 @@ class RtorrentSessionManager:
         now = time.monotonic()
         with self._lock:
             self._meta_times[info_hash] = (now, 0.0)
-            self._save_dirs[info_hash] = str(save_dir)
+            self._save_dirs[info_hash] = norm_save_dir
         return info_hash
 
     def tell_status(self, gid: str) -> dict[str, Any]:
@@ -590,7 +593,7 @@ class RtorrentSessionManager:
         if delete_files and is_meta == 0 and base_path_str and save_dir_str:
             p = Path(base_path_str)
             try:
-                root_res = Path(save_dir_str).resolve()
+                root_res = Path(save_dir_str).expanduser().resolve()
                 p_res = p.resolve()
                 # For resumed multi-file torrents where d.directory == d.base_path (<save_dir>/<name>),
                 # require d.name to be a safe single-component name matching p.name before promoting root_res.

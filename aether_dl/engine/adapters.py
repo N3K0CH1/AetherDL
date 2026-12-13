@@ -175,7 +175,7 @@ class _ProtocolAdaptersMixin:
                         keep_prefix = min(keep_prefix, part_path.stat().st_size)
                         if keep_prefix > 0:
                             try:
-                                os.truncate(part_path, keep_prefix)
+                                os.truncate(_win_long_fs_path(part_path), keep_prefix)
                             except OSError:
                                 keep_prefix = 0
                                 _safe_unlink(part_path)
@@ -1085,6 +1085,16 @@ class _ProtocolAdaptersMixin:
                             _safe_unlink(part_path)
                     except OSError:
                         pass
+                if not cancel_ev.is_set():
+                    try:
+                        final_part_sz = part_path.stat().st_size if part_path.exists() else 0
+                    except OSError:
+                        final_part_sz = 0
+                    with self._lock:
+                        it_sync = self._items.get(download_id)
+                        if it_sync is not None and final_part_sz != it_sync.downloaded_bytes:
+                            it_sync.downloaded_bytes = final_part_sz
+                            self.db.upsert_download(it_sync)
 
         if cancel_ev.is_set():
             raise _DownloadCancelled()

@@ -402,11 +402,10 @@
       let pForm = null;
       try { pForm = inp.form || (inp.closest ? inp.closest('form') : null); } catch (_) { pForm = null; }
       const fMeta = pForm ? ((pForm.getAttribute('action') || '') + ' ' + (pForm.getAttribute('id') || '') + ' ' + (pForm.getAttribute('class') || '')) : '';
-      const pMeta = (
+      const inpMeta = (
         (inp.getAttribute('name') || '') + ' ' +
         (inp.getAttribute('id') || '') + ' ' +
-        (inp.getAttribute('placeholder') || '') + ' ' +
-        fMeta
+        (inp.getAttribute('placeholder') || '')
       ).toLowerCase();
       let inChromeNav = false;
       try { inChromeNav = Boolean(inp.closest && inp.closest(PW_CHROME_SEL)); } catch (_) { inChromeNav = false; }
@@ -417,8 +416,8 @@
           (pForm.querySelector && pForm.querySelector(LOGIN_FORM_FIELD_SEL))
         ));
       } catch (_) { isLoginForm = false; }
-      const isDownloadPw = /(?:download|file|link|archive|unlock|extract|decryption|dl[_-]?pass)/i.test(pMeta);
-      if ((!inChromeNav && !isLoginForm) || isDownloadPw) {
+      const isDownloadPw = /(?:^|[^a-z])(?:download|file|link|archive|unlock|extract|decryption|dl[_-]?pass)(?:$|[^a-z])/i.test(inpMeta);
+      if ((!inChromeNav && !isLoginForm) || (isDownloadPw && !isLoginForm)) {
         return humanGate('password_input');
       }
       continue;
@@ -523,7 +522,12 @@
         const windowSlice = bodyTextRaw.slice(idx, idx + 220);
         waitSecs = parseDurationSeconds(windowSlice);
       }
-      if (hasXfsOp2 && waitSecs > 0 && waitSecs <= 120 && !/delay\s+between|hourly|daily|limit|between\s+downloads/i.test(snippet)) {
+      if (
+        waitSecs > 0 &&
+        waitSecs <= 120 &&
+        (hasXfsOp2 || readCountdownSeconds() > 0) &&
+        !/delay\s+between|hourly|daily|limit|quota|between\s+(?:each\s+|free\s+)?downloads?|(?:till|until)\s+(?:the\s+)?next\s+download/i.test(snippet)
+      ) {
         continue;
       }
       if (waitSecs <= 0) {
@@ -575,7 +579,7 @@
     if (el.disabled || (el.hasAttribute && el.hasAttribute('disabled')) || el.getAttribute('aria-disabled') === 'true') {
       return true;
     }
-    const cls = String(el.className || (el.getAttribute && el.getAttribute('class')) || '').toLowerCase();
+    const cls = String((typeof el.className === 'string' ? el.className : '') || (el.getAttribute && el.getAttribute('class')) || '').toLowerCase();
     if (/(?:^|\s)(?:disabled|is-disabled|btn-disabled)(?:\s|$)/.test(cls)) return true;
     try {
       const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
@@ -657,7 +661,7 @@
     if (!allowDisabled && isElementDisabled(el)) return false;
 
     const label = getElementLabel(el);
-    const cls = String(el.className || (el.getAttribute && el.getAttribute('class')) || '');
+    const cls = String((typeof el.className === 'string' ? el.className : '') || (el.getAttribute && el.getAttribute('class')) || '');
     const id = String(el.id || (el.getAttribute && el.getAttribute('id')) || '');
     const nameAttr = String((el.getAttribute && el.getAttribute('name')) || '');
     const elBaseUrl = (el.ownerDocument && el.ownerDocument.URL) || locHref;
@@ -1099,7 +1103,7 @@
     const rawHref = getElementHref(el);
     const idClsName = (
       String(el.id || '') + ' ' +
-      String(el.className || (el.getAttribute && el.getAttribute('class')) || '') + ' ' +
+      String((typeof el.className === 'string' ? el.className : '') || (el.getAttribute && el.getAttribute('class')) || '') + ' ' +
       String((el.getAttribute && el.getAttribute('name')) || '')
     );
     const onclickAttr = String((el.getAttribute && el.getAttribute('onclick')) || '');
@@ -1223,7 +1227,7 @@
         const dRes = scoreCandidate(el);
         if (dRes.score >= 55) {
           sawDisabledHighCta = true;
-          const ds = extractSecondsFromText(elLabel);
+          const ds = /^\d{1,3}$/.test(elLabel) ? extractSecondsFromText(elLabel) : getLabelEmbeddedSeconds(el);
           if (ds > disabledCountdownSecs) disabledCountdownSecs = ds;
           if (IN_PROGRESS_LABEL_RE.test(elLabel)) sawInProgressCta = true;
         }
@@ -1357,7 +1361,7 @@
     if (tEl.getAttribute('aria-selected') === 'true' || tEl.getAttribute('aria-current') === 'true' || tEl.checked) {
       return true;
     }
-    const cls = String(tEl.className || (tEl.getAttribute && tEl.getAttribute('class')) || '');
+    const cls = String((typeof tEl.className === 'string' ? tEl.className : '') || (tEl.getAttribute && tEl.getAttribute('class')) || '');
     if (/(?:^|\s)(?:active|is-active|selected|is-selected|current)(?:\s|$)/i.test(cls)) {
       return true;
     }
@@ -1411,7 +1415,7 @@
         }
       }
       if (hasDownloadCtaInModal) continue;
-      const dlgMeta = (String(dlg.id || '') + ' ' + String(dlg.className || '') + ' ' + dTxt.slice(0, 200)).toLowerCase();
+      const dlgMeta = (String(dlg.id || '') + ' ' + String((typeof dlg.className === 'string' ? dlg.className : '') || (dlg.getAttribute && dlg.getAttribute('class')) || '') + ' ' + dTxt.slice(0, 200)).toLowerCase();
       const isConsentBanner = /(?:cookie|consent|gdpr|privacy)/.test(dlgMeta);
       // Pass 1: Strictly prefer Reject / Decline / Close / Dismiss
       for (let b = 0; b < btns.length; b++) {

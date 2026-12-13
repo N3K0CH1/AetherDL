@@ -86,7 +86,9 @@
     }
   }
 
-  function setCookiesStatus(text, kind, i18nKey) {
+  let cookiesTestSeq = 0;
+
+  function _applyCookiesStatus(text, kind, i18nKey) {
     const el = $("#cookies-status");
     // Live results must survive a language switch: only keep data-i18n while the status is
     // itself a translatable string (otherwise re-translation resets it to "Not tested yet").
@@ -96,11 +98,23 @@
     el.style.color = kind === "ok" ? "var(--accent-emerald)" : kind === "bad" ? "var(--accent-rose)" : "";
   }
 
+  function setCookiesStatus(text, kind, i18nKey) {
+    cookiesTestSeq += 1;
+    _applyCookiesStatus(text, kind, i18nKey);
+  }
+
   function testCookies() {
-    setCookiesStatus(t("settings.browser.reading_cookies", "Reading cookies…"), "", "settings.browser.reading_cookies");
+    const seq = ++cookiesTestSeq;
+    _applyCookiesStatus(t("settings.browser.reading_cookies", "Reading cookies…"), "", "settings.browser.reading_cookies");
     callBackend("cookies_test", { source: state.settings.cookies_browser, file: state.settings.cookies_file || "" })
-      .then((res) => setCookiesStatus(res.message, res.ok ? "ok" : "bad"))
-      .catch((err) => setCookiesStatus(redactProxyDisplay(err.message), "bad"));
+      .then((res) => {
+        if (seq !== cookiesTestSeq) return;
+        _applyCookiesStatus(res.message, res.ok ? "ok" : "bad");
+      })
+      .catch((err) => {
+        if (seq !== cookiesTestSeq) return;
+        _applyCookiesStatus(redactProxyDisplay(err.message), "bad");
+      });
   }
 
   function enhanceSelect(selectEl) {
@@ -178,11 +192,14 @@
       portal.querySelectorAll(".portal-opt").forEach((btn) => {
         btn.addEventListener("click", (ev) => {
           ev.stopPropagation();
+          const changed = selectEl.value !== btn.dataset.val;
           selectEl.value = btn.dataset.val;
           updateLabel();
           closeSelectPortal();
           trigger.focus();
-          selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+          if (changed) {
+            selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+          }
         });
       });
       const enabledOpts = Array.from(portal.querySelectorAll(".portal-opt:not(:disabled)"));
@@ -1044,7 +1061,9 @@
       if (!other || other.id === d.id || !sameSaveDir(other.save_dir, d.save_dir) || !other.filename) return false;
       if (other.status === "completed") return false;
       const low = other.filename.toLowerCase();
-      return low.startsWith(base + ".part") || low.startsWith(base + ".r") || low.startsWith(base + ".");
+      if (!low.startsWith(base)) return false;
+      const suffix = low.slice(base.length);
+      return /^(?:\.part\d+\.rar|\.(?:7z|zip|rar)\.\d{3}|\.r\d{2}|\.rar)$/i.test(suffix);
     });
   }
 

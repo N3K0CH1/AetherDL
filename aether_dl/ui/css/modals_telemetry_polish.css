@@ -309,7 +309,7 @@ html.inspector-docked .toast-stack {
   justify-content: space-between;
   gap: 10px;
 }
-.toast-title { font-size: 13px; font-weight: 700; color: var(--text-primary); }
+.toast-title { font-size: 13px; font-weight: 700; color: var(--text-primary); min-width: 0; overflow-wrap: anywhere; }
 .toast-close {
   border: none;
   background: transparent;
@@ -326,7 +326,7 @@ html.inspector-docked .toast-stack {
   color: var(--text-primary);
   background: var(--glass-pill-bg);
 }
-.toast-msg { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
+.toast-msg { font-size: 12px; color: var(--text-secondary); margin-top: 2px; overflow-wrap: anywhere; }
 .toast.info::before { background: var(--accent-cyan); }
 .toast.success::before { background: var(--accent-emerald); }
 .toast.warning::before { background: var(--accent-amber); }

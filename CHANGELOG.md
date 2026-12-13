@@ -2,6 +2,36 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.7] — 2026-12-13
+
+### Full-Codebase Reliability, Security, Capture & UI Polish Pass (32 Fixes)
+
+#### Core Engine, Storage, Archives & Quotas
+- **Corrupt `chunks_json` Safety (`aether_dl/database.py`):** Reset `downloaded_bytes = 0` when SQLite contains malformed or non-list `chunks_json` so a paused preallocated `.aetherpart` can never bypass `chunks_corrupt` and be promoted as 100% completed.
+- **Pre-Redirect `curl_cffi` SSRF Protection (`aether_dl/engine/http_single.py`):** Follow redirects manually with `allow_redirects=False` inside `_try_curl_cffi_stream()` to reject remote → loopback hops *before* connecting (including on non-Range retries), and propagate `_PermanentHttpError` instead of silently falling back.
+- **Safe-Gated Reconnect & Quotas (`aether_dl/engine/manager.py`, `aether_dl/quotas.py`):** Allow Safe-Gated Reconnect when a failover proxy or IPv6 route fails with transport errors or `NoHealthyProxyError` after Direct hit quota; fall back to `url` in `is_ip_scoped_quota_host()` when `host_key` is an unmapped CDN hostname.
+- **Archive & Cross-Platform I/O Hardening (`aether_dl/archives.py`, `aether_dl/fs_io.py`, `aether_dl/engine/http_single.py`, `aether_dl/engine/adapters.py`):**
+  - Unpack 7-Zip's intermediate reassembled `.rar` directly for byte-split `.rar.001` archives (propagating `_ArchivePasswordError` and cleaning up the temporary `.rar`), and lazily join `.rar.001` volumes before falling back to `unrar`/`bsdtar`.
+  - Added `bsdtar`/`7z` fallback for split `.tar.zst.001`/`.tzst.001` when `zstandard` is unavailable.
+  - Wrapped `os.truncate`, `compute_file_sha256`, and archive inspection/open paths in `_win_long_fs_path()` for Windows `MAX_PATH` (`>= 260` chars), fixed `_safe_rmtree()` on POSIX `0o500`/`0o555` read-only directories, and synced FTP `downloaded_bytes` to `.aetherpart` on early pause/error.
+
+#### Bridge, Proxies, Resolvers & Torrents
+- **`always_proxy` & Resolver Privacy (`aether_dl/bridge.py`, `aether_dl/resolvers/filehosters.py`, `aether_dl/link_analyzer.py`, `aether_dl/proxy_manager.py`, `aether_dl/torrents/rtorrent.py`):**
+  - Cleared stale `"Debrid Direct"` metadata when re-downloading a former Debrid filehoster item after Debrid is disabled so `always_proxy` and quota tracking are honored; replaced the blind `except TypeError:` unproxied retry in `capture_open_url` with upfront `callable_accepts_kwarg` checks; exempted configured Debrid-only hosts wrapped in static redirectors under `always_proxy` + `proxy_bypass_debrid=True`.
+  - Handled `LoopbackRedirectBlocked` in `_resolve_mediafire_file()`, stripped embedded `user:pass@` credentials and fixed IPv6-literal hostnames in `link_analyzer.py`, added `google.com/url?q=...` static redirect unwrapping, rotated changed OS system proxy passwords in `sync_auto_discovered_proxies()`, and normalized `~`/relative save paths in `RtorrentSessionManager`.
+
+#### Browser Capture & Flow Assistant
+- **Smarter Gate, Countdown & Tab Lifecycle (`aether_dl/capture/js/flow_assistant_probe.js`, `hidden_probe.js`, `chromium_manager.py`, `session_manager.py`):**
+  - Prevented filehoster login forms whose `form.action` contains hoster domain words (`file`/`download`) from falsely triggering `human_gate`; fixed disabled CTAs containing file sizes (`"Download (512 MB)"`) from being misread as countdowns; prevented non-XFS short wait prompts with live `#countdown` timers from aborting as IP cooldowns; handled `SVGAnimatedString` on clickable `<svg>` elements.
+  - Promoted surviving allowed Step-2/unwrap tabs in Chromium `Target.targetDestroyed` instead of closing the browser when Step-1 closes, and preserved countdown/human-gate status payloads in WebKitGTK `_reveal_hidden_window()`.
+
+#### Frontend UI, Modals, Accessibility & CSS
+- **UI State & Interaction Fixes (`aether_dl/ui/app.js`, `js/modals_proxies_palette.js`, `js/popovers_settings_telemetry.js`, `js/settings_quotas_events.js`, `js/views_inspector.js`, `css/modals_telemetry_polish.css`):**
+  - Snapshotted `DataTransfer.files` synchronously before `await` so multi-file `.torrent`/`.txt` drag-and-drop processes all files; sequenced async `cookies_test`, `debrid_test`, legal-doc, engines, capture-prompt, and active-update Updater modal RPCs; stopped `renderGrabber()` from closing open custom `<select>` portals on no-op refreshes; tightened `_isMultipartPendingSibling()` to actual archive volume extensions; suppressed redundant `change` events when re-clicking the already-selected custom `<select>` option; restored trigger focus on `Escape` when focus is outside `#glass-select-portal`; enabled `overflow-wrap: anywhere` on `.toast-title` / `.toast-msg`.
+- **Regression Coverage (`tests/test_v187_audit_fixes.py`):** Added unit tests covering corrupt `chunks_json` reset, POSIX read-only `0o500` `_safe_rmtree`, unmapped CDN `is_ip_scoped_quota_host`, `google.com/url?q=...` unwrap & IPv6/credential-safe hostnames, Chromium Step-2 tab promotion, and Flow Assistant login-action / disabled-size / non-XFS countdown fixes.
+
+---
+
 ## [1.8.6] — 2026-12-13
 
 ### Audit Verification Follow-Up: Pre-Connect Loopback SSRF Blocking, Stream-First Stop Hygiene & Capture Assistant Hardening

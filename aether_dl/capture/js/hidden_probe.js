@@ -66,11 +66,10 @@
       let pForm = null;
       try { pForm = inp.form || (inp.closest ? inp.closest('form') : null); } catch (_) { pForm = null; }
       const fMeta = pForm ? ((pForm.getAttribute('action') || '') + ' ' + (pForm.getAttribute('id') || '') + ' ' + (pForm.getAttribute('class') || '')) : '';
-      const pMeta = (
+      const inpMeta = (
         (inp.getAttribute('name') || '') + ' ' +
         (inp.getAttribute('id') || '') + ' ' +
-        (inp.getAttribute('placeholder') || '') + ' ' +
-        fMeta
+        (inp.getAttribute('placeholder') || '')
       ).toLowerCase();
       let inChromeNav = false;
       try {
@@ -83,8 +82,8 @@
           (pForm.querySelector && pForm.querySelector('input[name="login"], input[name="username"], input[name="user"], input[name="email"], input[type="email"], input[name="op"][value="login"]'))
         ));
       } catch (_) { isLoginForm = false; }
-      const isDownloadPw = /(?:download|file|link|archive|unlock|extract|decryption|dl[_-]?pass)/i.test(pMeta);
-      if ((!inChromeNav && !isLoginForm) || isDownloadPw) {
+      const isDownloadPw = /(?:^|[^a-z])(?:download|file|link|archive|unlock|extract|decryption|dl[_-]?pass)(?:$|[^a-z])/i.test(inpMeta);
+      if ((!inChromeNav && !isLoginForm) || (isDownloadPw && !isLoginForm)) {
         return JSON.stringify({ state: 'human_gate', reason: 'human_verification' });
       }
       continue;

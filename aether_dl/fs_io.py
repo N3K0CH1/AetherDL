@@ -343,7 +343,17 @@ def _safe_rmtree(path: Path | str, *, retries: int = 6, delay: float = 0.04) -> 
 
     def _clear_readonly(func: Callable[..., Any], failed_path: str, _exc: Any) -> None:
         try:
-            os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+            # On POSIX, removing a file inside a 0o500/0o555 dir requires +wx on the parent dir,
+            # and descending/removing a read-only dir requires +rwx (0o700, not 0o600).
+            if func in (os.unlink, os.remove, os.rmdir):
+                parent = os.path.dirname(failed_path)
+                if parent:
+                    try:
+                        os.chmod(parent, stat.S_IRWXU)
+                    except OSError:
+                        pass
+            mode = stat.S_IRWXU if os.path.isdir(failed_path) else (stat.S_IWUSR | stat.S_IRUSR)
+            os.chmod(failed_path, mode)
             func(failed_path)
         except OSError:
             pass
@@ -822,7 +832,7 @@ def _unique_target_path(
 
 def compute_file_sha256(file_path: Path) -> str:
     """Compute SHA-256 hex digest using C-accelerated `hashlib.file_digest` when available."""
-    with open(file_path, "rb") as fp:
+    with open(_win_long_fs_path(file_path), "rb") as fp:
         if hasattr(hashlib, "file_digest"):
             return hashlib.file_digest(fp, "sha256").hexdigest()
         digest = hashlib.sha256()

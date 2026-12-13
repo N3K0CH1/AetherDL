@@ -13,7 +13,7 @@ import re
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -462,7 +462,7 @@ class _HttpSingleAndProbeMixin:
             # zero-filled .aetherpart would let the single-stream path promote it as "completed".
             if keep_prefix > 0 and part_path.exists():
                 try:
-                    os.truncate(part_path, keep_prefix)
+                    os.truncate(_win_long_fs_path(part_path), keep_prefix)
                 except OSError:
                     keep_prefix = 0
                     _safe_unlink(part_path)
@@ -700,7 +700,7 @@ class _HttpSingleAndProbeMixin:
                         try:
                             keep_prefix = min(keep_prefix, mc_part.stat().st_size)
                             if keep_prefix > 0:
-                                os.truncate(mc_part, keep_prefix)
+                                os.truncate(_win_long_fs_path(mc_part), keep_prefix)
                         except OSError:
                             keep_prefix = 0
                     if keep_prefix == 0:
@@ -1218,16 +1218,56 @@ class _HttpSingleAndProbeMixin:
                     # Direct mode must ignore stale HTTP_PROXY/HTTPS_PROXY env vars (consistent with httpx trust_env=False)
                     get_kwargs["proxies"] = {"http": None, "https": None}
 
-                def _cffi_get() -> Any:
+                def _close_quiet(r: Any) -> None:
+                    close_r = getattr(r, "close", None)
+                    if callable(close_r):
+                        try:
+                            close_r()
+                        except Exception:
+                            pass
+
+                def _cffi_call_once(target_u: str, kw: dict[str, Any]) -> Any:
                     try:
-                        return sess.get(url, **get_kwargs)
+                        return sess.get(target_u, **kw)
                     except TypeError as cffi_te:
-                        if not cffi_curl_opts or "curl_options" not in str(cffi_te):
+                        msg = str(cffi_te)
+                        if "allow_redirects" in msg and "allow_redirects" in kw:
+                            kw_fb = dict(kw)
+                            kw_fb.pop("allow_redirects", None)
+                            return _cffi_call_once(target_u, kw_fb)
+                        if not cffi_curl_opts or "curl_options" not in msg:
                             return None
-                        if not applied_setopt and bool(clean_local and not norm_cffi_proxy and not is_loopback_url(url)):
+                        if not applied_setopt and bool(clean_local and not norm_cffi_proxy and not is_loopback_url(target_u)):
                             return None
-                        get_kwargs.pop("curl_options", None)
-                        return sess.get(url, **get_kwargs)
+                        kw.pop("curl_options", None)
+                        return _cffi_call_once(target_u, kw)
+
+                def _cffi_get() -> Any:
+                    """Issue curl_cffi GET, validating every redirect hop BEFORE connecting to block remote -> loopback SSRF."""
+                    cur_u = url
+                    remote_origin = not is_loopback_url(url)
+                    for _hop in range(11):
+                        hop_kw = dict(get_kwargs)
+                        if remote_origin:
+                            hop_kw["allow_redirects"] = False
+                        r = _cffi_call_once(cur_u, hop_kw)
+                        if r is None:
+                            return None
+                        final_u = str(getattr(r, "url", "") or "")
+                        if remote_origin and final_u and is_loopback_url(final_u):
+                            _close_quiet(r)
+                            raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback address")
+                        sc = int(getattr(r, "status_code", 0) or 0)
+                        loc = (getattr(r, "headers", None) or {}).get("location") or ""
+                        if remote_origin and sc in (301, 302, 303, 307, 308) and loc:
+                            next_u = urljoin(cur_u, str(loc).strip())
+                            _close_quiet(r)
+                            if is_loopback_url(next_u):
+                                raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback address")
+                            cur_u = next_u
+                            continue
+                        return r
+                    return None
 
                 def _cffi_range_verdict(r: Any, cur_existing: int) -> tuple[bool, bool]:
                     """Return `(acceptable, append_mode)`; a 206 whose Content-Range does not start at the resume offset is rejected."""
@@ -1240,21 +1280,9 @@ class _HttpSingleAndProbeMixin:
                         return (cr_start == cur_existing), (cr_start == cur_existing)
                     return (cr_start in (None, 0)), False
 
-                def _close_quiet(r: Any) -> None:
-                    close_r = getattr(r, "close", None)
-                    if callable(close_r):
-                        try:
-                            close_r()
-                        except Exception:
-                            pass
-
                 resp = _cffi_get()
                 if resp is None:
                     return False, part_path
-                final_cffi_url = str(getattr(resp, "url", "") or "")
-                if final_cffi_url and is_loopback_url(final_cffi_url) and not is_loopback_url(url):
-                    _close_quiet(resp)
-                    raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback address")
                 range_ok, append_mode = _cffi_range_verdict(resp, existing)
                 if not range_ok:
                     # Mismatched/missing 206 Content-Range on resume: never write a shifted slice at offset 0 —
@@ -1353,7 +1381,7 @@ class _HttpSingleAndProbeMixin:
                             close_fn()
                         except Exception:
                             pass
-        except (_InsufficientDiskSpaceError, _DownloadCancelled, _DownloadPaused):
+        except (_InsufficientDiskSpaceError, _DownloadCancelled, _DownloadPaused, _PermanentHttpError):
             raise
         except Exception as exc:
             if locals().get("stream_started"):

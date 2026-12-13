@@ -276,9 +276,12 @@
       const tooLargeRejected = [];
       const unsupportedRejected = [];
       if (dt && dt.files && dt.files.length) {
-        droppedFilesCount = dt.files.length;
+        // Snapshot the live DataTransfer FileList synchronously before any `await`,
+        // because the drag data store clears `dt.files` as soon as the drop handler suspends.
+        const droppedFiles = Array.from(dt.files);
+        droppedFilesCount = droppedFiles.length;
         const chunks = [];
-        for (const f of dt.files) {
+        for (const f of droppedFiles) {
           const verdict = classifyDroppedFile(f);
           if (verdict.kind === "too_large") {
             tooLargeRejected.push(verdict);
@@ -603,8 +606,11 @@
         if (hadPopover) {
           const hadTelePop = !!($("#telemetry-popover") && !$("#telemetry-popover").classList.contains("hidden"));
           const hadCtx = !!($("#context-menu") && !$("#context-menu").classList.contains("hidden"));
+          const hadPortal = !$("#glass-select-portal").classList.contains("hidden");
+          const portalTrig =
+            hadPortal && typeof UI.getActiveSelectTrigger === "function" ? UI.getActiveSelectTrigger() : null;
           // Focus is on <body> after a click on dropdown padding/separators: still return it to
-          // the open menu's trigger instead of dropping keyboard users at the document start.
+          // the open menu's or custom select's trigger instead of dropping keyboard users at document start.
           const anyOpenMenuRoot = $$(".menu-root.open")[0] || null;
           const focusLost = !activeEl || activeEl === document.body || activeEl === document.documentElement;
           const openMenuRoot =
@@ -615,9 +621,10 @@
           closeSelectPortal();
           closeContextMenu(hadCtx);
           closeTelemetryPopover(hadTelePop);
-          if (openMenuTrigger && typeof openMenuTrigger.focus === "function") {
+          const restoreTarget = openMenuTrigger || portalTrig;
+          if (restoreTarget && typeof restoreTarget.focus === "function") {
             try {
-              openMenuTrigger.focus({ preventScroll: true });
+              restoreTarget.focus({ preventScroll: true });
             } catch (_) {}
           }
           return;

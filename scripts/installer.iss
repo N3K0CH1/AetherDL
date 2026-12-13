@@ -5,7 +5,7 @@
 ; Inno Setup 6 installer script for AetherDL (Windows 10 / 11 x64).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.8.6"
+  #define MyAppVersion "1.8.7"
 #endif
 
 #define MyAppName "AetherDL"

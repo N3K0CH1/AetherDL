@@ -14,7 +14,10 @@
   const closeAllMenus = (...args) => UI.closeAllMenus(...args);
 
   // ---------------- Modals ----------------
+  let modalSessionSeq = 0;
+
   function openModal(title, html, openerOverride = null) {
+    modalSessionSeq += 1;
     const modalCard = $("#modal-card");
     const modalContent = $("#modal-content");
     const wasHidden = $("#modal-backdrop").classList.contains("hidden");
@@ -65,6 +68,7 @@
   }
 
   function closeModal(restoreFocus = true) {
+    modalSessionSeq += 1;
     state.updaterModalOpen = false;
     $("#modal-backdrop").classList.add("hidden");
     const opener = state.modalOpenerEl;
@@ -996,6 +1000,7 @@
     closeSelectPortal();
     closeContextMenu();
     closeTelemetryPopover();
+    modalSessionSeq += 1;
     state.cmdPaletteOpen = true;
     state.cmdPaletteQuery = "";
     state.cmdPaletteIndex = 0;
@@ -1075,16 +1080,17 @@
     );
     const inp = $("#capture-url-input");
     const openBtn = $("#btn-cap-open");
+    const capSeq = modalSessionSeq;
     const submit = () => {
       const url = inp.value.trim();
       if (!url) return;
       if (openBtn) openBtn.disabled = true;
       callBackend("capture_open_url", { url })
         .then(() => {
-          closeModal();
+          if (modalSessionSeq === capSeq) closeModal();
         })
         .catch((e) => {
-          if (openBtn) openBtn.disabled = false;
+          if (openBtn && openBtn.isConnected !== false) openBtn.disabled = false;
           showToast("Capture Error", redactProxyDisplay(e.message), "error");
         });
     };
@@ -1191,14 +1197,16 @@
     );
     const backBtn = $("#btn-legal-back");
     if (backBtn) backBtn.addEventListener("click", () => openAboutModal());
+    const legalSeq = modalSessionSeq;
+    const pre = $("#legal-doc-pre");
     callBackend("get_legal_doc", { name: clean })
       .then((res) => {
-        const pre = $("#legal-doc-pre");
-        if (pre) pre.textContent = (res && res.content) || `Unable to load ${clean}.`;
+        if (modalSessionSeq !== legalSeq) return;
+        if (pre && pre.isConnected !== false) pre.textContent = (res && res.content) || `Unable to load ${clean}.`;
       })
       .catch((err) => {
-        const pre = $("#legal-doc-pre");
-        if (pre) pre.textContent = `Could not load ${clean}: ${err.message || err}`;
+        if (modalSessionSeq !== legalSeq) return;
+        if (pre && pre.isConnected !== false) pre.textContent = `Could not load ${clean}: ${err.message || err}`;
       });
   }
 
@@ -1295,12 +1303,15 @@
     const curAe = openerOverride || (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
     const inMenu = curAe && curAe.closest ? curAe.closest(".menu-root") : null;
     const opener = inMenu ? (inMenu.querySelector(".menu-trigger") || curAe) : curAe;
+    const enginesSeq = modalSessionSeq;
     callBackend("get_engines").then((res) => {
       state.engines = res.engines || [];
       if (res.torrent_engines) {
         state.torrentEngines = res.torrent_engines;
         syncTorrentEngineUi();
       }
+      // If the user opened another modal or Command Palette while get_engines probed binaries, never hijack it.
+      if (modalSessionSeq !== enginesSeq || state.cmdPaletteOpen) return;
       const plat = syncPlatformDataset();
       const platformHintHtml = plat === "windows"
         ? `<div class="engines-platform-hint" data-platform-hint="windows" title="${esc(t("modal.engines.win_cli_hint", "Install optional muxing, torrent & archive tools via PowerShell: winget install Gyan.FFmpeg • winget install Aria2.Aria2 • winget install 7zip.7zip"))}">
@@ -1482,6 +1493,8 @@
   let checkUpdatesInFlight = null;
 
   function runCheckUpdates() {
+    // Never race an active pip update (pre-update check results could overwrite freshly upgraded versions).
+    if (state.updatingNames && state.updatingNames.size > 0) return Promise.resolve();
     state.updaterChecking = true;
     if (state.updaterModalOpen) renderUpdaterModal();
     // Re-opening the modal / "Check Again" while a check is pending must not stack RPCs.
@@ -1490,6 +1503,10 @@
       .then((res) => {
         checkUpdatesInFlight = null;
         state.updaterChecking = false;
+        if (state.updatingNames && state.updatingNames.size > 0) {
+          if (state.updaterModalOpen) renderUpdaterModal();
+          return;
+        }
         if (res && Array.isArray(res.packages)) {
           state.updaterData = res;
           res.packages.forEach((p) => {
@@ -1538,7 +1555,7 @@
   function openUpdaterModal() {
     state.updaterModalOpen = false;
     renderUpdaterModal();
-    runCheckUpdates();
+    if (!state.updatingNames || state.updatingNames.size === 0) runCheckUpdates();
   }
 
   // ---------------- Backend Event Handler ----------------

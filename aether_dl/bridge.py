@@ -846,28 +846,32 @@ class Bridge:
 
             def _open_cap() -> bool:
                 if hasattr(self.window, "open_capture_window"):
-                    try:
-                        self.window.open_capture_window(
-                            cap_url,
-                            save_dir=eff_save,
-                            grabbed_id=grabbed_id,
-                            replace_download_id=replace_dl_id,
-                            hidden_first=use_hidden,
-                            unwrap_mode=unwrap_flag,
-                            skip_preintercept=skip_preintercept,
-                            route_spec=route_spec,
-                            chromium_proxy_endpoint=chromium_ep,
+                    open_fn = self.window.open_capture_window
+                    cap_kw: dict[str, Any] = {
+                        "save_dir": eff_save,
+                        "grabbed_id": grabbed_id,
+                        "replace_download_id": replace_dl_id,
+                        "hidden_first": use_hidden,
+                        "unwrap_mode": unwrap_flag,
+                        "skip_preintercept": skip_preintercept,
+                    }
+                    cur_cap_mode = str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower()
+                    accepts_route = callable_accepts_kwarg(open_fn, "route_spec")
+                    if accepts_route:
+                        cap_kw["route_spec"] = route_spec
+                    elif not route_spec.is_direct or cur_cap_mode == "always_proxy":
+                        self.emit_event(
+                            "toast",
+                            {
+                                "type": "error",
+                                "title": "Capture Proxy Error",
+                                "message": "Capture window cannot honor the selected proxy route; refusing direct launch.",
+                            },
                         )
-                    except TypeError:
-                        self.window.open_capture_window(
-                            cap_url,
-                            save_dir=eff_save,
-                            grabbed_id=grabbed_id,
-                            replace_download_id=replace_dl_id,
-                            hidden_first=use_hidden,
-                            unwrap_mode=unwrap_flag,
-                            skip_preintercept=skip_preintercept,
-                        )
+                        return False
+                    if callable_accepts_kwarg(open_fn, "chromium_proxy_endpoint"):
+                        cap_kw["chromium_proxy_endpoint"] = chromium_ep
+                    open_fn(cap_url, **cap_kw)
                 elif getattr(self.window, "capture_manager", None) is not None:
                     self.window.capture_manager.open_url(
                         cap_url,
@@ -1469,7 +1473,9 @@ class Bridge:
         if not isinstance(src, dict):
             raise ValueError("Download item not found")
         orig_q = str(src.get("quality_label") or "")
-        is_debrid_dl = orig_q == "Debrid Direct" or str(src.get("package_name") or "").startswith("Debrid (")
+        was_debrid_dl = orig_q == "Debrid Direct" or str(src.get("package_name") or "").startswith("Debrid (")
+        debrid_active = self._debrid_provider_configured()
+        is_debrid_dl = was_debrid_dl and debrid_active
         is_fhost = src["engine"] in ("http", "webkit") and is_file_host(src["url"])
         is_captured_cdn = (
             not is_debrid_dl
@@ -1477,7 +1483,7 @@ class Bridge:
             and bool(src.get("url"))
             and src.get("url") != src.get("resolved_url")
         )
-        should_reresolve = is_fhost or is_debrid_dl or is_captured_cdn
+        should_reresolve = is_fhost or was_debrid_dl or is_captured_cdn
         if src["engine"] == "mega":
             orig_res = str(src.get("resolved_url") or "")
             resolved_url = orig_res if orig_res.startswith("mega-node://") else ""
@@ -1485,11 +1491,15 @@ class Bridge:
             resolved_url = src["url"] if should_reresolve else (src.get("resolved_url") or src["url"])
         re_engine = "http" if src["engine"] == "webkit" else src["engine"]
         re_headers = {} if should_reresolve else dict(src.get("extra_headers") or {})
-        re_q = (
-            "Direct"
-            if (is_fhost and not is_debrid_dl and (orig_q == "Captured" or orig_q.endswith("Stream")))
-            else orig_q
-        )
+        if was_debrid_dl and not debrid_active:
+            # Debrid was disabled since the original transfer: clear "Debrid Direct" so the item
+            # cannot bypass always_proxy or quota/proxy rotation on re-download.
+            re_q = "Direct"
+        elif is_fhost and not is_debrid_dl and (orig_q == "Captured" or orig_q.endswith("Stream")):
+            re_q = "Direct"
+        else:
+            re_q = orig_q
+        re_host_key = "" if is_debrid_dl else (str(src.get("host_key") or "") or host_key_from_url(src["url"]))
         new_dl = DownloadItem(
             url=src["url"],
             resolved_url=resolved_url,
@@ -1511,7 +1521,7 @@ class Bridge:
             codec=str(src.get("codec") or "auto"),
             ydl_format_spec=str(src.get("ydl_format_spec") or ""),
             extra_headers=re_headers,
-            host_key="" if is_debrid_dl else str(src.get("host_key") or ""),
+            host_key=re_host_key,
             status="queued",
         )
         self.downloader.enqueue_items([new_dl])
@@ -2231,7 +2241,11 @@ class Bridge:
                     and callable_accepts_kwarg(analyze_url, "proxy_required_check")
                 ):
                     pm_ref, s_ref = self._proxy_mgr, self.settings
-                    policy_kw["proxy_required_check"] = lambda u: pm_ref.is_always_proxy_required(s_ref, url=u)
+                    has_deb = self._debrid_provider_configured()
+                    policy_kw["proxy_required_check"] = lambda u: (
+                        pm_ref.is_always_proxy_required(s_ref, url=u)
+                        and not (bypass_debrid and has_deb and is_debrid_only_host(u))
+                    )
                 # kwargs are filtered upfront: a TypeError raised inside analysis must never trigger an unproxied retry
                 found = analyze_url(target_url, **analyze_kwargs, **route_extra_kw, **policy_kw)
                 if no_healthy_proxy_exc is not None:

@@ -1844,6 +1844,7 @@ class ChromiumCaptureManager:
 
         if method == "Target.targetDestroyed":
             tid = str(params.get("targetId") or "")
+            promoted_tid = ""
             with self._lock:
                 self._allowed_page_targets.discard(tid)
                 self._configured_targets.discard(tid)
@@ -1851,10 +1852,24 @@ class ChromiumCaptureManager:
                 is_primary = bool(tid and tid == self._primary_target_id)
                 cur_seq = self._session_seq
                 if is_primary:
-                    self._primary_target_id = ""
-                    self._primary_session_id = ""
+                    # If Step 1 closed itself (or the user closed it) while a legitimate Step-2 / unwrap
+                    # tab is still alive, promote the surviving allowed tab instead of killing Chromium.
+                    if self._allowed_target_sessions:
+                        promoted_tid, promoted_sid = next(reversed(self._allowed_target_sessions.items()))
+                        self._primary_target_id = promoted_tid
+                        self._primary_session_id = promoted_sid
+                        self._allowed_page_targets.add(promoted_tid)
+                        self._visited_primary_targets.add(promoted_tid)
+                    elif self._allowed_page_targets:
+                        promoted_tid = next(iter(self._allowed_page_targets))
+                        self._primary_target_id = promoted_tid
+                        self._primary_session_id = ""
+                        self._visited_primary_targets.add(promoted_tid)
+                    else:
+                        self._primary_target_id = ""
+                        self._primary_session_id = ""
                 has_active_stream = any(st.get("handoff_mode") == "browser" for st in self._live_downloads.values())
-            if is_primary:
+            if is_primary and not promoted_tid:
                 self._emit_assistant_status(active=False, phase="idle")
                 if not has_active_stream:
                     threading.Thread(

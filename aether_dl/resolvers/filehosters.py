@@ -33,6 +33,7 @@ from ..net_utils import (
 from ..quotas import host_key_from_url
 from .common import (
     HostCooldownDetected,
+    LoopbackRedirectBlocked,
     _STRONG_COOLDOWN_CONTEXT_RE,
     _browser_headers,
     _call_make_resolver_client as _make_resolver_client,
@@ -131,6 +132,13 @@ def _resolve_mediafire_file(
             "MediaFire",
             "MediaFire returned a webpage instead of the file — click 'Verify in App' to download.",
             can_open_browser=True,
+        )
+    except LoopbackRedirectBlocked:
+        return _make_error_item(
+            url,
+            "MediaFire",
+            "Blocked: the remote link redirects to a local (loopback) address.",
+            can_open_browser=False,
         )
     except Exception as exc:
         _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)

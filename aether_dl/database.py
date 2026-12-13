@@ -584,11 +584,20 @@ class Database:
         items: list[DownloadItem] = []
         for row in rows:
             data = dict(row)
+            raw_chunks_json = (data.pop("chunks_json", "[]") or "").strip()
             try:
-                parsed_chunks = json.loads(data.pop("chunks_json", "[]") or "[]")
-                data["chunks"] = parsed_chunks if isinstance(parsed_chunks, list) else []
+                parsed_chunks = json.loads(raw_chunks_json or "[]")
+                if isinstance(parsed_chunks, list):
+                    data["chunks"] = parsed_chunks
+                else:
+                    # Non-list chunks_json: reset downloaded_bytes so a preallocated zero-filled .aetherpart
+                    # can never be mistaken for a completed single-stream file on resume.
+                    data["chunks"] = []
+                    data["downloaded_bytes"] = 0
             except Exception:
                 data["chunks"] = []
+                if raw_chunks_json:
+                    data["downloaded_bytes"] = 0
             try:
                 parsed_hdrs = json.loads(data.pop("extra_headers_json", "{}") or "{}")
                 data["extra_headers"] = parsed_hdrs if isinstance(parsed_hdrs, dict) else {}

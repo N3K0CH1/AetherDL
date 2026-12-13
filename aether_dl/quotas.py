@@ -179,8 +179,8 @@ def is_ip_scoped_quota_host(host_key: str, url: str = "") -> bool:
         mapped = host_key_from_url(hk if "://" in hk else f"https://{hk}/")
         if mapped:
             hk = mapped
-    if not hk and url:
-        hk = host_key_from_url(url)
+    if hk not in QUOTA_HOSTS and url:
+        hk = host_key_from_url(url) or hk
     meta = QUOTA_HOSTS.get(hk)
     if meta is not None:
         return str(meta.get("quota_scope", "ip")) != "global"

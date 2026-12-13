@@ -548,16 +548,19 @@
       return;
     }
     state.grabberRenderDeferred = false;
-    const curSelectTrigger = getActiveSelectTrigger();
-    if (curSelectTrigger && container.contains(curSelectTrigger)) {
-      closeSelectPortal();
-    }
+    const closeGrabberSelectPortalIfOwned = () => {
+      const curSelectTrigger = getActiveSelectTrigger();
+      if (curSelectTrigger && container.contains(curSelectTrigger)) {
+        closeSelectPortal();
+      }
+    };
 
     const setEmptyGrabberHtml = (emptyHtml) => {
       const emptySig = `empty@@${emptyHtml}`;
       if (!force && state.renderedGrabberDomSig === emptySig && container.children && container.children.length > 0) {
         return;
       }
+      closeGrabberSelectPortalIfOwned();
       state.renderedGrabberDomSig = emptySig;
       container.innerHTML = emptyHtml;
     };
@@ -672,6 +675,7 @@
     if (!force && state.renderedGrabberDomSig === nextDomSig && container.children && container.children.length > 0) {
       return;
     }
+    closeGrabberSelectPortalIfOwned();
     state.renderedGrabberDomSig = nextDomSig;
     const isGrabberVisible = state.activeView === "grabber";
     const prevScroll = isGrabberVisible ? (container.scrollTop || 0) : 0;

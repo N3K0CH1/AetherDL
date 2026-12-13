@@ -403,8 +403,8 @@ class TestCdpResponseInterceptionAndHeaders(unittest.TestCase):
         ), patch.object(mgr, "close_window"):
             mgr._handle_download_begin(cap_state)
 
-        # Sec-CH-UA* is intentionally stripped so curl_cffi's impersonated TLS/Client-Hint profile stays consistent
-        self.assertIsNone(captured_probe_hdrs.get("Sec-CH-UA"))
+        # Sec-CH-UA* is sanitized (HeadlessChrome -> Google Chrome) and forwarded to keep Client Hints coherent with Chrome UA
+        self.assertEqual(captured_probe_hdrs.get("Sec-CH-UA"), '"Google Chrome";v="131"')
         self.assertEqual(captured_probe_hdrs.get("Sec-Fetch-Site"), "same-site")
         self.assertEqual(captured_probe_hdrs.get("Accept-Language"), "de-DE,de;q=0.9")
         bridge.downloader.mark_cffi_tls_host.assert_called_once_with(

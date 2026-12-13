@@ -259,7 +259,6 @@ class AetherCaptureWindow:
                 None,
                 None,
                 None,
-                None,
             )
         except Exception:
             pass

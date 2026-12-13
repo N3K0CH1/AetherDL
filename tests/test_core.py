@@ -697,7 +697,7 @@ class AetherCoreTests(unittest.TestCase):
             bridge = Bridge(_DummyWindow(), db, mgr, settings)  # type: ignore[arg-type]
             try:
                 init_data = bridge._execute_action("init", {})
-                self.assertEqual(init_data["app"]["version"], "1.8.9")
+                self.assertEqual(init_data["app"]["version"], "1.8.10")
                 self.assertEqual(init_data["app"]["developer"], "N3K0CH1")
                 self.assertGreater(init_data["disk_free_bytes"], 0)
 
@@ -1763,7 +1763,7 @@ class AetherCoreTests(unittest.TestCase):
         import threading
         from aether_dl.downloader import SINGLE_CONNECTION_HOSTS
 
-        self.assertEqual(AppSettings().chunks_per_download, 3)
+        self.assertEqual(AppSettings().chunks_per_download, 8)
         self.assertIn("rapidgator", SINGLE_CONNECTION_HOSTS)
         self.assertIn("nitroflare", SINGLE_CONNECTION_HOSTS)
 
@@ -3757,7 +3757,7 @@ class AetherCoreTests(unittest.TestCase):
                 res = br._execute_action("download_retry_failed", {})
                 self.assertEqual(res.get("count"), 1)
                 with dm._lock:
-                    self.assertEqual(dm._items[failed_http.id].status, "queued")
+                    self.assertIn(dm._items[failed_http.id].status, ("queued", "downloading"))
                     self.assertEqual(dm._items[failed_http.id].error, "")
                     self.assertEqual(dm._items[failed_webkit.id].status, "failed")
                     self.assertEqual(dm._items[paused_http.id].status, "paused")

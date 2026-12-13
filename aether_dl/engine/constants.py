@@ -20,7 +20,7 @@ HTTP_SLICE_BASE = 256 * 1024  # 256 KiB initial high-throughput slice
 HTTP_SLICE_MID = 512 * 1024  # 512 KiB mid-scale slice (>= 2 MiB)
 HTTP_SLICE_MAX = 1024 * 1024  # 1 MiB peak slice (>= 16 MiB)
 MAX_CHUNKS_PER_DOWNLOAD = 32  # 32-chunk high-BDP upper bound
-DYNAMIC_SPLIT_MIN_BYTES = 4 * 1024 * 1024  # 4 MiB min remaining chunk size for end-game straggler bisection
+DYNAMIC_SPLIT_MIN_BYTES = 1024 * 1024  # 1 MiB min remaining chunk size for end-game straggler bisection
 MAX_CHUNK_RETRIES = 3
 MAX_ROUTE_FAILOVER_HOPS = 8
 RECONNECT_MIN_INTERVAL_SECONDS = 60.0

@@ -48,6 +48,7 @@
     openShortcutsModal,
     handleBackendEvent,
     syncOmnibarEmptyState,
+    submitOmnibar,
     runCommand,
     applyWindowState,
     closeAllMenus,
@@ -195,6 +196,7 @@
     window.addEventListener("dragenter", (e) => {
       if (!hasExternalDropItems(e)) return;
       if (isNativeTextDrop(e)) {
+        state.dragEnterDepth = 0;
         setDropOverlayVisible(false);
         return;
       }
@@ -209,6 +211,7 @@
     window.addEventListener("dragover", (e) => {
       if (!hasExternalDropItems(e)) return;
       if (isNativeTextDrop(e)) {
+        state.dragEnterDepth = 0;
         setDropOverlayVisible(false);
         return;
       }
@@ -397,7 +400,7 @@
           const omni = $("#omnibar-input");
           omni.value = payloadText;
           omni.style.height = "auto";
-          omni.style.height = Math.min(omni.scrollHeight || 0, 120) + "px";
+          omni.style.height = Math.min(omni.scrollHeight || 0, 92) + "px";
           syncOmnibarEmptyState();
           omni.focus();
         } else {
@@ -466,8 +469,8 @@
       if (anyFinished) {
         updateBadges();
         renderTelemetry();
-        state.renderedDownloadIds = [];
         renderDownloads();
+        if (state.inspectedId) renderInspector(false);
         if (state.activeView === "quotas") renderQuotasView();
         callBackend("quotas_get")
           .then((snap) => {
@@ -519,7 +522,7 @@
 
       if (modalOpen && e.key === "Tab") {
         const focusables = Array.from(
-          $("#modal-card").querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')
+          $("#modal-card").querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], summary, [tabindex]:not([tabindex="-1"])')
         ).filter((el) => el.offsetParent !== null);
         if (focusables.length) {
           const first = focusables[0];
@@ -577,7 +580,7 @@
           window.innerWidth <= 1260
         ) {
           const focusables = Array.from(
-            drawerEl.querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')
+            drawerEl.querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], summary, [tabindex]:not([tabindex="-1"])')
           ).filter((el) => el.offsetParent !== null);
           if (focusables.length) {
             const first = focusables[0];
@@ -697,6 +700,12 @@
       if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && kLow === "v" && !inEditable) {
         e.preventDefault();
         runCommand("paste-grab");
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key === "Enter" && !inEditable) {
+        const omni = $("#omnibar-input");
+        if (omni && omni.value.trim()) {
+          e.preventDefault();
+          submitOmnibar(true);
+        }
       } else if (pureCtrl && kLow === "f") {
         if (!focusActiveSearch()) e.preventDefault();
       } else if (pureCtrl && kLow === "n") {

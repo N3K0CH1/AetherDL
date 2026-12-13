@@ -12,6 +12,7 @@ import ctypes
 import json
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -76,14 +77,21 @@ MEGA_STREAM_CHUNK_MAX = 1024 * 1024  # 1 MiB peak high-throughput slice
 
 
 def _sanitize_mega_exc(exc: Exception, proxy_url: str | None) -> Exception:
-    """Ensure exceptions escaping MEGA API/stream calls never leak proxy credentials."""
+    """Ensure exceptions escaping MEGA API/stream calls never leak proxy credentials while preserving httpx types."""
     if not proxy_url or isinstance(exc, (MegaQuotaExceeded, MegaPermanentError)):
         return exc
     orig = str(exc)
     cleaned = _redact_proxy_error(orig, proxy_url)
     if cleaned == orig:
         return exc
-    wrapped = RuntimeError(cleaned)
+    wrapped: Exception
+    if isinstance(exc, httpx.HTTPError):
+        try:
+            wrapped = type(exc)(cleaned)
+        except Exception:
+            wrapped = RuntimeError(cleaned)
+    else:
+        wrapped = RuntimeError(cleaned)
     if getattr(exc, "no_retry", False):
         wrapped.no_retry = True  # type: ignore[attr-defined]
     return wrapped
@@ -845,6 +853,16 @@ def _stream_mega_parallel(
         def w_stop() -> bool:
             return should_stop() or abort_ev.is_set() or downshift_ev.is_set()
 
+        def _retry_sleep(delay: float) -> bool:
+            """Interruptible retry backoff; returns False if stop/abort/downshift fired."""
+            deadline = time.monotonic() + delay
+            while not w_stop():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return True
+                abort_ev.wait(min(0.05, rem))
+            return False
+
         with _make_mega_http_client(
             proxy_url=proxy_url,
             local_address=local_address,
@@ -942,16 +960,20 @@ def _stream_mega_parallel(
                             else None
                         )
                         try:
-                            with cli.stream("GET", dl_url, headers={"Range": f"bytes={pos}-{end}"}) as resp:
-                                apply_stream_tcp_nodelay(resp, stop_check=w_stop)
+                            req_end = end
+                            with cli.stream("GET", dl_url, headers={"Range": f"bytes={pos}-{req_end}"}) as resp:
+                                apply_stream_tcp_nodelay(
+                                    resp,
+                                    stop_check=w_stop,
+                                    stall_timeout_fn=lambda: 12.0 if eff_workers > 1 else 30.0,
+                                )
                                 if resp.status_code == 509:
                                     raise MegaQuotaExceeded(parse_mega_time_left(resp.headers))
                                 if resp.status_code == 200 or resp.status_code == 429:
                                     downshift_ev.set()
                                     return
                                 if resp.status_code in (502, 503):
-                                    if w_try < 2 and not w_stop():
-                                        time.sleep(0.35 * (w_try + 1))
+                                    if w_try < 2 and _retry_sleep(0.35 * (w_try + 1)):
                                         continue
                                     downshift_ev.set()
                                     return
@@ -962,8 +984,21 @@ def _stream_mega_parallel(
                                 if m_cr and int(m_cr.group(1)) != pos:
                                     downshift_ev.set()
                                     return
+                                use_raw_m = (
+                                    isinstance(resp, httpx.Response)
+                                    and callable(getattr(resp, "iter_raw", None))
+                                    and not getattr(resp, "is_stream_consumed", False)
+                                    and not getattr(resp, "is_closed", False)
+                                    and not hasattr(resp, "_content")
+                                    and (resp.headers.get("content-encoding") or "").strip().lower() in ("", "identity")
+                                )
+                                chunk_src = (
+                                    resp.iter_raw(chunk_size=iter_chunk_sz)
+                                    if use_raw_m
+                                    else resp.iter_bytes(chunk_size=iter_chunk_sz)
+                                )
                                 try:
-                                    for enc_chunk in resp.iter_bytes(chunk_size=iter_chunk_sz):
+                                    for enc_chunk in chunk_src:
                                         if not enc_chunk:
                                             continue
                                         if w_stop():
@@ -989,7 +1024,7 @@ def _stream_mega_parallel(
                                             or (pos + len(buf)) > end
                                         ):
                                             _flush_buf(dec)
-                                        if pos > end:
+                                        if pos > end and end < req_end:
                                             break
                                 finally:
                                     if buf:
@@ -1003,16 +1038,27 @@ def _stream_mega_parallel(
                                         with lock:
                                             c["current"] = pos
                             if pos <= end and not w_stop():
+                                if w_try < 2 and _retry_sleep(0.35 * (w_try + 1)):
+                                    continue
+                                if w_stop():
+                                    return
                                 raise RuntimeError(
                                     f"Incomplete MEGA chunk {chunk_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)"
                                 )
                             break
-                        except (MegaQuotaExceeded, _InsufficientDiskSpaceError):
+                        except (MegaQuotaExceeded, _InsufficientDiskSpaceError, httpx.ProxyError):
                             raise
                         except (httpx.TransportError, httpx.TimeoutException, TimeoutError):
                             # A sibling's abort/downshift (or a user stop) interrupted this socket: exit quietly so a
                             # synthetic "Transfer stopped" ReadTimeout never masks the real failure.
                             if w_stop():
+                                return
+                            # Retry transient socket glitches per-worker instead of discarding all 5 healthy peer chunks!
+                            if w_try < 2 and not isinstance(
+                                sys.exc_info()[1], (httpx.ConnectError, httpx.ConnectTimeout)
+                            ):
+                                if _retry_sleep(0.35 * (w_try + 1)):
+                                    continue
                                 return
                             raise
                 except Exception:
@@ -1051,7 +1097,7 @@ def _stream_mega_parallel(
         final_done = base_offset + sum(ch["current"] - ch["start"] for ch in chunks)
         with cb_lock:
             if on_chunks_update is not None:
-                on_chunks_update([dict(ch) for ch in chunks], final_done, total_size)
+                on_chunks_update(_snapshot_chunks(), final_done, total_size)
             else:
                 on_chunk(final_done, total_size)
         if final_done < total_size:

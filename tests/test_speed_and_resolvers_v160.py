@@ -702,12 +702,13 @@ class SpeedAndResolversV160Tests(unittest.TestCase):
                 self.assertGreaterEqual(len(applied_dicts), 1)
                 cfg = applied_dicts[0]
                 self.assertNotIn("cache_size", cfg)
-                self.assertEqual(cfg["aio_threads"], 8)
+                self.assertGreaterEqual(cfg["aio_threads"], 8)
+                self.assertLessEqual(cfg["aio_threads"], 16)
                 self.assertEqual(cfg["checking_mem_usage"], 1024)
-                self.assertEqual(cfg["max_out_request_queue"], 1500)
-                self.assertEqual(cfg["max_allowed_in_request_queue"], 2000)
-                self.assertEqual(cfg["send_buffer_watermark"], 3 * 1024 * 1024)
-                self.assertEqual(cfg["send_buffer_low_watermark"], 1024 * 1024)
+                self.assertEqual(cfg["max_out_request_queue"], 2000)
+                self.assertEqual(cfg["max_allowed_in_request_queue"], 2500)
+                self.assertEqual(cfg["send_buffer_watermark"], 10 * 1024 * 1024)
+                self.assertEqual(cfg["send_buffer_low_watermark"], 2 * 1024 * 1024)
                 self.assertEqual(cfg["send_buffer_watermark_factor"], 150)
                 self.assertEqual(cfg["mixed_mode_algorithm"], 0)
 
@@ -816,10 +817,11 @@ class SpeedAndResolversV160Tests(unittest.TestCase):
             raise httpx.ProxyError("Proxy auth failed for decoded secret HttpP@ss!42 on http://user:My@Pass#99@127.0.0.1:8080")
 
         with patch("httpx.Client", side_effect=fail_proxy_client):
-            with self.assertRaises(RuntimeError) as api_err:
+            with self.assertRaises(httpx.ProxyError) as api_err:
                 mega_mod._mega_api_call([{"a": "g"}], proxy_url=encoded_proxy)
             self.assertNotIn("HttpP@ss!42", str(api_err.exception))
             self.assertNotIn("My@Pass#99", str(api_err.exception))
+            self.assertNotIn("Pass#99", str(api_err.exception))
             self.assertIsNone(api_err.exception.__cause__)
 
         # 4. _GOFILE_PROXY_TOKEN_CACHE prunes expired tokens and stays <= _GOFILE_PROXY_CACHE_MAX

@@ -230,16 +230,6 @@
           });
       });
     }
-    ["#proxy-advanced-details", "#torrent-advanced-details"].forEach((detSel) => {
-      const detEl = $(detSel);
-      if (detEl) {
-        detEl.addEventListener("toggle", () => {
-          if (state.activeView === "settings") {
-            window.requestAnimationFrame(() => rebalanceSettingsMasonry());
-          }
-        });
-      }
-    });
     if ($("#search-settings")) {
       $("#search-settings").addEventListener("input", (e) => {
         state.searchSettings = e.target.value;
@@ -313,11 +303,11 @@
     });
     $("#set-max-concurrent").addEventListener("change", (e) => updateSetting({ max_concurrent: Number(e.target.value) }));
     $("#set-chunks").addEventListener("input", (e) => {
-      const v = safeNumInput(e.target, 1, 32, 3);
+      const v = safeNumInput(e.target, 1, 32, 8);
       if ($("#pill-chunks")) $("#pill-chunks").textContent = v;
     });
     $("#set-chunks").addEventListener("change", (e) =>
-      updateSetting({ chunks_per_download: safeNumInput(e.target, 1, 32, 3) })
+      updateSetting({ chunks_per_download: safeNumInput(e.target, 1, 32, 8) })
     );
     $("#set-speed-limit").addEventListener("change", (e) =>
       updateSetting({ speed_limit_kbps: safeNumInput(e.target, 0, null, 0) })
@@ -455,7 +445,7 @@
     }
     if ($("#set-torrent-max-peers")) {
       $("#set-torrent-max-peers").addEventListener("change", (e) =>
-        updateSetting({ torrent_max_peers: safeNumInput(e.target, 10, 500, 100) })
+        updateSetting({ torrent_max_peers: safeNumInput(e.target, 10, 500, 200) })
       );
     }
     if ($("#set-torrent-listen-port")) {

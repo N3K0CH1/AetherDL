@@ -179,13 +179,19 @@ class _ArchiveAndWebKitMixin:
             if item_set_k:
                 self._set_passwords[item_set_k] = pw
             it.password_protected = True
+            pw_save_cb: Callable[[str], None] | None = None
             if save_to_list:
                 cur = list(getattr(self.settings, "archive_passwords", []) or [])
                 if pw not in cur:
-                    cur.append(pw)
-                    self.settings.archive_passwords = cur
-                    self.db.save_settings(self.settings)
-                    settings_updated = True
+                    cb_ref = getattr(self, "_on_archive_passwords_changed", None)
+                    if callable(cb_ref):
+                        pw_save_cb = cb_ref
+                        settings_updated = True
+                    else:
+                        cur.append(pw)
+                        self.settings.archive_passwords = cur
+                        self.db.save_settings(self.settings)
+                        settings_updated = True
             if want_extract_now:
                 if not extract_targets and is_split_file:
                     # Continuation volume waiting for sibling volumes — keep password saved without false extraction
@@ -206,6 +212,12 @@ class _ArchiveAndWebKitMixin:
                 if it.status != "completed":
                     it.auto_extract = True
                 self.db.upsert_download(it)
+
+        if pw_save_cb is not None:
+            try:
+                pw_save_cb(pw)
+            except Exception:  # noqa: BLE001
+                pass
 
         self._emit_update(force=True)
 
@@ -570,26 +582,46 @@ class _ArchiveAndWebKitMixin:
                 self._webkit_last_persist.pop(download_id, None)
             item = self._items.get(download_id)
             if not item:
-                if part_path.exists():
-                    try:
-                        _safe_unlink(part_path)
-                    except OSError:
-                        pass
-                return
-            if part_path.exists():
-                if final_target.exists() and part_path.resolve() != final_target.resolve():
-                    reserved = self._reserved_filenames(final_target.parent, download_id)
-                    final_target = _unique_target_path(final_target.parent, final_target.name, reserved=reserved)
-                try:
-                    _safe_replace(part_path, final_target)
-                except OSError:
-                    shutil.move(str(part_path), str(final_target))
-                actual_size = final_target.stat().st_size
-            elif final_target.exists():
-                actual_size = final_target.stat().st_size
+                has_item = False
+                reserved_names: set[str] = set()
             else:
-                actual_size = item.downloaded_bytes
+                has_item = True
+                reserved_names = self._reserved_filenames(final_target.parent, download_id)
+        if not has_item:
+            if part_path.exists():
+                try:
+                    _safe_unlink(part_path)
+                except OSError:
+                    pass
+            return
 
+        # Perform potentially multi-GB file move & archive header inspection OUTSIDE self._lock!
+        if part_path.exists():
+            if final_target.exists() and part_path.resolve() != final_target.resolve():
+                final_target = _unique_target_path(final_target.parent, final_target.name, reserved=reserved_names)
+            try:
+                _safe_replace(part_path, final_target)
+            except OSError:
+                shutil.move(str(part_path), str(final_target))
+            actual_size = final_target.stat().st_size
+        elif final_target.exists():
+            actual_size = final_target.stat().st_size
+        else:
+            actual_size = 0
+
+        pre_detected_enc: bool | None = None
+        if final_target.is_file() and _is_extractable_archive_name(final_target.name):
+            try:
+                pre_detected_enc = detect_archive_file_encryption(final_target)
+            except Exception:
+                pre_detected_enc = None
+
+        with self._lock:
+            item = self._items.get(download_id)
+            if not item:
+                return
+            if actual_size <= 0:
+                actual_size = item.downloaded_bytes
             item.filename = final_target.name
             item.category = infer_category(final_target.name)
             item.extra_headers = _scrub_cookie_header(item.extra_headers)
@@ -625,9 +657,8 @@ class _ArchiveAndWebKitMixin:
                             self._extracting_sets.add(set_k)
                             extract_set_key = set_k
                             extract_target = cand_v1
-            elif final_target.is_file() and _is_extractable_archive_name(final_target.name) and not item.password_protected:
-                if detect_archive_file_encryption(final_target) is True:
-                    item.password_protected = True
+            elif pre_detected_enc is True and not item.password_protected:
+                item.password_protected = True
             do_extract = extract_target is not None
             wk_extract_cancel = threading.Event()
             if do_extract:
@@ -700,8 +731,15 @@ class _ArchiveAndWebKitMixin:
                             )
                             changed_sibs.append(it)
                             self.db.upsert_downloads_batch(changed_sibs)
-                            if self._on_notify and self.settings.notifications:
-                                self._on_notify("Download Completed", f"{it.filename} is ready in {it.save_dir}")
+                            ext_done_notify = (
+                                ("Download Completed", f"{it.filename} is ready in {it.save_dir}")
+                                if (self._on_notify and self.settings.notifications)
+                                else None
+                            )
+                        else:
+                            ext_done_notify = None
+                    if ext_done_notify is not None and self._on_notify:
+                        self._on_notify(*ext_done_notify)
                 except _DownloadCancelled:
                     pass
                 except Exception as exc:
@@ -737,6 +775,7 @@ class _ArchiveAndWebKitMixin:
         self._emit_update(force=True)
 
     def fail_webkit_download(self, download_id: str, error: str) -> None:
+        wk_fail_notify: tuple[str, str] | None = None
         with self._lock:
             self._webkit_cancels.pop(download_id, None)
             if hasattr(self, "_webkit_last_persist"):
@@ -750,6 +789,8 @@ class _ArchiveAndWebKitMixin:
             item.error = self._redact_err(error)[:300]
             self.db.upsert_download(item)
             if self._on_notify and self.settings.notifications:
-                self._on_notify("Download Failed", f"{item.filename}: {item.error}")
+                wk_fail_notify = ("Download Failed", f"{item.filename}: {item.error}")
+        if wk_fail_notify is not None and self._on_notify:
+            self._on_notify(*wk_fail_notify)
         self._record_zero_if_idle()
         self._emit_update(force=True)

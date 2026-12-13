@@ -88,6 +88,43 @@ BINARY_ONLY_OPTIONAL_PACKAGES = frozenset({"deno", "py7zr"})
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 
+def _active_managed_packages() -> list[dict[str, str]]:
+    """Return managed packages applicable to the running Python version (py7zr is unsupported on Python 3.14+)."""
+    if sys.version_info < (3, 14):
+        return list(MANAGED_PACKAGES)
+    has_py7zr = importlib.util.find_spec("py7zr") is not None
+    return [pkg for pkg in MANAGED_PACKAGES if pkg["name"] != "py7zr" or has_py7zr]
+
+
+def _wheel_matches_platform(filename: str) -> bool:
+    """Return True if a PEP 427 wheel filename has a platform tag compatible with the running OS/arch."""
+    if not filename.endswith(".whl"):
+        return False
+    parts = filename[:-4].split("-")
+    if len(parts) not in (5, 6):
+        return False
+    plat = parts[-1].lower()
+    if plat == "any":
+        return True
+    mach = (os.uname().machine.lower() if hasattr(os, "uname") else "") or (
+        os.environ.get("PROCESSOR_ARCHITECTURE") or ""
+    ).lower()
+    is_arm = any(tok in mach for tok in ("arm", "aarch64"))
+    if sys.platform == "win32":
+        if "win" not in plat:
+            return False
+        if is_arm:
+            return "arm64" in plat
+        return "amd64" in plat or "win32" in plat
+    if sys.platform == "darwin":
+        if "macosx" not in plat:
+            return False
+        return ("arm64" in plat or "universal2" in plat) if is_arm else ("x86_64" in plat or "universal2" in plat)
+    if "linux" not in plat:
+        return False
+    return "aarch64" in plat if is_arm else ("x86_64" in plat or "amd64" in plat)
+
+
 def _win_no_window_kwargs() -> dict[str, Any]:
     if os.name == "nt" or sys.platform == "win32":
         return {"creationflags": _CREATE_NO_WINDOW}
@@ -252,7 +289,7 @@ def _detect_system_deno_version() -> str | None:
 
 def get_installed_versions() -> dict[str, str | None]:
     """Read installed versions from sys.executable environment via a fresh subprocess (or in-process if frozen)."""
-    names = [p["name"] for p in MANAGED_PACKAGES]
+    names = [p["name"] for p in _active_managed_packages()]
     res: dict[str, str | None] | None = None
     if not bool(getattr(sys, "frozen", False)):
         script = (
@@ -365,11 +402,13 @@ def _select_compatible_simple_version(pkg_name: str, payload: dict[str, Any]) ->
         fname = str(f.get("filename") or "")
         ver_raw = ""
         if fname.endswith(".whl"):
+            if pkg_name in BINARY_ONLY_OPTIONAL_PACKAGES and not _wheel_matches_platform(fname):
+                continue
             # PEP 427 wheel filename: {distribution}-{version}(-{build})?-{python}-{abi}-{platform}.whl
             parts = fname[:-4].split("-")
             if len(parts) in (5, 6) and re.sub(r"[-_.]+", "_", parts[0].lower()) == norm_name:
                 ver_raw = parts[1]
-        elif fname.endswith(".tar.gz") or fname.endswith(".zip"):
+        elif (fname.endswith(".tar.gz") or fname.endswith(".zip")) and pkg_name not in BINARY_ONLY_OPTIONAL_PACKAGES:
             base = fname[:-7] if fname.endswith(".tar.gz") else fname[:-4]
             if dist_prefix_re is not None:
                 m = dist_prefix_re.match(base)
@@ -456,7 +495,7 @@ def fetch_latest_pypi_version(
             s_resp = cli.get(simple_url, headers=simple_hdrs)
             if s_resp.status_code == 200:
                 picked = _select_compatible_simple_version(pkg_name, s_resp.json())
-                if picked:
+                if picked or pkg_name in BINARY_ONLY_OPTIONAL_PACKAGES:
                     return picked
         except Exception:
             pass
@@ -488,6 +527,7 @@ def check_package_updates(
     proxy_url: str | None = None,
 ) -> dict[str, Any]:
     """Compare installed managed packages against latest PyPI releases."""
+    active_pkgs = _active_managed_packages()
     installed = get_installed_versions()
     results: list[dict[str, Any]] = []
     extra_secrets = _proxy_secret_list(proxy_url)
@@ -503,7 +543,7 @@ def check_package_updates(
             )
             if current is None:
                 status = "not_installed"
-                update_avail = True
+                update_avail = bool(latest)
             elif is_newer_version(latest, current):
                 status = "update_available"
                 update_avail = True
@@ -514,7 +554,7 @@ def check_package_updates(
                 "name": name,
                 "role": pkg["role"],
                 "current_version": current,
-                "latest_version": latest,
+                "latest_version": latest or None,
                 "update_available": update_avail,
                 "status": status,
                 "error": "",
@@ -532,7 +572,7 @@ def check_package_updates(
 
     if fetch_fn is not None:
         with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(check_one, pkg, None) for pkg in MANAGED_PACKAGES]
+            futures = [pool.submit(check_one, pkg, None) for pkg in active_pkgs]
             for fut in futures:
                 results.append(fut.result())
     else:
@@ -544,7 +584,7 @@ def check_package_updates(
             **_updater_env_kw(proxy_url),
         ) as client:
             with ThreadPoolExecutor(max_workers=4) as pool:
-                futures = [pool.submit(check_one, pkg, client) for pkg in MANAGED_PACKAGES]
+                futures = [pool.submit(check_one, pkg, client) for pkg in active_pkgs]
                 for fut in futures:
                     results.append(fut.result())
 
@@ -618,7 +658,17 @@ def update_packages(
             # AetherDL's own proxy wins over ambient system proxy env vars; pass it via PIP_PROXY (never argv,
             # which would expose credentials in the process list). Without an AetherDL proxy, pip keeps honoring
             # the system/corporate proxy environment.
-            for env_k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "PIP_PROXY"):
+            for env_k in (
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+                "PIP_PROXY",
+            ):
                 pip_env.pop(env_k, None)
             pip_env["PIP_PROXY"] = eff_pip_proxy
         output_chunks: list[str] = []

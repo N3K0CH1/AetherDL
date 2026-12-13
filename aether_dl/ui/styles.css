@@ -48,6 +48,7 @@
 .chip.clickable:focus-visible,
 .archive-pw-rm:focus-visible,
 .toast-close:focus-visible,
+.toast.clickable:focus-visible,
 .sidebar-cmd-trigger:focus-visible,
 .cmd-esc-btn:focus-visible,
 .cmd-item:focus-visible,
@@ -130,7 +131,10 @@ html[data-theme="light"] .settings-card {
   100% { background-position: -120% 0; }
 }
 
-html[data-glow="none"] .dl-card[data-status="downloading"] .progress-fill::before {
+html[data-glow="none"] .dl-card[data-status="downloading"] .progress-fill::before,
+.dl-card[data-status="downloading"] .progress-track.indeterminate .progress-fill::before,
+.dl-card[data-status="downloading"] .progress-track.connecting .progress-fill::before,
+.dl-card[data-status="downloading"] .progress-track.is-empty .progress-fill::before {
   display: none;
   animation: none;
 }
@@ -155,7 +159,7 @@ html[data-glow="none"] .dl-card[data-status="downloading"] .progress-fill::befor
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 11.2px;
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.25;
   white-space: nowrap;
   background: rgba(12, 22, 46, 0.88);
@@ -214,7 +218,7 @@ html[data-theme="light"] .engines-platform-hint {
 
 .engines-platform-title {
   font-size: 11.5px;
-  font-weight: 720;
+  font-weight: 700;
   letter-spacing: 0.02em;
   color: #f8fafc;
 }
@@ -302,15 +306,30 @@ html[data-density="compact"] .progress-fill::after,
   display: none;
 }
 
+.omnibar-shell.is-empty #btn-download-now {
+  opacity: 0.76;
+  box-shadow: none;
+}
+
+.omnibar-shell.is-empty #btn-download-now:hover {
+  opacity: 0.96;
+}
+
 .omnibar-shell.is-empty .omnibar-paste-btn {
-  border-color: rgba(56, 189, 248, 0.36);
-  background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(129, 140, 248, 0.10));
+  border-color: color-mix(in srgb, var(--accent-cyan) 42%, transparent);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent-cyan) 16%, transparent),
+    color-mix(in srgb, var(--accent-indigo) 12%, transparent)
+  );
   color: var(--text-primary);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent-cyan) 18%, transparent);
 }
 
 html[data-theme="light"] .omnibar-shell.is-empty .omnibar-paste-btn {
-  border-color: rgba(3, 105, 161, 0.32);
-  background: linear-gradient(135deg, rgba(3, 105, 161, 0.10), rgba(67, 56, 202, 0.08));
+  border-color: rgba(3, 105, 161, 0.36);
+  background: linear-gradient(135deg, rgba(3, 105, 161, 0.12), rgba(67, 56, 202, 0.08));
+  box-shadow: 0 3px 10px rgba(3, 105, 161, 0.10);
 }
 
 .omnibar-shell:focus-within {
@@ -360,7 +379,7 @@ html[data-theme="light"] .grabber-batch-bar {
 
 .grabber-batch-summary .disk-warn-inline {
   color: var(--accent-rose);
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .quotas-summary-strip {
@@ -390,7 +409,7 @@ html[data-theme="light"] .grabber-batch-bar {
 .quota-stat-val {
   font-family: var(--font-mono);
   font-size: 15px;
-  font-weight: 720;
+  font-weight: 700;
   color: var(--text-primary);
 }
 
@@ -505,7 +524,7 @@ html[data-theme="light"] .filter-pills {
   }
 }
 
-@media (max-width: 1460px) {
+@media (min-width: 1261px) and (max-width: 1460px) {
   html.inspector-docked .telemetry-ver {
     display: none;
   }
@@ -595,9 +614,6 @@ html[data-theme="light"] .filter-pills {
   .capture-assistant-pill .cap-pill-label {
     max-width: 150px;
   }
-}
-
-@media (max-width: 1120px) {
   .telemetry-ver {
     display: none;
   }
@@ -630,18 +646,23 @@ html[data-theme="light"] .filter-pills {
 }
 
 @media (max-width: 1020px) {
-  .brand-name-mini {
-    display: none;
+  .menubar {
+    padding: 0 8px 0 10px;
   }
-  .menu-brand {
-    padding-right: 8px;
+  .menubar-left,
+  .menubar-right {
+    gap: 5px;
+  }
+  .window-controls {
+    padding-left: 7px;
+    gap: 4px;
   }
   .menu-trigger {
-    padding: 5px 8px;
+    padding: 5px 7px;
     font-size: 12.2px;
   }
-  .menubar-drag-spacer {
-    min-width: 16px;
+  .capture-assistant-pill .cap-pill-label {
+    max-width: 112px;
   }
   .sidebar {
     width: 214px;
@@ -675,6 +696,7 @@ html[data-theme="light"] .filter-pills {
   .glass-details-summary,
   .glass-details-summary::after,
   .toast,
+  .toast-progress-bar,
   .telemetry-popover,
   .menu-dropdown,
   .glass-select-portal,

@@ -173,12 +173,9 @@ class Bridge:
         self.downloader.set_callbacks(
             on_update=self._emit_downloads_update,
             on_notify=self.window.send_notification,
-            on_toast=lambda title, msg, kind="warning": self.emit_event(
-                "toast", {"type": kind, "title": title, "message": msg}
-            ),
-            on_password_detected=lambda info: self.emit_event(
-                "archive_password_detected", info
-            ),
+            on_toast=lambda title, msg, kind="warning": self.emit_event("toast", {"type": kind, "title": title, "message": msg}),
+            on_password_detected=lambda info: self.emit_event("archive_password_detected", info),
+            on_archive_passwords_changed=self._persist_archive_password,
         )
         dl_pm_init = getattr(self.downloader, "proxies", None)
         if dl_pm_init is not None and callable(getattr(dl_pm_init, "set_on_change", None)):
@@ -208,7 +205,27 @@ class Bridge:
         except Exception:
             pass
 
-    def _run_local_proxy_discovery(self, *, notify_toast: bool = False) -> dict[str, Any]:
+    def _persist_archive_password(self, pw: str) -> None:
+        """Append a newly learned archive password under `_settings_lock` so it never races `_rpc_update_settings`."""
+        clean_pw = str(pw or "")
+        if not clean_pw:
+            return
+        with self._settings_lock:
+            cur = list(getattr(self.settings, "archive_passwords", []) or [])
+            if clean_pw in cur:
+                return
+            cur.append(clean_pw)
+            self.settings.archive_passwords = cur
+            win_s = getattr(self.window, "settings", None)
+            if win_s is not None and win_s is not self.settings:
+                try:
+                    win_s.archive_passwords = list(cur)
+                except Exception:
+                    pass
+            self.db.save_settings(self.settings)
+            self.downloader.update_settings(self.settings)
+
+    def _run_local_proxy_discovery(self, *, notify_toast: bool = False, force_scan: bool = False) -> dict[str, Any]:
         """Synchronize running local VPN/SOCKS5 listeners & OS proxies and auto-enable quota rotation when untouched."""
         disc_lock = getattr(self, "_proxy_discover_lock", None)
         cm = disc_lock if disc_lock is not None else threading.Lock()
@@ -217,18 +234,20 @@ class Bridge:
                 return {"discovered": [], "added": 0, "removed": 0, "active_auto": 0, "auto_promoted_mode": False}
             pm = self._proxy_mgr
             with self._settings_lock:
-                enabled = bool(getattr(self.settings, "auto_discover_local_proxies", True))
+                setting_enabled = bool(getattr(self.settings, "auto_discover_local_proxies", True))
+            enabled = True if force_scan else setting_enabled
             res = pm.sync_auto_discovered_proxies(enabled=enabled)
-            with self._settings_lock:
-                still_enabled = bool(getattr(self.settings, "auto_discover_local_proxies", True))
-            if enabled and not still_enabled:
-                enabled = False
-                res = pm.sync_auto_discovered_proxies(enabled=False)
+            if not force_scan:
+                with self._settings_lock:
+                    still_enabled = bool(getattr(self.settings, "auto_discover_local_proxies", True))
+                if enabled and not still_enabled:
+                    enabled = False
+                    res = pm.sync_auto_discovered_proxies(enabled=False)
             auto_promoted = False
             if enabled and int(res.get("active_auto") or 0) > 0:
                 with self._settings_lock:
                     if (
-                        bool(getattr(self.settings, "auto_discover_local_proxies", True))
+                        (force_scan or bool(getattr(self.settings, "auto_discover_local_proxies", True)))
                         and not getattr(self, "_proxy_mode_explicitly_saved", False)
                         and str(getattr(self.settings, "proxy_mode", "off") or "off").strip().lower() == "off"
                     ):
@@ -413,6 +432,9 @@ class Bridge:
         extra: list[str] = []
         if extra_route is not None and extra_route.password:
             extra.append(extra_route.password)
+        deb_key = str(getattr(getattr(self, "settings", None), "debrid_api_key", "") or "").strip()
+        if deb_key:
+            extra.append(deb_key)
         db_obj = getattr(self, "db", None)
         if db_obj is not None and hasattr(db_obj, "list_proxies"):
             try:
@@ -802,6 +824,13 @@ class Bridge:
             cap_url = str(payload.get("url") or "").strip()
             if not cap_url:
                 self._reply(req_id, False, error="No URL specified for capture browser")
+                return
+            try:
+                cap_parsed = urlparse(cap_url)
+            except ValueError:
+                cap_parsed = None
+            if cap_parsed is None or cap_parsed.scheme.lower() not in ("http", "https") or not cap_parsed.netloc:
+                self._reply(req_id, False, error="Capture browser only accepts http:// or https:// URLs")
                 return
             from .web_capture import should_use_hidden_first
 
@@ -1503,10 +1532,13 @@ class Bridge:
             resolved_url = src["url"] if should_reresolve else (src.get("resolved_url") or src["url"])
         re_engine = "http" if src["engine"] == "webkit" else src["engine"]
         re_headers = {} if should_reresolve else dict(src.get("extra_headers") or {})
+        re_pkg_name = str(src.get("package_name") or "")
         if was_debrid_dl and not debrid_active:
-            # Debrid was disabled since the original transfer: clear "Debrid Direct" so the item
-            # cannot bypass always_proxy or quota/proxy rotation on re-download.
+            # Debrid was disabled since the original transfer: clear "Debrid Direct" and "Debrid (...)"
+            # so the item cannot bypass always_proxy or quota/proxy rotation on re-download.
             re_q = "Direct"
+            if re_pkg_name.startswith("Debrid ("):
+                re_pkg_name = urlparse(src["url"]).hostname or "Downloads"
         elif is_fhost and not is_debrid_dl and (orig_q == "Captured" or orig_q.endswith("Stream")):
             re_q = "Direct"
         else:
@@ -1516,7 +1548,7 @@ class Bridge:
             url=src["url"],
             resolved_url=resolved_url,
             filename=src["filename"],
-            package_name=src["package_name"],
+            package_name=re_pkg_name,
             save_dir=src["save_dir"] or self.settings.download_dir,
             engine=re_engine,
             format_id=src["format_id"],
@@ -1926,7 +1958,10 @@ class Bridge:
 
     @_rpc_action('proxies_discover_local', 'proxy_discover_local')
     def _rpc_proxies_discover_local(self, payload: dict[str, Any]) -> Any:
-        return self._run_local_proxy_discovery(notify_toast=bool(payload.get("notify", True)))
+        return self._run_local_proxy_discovery(
+            notify_toast=bool(payload.get("notify", True)),
+            force_scan=True,
+        )
 
     @_rpc_action('proxy_test')
     def _rpc_proxy_test(self, payload: dict[str, Any]) -> Any:
@@ -2186,7 +2221,7 @@ class Bridge:
                     is_debrid_cand = bool(
                         debrid_provider != "none"
                         and debrid_api_key.strip()
-                        and is_debrid_only_host(route_url)
+                        and (is_debrid_only_host(route_url) or self._is_debrid_cdn_url(route_url))
                     )
                     try:
                         selected_route = self._proxy_mgr.select_route(
@@ -2259,10 +2294,11 @@ class Bridge:
                     has_deb = self._debrid_provider_configured()
                     policy_kw["proxy_required_check"] = lambda u: (
                         pm_ref.is_always_proxy_required(s_ref, url=u)
-                        and not (bypass_debrid and has_deb and is_debrid_only_host(u))
+                        and not (bypass_debrid and has_deb and (is_debrid_only_host(u) or self._is_debrid_cdn_url(u)))
                     )
                 # kwargs are filtered upfront: a TypeError raised inside analysis must never trigger an unproxied retry
-                found = analyze_url(target_url, **analyze_kwargs, **route_extra_kw, **policy_kw)
+                eff_analyze_url = route_url if no_healthy_proxy_exc is not None else target_url
+                found = analyze_url(eff_analyze_url, **analyze_kwargs, **route_extra_kw, **policy_kw)
                 if no_healthy_proxy_exc is not None:
                     has_debrid_item = any(
                         it.status != "error"
@@ -2677,18 +2713,46 @@ class Bridge:
     def start_grabbed_items(self, ids: list[str] | None = None) -> int:
         to_start: list[DownloadItem] = []
         id_set = set(ids) if ids is not None else None
+        active_dl_keys: set[tuple[str, str]] = set()
+        try:
+            snap_now = self.downloader.get_snapshot()
+            for ex in (snap_now.get("downloads") or snap_now.get("items") or []) if isinstance(snap_now, dict) else []:
+                if (
+                    isinstance(ex, dict)
+                    and ex.get("engine") != "torrent"
+                    and ex.get("status") in ("queued", "downloading", "paused", "extracting")
+                ):
+                    active_dl_keys.add((str(ex.get("url") or ""), str(ex.get("filename") or "").lower()))
+        except Exception:
+            pass
+        skipped_dups = 0
         with self._grab_lock:
             remaining: list[GrabbedItem] = []
             for g in self._grabbed:
                 should_take = (g.id in id_set) if id_set is not None else g.selected
                 if should_take and g.status != "error":
-                    to_start.append(self._grabbed_to_download_item(g))
+                    cand_dl = self._grabbed_to_download_item(g)
+                    ckey = (cand_dl.url, (cand_dl.filename or "").lower())
+                    if cand_dl.engine != "torrent" and ckey in active_dl_keys:
+                        skipped_dups += 1
+                        continue
+                    to_start.append(cand_dl)
+                    active_dl_keys.add(ckey)
                 else:
                     remaining.append(g)
             self._grabbed = remaining
 
         if to_start:
             self.downloader.enqueue_items(to_start)
+        elif skipped_dups:
+            self.emit_event(
+                "toast",
+                {
+                    "type": "info",
+                    "title": "Already in Queue",
+                    "message": "Selected transfer is already active or queued in Downloads.",
+                },
+            )
         self._emit_grabber()
         return len(to_start)
 
@@ -2805,39 +2869,43 @@ class Bridge:
                 is_debrid=self._is_debrid_cdn_url(orig_url),
             )
         )
-        if can_rotate:
-            try:
-                cand = pm.select_route(
-                    self.settings,
-                    host_key=eff_hk,
-                    url=orig_url,
-                    is_debrid=self._is_debrid_cdn_url(orig_url),
-                    exclude_routes=cap_tried_routes,
-                    allow_direct_fallback=(False if (strict_proxy or "direct" in cap_tried_routes) else None),
-                    allow_dns_lookup=False,
-                )
-                if cand.route_id not in cap_tried_routes and (
-                    not cand.is_direct or ("direct" not in cap_tried_routes and not strict_proxy)
-                ):
-                    next_route = cand
-            except NoHealthyProxyError:
-                next_route = None
-
         next_ep: tuple[str, str, str] | None = None
-        if next_route is not None and not next_route.is_direct and next_route.proxy_url:
-            try:
-                next_ep = pm.ensure_chromium_proxy_endpoint(next_route)
-            except Exception as exc:
-                self.emit_event(
-                    "toast",
-                    {
-                        "type": "warning",
-                        "title": "Capture Proxy Rotation Failed",
-                        "message": self._redact_bridge_error(str(exc), extra_route=next_route)[:200],
-                    },
-                )
-                next_route = None
+        last_ep_err = ""
+        if can_rotate:
+            local_excluded = set(cap_tried_routes)
+            for _attempt in range(8):
+                try:
+                    cand = pm.select_route(
+                        self.settings,
+                        host_key=eff_hk,
+                        url=orig_url,
+                        is_debrid=self._is_debrid_cdn_url(orig_url),
+                        exclude_routes=local_excluded,
+                        allow_direct_fallback=(False if (strict_proxy or "direct" in local_excluded) else None),
+                        allow_dns_lookup=False,
+                    )
+                except NoHealthyProxyError:
+                    break
+                if cand.route_id in local_excluded or (
+                    cand.is_direct and ("direct" in local_excluded or strict_proxy)
+                ):
+                    break
+                if not cand.is_direct and cand.proxy_url:
+                    try:
+                        next_ep = pm.ensure_chromium_proxy_endpoint(cand)
+                        next_route = cand
+                        break
+                    except Exception as exc:
+                        last_ep_err = self._redact_bridge_error(str(exc), extra_route=cand)[:200]
+                        local_excluded.add(cand.route_id)
+                        next_route = None
+                        next_ep = None
+                        continue
+                next_route = cand
                 next_ep = None
+                break
+            if next_route is None and last_ep_err:
+                clean_msg = f"{clean_msg} (proxy setup failed: {last_ep_err})"[:220]
 
         if next_route is not None:
             with self._capture_rot_lock:

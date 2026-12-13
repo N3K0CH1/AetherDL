@@ -502,15 +502,14 @@ class ChromiumCaptureManager:
                 self._export_cookies()
                 self._terminate_proc()
             if self.is_running() and self._headless_mode != want_headless:
-                if self.has_active_stream() and not want_headless:
-                    # An invisible --headless=new browser streaming a download cannot be revealed or navigated
-                    # for a visible/unwrap capture; callers fall back to WebKitGTK or show a busy warning.
+                if self.has_active_stream():
+                    # Active browser stream cannot switch headless/visible mode without disrupting the transfer;
+                    # callers fall back to WebKitGTK or show a busy warning.
                     raise ChromiumProxyBusyError(
-                        "Active headless Chromium download stream in progress; cannot open a visible capture window"
+                        "Active Chromium download stream in progress; cannot switch capture window visibility mode"
                     )
-                if not self.has_active_stream():
-                    self._export_cookies()
-                    self._terminate_proc()
+                self._export_cookies()
+                self._terminate_proc()
 
             root = _chromium_capture_root()
             bid = re.sub(r"[^a-z0-9_-]+", "", str(browser_spec.get("id") or "").lower())
@@ -756,6 +755,8 @@ class ChromiumCaptureManager:
                         "patterns": [
                             {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"},
                             {"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"},
+                            {"urlPattern": "*", "resourceType": "Other", "requestStage": "Request"},
+                            {"urlPattern": "*", "resourceType": "Other", "requestStage": "Response"},
                         ],
                     }
                     if bool(auth_user or auth_pass):
@@ -788,14 +789,21 @@ class ChromiumCaptureManager:
                 # Enable target discovery AFTER binding the primary target so initial Target.targetCreated
                 # events cannot race ahead and hijack `_primary_target_id` with a welcome/NTP tab.
                 ws.call("Target.setDiscoverTargets", {"discover": True}, timeout=4.0)
-                # Navigate only AFTER CDP download/fetch hooks are armed so fast 302s are never missed
+                # Navigate only AFTER CDP download/fetch hooks & UA overrides are armed so fast 302s
+                # and HeadlessChrome UA leaks are never missed.
                 if not self._navigate_existing(clean, focus=not eff_hidden):
-                    created = ws.call("Target.createTarget", {"url": clean}, timeout=4.0)
+                    created = ws.call("Target.createTarget", {"url": "about:blank"}, timeout=4.0)
                     new_tid = str((created or {}).get("targetId") or "")
                     if new_tid:
                         self._bind_primary_target(new_tid)
                         if eff_hidden:
                             self._hide_window_offscreen(ws, new_tid)
+                        with self._lock:
+                            new_sid = self._primary_session_id
+                        if new_sid:
+                            ws.call("Page.navigate", {"url": clean}, timeout=4.0, session_id=new_sid)
+                        else:
+                            ws.call("Target.createTarget", {"url": clean}, timeout=4.0)
                 with self._lock:
                     cancelled_late = bool(self._shut_down or self._launch_cancel_gen != my_cancel_gen)
                 if cancelled_late:
@@ -812,9 +820,17 @@ class ChromiumCaptureManager:
         if not ws or getattr(ws, "_closed", True) or not session_id:
             return
         try:
-            ws.call("Network.enable", {}, timeout=2.5, session_id=session_id)
+            ws.call(
+                "Network.enable",
+                {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0},
+                timeout=2.5,
+                session_id=session_id,
+            )
         except Exception:
-            pass
+            try:
+                ws.call("Network.enable", {}, timeout=2.5, session_id=session_id)
+            except Exception:
+                pass
         try:
             ws.call(
                 "Network.setBlockedURLs",
@@ -1008,7 +1024,7 @@ class ChromiumCaptureManager:
                     or self._session_seq != expected_seq
                     or self._unwrap_mode
                     or self._preintercept_claimed
-                    or bool(self._live_downloads)
+                    or any(int(st.get("session_seq") or 0) == expected_seq for st in self._live_downloads.values())
                 ):
                     return
                 ws = self._ws
@@ -1206,7 +1222,7 @@ class ChromiumCaptureManager:
             if (
                 self._session_seq != expected_seq
                 or self._preintercept_claimed
-                or bool(self._live_downloads)
+                or any(int(st.get("session_seq") or 0) == expected_seq for st in self._live_downloads.values())
             ):
                 return
             ws = self._ws
@@ -1215,6 +1231,8 @@ class ChromiumCaptureManager:
             if page_url and page_url != self._last_observed_url:
                 self._last_observed_url = page_url
                 self._stuck_ticks = 0
+                self._blank_ticks = 0
+                self._in_progress_ticks = 0
             # Leaving human_gate (user solved the widget): every other state emits its own phase below and
             # the now-visible window is never re-hidden; idle/already_clicked fall back to "loading".
             was_in_gate = bool(self._in_human_gate)
@@ -1617,7 +1635,7 @@ class ChromiumCaptureManager:
                         self._primary_target_id = ""
                     tid = ""
                     sid = ""
-            created = ws.call("Target.createTarget", {"url": url}, timeout=4.0)
+            created = ws.call("Target.createTarget", {"url": "about:blank"}, timeout=4.0)
             new_tid = str(created.get("targetId") or "")
             if new_tid:
                 self._bind_primary_target(new_tid)
@@ -1630,6 +1648,10 @@ class ChromiumCaptureManager:
                     self._restore_and_focus_window(ws, new_tid, self._primary_session_id)
                 else:
                     self._hide_window_offscreen(ws, new_tid)
+                with self._lock:
+                    new_sid = self._primary_session_id
+                if new_sid:
+                    ws.call("Page.navigate", {"url": url}, timeout=4.0, session_id=new_sid)
                 return True
         except Exception:
             return False
@@ -1655,6 +1677,15 @@ class ChromiumCaptureManager:
             dl_item = st.get("dl_item")
             if st.get("handoff_mode") == "browser" and dl_item is not None and not st.get("cancelled") and not st.get("promoted"):
                 self.bridge.downloader.fail_webkit_download(dl_item.id, "Capture browser window closed before download finished")
+            elif st.get("handoff_mode") == "probing" and not st.get("promoted"):
+                self.bridge.emit_event(
+                    "toast",
+                    {
+                        "type": "error",
+                        "title": "Capture Download Failed",
+                        "message": f"{st.get('filename') or 'Download'} — capture browser closed before download started.",
+                    },
+                )
 
     def _on_cdp_event(self, method: str, params: dict[str, Any]) -> None:
         if method == "Target.attachedToTarget":
@@ -1885,6 +1916,7 @@ class ChromiumCaptureManager:
             req = params.get("request") or {}
             url = str(req.get("url") or "")
             http_method = str(req.get("method") or "GET")
+            res_type = str(params.get("resourceType") or "Document")
             frame_id = str(params.get("frameId") or "")
             redir_id = str(params.get("redirectedRequestId") or "")
             is_redirect = bool(redir_id)
@@ -1894,6 +1926,18 @@ class ChromiumCaptureManager:
                 or params.get("responseHeaders") is not None
                 or has_resp_err
             )
+            # Ultra-fast pass-through for non-download resourceType="Other" browser sub-requests (favicons, manifests, maps, etc.)
+            if res_type == "Other" and not is_response_stage:
+                p_other = (urlparse(url).path or "/").lower()
+                if p_other.endswith((".ico", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".css", ".js", ".mjs", ".json", ".webmanifest", ".map", ".woff", ".woff2", ".ttf", ".otf")):
+                    with self._lock:
+                        ws_fast = self._ws
+                    if ws_fast is not None and not ws_fast._closed:
+                        try:
+                            ws_fast.send("Fetch.continueRequest", {"requestId": req_id})
+                        except Exception:
+                            pass
+                    return
             req_headers = dict(req.get("headers") or {}) if isinstance(req.get("headers"), dict) else {}
             resp_meta: dict[str, Any] | None = None
             with self._lock:
@@ -1919,7 +1963,9 @@ class ChromiumCaptureManager:
                     self._recent_requests.pop(next(iter(self._recent_requests)))
                 # Record at BOTH Request and Response stages so POST -> 302 -> GET redirectedRequestId resolves cleanly!
                 self._recent_requests[req_id] = (http_method.upper(), url)
-                bypassed = skip_pre or is_preintercept_bypassed(orig_url) or is_preintercept_bypassed(url)
+                # Check bypass ONLY against the candidate download URL (never orig_url, so an intermediate HTML page
+                # never poisons subsequent real CDN download URLs for the same file!).
+                bypassed = skip_pre or is_preintercept_bypassed(url)
                 if has_resp_err:
                     intercept = False
                 elif is_response_stage:
@@ -1938,20 +1984,24 @@ class ChromiumCaptureManager:
                         and bool(resp_meta.get("is_download"))
                     )
                 else:
+                    is_pre_dl = is_preintercept_download_url(
+                        url,
+                        orig_url,
+                        current_url=cur_url,
+                        is_redirect=is_redirect,
+                        method=http_method,
+                        redirect_from_method=prev_method,
+                        redirect_from_url=prev_url,
+                    )
+                    # Allow Request-stage pre-intercept for resourceType="Other" (<a download>) and for newly opened
+                    # target="_blank" download tabs before Target.targetCreated registers frame_id, provided the URL
+                    # clearly classifies as a file download.
                     intercept = (
                         not unwrap
                         and not bypassed
                         and not claimed
-                        and not is_subframe
-                        and is_preintercept_download_url(
-                            url,
-                            orig_url,
-                            current_url=cur_url,
-                            is_redirect=is_redirect,
-                            method=http_method,
-                            redirect_from_method=prev_method,
-                            redirect_from_url=prev_url,
-                        )
+                        and is_pre_dl
+                        and (not is_subframe or res_type == "Other" or is_redirect or "/cgi-bin/dl.cgi" in url.lower())
                     )
                 pre_snap: tuple[dict[str, str], str, str, int] | None = None
                 if intercept:
@@ -1981,7 +2031,11 @@ class ChromiumCaptureManager:
                 ).start()
             else:
                 try:
-                    cont_method = "Fetch.continueResponse" if is_response_stage else "Fetch.continueRequest"
+                    cont_method = (
+                        "Fetch.continueResponse"
+                        if (is_response_stage and not has_resp_err)
+                        else "Fetch.continueRequest"
+                    )
                     ws.send(cont_method, {"requestId": req_id})
                 except Exception:
                     pass
@@ -2013,7 +2067,10 @@ class ChromiumCaptureManager:
                     else:
                         self._primary_target_id = ""
                         self._primary_session_id = ""
-                has_active_stream = any(st.get("handoff_mode") == "browser" for st in self._live_downloads.values())
+                has_active_stream = any(
+                    st.get("handoff_mode") in ("browser", "probing") and not st.get("cancelled")
+                    for st in self._live_downloads.values()
+                )
             if is_primary and not promoted_tid:
                 self._emit_assistant_status(active=False, phase="idle")
                 if not has_active_stream:
@@ -2292,211 +2349,280 @@ class ChromiumCaptureManager:
                 cur_page_url = self._current_url
                 ua = self._user_agent
                 cur_seq = self._session_seq
-        exported = (
-            self._export_cookies(persist=False)
-            if callable_accepts_kwarg(self._export_cookies, "persist")
-            else self._export_cookies()
-        )
-        cookie_hdr = _cookie_header_for_url(exported, final_url)
-        save_dir = Path(ctx.get("save_dir") or self.bridge.settings.download_dir)
-        orig_url = ctx.get("orig_url", "") or final_url
-        referer = cur_page_url or orig_url
-        grabbed_id = ctx.get("grabbed_id", "")
-        replace_download_id = ctx.get("replace_download_id", "")
+        request_resolved = not bool(request_id)
+        try:
+            # Persist cookies synchronously (~1-2ms atomic write) before starting DownloadManager so
+            # cross-domain redirects immediately see all captured browser cookies via load_cookie_jar().
+            exported = (
+                self._export_cookies(persist=True)
+                if callable_accepts_kwarg(self._export_cookies, "persist")
+                else self._export_cookies()
+            )
+            cookie_hdr = _cookie_header_for_url(exported, final_url)
+            save_dir = Path(ctx.get("save_dir") or self.bridge.settings.download_dir)
+            orig_url = ctx.get("orig_url", "") or final_url
+            referer = cur_page_url or orig_url
+            grabbed_id = ctx.get("grabbed_id", "")
+            replace_download_id = ctx.get("replace_download_id", "")
 
-        extra_headers: dict[str, str] = {"User-Agent": re.sub(r"HeadlessChrome/", "Chrome/", ua or USER_AGENT)}
-        _SAFE_FORWARD_HEADERS = {
-            "accept": "Accept",
-            "accept-language": "Accept-Language",
-            "sec-fetch-site": "Sec-Fetch-Site",
-        }
-        for k, v in req_headers.items():
-            kl = str(k).lower()
-            sv = str(v or "").strip()
-            if not sv:
-                continue
-            if kl == "referer":
-                referer = sv
-            elif kl == "user-agent":
-                extra_headers["User-Agent"] = re.sub(r"HeadlessChrome/", "Chrome/", sv)
-            elif kl in _SAFE_FORWARD_HEADERS:
-                extra_headers[_SAFE_FORWARD_HEADERS[kl]] = sv
+            # Forward Chromium's actual User-Agent + sanitized Client Hints (Sec-CH-UA*) so curl_cffi
+            # keeps UA and Client Hints 100% consistent instead of injecting conflicting chrome154/macOS hints.
+            extra_headers: dict[str, str] = {"User-Agent": re.sub(r"HeadlessChrome/", "Chrome/", ua or USER_AGENT)}
+            _SAFE_FORWARD_HEADERS = {
+                "accept": "Accept",
+                "accept-language": "Accept-Language",
+                "sec-fetch-site": "Sec-Fetch-Site",
+                "sec-ch-ua": "Sec-CH-UA",
+                "sec-ch-ua-mobile": "Sec-CH-UA-Mobile",
+                "sec-ch-ua-platform": "Sec-CH-UA-Platform",
+            }
+            for k, v in req_headers.items():
+                kl = str(k).lower()
+                sv = str(v or "").strip()
+                if not sv:
+                    continue
+                if kl == "referer":
+                    referer = sv
+                elif kl == "user-agent":
+                    extra_headers["User-Agent"] = re.sub(r"HeadlessChrome/", "Chrome/", sv)
+                elif kl in _SAFE_FORWARD_HEADERS:
+                    if kl == "sec-ch-ua":
+                        sv = sv.replace("HeadlessChrome", "Google Chrome")
+                    extra_headers[_SAFE_FORWARD_HEADERS[kl]] = sv
 
-        if referer:
-            extra_headers["Referer"] = referer
-        if cookie_hdr:
-            extra_headers["Cookie"] = cookie_hdr
+            if referer:
+                extra_headers["Referer"] = referer
+            if cookie_hdr:
+                extra_headers["Cookie"] = cookie_hdr
 
-        resp_fname = str((response_meta or {}).get("filename") or "").strip()
-        resp_clen = int((response_meta or {}).get("content_length") or 0)
-        fname = sanitize_filename(resp_fname, "") if resp_fname else _guess_preintercept_filename(final_url, orig_url)
-        if not fname:
-            fname = _guess_preintercept_filename(final_url, orig_url)
-        cap_state = {
-            "orig_url": orig_url,
-            "save_dir": save_dir,
-            "mime": "",
-            "route_id": ctx.get("route_id", "direct") or "direct",
-            "route_label": ctx.get("route_label", ""),
-            "proxy_url": ctx.get("proxy_url", ""),
-        }
-        # Leave supports_range=False so Stream-First dynamic splitting starts with 1 virgin GET
-        # (zero HEAD probes) and automatically scales to multi-chunk if the server proves HTTP 206.
-        dl_item = _make_capture_download_item(
-            cap_state,
-            engine="http",
-            resolved_url=final_url,
-            filename=fname,
-            size_bytes=resp_clen,
-            supports_range=False,
-            extra_headers=extra_headers,
-            quality_label="Captured",
-            auto_extract=self.bridge.settings.auto_extract,
-        )
-
-        # When called from live Fetch.requestPaused (request_id != ""), hold the paused browser request
-        # until the virgin HTTP response headers arrive (~100-400ms). If the host returns HTML or rejects
-        # non-browser TLS (e.g. fileq.net / Cloudflare-gated nodes), silently clean up the placeholder item
-        # and resume Chromium's paused request via Fetch.continueRequest so the 1st attempt succeeds cleanly!
-        dl_mgr = getattr(self.bridge, "downloader", None)
-        reg_verdict = getattr(dl_mgr, "register_preintercept_verdict", None)
-        can_verify_live = bool(
-            request_id
-            and callable(reg_verdict)
-            and not hasattr(reg_verdict, "_mock_name")
-        )
-        if can_verify_live:
-            verdict_ev = threading.Event()
-            verdict_box: list[tuple[bool, str]] = []
-
-            def _on_verdict(ok: bool, reason: str) -> None:
-                verdict_box.append((ok, reason))
-                verdict_ev.set()
-
-            reg_verdict(dl_item.id, _on_verdict)
-            dl_mgr.enqueue_items([dl_item])
-            force_fn = getattr(dl_mgr, "force_start", None)
-            if callable(force_fn):
-                try:
-                    force_fn(dl_item.id)
-                except Exception:
-                    pass
-
-            verdict_timeout = 14.0 if str(ctx.get("proxy_url") or "").strip() else 8.0
-            verdict_ev.wait(timeout=verdict_timeout)
-            clear_fn = getattr(dl_mgr, "clear_preintercept_verdict", None)
-            if callable(clear_fn):
-                clear_fn(dl_item.id)
-
-            verdict_failed = bool(verdict_box and not verdict_box[0][0])
-            verdict_timed_out = not verdict_box
-            if verdict_timed_out:
-                # If the HTTP engine never confirmed binary headers within timeout (e.g. server tarpitted
-                # connection #2 behind Chromium's paused Response socket), cancel the unverified candidate
-                # and resume Chromium seamlessly instead of blindly aborting Chromium!
-                get_d = getattr(dl_mgr, "get_item_dict", None)
-                item_snap = get_d(dl_item.id, for_ui=False) if callable(get_d) else None
-                still_unverified = (
-                    isinstance(item_snap, dict)
-                    and int(item_snap.get("downloaded_bytes") or 0) == 0
-                    and str(item_snap.get("status") or "") in ("queued", "downloading", "failed")
-                )
-                if still_unverified:
-                    rm_fn = getattr(dl_mgr, "remove_download", None)
-                    if callable(rm_fn):
-                        try:
-                            rm_fn(dl_item.id, delete_file=True)
-                        except Exception:
-                            pass
-                    verdict_failed = True
-
-            if verdict_failed:
-                # HTTP handoff got HTML / 403 / timeout before streaming — bypass only these exact URL paths
-                # (never poison the entire domain so subsequent real CDN download URLs still capture natively!)
-                mark_preintercept_bypass(final_url, exact=True)
-                if orig_url:
-                    mark_preintercept_bypass(orig_url, exact=True)
+            resp_fname = str((response_meta or {}).get("filename") or "").strip()
+            resp_clen = int((response_meta or {}).get("content_length") or 0)
+            resp_range = bool((response_meta or {}).get("supports_range"))
+            fname = sanitize_filename(resp_fname, "") if resp_fname else _guess_preintercept_filename(final_url, orig_url)
+            if not fname:
+                fname = _guess_preintercept_filename(final_url, orig_url)
+            cap_state = {
+                "orig_url": orig_url,
+                "save_dir": save_dir,
+                "mime": "",
+                "route_id": ctx.get("route_id", "direct") or "direct",
+                "route_label": ctx.get("route_label", ""),
+                "proxy_url": ctx.get("proxy_url", ""),
+            }
+            # If this is Response stage on a strict single-connection host (e.g. Rapidgator), resume Chromium
+            # immediately without firing a duplicate Connection #2 that could break a 1-time token.
+            prem_mc = bool(getattr(self.bridge.settings, "premium_multi_chunk", False))
+            if is_response_stage and should_keep_browser_stream(orig_url, final_url, premium_multi_chunk=prem_mc):
                 with self._lock:
-                    ws_resume = self._ws
-                    ws_alive = bool(ws_resume is not None and not getattr(ws_resume, "_closed", True) and not self._shut_down)
-                    same_sess = self._session_seq == cur_seq
-                    if same_sess and ws_alive:
+                    ws_res = self._ws
+                    if self._session_seq == cur_seq:
                         self._preintercept_claimed = False
-                        self._flow_stop_event = threading.Event()
-                        flow_stop_resume = self._flow_stop_event
-                    else:
-                        flow_stop_resume = None
-                if ws_alive and ws_resume is not None:
+                if ws_res is not None and not getattr(ws_res, "_closed", True) and request_id:
                     try:
-                        if same_sess:
-                            resume_method = "Fetch.continueResponse" if is_response_stage else "Fetch.continueRequest"
-                            ws_resume.send(resume_method, {"requestId": request_id})
-                        else:
-                            ws_resume.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+                        ws_res.send("Fetch.continueResponse", {"requestId": request_id})
                     except Exception:
                         pass
-                if same_sess and ws_alive and flow_stop_resume is not None:
-                    self._emit_assistant_status(active=True, phase="loading", url=orig_url)
-                    self._start_flow_assistant(cur_seq, flow_stop_resume)
+                request_resolved = True
                 return
 
-            # Verdict confirmed binary (or timed out while actively streaming/connecting): abort paused browser request.
-            with self._lock:
-                ws_abort = self._ws
-            if ws_abort is not None and not getattr(ws_abort, "_closed", True):
-                try:
-                    ws_abort.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
-                except Exception:
-                    pass
-            self._notify_capture_completed(grabbed_id, replace_download_id, orig_url)
-        else:
-            if request_id:
-                with self._lock:
-                    ws_abort = self._ws
-                if ws_abort is not None and not getattr(ws_abort, "_closed", True):
+            def _build_dl_item() -> DownloadItem:
+                return _make_capture_download_item(
+                    cap_state,
+                    engine="http",
+                    resolved_url=final_url,
+                    filename=fname,
+                    size_bytes=resp_clen,
+                    supports_range=False,
+                    extra_headers=dict(extra_headers),
+                    quality_label="Captured",
+                    auto_extract=self.bridge.settings.auto_extract,
+                )
+
+            dl_item = _build_dl_item()
+            dl_mgr = getattr(self.bridge, "downloader", None)
+            reg_verdict = getattr(dl_mgr, "register_preintercept_verdict", None)
+            can_verify_live = bool(
+                request_id
+                and callable(reg_verdict)
+                and not hasattr(reg_verdict, "_mock_name")
+            )
+            if can_verify_live:
+                verdict_ev = threading.Event()
+                verdict_box: list[tuple[bool, str]] = []
+
+                def _on_verdict(ok: bool, reason: str) -> None:
+                    verdict_box.append((ok, reason))
+                    verdict_ev.set()
+
+                reg_verdict(dl_item.id, _on_verdict)
+                dl_mgr.enqueue_items([dl_item])
+                force_fn = getattr(dl_mgr, "force_start", None)
+                if callable(force_fn):
                     try:
-                        ws_abort.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+                        force_fn(dl_item.id)
                     except Exception:
                         pass
-            self._notify_capture_completed(grabbed_id, replace_download_id, orig_url)
-            self.bridge.downloader.enqueue_items([dl_item])
-            force_fn = getattr(self.bridge.downloader, "force_start", None)
-            if callable(force_fn) and not hasattr(force_fn, "_mock_name"):
-                try:
-                    force_fn(dl_item.id)
-                except Exception:
-                    pass
 
-        # Close Chromium asynchronously (or minimize & re-arm if another browser stream is active in this session)
-        with self._lock:
-            same_session = self._session_seq == cur_seq
-            has_other_stream = any(
-                st.get("handoff_mode") in ("browser", "probing") and not st.get("cancelled")
-                for st in self._live_downloads.values()
-            )
-            if has_other_stream and same_session:
-                self._preintercept_claimed = False
-        if same_session:
-            self._emit_assistant_status(active=False, phase="idle")
-        if has_other_stream:
+                verdict_timeout = 14.0 if str(ctx.get("proxy_url") or "").strip() else 8.0
+                verdict_ev.wait(timeout=verdict_timeout)
+                clear_fn = getattr(dl_mgr, "clear_preintercept_verdict", None)
+                if callable(clear_fn):
+                    clear_fn(dl_item.id)
+
+                verdict_failed = bool(verdict_box and not verdict_box[0][0])
+                verdict_reason = str(verdict_box[0][1] if verdict_box else "")
+                verdict_timed_out = not verdict_box
+                if verdict_timed_out:
+                    get_d = getattr(dl_mgr, "get_item_dict", None)
+                    item_snap = get_d(dl_item.id, for_ui=False) if callable(get_d) else None
+                    still_unverified = (
+                        item_snap is None
+                        or (
+                            isinstance(item_snap, dict)
+                            and int(item_snap.get("downloaded_bytes") or 0) == 0
+                            and str(item_snap.get("status") or "") in ("queued", "downloading", "failed")
+                        )
+                    )
+                    if still_unverified:
+                        rm_fn = getattr(dl_mgr, "remove", None) or getattr(dl_mgr, "remove_download", None)
+                        if callable(rm_fn):
+                            try:
+                                rm_fn(dl_item.id, delete_file=True)
+                            except Exception:
+                                pass
+                        verdict_failed = True
+                        verdict_reason = "timeout"
+
+                # Response-stage slot-contention recovery: when Chromium's paused Response socket holds Slot #1
+                # on a Range-capable host (e.g. fileq.net / XFS) and Connection #2 hits HTTP 503/429 (slot busy),
+                # release Chromium's paused socket first so AetherDL claims Slot #1 natively!
+                is_slot_busy = bool(
+                    verdict_failed
+                    and is_response_stage
+                    and resp_range
+                    and any(tok in verdict_reason.lower() for tok in ("503", "429", "too many", "limit"))
+                )
+                if is_slot_busy:
+                    with self._lock:
+                        ws_rel = self._ws
+                    if ws_rel is not None and not getattr(ws_rel, "_closed", True):
+                        try:
+                            ws_rel.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+                        except Exception:
+                            pass
+                    request_resolved = True
+                    time.sleep(0.15)
+                    dl_item = _build_dl_item()
+                    self._notify_capture_completed(grabbed_id, replace_download_id, orig_url)
+                    dl_mgr.enqueue_items([dl_item])
+                    if callable(force_fn):
+                        try:
+                            force_fn(dl_item.id)
+                        except Exception:
+                            pass
+                    verdict_failed = False
+
+                if verdict_failed:
+                    # HTTP handoff got HTML / 403 / timeout before streaming — bypass ONLY this exact URL path
+                    # (never orig_url, so subsequent real CDN URLs for this file still capture natively!)
+                    mark_preintercept_bypass(final_url, exact=True)
+                    with self._lock:
+                        ws_resume = self._ws
+                        ws_alive = bool(ws_resume is not None and not getattr(ws_resume, "_closed", True) and not self._shut_down)
+                        same_sess = self._session_seq == cur_seq
+                        if same_sess and ws_alive:
+                            self._preintercept_claimed = False
+                            self._flow_stop_event = threading.Event()
+                            flow_stop_resume = self._flow_stop_event
+                        else:
+                            flow_stop_resume = None
+                    if ws_alive and ws_resume is not None:
+                        try:
+                            if same_sess:
+                                resume_method = "Fetch.continueResponse" if is_response_stage else "Fetch.continueRequest"
+                                ws_resume.send(resume_method, {"requestId": request_id})
+                            else:
+                                ws_resume.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+                        except Exception:
+                            pass
+                    request_resolved = True
+                    if same_sess and ws_alive and flow_stop_resume is not None:
+                        self._emit_assistant_status(active=True, phase="loading", url=orig_url)
+                        self._start_flow_assistant(cur_seq, flow_stop_resume)
+                    return
+
+                # Verdict confirmed binary: abort paused browser request (if not already aborted by slot-release).
+                if not request_resolved:
+                    with self._lock:
+                        ws_abort = self._ws
+                    if ws_abort is not None and not getattr(ws_abort, "_closed", True):
+                        try:
+                            ws_abort.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+                        except Exception:
+                            pass
+                    request_resolved = True
+                    self._notify_capture_completed(grabbed_id, replace_download_id, orig_url)
+            else:
+                if request_id:
+                    with self._lock:
+                        ws_abort = self._ws
+                    if ws_abort is not None and not getattr(ws_abort, "_closed", True):
+                        try:
+                            ws_abort.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+                        except Exception:
+                            pass
+                    request_resolved = True
+                self._notify_capture_completed(grabbed_id, replace_download_id, orig_url)
+                self.bridge.downloader.enqueue_items([dl_item])
+                force_fn = getattr(self.bridge.downloader, "force_start", None)
+                if callable(force_fn) and not hasattr(force_fn, "_mock_name"):
+                    try:
+                        force_fn(dl_item.id)
+                    except Exception:
+                        pass
+
+            # Close Chromium asynchronously (or minimize & re-arm if another browser stream is active in this session)
+            with self._lock:
+                same_session = self._session_seq == cur_seq
+                has_other_stream = any(
+                    st.get("handoff_mode") in ("browser", "probing") and not st.get("cancelled")
+                    for st in self._live_downloads.values()
+                )
+                if has_other_stream and same_session:
+                    self._preintercept_claimed = False
             if same_session:
-                self._minimize_window(expected_session_seq=cur_seq)
-        else:
-            threading.Thread(
-                target=self.close_window,
-                kwargs={"force": False, "skip_cookie_export": True, "expected_session_seq": cur_seq},
-                name="aether-cdp-close-pre",
-                daemon=True,
-            ).start()
+                self._emit_assistant_status(active=False, phase="idle")
+            if has_other_stream:
+                if same_session:
+                    self._minimize_window(expected_session_seq=cur_seq)
+            else:
+                threading.Thread(
+                    target=self.close_window,
+                    kwargs={"force": False, "skip_cookie_export": True, "expected_session_seq": cur_seq},
+                    name="aether-cdp-close-pre",
+                    daemon=True,
+                ).start()
 
-        self.bridge.emit_event(
-            "toast",
-            {
-                "type": "success",
-                "title": "Captured — Downloading Natively",
-                "message": f"{dl_item.filename} — browser closed, downloading directly in AetherDL.",
-            },
-        )
+            self.bridge.emit_event(
+                "toast",
+                {
+                    "type": "success",
+                    "title": "Captured — Downloading Natively",
+                    "message": f"{dl_item.filename} — browser closed, downloading directly in AetherDL.",
+                },
+            )
+        finally:
+            if not request_resolved and request_id:
+                with self._lock:
+                    ws_err = self._ws
+                    if self._session_seq == cur_seq:
+                        self._preintercept_claimed = False
+                if ws_err is not None and not getattr(ws_err, "_closed", True):
+                    try:
+                        resume_method = "Fetch.continueResponse" if is_response_stage else "Fetch.continueRequest"
+                        ws_err.send(resume_method, {"requestId": request_id})
+                    except Exception:
+                        pass
 
     def _notify_capture_completed(self, grabbed_id: str, replace_download_id: str, orig_url: str = "") -> None:
         fn = self.bridge.on_capture_completed
@@ -2531,14 +2657,17 @@ class ChromiumCaptureManager:
         with self._lock:
             st_done = self._live_downloads.pop(guid, None)
             done_seq = session_seq if session_seq is not None else (int((st_done or {}).get("session_seq") or 0) or None)
-            empty = not any(x.get("handoff_mode") == "browser" for x in self._live_downloads.values())
+            empty = not any(
+                x.get("handoff_mode") in ("browser", "probing") and not x.get("cancelled")
+                for x in self._live_downloads.values()
+            )
         if empty and done_seq is not None:
             self.close_window(force=False, expected_session_seq=done_seq)
 
     def _handle_download_begin(self, cap_state: dict[str, Any]) -> None:
         final_url = cap_state["final_url"]
         exported = (
-            self._export_cookies(persist=False)
+            self._export_cookies(persist=True)
             if callable_accepts_kwarg(self._export_cookies, "persist")
             else self._export_cookies()
         )
@@ -2548,6 +2677,9 @@ class ChromiumCaptureManager:
             "accept": "Accept",
             "accept-language": "Accept-Language",
             "sec-fetch-site": "Sec-Fetch-Site",
+            "sec-ch-ua": "Sec-CH-UA",
+            "sec-ch-ua-mobile": "Sec-CH-UA-Mobile",
+            "sec-ch-ua-platform": "Sec-CH-UA-Platform",
         }
         with self._lock:
             cached_req_hdrs = dict(self._recent_req_headers.get(final_url) or {})
@@ -2568,6 +2700,8 @@ class ChromiumCaptureManager:
             elif kl == "user-agent":
                 extra_headers["User-Agent"] = re.sub(r"HeadlessChrome/", "Chrome/", sv)
             elif kl in _SAFE_DL_FORWARD_HEADERS:
+                if kl == "sec-ch-ua":
+                    sv = sv.replace("HeadlessChrome", "Google Chrome")
                 extra_headers[_SAFE_DL_FORWARD_HEADERS[kl]] = sv
         if eff_referer:
             extra_headers["Referer"] = eff_referer
@@ -2581,12 +2715,14 @@ class ChromiumCaptureManager:
         probe_info: dict[str, Any] | None = None
         if not keep_browser:
             try:
-                probe_info = _probe_with_optional_proxy(
-                    final_url,
-                    extra_headers=extra_headers,
-                    user_agent=self._user_agent,
-                    proxy_url=str(cap_state.get("proxy_url") or ""),
-                )
+                probe_kw: dict[str, Any] = {
+                    "extra_headers": extra_headers,
+                    "user_agent": self._user_agent,
+                    "proxy_url": str(cap_state.get("proxy_url") or ""),
+                }
+                if exported and callable_accepts_kwarg(_probe_with_optional_proxy, "exported_cookies"):
+                    probe_kw["exported_cookies"] = exported
+                probe_info = _probe_with_optional_proxy(final_url, **probe_kw)
             except Exception:
                 probe_info = None
 

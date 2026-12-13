@@ -81,6 +81,8 @@ class ChunkPoolCoordinator:
         self.min_split_bytes: int | None = int(min_split_bytes) if min_split_bytes is not None else None
         self.max_total_chunks: int | None = int(max_total_chunks) if max_total_chunks is not None else None
         self.bisect_version: int = 0
+        now_init = time.monotonic()
+        self.chunk_claimed_ts: dict[int, float] = {w_id: now_init for w_id in init_list}
         self.chunk_last_byte_ts: dict[int, float] = {}
         self.chunk_speed_ewma: dict[int, float] = {}
 
@@ -129,14 +131,18 @@ class ChunkPoolCoordinator:
                 return pos, cur_end, True
             n_write = rem_now if len(wbuf) > rem_now else len(wbuf)
             self.in_flight_end[chunk_idx] = pos + n_write
-        pwrite_fn = _resolve_facade_attr(
-            "aether_dl.downloader",
-            "_pwrite_all",
-            _pwrite_all,
-            _ORIG_PWRITE_ALL,
-            "aether_dl.fs_io",
+        pwrite_fn = (
+            _pwrite_all
+            if _pwrite_all is not _ORIG_PWRITE_ALL
+            else _resolve_facade_attr(
+                "aether_dl.downloader",
+                "_pwrite_all",
+                _pwrite_all,
+                _ORIG_PWRITE_ALL,
+                "aether_dl.fs_io",
+            )
         )
-        head_copy = bytes(wbuf[:n_write]) if on_written is not None else None
+        head_copy = bytes(wbuf[: min(n_write, 8192)]) if on_written is not None else None
         mv = memoryview(wbuf)[:n_write]
         try:
             pwrite_fn(fd, mv, pos, fallback_lock=io_fallback_lock)
@@ -212,22 +218,25 @@ class ChunkPoolCoordinator:
         )
         if is_default_bisector and len(self.chunks) < (self.max_total_chunks or 128):
             now = time.monotonic()
-            active_speeds = sorted(
-                sp for cid, sp in self.chunk_speed_ewma.items()
-                if sp > 0.0 and cid in self.claimed_chunks.values()
-            )
-            median_sp = active_speeds[len(active_speeds) // 2] if active_speeds else 0.0
+            # Use ALL observed chunk speeds (not only currently claimed ones) so the final 1-straggler
+            # tail still compares against fast peer workers that just finished!
+            observed_speeds = sorted(sp for sp in self.chunk_speed_ewma.values() if sp > 0.0)
+            ref_sp = observed_speeds[len(observed_speeds) // 2] if observed_speeds else 0.0
             stalled_idx = -1
             stalled_rem = 0
             for idx, ch in enumerate(self.chunks):
                 eff_cur = max(ch["current"], self.in_flight_end.get(idx, 0))
                 rem = (ch["end"] - eff_cur) + 1
-                if rem < 512 * 1024:
+                if rem < 256 * 1024:
                     continue
                 last_ts = self.chunk_last_byte_ts.get(idx)
+                claimed_ts = self.chunk_claimed_ts.get(idx)
                 sp = self.chunk_speed_ewma.get(idx, 0.0)
-                is_stalled = last_ts is not None and (now - last_ts) >= 2.5
-                is_dripping = median_sp > 0.0 and sp > 0.0 and sp < (0.15 * median_sp) and (rem / sp) > 2.5
+                # Detect both post-first-byte stalls (>= 2.5s) AND hung pre-first-byte connect/TTFB stalls (>= 5.0s)
+                is_stalled = (last_ts is not None and (now - last_ts) >= 2.5) or (
+                    last_ts is None and claimed_ts is not None and (now - claimed_ts) >= 5.0
+                )
+                is_dripping = ref_sp > 0.0 and sp > 0.0 and sp < (0.20 * ref_sp) and (rem / sp) > 2.0
                 if (is_stalled or is_dripping) and rem > stalled_rem:
                     stalled_rem = rem
                     stalled_idx = idx
@@ -251,6 +260,7 @@ class ChunkPoolCoordinator:
         self.claimed_chunks.pop(worker_id, None)
         self.pending_queue.append(chunk_idx)
         self.alive_workers.discard(worker_id)
+        self.cond.notify_all()
         return True
 
     def claim_next_chunk(
@@ -277,11 +287,13 @@ class ChunkPoolCoordinator:
                 if self.pending_queue:
                     next_idx = self.pending_queue.popleft()
                     self.claimed_chunks[worker_id] = next_idx
+                    self.chunk_claimed_ts[next_idx] = time.monotonic()
                     break
                 cand_bisect = self.bisect_largest_locked(bisect_fn=bisect_fn) if can_bisect() else None
                 if cand_bisect is not None:
                     next_idx = cand_bisect
                     self.claimed_chunks[worker_id] = next_idx
+                    self.chunk_claimed_ts[next_idx] = time.monotonic()
                     bisect_snap = [dict(ch) for ch in self.chunks]
                     bisect_done = sum(ch["current"] - ch["start"] for ch in self.chunks)
                     break

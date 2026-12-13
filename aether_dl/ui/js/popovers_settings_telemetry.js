@@ -32,6 +32,7 @@
     if (portal) portal.classList.add("hidden");
     if (activeSelectTrigger) {
       activeSelectTrigger.classList.remove("open");
+      activeSelectTrigger.setAttribute("aria-expanded", "false");
       activeSelectTrigger = null;
     }
   }
@@ -128,15 +129,34 @@
     trigger.type = "button";
     const isCompact = selectEl.dataset.compact === "true";
     trigger.className = `custom-select-trigger${isCompact ? " compact" : ""}`;
+    trigger.setAttribute("role", "combobox");
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.setAttribute("aria-controls", "glass-select-portal");
     if (selectEl.classList.contains("hidden")) trigger.classList.add("hidden");
     const baseTitle = selectEl.title || "";
     trigger.title = baseTitle;
+
+    const resolveAccessibleName = () => {
+      const explicit = (selectEl.getAttribute && selectEl.getAttribute("aria-label")) || selectEl.title || baseTitle;
+      if (explicit && String(explicit).trim()) return String(explicit).trim();
+      const row = selectEl.closest ? selectEl.closest(".setting-row, .switch-row") : null;
+      if (row) {
+        const lbl = row.querySelector(".switch-title, label");
+        if (lbl && lbl.textContent && lbl.textContent.trim()) return lbl.textContent.trim();
+      }
+      return "";
+    };
 
     const updateLabel = () => {
       const opt = selectEl.options[selectEl.selectedIndex] || selectEl.options[0];
       const optText = opt ? opt.textContent : "";
       trigger.textContent = optText;
       trigger.title = selectEl.title || baseTitle || optText;
+      const a11yName = resolveAccessibleName();
+      if (a11yName) {
+        trigger.setAttribute("aria-label", `${a11yName}: ${optText}`);
+      }
       const isHidden = selectEl.classList.contains("hidden");
       trigger.classList.toggle("hidden", isHidden);
       if (isHidden && activeSelectTrigger === trigger) {
@@ -159,11 +179,12 @@
       closeSelectPortal();
       activeSelectTrigger = trigger;
       trigger.classList.add("open");
+      trigger.setAttribute("aria-expanded", "true");
 
       portal.innerHTML = Array.from(selectEl.options)
         .filter((o) => o.value !== "")
         .map((o) => `
-          <button type="button" class="portal-opt ${o.value === selectEl.value ? "selected" : ""} ${o.disabled ? "disabled" : ""}" data-val="${esc(o.value)}" ${o.disabled ? `disabled title="${esc(o.title || t("common.unavailable", "Not available"))}"` : ""}>
+          <button type="button" role="option" aria-selected="${o.value === selectEl.value ? "true" : "false"}" class="portal-opt ${o.value === selectEl.value ? "selected" : ""} ${o.disabled ? "disabled" : ""}" data-val="${esc(o.value)}" ${o.disabled ? `disabled title="${esc(o.title || t("common.unavailable", "Not available"))}"` : ""}>
             <span>${esc(o.textContent)}</span>
             ${o.value === selectEl.value ? "<span>✓</span>" : o.disabled ? `<span class="opt-note">${esc((o.dataset && o.dataset.disabledLabel) || t("common.unavailable", "Unavailable"))}</span>` : ""}
           </button>`)
@@ -190,6 +211,9 @@
       portal.style.top = `${top}px`;
 
       portal.querySelectorAll(".portal-opt").forEach((btn) => {
+        btn.addEventListener("mouseenter", () => {
+          portal.querySelectorAll(".portal-opt.kb-active").forEach((el) => el.classList.remove("kb-active"));
+        });
         btn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           const changed = selectEl.value !== btn.dataset.val;
@@ -320,10 +344,10 @@
       const curKbps = Number(state.settings.speed_limit_kbps || 0);
       const presets = [
         [0, t("common.unlimited", "Unlimited")],
+        [51200, "50 MB/s"],
         [20480, "20 MB/s"],
         [10240, "10 MB/s"],
         [5120, "5 MB/s"],
-        [2048, "2 MB/s"],
         [1024, "1 MB/s"],
       ];
       pop.innerHTML = `
@@ -788,7 +812,7 @@
     renderArchivePasswordsList();
     $("#set-max-concurrent").value = state.settings.max_concurrent;
     if ($("#pill-max-concurrent")) $("#pill-max-concurrent").textContent = state.settings.max_concurrent;
-    const clampedChunks = Math.max(1, Math.min(32, Math.round(Number(state.settings.chunks_per_download) || 3)));
+    const clampedChunks = Math.max(1, Math.min(32, Math.round(Number(state.settings.chunks_per_download) || 8)));
     $("#set-chunks").value = clampedChunks;
     if ($("#pill-chunks")) $("#pill-chunks").textContent = clampedChunks;
     setInputIfUnfocused("#set-speed-limit", state.settings.speed_limit_kbps);
@@ -821,7 +845,7 @@
     setInputIfUnfocused("#set-torrent-upload-limit", Number(state.settings.torrent_upload_limit_kbps || 0));
     if ($("#set-torrent-seed-ratio")) $("#set-torrent-seed-ratio").value = String(state.settings.torrent_seed_ratio ?? 0);
     setInputIfUnfocused("#set-torrent-seed-time", Number(state.settings.torrent_seed_time_mins || 0));
-    setInputIfUnfocused("#set-torrent-max-peers", Number(state.settings.torrent_max_peers ?? 100));
+    setInputIfUnfocused("#set-torrent-max-peers", Number(state.settings.torrent_max_peers ?? 200));
     setInputIfUnfocused("#set-torrent-listen-port", Number(state.settings.torrent_listen_port ?? 6881));
     if ($("#set-torrent-enable-dht")) $("#set-torrent-enable-dht").checked = state.settings.torrent_enable_dht !== false;
     if ($("#set-torrent-require-encryption")) $("#set-torrent-require-encryption").checked = !!state.settings.torrent_require_encryption;
@@ -847,6 +871,7 @@
   }
 
   let settingsUpdateSeq = 0;
+  const settingKeySeq = new Map();
 
   function updateSetting(patch, val) {
     if (typeof patch === "string" && patch) {
@@ -856,38 +881,53 @@
       return Promise.resolve(null);
     }
     const seq = ++settingsUpdateSeq;
+    const keys = Object.keys(patch);
     const prevVals = {};
-    for (const k of Object.keys(patch)) {
+    for (const k of keys) {
       prevVals[k] = state.settings[k];
+      settingKeySeq.set(k, seq);
     }
     Object.assign(state.settings, patch);
     applyVisualSettings();
     return callBackend("update_settings", patch)
       .then((res) => {
-        if (seq !== settingsUpdateSeq) return res;
-        if (res && res.engines) state.engines = res.engines;
-        if (res && res.torrent_engines) {
+        const keyNotSuperseded = (k) => {
+          const cur = settingKeySeq.get(k);
+          return cur === undefined || cur <= seq;
+        };
+        if (res && res.engines && seq === settingsUpdateSeq) state.engines = res.engines;
+        if (res && res.torrent_engines && keyNotSuperseded("torrent_engine")) {
           state.torrentEngines = res.torrent_engines;
           syncTorrentEngineUi();
         }
-        if (res && res.capture_browsers) {
+        if (res && res.capture_browsers && keyNotSuperseded("capture_browser")) {
           state.captureBrowsers = res.capture_browsers;
           syncCaptureBrowserUi();
         }
         if (res && res.settings && typeof res.settings === "object") {
-          Object.assign(state.settings, res.settings);
-          applyVisualSettings();
+          let changedAny = false;
+          for (const [k, v] of Object.entries(res.settings)) {
+            if (keyNotSuperseded(k)) {
+              state.settings[k] = v;
+              changedAny = true;
+            }
+          }
+          if (changedAny) applyVisualSettings();
         }
-        if (res && (res.proxies || res.proxy_summary)) {
+        if (res && (res.proxies || res.proxy_summary) && keyNotSuperseded("proxy_mode")) {
           applyProxyPayload(res);
         }
         return res;
       })
       .catch((e) => {
-        if (seq === settingsUpdateSeq) {
-          Object.assign(state.settings, prevVals);
-          applyVisualSettings();
+        let rolledBack = false;
+        for (const k of keys) {
+          if (settingKeySeq.get(k) === seq) {
+            state.settings[k] = prevVals[k];
+            rolledBack = true;
+          }
         }
+        if (rolledBack) applyVisualSettings();
         showToast("Settings Error", e.message, "error");
       });
   }
@@ -1060,10 +1100,9 @@
   let settingsCols = null;
   let settingsLastTwoCol = null;
   let settingsLastGroup = null;
+  let settingsLastSearchActive = false;
   let settingsResizeObs = null;
   let settingsLayoutRaf = 0;
-  let settingsLayoutLockUntil = 0;
-  let settingsLastHeightsSig = "";
   const pendingGrabNamePromises = new Map();
 
   function _isMultipartPendingSibling(d) {
@@ -1143,25 +1182,17 @@
       grid.appendChild(c1);
       settingsCols = [c0, c1];
       if (typeof ResizeObserver !== "undefined" && !settingsResizeObs) {
+        // Observe the grid container width (not individual card heights) so expanding
+        // <details> or adding proxy rows never teleports cards across columns mid-edit.
         settingsResizeObs = new ResizeObserver(() => {
           if (state.activeView !== "settings") return;
-          if (Date.now() < settingsLayoutLockUntil) return;
-          const activeEl = document.activeElement;
-          if (activeEl && activeEl.closest && activeEl.closest("#view-settings .settings-card")) return;
           if (settingsLayoutRaf) return;
           settingsLayoutRaf = window.requestAnimationFrame(() => {
             settingsLayoutRaf = 0;
-            const curActive = document.activeElement;
-            if (curActive && curActive.closest && curActive.closest("#view-settings .settings-card")) return;
-            const sig = (settingsCardsOrder || [])
-              .filter((c) => !c.classList.contains("hidden-group"))
-              .map((c) => Math.round((c.offsetHeight || 0) / 12))
-              .join(",");
-            if (sig === settingsLastHeightsSig) return;
-            layoutSettingsMasonry(true);
+            layoutSettingsMasonry(false);
           });
         });
-        settingsCardsOrder.forEach((c) => settingsResizeObs.observe(c));
+        settingsResizeObs.observe(grid);
       }
     }
     return { grid, cols: settingsCols, cards: settingsCardsOrder };
@@ -1271,9 +1302,13 @@
             !bulkRow.classList.contains("hidden") &&
             !bulkRow.classList.contains("setting-search-hidden")
           );
-          const hasMatchedProxyRow = Array.from(pl.querySelectorAll(".proxy-row")).some((pr) =>
-            String(pr.textContent || "").toLowerCase().includes(q)
-          );
+          const proxyRows = Array.from(pl.querySelectorAll(".proxy-row"));
+          let hasMatchedProxyRow = false;
+          proxyRows.forEach((pr) => {
+            const prMatch = titleMatches || bulkVisible || String(pr.textContent || "").toLowerCase().includes(q);
+            pr.classList.toggle("setting-search-hidden", !prMatch);
+            if (String(pr.textContent || "").toLowerCase().includes(q)) hasMatchedProxyRow = true;
+          });
           if (hasMatchedProxyRow) anyRowMatch = true;
           pl.classList.toggle("setting-search-hidden", !titleMatches && !bulkVisible && !hasMatchedProxyRow);
         });
@@ -1281,7 +1316,10 @@
       } else {
         rows.forEach((row) => row.classList.remove("setting-search-hidden"));
         subpanels.forEach((sp) => sp.classList.remove("setting-search-hidden"));
-        proxyLists.forEach((pl) => pl.classList.remove("setting-search-hidden"));
+        proxyLists.forEach((pl) => {
+          pl.classList.remove("setting-search-hidden");
+          Array.from(pl.querySelectorAll(".proxy-row")).forEach((pr) => pr.classList.remove("setting-search-hidden"));
+        });
         detailsEls.forEach((det) => {
           det.classList.remove("setting-search-hidden");
           delete det.dataset.searchAutoQ;
@@ -1295,6 +1333,10 @@
       if (match) visibleCards.push(card);
       else hiddenCards.push(card);
     });
+    const catBar = $("#settings-cat-bar");
+    if (catBar) {
+      catBar.classList.toggle("is-searching", Boolean(q));
+    }
     const emptyEl = $("#settings-search-empty");
     if (emptyEl) {
       emptyEl.classList.toggle("hidden", !(q && visibleCards.length === 0));
@@ -1302,13 +1344,19 @@
 
     const gridW = grid.clientWidth || Math.max(0, window.innerWidth - 280);
     const useTwoCols = visibleCards.length > 1 && gridW >= 740;
-    if (!force && !q && settingsLastTwoCol === useTwoCols && settingsLastGroup === group) {
+    const isSearching = Boolean(q);
+    if (
+      !force &&
+      !isSearching &&
+      !settingsLastSearchActive &&
+      settingsLastTwoCol === useTwoCols &&
+      settingsLastGroup === group
+    ) {
       return;
     }
     settingsLastTwoCol = useTwoCols;
     settingsLastGroup = group;
-    settingsLayoutLockUntil = Date.now() + 140;
-    settingsLastHeightsSig = visibleCards.map((c) => Math.round((c.offsetHeight || 0) / 12)).join(",");
+    settingsLastSearchActive = isSearching;
 
     grid.classList.toggle("single-group", !useTwoCols);
     if (!useTwoCols) {

@@ -574,7 +574,7 @@
       state.renderedQuotaKeys = [];
       renderQuotasView();
     }
-    if (state.activeView === "settings") {
+    if (state.activeView === "settings" && state.searchSettings.trim()) {
       window.requestAnimationFrame(() => rebalanceSettingsMasonry());
     }
   }
@@ -1073,19 +1073,29 @@
       t("modal.capture.title", "Browser Verification & Capture"),
       `<p>${capDesc}</p>
        <input type="text" id="capture-url-input" class="glass-input" placeholder="https://rapidgator.net/file/..." style="width:100%" />
+       <div id="capture-url-hint" class="hidden" style="font-size:12px;color:var(--accent-amber)"></div>
        <div style="display:flex;justify-content:flex-end;gap:8px">
          <button class="glass-btn subtle" id="btn-cap-cancel" type="button">${esc(t("common.cancel", "Cancel"))}</button>
          <button class="glass-btn primary glow-cta" id="btn-cap-open" type="button">${esc(t("modal.capture.open_btn", "Open Capture Window"))}</button>
        </div>`
     );
     const inp = $("#capture-url-input");
+    const hintEl = $("#capture-url-hint");
     const openBtn = $("#btn-cap-open");
     const capSeq = modalSessionSeq;
     let submitting = false;
     const submit = () => {
       if (submitting) return;
       const url = inp.value.trim();
-      if (!url) return;
+      if (!url) {
+        if (hintEl) {
+          hintEl.textContent = t("modal.capture.empty_url", "Enter an http:// or https:// URL to open.");
+          hintEl.classList.remove("hidden");
+        }
+        inp.focus();
+        return;
+      }
+      if (hintEl) hintEl.classList.add("hidden");
       submitting = true;
       if (openBtn) openBtn.disabled = true;
       callBackend("capture_open_url", { url })
@@ -1099,6 +1109,9 @@
           showToast("Capture Error", redactProxyDisplay(e.message), "error");
         });
     };
+    inp.addEventListener("input", () => {
+      if (hintEl && !hintEl.classList.contains("hidden")) hintEl.classList.add("hidden");
+    });
     $("#btn-cap-cancel").onclick = closeModal;
     openBtn.onclick = submit;
     inp.addEventListener("keydown", (e) => {
@@ -1365,7 +1378,7 @@
           return `
           <div class="engine-row">
             <div>
-              <div style="font-weight:650;color:var(--text-primary)">${esc(e.name)}</div>
+              <div style="font-weight:600;color:var(--text-primary)">${esc(e.name)}</div>
               <div style="font-size:12px;color:var(--text-muted)">${esc(e.role)}</div>
               ${hintCmd ? `<div class="engine-install-hint">${esc(hintCmd)}</div>` : ""}
             </div>
@@ -1523,11 +1536,11 @@
 
   let checkUpdatesInFlight = null;
 
-  function runCheckUpdates() {
+  function runCheckUpdates(skipInitialRender = false) {
     // Never race an active pip update (pre-update check results could overwrite freshly upgraded versions).
     if (state.updatingNames && state.updatingNames.size > 0) return Promise.resolve();
     state.updaterChecking = true;
-    if (state.updaterModalOpen) renderUpdaterModal();
+    if (!skipInitialRender && state.updaterModalOpen) renderUpdaterModal();
     // Re-opening the modal / "Check Again" while a check is pending must not stack RPCs.
     if (checkUpdatesInFlight) return checkUpdatesInFlight;
     checkUpdatesInFlight = callBackend("check_updates")
@@ -1585,8 +1598,10 @@
 
   function openUpdaterModal() {
     state.updaterModalOpen = false;
+    const shouldCheck = !state.updatingNames || state.updatingNames.size === 0;
+    if (shouldCheck) state.updaterChecking = true;
     renderUpdaterModal();
-    if (!state.updatingNames || state.updatingNames.size === 0) runCheckUpdates();
+    if (shouldCheck) runCheckUpdates(true);
   }
 
   // ---------------- Backend Event Handler ----------------
@@ -1610,7 +1625,7 @@
       state.grabbed = payload.grabbed || [];
       state.analyzingCount = payload.analyzing_count || 0;
       if (state.collapsedPackages && state.collapsedPackages.size) {
-        const livePkgs = new Set(state.grabbed.map((g) => g.package_name || "General"));
+        const livePkgs = new Set(state.grabbed.map((g) => g.package_name || "Grabbed Links"));
         for (const p of Array.from(state.collapsedPackages)) {
           if (!livePkgs.has(p)) state.collapsedPackages.delete(p);
         }

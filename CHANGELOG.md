@@ -2,6 +2,42 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.10] — 2026-12-13
+
+### Fileq Native Multi-Chunk Fix, Engine Speed Overhaul, Security Hardening & Liquid Glass UI Polish
+
+#### Fileq Native Multi-Chunk Capture (No More Silent "Chrome Stream" Fallback)
+- **Fixed `curl_cffi` 0.17+ Runtime `TypeError` & TLS Session Sharing (`aether_dl/net_utils.py`, `aether_dl/engine/http_single.py`, `aether_dl/engine/http_multichunk.py`):**
+  - Passed libcurl socket/timeout options (`CurlOpt.TIMEOUT_MS=0`, `CONNECTTIMEOUT_MS`, `LOW_SPEED_LIMIT`, `LOW_SPEED_TIME`, `TCP_NODELAY`, `BUFFERSIZE=512 KiB`) directly onto `curl_cffi.requests.Session(curl_options=..., trust_env=False, curl_share=CurlShare(...))` instead of per-request `session.request(curl_options=...)` (which raised `TypeError` in `curl_cffi` 0.17+ and silently broke Chrome-TLS probes/streaming on Fileq).
+  - Configured streaming requests with `timeout=(connect_s, read_s)`, `accept_encoding=None`, `stream_buffer_chunks=256`, shared TLS session tickets across parallel workers via `CurlShare(lock_data=...)`, and matched Chrome UA / `Sec-CH-UA*` coherence so Cloudflare-fronted Fileq storage nodes accept all parallel `Range` sockets cleanly.
+  - Upgraded `probe_http()` to drain 1-byte `Range: bytes=0-0` (`206`) responses before closing so libcurl/httpx sockets stay reusable and never trip single-slot origin rate limits.
+- **Fileq `/cgi-bin/dl.cgi`, `<a download>` & Single-Slot `503`/`429` Handoff (`aether_dl/capture/chromium_manager.py`, `aether_dl/capture/policy.py`, `aether_dl/capture/session_manager.py`, `aether_dl/capture/webkit_manager.py`, `aether_dl/capture/js/flow_assistant_probe.js`, `aether_dl/web_capture.py`):**
+  - Prevented intermediate page URLs (`orig_url`) from poisoning pre-intercept bypass state, added `/cgi-bin/dl.cgi` and `<a download>` (`resourceType="Other"`) CDP capture coverage, and implemented Response-stage `503`/`429` slot-contention release (`Fetch.failRequest` + brief settle window -> native Slot #1 Stream-First multi-chunk download).
+  - Fixed WebKitGTK 6.0 6-argument `evaluate_javascript()` signature and restored missing `is_known_ad_url` import in `session_manager.py`.
+
+#### Maximum Download Speed & Storage Engine Overhaul
+- **Zero-Copy Streaming, Faster Work-Stealing & Higher Out-of-Box Throughput (`aether_dl/engine/`, `aether_dl/models.py`, `aether_dl/fs_io.py`, `aether_dl/mega_engine.py`, `aether_dl/torrents/`):**
+  - Raised default HTTP chunks per download to **8** (`chunks_per_download=8`) and BitTorrent max peers to **200** (`torrent_max_peers=200`).
+  - Switched `identity`-encoded live `httpx.Response` streams (guarded against pre-buffered responses) to zero-decoder `iter_raw()` in both HTTP and MEGA engines, raised write-coalescing and libcurl receive buffers (`512 KiB`), added adaptive straggler work-stealing grace windows, and preserved live socket keep-alive reuse.
+  - Added interruptible per-worker retry recovery in parallel MEGA AES-CTR transfers so a single transient socket drop resumes from the exact unaligned byte offset without discarding peer chunks, while preserving `httpx.ProxyError` types through credential sanitization.
+  - Upgraded Linux preallocation to `fallocate(FALLOC_FL_KEEP_SIZE)` (avoiding zero-fill stalls on large files), fixed Windows `OVERLAPPED` `ctypes.byref()` pointer marshaling, restricted SQLite WAL/SHM journal permissions to `0o600`, hardened `archives.py` extraction safety, and exposed `on_archive_passwords_changed` cleanly via `DownloadManager.set_callbacks()`.
+
+#### Security, Proxy Routing, Resolvers, Updater & Cross-Platform Hardening
+- **Security & Privacy (`aether_dl/net_utils.py`, `aether_dl/proxy_manager.py`, `aether_dl/link_analyzer.py`, `aether_dl/cookies.py`, `aether_dl/bridge.py`, `aether_dl/resolvers/`):**
+  - Fixed `_PROXY_CRED_RE` so proxy passwords containing both `@` and `#` are fully redacted in diagnostics, scrubbed Debrid API keys & IPv6/query secrets from logs, blocked `LocalSocksHttpRelay` self-port loops (`403`), rejected captive-portal redirect hijacks, blocked unsafe redirect/capture schemes, and returned immutable cookie snapshots.
+  - Upgraded `ProxyManager.select_route()` under `always_proxy` to prefer non-Tor proxies ahead of slow Tor exits at equal priority `(priority, 0 if tor_isolate else 1)`.
+  - Fixed Buzzheavier streaming `200` resolution, stripped stale `NO_PROXY` inside `updater.py` with Python 3.14+ `py7zr` compatibility, hardened Windows Explorer reveal for filenames containing commas, and improved Windows frameless window ergonomics in `win_window.py`.
+
+#### Liquid Glass UI/UX, Visual Polish, Accessibility & 12-Language i18n
+- **Elevated Visual Presentation & Workflow (`aether_dl/ui/index.html`, `app.js`, `js/*.js`, `css/*.css`, `styles.css`, `i18n/*.js`):**
+  - Added miniature CSS window previews for Dark Obsidian & Light Pearl theme cards, state-adaptive omnibar hero & idle throughput widget collapse, crystal popover glass with 100% `-webkit-backdrop-filter` WebKitGTK parity, Light Pearl `color-mix()` accent & chip contrast refinement, and standardized font weights (`400`/`500`/`600`/`700`).
+  - Redesigned the Transfer Inspector with a compact `.insp-hero` status summary card, inline copy buttons, host-quota section, queue rank display, and focus-preserving in-place DOM updates for SHA-256 verification and 2-click Delete File.
+  - Upgraded toast notifications with auto-dismiss progress hairlines (pausing on hover), localized close buttons, ARIA `alert`/`status` roles, and keyboard activation; harmonized speed presets across menubar and telemetry popovers (`Unlimited`, `50`, `20`, `10`, `5`, `1 MB/s`).
+  - Eliminated Settings masonry card-height column jumping, prevented concurrent `updateSetting()` race clobbering via per-key monotonic sequences, added right-click package header context menus, global `Ctrl+Shift+Enter` omnibar submit, full ARIA combobox/listbox semantics, and 13 new localized strings across all **12 languages**.
+- **Testing Methodology (`tests/test_v1810_fileq_speed_security_and_ui.py` & updated suites):** Added 13 new regression tests covering live `CurlCffiHttpClient` TLS/timeout behavior, Fileq CGI & `503` slot-contention handoff, MEGA per-worker self-healing retry, `FALLOC_FL_KEEP_SIZE`, WAL `0o600`, proxy redaction/routing/SSRF guards, CSS/i18n invariants, and JSC UI state transitions (**438/438 tests passing**).
+
+---
+
 ## [1.8.9] — 2026-12-13
 
 ### Native Multi-Chunk Fileq / Cloudflare Capture Fixes & Full-Codebase Audit Pass

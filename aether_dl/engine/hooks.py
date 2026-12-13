@@ -46,6 +46,10 @@ def _dl_hook(attr_name: str, orig_val: Any, source_module: str | None = None) ->
     return _resolve_facade_attr("aether_dl.downloader", attr_name, orig_val, orig_val, source_module)
 
 
+def _is_http_client_mocked() -> bool:
+    return _dl_hook("make_http_client", _orig_make_http_client, "aether_dl.net_utils") is not _orig_make_http_client
+
+
 def _get_o_binary() -> int:
     return int(_dl_hook("_O_BINARY", _ORIG_O_BINARY, "aether_dl.fs_io"))
 

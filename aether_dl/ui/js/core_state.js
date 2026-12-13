@@ -45,7 +45,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.8.9",
+      version: "1.8.10",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
@@ -56,7 +56,7 @@
       language: "auto",
       download_dir: "",
       max_concurrent: 3,
-      chunks_per_download: 3,
+      chunks_per_download: 8,
       speed_limit_kbps: 0,
       theme: "dark",
       glow_intensity: "vivid",
@@ -90,7 +90,7 @@
       torrent_upload_limit_kbps: 0,
       torrent_seed_ratio: 0.0,
       torrent_seed_time_mins: 0,
-      torrent_max_peers: 100,
+      torrent_max_peers: 200,
       torrent_listen_port: 6881,
       torrent_enable_dht: true,
       torrent_require_encryption: false,
@@ -174,6 +174,8 @@
     renderedInspectorStatus: null,
     renderedInspectorCanVerify: false,
     renderedInspectorHasSha: false,
+    renderedInspectorHasExt: false,
+    renderedInspectorHasQuota: false,
     captureAssistant: { active: false, hidden: false, phase: "idle", host: "", step: "", seconds: 0, initial_seconds: 0, continue_at_ms: 0, step_count: 0, browser: "" },
   };
 
@@ -530,38 +532,38 @@
       return "";
     }
     if (d.status === "seeding") {
-      return `<button class="glass-btn subtle compact-btn" data-dl-act="stop-seeding" data-id="${esc(d.id)}" title="Finish torrent and stop seeding">${esc(t("dl.card.stop_seeding", "Stop Seeding"))}</button>`;
+      return `<button type="button" class="glass-btn subtle compact-btn" data-dl-act="stop-seeding" data-id="${esc(d.id)}" title="Finish torrent and stop seeding">${esc(t("dl.card.stop_seeding", "Stop Seeding"))}</button>`;
     }
     if (d.status === "downloading" || d.status === "queued") {
       const moveTopBtn = d.status === "queued"
-        ? `<button class="icon-btn dl-move-top-btn" data-dl-act="move-top" data-id="${esc(d.id)}" title="${esc(t("ctx.move_top", "Move to Top of Queue"))}">
+        ? `<button type="button" class="icon-btn dl-move-top-btn" data-dl-act="move-top" data-id="${esc(d.id)}" title="${esc(t("ctx.move_top", "Move to Top of Queue"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 19V5m0 0-5 5m5-5 5 5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>`
         : "";
-      return `${moveTopBtn}<button class="icon-btn" data-dl-act="pause" data-id="${esc(d.id)}" title="${esc(t("inspector.pause", "Pause"))}">
+      return `${moveTopBtn}<button type="button" class="icon-btn" data-dl-act="pause" data-id="${esc(d.id)}" title="${esc(t("inspector.pause", "Pause"))}">
         <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
       </button>`;
     }
     if (d.status === "paused") {
       if (d.engine === "webkit") {
-        return `<button class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Re-verify &amp; capture inside AetherDL browser window">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button>`;
+        return `<button type="button" class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Re-verify &amp; capture inside AetherDL browser window">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button>`;
       }
-      return `<button class="icon-btn" data-dl-act="resume" data-id="${esc(d.id)}" title="${esc(t("inspector.resume", "Resume"))}">
+      return `<button type="button" class="icon-btn" data-dl-act="resume" data-id="${esc(d.id)}" title="${esc(t("inspector.resume", "Resume"))}">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
       </button>`;
     }
     if (d.status === "failed") {
       const capBtn = canVerifyInApp(d)
-        ? `<button class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Verify / capture inside AetherDL browser window">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button>`
+        ? `<button type="button" class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Verify / capture inside AetherDL browser window">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button>`
         : "";
       const retryBtn = d.engine !== "webkit"
-        ? `<button class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="${esc(t("inspector.retry", "Retry"))}">
+        ? `<button type="button" class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="${esc(t("inspector.retry", "Retry"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
           </button>`
         : "";
       return `${capBtn}${retryBtn}`;
     }
-    return `<button class="icon-btn" data-dl-act="open-file" data-id="${esc(d.id)}" title="${esc(t("inspector.open_file", "Open File"))}">
+    return `<button type="button" class="icon-btn" data-dl-act="open-file" data-id="${esc(d.id)}" title="${esc(t("inspector.open_file", "Open File"))}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7m0-7L10 14"/><path d="M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6"/></svg>
     </button>`;
   }
@@ -589,17 +591,23 @@
     const persistent = !!(opts && opts.persistent);
     const dismissOnClick = opts && opts.dismissOnClick !== undefined ? !!opts.dismissOnClick : !persistent;
     const safeMsg = message ? redactProxyDisplay(message) : "";
+    const dismissLabel = t("toast.dismiss", "Dismiss");
+    let remainingMs = onClick ? 4800 : 3600;
     el.className = `toast ${type}${onClick ? " clickable" : ""}${persistent ? " persistent" : ""}`;
+    el.setAttribute("role", (type === "error" || type === "warning") ? "alert" : "status");
+    if (onClick) {
+      el.setAttribute("tabindex", "0");
+    }
     el.innerHTML = `
       <div class="toast-head">
         <div class="toast-title">${esc(redactProxyDisplay(title))}</div>
-        ${persistent ? `<button type="button" class="toast-close" title="Dismiss">×</button>` : ""}
+        <button type="button" class="toast-close" title="${esc(dismissLabel)}" aria-label="${esc(dismissLabel)}">×</button>
       </div>
       ${safeMsg ? `<div class="toast-msg">${esc(safeMsg)}</div>` : ""}
-      ${hint ? `<div class="toast-hint">${esc(hint)}</div>` : ""}`;
+      ${hint ? `<div class="toast-hint">${esc(hint)}</div>` : ""}
+      ${!persistent ? `<span class="toast-progress" aria-hidden="true"><span class="toast-progress-bar" style="animation-duration:${remainingMs}ms"></span></span>` : ""}`;
     let dismissed = false;
     let dismissTimer = null;
-    let remainingMs = onClick ? 4800 : 3600;
     let timerStartedAt = 0;
     const epEntry = { dismiss: null, hovered: false };
     const dismiss = () => {
@@ -629,9 +637,17 @@
       });
     }
     if (onClick) {
-      el.addEventListener("click", () => {
+      const activateToast = () => {
         onClick();
         if (dismissOnClick) dismiss();
+      };
+      el.addEventListener("click", activateToast);
+      el.addEventListener("keydown", (e) => {
+        if (e.target === closeBtn) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          activateToast();
+        }
       });
     }
     if (!persistent) {
@@ -647,6 +663,7 @@
       };
       el.addEventListener("mouseenter", () => {
         epEntry.hovered = true;
+        el.classList.add("is-paused");
         if (dismissTimer) {
           clearTimeout(dismissTimer);
           dismissTimer = null;
@@ -655,6 +672,7 @@
       });
       el.addEventListener("mouseleave", () => {
         epEntry.hovered = false;
+        el.classList.remove("is-paused");
         if (!dismissed && !dismissTimer) startTimer();
       });
       startTimer();
@@ -752,7 +770,7 @@
       }
     }
     if (progWrap && progBar) {
-      if (isTimed && initSecs > 0) {
+      if (isTimed && initSecs > 0 && (isCountdown || secs > 0)) {
         const pct = Math.max(4, Math.min(100, Math.round(((initSecs - secs) / initSecs) * 100)));
         progBar.style.width = `${pct}%`;
         progWrap.classList.remove("hidden");

@@ -120,6 +120,12 @@ _BARE_AUTH_RE = re.compile(r"(?<![A-Za-z0-9._:/-])([^/\s:@]+:[^/\s]+)@(?=[A-Za-z
 _COLON_FOUR_TUPLE_RE = re.compile(
     r"\b((?:\d{1,3}\.){3}\d{1,3}|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}):(\d{2,5}):([^\s:]+):([^\s]+)"
 )
+_IPV6_COLON_FOUR_TUPLE_RE = re.compile(
+    r"(\[[0-9a-fA-F:.]+\]):(\d{2,5}):([^\s:]+):([^\s]+)"
+)
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:apikey|api_key|token|key|access_token)=)([^&\s\"'<>]+)"
+)
 _INLINE_COMMENT_RE = re.compile(r"\s+#\s*(.+)$")
 
 
@@ -168,6 +174,8 @@ def redact_proxy_secrets(text: str, extra_secrets: list[str] | None = None) -> s
     out = _URL_AUTH_RE.sub(r"\1[REDACTED]@", out)
     out = _BARE_AUTH_RE.sub("[REDACTED]@", out)
     out = _COLON_FOUR_TUPLE_RE.sub(r"\1:\2:[REDACTED]", out)
+    out = _IPV6_COLON_FOUR_TUPLE_RE.sub(r"\1:\2:[REDACTED]", out)
+    out = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
     if extra_secrets:
         from .net_utils import redact_secret_tokens
 
@@ -776,107 +784,111 @@ def _pump_bidirectional(
     idle_timeout: float = 120.0,
     stop_on_b_eof: bool = False,
 ) -> None:
-    """Relay bytes bi-directionally between sock_a (client) and sock_b (upstream) until EOF or error."""
+    """Full-duplex non-blocking bidirectional relay using per-direction write buffers (no cross-direction deadlock)."""
     sock_a.setblocking(False)
     sock_b.setblocking(False)
 
-    def _send_all_nonblocking(dst_sock: socket.socket, payload: bytes, timeout_s: float) -> bool:
-        mv = memoryview(payload)
-        total = len(mv)
-        sent = 0
-        deadline = 0.0
-        while sent < total:
+    high_water = 512 * 1024
+    pending: dict[socket.socket, bytearray] = {sock_a: bytearray(), sock_b: bytearray()}
+    eof: dict[socket.socket, bool] = {sock_a: False, sock_b: False}
+    wr_shut: dict[socket.socket, bool] = {sock_a: False, sock_b: False}
+    peer_of: dict[socket.socket, socket.socket] = {sock_a: sock_b, sock_b: sock_a}
+    registered_mask: dict[socket.socket, int] = {sock_a: 0, sock_b: 0}
+    eff_idle = max(0.5, float(idle_timeout))
+
+    def _finish_wr_if_ready(dst: socket.socket, src: socket.socket) -> bool:
+        """Shutdown dst write-side once src reached EOF and pending[dst] drained; return True if done early."""
+        if eof[src] and not pending[dst] and not wr_shut[dst]:
+            wr_shut[dst] = True
             try:
-                n = dst_sock.send(mv[sent:])
-                if n <= 0:
-                    return False
-                sent += n
-            except BlockingIOError:
-                now_m = time.monotonic()
-                if deadline <= 0.0:
-                    deadline = now_m + timeout_s
-                rem = deadline - now_m
-                if rem <= 0.0:
-                    return False
-                with selectors.DefaultSelector() as wsel:
-                    try:
-                        wsel.register(dst_sock, selectors.EVENT_WRITE)
-                        ready = wsel.select(timeout=rem)
-                    except (OSError, ValueError):
-                        return False
-                if not ready:
-                    return False
+                dst.shutdown(socket.SHUT_WR)
             except OSError:
-                return False
-        return True
+                pass
+            if stop_on_b_eof and src is sock_b:
+                return True
+        return False
 
-    open_readers: list[socket.socket] = [sock_a, sock_b]
     with selectors.DefaultSelector() as sel:
-        try:
-            sel.register(sock_a, selectors.EVENT_READ)
-            sel.register(sock_b, selectors.EVENT_READ)
-        except (OSError, ValueError):
-            return
+        while True:
+            any_interest = False
+            for s in (sock_a, sock_b):
+                other = peer_of[s]
+                want = 0
+                if not eof[s] and len(pending[other]) < high_water and not wr_shut[other]:
+                    want |= selectors.EVENT_READ
+                if pending[s] and not wr_shut[s]:
+                    want |= selectors.EVENT_WRITE
+                if want:
+                    any_interest = True
+                cur = registered_mask[s]
+                if want != cur:
+                    try:
+                        if cur == 0 and want != 0:
+                            sel.register(s, want)
+                        elif cur != 0 and want == 0:
+                            sel.unregister(s)
+                        elif want != 0:
+                            sel.modify(s, want)
+                        registered_mask[s] = want
+                    except (KeyError, ValueError, OSError):
+                        return
+            if not any_interest:
+                return
 
-        while len(open_readers) == 2:
             try:
-                events = sel.select(timeout=idle_timeout)
+                events = sel.select(timeout=eff_idle)
             except (OSError, ValueError):
                 return
             if not events:
-                break
-            for key, _mask in events:
-                src = key.fileobj
-                if not isinstance(src, socket.socket):
-                    continue
-                dst = sock_b if src is sock_a else sock_a
-                try:
-                    data = src.recv(262144)
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    return
-                if not data:
-                    try:
-                        dst.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
-                    try:
-                        sel.unregister(src)
-                    except (KeyError, ValueError, OSError):
-                        pass
-                    if stop_on_b_eof and src is sock_b:
-                        return
-                    if src in open_readers:
-                        open_readers.remove(src)
-                    break
-                if not _send_all_nonblocking(dst, data, 30.0):
-                    return
+                return
 
-        # Drain the remaining half-closed direction until EOF or idle timeout. A client that half-closes
-        # (SHUT_WR) right after sending its request must still receive the COMPLETE response, even when the
-        # origin takes longer than a few hundred ms to answer or streams for longer than a few seconds.
-        if len(open_readers) == 1:
-            rem_src = open_readers[0]
-            rem_dst = sock_b if rem_src is sock_a else sock_a
-            drain_idle = max(0.5, float(idle_timeout))
-            while True:
-                try:
-                    rdy = sel.select(timeout=drain_idle)
-                except (OSError, ValueError):
-                    break
-                if not rdy:
-                    break
-                try:
-                    data = rem_src.recv(262144)
-                except BlockingIOError:
+            for key, mask in events:
+                s = key.fileobj
+                if not isinstance(s, socket.socket) or s not in peer_of:
                     continue
-                except OSError:
-                    break
-                if not data:
-                    break
-                if not _send_all_nonblocking(rem_dst, data, 10.0):
-                    break
+                other = peer_of[s]
+
+                if mask & selectors.EVENT_WRITE:
+                    buf = pending[s]
+                    if buf and not wr_shut[s]:
+                        try:
+                            n = s.send(buf)
+                            if n <= 0:
+                                return
+                            del buf[:n]
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            return
+                    if _finish_wr_if_ready(s, other):
+                        return
+
+                if mask & selectors.EVENT_READ:
+                    try:
+                        data = s.recv(262144)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        return
+                    if not data:
+                        eof[s] = True
+                        if _finish_wr_if_ready(other, s):
+                            return
+                        continue
+                    dst_buf = pending[other]
+                    if not dst_buf and not wr_shut[other]:
+                        try:
+                            n = other.send(data)
+                            if n <= 0:
+                                return
+                            if n < len(data):
+                                dst_buf.extend(data[n:])
+                        except BlockingIOError:
+                            dst_buf.extend(data)
+                        except OSError:
+                            return
+                    else:
+                        dst_buf.extend(data)
 
 
 class _RelayTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -1025,6 +1037,10 @@ class LocalSocksHttpRelay:
                 else:
                     t_host, t_port = hp
 
+                if _is_loopback_host(t_host) and int(t_port) == self.port:
+                    client_sock.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    return
+
                 try:
                     upstream_sock = connect_via_socks5(
                         self.socks_host,
@@ -1084,6 +1100,9 @@ class LocalSocksHttpRelay:
                         break
             if not t_host:
                 client_sock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                return
+            if _is_loopback_host(t_host) and int(t_port) == self.port:
+                client_sock.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                 return
 
             # urlsplit (not urlparse) keeps RFC 3986 ';' path parameters (e.g. ';jsessionid=...') intact
@@ -1205,29 +1224,40 @@ def _acquire_socks_http_relay(
     lk = _GLOBAL_RELAY_LOCK if lock is None else lock
     key = (socks_host, int(socks_port), username, password, bool(remote_dns))
     to_close: list[LocalSocksHttpRelay] = []
+    now_mono = time.monotonic()
     with lk:
+        stale_keys = [
+            k
+            for k, r in reg.items()
+            if k != key and r.active_connections == 0 and (now_mono - r.last_used_mono) > 600.0
+        ]
+        for sk in stale_keys:
+            ev_s = reg.pop(sk, None)
+            if ev_s is not None:
+                to_close.append(ev_s)
         existing = reg.get(key)
         if existing is not None and not existing.is_closed:
-            existing.last_used_mono = time.monotonic()
-            return existing
-        relay = LocalSocksHttpRelay(
-            socks_host,
-            int(socks_port),
-            username=username,
-            password=password,
-            remote_dns=remote_dns,
-        )
-        reg[key] = relay
-        if len(reg) > _MAX_CACHED_RELAYS:
-            idle_keys = sorted(
-                (k for k, r in reg.items() if k != key and r.active_connections == 0),
-                key=lambda k: reg[k].last_used_mono,
+            existing.last_used_mono = now_mono
+            relay = existing
+        else:
+            relay = LocalSocksHttpRelay(
+                socks_host,
+                int(socks_port),
+                username=username,
+                password=password,
+                remote_dns=remote_dns,
             )
-            while len(reg) > _MAX_CACHED_RELAYS and idle_keys:
-                evict_k = idle_keys.pop(0)
-                evicted = reg.pop(evict_k, None)
-                if evicted is not None:
-                    to_close.append(evicted)
+            reg[key] = relay
+            if len(reg) > _MAX_CACHED_RELAYS:
+                idle_keys = sorted(
+                    (k for k, r in reg.items() if k != key and r.active_connections == 0),
+                    key=lambda k: reg[k].last_used_mono,
+                )
+                while len(reg) > _MAX_CACHED_RELAYS and idle_keys:
+                    evict_k = idle_keys.pop(0)
+                    evicted = reg.pop(evict_k, None)
+                    if evicted is not None:
+                        to_close.append(evicted)
     for r in to_close:
         r.close()
     return relay
@@ -2440,23 +2470,30 @@ class ProxyManager:
                     return RouteSpec.direct()
                 raise NoHealthyProxyError("No healthy non-cooled-down proxy route available")
 
-            # mode == "always_proxy": round-robin across healthy proxies
+            # mode == "always_proxy": prefer highest healthy priority tier (and non-Tor proxies before Tor within
+            # the same tier), round-robining within each tier so slow Tor exits never steal traffic from VPN/fast proxies.
             if healthy:
-                n = len(healthy)
-                start = self._rr_index % n
-                for offset in range(n):
-                    idx = (start + offset) % n
-                    p = healthy[idx]
-                    spec = self._route_for_proxy_if_eligible(
-                        p,
-                        host_key=eff_hk,
-                        excluded=excluded,
-                        now=now,
-                    )
-                    if spec is not None:
-                        self._rr_index = (idx + 1) % n
-                        self._last_used_mono[str(p["id"])] = time.monotonic()
-                        return spec
+                def _tier_key(p: dict[str, Any]) -> tuple[int, int]:
+                    return (int(p.get("priority") or 0), 0 if bool(p.get("tor_isolate")) else 1)
+
+                tiers_desc = sorted({_tier_key(p) for p in healthy}, reverse=True)
+                for tier_key in tiers_desc:
+                    tier_list = [p for p in healthy if _tier_key(p) == tier_key]
+                    n = len(tier_list)
+                    start = self._rr_index % n
+                    for offset in range(n):
+                        idx = (start + offset) % n
+                        p = tier_list[idx]
+                        spec = self._route_for_proxy_if_eligible(
+                            p,
+                            host_key=eff_hk,
+                            excluded=excluded,
+                            now=now,
+                        )
+                        if spec is not None:
+                            self._rr_index = (idx + 1) % n
+                            self._last_used_mono[str(p["id"])] = time.monotonic()
+                            return spec
 
             if eff_allow_direct:
                 return RouteSpec.direct()
@@ -2577,7 +2614,7 @@ class ProxyManager:
                     u_str = str(p.get("username") or "")
                     pw_str = str(p.get("password") or "")
                     active_creds.add((u_str, pw_str))
-                    if "{" in u_str or "{" in pw_str:
+                    if "{" in u_str or "{" in pw_str or bool(p.get("tor_isolate")):
                         has_active_rotating = True
         except Exception:
             pass
@@ -2649,6 +2686,11 @@ class ProxyManager:
             if resp.status_code >= 400:
                 raise RuntimeError(f"HTTP {resp.status_code}")
 
+            ctype = (resp.headers.get("content-type") or "").lower()
+            raw_body = (resp.text or "").strip()
+            if "html" in ctype or raw_body.lower().startswith(("<!doctype", "<html")):
+                raise RuntimeError("Proxy returned an HTML error or captive portal instead of an exit IP")
+
             exit_ip = ""
             try:
                 payload = resp.json()
@@ -2658,8 +2700,13 @@ class ProxyManager:
             except Exception:
                 pass
             if not exit_ip:
-                txt = resp.text.strip().splitlines()[0].strip() if resp.text else ""
+                txt = raw_body.splitlines()[0].strip() if raw_body else ""
                 exit_ip = redact_proxy_secrets(txt, secrets)[:64]
+
+            try:
+                ipaddress.ip_address(exit_ip.strip("[]"))
+            except ValueError as ip_exc:
+                raise RuntimeError(f"Proxy probe returned non-IP response ({exit_ip[:40] or 'empty'})") from ip_exc
 
             self.report_route_success(pid, exit_ip=exit_ip, latency_ms=latency_ms)
             updated = next((p for p in self.db.list_proxies() if str(p["id"]) == pid), target)

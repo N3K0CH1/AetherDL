@@ -83,8 +83,19 @@
         callBackend("paste_and_grab")
           .then((r) => {
             if (r && r.count > 0) switchView("grabber");
-            else if (!r || r.empty_clipboard) showToast("Clipboard Empty", "No URLs found in your clipboard.", "warning");
-            else showToast("No Valid URLs Found", "Clipboard did not contain any supported links.", "warning");
+            else if (!r || r.empty_clipboard) {
+              showToast(
+                t("toast.clipboard_empty_title", "Clipboard Empty"),
+                t("toast.clipboard_empty_msg", "No URLs found in your clipboard."),
+                "warning"
+              );
+            } else {
+              showToast(
+                t("toast.no_valid_urls_title", "No Valid URLs Found"),
+                t("toast.no_valid_urls_msg", "Clipboard did not contain any supported links."),
+                "warning"
+              );
+            }
           })
           .catch((err) => showToast("Paste Failed", err.message, "error"));
         break;
@@ -130,9 +141,12 @@
           : null;
         const flushJobs = Array.from(pendingGrabNamePromises.values());
         if (focusedName) {
-          flushJobs.push(
-            callBackend("grabber_update_item", { id: focusedName.dataset.grabName, filename: focusedName.value }).catch(() => {})
-          );
+          const trimmedFocused = String(focusedName.value || "").trim();
+          if (trimmedFocused) {
+            flushJobs.push(
+              callBackend("grabber_update_item", { id: focusedName.dataset.grabName, filename: trimmedFocused }).catch(() => {})
+            );
+          }
         }
         const isFiltered = !!state.searchGrabber.trim();
         const startPayload = isFiltered
@@ -272,8 +286,29 @@
             if (nb) {
               try { nb.focus({ preventScroll: true }); } catch (_) {}
             }
+          } else if (e.key === "Home" || e.key === "End") {
+            e.preventDefault();
+            const targetRoot = e.key === "Home" ? menuRoots[0] : menuRoots[menuRoots.length - 1];
+            const nb = targetRoot ? targetRoot.querySelector(".menu-trigger") : null;
+            if (nb) {
+              try { nb.focus({ preventScroll: true }); } catch (_) {}
+            }
           }
           return;
+        }
+        const inSpeedGrid = document.activeElement && document.activeElement.closest
+          ? document.activeElement.closest(".menu-speed-grid")
+          : null;
+        if (inSpeedGrid && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+          const gridPills = Array.from(inSpeedGrid.querySelectorAll(".menu-pill:not(:disabled)"));
+          const gIdx = gridPills.indexOf(document.activeElement);
+          if (gIdx >= 0 && gridPills.length > 1) {
+            e.preventDefault();
+            const step = e.key === "ArrowRight" ? 1 : -1;
+            const nextPill = gridPills[(gIdx + step + gridPills.length) % gridPills.length];
+            if (nextPill) nextPill.focus();
+            return;
+          }
         }
         if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
           e.preventDefault();
@@ -303,6 +338,12 @@
           e.preventDefault();
           const prevIdx = idx <= 0 ? items.length - 1 : idx - 1;
           items[prevIdx].focus();
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          items[0].focus();
+        } else if (e.key === "End") {
+          e.preventDefault();
+          items[items.length - 1].focus();
         }
       });
     });
@@ -407,6 +448,7 @@
     });
     menubar.addEventListener("dblclick", (e) => {
       if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .status-pill, .capture-assistant-pill")) return;
+      if (!$("#modal-backdrop").classList.contains("hidden") || state.cmdPaletteOpen) return;
       callBackend("window_toggle_maximize").catch(() => {});
     });
 
@@ -559,6 +601,18 @@
           inp.focus({ preventScroll: true });
         } catch (_) {}
       });
+      $("#cmd-palette-list").addEventListener("mouseover", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest("[data-cmd-idx]") : null;
+        if (!btn) return;
+        const idx = Number(btn.dataset.cmdIdx);
+        if (!Number.isFinite(idx) || idx === state.cmdPaletteIndex) return;
+        state.cmdPaletteIndex = idx;
+        $$("#cmd-palette-list [data-cmd-idx]").forEach((el) => {
+          const on = el === btn;
+          el.classList.toggle("active", on);
+          el.setAttribute("aria-selected", on ? "true" : "false");
+        });
+      });
       $("#cmd-palette-list").addEventListener("click", (e) => {
         const btn = e.target.closest("[data-cmd-idx]");
         if (btn) {
@@ -613,11 +667,23 @@
       syncOmnibarEmptyState();
     });
     omnibar.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && e.ctrlKey && e.shiftKey) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (omnibar.value) {
+          omnibar.value = "";
+          omnibar.style.height = "auto";
+          syncOmnibarEmptyState();
+        } else {
+          omnibar.blur();
+        }
+        return;
+      }
+      if (e.key === "Enter" && !e.altKey && (e.ctrlKey || e.metaKey) && e.shiftKey) {
         e.preventDefault();
         e.stopPropagation();
         submitOmnibar(true);
-      } else if (e.key === "Enter" && !e.shiftKey) {
+      } else if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         e.stopPropagation();
         submitOmnibar(false);
@@ -1062,6 +1128,74 @@
         return;
       }
 
+      const pkgHeader = e.target.closest(".pkg-header[data-pkg-toggle]");
+      if (pkgHeader) {
+        const pkgName = pkgHeader.dataset.pkgToggle;
+        const visPkgItems = getVisibleGrabbedItems().filter((x) => (x.package_name || "Grabbed Links") === pkgName);
+        if (!visPkgItems.length) return;
+        const readyPkgItems = visPkgItems.filter((x) => x.status !== "error");
+        const allSelected = readyPkgItems.length > 0 && readyPkgItems.every((x) => x.selected);
+        const onPkgErr = (err) => showToast("Action Failed", err.message, "error");
+        const pkgMenu = [];
+        let idx = 1;
+        if (readyPkgItems.length > 0) {
+          pkgMenu.push({
+            idx: idx++,
+            label: t("ctx.pkg_download_now", "Download Package Now"),
+            run: () => {
+              callBackend("grabber_start_selected", { ids: readyPkgItems.map((x) => x.id) })
+                .then((r) => { if (r && r.started > 0) switchView("downloads"); })
+                .catch(onPkgErr);
+            },
+          });
+          pkgMenu.push({
+            idx: idx++,
+            label: allSelected
+              ? t("ctx.pkg_deselect_all", "Deselect All in Package")
+              : t("ctx.pkg_select_all", "Select All in Package"),
+            run: () => {
+              if (state.searchGrabber.trim()) {
+                callBackend("grabber_set_selected_batch", { ids: readyPkgItems.map((x) => x.id), selected: !allSelected }).catch(onPkgErr);
+              } else {
+                callBackend("grabber_toggle_package", { package_name: pkgName, selected: !allSelected }).catch(onPkgErr);
+              }
+            },
+          });
+        }
+        pkgMenu.push({
+          idx: idx++,
+          label: t("ctx.pkg_set_folder", "Set Package Folder…"),
+          run: () => {
+            const initDir = (visPkgItems[0] && visPkgItems[0].save_dir) || state.settings.download_dir;
+            callBackend("pick_folder", { initial: initDir })
+              .then((res) => {
+                if (res && res.path) {
+                  const isFilteredNow = !!state.searchGrabber.trim();
+                  const dirPayload = isFilteredNow
+                    ? { package_name: pkgName, save_dir: res.path, ids: visPkgItems.map((x) => x.id) }
+                    : { package_name: pkgName, save_dir: res.path };
+                  callBackend("grabber_set_package_dir", dirPayload).catch(onPkgErr);
+                }
+              })
+              .catch(() => {});
+          },
+        });
+        pkgMenu.push({ sep: true });
+        pkgMenu.push({
+          idx: idx++,
+          label: t("ctx.pkg_remove", "Remove Package"),
+          danger: true,
+          run: () => {
+            const rmPayload = state.searchGrabber.trim()
+              ? { package_name: pkgName, ids: visPkgItems.map((x) => x.id) }
+              : { package_name: pkgName };
+            callBackend("grabber_remove_package", rmPayload).catch(onPkgErr);
+          },
+        });
+        showContextMenu(e.clientX, e.clientY, pkgMenu);
+        return;
+      }
+
       const grabCard = e.target.closest(".grab-card[data-grab-id]");
       if (grabCard) {
         const gItem = state.grabbed.find((x) => x.id === grabCard.dataset.grabId);
@@ -1118,7 +1252,19 @@
               callBackend("paste_and_grab", { instant: true })
                 .then((r) => {
                   if (r && r.count > 0) switchView("downloads");
-                  else if (!r || r.empty_clipboard) showToast("Clipboard Empty", "No URLs found in your clipboard.", "warning");
+                  else if (!r || r.empty_clipboard) {
+                    showToast(
+                      t("toast.clipboard_empty_title", "Clipboard Empty"),
+                      t("toast.clipboard_empty_msg", "No URLs found in your clipboard."),
+                      "warning"
+                    );
+                  } else {
+                    showToast(
+                      t("toast.no_valid_urls_title", "No Valid URLs Found"),
+                      t("toast.no_valid_urls_msg", "Clipboard did not contain any supported links."),
+                      "warning"
+                    );
+                  }
                 })
                 .catch((err) => showToast("Paste Failed", err.message, "error"));
             },
@@ -1168,11 +1314,11 @@
         if (act === "open-file") callBackend("open_file", { path: joinSavePath(item.save_dir, item.filename), id: item.id }).catch(onErr);
         else if (act === "open-extracted") callBackend("open_folder", { path: item.extracted_dir || downloadFolderTarget(item), id: item.id, extracted: true }).catch(onErr);
         else if (act === "open-folder") callBackend("open_folder", { path: downloadFolderTarget(item), id: item.id }).catch(onErr);
-        else if (act === "inspect") inspectDownload(id, false);
+        else if (act === "inspect") inspectDownload(id, true);
         else if (act === "archive-password") openArchivePasswordModal(id);
         else if (act === "redownload") {
           callBackend("download_redownload", { id })
-            .then(() => showToast("Queued", `Re-downloading ${item.filename}`, "info", { onClick: () => switchView("downloads"), hint: "View in Downloads →" }))
+            .then(() => showToast("Queued", `Re-downloading ${item.filename}`, "info", { onClick: () => switchView("downloads"), hint: t("toast.hint_view_downloads", "Click to view Downloads →") }))
             .catch(onErr);
         } else if (act === "copy-url") {
           callBackend("copy_text", { text: item.url }).catch(() => {});
@@ -1346,7 +1492,10 @@
             ? document.activeElement
             : null;
           if (focusedName && pkgIdSet.has(focusedName.dataset.grabName)) {
-            flushJobs.push(callBackend("grabber_update_item", { id: focusedName.dataset.grabName, filename: focusedName.value }).catch(() => {}));
+            const trimmedFocused = String(focusedName.value || "").trim();
+            if (trimmedFocused) {
+              flushJobs.push(callBackend("grabber_update_item", { id: focusedName.dataset.grabName, filename: trimmedFocused }).catch(() => {}));
+            }
           }
           Promise.all(flushJobs).then(() =>
             callBackend("grabber_start_selected", { ids: pkgIds })
@@ -1461,7 +1610,10 @@
           ? document.activeElement
           : null;
         if (focusedName && focusedName.dataset.grabName === gid) {
-          flushJobs.push(callBackend("grabber_update_item", { id: gid, filename: focusedName.value }).catch(() => {}));
+          const trimmedFocused = String(focusedName.value || "").trim();
+          if (trimmedFocused) {
+            flushJobs.push(callBackend("grabber_update_item", { id: gid, filename: trimmedFocused }).catch(() => {}));
+          }
         }
         Promise.all(flushJobs).then(() =>
           callBackend("grabber_start_selected", { ids: [gid] })
@@ -1474,7 +1626,7 @@
                     "Download Queued",
                     `${(gItem && gItem.filename) || "Item"} sent to Downloads.`,
                     "info",
-                    { onClick: () => switchView("downloads"), hint: "Click to view Downloads →" }
+                    { onClick: () => switchView("downloads"), hint: t("toast.hint_view_downloads", "Click to view Downloads →") }
                   );
                 }
               }
@@ -1503,5 +1655,5 @@
     });
   }
 
-  Object.assign(UI, { syncOmnibarEmptyState, runCommand, applyWindowState, closeAllMenus, wireNavigationAndLists });
+  Object.assign(UI, { syncOmnibarEmptyState, submitOmnibar, runCommand, applyWindowState, closeAllMenus, wireNavigationAndLists });
 })();

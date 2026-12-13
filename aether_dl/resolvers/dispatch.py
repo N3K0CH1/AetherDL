@@ -148,7 +148,25 @@ def _resolve_file_host_inner(
                 mega_kw["raise_on_cooldown"] = True
             if "local_address" in mega_kw and not callable_accepts_kwarg(mega_fn, "local_address"):
                 mega_kw.pop("local_address", None)
-            return mega_fn(url, **mega_kw)
+            mega_items = mega_fn(url, **mega_kw)
+            if (
+                has_debrid
+                and mega_items
+                and all(it.status == "error" for it in mega_items)
+                and any(
+                    "quota" in (it.error or "").lower() or "bandwidth" in (it.error or "").lower()
+                    for it in mega_items
+                )
+            ):
+                deb_mega = _call_unrestrict_debrid(
+                    debrid_provider,
+                    debrid_api_key,
+                    url,
+                    proxy_url=deb_proxy,
+                )
+                if deb_mega and deb_mega.status == "ready":
+                    return [deb_mega]
+            return mega_items
         except MegaQuotaExceeded as exc:
             if has_debrid:
                 deb_mega = _call_unrestrict_debrid(

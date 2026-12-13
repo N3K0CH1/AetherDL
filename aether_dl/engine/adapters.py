@@ -665,7 +665,13 @@ class _ProtocolAdaptersMixin:
 
             if total > checked_disk_total:
                 try:
-                    _ensure_disk_space(save_dir, total, already_allocated=done)
+                    # Account for disk blocks already preallocated by the torrent daemon (e.g. aria2c file-allocation=falloc)
+                    alloc_on_disk = 0
+                    for tf in st.get("files") or []:
+                        tf_path = str((tf or {}).get("path") or "").strip()
+                        if tf_path:
+                            alloc_on_disk += _allocated_disk_bytes(Path(tf_path))
+                    _ensure_disk_space(save_dir, total, already_allocated=max(done, alloc_on_disk))
                     checked_disk_total = total
                 except Exception:
                     try:
@@ -858,6 +864,7 @@ class _ProtocolAdaptersMixin:
                 self.db.upsert_download(item)
             part_path = Path(f"{target_path}.aetherpart")
             self._active_part_paths[download_id] = part_path
+            persisted_dl_bytes = max(0, int(item.downloaded_bytes or 0))
 
         def should_stop() -> bool:
             return pause_ev.is_set() or cancel_ev.is_set() or self._stop_manager.is_set()
@@ -867,7 +874,16 @@ class _ProtocolAdaptersMixin:
         # ftplib.FTP_TLS uses Explicit FTPS (AUTH TLS on port 21)
         port = parsed.port or 21
         remote_path = unquote(parsed.path)
-        existing = part_path.stat().st_size if part_path.exists() else 0
+        if "\r" in remote_path or "\n" in remote_path:
+            raise ValueError("Invalid FTP remote path containing control characters")
+        raw_part_sz = part_path.stat().st_size if part_path.exists() else 0
+        # Never trust an inflated st_size from a crashed preallocation above persisted downloaded_bytes
+        existing = min(raw_part_sz, persisted_dl_bytes) if (can_resume and persisted_dl_bytes > 0) else 0
+        if raw_part_sz > existing and part_path.exists():
+            try:
+                os.truncate(os.fspath(_win_long_fs_path(part_path)), existing)
+            except OSError:
+                existing = 0
 
         ftp_cls = _ResumingFTP_TLS if parsed.scheme.lower() == "ftps" else ftplib.FTP
         ftp = ftp_cls()
@@ -939,13 +955,14 @@ class _ProtocolAdaptersMixin:
                             pfd = os.open(os.fspath(_win_long_fs_path(part_path)), os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o644)
                             try:
                                 os.ftruncate(pfd, 0)
-                                _fast_preallocate(pfd, total_sz)
-                                preallocated = True
+                                # Use keep_size=True (Linux FALLOC_FL_KEEP_SIZE) so a SIGKILL crash never leaves
+                                # a zero-filled st_size == total_sz file that resume would promote as 100% completed!
+                                _fast_preallocate(pfd, total_sz, keep_size=True)
                             finally:
                                 os.close(pfd)
                         except OSError:
-                            preallocated = False
-                    mode = "ab" if use_rest else ("r+b" if preallocated else "wb")
+                            pass
+                    mode = "ab" if use_rest else "wb"
 
                     ftp_wbuf = bytearray()
                     ftp_recv_buf = bytearray(262144)
@@ -1367,6 +1384,9 @@ class _ProtocolAdaptersMixin:
         else:
             # 10 MiB HTTP chunks bypass GoogleVideo/YouTube single-stream throttling
             ydl_opts["http_chunk_size"] = 10 * 1024 * 1024
+            if self._limiter._rate_bps <= 0:
+                # Re-extract/reconnect automatically if YouTube/CDN throttles a stream below 100 KB/s
+                ydl_opts["throttledratelimit"] = 100 * 1024
             if frag_conns > 1:
                 ydl_opts["concurrent_fragment_downloads"] = frag_conns
 
@@ -1427,7 +1447,9 @@ class _ProtocolAdaptersMixin:
                     and not pause_ev.is_set()
                     and not self._stop_manager.is_set()
                 ):
-                    no_ck_opts = {k: v for k, v in ydl_opts.items() if k != "cookiefile"}
+                    no_ck_opts = {
+                        k: v for k, v in ydl_opts.items() if k not in ("cookiefile", "cookiesfrombrowser")
+                    }
                     no_ck_opts.pop("live_from_start", None)
                     try:
                         run_ydl(no_ck_opts)

@@ -329,11 +329,11 @@ class GrabbedItem:
             resolved_url=str(data.get("resolved_url", "")),
             filename=str(data.get("filename", "download")),
             package_name=str(data.get("package_name", "Grabbed Links")),
-            size_bytes=int(data.get("size_bytes", 0) or 0),
+            size_bytes=_as_int(data.get("size_bytes"), 0),
             engine=str(data.get("engine", "http")),
             category=str(data.get("category", "other")),
             thumbnail=str(data.get("thumbnail", "")),
-            duration=int(data.get("duration", 0) or 0),
+            duration=_as_int(data.get("duration"), 0),
             uploader=str(data.get("uploader", "")),
             formats=list(data.get("formats") or []),
             selected_format=str(data.get("selected_format", "best")),
@@ -342,10 +342,10 @@ class GrabbedItem:
             error=str(data.get("error", "")),
             supports_range=bool(data.get("supports_range", False)),
             save_dir=str(data.get("save_dir", "")),
-            size_by_format={str(k): int(v) for k, v in (data.get("size_by_format") or {}).items()},
+            size_by_format={str(k): _as_int(v, 0) for k, v in (data.get("size_by_format") or {}).items()},
             size_estimated=bool(data.get("size_estimated", False)),
-            bitrate_kbps=int(data.get("bitrate_kbps", 0) or 0),
-            fps=int(data.get("fps", 0) or 0),
+            bitrate_kbps=_as_int(data.get("bitrate_kbps"), 0),
+            fps=_as_int(data.get("fps"), 0),
             is_live=bool(data.get("is_live", False)),
             was_live=bool(data.get("was_live", False)),
             live_from_start=bool(data.get("live_from_start", False)),
@@ -371,7 +371,7 @@ class AppSettings:
 
     download_dir: str = field(default_factory=default_download_dir)
     max_concurrent: int = 3
-    chunks_per_download: int = 3
+    chunks_per_download: int = 8
     speed_limit_kbps: int = 0  # 0 = unlimited
     theme: str = "dark"  # dark | light
     glow_intensity: str = "vivid"  # none | subtle | vivid | ultra
@@ -394,7 +394,7 @@ class AppSettings:
     torrent_upload_limit_kbps: int = 0
     torrent_seed_ratio: float = 0.0
     torrent_seed_time_mins: int = 0
-    torrent_max_peers: int = 100
+    torrent_max_peers: int = 200
     torrent_listen_port: int = 6881
     torrent_enable_dht: bool = True
     torrent_require_encryption: bool = False

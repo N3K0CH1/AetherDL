@@ -407,7 +407,10 @@ class TestV182LinuxHeadlessCaptureAndVerifiedPreintercept(unittest.TestCase):
 
                 fake_ws.send.assert_called_with("Fetch.continueRequest", {"requestId": "req-html-1"})
                 self.assertFalse(cmgr._preintercept_claimed)
-                self.assertTrue(is_preintercept_bypassed("https://fileq.example/13x2ajgtsjhe"))
+                # Only the exact HTML gate URL is bypassed — orig_url and final CDN download URLs remain eligible!
+                self.assertTrue(is_preintercept_bypassed(html_url))
+                self.assertFalse(is_preintercept_bypassed("https://fileq.example/13x2ajgtsjhe"))
+                self.assertFalse(is_preintercept_bypassed("https://fs3.fileq.example/d/tok/G-RJ01555449-OB.rar"))
                 bridge.on_capture_completed.assert_not_called()
                 # Crucially: zero failed placeholder items remain in DownloadManager or DB!
                 self.assertEqual(dm.get_snapshot()["downloads"], [])

@@ -66,13 +66,16 @@
     const spans = d.chunks.map((c) => Math.max(1, Number(c.end || 0) - Number(c.start || 0) + 1));
     const totalSpan = spans.reduce((a, b) => a + b, 0) || 1;
     const cols = spans.map((s) => `${Math.max(0.02, (s / totalSpan) * 100).toFixed(2)}fr`).join(" ");
-    return `<div class="chunk-strip" style="grid-template-columns: ${cols}">
+    const denseCls = d.chunks.length > 12 ? " dense" : "";
+    const isDl = d.status === "downloading";
+    return `<div class="chunk-strip${denseCls}" style="grid-template-columns: ${cols}">
       ${d.chunks.map((c, idx) => {
         const span = spans[idx];
         const done = Math.max(0, Math.min(span, Number(c.current || 0) - Number(c.start || 0)));
         const cpct = Math.max(0, Math.min(100, (done / span) * 100));
+        const segCls = cpct >= 99.9 ? " is-done" : (isDl && cpct > 0 ? " is-active" : "");
         const tip = `Chunk ${idx + 1}: ${cpct.toFixed(0)}% (${formatBytes(done)} / ${formatBytes(span)})`;
-        return `<div class="chunk-seg" title="${esc(tip)}"><div class="chunk-seg-fill" style="width:${cpct.toFixed(1)}%"></div></div>`;
+        return `<div class="chunk-seg" title="${esc(tip)}"><div class="chunk-seg-fill${segCls}" style="width:${cpct.toFixed(1)}%"></div></div>`;
       }).join("")}
      </div>`;
   }
@@ -105,7 +108,7 @@
     const bitrateMeta = d.bitrate_kbps > 0 ? `<span>•</span><span class="dl-meta-mono">${esc(formatBitrate(d.bitrate_kbps))}</span>` : "";
     const hasExtracted = d.status === "completed" && !!(d.extracted_dir && String(d.extracted_dir).trim());
     const extractedBtnHtml = hasExtracted
-      ? `<button class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>`
+      ? `<button type="button" class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>`
       : "";
     return `
       <article class="dl-card glass-card status-${esc(d.status)}${inspectedCls}" tabindex="0" data-id="${esc(d.id)}" data-status="${esc(d.status)}" data-can-verify="${canVerifyInApp(d) ? "1" : "0"}" data-has-extracted="${hasExtracted ? "1" : "0"}" data-category="${esc(d.status === "failed" ? "failed" : d.category)}" data-thumb="${esc(d.thumbnail || "")}" data-live="${d.is_live ? "1" : "0"}">
@@ -136,13 +139,13 @@
             <span class="dl-meta-mono" data-role="pct">${esc(pctText)}</span>
             <span data-role="primary-btn">${primaryActionButtonHtml(d)}</span>
             <span data-role="extracted-btn">${extractedBtnHtml}</span>
-            <button class="icon-btn dl-inspect-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(t("ctx.inspect_chunks", "Inspect Details"))}">
+            <button type="button" class="icon-btn dl-inspect-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(t("ctx.inspect_chunks", "Inspect Details"))}">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01" stroke-linecap="round"/></svg>
             </button>
-            <button class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(d.status === "completed" ? t("inspector.show_folder", "Show in Folder") : t("history.open_folder", "Open Folder"))}">
+            <button type="button" class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(d.status === "completed" ? t("inspector.show_folder", "Show in Folder") : t("history.open_folder", "Open Folder"))}">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
             </button>
-            <button class="icon-btn danger${isConfirmingRm ? " confirming" : ""}" data-dl-act="remove" data-id="${esc(d.id)}" title="${isConfirmingRm ? "Click again to cancel & remove transfer" : "Remove (Shift+Click skips confirm)"}">
+            <button type="button" class="icon-btn danger${isConfirmingRm ? " confirming" : ""}" data-dl-act="remove" data-id="${esc(d.id)}" title="${isConfirmingRm ? "Click again to cancel & remove transfer" : "Remove (Shift+Click skips confirm)"}">
               ${isConfirmingRm ? esc(t("dl.card.cancel_confirm", "Cancel?")) : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>`}
             </button>
           </div>
@@ -223,7 +226,7 @@
       const extWrap = card.querySelector('[data-role="extracted-btn"]');
       if (extWrap) {
         extWrap.innerHTML = hasExtracted
-          ? `<button class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>`
+          ? `<button type="button" class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>`
           : "";
       }
     }
@@ -325,14 +328,18 @@
         const existingSegs = chunksWrap.querySelectorAll(".chunk-seg-fill");
         const existingParents = chunksWrap.querySelectorAll(".chunk-seg");
         if (stripEl && existingSegs.length === d.chunks.length) {
+          stripEl.classList.toggle("dense", d.chunks.length > 12);
           if (stripEl.style.gridTemplateColumns !== cols) {
             stripEl.style.gridTemplateColumns = cols;
           }
+          const isDl = d.status === "downloading";
           d.chunks.forEach((c, idx) => {
             const span = spans[idx];
             const done = Math.max(0, Math.min(span, Number(c.current || 0) - Number(c.start || 0)));
             const cpct = Math.max(0, Math.min(100, (done / span) * 100));
             existingSegs[idx].style.width = `${cpct.toFixed(1)}%`;
+            existingSegs[idx].classList.toggle("is-done", cpct >= 99.9);
+            existingSegs[idx].classList.toggle("is-active", isDl && cpct > 0 && cpct < 99.9);
             if (existingParents[idx]) {
               existingParents[idx].title = `Chunk ${idx + 1}: ${cpct.toFixed(0)}% (${formatBytes(done)} / ${formatBytes(span)})`;
             }
@@ -445,7 +452,7 @@
           <div class="grab-controls">
             ${g.can_open_browser ? `<button class="glass-btn primary glow-cta compact-btn" data-grab-verify-app="${esc(g.id)}" data-url="${esc(g.url)}" type="button" title="Complete human verification inside AetherDL with ad/popup blocking; solved cookies are reused automatically">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button><button class="glass-btn subtle open-browser-btn" data-grab-open-browser="${esc(g.url)}" type="button" title="Open link in external system browser">${esc(t("grabber.card.browser_btn", "Browser"))}</button>` : ""}
             <button class="glass-btn subtle compact-btn" data-grab-retry="${esc(g.id)}" type="button" title="${esc(t("inspector.retry", "Re-analyze this link"))}">${esc(t("inspector.retry", "Retry"))}</button>
-            <button class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="${esc(t("ctx.remove_grabber", "Remove"))}">
+            <button type="button" class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="${esc(t("ctx.remove_grabber", "Remove"))}">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
             </button>
           </div>
@@ -527,13 +534,13 @@
           ${formatSelect}
           ${codecSelect}
           ${liveStartToggle}
-          <button class="icon-btn" data-grab-start-one="${esc(g.id)}" title="Download this item immediately">
+          <button type="button" class="icon-btn" data-grab-start-one="${esc(g.id)}" title="Download this item immediately">
             <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
           </button>
-          <button class="icon-btn" data-grab-dir="${esc(g.id)}" title="Save folder: ${esc(g.save_dir || state.settings.download_dir)}">
+          <button type="button" class="icon-btn" data-grab-dir="${esc(g.id)}" title="Save folder: ${esc(g.save_dir || state.settings.download_dir)}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
           </button>
-          <button class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="${esc(t("ctx.remove_grabber", "Remove"))}">
+          <button type="button" class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="${esc(t("ctx.remove_grabber", "Remove"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
@@ -562,6 +569,7 @@
       }
       closeGrabberSelectPortalIfOwned();
       state.renderedGrabberDomSig = emptySig;
+      if (container.dataset) container.dataset.structSig = "";
       container.innerHTML = emptyHtml;
     };
 
@@ -648,13 +656,14 @@
         const pkgStartTip = isGrabFiltered ? "Download visible files in package now" : "Download entire package now";
         const pkgDirTip = isGrabFiltered ? "Set folder for visible files in package" : "Set folder for entire package";
         const pkgRmTip = isGrabFiltered ? "Remove visible files in package" : "Remove entire package";
+        const pkgChipText = `${selectedInPkg > 0 && selectedInPkg < readyItems.length ? `${selectedInPkg}/${readyItems.length} • ` : ""}${t("grabber.pkg_files", "{count} files", { count: items.length })}${totalBytes > 0 ? ` • ${items.some((i) => i.size_estimated) ? "~" : ""}${formatBytes(totalBytes)}` : ""}`;
         htmlParts.push(`
           <section class="pkg-group grabber-pkg glass-surface ${collapsed ? "collapsed" : ""}" data-pkg="${esc(pkgName)}">
             <div class="pkg-header" data-pkg-toggle="${esc(pkgName)}" tabindex="0" role="button" aria-expanded="${collapsed ? "false" : "true"}">
               <svg class="pkg-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6" stroke-linecap="round"/></svg>
               <input type="checkbox" class="grab-checkbox" data-pkg-check="${esc(pkgName)}" ${allChecked ? "checked" : ""} ${readyItems.length === 0 ? "disabled" : ""} />
               <span class="pkg-title" title="${esc(pkgName)}">${esc(pkgName)}</span>
-              <span class="chip">${selectedInPkg > 0 && selectedInPkg < readyItems.length ? `${selectedInPkg}/${readyItems.length} • ` : ""}${esc(t("grabber.pkg_files", "{count} files", { count: items.length }))}${totalBytes > 0 ? ` • ${items.some((i) => i.size_estimated) ? "~" : ""}${esc(formatBytes(totalBytes))}` : ""}</span>
+              <span class="chip" data-pkg-chip="${esc(pkgName)}">${esc(pkgChipText)}</span>
               ${readyItems.length > 0 ? `<button class="icon-btn" data-pkg-start="${esc(pkgName)}" title="${pkgStartTip}" type="button"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>` : ""}
               <button class="icon-btn" data-pkg-dir="${esc(pkgName)}" title="${pkgDirTip}" type="button">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
@@ -670,6 +679,17 @@
       }
     }
 
+    const structSig = `${state.lastAppliedEffLang}|${gq}|${state.grabbed.length > 1 ? "M" : "S"}|` +
+      Array.from(groups.entries()).map(([pkgName, items]) => {
+        const collapsed = state.collapsedPackages.has(pkgName) ? "1" : "0";
+        return `${pkgName}#${collapsed}:` + items.map((g) => [
+          g.id, g.status, g.filename, g.selected_format, g.selected_container, g.selected_codec,
+          g.live_from_start ? 1 : 0, g.size_bytes, g.save_dir, g.error, g.route_id, g.route_label,
+          g.speed_tier, g.bitrate_kbps, g.fps, g.duration, g.thumbnail,
+          (g.formats || []).length, (g.available_containers || []).length, (g.available_codecs || []).length,
+        ].join("\x1f")).join("\x1e");
+      }).join("\x1d");
+
     const nextHtml = htmlParts.join("");
     const nextDomSig = `${nextHtml}@@${Array.from(partialPackages).join("|")}`;
     if (!force && state.renderedGrabberDomSig === nextDomSig && container.children && container.children.length > 0) {
@@ -683,8 +703,35 @@
       });
       return;
     }
+    if (!force && container.dataset && container.dataset.structSig === structSig && container.children && container.children.length > 0) {
+      // Only selection checkboxes / package selection summary changed: patch in place to preserve focus & scroll!
+      const byId = new Map(visibleGrabbed.map((g) => [g.id, g]));
+      container.querySelectorAll("[data-grab-sel]").forEach((chk) => {
+        const g = byId.get(chk.dataset.grabSel);
+        if (g) chk.checked = !!g.selected;
+      });
+      for (const [pkgName, items] of groups.entries()) {
+        if (items.length <= 1) continue;
+        const readyItems = items.filter((i) => i.status !== "error");
+        const selectedInPkg = readyItems.filter((i) => i.selected).length;
+        const allChecked = readyItems.length > 0 && selectedInPkg === readyItems.length;
+        const totalBytes = items.reduce((acc, i) => acc + (i.size_bytes || 0), 0);
+        const pkgChk = container.querySelector(`[data-pkg-check="${cssEsc(pkgName)}"]`);
+        if (pkgChk) {
+          pkgChk.checked = allChecked;
+          pkgChk.indeterminate = partialPackages.has(pkgName);
+        }
+        const pkgChip = container.querySelector(`[data-pkg-chip="${cssEsc(pkgName)}"]`);
+        if (pkgChip) {
+          pkgChip.textContent = `${selectedInPkg > 0 && selectedInPkg < readyItems.length ? `${selectedInPkg}/${readyItems.length} • ` : ""}${t("grabber.pkg_files", "{count} files", { count: items.length })}${totalBytes > 0 ? ` • ${items.some((i) => i.size_estimated) ? "~" : ""}${formatBytes(totalBytes)}` : ""}`;
+        }
+      }
+      state.renderedGrabberDomSig = nextDomSig;
+      return;
+    }
     closeGrabberSelectPortalIfOwned();
     state.renderedGrabberDomSig = nextDomSig;
+    if (container.dataset) container.dataset.structSig = structSig;
     const isGrabberVisible = state.activeView === "grabber";
     const prevScroll = isGrabberVisible ? (container.scrollTop || 0) : 0;
     container.innerHTML = nextHtml;
@@ -755,21 +802,21 @@
           ${d.error ? `<div class="history-warn-line" title="${esc(redactProxyDisplay(d.error))}">${esc(redactProxyDisplay(d.error))}</div>` : ""}
         </div>
         <div class="grab-controls">
-          <button class="glass-btn subtle" data-dl-act="open-file" data-id="${esc(d.id)}">${esc(t("history.open_btn", "Open"))}</button>
-          ${d.extracted_dir ? `<button class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>` : ""}
-          <button class="icon-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(t("ctx.inspect_sha", "Inspect & Verify SHA-256"))}">
+          <button type="button" class="glass-btn subtle" data-dl-act="open-file" data-id="${esc(d.id)}">${esc(t("history.open_btn", "Open"))}</button>
+          ${d.extracted_dir ? `<button type="button" class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>` : ""}
+          <button type="button" class="icon-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(t("ctx.inspect_sha", "Inspect & Verify SHA-256"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
           </button>
-          <button class="icon-btn" data-dl-act="redownload" data-id="${esc(d.id)}" title="${esc(t("inspector.redownload", "Re-download"))}">
+          <button type="button" class="icon-btn" data-dl-act="redownload" data-id="${esc(d.id)}" title="${esc(t("inspector.redownload", "Re-download"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
           </button>
-          <button class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(t("history.open_folder", "Open Folder"))}">
+          <button type="button" class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(t("history.open_folder", "Open Folder"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
           </button>
-          <button class="icon-btn" data-dl-act="copy-url" data-id="${esc(d.id)}" title="${esc(t("ctx.copy_url", "Copy URL"))}">
+          <button type="button" class="icon-btn" data-dl-act="copy-url" data-id="${esc(d.id)}" title="${esc(t("ctx.copy_url", "Copy URL"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
           </button>
-          <button class="icon-btn danger" data-dl-act="remove" data-id="${esc(d.id)}" title="${esc(t("ctx.remove_history", "Remove from History"))}">
+          <button type="button" class="icon-btn danger" data-dl-act="remove" data-id="${esc(d.id)}" title="${esc(t("ctx.remove_history", "Remove from History"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
@@ -896,6 +943,8 @@
       clearDeleteConfirmTimer();
       state.renderedInspectorId = null;
       state.renderedInspectorStatus = null;
+      state.renderedInspectorHasExt = false;
+      state.renderedInspectorHasQuota = false;
       state.deleteConfirmId = null;
       drawer.classList.add("hidden");
       if (backdrop) backdrop.classList.add("hidden");
@@ -916,6 +965,8 @@
       state.renderedInspectorStatus = null;
       state.renderedInspectorCanVerify = false;
       state.renderedInspectorHasSha = false;
+      state.renderedInspectorHasExt = false;
+      state.renderedInspectorHasQuota = false;
       drawer.classList.add("hidden");
       if (backdrop) backdrop.classList.add("hidden");
       if (footerEl) {
@@ -934,6 +985,14 @@
     fnEl.textContent = item.filename;
     fnEl.title = item.filename;
 
+    const queueRanks = getQueuedRankMap();
+    const statusUpper = downloadStatusLabel(item, queueRanks).toUpperCase();
+    const qualSuffix = item.quality_label && String(item.quality_label).trim() ? ` (${item.quality_label})` : "";
+    const nowSecInsp = Date.now() / 1000;
+    const quotaRemInsp = item.status === "paused" && Number(item.quota_reset_at || 0) > nowSecInsp
+      ? Math.ceil(Number(item.quota_reset_at) - nowSecInsp)
+      : 0;
+    const hasQuotaInsp = quotaRemInsp > 0;
     const { pct, isConnecting, isIndet, isEmpty, isTiny, pctText } = progressVisualState(item);
     const mediaProfileStr = [
       item.container && item.container !== "auto" ? item.container.toUpperCase() : "",
@@ -952,9 +1011,11 @@
       state.renderedInspectorStatus === item.status &&
       state.renderedInspectorCanVerify === showVerifyInsp &&
       state.renderedInspectorHasSha === hasShaInsp &&
-      state.renderedInspectorHasExt === hasExtInsp
+      state.renderedInspectorHasExt === hasExtInsp &&
+      state.renderedInspectorHasQuota === hasQuotaInsp
     ) {
       const statusEl = $("#insp-status-val");
+      const engineMetaEl = $("#insp-engine-meta");
       const bytesEl = $("#insp-bytes-val");
       const inspPctEl = $("#insp-progress-pct");
       const inspTrackEl = $("#insp-progress-track");
@@ -968,8 +1029,18 @@
       const routeVal = $("#insp-route-val");
       const mediaBlock = $("#insp-media-block");
       const mediaVal = $("#insp-media-val");
+      const quotaChipEl = $("#insp-quota-chip");
       if (statusEl) {
-        statusEl.textContent = `${downloadStatusLabel(item).toUpperCase()} • ${engineLabel(item)} (${item.quality_label})`;
+        statusEl.className = `chip status-${item.status}`;
+        statusEl.textContent = statusUpper;
+      }
+      if (engineMetaEl) {
+        engineMetaEl.textContent = `${engineLabel(item)}${qualSuffix}`;
+      }
+      if (quotaChipEl && hasQuotaInsp) {
+        quotaChipEl.dataset.quotaReset = String(item.quota_reset_at);
+        const qText = t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(quotaRemInsp) });
+        if (quotaChipEl.textContent !== qText) quotaChipEl.textContent = qText;
       }
       if (routeBlock && routeVal) {
         const hasProxyRoute = !!(item.route_label && String(item.route_label).trim() && (item.route_id || "direct") !== "direct");
@@ -1050,6 +1121,7 @@
     state.renderedInspectorCanVerify = showVerifyInsp;
     state.renderedInspectorHasSha = hasShaInsp;
     state.renderedInspectorHasExt = hasExtInsp;
+    state.renderedInspectorHasQuota = hasQuotaInsp;
     const chunksHtml = buildInspectorChunksBlockHtml(item);
 
     const shaVerifyBadge = shaBadgeHtml(item.sha256, state.shaExpected);
@@ -1059,11 +1131,11 @@
            ${item.sha256
              ? `<div class="sha-hash-box">${esc(item.sha256)}</div>
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                  <button class="glass-btn subtle" id="btn-insp-copy-sha">${esc(t("inspector.sha_copy", "Copy Hash"))}</button>
+                  <button type="button" class="glass-btn subtle compact-btn" id="btn-insp-copy-sha">${esc(t("inspector.sha_copy", "Copy Hash"))}</button>
                   <span id="insp-sha-badge">${shaVerifyBadge}</span>
                 </div>
                 <input type="text" class="glass-input" id="insp-sha-expected" placeholder="${esc(t("inspector.sha_placeholder", "Paste expected SHA-256 to compare…"))}" value="${esc(state.shaExpected)}" style="margin-top:4px;font-size:12px" />`
-             : `<button class="glass-btn subtle" id="btn-insp-calc-sha" ${state.shaComputingIds.has(item.id) ? "disabled" : ""}>
+             : `<button type="button" class="glass-btn subtle" id="btn-insp-calc-sha" ${state.shaComputingIds.has(item.id) ? "disabled" : ""}>
                   ${esc(state.shaComputingIds.has(item.id) ? t("inspector.sha_computing", "Computing SHA-256…") : t("inspector.sha_compute", "Compute SHA-256 Checksum"))}
                 </button>`}
          </div>`
@@ -1073,6 +1145,18 @@
            <div class="insp-label">${esc(t("inspector.error_details", "Error Details"))}</div>
            <div class="insp-value" id="insp-error-val" style="color:var(--accent-rose)">${esc(redactProxyDisplay(item.error || ""))}</div>
          </div>`;
+
+    const quotaBlock = hasQuotaInsp
+      ? `<div class="insp-block" id="insp-quota-block">
+           <div class="insp-block-head">
+             <div class="insp-label">${esc(t("inspector.quota_cooldown", "Host Quota Cooldown"))}</div>
+             <button type="button" class="glass-btn subtle compact-btn" id="btn-insp-open-quotas">${esc(t("inspector.view_quotas", "Host Quotas →"))}</button>
+           </div>
+           <div class="insp-value">
+             <span class="chip status-quota-wait" id="insp-quota-chip" data-quota-reset="${esc(item.quota_reset_at)}">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(quotaRemInsp) }))}</span>
+           </div>
+         </div>`
+      : "";
 
     const hasProxyRoute = !!(item.route_label && String(item.route_label).trim() && (item.route_id || "direct") !== "direct");
     const initRouteHtml = hasProxyRoute ? routeChipHtml(item) : "";
@@ -1098,38 +1182,44 @@
 
     const confirmDelete = state.deleteConfirmId === item.id;
     bodyEl.innerHTML = `
-      <div class="insp-block">
-        <div class="insp-label">${esc(t("inspector.status_engine", "Status & Engine"))}</div>
-        <div class="insp-value" id="insp-status-val">${esc(downloadStatusLabel(item).toUpperCase())} • ${esc(engineLabel(item))} (${esc(item.quality_label)})</div>
-      </div>
-      ${routeBlock}
-      ${errorBlock}
-      ${lockBlock}
-      <div class="insp-block">
-        <div class="insp-progress-head">
-          <div class="insp-label">${esc(t("inspector.transferred", "Transferred"))}</div>
-          <span class="dl-meta-mono" id="insp-progress-pct">${esc(pctText)}</span>
+      <div class="insp-hero">
+        <div class="insp-hero-head">
+          <div class="insp-status-line">
+            <span class="chip status-${esc(item.status)}" id="insp-status-val">${esc(statusUpper)}</span>
+            <span class="insp-engine-meta" id="insp-engine-meta">${esc(engineLabel(item))}${esc(qualSuffix)}</span>
+          </div>
+          <span class="dl-meta-mono insp-hero-pct" id="insp-progress-pct">${esc(pctText)}</span>
         </div>
-        <div class="insp-value" id="insp-bytes-val">${esc(formatBytes(item.downloaded_bytes))} / ${item.total_bytes > 0 ? esc(formatBytes(item.total_bytes)) : esc(t("common.unknown", "Unknown"))}</div>
-        <div class="dl-meta-mono" id="insp-speed-eta" style="font-size:11.5px;color:var(--accent-cyan)">${item.status === "downloading" ? `${esc(formatSpeed(item.speed_bps))} • ${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(item.eta_seconds) }))}` : item.status === "seeding" ? `↑ ${esc(formatSpeed(item.upload_bps || 0))} • ${esc(t("dl.card.ratio", "Ratio {ratio}", { ratio: Number(item.share_ratio || 0).toFixed(2) }))}` : ""}</div>
+        <div class="insp-hero-metrics">
+          <span class="dl-meta-mono insp-bytes" id="insp-bytes-val">${esc(formatBytes(item.downloaded_bytes))} / ${item.total_bytes > 0 ? esc(formatBytes(item.total_bytes)) : esc(t("common.unknown", "Unknown"))}</span>
+          <span class="dl-meta-mono insp-speed-eta" id="insp-speed-eta">${item.status === "downloading" ? `${esc(formatSpeed(item.speed_bps))} • ${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(item.eta_seconds) }))}` : item.status === "seeding" ? `↑ ${esc(formatSpeed(item.upload_bps || 0))} • ${esc(t("dl.card.ratio", "Ratio {ratio}", { ratio: Number(item.share_ratio || 0).toFixed(2) }))}` : ""}</span>
+        </div>
         <div class="progress-track insp-progress-track status-${esc(item.status)} ${isIndet ? "indeterminate" : ""} ${isConnecting ? "connecting" : ""} ${isEmpty ? "is-empty" : ""} ${isTiny ? "is-tiny" : ""}" id="insp-progress-track">
           <div class="progress-fill" id="insp-progress-fill" style="width:${pct.toFixed(1)}%"></div>
         </div>
       </div>
+      ${quotaBlock}
+      ${routeBlock}
+      ${errorBlock}
+      ${lockBlock}
       ${torrentBlock}
       <div class="insp-block${mediaProfileStr ? "" : " hidden"}" id="insp-media-block">
         <div class="insp-label">${esc(t("inspector.media_profile", "Media Stream Profile"))}</div>
         <div class="insp-value" id="insp-media-val">${esc(mediaProfileStr)}</div>
       </div>
       <div class="insp-block">
-        <div class="insp-label">${esc(t("inspector.source_url", "Source URL"))}</div>
+        <div class="insp-block-head">
+          <div class="insp-label">${esc(t("inspector.source_url", "Source URL"))}</div>
+          <button type="button" class="glass-btn subtle compact-btn" id="btn-insp-copy">${esc(t("inspector.copy_url", "Copy URL"))}</button>
+        </div>
         <div class="insp-value">${esc(item.url)}</div>
-        <button class="glass-btn subtle" style="margin-top:6px" id="btn-insp-copy">${esc(t("inspector.copy_url", "Copy URL"))}</button>
       </div>
       <div class="insp-block">
-        <div class="insp-label">${esc(t("inspector.destination", "Destination"))}</div>
+        <div class="insp-block-head">
+          <div class="insp-label">${esc(t("inspector.destination", "Destination"))}</div>
+          <button type="button" class="glass-btn subtle compact-btn" id="btn-insp-copy-path">${esc(t("inspector.copy_path", "Copy Path"))}</button>
+        </div>
         <div class="insp-value" id="insp-dest-val">${esc(joinSavePath(item.save_dir, item.filename))}</div>
-        <button class="glass-btn subtle" style="margin-top:6px" id="btn-insp-copy-path" type="button">${esc(t("inspector.copy_path", "Copy Path"))}</button>
       </div>
       ${shaBlock}
       <div id="insp-chunks-slot">${chunksHtml}</div>
@@ -1165,25 +1255,32 @@
     // Handlers resolve the live item at click time: fast-path renders (renames, new errors)
     // don't rebuild the footer, so the `item` captured here can go stale.
     const liveItem = () => state.downloads.find((d) => d.id === item.id) || item;
+    const openQuotasInspBtn = $("#btn-insp-open-quotas");
+    if (openQuotasInspBtn) {
+      openQuotasInspBtn.onclick = () => switchView("quotas");
+    }
     const copyBtn = $("#btn-insp-copy");
     if (copyBtn) {
       copyBtn.onclick = () => {
-        callBackend("copy_text", { text: item.url }).catch(() => {});
-        showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success");
+        const cur = liveItem();
+        callBackend("copy_text", { text: cur.url })
+          .then(() => showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success"))
+          .catch((err) => showToast("Copy Failed", err.message, "error"));
       };
     }
     const copyPathBtn = $("#btn-insp-copy-path");
     if (copyPathBtn) {
       copyPathBtn.onclick = () => {
-        const cur = state.downloads.find((d) => d.id === item.id) || item;
-        callBackend("copy_text", { text: joinSavePath(cur.save_dir, cur.filename) }).catch(() => {});
-        showToast(t("toast.copied", "Copied"), t("inspector.path_copied", "Destination path copied to clipboard"), "success");
+        const cur = liveItem();
+        callBackend("copy_text", { text: joinSavePath(cur.save_dir, cur.filename) })
+          .then(() => showToast(t("toast.copied", "Copied"), t("inspector.path_copied", "Destination path copied to clipboard"), "success"))
+          .catch((err) => showToast("Copy Failed", err.message, "error"));
       };
     }
     const openExtBtn = $("#btn-insp-open-extracted");
     if (openExtBtn) {
       openExtBtn.onclick = () => {
-        const cur = state.downloads.find((d) => d.id === item.id) || item;
+        const cur = liveItem();
         callBackend("open_folder", { path: cur.extracted_dir || downloadFolderTarget(cur), id: cur.id, extracted: true }).catch((err) =>
           showToast("Open Folder Failed", err.message, "error")
         );
@@ -1192,25 +1289,29 @@
     const pauseInspBtn = $("#btn-insp-pause");
     if (pauseInspBtn) {
       pauseInspBtn.onclick = () => {
-        callBackend("download_pause", { id: item.id }).catch((err) => showToast("Pause Failed", err.message, "error"));
+        const cur = liveItem();
+        callBackend("download_pause", { id: cur.id }).catch((err) => showToast("Pause Failed", err.message, "error"));
       };
     }
     const stopSeedInspBtn = $("#btn-insp-stop-seeding");
     if (stopSeedInspBtn) {
       stopSeedInspBtn.onclick = () => {
-        callBackend("torrent_stop_seeding", { id: item.id }).catch((err) => showToast("Stop Seeding Failed", err.message, "error"));
+        const cur = liveItem();
+        callBackend("torrent_stop_seeding", { id: cur.id }).catch((err) => showToast("Stop Seeding Failed", err.message, "error"));
       };
     }
     const resumeInspBtn = $("#btn-insp-resume");
     if (resumeInspBtn) {
       resumeInspBtn.onclick = () => {
-        callBackend("download_resume", { id: item.id }).catch((err) => showToast("Resume Failed", err.message, "error"));
+        const cur = liveItem();
+        callBackend("download_resume", { id: cur.id }).catch((err) => showToast("Resume Failed", err.message, "error"));
       };
     }
     const retryInspBtn = $("#btn-insp-retry");
     if (retryInspBtn) {
       retryInspBtn.onclick = () => {
-        callBackend("download_retry", { id: item.id }).catch((err) => showToast("Retry Failed", err.message, "error"));
+        const cur = liveItem();
+        callBackend("download_retry", { id: cur.id }).catch((err) => showToast("Retry Failed", err.message, "error"));
       };
     }
     const openFileBtn = $("#btn-insp-open-file");
@@ -1234,10 +1335,13 @@
     const calcShaBtn = $("#btn-insp-calc-sha");
     if (calcShaBtn) {
       calcShaBtn.onclick = () => {
-        const hashId = item.id;
+        const cur = liveItem();
+        const hashId = cur.id;
         if (state.shaComputingIds.has(hashId)) return;
         state.shaComputingIds.add(hashId);
-        renderInspector(true);
+        // Update button in place so focus is never lost while SHA-256 computes
+        calcShaBtn.disabled = true;
+        calcShaBtn.textContent = t("inspector.sha_computing", "Computing SHA-256…");
         const settle = () => {
           state.shaComputingIds.delete(hashId);
           if (state.inspectedId === hashId) renderInspector(true);
@@ -1258,8 +1362,9 @@
     if (copyShaBtn) {
       copyShaBtn.onclick = () => {
         const cur = liveItem();
-        callBackend("copy_text", { text: cur.sha256 }).catch(() => {});
-        showToast(t("toast.copied", "Copied"), t("toast.sha_copied", "SHA-256 digest copied to clipboard"), "success");
+        callBackend("copy_text", { text: cur.sha256 })
+          .then(() => showToast(t("toast.copied", "Copied"), t("toast.sha_copied", "SHA-256 digest copied to clipboard"), "success"))
+          .catch((err) => showToast("Copy Failed", err.message, "error"));
       };
     }
     const shaExpIn = $("#insp-sha-expected");
@@ -1304,20 +1409,27 @@
     }
     const inspLockBtn = $("#btn-insp-archive-pw");
     if (inspLockBtn) {
-      inspLockBtn.onclick = () => openArchivePasswordModal(item.id);
+      inspLockBtn.onclick = () => openArchivePasswordModal(liveItem().id);
     }
     const delBtn = $("#btn-insp-delete-disk");
     if (delBtn) {
       delBtn.onclick = () => {
-        if (state.deleteConfirmId !== item.id) {
+        const cur = liveItem();
+        if (state.deleteConfirmId !== cur.id) {
           clearDeleteConfirmTimer();
-          state.deleteConfirmId = item.id;
-          renderInspector(true);
+          state.deleteConfirmId = cur.id;
+          // Patch button label in place so keyboard focus stays on the armed confirmation button
+          delBtn.textContent = t("inspector.confirm_delete", "Confirm Delete File?");
+          delBtn.classList.add("confirming");
           state.deleteConfirmTimer = setTimeout(() => {
             state.deleteConfirmTimer = null;
-            if (state.deleteConfirmId === item.id) {
+            if (state.deleteConfirmId === cur.id) {
               state.deleteConfirmId = null;
-              if (state.inspectedId === item.id) renderInspector(true);
+              const liveDel = $("#btn-insp-delete-disk");
+              if (liveDel && state.inspectedId === cur.id) {
+                liveDel.textContent = t("inspector.delete_file", "Delete File");
+                liveDel.classList.remove("confirming");
+              }
             }
           }, 4000);
           return;
@@ -1325,7 +1437,6 @@
         clearDeleteConfirmTimer();
         state.deleteConfirmId = null;
         state.inspectedId = null;
-        const cur = liveItem();
         renderInspector(false);
         callBackend("download_remove", { id: cur.id, delete_file: true })
           .then(() => showToast("Deleted", `${cur.filename} removed from disk`, "warning"))

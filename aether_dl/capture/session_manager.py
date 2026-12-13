@@ -40,6 +40,7 @@ from .policy import (
     _same_host_family,
     _webkit_proxy_uri_from_route,
     classify_hidden_probe_action,
+    is_known_ad_url,
 )
 from .webkit_manager import AetherCaptureWindow, _session_dirs
 
@@ -348,7 +349,10 @@ class CaptureSessionManager:
 
     def _run_webkit_flow_tick(self, expected_seq: int) -> bool:
         with self._lock:
-            if self._session_seq != expected_seq or bool(self._live_downloads):
+            if (
+                self._session_seq != expected_seq
+                or any(int(st.get("session_seq") or 0) == expected_seq for st in self._live_downloads.values())
+            ):
                 self._flow_timer_id = None
                 return False
             win = self._window
@@ -395,12 +399,17 @@ class CaptureSessionManager:
         reason = str(data.get("reason") or "")
         page_url = str(data.get("url") or "")
         with self._lock:
-            if self._session_seq != expected_seq or bool(self._live_downloads):
+            if (
+                self._session_seq != expected_seq
+                or any(int(st.get("session_seq") or 0) == expected_seq for st in self._live_downloads.values())
+            ):
                 return
             win = self._window
             if page_url and page_url != self._last_observed_url:
                 self._last_observed_url = page_url
                 self._stuck_ticks = 0
+                self._blank_ticks = 0
+                self._in_progress_ticks = 0
             was_in_gate = bool(self._in_human_gate)
             self._in_human_gate = state == "human_gate"
         if win is None:
@@ -996,6 +1005,7 @@ class CaptureSessionManager:
                     r_spec,
                     proxy_manager=r_pm,
                     chromium_proxy_endpoint=r_ep,
+                    want_visible=True,
                 )
             ):
                 self._cancel_flow_timer()
@@ -1264,6 +1274,15 @@ class CaptureSessionManager:
         resp = wk_dl.get_response()
         req = wk_dl.get_request()
         final_url = (resp.get_uri() if resp else None) or (req.get_uri() if req else None) or cap_state["orig_url"]
+        if is_known_ad_url(final_url):
+            cap_state["cancelled"] = True
+            with self._lock:
+                self._live_downloads.pop(cap_state["id"], None)
+            try:
+                wk_dl.cancel()
+            except Exception:
+                pass
+            return True
         total_bytes = int(resp.get_content_length() or 0) if resp else 0
         mime = str(resp.get_mime_type() or "") if resp else ""
         sugg = suggested or (resp.get_suggested_filename() if resp else "") or filename_from_url(final_url, mime)
@@ -1310,7 +1329,6 @@ class CaptureSessionManager:
                     d for c in cookies if (d := self._webkit_cookie_to_dict(c))["name"]
                 ]
                 if exported:
-                    save_capture_cookies(exported)
                     cookie_hdr = _cookie_header_for_url(exported, final_url)
                     if not cookie_hdr and not use_get_all and any(not d["domain"] for d in exported):
                         cookie_hdr = "; ".join(f"{d['name']}={d['value']}" for d in exported)
@@ -1340,6 +1358,11 @@ class CaptureSessionManager:
         exported_cookies: list[dict[str, Any]] | None = None,
     ) -> None:
         final_url = cap_state["final_url"]
+        if exported_cookies:
+            try:
+                save_capture_cookies(exported_cookies)
+            except Exception:
+                pass
         eff_ua = user_agent or USER_AGENT
         extra_headers: dict[str, str] = {"User-Agent": eff_ua}
         if cap_state["referer"]:
@@ -1354,12 +1377,14 @@ class CaptureSessionManager:
         probe_info: dict[str, Any] | None = None
         if not keep_browser:
             try:
-                probe_info = _probe_with_optional_proxy(
-                    final_url,
-                    extra_headers=extra_headers,
-                    user_agent=eff_ua,
-                    proxy_url=str(cap_state.get("proxy_url") or ""),
-                )
+                probe_kw: dict[str, Any] = {
+                    "extra_headers": extra_headers,
+                    "user_agent": eff_ua,
+                    "proxy_url": str(cap_state.get("proxy_url") or ""),
+                }
+                if exported_cookies and callable_accepts_kwarg(_probe_with_optional_proxy, "exported_cookies"):
+                    probe_kw["exported_cookies"] = exported_cookies
+                probe_info = _probe_with_optional_proxy(final_url, **probe_kw)
             except Exception:
                 probe_info = None
 

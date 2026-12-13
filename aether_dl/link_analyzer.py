@@ -230,6 +230,14 @@ def _is_plain_shortener_host(url: str) -> bool:
     return any(host == dom or host.endswith(f".{dom}") for dom in PLAIN_SHORTENER_DOMAINS)
 
 
+def _is_http_url(raw_url: str) -> bool:
+    try:
+        p = urlparse(str(raw_url or "").strip())
+        return p.scheme.lower() in ("http", "https") and bool(p.netloc)
+    except ValueError:
+        return False
+
+
 def _decode_adfly_ysmm(ysmm: str) -> str | None:
     if not ysmm or len(ysmm) < 6:
         return None
@@ -252,8 +260,8 @@ def _decode_adfly_ysmm(ysmm: str) -> str | None:
     try:
         raw = base64.b64decode("".join(joined)).decode("utf-8", errors="ignore")
         if len(raw) > 20:
-            candidate = raw[16:-16]
-            if candidate.startswith(("http://", "https://")):
+            candidate = raw[16:-16].strip()
+            if _is_http_url(candidate):
                 return candidate
     except Exception:
         pass
@@ -400,7 +408,7 @@ def unwrap_redirect_chain(
                         ctype = (r.headers.get("content-type") or "").lower()
                         if 300 <= status_code < 400 and loc:
                             nxt = urljoin(current, loc.strip())
-                            if _is_remote_to_loopback(current, nxt):
+                            if not _is_http_url(nxt) or _is_remote_to_loopback(current, nxt):
                                 break
                             if nxt != current:
                                 current = nxt
@@ -420,7 +428,7 @@ def unwrap_redirect_chain(
                     loc = r.headers.get("location")
                     if 300 <= r.status_code < 400 and loc:
                         nxt = urljoin(current, loc.strip())
-                        if _is_remote_to_loopback(current, nxt):
+                        if not _is_http_url(nxt) or _is_remote_to_loopback(current, nxt):
                             break
                         if nxt != current:
                             current = nxt
@@ -431,7 +439,7 @@ def unwrap_redirect_chain(
                         m_ysmm = re.search(r"""var\s+ysmm\s*=\s*['"]([^'"]+)['"]""", body)
                         if m_ysmm:
                             dec = _decode_adfly_ysmm(m_ysmm.group(1))
-                            if dec and dec != current and not _is_remote_to_loopback(current, dec):
+                            if dec and _is_http_url(dec) and dec != current and not _is_remote_to_loopback(current, dec):
                                 current = dec
                                 continue
                     m_meta = re.search(
@@ -441,7 +449,7 @@ def unwrap_redirect_chain(
                     )
                     if m_meta and is_plain:
                         nxt = urljoin(current, html_lib.unescape(m_meta.group(1).strip()))
-                        if nxt != current and not _is_remote_to_loopback(current, nxt):
+                        if _is_http_url(nxt) and nxt != current and not _is_remote_to_loopback(current, nxt):
                             current = nxt
                             continue
             except Exception:
@@ -1380,12 +1388,16 @@ _MEDIA_EXTS = {
 
 
 def replace_media_ext(filename: str, ext: str) -> str:
-    """Safely swap only known media suffixes without mangling dotted titles like 'Python 3.12 Tutorial'."""
+    """Safely swap only known media suffixes without mangling dotted titles or exceeding 215-byte NAME_MAX."""
     clean = sanitize_filename(filename, "media", unquote_name=False)
     p = PurePosixPath(clean)
-    if p.suffix.lower() in _MEDIA_EXTS:
-        return f"{clean[: -len(p.suffix)]}{ext}"
-    return f"{clean}{ext}"
+    stem = clean[: -len(p.suffix)] if p.suffix.lower() in _MEDIA_EXTS else clean
+    ext_bytes = ext.encode("utf-8")
+    max_stem_bytes = max(16, 215 - len(ext_bytes))
+    stem_b = stem.encode("utf-8")
+    if len(stem_b) > max_stem_bytes:
+        stem = stem_b[:max_stem_bytes].decode("utf-8", errors="ignore").rstrip(" .") or "media"
+    return f"{stem}{ext}"
 
 
 def _ydl_extract(
@@ -1911,6 +1923,25 @@ def _analyze_url_impl(
     p_kw = {"proxy_url": proxy_url} if proxy_url else {}
     la_kw = {"local_address": local_address} if local_address else {}
     deb_proxy = proxy_url if not proxy_bypass_debrid else None
+    if str(url or "").lower().startswith(("http://", "https://")):
+        static_unwrapped = unwrap_static_redirects(url)
+        if static_unwrapped and static_unwrapped != url:
+            if _is_remote_to_loopback(url, static_unwrapped):
+                return [_policy_error_item(url, "Blocked: the remote link redirects to a local (loopback) address.")]
+            if not debrid_only and not proxy_url and callable(proxy_required_check):
+                try:
+                    dest_needs_proxy = bool(proxy_required_check(static_unwrapped))
+                except Exception:
+                    dest_needs_proxy = True
+                if dest_needs_proxy:
+                    return [
+                        _policy_error_item(
+                            url,
+                            "Always-Proxy mode blocked this link: it redirects to a host that must be proxied, "
+                            "but no proxy route is active for the original link.",
+                        )
+                    ]
+            url = static_unwrapped
     if debrid_only:
         # Fail-closed Direct-Debrid path under always_proxy when no healthy proxy exists:
         # NEVER probe/scrape/resolve the target origin over the real IP; only query the Debrid API if configured.

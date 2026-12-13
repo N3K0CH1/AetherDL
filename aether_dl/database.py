@@ -61,6 +61,14 @@ class Database:
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.execute("PRAGMA cache_size=-8000;")
+            # Restrict WAL/SHM sidecar permissions too (they hold proxy passwords, debrid keys & cookies)
+            for suffix in ("", "-wal", "-shm"):
+                p_sec = Path(f"{self.db_path}{suffix}")
+                if p_sec.exists():
+                    try:
+                        os.chmod(p_sec, 0o600)
+                    except OSError:
+                        pass
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS downloads (

@@ -593,8 +593,8 @@ class TorrentEnginesReliabilityTests(unittest.TestCase):
         pinfo = parse_torrent_file(priv_raw)
         self.assertTrue(pinfo.get("is_private"))
 
-        # 2. AppSettings torrent_max_peers default 100 and max 500
-        self.assertEqual(AppSettings().torrent_max_peers, 100)
+        # 2. AppSettings torrent_max_peers default 200 and max 500
+        self.assertEqual(AppSettings().torrent_max_peers, 200)
         self.assertEqual(AppSettings.from_dict({"torrent_max_peers": 450}).torrent_max_peers, 450)
         self.assertEqual(AppSettings.from_dict({"torrent_max_peers": 9999}).torrent_max_peers, 500)
 

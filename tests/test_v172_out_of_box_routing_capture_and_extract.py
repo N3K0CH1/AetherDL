@@ -2134,8 +2134,9 @@ class TestV172LocalProxyAutoDiscoveryAndUiParity(unittest.TestCase):
             with self.assertRaises(httpx.ConnectError):
                 mega_mod.resolve_mega_url(valid_mega_u, raise_on_cooldown=True, local_address="::")
 
-        # 6. [Auditor-B BUG-4] _try_curl_cffi_stream with local_address disables env proxies and passes curl_options
+        # 6. [Auditor-B BUG-4] _try_curl_cffi_stream with local_address disables env proxies and configures Session curl_options
         seen_cffi_get: list[dict[str, Any]] = []
+        seen_cffi_sess: list[dict[str, Any]] = []
 
         class _FakeCurlHandle:
             def __init__(self) -> None:
@@ -2153,6 +2154,7 @@ class TestV172LocalProxyAutoDiscoveryAndUiParity(unittest.TestCase):
 
         class _FakeCffiSession:
             def __init__(self, **_kw: Any) -> None:
+                seen_cffi_sess.append(dict(_kw))
                 self.curl = _FakeCurlHandle()
                 self.cookies: dict[str, str] = {}
 
@@ -2190,7 +2192,9 @@ class TestV172LocalProxyAutoDiscoveryAndUiParity(unittest.TestCase):
                 )
             self.assertEqual(len(seen_cffi_get), 1)
             self.assertEqual(seen_cffi_get[0].get("proxies"), {"http": None, "https": None})
-            self.assertEqual(seen_cffi_get[0].get("curl_options"), {113: 2})
+            self.assertEqual(len(seen_cffi_sess), 1)
+            self.assertEqual(seen_cffi_sess[0].get("trust_env"), False)
+            self.assertEqual((seen_cffi_sess[0].get("curl_options") or {}).get(113), 2)
         finally:
             mgr_r2.shutdown()
 

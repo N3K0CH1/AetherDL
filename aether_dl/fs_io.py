@@ -445,8 +445,12 @@ def _mark_windows_sparse(fd: int) -> None:
         pass
 
 
-def _fast_preallocate(fd: int, total_bytes: int) -> None:
-    """Reserve extents instantly (Linux fallocate, Windows NTFS FSCTL_SET_SPARSE + ftruncate, macOS F_PREALLOCATE)."""
+def _fast_preallocate(fd: int, total_bytes: int, *, keep_size: bool = False) -> None:
+    """Reserve extents instantly (Linux fallocate, Windows NTFS FSCTL_SET_SPARSE + ftruncate, macOS F_PREALLOCATE).
+
+    When `keep_size=True`, allocates contiguous physical blocks on Linux via `FALLOC_FL_KEEP_SIZE` (mode=1)
+    without inflating `st_size` — 100% crash-safe for unchunked single-stream HTTP and FTP resume!
+    """
     if total_bytes <= 0:
         return
     try:
@@ -460,7 +464,8 @@ def _fast_preallocate(fd: int, total_bytes: int) -> None:
         _ORIG_LINUX_FALLOCATE,
     )
     if falloc_fn is not None and cur_size < total_bytes:
-        rc = falloc_fn(fd, 0, 0, int(total_bytes))
+        mode = 1 if keep_size else 0  # FALLOC_FL_KEEP_SIZE = 0x01 on Linux
+        rc = falloc_fn(fd, mode, 0, int(total_bytes))
         if rc == 0:
             return
         err = ctypes.get_errno()
@@ -468,7 +473,12 @@ def _fast_preallocate(fd: int, total_bytes: int) -> None:
             raise _InsufficientDiskSpaceError(
                 f"Not enough disk space to preallocate {total_bytes / (1024 * 1024):.1f} MB"
             )
+        if keep_size:
+            # Filesystems without FALLOC_FL_KEEP_SIZE (exFAT/FAT32/FUSE): never inflate st_size for keep_size callers
+            return
         # EOPNOTSUPP / EINVAL / ENOSYS on exFAT, FAT32, FUSE, tmpfs -> instant fallback to ftruncate
+    if keep_size:
+        return
     if sys.platform == "win32" and cur_size < total_bytes:
         _mark_windows_sparse(fd)
     elif sys.platform == "darwin" and cur_size < total_bytes:
@@ -612,7 +622,7 @@ def _pwrite_all(
                         if isinstance(data, bytes) and written == 0 and step == total:
                             chunk_arg = data
                         elif use_ct_err and not view.readonly:
-                            chunk_arg = (ctypes.c_char * step).from_buffer(view, written)
+                            chunk_arg = ctypes.byref(ctypes.c_char.from_buffer(view, written))
                         else:
                             chunk_arg = bytes(view[written : written + step])
                         ov = _WinOverlapped()

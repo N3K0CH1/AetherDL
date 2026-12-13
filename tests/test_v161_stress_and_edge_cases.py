@@ -458,7 +458,15 @@ class _MegaOrigin:
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close")
                 self.end_headers()
-                if mode == "cut_chunk0" and start == 0:
+                if mode == "cut_chunk0":
+                    if start == 0:
+                        self.wfile.write(body[: ref.cut_at])
+                        self.wfile.flush()
+                        return
+                    if start == ref.cut_at:
+                        # Persistent failure at cut point exhausts per-worker retries so truncation/resume is verified
+                        return
+                if mode == "transient_cut_chunk0" and start == 0:
                     self.wfile.write(body[: ref.cut_at])
                     self.wfile.flush()
                     return
@@ -546,6 +554,14 @@ class MegaParallelCrashSafetyTests(unittest.TestCase):
         self.assertEqual(self.part.read_bytes(), self.plain)
         # Every resumed Range request started at/after the preserved prefix
         self.assertTrue(all(s >= prefix for s, _e in self.origin.ranges[-3:]))
+
+    def test_transient_mid_chunk_cut_self_heals_per_worker_without_discarding_peers(self) -> None:
+        self.origin.mode = "transient_cut_chunk0"
+        self.origin.cut_at = 100_003  # deliberately not 16-byte aligned
+        self.assertTrue(self._run())
+        self.assertEqual(self.part.read_bytes(), self.plain)
+        # Worker 0 retried seamlessly from the unaligned cut offset while peers finished once
+        self.assertTrue(any(s == 100_003 for s, _e in self.origin.ranges))
 
     def test_failure_after_preallocation_never_leaves_full_size_zero_filled_part(self) -> None:
         self.part.write_bytes(self.plain[:4096])

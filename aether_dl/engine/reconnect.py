@@ -31,7 +31,7 @@ class _ReconnectMixin:
         try:
             with make_http_client(
                 proxy_url=None,
-                target_url="",
+                target_url=target,
                 trust_env=False,
                 follow_redirects=True,
                 timeout=httpx.Timeout(6.0, connect=4.0),

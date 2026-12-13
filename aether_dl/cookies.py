@@ -448,11 +448,21 @@ def _parse_netscape_cookie_jar(path: Path) -> http.cookiejar.CookieJar | None:
     return jar if loaded > 0 else None
 
 
+_MAX_COOKIE_FILE_BYTES = 16 * 1024 * 1024  # 16 MiB
+
+
 def _from_file(custom_file: str) -> CookieResult:
     try:
         src = Path(custom_file).expanduser() if custom_file else None
         if not src or not src.is_file():
             return CookieResult(False, message="cookies.txt not found. Pick a valid Netscape-format cookies file.", source="file")
+        st_size = src.stat().st_size
+        if st_size > _MAX_COOKIE_FILE_BYTES:
+            return CookieResult(
+                False,
+                message="cookies.txt exceeds the 16 MB size limit. Export a smaller Netscape cookies.txt file.",
+                source="file",
+            )
     except OSError as exc:
         return CookieResult(False, message=f"Couldn't access cookies.txt: {exc}", source="file")
     count = _count_netscape(src)
@@ -672,19 +682,28 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
         runs_dir.chmod(0o700)
     except OSError:
         pass
-    # Prune old per-run cookie copies (> 1 hour old)
-    cutoff = time.time() - 3600
+    # Use content-addressed immutable snapshots and a 24h prune window (touching mtime on reuse)
+    # so long-running (>1h) yt-dlp/livestream downloads never lose their cookiefile underneath them.
+    lines: list[str] = ["# Netscape HTTP Cookie File", *primary_lines, *cap_lines]
+    payload_text = "\n".join(lines) + "\n"
+    content_sig = hashlib.sha256(payload_text.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    run_prefix = "ck-cap" if has_cap else "ck-src"
+    copy_path = runs_dir / f"{run_prefix}-{source or 'none'}-{content_sig}.txt"
+    cutoff = time.time() - 86400
     try:
         for old in runs_dir.iterdir():
-            if old.is_file() and old.stat().st_mtime < cutoff:
+            if old != copy_path and old.is_file() and old.stat().st_mtime < cutoff:
                 old.unlink(missing_ok=True)
     except OSError:
         pass
-    run_prefix = "ck-cap" if has_cap else "ck-src"
-    copy_path = runs_dir / f"{run_prefix}-{source or 'none'}-{uuid.uuid4().hex[:10]}.txt"
     try:
-        lines: list[str] = ["# Netscape HTTP Cookie File", *primary_lines, *cap_lines]
-        _atomic_write_private(copy_path, "\n".join(lines) + "\n")
+        if copy_path.is_file():
+            try:
+                os.utime(copy_path, None)
+            except OSError:
+                pass
+        else:
+            _atomic_write_private(copy_path, payload_text)
         return {"cookiefile": str(copy_path)}
     except OSError:
         return {"cookiefile": res.path} if (has_primary and res.path) else {}

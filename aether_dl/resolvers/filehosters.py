@@ -426,11 +426,11 @@ def _get_gofile_token(
     return token, ""
 
 
-def _get_gofile_wt(client: httpx.Client) -> str:
+def _get_gofile_wt(client: httpx.Client, *, force_refresh: bool = False) -> str:
     now = time.monotonic()
     with _GOFILE_WT_LOCK:
         ts, val = _read_gofile_cache_attr("_GOFILE_WT_CACHE", _GOFILE_WT_CACHE)
-        if ts > 0.0 and (now - ts) < 3600.0:
+        if not force_refresh and ts > 0.0 and (now - ts) < 3600.0:
             return val
     fetched = False
     try:
@@ -498,9 +498,18 @@ def _resolve_gofile(url: str, cookies: Any = None, *, proxy_url: str | None = No
                 return (js if isinstance(js, dict) else None), r.status_code
 
             res_json, res_status = _fetch_contents(content_id, token)
-            # If cached token was rejected, refresh once automatically
-            if isinstance(res_json, dict) and str(res_json.get("status") or "") in ("error-notAuth", "error-auth", "error-token"):
+            # If cached token or website token (wt) was rejected, refresh both once automatically
+            res_stat_str = str(res_json.get("status") or "") if isinstance(res_json, dict) else ""
+            if (
+                res_stat_str in ("error-notAuth", "error-auth", "error-token", "error-wt", "error-badRequest")
+                or res_status in (401, 403)
+                or (not isinstance(res_json, dict) and res_status >= 400)
+            ):
                 token, tok_err = tok_fn(client, force_refresh=True, proxy_url=proxy_url)
+                if callable_accepts_kwarg(wt_fn, "force_refresh"):
+                    wt = wt_fn(client, force_refresh=True)
+                else:
+                    wt = wt_fn(client)
                 if token:
                     res_json, res_status = _fetch_contents(content_id, token)
             if not isinstance(res_json, dict):
@@ -737,17 +746,51 @@ def _resolve_buzzheavier(
             hx_path, fallback_name = parse_buzzheavier_hx_get(html_text)
             dl_endpoint = urljoin(eff_url or eff_origin, hx_path) if hx_path else f"{eff_origin}/{fid}/download"
 
-            dl_r = client.get(
+            dl_hdrs = {
+                "User-Agent": USER_AGENT,
+                "Referer": eff_url,
+                "HX-Request": "true",
+                "HX-Current-URL": eff_url,
+            }
+            direct: str | None = None
+            direct_stream_info: dict[str, Any] | None = None
+            with client.stream(
+                "GET",
                 dl_endpoint,
                 follow_redirects=False,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Referer": eff_url,
-                    "HX-Request": "true",
-                    "HX-Current-URL": eff_url,
-                },
-            )
-            direct = dl_r.headers.get("hx-redirect") or dl_r.headers.get("location")
+                headers=dl_hdrs,
+            ) as dl_r:
+                direct = dl_r.headers.get("hx-redirect") or dl_r.headers.get("location")
+                if not direct and 200 <= dl_r.status_code < 300:
+                    probe_direct = extract_probe_info(dl_r)
+                    if not probe_direct["is_html"] and (
+                        probe_direct["is_attachment"]
+                        or (probe_direct["content_type"] and not probe_direct["content_type"].startswith("text/"))
+                    ):
+                        direct_stream_info = probe_direct
+            if direct_stream_info is not None:
+                extra_s = {"Referer": eff_url}
+                ck_s = _scoped_cookie_header(
+                    client,
+                    direct_stream_info["resolved_url"],
+                    eff_url,
+                    eff_parsed.hostname or "buzzheavier.com",
+                    "buzzheavier.com",
+                )
+                if ck_s:
+                    extra_s["Cookie"] = ck_s
+                return [
+                    _make_direct_item(
+                        url=url,
+                        resolved_url=direct_stream_info["resolved_url"],
+                        filename=direct_stream_info["filename"] or fallback_name or f"{fid}.bin",
+                        package_name="Buzzheavier",
+                        size_bytes=int(direct_stream_info["content_length"] or 0),
+                        supports_range=bool(direct_stream_info["supports_range"]),
+                        content_type=direct_stream_info["content_type"],
+                        extra_headers=extra_s,
+                    )
+                ]
             if not direct:
                 return [_make_error_item(url, "Buzzheavier", "Buzzheavier did not return a CDN download redirect.", can_open_browser=True)]
             if not direct.startswith(("http://", "https://")):

@@ -18,7 +18,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from .fs_io import _WinOverlapped, _bind_win32, _host_path, _kill_process_tree, _safe_which
+from .fs_io import _WinOverlapped, _bind_win32, _host_path, _kill_process_tree, _safe_which, _win_long_fs_path
 
 IS_WINDOWS: bool = sys.platform == "win32"
 _INIT_IS_WINDOWS: bool = IS_WINDOWS
@@ -603,12 +603,68 @@ def _normalize_win_shell_path(resolved: Path) -> str:
     return raw
 
 
+def _reap_proc_async(proc: subprocess.Popen[Any]) -> None:
+    """Reap a detached launcher child process on a background thread so POSIX never accumulates zombies."""
+    def _reap() -> None:
+        try:
+            proc.wait()
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=_reap, name="aether-reap-opener", daemon=True).start()
+
+
+def _win_reveal_via_shell32(win_target: str) -> bool:
+    """Highlight `win_target` via Win32 `SHOpenFolderAndSelectItems` (safe with commas and >260-char paths)."""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None or not hasattr(windll, "shell32"):
+        return False
+    s32 = windll.shell32
+    il_create = getattr(s32, "ILCreateFromPathW", None)
+    sh_open = getattr(s32, "SHOpenFolderAndSelectItems", None)
+    il_free = getattr(s32, "ILFree", None)
+    if not (callable(il_create) and callable(sh_open) and callable(il_free)):
+        return False
+    ole32 = getattr(windll, "ole32", None)
+    co_init_ok = False
+    try:
+        if ole32 is not None and hasattr(ole32, "CoInitializeEx"):
+            co_init = _bind_win32(ole32.CoInitializeEx, [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int32)
+            # COINIT_APARTMENTTHREADED = 0x2; S_OK (0) or S_FALSE (1) require matching CoUninitialize
+            hr_ci = int(co_init(None, 0x2))
+            co_init_ok = hr_ci in (0, 1)
+        _bind_win32(il_create, [ctypes.c_wchar_p], ctypes.c_void_p)
+        _bind_win32(
+            sh_open,
+            [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32],
+            ctypes.c_int32,
+        )
+        _bind_win32(il_free, [ctypes.c_void_p], None)
+        pidl = il_create(win_target)
+        if not pidl:
+            return False
+        try:
+            hr = int(sh_open(pidl, 0, None, 0))
+            return hr >= 0
+        finally:
+            il_free(pidl)
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if co_init_ok and ole32 is not None and hasattr(ole32, "CoUninitialize"):
+            try:
+                _bind_win32(ole32.CoUninitialize, [], None)()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def open_path(path: str | Path) -> bool:
     """Open an existing file or folder with the user's default handler on Windows or Linux."""
     if not str(path).strip():
         return False
     target = Path(path)
-    if not target.exists():
+    exists_path = _win_long_fs_path(target) if _on_windows() else str(target)
+    if not os.path.exists(exists_path):
         return False
     resolved = target.resolve()
     if _on_windows():
@@ -619,7 +675,7 @@ def open_path(path: str | Path) -> bool:
                 startfile(win_target)
                 return True
             except OSError:
-                return False
+                pass
         try:
             subprocess.Popen(
                 ["explorer.exe", win_target],
@@ -660,7 +716,12 @@ def open_path(path: str | Path) -> bool:
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
-                if proc.poll() is None or proc.returncode == 0:
+                try:
+                    rc = proc.wait(timeout=0.15)
+                except subprocess.TimeoutExpired:
+                    _reap_proc_async(proc)
+                    return True
+                if rc == 0:
                     return True
             except OSError:
                 continue
@@ -700,18 +761,24 @@ def _reveal_via_gdbus(uri: str) -> bool:
 
 
 def reveal_in_file_manager(path: str | Path, *, select_dir: bool = False) -> bool:
-    """Highlight `path` inside Explorer (`/select,`) on Windows or FileManager1 D-Bus on Linux."""
+    """Highlight `path` inside Explorer (`SHOpenFolderAndSelectItems`/`/select,`) on Windows or FileManager1 on Linux."""
     if not str(path).strip():
         return False
     target = Path(path)
-    if not target.exists():
-        return open_path(target.parent) if target.parent.exists() else False
-    if target.is_dir() and not select_dir:
+    on_win = _on_windows()
+    exists_path = _win_long_fs_path(target) if on_win else str(target)
+    if not os.path.exists(exists_path):
+        parent_exists_path = _win_long_fs_path(target.parent) if on_win else str(target.parent)
+        return open_path(target.parent) if os.path.exists(parent_exists_path) else False
+    if os.path.isdir(exists_path) and not select_dir:
         return open_path(target)
 
     resolved = target.resolve()
-    if _on_windows():
+    if on_win:
         win_target = _normalize_win_shell_path(resolved)
+        # explorer.exe parses commas as argument separators and fails on >=260-char paths; use Shell32 PIDL API.
+        if ("," in win_target or len(win_target) >= 260) and _win_reveal_via_shell32(win_target):
+            return True
         try:
             subprocess.Popen(
                 ["explorer.exe", "/select,", win_target],
@@ -779,10 +846,11 @@ def open_external_url(url: str) -> None:
     if not opener:
         raise RuntimeError("No browser launcher found (xdg-open missing)")
     cmd = [opener, "open", ext_url] if Path(opener).name == "gio" else [opener, ext_url]
-    subprocess.Popen(
+    proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    _reap_proc_async(proc)

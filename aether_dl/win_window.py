@@ -639,7 +639,7 @@ class _PyWebViewJsApi:
             raw = json.dumps(raw_json)
         elif isinstance(raw_json, str):
             raw = raw_json
-            if '"window_begin_resize"' in raw:
+            if '"window_begin_resize"' in raw or '"window_begin_drag"' in raw:
                 try:
                     cand = json.loads(raw)
                     if isinstance(cand, dict):
@@ -648,6 +648,13 @@ class _PyWebViewJsApi:
                     parsed = None
         else:
             raw = json.dumps(raw_json)
+
+        if parsed is not None and parsed.get("action") == "window_begin_drag":
+            self._win.window_begin_drag()
+            req_id = parsed.get("reqId")
+            if req_id:
+                self._win.bridge._reply(str(req_id), True, {})
+            return
 
         if parsed is not None and parsed.get("action") == "window_begin_resize":
             payload = parsed.get("payload")
@@ -716,6 +723,15 @@ class _LocalHostBridgeServer:
         outer = self
 
         class _Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 5.0
+
+            def setup(self) -> None:
+                try:
+                    self.request.settimeout(5.0)
+                except OSError:
+                    pass
+                super().setup()
+
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
 
@@ -756,6 +772,9 @@ class _LocalHostBridgeServer:
 
             def _serve_asset(self, *, send_body: bool) -> None:
                 rel_raw = unquote(urlsplit(self.path).path).lstrip("/")
+                if "\x00" in rel_raw:
+                    self.send_error(400)
+                    return
                 seg0, sep, sub_rel = rel_raw.partition("/")
                 if not sep or not secrets.compare_digest(seg0, outer.ui_token):
                     self.send_error(403)
@@ -763,16 +782,22 @@ class _LocalHostBridgeServer:
                 target: Path | None = None
                 if sub_rel.startswith("aether_dl/ui/"):
                     leaf = sub_rel[len("aether_dl/ui/") :]
-                    if "\\" not in leaf and ":" not in leaf:
-                        cand = (outer._ui_dir / leaf).resolve()
-                        if cand.is_relative_to(outer._ui_dir):
-                            target = cand
+                    if "\\" not in leaf and ":" not in leaf and "\x00" not in leaf:
+                        try:
+                            cand = (outer._ui_dir / leaf).resolve()
+                            if cand.is_relative_to(outer._ui_dir):
+                                target = cand
+                        except (OSError, ValueError):
+                            target = None
                 elif sub_rel.startswith("assets/"):
                     leaf = sub_rel[len("assets/") :]
-                    if "\\" not in leaf and ":" not in leaf:
-                        cand = (outer._assets_dir / leaf).resolve()
-                        if cand.is_relative_to(outer._assets_dir):
-                            target = cand
+                    if "\\" not in leaf and ":" not in leaf and "\x00" not in leaf:
+                        try:
+                            cand = (outer._assets_dir / leaf).resolve()
+                            if cand.is_relative_to(outer._assets_dir):
+                                target = cand
+                        except (OSError, ValueError):
+                            target = None
                 if target is None or not target.is_file():
                     self.send_error(404)
                     return
@@ -960,6 +985,7 @@ class WinAetherWindow:
         self._last_clip_seq: int | None = None
         self._clip_seeded = False
         self._fallback_clipboard_text: str = ""
+        self._clip_enabled_ev = threading.Event()
         self._clip_thread: threading.Thread | None = None
 
         # FIFO non-blocking UI dispatch queue so Bridge.emit_event/_reply never block transfer workers
@@ -1441,11 +1467,19 @@ class WinAetherWindow:
     def set_clipboard_monitor(self, enabled: bool) -> bool:
         self.settings.clipboard_monitor = bool(enabled)
         if not enabled:
+            self._clip_enabled_ev.clear()
             return False
         self.seed_clipboard_monitor()
+        self._clip_enabled_ev.set()
         if self._clip_thread is None or not self._clip_thread.is_alive():
             def _loop() -> None:
-                while not self._stop_event.wait(0.6):
+                while not self._stop_event.is_set():
+                    if not self._clip_enabled_ev.wait(timeout=1.0):
+                        continue
+                    if self._stop_event.wait(0.6):
+                        break
+                    if not self._clip_enabled_ev.is_set():
+                        continue
                     try:
                         self._poll_clipboard_once()
                     except Exception:  # noqa: BLE001
@@ -1539,11 +1573,19 @@ class WinAetherWindow:
             if not chosen:
                 _deliver(None, None)
                 return
+            chosen_p = Path(chosen)
+            try:
+                if chosen_p.suffix.lower() == ".torrent" and chosen_p.stat().st_size > 1024 * 1024:
+                    # Stream large (>1 MiB) torrents via __FILE_PATH__ marker to avoid base64-buffering up to 32 MiB.
+                    _deliver(f"__FILE_PATH__:{chosen}", chosen_p.name)
+                    return
+            except OSError:
+                pass
             try:
                 encoded, fname = encode_picked_file_for_bridge(chosen)
             except Exception:  # noqa: BLE001
                 # Fall back to __FILE_PATH__ marker so Bridge surfaces the exact size/read error cleanly
-                _deliver(f"__FILE_PATH__:{chosen}", Path(chosen).name)
+                _deliver(f"__FILE_PATH__:{chosen}", chosen_p.name)
                 return
             _deliver(encoded, fname)
 
@@ -1640,6 +1682,7 @@ class WinAetherWindow:
             return
         self._resources_shut_down = True
         self._stop_event.set()
+        self._clip_enabled_ev.set()
         self._ui_queue.put(None)
 
         if self._loopback is not None:
@@ -1698,9 +1741,9 @@ def run_windows_app(argv: list[str] | None = None) -> int:
 
     mutex_handle, already_exists = acquire_windows_app_mutex_ex()
     if already_exists:
-        # A sibling instance owns the named mutex and may still be finishing loopback IPC startup:
-        # poll briefly for handoff before exiting cleanly so rapid double-clicks never launch two instances.
-        handoff_deadline = time.monotonic() + 2.5
+        # A sibling instance owns the named mutex and may still be finishing cold-boot PyInstaller + loopback startup:
+        # poll up to 10s for handoff before exiting cleanly so rapid double-clicks never launch two instances.
+        handoff_deadline = time.monotonic() + 10.0
         while time.monotonic() < handoff_deadline:
             if try_handoff_to_running_instance(eff_argv):
                 break
@@ -1715,19 +1758,22 @@ def run_windows_app(argv: list[str] | None = None) -> int:
         )
 
     set_windows_app_user_model_id(APP_ID)
-    win = WinAetherWindow()
-    win._app_mutex_handle = mutex_handle or acquire_windows_app_mutex()
-
-    def _handle_ipc_handoff(args: list[str]) -> None:
-        win.focus_window()
-        if args:
-            process_cli_arguments(win, args)
-
-    loopback = _LocalHostBridgeServer(on_handoff=_handle_ipc_handoff)
-    loopback.start()
-    win._loopback = loopback
-
+    win: WinAetherWindow | None = None
+    loopback: _LocalHostBridgeServer | None = None
     try:
+        win = WinAetherWindow()
+        win._app_mutex_handle = mutex_handle or acquire_windows_app_mutex()
+        mutex_handle = 0  # Ownership transferred to win._shutdown_resources()
+
+        def _handle_ipc_handoff(args: list[str]) -> None:
+            win.focus_window()
+            if args:
+                process_cli_arguments(win, args)
+
+        loopback = _LocalHostBridgeServer(on_handoff=_handle_ipc_handoff)
+        loopback.start()
+        win._loopback = loopback
+
         win.create_webview_window(url=loopback.ui_url)
         cli_args = eff_argv[1:]
         if cli_args:
@@ -1749,7 +1795,16 @@ def run_windows_app(argv: list[str] | None = None) -> int:
             start_kwargs.pop("icon", None)
             webview.start(**start_kwargs)
     finally:
-        win._shutdown_resources()
+        if win is not None:
+            win._shutdown_resources()
+        else:
+            if loopback is not None:
+                try:
+                    loopback.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            if mutex_handle:
+                release_windows_app_mutex(mutex_handle)
         try:
             from .proxy_manager import _shutdown_global_relays
 
@@ -1757,6 +1812,6 @@ def run_windows_app(argv: list[str] | None = None) -> int:
         except Exception:  # noqa: BLE001
             pass
 
-    if win._restart_requested:
+    if win is not None and win._restart_requested:
         spawn_windows_relaunch()
     return 0

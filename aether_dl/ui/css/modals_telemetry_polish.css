@@ -100,7 +100,7 @@ html[data-theme="light"] .drop-portal-icon-wrap {
 
 .drop-zone-title {
   font-size: 19px;
-  font-weight: 760;
+  font-weight: 700;
   letter-spacing: -0.01em;
   color: #f8fafc;
   margin-top: 4px;
@@ -112,7 +112,7 @@ html[data-theme="light"] .drop-zone-title {
 
 .drop-zone-sub {
   font-size: 13.5px;
-  font-weight: 520;
+  font-weight: 500;
   line-height: 1.5;
   color: #cbd5e1;
   max-width: 420px;
@@ -140,6 +140,8 @@ html[data-theme="light"] .drop-zone-sub {
   border-radius: 26px;
   padding: 22px 24px;
   background: var(--dropdown-bg);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -266,13 +268,9 @@ html[data-theme="light"] .drop-zone-sub {
   transition: right 0.22s var(--ease-spring);
 }
 
-html.inspector-docked .toast-stack {
-  right: 350px;
-}
-
-@media (max-width: 1260px) {
+@media (min-width: 1261px) {
   html.inspector-docked .toast-stack {
-    right: min(364px, calc(88% + 14px));
+    right: 350px;
   }
 }
 
@@ -347,6 +345,40 @@ html.inspector-docked .toast-stack {
   opacity: 0.9;
 }
 
+.toast-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  pointer-events: none;
+}
+
+html[data-theme="light"] .toast-progress {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.toast-progress-bar {
+  display: block;
+  height: 100%;
+  width: 100%;
+  transform-origin: left center;
+  background: var(--accent-cyan);
+  opacity: 0.78;
+  animation: toastCountdown linear forwards;
+}
+
+.toast.success .toast-progress-bar { background: var(--accent-emerald); }
+.toast.warning .toast-progress-bar { background: var(--accent-amber); }
+.toast.error .toast-progress-bar { background: var(--accent-rose); }
+.toast.is-paused .toast-progress-bar { animation-play-state: paused; }
+
+@keyframes toastCountdown {
+  from { transform: scaleX(1); }
+  to   { transform: scaleX(0); }
+}
+
 /* ---------------- TELEMETRY FOOTER & UPDATER ---------------- */
 .telemetry-bar {
   display: flex;
@@ -382,6 +414,8 @@ html.inspector-docked .toast-stack {
   padding: 12px 14px;
   border-radius: 16px;
   background: var(--dropdown-bg);
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
   border: 1px solid var(--control-border);
   box-shadow: var(--popover-shadow), inset 0 1px 0 var(--specular-top);
   display: flex;
@@ -392,7 +426,7 @@ html.inspector-docked .toast-stack {
 
 .telemetry-pop-title {
   font-size: 11px;
-  font-weight: 750;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.07em;
   color: var(--text-muted);
@@ -432,7 +466,7 @@ html.inspector-docked .toast-stack {
 }
 .telemetry-item.disk-warn {
   color: var(--accent-amber);
-  font-weight: 650;
+  font-weight: 600;
 }
 .telemetry-item.disk-critical {
   color: var(--accent-rose);
@@ -440,7 +474,7 @@ html.inspector-docked .toast-stack {
 }
 .telemetry-slots-btn {
   color: var(--text-secondary);
-  font-weight: 550;
+  font-weight: 500;
 }
 .telemetry-slots-btn:hover {
   color: var(--accent-cyan);
@@ -512,7 +546,7 @@ html[data-theme="light"] .telemetry-link.telemetry-debrid {
   border: 1px solid rgba(52, 211, 153, 0.42);
   color: var(--accent-emerald);
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 500;
 }
 
 .updater-banner.warn {
@@ -776,7 +810,7 @@ html[data-theme="light"] .chip.status-debrid {
 .engine-mini-pill {
   margin-left: auto;
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 600;
   padding: 2px 9px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--glass-border);
@@ -933,6 +967,18 @@ html[data-theme="light"] .chip.status-failed {
   border-color: rgba(190, 18, 60, 0.35);
   background: rgba(225, 29, 72, 0.12);
 }
+html[data-theme="light"] .chip.status-downloading,
+html[data-theme="light"] .chip.status-seeding,
+html[data-theme="light"] .chip-chunks {
+  color: #0369a1;
+  border-color: rgba(3, 105, 161, 0.34);
+  background: rgba(3, 105, 161, 0.10);
+}
+html[data-theme="light"] .chip.status-extracting {
+  color: #3730a3;
+  border-color: rgba(55, 48, 163, 0.34);
+  background: rgba(67, 56, 202, 0.10);
+}
 
 /* ---------------- SIDEBAR SPOTLIGHT, COMMAND PALETTE & PROXIES ---------------- */
 .sidebar-cmd-trigger {
@@ -980,7 +1026,7 @@ html[data-theme="light"] .chip.status-failed {
 .cmd-trigger-kbd {
   font-family: var(--font-mono);
   font-size: 10px;
-  font-weight: 650;
+  font-weight: 600;
   padding: 1.5px 5px;
   border-radius: 5px;
   background: var(--glass-input-bg);
@@ -991,6 +1037,13 @@ html[data-theme="light"] .chip.status-failed {
 
 #settings-cat-bar {
   flex-wrap: wrap;
+}
+
+#settings-cat-bar.is-searching .settings-filter-pill {
+  opacity: 0.54;
+}
+#settings-cat-bar.is-searching .settings-filter-pill:hover {
+  opacity: 0.92;
 }
 
 .cmd-palette-backdrop {
@@ -1011,6 +1064,8 @@ html[data-theme="light"] .chip.status-failed {
   max-height: 74vh;
   border-radius: 22px;
   background: var(--dropdown-bg);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
   border: 1px solid var(--glass-border-strong);
   box-shadow: var(--popover-shadow), inset 0 1px 0 var(--specular-top);
   display: flex;
@@ -1043,7 +1098,7 @@ html[data-theme="light"] .chip.status-failed {
   color: var(--text-primary);
   font-family: inherit;
   font-size: 14px;
-  font-weight: 520;
+  font-weight: 500;
   user-select: text;
 }
 
@@ -1054,7 +1109,7 @@ html[data-theme="light"] .chip.status-failed {
 .cmd-esc-btn {
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 600;
   padding: 3px 8px;
   border-radius: 7px;
   border: 1px solid var(--hairline-border);
@@ -1093,7 +1148,7 @@ html[data-theme="light"] .chip.status-failed {
 .cmd-group-label {
   padding: 8px 10px 3px;
   font-size: 10px;
-  font-weight: 750;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--text-muted);
@@ -1112,7 +1167,7 @@ html[data-theme="light"] .chip.status-failed {
   color: var(--text-primary);
   font-family: inherit;
   font-size: 13px;
-  font-weight: 540;
+  font-weight: 500;
   cursor: pointer;
   text-align: left;
   flex-shrink: 0;
@@ -1300,7 +1355,7 @@ html[data-theme="light"] .cmd-item.active {
 
 .proxy-label {
   font-size: 12.6px;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -1328,7 +1383,7 @@ html[data-theme="light"] .cmd-item.active {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 10.8px;
-  font-weight: 650;
+  font-weight: 600;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--hairline-border);
@@ -1391,7 +1446,7 @@ html[data-theme="light"] .proxy-status-badge.bad {
   justify-content: space-between;
   padding: 10px 13px;
   font-size: 12.5px;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--text-secondary);
   cursor: pointer;
   user-select: none;

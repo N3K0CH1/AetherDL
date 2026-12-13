@@ -149,6 +149,8 @@ class DownloadManager(
         self._speed_history: list[float] = [0.0] * 60
         self._peak_speed_bps: float = 0.0
         self._stop_manager = threading.Event()
+        self._scheduler_wake = threading.Event()
+        self._on_archive_passwords_changed: Callable[[str], None] | None = None
         self._last_broadcast = 0.0
 
         self._scheduler_thread = threading.Thread(
@@ -162,11 +164,14 @@ class DownloadManager(
         on_notify: Callable[[str, str], None] | None = None,
         on_toast: Callable[[str, str, str], None] | None = None,
         on_password_detected: Callable[[dict[str, Any]], None] | None = None,
+        on_archive_passwords_changed: Callable[[str], None] | None = None,
     ) -> None:
         self._on_update = on_update
         self._on_notify = on_notify
         self._on_toast = on_toast
         self._on_password_detected = on_password_detected
+        if on_archive_passwords_changed is not None:
+            self._on_archive_passwords_changed = on_archive_passwords_changed
 
     def register_preintercept_verdict(
         self,
@@ -183,6 +188,10 @@ class DownloadManager(
         """Remove an unfired pre-intercept verdict watcher (e.g. if the browser capture caller timed out)."""
         with self._lock:
             self._preintercept_verdicts.pop(download_id, None)
+
+    def _has_preintercept_verdict(self, download_id: str) -> bool:
+        with self._lock:
+            return download_id in self._preintercept_verdicts
 
     def _signal_preintercept_verdict(self, download_id: str, ok: bool, reason: str = "") -> bool:
         """Deliver a one-shot pre-intercept verdict if one is registered for `download_id`."""
@@ -591,6 +600,7 @@ class DownloadManager(
         with self._lock:
             changed = self._reconcile_proxy_routes_locked(reconcile_routes=True)
         if changed:
+            self._scheduler_wake.set()
             self._emit_update(force=True)
         return len(changed)
 
@@ -734,6 +744,7 @@ class DownloadManager(
                 added.append(item)
             if to_persist:
                 self.db.upsert_downloads_batch(to_persist, allow_resurrect=True)
+        self._scheduler_wake.set()
         self._emit_update(force=True)
         return added
 
@@ -812,6 +823,7 @@ class DownloadManager(
             if item:
                 item.sha256 = digest
                 self.db.upsert_download(item)
+        self._scheduler_wake.set()
         self._emit_update(force=True)
         return digest
 
@@ -944,6 +956,7 @@ class DownloadManager(
                         self._reset_stale_failed_bytes_locked(item)
                     self.db.upsert_download(item)
         if emit:
+            self._scheduler_wake.set()
             self._emit_update(force=True)
 
     def _clear_item_cooldowns_locked(self, item: DownloadItem) -> None:
@@ -1006,6 +1019,7 @@ class DownloadManager(
                 if was_failed:
                     self._reset_stale_failed_bytes_locked(item)
                 self.db.upsert_download(item)
+        self._scheduler_wake.set()
         self._emit_update(force=True)
 
     def remove(self, download_id: str, delete_file: bool = False) -> None:
@@ -1143,6 +1157,7 @@ class DownloadManager(
                     changed.append(item)
             if changed:
                 self.db.upsert_downloads_batch(changed)
+        self._scheduler_wake.set()
         self._emit_update(force=True)
 
     def retry_failed(self) -> int:
@@ -1168,6 +1183,7 @@ class DownloadManager(
             if changed:
                 self.db.upsert_downloads_batch(changed)
         if changed:
+            self._scheduler_wake.set()
             self._emit_update(force=True)
         return len(changed)
 
@@ -1222,16 +1238,17 @@ class DownloadManager(
                     for it in self._items.values()
                     if (it.resolved_url or "").startswith("torrent-file://")
                 }
-                for ref in set(candidate_refs):
-                    if ref and ref not in still_in_use:
-                        try:
-                            _safe_unlink(ref)
-                        except OSError:
-                            pass
+            refs_to_unlink = [ref for ref in set(candidate_refs) if ref and ref not in still_in_use]
+        for ref in refs_to_unlink:
+            try:
+                _safe_unlink(ref)
+            except OSError:
+                pass
         self._emit_update(force=True)
 
     def shutdown(self) -> None:
         self._stop_manager.set()
+        self._scheduler_wake.set()
         if self._scheduler_thread.is_alive():
             self._scheduler_thread.join(timeout=1.0)
         self.pause_all()
@@ -1274,16 +1291,26 @@ class DownloadManager(
         raw = str(text or "")
         if not raw:
             return ""
-        step1 = redact_proxy_secrets(raw, [extra_pw] if extra_pw else None)
+        extras: list[str] = []
+        if extra_pw:
+            extras.append(extra_pw)
+        deb_key = str(getattr(self.settings, "debrid_api_key", "") or "").strip()
+        if deb_key:
+            extras.append(deb_key)
+        step1 = redact_proxy_secrets(raw, extras or None)
         return self.proxies.redact_error(step1)
 
-    @staticmethod
-    def _is_debrid_item(item: DownloadItem) -> bool:
+    def _is_debrid_item(self, item: DownloadItem) -> bool:
         if item.quality_label == "Debrid Direct":
             return True
         if item.quality_label == "Captured" and str(item.route_id or "direct").strip() != "direct":
             return False
-        # Hostname-only exact/suffix match: substring hints in a path/query must never bypass always_proxy
+        # Require an actually configured Debrid provider + API key so an unconfigured user under always_proxy
+        # cannot accidentally bypass the proxy on a pasted Debrid CDN URL!
+        prov = str(getattr(self.settings, "debrid_provider", "none") or "none").strip().lower()
+        key = str(getattr(self.settings, "debrid_api_key", "") or "").strip()
+        if prov == "none" or not key:
+            return False
         return is_debrid_cdn_url(item.resolved_url or "")
 
     def _safe_reconnect_eligible(self, q_hk: str, raw_url: str) -> bool:
@@ -1498,7 +1525,8 @@ class DownloadManager(
             except Exception:
                 # Never allow a transient SQLite/runtime error to kill the scheduler thread
                 pass
-            time.sleep(0.25)
+            self._scheduler_wake.wait(timeout=0.25)
+            self._scheduler_wake.clear()
 
     @staticmethod
     def _is_target_addr_family_error(exc: BaseException) -> bool:
@@ -1601,6 +1629,7 @@ class DownloadManager(
             is_debrid=is_debrid_item,
         )
         earliest_ts = self.quotas.get_earliest_cooldown(q_hk, cand_ids) or reset_ts
+        notify_payload: tuple[str, str] | None = None
         with self._lock:
             item = self._items.get(download_id)
             if item and not cancel_ev.is_set() and self._pause_flags.get(download_id) is pause_ev:
@@ -1614,7 +1643,9 @@ class DownloadManager(
                 item.error = clean_msg[:300]
                 self.db.upsert_download(item)
                 if self._on_notify and self.settings.notifications:
-                    self._on_notify("Host Quota Reached", f"{item.filename}: {item.error}")
+                    notify_payload = ("Host Quota Reached", f"{item.filename}: {item.error}")
+        if notify_payload is not None and self._on_notify:
+            self._on_notify(*notify_payload)
         self._emit_update(force=True)
 
     def _run_worker(
@@ -2254,11 +2285,15 @@ class DownloadManager(
                             item.downloaded_bytes = item.total_bytes
                     changed_done.append(item)
                     self.db.upsert_downloads_batch(changed_done)
-                    if self._on_notify and self.settings.notifications:
-                        self._on_notify(
-                            "Download Completed",
-                            f"{item.filename} is ready in {item.save_dir}",
-                        )
+                    done_notify = (
+                        ("Download Completed", f"{item.filename} is ready in {item.save_dir}")
+                        if (self._on_notify and self.settings.notifications)
+                        else None
+                    )
+                else:
+                    done_notify = None
+            if done_notify is not None and self._on_notify:
+                self._on_notify(*done_notify)
             self._emit_update(force=True)
 
         except _DownloadPaused:
@@ -2355,6 +2390,7 @@ class DownloadManager(
                 self._record_zero_if_idle()
                 self._emit_update(force=True)
                 return
+            fail_notify: tuple[str, str] | None = None
             with self._lock:
                 item = self._items.get(download_id)
                 if item and not cancel_ev.is_set() and self._pause_flags.get(download_id) is pause_ev:
@@ -2373,11 +2409,14 @@ class DownloadManager(
                         item.error = self._redact_err(exc, current_route.password)[:300]
                         self.db.upsert_download(item)
                         if self._on_notify and self.settings.notifications:
-                            self._on_notify("Download Failed", f"{item.filename}: {item.error}")
+                            fail_notify = ("Download Failed", f"{item.filename}: {item.error}")
+            if fail_notify is not None and self._on_notify:
+                self._on_notify(*fail_notify)
             self._record_zero_if_idle()
             self._emit_update(force=True)
         finally:
             self._signal_preintercept_verdict(download_id, False, "aborted")
+            self._scheduler_wake.set()
             with self._lock:
                 self._stop_seed_flags.pop(download_id, None)
                 self._delete_on_cancel.discard(download_id)

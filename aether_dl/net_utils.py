@@ -121,7 +121,8 @@ def sanitize_filename(name: str, fallback: str = "download", *, unquote_name: bo
     if not cleaned:
         return fallback
     cleaned = _prefix_win32_reserved_stem(cleaned)
-    return _truncate_utf8_filename(cleaned, max_bytes=240)
+    # Reserve >= 40 bytes headroom below Linux 255-byte NAME_MAX for .aetherpart / .f137.mp4.part suffixes
+    return _truncate_utf8_filename(cleaned, max_bytes=215)
 
 
 def parse_content_disposition(header_val: str | None) -> str | None:
@@ -417,6 +418,20 @@ def _dns_cache_evict(host: str, port: int, family: int) -> None:
         _DNS_CACHE.pop(key, None)
 
 
+def _dns_cache_promote(host: str, port: int, family: int, working_info: Any) -> None:
+    """Move a newly verified reachable address to index 0 so peer workers avoid repeating failed IPv6/IPv4 hops."""
+    key = (host.lower(), int(port), int(family))
+    with _DNS_LOCK:
+        entry = _DNS_CACHE.get(key)
+        if entry is None:
+            return
+        ts, infos = entry
+        if len(infos) <= 1 or infos[0] == working_info:
+            return
+        reordered = [working_info] + [x for x in infos if x != working_info]
+        _DNS_CACHE[key] = (ts, reordered)
+
+
 def clear_network_caches() -> None:
     """Clear in-process DNS and TLS session caches (e.g. after IP reconnect or network change)."""
     with _DNS_LOCK:
@@ -514,12 +529,33 @@ try:
     class _FastSyncStream(_BaseSyncStream):
         """SyncStream with cached settimeout, TLS session resumption, and optional interruptible soft-stall read slices."""
 
-        def __init__(self, sock: socket.socket, *, peer_port: int = 0) -> None:
+        def __init__(
+            self,
+            sock: socket.socket,
+            *,
+            peer_port: int = 0,
+            tls_host_key: str = "",
+            tls_ssl_context: Any = None,
+        ) -> None:
             super().__init__(sock)
             self._last_timeout: Any = _UNSET_TIMEOUT
             self._peer_port: int = int(peer_port or 0)
             self._stop_check: Callable[[], bool] | None = None
             self._stall_timeout_fn: Callable[[], float] | None = None
+            self._tls_host_key: str = tls_host_key
+            self._tls_ssl_context: Any = tls_ssl_context
+            self._tls_sess_saved: bool = not bool(tls_host_key and tls_ssl_context is not None)
+
+        def _capture_tls_session_once(self) -> None:
+            if self._tls_sess_saved:
+                return
+            self._tls_sess_saved = True
+            try:
+                sess = getattr(self._sock, "session", None)
+                if sess is not None and self._tls_host_key and self._tls_ssl_context is not None:
+                    _tls_session_put(self._tls_host_key, self._peer_port, self._tls_ssl_context, sess)
+            except Exception:
+                pass
 
         def _set_timeout_cached(self, timeout: float | None) -> None:
             if timeout != self._last_timeout:
@@ -532,10 +568,13 @@ try:
             if stop_fn is None and stall_fn is None:
                 with _hc_map_exceptions({socket.timeout: _HCReadTimeout, OSError: _HCReadError}):
                     self._set_timeout_cached(timeout)
-                    return self._sock.recv(max_bytes)
+                    data = self._sock.recv(max_bytes)
+                if not self._tls_sess_saved and data:
+                    self._capture_tls_session_once()
+                return data
 
             # Slice long blocking reads into <= 2.0s ticks so Pause/Cancel is fast and stalled workers recycle quickly.
-            start = time.monotonic()
+            start: float | None = None
             base_limit = float(timeout) if (timeout is not None and timeout > 0) else 30.0
             with _hc_map_exceptions({socket.timeout: _HCReadTimeout, OSError: _HCReadError}):
                 while True:
@@ -549,17 +588,24 @@ try:
                                 eff_limit = min(eff_limit, st_val)
                         except Exception:
                             pass
-                    elapsed = time.monotonic() - start
-                    rem = eff_limit - elapsed
-                    if rem <= 0.0:
-                        raise socket.timeout("Read stalled")
-                    slice_t = min(2.0, max(0.2, rem))
+                    if start is None:
+                        rem = eff_limit
+                    else:
+                        rem = eff_limit - (time.monotonic() - start)
+                        if rem <= 0.0:
+                            raise socket.timeout("Read stalled")
+                    slice_t = 2.0 if rem >= 2.0 else round(max(0.2, rem), 2)
                     self._set_timeout_cached(slice_t)
                     try:
-                        return self._sock.recv(max_bytes)
+                        data = self._sock.recv(max_bytes)
+                        if not self._tls_sess_saved and data:
+                            self._capture_tls_session_once()
+                        return data
                     except socket.timeout:
                         if stop_fn is not None and stop_fn():
                             raise
+                        if start is None:
+                            start = time.monotonic() - slice_t
                         if (time.monotonic() - start) >= eff_limit:
                             raise
                         continue
@@ -613,7 +659,14 @@ try:
                     _tls_session_put(host_key, self._peer_port, ssl_context, sess)
             except Exception:
                 pass
-            return _FastSyncStream(sock, peer_port=self._peer_port)
+            # Under TLS 1.3 (RFC 8446), NewSessionTicket arrives post-handshake on the first recv():
+            # capture it lazily inside _FastSyncStream.read() as well.
+            return _FastSyncStream(
+                sock,
+                peer_port=self._peer_port,
+                tls_host_key=host_key,
+                tls_ssl_context=ssl_context,
+            )
 
     class _FastSyncBackend(_BaseSyncBackend):
         """SyncBackend with single-flight 60s DNS caching and TLS session resumption for direct sockets."""
@@ -658,7 +711,8 @@ try:
                     host, port, family, socket.SOCK_STREAM
                 )
                 last_err: OSError | None = None
-                for af, socktype, proto, _canon, sa in infos:
+                for idx_info, info_tuple in enumerate(infos):
+                    af, socktype, proto, _canon, sa = info_tuple
                     cand: socket.socket | None = None
                     try:
                         cand = socket.socket(af, socktype, proto)
@@ -670,6 +724,8 @@ try:
                             cand.bind(source_address)
                         cand.connect(sa)
                         sock = cand
+                        if use_cache and idx_info > 0:
+                            _dns_cache_promote(host, port, family, info_tuple)
                         break
                     except OSError as exc:
                         last_err = exc
@@ -1031,8 +1087,15 @@ def has_curl_cffi() -> bool:
 class _CurlCffiStreamResponse:
     """Thin `httpx.Response`-compatible streaming wrapper around a `curl_cffi` response."""
 
-    def __init__(self, raw_resp: Any, final_url: str) -> None:
+    def __init__(
+        self,
+        raw_resp: Any,
+        final_url: str,
+        *,
+        on_close: Callable[[], None] | None = None,
+    ) -> None:
         self._raw = raw_resp
+        self._on_close = on_close
         self.status_code: int = int(getattr(raw_resp, "status_code", 0) or 0)
         self.url: str = str(getattr(raw_resp, "url", "") or final_url)
         raw_hdrs = getattr(raw_resp, "headers", None) or {}
@@ -1055,6 +1118,12 @@ class _CurlCffiStreamResponse:
     def iter_raw(self, chunk_size: int | None = None):
         return self.iter_bytes(chunk_size=chunk_size)
 
+    def read(self) -> bytes:
+        try:
+            return b"".join(self.iter_bytes())
+        except Exception:
+            return b""
+
     def close(self) -> None:
         if self._closed:
             return
@@ -1063,6 +1132,13 @@ class _CurlCffiStreamResponse:
         if callable(close_fn):
             try:
                 close_fn()
+            except Exception:
+                pass
+        cb = self._on_close
+        self._on_close = None
+        if callable(cb):
+            try:
+                cb()
             except Exception:
                 pass
 
@@ -1170,12 +1246,49 @@ def _extract_jar_cookie_header(jar_obj: Any, url: str) -> str:
     return "; ".join(pairs)
 
 
+def _derive_chrome_client_hints(user_agent: str) -> dict[str, str]:
+    """Derive matching Sec-CH-UA* headers for a real captured Chromium User-Agent so curl_cffi
+    does not auto-inject contradicting chrome154/macOS Client Hints alongside a Linux/Windows UA."""
+    ua = str(user_agent or "")
+    m = re.search(r"(?:Chrome|Chromium|Edg)/(\d+)", ua)
+    if not m:
+        return {}
+    major = m.group(1)
+    if "Edg/" in ua:
+        ch_ua = f'"Chromium";v="{major}", "Microsoft Edge";v="{major}", "Not_A Brand";v="24"'
+    else:
+        ch_ua = f'"Chromium";v="{major}", "Google Chrome";v="{major}", "Not_A Brand";v="24"'
+    low = ua.lower()
+    if "windows" in low:
+        plat = '"Windows"'
+    elif "mac os x" in low or "macintosh" in low:
+        plat = '"macOS"'
+    elif "android" in low:
+        plat = '"Android"'
+    elif "linux" in low or "x11" in low:
+        plat = '"Linux"'
+    else:
+        plat = '"Linux"'
+    return {
+        "Sec-CH-UA": ch_ua,
+        "Sec-CH-UA-Mobile": "?1" if "mobile" in low else "?0",
+        "Sec-CH-UA-Platform": plat,
+    }
+
+
+def _infer_cffi_impersonate(user_agent: str | None) -> str:
+    ua = str(user_agent or "")
+    if ua and "Safari/" in ua and "Chrome/" not in ua and "Chromium/" not in ua and "Edg/" not in ua:
+        return "safari"
+    return "chrome"
+
+
 class CurlCffiHttpClient:
     """`httpx.Client`-compatible Chrome-TLS impersonation client backed by `curl_cffi.requests.Session`.
 
     Supports `head()`, `stream("GET", ...)`, redirect-hop SSRF validation (`LoopbackRedirectBlocked`),
-    stall-only streaming timeouts (no hard wall-clock cutoff), proxy/env isolation, `local_address`
-    binding, and strict domain/path/Secure cookie scoping.
+    stall-only streaming timeouts (no hard wall-clock cutoff), `CurlShare` connection/DNS/TLS pooling,
+    proxy/env isolation (`trust_env=False`), `local_address` binding, and strict cookie scoping.
     """
 
     def __init__(
@@ -1202,8 +1315,7 @@ class CurlCffiHttpClient:
         self._impersonate = impersonate
         self._lock = threading.Lock()
         self._sess: Any = None
-        self._base_curl_opts: dict[Any, Any] = {}
-        self._applied_setopt: bool = False
+        self._curl_share: Any = None
         self._cookies_synced: bool = False
         self._in_flight: int = 0
         self._closed: bool = False
@@ -1235,46 +1347,92 @@ class CurlCffiHttpClient:
         opts: dict[Any, Any] = {}
         curl_opt_cls = getattr(curl_cffi, "CurlOpt", None)
         if curl_opt_cls is not None:
-            buf_opt = getattr(curl_opt_cls, "BUFFERSIZE", None)
-            if buf_opt is not None:
-                opts[buf_opt] = 524288
-            nodelay_opt = getattr(curl_opt_cls, "TCP_NODELAY", None)
-            if nodelay_opt is not None:
-                opts[nodelay_opt] = 1
-        sess = curl_requests.Session(impersonate=self._impersonate)
-        applied_setopt = False
+            for opt_name, opt_val in (
+                ("BUFFERSIZE", 524288),
+                ("TCP_NODELAY", 1),
+                ("TCP_KEEPALIVE", 1),
+                ("TCP_KEEPIDLE", 15),
+                ("TCP_KEEPINTVL", 5),
+            ):
+                opt_k = getattr(curl_opt_cls, opt_name, None)
+                if opt_k is not None:
+                    opts[opt_k] = opt_val
+            if self._local_address and not self._proxy_url and not is_loopback_url(self._target_url):
+                ipres_opt = getattr(curl_opt_cls, "IPRESOLVE", None)
+                if ipres_opt is not None:
+                    opts[ipres_opt] = 2 if ":" in self._local_address else 1
+
+        share: Any = None
+        curl_share_cls = getattr(curl_cffi, "CurlShare", None)
+        if callable(curl_share_cls):
+            try:
+                share = curl_share_cls(connect=True, dns=True, ssl_session=True)
+            except Exception:
+                share = None
+
+        sess_kw: dict[str, Any] = {
+            "impersonate": self._impersonate,
+            "trust_env": False,
+        }
         if opts:
-            sess_curl = getattr(sess, "curl", None)
-            setopt_fn = getattr(sess_curl, "setopt", None)
-            if callable(setopt_fn):
-                ok_all = True
-                for opt_k, opt_v in opts.items():
-                    try:
-                        setopt_fn(opt_k, opt_v)
-                    except Exception:
-                        ok_all = False
-                applied_setopt = ok_all
+            sess_kw["curl_options"] = opts
+        if share is not None:
+            sess_kw["curl_share"] = share
+        try:
+            sess = curl_requests.Session(**sess_kw)
+        except TypeError:
+            sess_kw.pop("curl_share", None)
+            if share is not None:
+                try:
+                    share.close()
+                except Exception:
+                    pass
+                share = None
+            try:
+                sess = curl_requests.Session(**sess_kw)
+            except TypeError:
+                sess = curl_requests.Session(impersonate=self._impersonate)
+
         with self._lock:
             if self._closed:
-                close_fn = getattr(sess, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
+                self._close_handles(sess, share)
                 raise httpx.ConnectError("CurlCffiHttpClient is closed")
             if self._sess is not None:
-                close_fn = getattr(sess, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
+                self._close_handles(sess, share)
                 return self._sess
-            self._base_curl_opts = opts
-            self._applied_setopt = applied_setopt
             self._sess = sess
+            self._curl_share = share
             return sess
+
+    @staticmethod
+    def _close_handles(sess: Any, share: Any) -> None:
+        if sess is not None:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        if share is not None:
+            s_close = getattr(share, "close", None)
+            if callable(s_close):
+                try:
+                    s_close()
+                except Exception:
+                    pass
+
+    def _release_in_flight(self) -> None:
+        sess_to_close: Any = None
+        share_to_close: Any = None
+        with self._lock:
+            self._in_flight = max(0, self._in_flight - 1)
+            if self._closed and self._in_flight == 0:
+                sess_to_close = self._sess
+                share_to_close = self._curl_share
+                self._sess = None
+                self._curl_share = None
+        if sess_to_close is not None or share_to_close is not None:
+            self._close_handles(sess_to_close, share_to_close)
 
     def _timeout_parts(self) -> tuple[float, float]:
         t = self.timeout
@@ -1291,41 +1449,6 @@ class CurlCffiHttpClient:
         except (TypeError, ValueError):
             return (10.0, 30.0)
 
-    def _build_hop_curl_opts(self, cur_u: str, *, stream: bool) -> tuple[dict[Any, Any], bool]:
-        """Build per-hop libcurl options: streaming uses low-speed stall timeout instead of hard wall-clock cap."""
-        opts = dict(self._base_curl_opts)
-        require_local_bind = bool(self._local_address and not self._proxy_url and not is_loopback_url(cur_u))
-        try:
-            import curl_cffi  # type: ignore[import-not-found]
-            curl_opt_cls = getattr(curl_cffi, "CurlOpt", None)
-        except Exception:
-            curl_opt_cls = None
-
-        if require_local_bind:
-            ipres_opt = getattr(curl_opt_cls, "IPRESOLVE", None) if curl_opt_cls is not None else None
-            if ipres_opt is None:
-                raise RuntimeError("curl_cffi CurlOpt.IPRESOLVE unavailable for local_address binding")
-            opts[ipres_opt] = 2 if ":" in self._local_address else 1
-            if self._local_address not in ("0.0.0.0", "::"):
-                iface_opt = getattr(curl_opt_cls, "INTERFACE", None)
-                if iface_opt is not None:
-                    opts[iface_opt] = self._local_address
-
-        if stream and curl_opt_cls is not None:
-            conn_s, read_s = self._timeout_parts()
-            t_ms = getattr(curl_opt_cls, "TIMEOUT_MS", None)
-            if t_ms is not None:
-                opts[t_ms] = 0  # Disable total transfer deadline so multi-GB downloads never abort at 12s/30s
-            ct_ms = getattr(curl_opt_cls, "CONNECTTIMEOUT_MS", None)
-            if ct_ms is not None:
-                opts[ct_ms] = int(conn_s * 1000)
-            lsl = getattr(curl_opt_cls, "LOW_SPEED_LIMIT", None)
-            lst = getattr(curl_opt_cls, "LOW_SPEED_TIME", None)
-            if lsl is not None and lst is not None:
-                opts[lsl] = 1
-                opts[lst] = max(5, int(read_s))
-        return opts, require_local_bind
-
     def _sync_session_cookies(self, sess: Any, url: str) -> dict[str, str] | None:
         jar = getattr(self.cookies, "jar", self.cookies)
         now_ts = time.time()
@@ -1341,11 +1464,11 @@ class CurlCffiHttpClient:
                     if exp is not None and exp < now_ts:
                         continue
                     is_sec = bool(getattr(ck, "secure", False))
-                    if is_sec and not u_https:
-                        continue
                     dom_val = getattr(ck, "domain", "") or ""
                     path_val = getattr(ck, "path", "/") or "/"
                     try:
+                        # Load Secure cookies into libcurl's jar with secure=True regardless of hop-0 scheme
+                        # so libcurl enforces Secure on HTTP hops and still sends them after http->https redirects.
                         set_fn(ck.name, ck.value or "", domain=dom_val, path=path_val, secure=is_sec)
                     except TypeError:
                         # Do not insert Secure cookies without secure= support (prevents HTTPS->HTTP plaintext leak)
@@ -1405,15 +1528,33 @@ class CurlCffiHttpClient:
         cleaned: dict[str, str] = {}
         for k, v in merged.items():
             kl = k.lower()
-            # Avoid sending mismatched Chromium major-version / HeadlessChrome Sec-CH-UA headers alongside
-            # curl_cffi's impersonated Chrome TLS/HTTP2 profile (Cloudflare flags UA/CH vs TLS mismatches).
-            if self._impersonate and kl in _CFFI_CONFLICT_CH_KEYS:
-                continue
             if is_head_or_range and kl in _NAV_ONLY_HEADER_KEYS:
                 continue
-            if kl == "user-agent" and "HeadlessChrome/" in str(v):
-                v = str(v).replace("HeadlessChrome/", "Chrome/")
-            cleaned[k] = v
+            sv = str(v)
+            if kl == "user-agent" and "HeadlessChrome/" in sv:
+                sv = sv.replace("HeadlessChrome/", "Chrome/")
+            elif kl == "sec-ch-ua" and "HeadlessChrome" in sv:
+                sv = sv.replace("HeadlessChrome", "Google Chrome")
+            cleaned[k] = sv
+
+        # Keep User-Agent and Sec-CH-UA* 100% consistent under curl_cffi Chrome impersonation:
+        # if User-Agent is our generic default (without real browser Client Hints), let curl_cffi
+        # emit its own matching chrome154 User-Agent + Sec-CH-UA*. If a real Chromium UA was supplied
+        # without Sec-CH-UA*, synthesize matching Client Hints so curl_cffi never injects contradicting
+        # chrome154 / macOS hints alongside a Linux/Windows Chrome/13x UA.
+        if str(self._impersonate or "").lower().startswith("chrome"):
+            low_keys = {k.lower(): k for k in cleaned}
+            ua_key = low_keys.get("user-agent")
+            has_ch = "sec-ch-ua" in low_keys
+            if ua_key and not has_ch:
+                ua_val = cleaned[ua_key]
+                if ua_val == USER_AGENT:
+                    del cleaned[ua_key]
+                else:
+                    derived = _derive_chrome_client_hints(ua_val)
+                    for ck, cv in derived.items():
+                        if ck.lower() not in low_keys:
+                            cleaned[ck] = cv
         return cleaned
 
     def _send_with_redirects(
@@ -1429,6 +1570,7 @@ class CurlCffiHttpClient:
             if self._closed:
                 raise httpx.ConnectError("CurlCffiHttpClient is closed")
             self._in_flight += 1
+        returned_stream = False
         try:
             merged_hdrs = self._merge_headers(headers, method=method)
             req_hdrs, merged_jar = merge_cookie_header_into_jar(merged_hdrs, self.cookies, url)
@@ -1444,18 +1586,26 @@ class CurlCffiHttpClient:
                 if remote_origin and is_loopback_url(cur_u):
                     raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address")
                 extra_ck = self._sync_session_cookies(sess, cur_u)
-                hop_opts, req_local_bind = self._build_hop_curl_opts(cur_u, stream=stream)
                 conn_s, read_s = self._timeout_parts()
+                # curl_cffi natively maps tuple timeout=(conn, read) + stream=True to CONNECTTIMEOUT_MS +
+                # LOW_SPEED_LIMIT=1 + LOW_SPEED_TIME (no hard wall-clock TIMEOUT_MS cutoff!).
                 kw: dict[str, Any] = {
                     "headers": cur_hdrs,
                     "stream": stream,
-                    "timeout": None if stream else (conn_s, read_s),
+                    "timeout": (conn_s, read_s),
                     "allow_redirects": False,
                 }
                 if extra_ck:
                     kw["cookies"] = extra_ck
-                if hop_opts:
-                    kw["curl_options"] = hop_opts
+                # Avoid libcurl auto-injecting Accept-Encoding: gzip/br on binary streams or identity requests
+                ae_val = next((v for k, v in cur_hdrs.items() if k.lower() == "accept-encoding"), "")
+                if stream or ae_val.strip().lower() == "identity":
+                    kw["accept_encoding"] = None
+                if stream:
+                    kw["stream_buffer_chunks"] = 256
+                if self._local_address and not self._proxy_url and not is_loopback_url(cur_u):
+                    if self._local_address not in ("0.0.0.0", "::"):
+                        kw["interface"] = self._local_address
                 if self._proxy_url and not is_loopback_url(cur_u):
                     kw["proxies"] = {"http": self._proxy_url, "https": self._proxy_url}
                 else:
@@ -1468,15 +1618,16 @@ class CurlCffiHttpClient:
                     try:
                         raw = fn(cur_u, **kw)
                     except TypeError as te:
-                        msg = str(te)
-                        if "curl_options" in msg and "curl_options" in kw:
-                            if req_local_bind and not self._applied_setopt:
-                                raise RuntimeError("curl_cffi does not support local_address curl_options") from te
-                            kw_fb = dict(kw)
-                            kw_fb.pop("curl_options", None)
-                            raw = fn(cur_u, **kw_fb)
-                        else:
+                        # Older curl_cffi versions or mocks may not accept stream_buffer_chunks / accept_encoding / interface
+                        kw_fb = dict(kw)
+                        changed = False
+                        for opt_kw in ("stream_buffer_chunks", "accept_encoding"):
+                            if opt_kw in kw_fb and opt_kw in str(te):
+                                kw_fb.pop(opt_kw, None)
+                                changed = True
+                        if not changed:
                             raise
+                        raw = fn(cur_u, **kw_fb)
                 except Exception as exc:
                     raise _map_cffi_exception(exc) from exc
 
@@ -1521,23 +1672,15 @@ class CurlCffiHttpClient:
                     cur_u = next_u
                     continue
 
+                if stream:
+                    returned_stream = True
+                    return _CurlCffiStreamResponse(raw, final_u, on_close=self._release_in_flight)
                 return _CurlCffiStreamResponse(raw, final_u)
 
             raise httpx.TooManyRedirects(f"Exceeded redirect limit for {url}")
         finally:
-            sess_to_close: Any = None
-            with self._lock:
-                self._in_flight = max(0, self._in_flight - 1)
-                if self._closed and self._in_flight == 0 and self._sess is not None:
-                    sess_to_close = self._sess
-                    self._sess = None
-            if sess_to_close is not None:
-                close_fn = getattr(sess_to_close, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
+            if not returned_stream:
+                self._release_in_flight()
 
     def head(self, url: str, headers: dict[str, str] | None = None) -> _CurlCffiStreamResponse:
         resp = self._send_with_redirects("HEAD", url, headers=headers, stream=False)
@@ -1549,20 +1692,18 @@ class CurlCffiHttpClient:
 
     def close(self) -> None:
         sess_to_close: Any = None
+        share_to_close: Any = None
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            if self._in_flight == 0 and self._sess is not None:
+            if self._in_flight == 0:
                 sess_to_close = self._sess
+                share_to_close = self._curl_share
                 self._sess = None
-        if sess_to_close is not None:
-            close_fn = getattr(sess_to_close, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+                self._curl_share = None
+        if sess_to_close is not None or share_to_close is not None:
+            self._close_handles(sess_to_close, share_to_close)
 
     def __enter__(self) -> "CurlCffiHttpClient":
         self._ensure_session()
@@ -1655,7 +1796,13 @@ def probe_http(
             with cli.stream("GET", url, headers=req_hdrs) as stream_resp:
                 if stream_resp.status_code not in (400, 403, 405, 416, 501, 503):
                     info = extract_probe_info(stream_resp)
-                    if stream_resp.status_code == 200:
+                    if stream_resp.status_code == 206:
+                        # Drain the single Range byte so httpcore/CurlShare keeps the warm TCP+TLS socket pooled!
+                        try:
+                            stream_resp.read()
+                        except Exception:
+                            pass
+                    elif stream_resp.status_code == 200:
                         # Server ignored explicit Range: bytes=0-0 and returned full 200 OK
                         info["supports_range"] = False
                     return _attach_redirect_cookies(cli, info)
@@ -1688,6 +1835,11 @@ def probe_http(
                 with cli.stream("GET", probe_url, headers=req_hdrs) as stream_resp:
                     if 200 <= stream_resp.status_code < 300:
                         range_info = extract_probe_info(stream_resp)
+                        if stream_resp.status_code == 206:
+                            try:
+                                stream_resp.read()
+                            except Exception:
+                                pass
                         if not range_info["is_html"]:
                             merged = dict(head_info)
                             if range_info["status_code"] == 206:
@@ -1728,6 +1880,7 @@ def probe_http(
             eff_owned_cookies = cli_cookies
 
     can_cffi = bool(has_curl_cffi())
+    eff_cffi_imp = _infer_cffi_impersonate(req_base_headers.get("User-Agent") or user_agent)
     if (
         prefer_cffi
         and can_cffi
@@ -1744,6 +1897,7 @@ def probe_http(
                 timeout=httpx.Timeout(12.0, connect=8.0),
                 headers=req_base_headers,
                 cookies=eff_owned_cookies,
+                impersonate=eff_cffi_imp,
             ) as cffi_first_client:
                 cffi_first_info = _run_probe(cffi_first_client, {})
             if int(cffi_first_info.get("status_code") or 500) < 400 and not cffi_first_info.get("is_html"):
@@ -1811,6 +1965,7 @@ def probe_http(
                     timeout=httpx.Timeout(12.0, connect=8.0),
                     headers=req_base_headers,
                     cookies=eff_owned_cookies,
+                    impersonate=eff_cffi_imp,
                 ) as cffi_client:
                     cffi_info = _run_probe(cffi_client, {})
                 cffi_sc = int(cffi_info.get("status_code") or 500)
@@ -1861,7 +2016,7 @@ def detect_captcha_or_challenge(html_text: str, status_code: int = 200) -> str |
 
 
 _PROXY_CRED_RE = re.compile(
-    r"((?:https?|socks5h?|socks4a?)://)([^\s'\"<>/?#]+:[^\s'\"<>/?#]*)@",
+    r"((?:https?|socks5h?|socks4a?)://)([^\s'\"<>/?#@]+:[^\s'\"<>/?]*)@",
     re.IGNORECASE,
 )
 

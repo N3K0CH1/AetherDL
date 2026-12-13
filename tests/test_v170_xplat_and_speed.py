@@ -613,10 +613,10 @@ class V170CrossPlatformAndSpeedTests(unittest.TestCase):
     def test_end_game_tail_bisection_throttled_chunk0_speedup_and_pause_resume(self) -> None:
         """Idle workers dynamically bisect a throttled straggler chunk (`>= 4 MiB` remaining),
         finish significantly faster, and preserve 100% byte-exact SHA-256 across pause + resume!"""
-        self.assertEqual(DYNAMIC_SPLIT_MIN_BYTES, 4 * 1024 * 1024)
+        self.assertEqual(DYNAMIC_SPLIT_MIN_BYTES, 1 * 1024 * 1024)
 
-        # Unit check on _try_bisect_straggler exact midpoint & 4 MiB minimum threshold
-        below_thresh = [{"id": 0, "start": 0, "end": 4 * 1024 * 1024 - 2, "current": 0}]
+        # Unit check on _try_bisect_straggler exact midpoint & 1 MiB minimum threshold
+        below_thresh = [{"id": 0, "start": 0, "end": DYNAMIC_SPLIT_MIN_BYTES - 2, "current": 0}]
         self.assertIsNone(_try_bisect_straggler(below_thresh))
 
         at_thresh = [{"id": 0, "start": 0, "end": 8 * 1024 * 1024 - 1, "current": 2 * 1024 * 1024}]
@@ -854,7 +854,7 @@ class V170CrossPlatformAndSpeedTests(unittest.TestCase):
         """AppSettings supports up to 32 chunks, make_http_client enables TCP_NODELAY safely,
         and a 32-chunk parallel download completes with exact SHA-256 verification."""
         self.assertEqual(MAX_CHUNKS_PER_DOWNLOAD, 32)
-        self.assertEqual(AppSettings().chunks_per_download, 3)
+        self.assertEqual(AppSettings().chunks_per_download, 8)
         self.assertEqual(AppSettings.from_dict({"chunks_per_download": 32}).chunks_per_download, 32)
         self.assertEqual(AppSettings.from_dict({"chunks_per_download": 64}).chunks_per_download, 32)
         self.assertEqual(AppSettings.from_dict({"chunks_per_download": 0}).chunks_per_download, 1)

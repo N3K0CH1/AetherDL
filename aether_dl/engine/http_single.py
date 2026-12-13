@@ -33,6 +33,8 @@ from ..link_analyzer import normalize_share_url
 from ..mega_engine import parse_retry_after_header
 from ..net_utils import (
     USER_AGENT,
+    _derive_chrome_client_hints,
+    _infer_cffi_impersonate,
     _url_origin_tuple,
     apply_stream_tcp_nodelay,
     callable_accepts_kwarg,
@@ -65,6 +67,8 @@ from .constants import (
 )
 from .hooks import (
     _ensure_disk_space,
+    _fast_preallocate,
+    _is_http_client_mocked,
     is_file_host,
     load_cookie_jar,
     make_http_client,
@@ -76,7 +80,7 @@ class _HttpSingleAndProbeMixin:
     """HTTP header construction, host cap discovery, `_download_http` orchestrator, and single-stream runner."""
 
     def _adaptive_http_slice_bytes(self, transferred_bytes: int = 0) -> int:
-        if self._limiter._rate_bps > 0 or int(getattr(self.settings, "speed_limit_kbps", 0) or 0) > 0:
+        if self._limiter._rate_bps > 0:
             return self._limiter.effective_flush_bytes(transferred_bytes)
         if transferred_bytes >= 16 * 1024 * 1024:
             return HTTP_SLICE_MAX
@@ -93,82 +97,60 @@ class _HttpSingleAndProbeMixin:
         first_slice_cap: int = 0,
         remaining_fn: Callable[[], int] | None = None,
     ) -> Iterator[bytes]:
-        """Yield adaptively scaled slices (64 KiB throttled; 256 KiB -> 512 KiB -> 1 MiB unlimited).
+        """Yield zero-double-copy stream chunks directly into caller `wbuf` (saving ~2 MiB/MiB of heap churn).
 
-        Uses zero-decoder `iter_raw()` on `identity` streams, calls `remaining_fn` at most once per
-        incoming chunk, and flushes slow streams every ~80ms for smooth progress.
+        Uses zero-decoder `iter_raw()` on `identity` streams, enforces `remaining_fn` without prematurely
+        killing HTTP/1.1 `h11.EndOfMessage` keep-alive transitions, and caps piece sizes when rate-limited.
         """
-        transferred = max(0, int(initial_offset))
-        buf = bytearray()
         first_yielded = False
-        last_yield_ts = time.monotonic()
         use_raw = (
             isinstance(resp, httpx.Response)
             and callable(getattr(resp, "iter_raw", None))
+            and not getattr(resp, "is_stream_consumed", False)
+            and not getattr(resp, "is_closed", False)
+            and not hasattr(resp, "_content")
             and (resp.headers.get("content-encoding") or "").strip().lower() in ("", "identity")
         )
         raw_iter = resp.iter_raw() if use_raw else resp.iter_bytes()
-        try:
-            for chunk in raw_iter:
-                if not chunk:
-                    continue
-                rem_budget: int | None = None
-                if remaining_fn is not None:
-                    rem_budget = remaining_fn()
-                    if rem_budget <= 0:
-                        if buf:
-                            out = bytes(buf)
-                            buf.clear()
-                            yield out
-                        return
-                    if len(buf) + len(chunk) > rem_budget:
-                        keep_n = max(0, rem_budget - len(buf))
-                        if keep_n > 0:
-                            buf.extend(chunk[:keep_n])
-                        if buf:
-                            out = bytes(buf)
-                            buf.clear()
-                            yield out
-                        return
-                buf.extend(chunk)
-                while buf:
-                    target = self._adaptive_http_slice_bytes(transferred + len(buf))
-                    if not first_yielded and first_slice_cap > 0:
-                        target = min(target, first_slice_cap)
-                    if rem_budget is not None:
-                        target = min(target, max(1, rem_budget))
-                    now_ts = time.monotonic()
-                    if (
-                        len(buf) < target
-                        and (now_ts - last_yield_ts) < 0.08
-                        and not (stop_check is not None and stop_check())
-                    ):
-                        break
-                    take = min(len(buf), target)
-                    if take == len(buf):
-                        out = bytes(buf)
-                        buf.clear()
-                    else:
-                        out = bytes(buf[:take])
-                        del buf[:take]
-                    transferred += len(out)
-                    if rem_budget is not None:
-                        rem_budget -= len(out)
+        for chunk in raw_iter:
+            if not chunk:
+                continue
+            if stop_check is not None and stop_check():
+                return
+            if remaining_fn is not None:
+                rem_budget = remaining_fn()
+                if rem_budget <= 0:
+                    return
+                if len(chunk) > rem_budget:
+                    yield chunk[:rem_budget]
+                    return
+            # Sub-slice only when an explicit speed cap or initial probe cap is active and chunk exceeds it
+            piece_cap = 0
+            if not first_yielded and first_slice_cap > 0:
+                piece_cap = first_slice_cap
+            elif self._limiter._rate_bps > 0:
+                piece_cap = self._limiter.effective_flush_bytes(initial_offset)
+            if piece_cap > 0 and len(chunk) > piece_cap:
+                mv = memoryview(chunk)
+                off = 0
+                n_ch = len(chunk)
+                while off < n_ch:
+                    step = piece_cap if (not first_yielded and first_slice_cap > 0) else (
+                        self._limiter.effective_flush_bytes(initial_offset) if self._limiter._rate_bps > 0 else n_ch
+                    )
+                    if step <= 0:
+                        step = n_ch
+                    end_off = min(n_ch, off + step)
                     first_yielded = True
-                    last_yield_ts = now_ts
-                    yield out
+                    yield bytes(mv[off:end_off]) if (off > 0 or end_off < n_ch) else chunk
+                    off = end_off
                     if stop_check is not None and stop_check():
                         return
-                    if rem_budget is not None and rem_budget <= 0:
-                        return
-        except Exception:
-            if buf:
-                out = bytes(buf)
-                buf.clear()
-                yield out
-            raise
-        if buf:
-            yield bytes(buf)
+            else:
+                first_yielded = True
+                yield chunk
+                if stop_check is not None and stop_check():
+                    return
 
     def _http_headers(self, url: str, extra: dict[str, str] | None = None) -> dict[str, str]:
         headers = {
@@ -1163,6 +1145,13 @@ class _HttpSingleAndProbeMixin:
             self._emit_update()
 
         with open(_win_long_fs_path(part_path), mode, buffering=0) as fp:
+            if expected_total > 0:
+                try:
+                    _fast_preallocate(fp.fileno(), expected_total, keep_size=True)
+                except _InsufficientDiskSpaceError:
+                    raise
+                except Exception:
+                    pass
             try:
                 for data in chunk_iter:
                     if not data:
@@ -1209,34 +1198,66 @@ class _HttpSingleAndProbeMixin:
         cffi_curl_opts: dict[Any, Any] = {}
         curl_opt_cls = getattr(curl_cffi, "CurlOpt", None)
         if curl_opt_cls is not None:
-            buf_opt = getattr(curl_opt_cls, "BUFFERSIZE", None)
-            if buf_opt is not None:
-                cffi_curl_opts[buf_opt] = 524288
-            nodelay_opt = getattr(curl_opt_cls, "TCP_NODELAY", None)
-            if nodelay_opt is not None:
-                cffi_curl_opts[nodelay_opt] = 1
-            t_ms = getattr(curl_opt_cls, "TIMEOUT_MS", None)
-            if t_ms is not None:
-                cffi_curl_opts[t_ms] = 0
-            ct_ms = getattr(curl_opt_cls, "CONNECTTIMEOUT_MS", None)
-            if ct_ms is not None:
-                cffi_curl_opts[ct_ms] = 10000
-            lsl = getattr(curl_opt_cls, "LOW_SPEED_LIMIT", None)
-            lst = getattr(curl_opt_cls, "LOW_SPEED_TIME", None)
-            if lsl is not None and lst is not None:
-                cffi_curl_opts[lsl] = 1
-                cffi_curl_opts[lst] = 30
+            for opt_name, opt_val in (
+                ("BUFFERSIZE", 524288),
+                ("TCP_NODELAY", 1),
+                ("TCP_KEEPALIVE", 1),
+                ("TCP_KEEPIDLE", 15),
+                ("TCP_KEEPINTVL", 5),
+            ):
+                opt_k = getattr(curl_opt_cls, opt_name, None)
+                if opt_k is not None:
+                    cffi_curl_opts[opt_k] = opt_val
         if clean_local and not norm_cffi_proxy and not is_loopback_url(url):
             ipres_opt = getattr(curl_opt_cls, "IPRESOLVE", None) if curl_opt_cls is not None else None
             if ipres_opt is None:
                 return False, part_path
             cffi_curl_opts[ipres_opt] = 2 if ":" in clean_local else 1
-            if clean_local not in ("0.0.0.0", "::"):
-                iface_opt = getattr(curl_opt_cls, "INTERFACE", None)
-                if iface_opt is not None:
-                    cffi_curl_opts[iface_opt] = clean_local
+        eff_imp = _infer_cffi_impersonate(req_headers.get("User-Agent"))
+        # Keep Chrome User-Agent & Sec-CH-UA* consistent so curl_cffi never injects contradicting chrome154 hints
+        norm_req_headers = dict(req_headers)
+        if eff_imp == "chrome":
+            low_rk = {k.lower(): k for k in norm_req_headers}
+            ua_k = low_rk.get("user-agent")
+            if ua_k and "sec-ch-ua" not in low_rk:
+                if norm_req_headers[ua_k] == USER_AGENT:
+                    del norm_req_headers[ua_k]
+                else:
+                    for ck, cv in _derive_chrome_client_hints(norm_req_headers[ua_k]).items():
+                        if ck.lower() not in low_rk:
+                            norm_req_headers[ck] = cv
+        req_headers = norm_req_headers
+        cffi_share: Any = None
+        curl_share_cls = getattr(curl_cffi, "CurlShare", None)
+        if callable(curl_share_cls):
+            try:
+                cffi_share = curl_share_cls(connect=True, dns=True, ssl_session=True)
+            except Exception:
+                cffi_share = None
         try:
-            with curl_requests.Session(impersonate="chrome") as sess:
+            sess_kw: dict[str, Any] = {
+                "impersonate": eff_imp,
+                "trust_env": False,
+            }
+            if cffi_curl_opts:
+                sess_kw["curl_options"] = cffi_curl_opts
+            if cffi_share is not None:
+                sess_kw["curl_share"] = cffi_share
+            try:
+                sess_ctx = curl_requests.Session(**sess_kw)
+            except TypeError:
+                sess_kw.pop("curl_share", None)
+                if cffi_share is not None:
+                    try:
+                        cffi_share.close()
+                    except Exception:
+                        pass
+                    cffi_share = None
+                try:
+                    sess_ctx = curl_requests.Session(**sess_kw)
+                except TypeError:
+                    sess_ctx = curl_requests.Session(impersonate=eff_imp)
+            with sess_ctx as sess:
                 req_headers_clean, merged_cffi_jar = merge_cookie_header_into_jar(req_headers, cookies, url)
                 eff_jar_src = merged_cffi_jar if merged_cffi_jar is not None else cookies
                 if eff_jar_src is not None and eff_jar_src is not cookies:
@@ -1248,18 +1269,17 @@ class _HttpSingleAndProbeMixin:
                 elif cookies is not None:
                     jar = getattr(cookies, "jar", cookies)
                     now_ts = time.time()
-                    p_url = urlparse(url)
-                    u_https = p_url.scheme.lower() == "https"
                     set_fn = getattr(getattr(sess, "cookies", None), "set", None)
                     loaded_via_jar = False
                     if callable(set_fn):
+                        req_is_https = urlparse(url).scheme.lower() == "https"
                         try:
                             for ck in jar:
                                 exp = getattr(ck, "expires", None)
                                 if exp is not None and exp < now_ts:
                                     continue
                                 is_sec = bool(getattr(ck, "secure", False))
-                                if is_sec and not u_https:
+                                if is_sec and not req_is_https:
                                     continue
                                 dom_val = getattr(ck, "domain", "") or ""
                                 path_val = getattr(ck, "path", "/") or "/"
@@ -1314,18 +1334,18 @@ class _HttpSingleAndProbeMixin:
                         cffi_cookies = _match_jar_for(url)
                 else:
                     loaded_via_jar = False
-                get_kwargs: dict[str, Any] = {"headers": req_headers, "stream": True, "timeout": None}
+                # Native tuple timeout=(10, 30) on stream=True maps to CONNECTTIMEOUT_MS + LOW_SPEED_LIMIT/TIME (no hard wall-clock cap!)
+                get_kwargs: dict[str, Any] = {
+                    "headers": req_headers,
+                    "stream": True,
+                    "timeout": (10.0, 30.0),
+                    "accept_encoding": None,
+                    "stream_buffer_chunks": 256,
+                }
+                if clean_local and not norm_cffi_proxy and not is_loopback_url(url) and clean_local not in ("0.0.0.0", "::"):
+                    get_kwargs["interface"] = clean_local
                 if cffi_cookies:
                     get_kwargs["cookies"] = cffi_cookies
-                applied_setopt = False
-                if cffi_curl_opts:
-                    sess_curl = getattr(sess, "curl", None)
-                    setopt_fn = getattr(sess_curl, "setopt", None)
-                    if callable(setopt_fn):
-                        for opt_k, opt_v in cffi_curl_opts.items():
-                            setopt_fn(opt_k, opt_v)
-                        applied_setopt = True
-                    get_kwargs["curl_options"] = dict(cffi_curl_opts)
                 if norm_cffi_proxy and not is_loopback_url(url):
                     get_kwargs["proxies"] = {"http": norm_cffi_proxy, "https": norm_cffi_proxy}
                 else:
@@ -1345,16 +1365,15 @@ class _HttpSingleAndProbeMixin:
                         return sess.get(target_u, **kw)
                     except TypeError as cffi_te:
                         msg = str(cffi_te)
-                        if "allow_redirects" in msg and "allow_redirects" in kw:
-                            kw_fb = dict(kw)
-                            kw_fb.pop("allow_redirects", None)
+                        kw_fb = dict(kw)
+                        changed = False
+                        for opt_kw in ("allow_redirects", "stream_buffer_chunks", "accept_encoding"):
+                            if opt_kw in kw_fb and opt_kw in msg:
+                                kw_fb.pop(opt_kw, None)
+                                changed = True
+                        if changed:
                             return _cffi_call_once(target_u, kw_fb)
-                        if not cffi_curl_opts or "curl_options" not in msg:
-                            return None
-                        if not applied_setopt and bool(clean_local and not norm_cffi_proxy and not is_loopback_url(target_u)):
-                            return None
-                        kw.pop("curl_options", None)
-                        return _cffi_call_once(target_u, kw)
+                        return None
 
                 def _cffi_get() -> Any:
                     """Issue curl_cffi GET, validating every redirect hop BEFORE connecting to block remote -> loopback SSRF."""
@@ -1490,10 +1509,9 @@ class _HttpSingleAndProbeMixin:
                     expected_total = (written + stream_len) if (append_mode and stream_len > 0) else stream_len
                     if expected_total > 0:
                         _ensure_disk_space(part_path.parent, expected_total, already_allocated=written)
-                    cffi_chunk_sz = 65536 if self._limiter._rate_bps > 0 else 524288
                     final_written = self._consume_single_stream_chunks(
                         download_id,
-                        resp.iter_content(chunk_size=cffi_chunk_sz),
+                        resp.iter_content(),
                         part_path,
                         append_mode,
                         written,
@@ -1524,6 +1542,12 @@ class _HttpSingleAndProbeMixin:
                     raise
                 raise RuntimeError(f"curl_cffi stream interrupted: {exc}") from exc
             return False, part_path
+        finally:
+            if cffi_share is not None:
+                try:
+                    cffi_share.close()
+                except Exception:
+                    pass
 
     def _run_single_stream_http(
         self,
@@ -1562,7 +1586,8 @@ class _HttpSingleAndProbeMixin:
             self._http_headers(url, extra_headers), cookies, url
         )
         cffi_stream_mocked = hasattr(getattr(self, "_try_curl_cffi_stream", None), "_mock_name")
-        http_client_mocked = hasattr(make_http_client, "_mock_name")
+        http_client_mocked = _is_http_client_mocked()
+        eff_cffi_imp = _infer_cffi_impersonate((extra_headers or {}).get("User-Agent"))
         use_cffi_single = bool(
             has_curl_cffi()
             and not cffi_stream_mocked
@@ -1580,6 +1605,7 @@ class _HttpSingleAndProbeMixin:
                 follow_redirects=True,
                 timeout=httpx.Timeout(30.0, connect=10.0),
                 cookies=eff_cookies,
+                impersonate=eff_cffi_imp,
             )
             if use_cffi_single
             else make_http_client(
@@ -1708,7 +1734,7 @@ class _HttpSingleAndProbeMixin:
                                 url, extra_headers = refreshed_pair
                                 url_refreshed = True
                                 continue
-                        if resp.status_code == 403 and not prefer_cffi_first:
+                        if resp.status_code in (403, 503) and not prefer_cffi_first and not use_cffi_single:
                             cffi_ok, part_path = self._try_curl_cffi_stream(
                                 download_id,
                                 url,
@@ -1725,6 +1751,7 @@ class _HttpSingleAndProbeMixin:
                                 local_address=local_address,
                             )
                             if cffi_ok:
+                                self.mark_cffi_tls_host(url, host_key)
                                 break
                         # If a host rejects a Range resume with 403/416 (or repeatedly rejects Range with 503 after
                         # transient retries), probe once without Range BEFORE touching .aetherpart or SQLite (so

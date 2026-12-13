@@ -29,6 +29,7 @@ from ..fs_io import (
 )
 from ..mega_engine import parse_retry_after_header
 from ..net_utils import (
+    _infer_cffi_impersonate,
     _url_origin_tuple,
     apply_stream_tcp_nodelay,
     has_curl_cffi,
@@ -56,6 +57,7 @@ from .hooks import (
     _ensure_disk_space,
     _fast_preallocate,
     _get_o_binary,
+    _is_http_client_mocked,
     _try_bisect_straggler,
     make_http_client,
 )
@@ -329,14 +331,16 @@ class _HttpMultiChunkMixin:
                                 coord.notify_all()
                                 return True
 
+                            cold_retry = 0
                             while True:
                                 with chunk_lock:
                                     pos = c["current"]
                                     end = c["end"]
                                 if pos > end or chunk_stop():
                                     break
+                                req_end = end
                                 headers = dict(base_hdrs)
-                                headers["Range"] = f"bytes={pos}-{end}"
+                                headers["Range"] = f"bytes={pos}-{req_end}"
                                 if if_range_val and reuse_chunks:
                                     headers["If-Range"] = if_range_val
                                 marked_healthy = False
@@ -518,7 +522,7 @@ class _HttpMultiChunkMixin:
                                                 wbuf,
                                                 io_fallback_lock=io_fallback_lock,
                                                 meter=meter,
-                                                on_written=_on_mc_head_written if chunk_idx == 0 else None,
+                                                on_written=_on_mc_head_written if (chunk_idx == 0 and not mc_head_done[0]) else None,
                                             )
                                             _cached_end = end
                                             if had_bytes:
@@ -589,7 +593,10 @@ class _HttpMultiChunkMixin:
                                                     or (time.monotonic() - last_flush) >= 0.1
                                                     or (pos + len(wbuf)) > end
                                                 ):
-                                                    if _flush_mc():
+                                                    # Only break early if chunk was bisected (end < req_end); when end == req_end,
+                                                    # let the loop advance 1 step to StopIteration so h11 consumes EndOfMessage
+                                                    # and returns the warm keep-alive socket to the pool!
+                                                    if _flush_mc() and end < req_end:
                                                         break
                                             _flush_mc()
                                         finally:
@@ -633,6 +640,10 @@ class _HttpMultiChunkMixin:
                                         if was_self_ok_c and steal_retry < 1:
                                             steal_retry += 1
                                             self._sleep_interruptible(0.08, chunk_stop)
+                                            continue
+                                        if not was_self_ok_c and cold_retry < 1:
+                                            cold_retry += 1
+                                            self._sleep_interruptible(0.12, chunk_stop)
                                             continue
                                         if _yield_chunk_to_survivors():
                                             yielded_chunk = True
@@ -843,7 +854,8 @@ class _HttpMultiChunkMixin:
             self._http_headers(url, extra_headers), cookies, url
         )
         cffi_stream_mocked = hasattr(getattr(self, "_try_curl_cffi_stream", None), "_mock_name")
-        http_client_mocked = hasattr(make_http_client, "_mock_name")
+        http_client_mocked = _is_http_client_mocked()
+        eff_sf_imp = _infer_cffi_impersonate((extra_headers or {}).get("User-Agent"))
         start_with_cffi = bool(
             has_curl_cffi()
             and not cffi_stream_mocked
@@ -874,6 +886,7 @@ class _HttpMultiChunkMixin:
                     follow_redirects=True,
                     timeout=timeout,
                     cookies=cli_cookies,
+                    impersonate=eff_sf_imp,
                 )
             kw_mc: dict[str, Any] = {
                 "proxy_url": proxy_url,
@@ -920,6 +933,10 @@ class _HttpMultiChunkMixin:
                                     exact=exact_hdr,
                                 )
                             if resp0.status_code == 429:
+                                # During live pre-intercept verdict, fail fast on 429 (often slot contention behind
+                                # Chromium's paused Response socket) instead of sleeping/setting a 300s quota cooldown!
+                                if self._has_preintercept_verdict(download_id):
+                                    raise _PermanentHttpError("HTTP 429 slot busy during pre-intercept")
                                 hdrs = dict(resp0.headers)
                                 wait_s, exact_hdr = parse_retry_after_header(hdrs)
                                 if exact_hdr and wait_s < 60 and burst_429_retries < 2:
@@ -1020,6 +1037,9 @@ class _HttpMultiChunkMixin:
                             if resp0.status_code in (400, 401, 403, 404, 410, 451):
                                 raise _PermanentHttpError(f"HTTP {resp0.status_code} while downloading")
                             if resp0.status_code >= 400:
+                                if resp0.status_code == 503 and self._has_preintercept_verdict(download_id):
+                                    # Fail fast on 503 during pre-intercept verdict (avoid 9s retry > 8s timeout)
+                                    raise _PermanentHttpError("HTTP 503 slot busy during pre-intercept")
                                 raise RuntimeError(f"HTTP {resp0.status_code} while downloading")
 
                             raw_cdisp = resp0.headers.get("content-disposition") or ""
@@ -1252,8 +1272,9 @@ class _HttpMultiChunkMixin:
                                                 end = c["end"]
                                             if pos > end or worker_stop():
                                                 break
+                                            req_end_w = end
                                             hdrs_w = dict(stream_hdrs_no_ck)
-                                            hdrs_w["Range"] = f"bytes={pos}-{end}"
+                                            hdrs_w["Range"] = f"bytes={pos}-{req_end_w}"
                                             marked = False
                                             try:
                                                 if cli_w is None:
@@ -1339,9 +1360,11 @@ class _HttpMultiChunkMixin:
                                                     marked = True
                                                     wbuf_w = bytearray()
                                                     last_flush_w = time.monotonic()
+                                                    _cached_bver_w = coord_sf.bisect_version
+                                                    _cached_end_w = end
 
                                                     def _flush_w() -> bool:
-                                                        nonlocal pos, end, last_flush_w
+                                                        nonlocal pos, end, last_flush_w, _cached_end_w
                                                         had_w = bool(wbuf_w)
                                                         pos, end, fin_w = coord_sf.flush_coalesced_buffer(
                                                             fd,
@@ -1351,12 +1374,19 @@ class _HttpMultiChunkMixin:
                                                             io_fallback_lock=io_fallback_lock,
                                                             meter=meter,
                                                         )
+                                                        _cached_end_w = end
                                                         if had_w:
                                                             last_flush_w = time.monotonic()
                                                         return fin_w
 
                                                     def _rem_budget_w() -> int:
-                                                        return coord_sf.remaining_bytes_for(c_idx, pos + len(wbuf_w))
+                                                        nonlocal _cached_bver_w, _cached_end_w
+                                                        cur_bv = coord_sf.bisect_version
+                                                        if cur_bv != _cached_bver_w:
+                                                            with state_lock:
+                                                                _cached_end_w = c["end"]
+                                                                _cached_bver_w = coord_sf.bisect_version
+                                                        return max(0, (_cached_end_w - (pos + len(wbuf_w))) + 1)
 
                                                     try:
                                                         for data_w in self._iter_http_stream(
@@ -1370,8 +1400,11 @@ class _HttpMultiChunkMixin:
                                                             if worker_stop():
                                                                 _flush_w()
                                                                 return
-                                                            with state_lock:
-                                                                end = c["end"]
+                                                            if coord_sf.bisect_version != _cached_bver_w:
+                                                                with state_lock:
+                                                                    _cached_end_w = c["end"]
+                                                                    _cached_bver_w = coord_sf.bisect_version
+                                                            end = _cached_end_w
                                                             rem_w = (end - (pos + len(wbuf_w))) + 1
                                                             if rem_w <= 0:
                                                                 _flush_w()
@@ -1393,7 +1426,7 @@ class _HttpMultiChunkMixin:
                                                                 or (time.monotonic() - last_flush_w) >= 0.1
                                                                 or (pos + len(wbuf_w)) > end
                                                             ):
-                                                                if _flush_w():
+                                                                if _flush_w() and end < req_end_w:
                                                                     break
                                                         _flush_w()
                                                     finally:
@@ -1612,11 +1645,14 @@ class _HttpMultiChunkMixin:
                                             tail_c = chunks[tail_id]
                                             pos_p = last_start
                                             end_p = total_bytes - 1
+                                            req_end_p = total_bytes - 1
                                             wbuf_p = bytearray()
                                             last_flush_p = time.monotonic()
+                                            _cached_bver_p = coord_sf.bisect_version
+                                            _cached_end_p = end_p
 
                                             def _flush_p() -> bool:
-                                                nonlocal pos_p, end_p, last_flush_p
+                                                nonlocal pos_p, end_p, last_flush_p, _cached_end_p
                                                 had_p = bool(wbuf_p)
                                                 pos_p, end_p, fin_p = coord_sf.flush_coalesced_buffer(
                                                     fd,
@@ -1626,12 +1662,19 @@ class _HttpMultiChunkMixin:
                                                     io_fallback_lock=io_fallback_lock,
                                                     meter=meter,
                                                 )
+                                                _cached_end_p = end_p
                                                 if had_p:
                                                     last_flush_p = time.monotonic()
                                                 return fin_p
 
                                             def _rem_budget_p() -> int:
-                                                return coord_sf.remaining_bytes_for(tail_id, pos_p + len(wbuf_p))
+                                                nonlocal _cached_bver_p, _cached_end_p
+                                                cur_bv = coord_sf.bisect_version
+                                                if cur_bv != _cached_bver_p:
+                                                    with state_lock:
+                                                        _cached_end_p = tail_c["end"]
+                                                        _cached_bver_p = coord_sf.bisect_version
+                                                return max(0, (_cached_end_p - (pos_p + len(wbuf_p))) + 1)
 
                                             try:
                                                 for data_p in self._iter_http_stream(
@@ -1645,8 +1688,11 @@ class _HttpMultiChunkMixin:
                                                     if worker_stop():
                                                         _flush_p()
                                                         return
-                                                    with state_lock:
-                                                        end_p = tail_c["end"]
+                                                    if coord_sf.bisect_version != _cached_bver_p:
+                                                        with state_lock:
+                                                            _cached_end_p = tail_c["end"]
+                                                            _cached_bver_p = coord_sf.bisect_version
+                                                    end_p = _cached_end_p
                                                     rem_p = (end_p - (pos_p + len(wbuf_p))) + 1
                                                     if rem_p <= 0:
                                                         _flush_p()
@@ -1668,7 +1714,7 @@ class _HttpMultiChunkMixin:
                                                         or (time.monotonic() - last_flush_p) >= 0.1
                                                         or (pos_p + len(wbuf_p)) > end_p
                                                     ):
-                                                        if _flush_p():
+                                                        if _flush_p() and end_p < req_end_p:
                                                             break
                                                 _flush_p()
                                             finally:
@@ -1815,18 +1861,22 @@ class _HttpMultiChunkMixin:
                                         if res_enc is not None or len(head_buf) >= 8192:
                                             head_checked[0] = True
 
+                            _cached_bver_0 = coord_sf.bisect_version
+                            _cached_end_0 = total_bytes - 1
+
                             def _flush0() -> bool:
-                                nonlocal pos0, last_flush0
+                                nonlocal pos0, last_flush0, _cached_end_0
                                 had0 = bool(wbuf0)
-                                pos0, _, fin0 = coord_sf.flush_coalesced_buffer(
+                                pos0, end0_now, fin0 = coord_sf.flush_coalesced_buffer(
                                     fd,
                                     0,
                                     pos0,
                                     wbuf0,
                                     io_fallback_lock=io_fallback_lock,
                                     meter=meter,
-                                    on_written=_on_sf_head_written,
+                                    on_written=_on_sf_head_written if not head_checked[0] else None,
                                 )
+                                _cached_end_0 = end0_now
                                 if had0:
                                     last_flush0 = time.monotonic()
                                     if pos0 >= min(8192, total_bytes) and tail_ready[0] and not tail_checked[0]:
@@ -1834,7 +1884,13 @@ class _HttpMultiChunkMixin:
                                 return fin0
 
                             def _rem_budget_0() -> int:
-                                return coord_sf.remaining_bytes_for(0, pos0 + len(wbuf0))
+                                nonlocal _cached_bver_0, _cached_end_0
+                                cur_bv = coord_sf.bisect_version
+                                if cur_bv != _cached_bver_0:
+                                    with state_lock:
+                                        _cached_end_0 = chunks[0]["end"]
+                                        _cached_bver_0 = coord_sf.bisect_version
+                                return max(0, (_cached_end_0 - (pos0 + len(wbuf0))) + 1)
 
                             try:
                                 try:
@@ -1851,8 +1907,11 @@ class _HttpMultiChunkMixin:
                                         if worker_stop():
                                             _flush0()
                                             break
-                                        with state_lock:
-                                            cur_end0 = chunks[0]["end"]
+                                        if coord_sf.bisect_version != _cached_bver_0:
+                                            with state_lock:
+                                                _cached_end_0 = chunks[0]["end"]
+                                                _cached_bver_0 = coord_sf.bisect_version
+                                        cur_end0 = _cached_end_0
                                         rem0 = (cur_end0 - (pos0 + len(wbuf0))) + 1
                                         if rem0 <= 0:
                                             _flush0()
@@ -1864,7 +1923,7 @@ class _HttpMultiChunkMixin:
                                             _flush0()
                                             break
                                         wbuf0.extend(data0)
-                                        # Brief 50ms yield on small files (<8 MiB) so fast/local servers split cleanly before conn0 finishes
+                                        # Brief yield on small files (<8 MiB) so fast/local servers split cleanly before conn0 finishes
                                         need_probe_wait = can_probe and not waited_probe and total_bytes < 8 * 1024 * 1024 and (pos0 + len(wbuf0)) >= 65536
                                         if (
                                             need_probe_wait
@@ -1876,7 +1935,7 @@ class _HttpMultiChunkMixin:
                                                 break
                                             if need_probe_wait:
                                                 waited_probe = True
-                                                probe_settled_ev.wait(timeout=0.15 if os.name == "nt" else 0.05)
+                                                probe_settled_ev.wait(timeout=0.06 if os.name == "nt" else 0.04)
                                     _flush0()
                                 except Exception as exc0:
                                     if wbuf0:

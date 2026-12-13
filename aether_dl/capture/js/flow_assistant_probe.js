@@ -560,7 +560,7 @@
       const pLow = (u.pathname || '/').toLowerCase();
       if (DISALLOWED_PATH_RE.test(pLow)) return false;
       if (sameFamily(th, locHost)) return true;
-      if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(th) && /^\/(?:d|dl|files|download)(?:\/|$)/.test(pLow)) {
+      if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(th) && /^\/(?:d|dl|files|download|cgi-bin\/dl\.cgi)(?:\/|$)/.test(pLow)) {
         return true;
       }
       if (CDN_DOMAINS.some((d) => th === d || th.endsWith('.' + d))) return true;
@@ -686,7 +686,9 @@
         hrefInspect = hostPrefix + pathForInspect + (u.search || '') + (u.hash || '');
       } catch (_) {}
     }
-    const rawHay = (label + ' ' + cls + ' ' + id + ' ' + nameAttr + ' ' + hrefInspect).replace(/([a-z])([A-Z])/g, '$1 $2');
+    // Strip filenames like "App_Pro.zip" / "FastTrack.rar" from label before testing BANNED_TOKEN_RE
+    const labelNoFilename = label.replace(/\b[\w.-]+\.(?:zip|rar|7z|tar|gz|xz|zst|iso|exe|msi|dmg|deb|rpm|apk|mp4|mkv|webm|mp3|flac|pdf|epub|bin)\b/gi, ' ');
+    const rawHay = (labelNoFilename + ' ' + cls + ' ' + id + ' ' + nameAttr + ' ' + hrefInspect).replace(/([a-z])([A-Z])/g, '$1 $2');
     const hay = rawHay.toLowerCase();
     for (let i = 0; i < BANNED_SUBSTRINGS.length; i++) {
       if (hay.includes(BANNED_SUBSTRINGS[i])) return false;
@@ -980,7 +982,7 @@
   // 2. XFileSharing (XFS) Family (including fileq, katfile, send.cm, uploady, datanodes, etc.)
   if (isXfsHost) {
     const xfsFinal = tryClickSelectors(
-      ['a#dl_link', 'a.download-btn', 'a[href*="/d/"]'],
+      ['a#dl_link', 'a.download-btn', 'a[href*="/d/"]', 'a[href*="/cgi-bin/dl.cgi"]'],
       'xfs_final_link',
       (el) => {
         const href = (el.getAttribute('href') || '').trim();
@@ -1159,7 +1161,7 @@
   const DOWNLOAD_WITH_META_RE = /^(?:free\s+|direct\s+|slow\s+)?download(?:\s+(?:now|file|anyway))?(?:\s+[^\s]{1,60})?(?:\s*\([\d.,]+\s*[kmgtp]?i?b\))?$/i;
   const CONTINUE_STEP_RE = /^(?:continue|proceed|next\s*step|go\s+to\s+download|i\s+want\s+to\s+download|get\s+file|direct\s+link|click\s+here|restart\s+download|manual\s+download|mirror\s*1)$/i;
   const STRONG_ATTR_RE = /(?:^|[^a-z])(?:download[-_ ]?btn|dl[-_ ]?(?:btn|link|button|free)|btn[-_ ]?(?:download|dl|free)|method[-_ ]?free|free[-_ ]?download|slow[-_ ]?download|downloadbutton|downloadbtn|uc[-_ ]?download[-_ ]?link|create[-_ ]?link|generate[-_ ]?link|direct[-_ ]?download)(?:$|[^a-z])/i;
-  const DOWNLOAD_HREF_HINT_RE = /(?:\/(?:d|dl|download|downloads|get|file-download|api\/files?)\/|[?&](?:download|dl|attachment|token|key)=)/i;
+  const DOWNLOAD_HREF_HINT_RE = /(?:\/(?:d|dl|download|downloads|get|file-download|api\/files?|cgi-bin\/dl\.cgi)\/|[?&](?:download|dl|attachment|token|key)=)/i;
   const FILE_FORM_HIDDEN_RE = /^(?:op|id|file_id|fileid|file|hash|rand|token|_token|method_free|dl|key|code|fname)$/i;
 
   const isDownloadPostForm = (form) => {

@@ -159,10 +159,12 @@ _PREINTERCEPT_NON_DL_SEGMENTS: frozenset[str] = frozenset({
 })
 _PREINTERCEPT_HTML_EXTS = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
 _PREINTERCEPT_BIN_EXTS = (
-    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2",
-    ".iso", ".dmg", ".exe", ".msi", ".deb", ".rpm", ".apk", ".appimage", ".bin",
-    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".mp3", ".flac", ".wav", ".m4a",
-    ".pdf", ".epub", ".pkg",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".zst", ".lz4",
+    ".iso", ".img", ".dmg", ".exe", ".msi", ".deb", ".rpm", ".apk", ".appimage", ".flatpak",
+    ".bin", ".run", ".jar", ".whl", ".pkg",
+    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".flv", ".wmv", ".ts",
+    ".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus", ".aac",
+    ".pdf", ".epub", ".cbz", ".cbr",
 )
 _PREINTERCEPT_HTML_SUBDOMAINS = (
     "www.",
@@ -177,7 +179,7 @@ _PREINTERCEPT_HTML_SUBDOMAINS = (
     "login.",
 )
 _PREINTERCEPT_SERVER_SUBDOMAIN_RE = re.compile(
-    r"^(?:(?:pr|dl|fs|cdn|store|storage|download|files|get|srv|server|node|edge)\d*|[a-z]\d+|[a-z]-\d*)[.-]"
+    r"^(?:(?:pr|dl|fs|cdn|store|storage|download|files|get|srv|server|node|edge|sv|st|hd|up|ww|box|vol|disk|data|direct|free|fast|ddl|fq|de|nl|fr|uk|sg|jp|eu|us)\d+|[a-z]{1,2}\d+|[a-z]-\d*|(?:pr|dl|fs|cdn|store|storage|download|files|srv|server|node|edge))[.-]"
 )
 _PREINTERCEPT_SAME_HOST_DL_RE = re.compile(r"^/download/([a-z0-9_-]{4,})/?$")
 _PREINTERCEPT_TRAILING_DL_RE = re.compile(r"^/[a-z0-9_-]{4,}/download/?$")
@@ -393,10 +395,12 @@ def is_preintercept_download_url(
     if same_site and host != orig_host and is_server_sub and path_low != "/" and not non_file_api_tail:
         return True
     if orig_host and host != orig_host and is_server_sub and not non_file_api_tail and (
-        "/dl/" in path_low or "/download" in path_low or "/d/" in path_low or "/get/" in path_low or has_token_query
+        "/dl/" in path_low or "/download" in path_low or "/d/" in path_low or "/get/" in path_low or "/cgi-bin/dl.cgi" in path_low or has_token_query
     ):
         return True
 
+    if "/cgi-bin/dl.cgi/" in path_low or path_low.endswith("/cgi-bin/dl.cgi"):
+        return True
     if path_low.startswith(("/api/file/", "/api/files/")) and not non_file_api_tail:
         return True
     if same_site and orig_host:
@@ -415,19 +419,20 @@ def is_preintercept_download_url(
             or "/dl/" in path_low
             or "/d/" in path_low
             or "/get/" in path_low
+            or "/cgi-bin/dl.cgi" in path_low
             or has_token_query
         ):
             return True
 
     if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", host) and (
-        "/d/" in path_low or "/dl/" in path_low or "/files/" in path_low or "/download" in path_low
+        "/d/" in path_low or "/dl/" in path_low or "/files/" in path_low or "/download" in path_low or "/cgi-bin/dl.cgi" in path_low
     ):
         return True
 
     if is_redirect:
         if same_site and cur_host and host != cur_host and is_server_sub:
             return True
-        if "/download" in path_low or "/dl/" in path_low or "/d/" in path_low or "/cdn" in path_low or has_token_query:
+        if "/download" in path_low or "/dl/" in path_low or "/d/" in path_low or "/cdn" in path_low or "/cgi-bin/dl.cgi" in path_low or has_token_query:
             return True
         if (redirect_from_method or "").upper() == "POST":
             prev_parsed = urlparse(redirect_from_url or "")
@@ -435,9 +440,9 @@ def is_preintercept_download_url(
             prev_path = (prev_parsed.path or "/").lower()
             if (
                 prev_host
-                and host != prev_host
                 and not host.startswith("www.")
                 and path_low != "/"
+                and (host != prev_host or (path_low != prev_path and ("/d/" in path_low or "/dl/" in path_low or "/cgi-bin/dl.cgi" in path_low or "/files/" in path_low or has_token_query or path_low.endswith(_PREINTERCEPT_BIN_EXTS) or is_split_ext)))
                 and not any(tok in prev_path for tok in ("/captcha", "/login", "/auth", "/verify", "/register"))
                 and not path_low.startswith(("/login", "/auth", "/register", "/captcha", "/verify", "/account", "/user"))
             ):
@@ -801,9 +806,17 @@ def _cookie_header_for_url(cookies: list[dict[str, Any]], url: str) -> str:
         name = str(c.get("name") or "")
         if not name:
             continue
-        domain = str(c.get("domain") or "").lower().lstrip(".")
-        if not domain or (req_host != domain and not req_host.endswith(f".{domain}")):
+        raw_dom = str(c.get("domain") or "").lower()
+        domain = raw_dom.lstrip(".")
+        if not domain:
             continue
+        is_sub = raw_dom.startswith(".") or bool(c.get("domain_initial_dot"))
+        if is_sub:
+            if req_host != domain and not req_host.endswith(f".{domain}"):
+                continue
+        else:
+            if req_host != domain:
+                continue
         cpath = str(c.get("path") or "/") or "/"
         if cpath != "/" and not (
             req_path == cpath
@@ -1050,20 +1063,69 @@ def classify_cdp_response_download(
     return out
 
 
+def _cookie_jar_from_exported(exported_cookies: list[dict[str, Any]] | None) -> Any:
+    """Build an http.cookiejar.CookieJar from exported capture cookies for multi-hop probe redirects."""
+    if not exported_cookies:
+        return None
+    import http.cookiejar
+
+    jar = http.cookiejar.CookieJar()
+    now = time.time()
+    for c in exported_cookies:
+        name = str(c.get("name") or "")
+        raw_dom = str(c.get("domain") or "").strip().lower()
+        if not name or not raw_dom:
+            continue
+        try:
+            exp_f = float(c.get("expires") or 0)
+            exp = int(exp_f) if exp_f > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            exp = None
+        if exp is not None and exp < now:
+            continue
+        is_sub = raw_dom.startswith(".")
+        ck = http.cookiejar.Cookie(
+            version=0,
+            name=name,
+            value=str(c.get("value") or ""),
+            port=None,
+            port_specified=False,
+            domain=raw_dom,
+            domain_specified=is_sub,
+            domain_initial_dot=is_sub,
+            path=str(c.get("path") or "/") or "/",
+            path_specified=True,
+            secure=bool(c.get("secure")),
+            expires=exp,
+            discard=exp is None,
+            comment=None,
+            comment_url=None,
+            rest={},
+            rfc2109=False,
+        )
+        jar.set_cookie(ck)
+    return jar
+
+
 def _probe_with_optional_proxy(
     url: str,
     *,
     extra_headers: dict[str, str] | None = None,
     user_agent: str = USER_AGENT,
     proxy_url: str = "",
+    exported_cookies: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Call `probe_http` forwarding `proxy_url` and `allow_cffi_fallback` when supported."""
+    """Call `probe_http` forwarding `proxy_url`, `cookies`, and `allow_cffi_fallback` when supported."""
     probe_fn = _wc_attr("probe_http", probe_http, _ORIG_PROBE_HTTP, "aether_dl.net_utils")
     clean_proxy = (proxy_url or "").strip()
     kw: dict[str, Any] = {
         "extra_headers": extra_headers,
         "user_agent": user_agent,
     }
+    if exported_cookies and callable_accepts_kwarg(probe_fn, "cookies"):
+        jar = _cookie_jar_from_exported(exported_cookies)
+        if jar is not None:
+            kw["cookies"] = jar
     if clean_proxy and callable_accepts_kwarg(probe_fn, "proxy_url"):
         kw["proxy_url"] = clean_proxy
     if callable_accepts_kwarg(probe_fn, "allow_cffi_fallback"):

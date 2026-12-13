@@ -94,20 +94,15 @@ class TestV189CurlCffiAndFileqCapture(unittest.TestCase):
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(b"".join(resp.iter_bytes()), b"DATA")
 
-        # Streaming MUST disable libcurl's total-transfer TIMEOUT_MS cutoff and use LOW_SPEED_LIMIT/TIME
-        self.assertIsNone(captured_kwargs.get("timeout"))
-        co = captured_kwargs.get("curl_options") or {}
-        if has_curl_cffi():
-            from curl_cffi import CurlOpt
-
-            self.assertEqual(co.get(CurlOpt.TIMEOUT_MS), 0)
-            self.assertEqual(co.get(CurlOpt.CONNECTTIMEOUT_MS), 8000)
-            self.assertEqual(co.get(CurlOpt.LOW_SPEED_LIMIT), 1)
-            self.assertEqual(co.get(CurlOpt.LOW_SPEED_TIME), 15)
+        # Streaming MUST pass curl_cffi's native (connect, read) tuple timeout (never curl_options on request(), which raises TypeError on curl_cffi 0.17+)
+        self.assertEqual(captured_kwargs.get("timeout"), (8.0, 15.0))
+        self.assertIsNone(captured_kwargs.get("accept_encoding"))
+        self.assertEqual(captured_kwargs.get("stream_buffer_chunks"), 256)
+        self.assertNotIn("curl_options", captured_kwargs)
 
         sent_hdrs = {k.lower(): v for k, v in (captured_kwargs.get("headers") or {}).items()}
-        self.assertNotIn("sec-ch-ua", sent_hdrs)
-        self.assertNotIn("sec-ch-ua-platform", sent_hdrs)
+        self.assertEqual(sent_hdrs.get("sec-ch-ua"), '"Google Chrome";v="131"')
+        self.assertEqual(sent_hdrs.get("sec-ch-ua-platform"), '"Linux"')
         self.assertNotIn("sec-fetch-user", sent_hdrs)
         self.assertNotIn("upgrade-insecure-requests", sent_hdrs)
         self.assertIn("Chrome/131.0.0.0", sent_hdrs.get("user-agent", ""))

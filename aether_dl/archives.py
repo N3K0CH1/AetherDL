@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -31,7 +32,7 @@ from .fs_io import (
     _safe_unlink,
     _win_long_fs_path,
 )
-from .net_utils import sanitize_filename
+from .net_utils import callable_accepts_kwarg, sanitize_filename
 from .platform_utils import find_7z, find_binary, find_bsdtar, find_unrar
 
 try:
@@ -762,6 +763,7 @@ def _run_extractor_cmd(
     *,
     register_proc: Callable[[subprocess.Popen[bytes]], None] | None = None,
     unregister_proc: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> None:
     proc = subprocess.Popen(
         cmd,
@@ -773,13 +775,33 @@ def _run_extractor_cmd(
     if register_proc:
         register_proc(proc)
     try:
-        _, stderr_b = proc.communicate(timeout=1800)
+        deadline = time.monotonic() + 1800.0
+        stderr_b: bytes = b""
+        while True:
+            if cancel_check is not None and cancel_check():
+                _kill_process_tree(proc)
+                raise _DownloadCancelled()
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                _kill_process_tree(proc)
+                raise subprocess.TimeoutExpired(cmd, 1800)
+            slice_t = min(0.5, rem) if cancel_check is not None else rem
+            try:
+                _, stderr_b = proc.communicate(timeout=slice_t)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel_check is None:
+                    _kill_process_tree(proc)
+                    raise
+                continue
         if proc.returncode != 0:
             err_txt = (stderr_b or b"").decode("utf-8", errors="replace").strip()
             tool_name = re.split(r"[\\/]", str(cmd[0]))[-1] if cmd else "extractor"
             snippet = err_txt[-400:] if len(err_txt) > 400 else err_txt
             detail = f": {snippet}" if snippet else ""
             raise RuntimeError(f"{tool_name} failed (exit {proc.returncode}){detail}")
+    except _DownloadCancelled:
+        raise
     except subprocess.TimeoutExpired:
         _kill_process_tree(proc)
         raise
@@ -1043,15 +1065,15 @@ def _extract_archive_into(
 
     def _run_7z(pw: str, src: Path | None = None) -> None:
         assert sevenz is not None
-        cmd = [sevenz, "x", "-y"]
-        if pw:
-            cmd.append(f"-p{pw}")
-        cmd.extend([f"-o{_norm_cli_path(dest_dir)}", _norm_cli_path(src if src is not None else archive_path)])
-        run_cmd_fn(
-            cmd,
-            register_proc=register_proc,
-            unregister_proc=unregister_proc,
-        )
+        # Always pass -p (even empty -p) so 7z exits immediately instead of hanging 30m on /dev/tty or CONIN$
+        cmd = [sevenz, "x", "-y", f"-p{pw}", f"-o{_norm_cli_path(dest_dir)}", _norm_cli_path(src if src is not None else archive_path)]
+        run_kw: dict[str, Any] = {
+            "register_proc": register_proc,
+            "unregister_proc": unregister_proc,
+        }
+        if cancel_check is not None and callable_accepts_kwarg(run_cmd_fn, "cancel_check"):
+            run_kw["cancel_check"] = cancel_check
+        run_cmd_fn(cmd, **run_kw)
 
     def _run_bsdtar(pw: str, src: Path | None = None) -> None:
         assert bsdtar_bin is not None
@@ -1059,11 +1081,13 @@ def _extract_archive_into(
         if pw:
             cmd.extend(["--passphrase", pw])
         cmd.extend(["-xf", _norm_cli_path(src if src is not None else archive_path), "-C", _norm_cli_path(dest_dir)])
-        run_cmd_fn(
-            cmd,
-            register_proc=register_proc,
-            unregister_proc=unregister_proc,
-        )
+        run_kw_b: dict[str, Any] = {
+            "register_proc": register_proc,
+            "unregister_proc": unregister_proc,
+        }
+        if cancel_check is not None and callable_accepts_kwarg(run_cmd_fn, "cancel_check"):
+            run_kw_b["cancel_check"] = cancel_check
+        run_cmd_fn(cmd, **run_kw_b)
 
     def _is_non_password_fatal(exc: Exception) -> bool:
         if isinstance(exc, _InsufficientDiskSpaceError):

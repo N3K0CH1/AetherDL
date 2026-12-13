@@ -59,6 +59,7 @@ class AetherCaptureWindow:
         on_load_finished: Any = None,
         on_unwrapped_url: Any = None,
         on_manual_navigate: Any = None,
+        on_popup_blocked: Any = None,
     ) -> None:
         GLib = _get_glib()
         Gtk = _get_gtk()
@@ -67,6 +68,7 @@ class AetherCaptureWindow:
         self._on_load_finished = on_load_finished
         self._on_unwrapped_url = on_unwrapped_url
         self._on_manual_navigate = on_manual_navigate
+        self._on_popup_blocked = on_popup_blocked
         self._unwrap_mode = False
         self.win = Gtk.Window(
             title="AetherDL — Verify & Capture Download",
@@ -247,6 +249,24 @@ class AetherCaptureWindow:
         n = self._blocked_ads
         self.blocked_lbl.set_text(f"Blocked {n} ad popup" + ("" if n == 1 else "s"))
         self.blocked_lbl.set_visible(True)
+        try:
+            self.webview.evaluate_javascript(
+                "try { window.__aetherPopupBlockedAt = Date.now(); } catch (_) {}",
+                -1,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        except Exception:
+            pass
+        cb = getattr(self, "_on_popup_blocked", None)
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _on_create_popup(self, _wv: Any, nav_action: Any) -> Any:
         try:

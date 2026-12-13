@@ -972,7 +972,10 @@ class TestV183FullCodebaseQARegressions(unittest.TestCase):
                                 ev_c,
                                 lambda: False,
                             )
-                        self.assertEqual(seen_ranges, ["bytes=400-", None])
+                        self.assertGreaterEqual(len(seen_ranges), 2)
+                        self.assertEqual(seen_ranges[0], "bytes=400-")
+                        self.assertIn(None, seen_ranges)
+                        self.assertTrue(all(r in ("bytes=400-", None) for r in seen_ranges))
                         self.assertTrue(p2.exists())
                         self.assertEqual(p2.read_bytes(), payload[:400])
                         self.assertTrue(mgr._items[item2.id].supports_range)

@@ -56,6 +56,7 @@ from .policy import (
     _guess_preintercept_filename,
     _make_capture_download_item,
     _resolve_chromium_proxy_endpoint,
+    classify_cdp_response_download,
     is_allowed_capture_navigation,
     is_known_ad_url,
     is_preintercept_bypassed,
@@ -110,6 +111,9 @@ class ChromiumCaptureManager:
         self._configured_targets: set[str] = set()
         self._ephemeral_profile_dir: Path | None = None
         self._recent_requests: dict[str, tuple[str, str]] = {}
+        self._recent_req_headers: dict[str, dict[str, str]] = {}
+        self._last_click_ts: float = 0.0
+        self._last_popup_blocked_ts: float = 0.0
         self._context: dict[str, str] = {}
         self._session_seq = 0
         self._live_downloads: dict[str, dict[str, Any]] = {}
@@ -546,6 +550,9 @@ class ChromiumCaptureManager:
                     self._promote_open_seq = cur_seq
                 self._in_human_gate = False
                 self._recent_requests.clear()
+                self._recent_req_headers.clear()
+                self._last_click_ts = 0.0
+                self._last_popup_blocked_ts = 0.0
                 self._current_url = clean
                 self._proxy_auth = (auth_user, auth_pass)
                 self._proxy_auth_attempted.clear()
@@ -747,7 +754,10 @@ class ChromiumCaptureManager:
                 ws.call("Target.setDiscoverTargets", {"discover": True}, timeout=4.0)
                 try:
                     fetch_params: dict[str, Any] = {
-                        "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}],
+                        "patterns": [
+                            {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"},
+                            {"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"},
+                        ],
                     }
                     if bool(auth_user or auth_pass):
                         fetch_params["handleAuthRequests"] = True
@@ -967,6 +977,14 @@ class ChromiumCaptureManager:
                 tid = self._primary_target_id
                 sid = self._primary_session_id
                 extra_sessions = list(self._allowed_target_sessions.items())
+                now_poll = time.monotonic()
+                popup_since_click = bool(
+                    self._last_popup_blocked_ts > 0.0
+                    and self._last_popup_blocked_ts >= (self._last_click_ts - 0.2)
+                    and (now_poll - self._last_popup_blocked_ts) <= 8.0
+                )
+                if popup_since_click:
+                    self._last_popup_blocked_ts = 0.0
             if ws is None or getattr(ws, "_closed", True) or not self.is_running():
                 return
             if not self._is_auto_advance_enabled():
@@ -980,13 +998,19 @@ class ChromiumCaptureManager:
             if not sid and not extra_sessions:
                 continue
 
+            probe_expr = (
+                "try { window.__aetherPopupBlockedAt = Math.max(Number(window.__aetherPopupBlockedAt || 0), Date.now()); } catch (_) {}\n"
+                + FLOW_ASSISTANT_PROBE_JS
+                if popup_since_click
+                else FLOW_ASSISTANT_PROBE_JS
+            )
             raw_val: str | None = None
             eval_sid = sid
             if sid:
                 try:
                     res = ws.call(
                         "Runtime.evaluate",
-                        {"expression": FLOW_ASSISTANT_PROBE_JS, "returnByValue": True},
+                        {"expression": probe_expr, "returnByValue": True},
                         timeout=2.0,
                         session_id=sid,
                     )
@@ -1160,6 +1184,7 @@ class ChromiumCaptureManager:
                 self._in_progress_ticks = 0
                 self._stuck_ticks = 0
                 self._flow_step_count += 1
+                self._last_click_ts = time.monotonic()
                 self._next_poll_interval = 0.65
             self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=str(data.get("step") or ""))
             if ws is not None and sid:
@@ -1176,6 +1201,7 @@ class ChromiumCaptureManager:
                 self._in_progress_ticks = 0
                 self._stuck_ticks = 0
                 self._flow_step_count += 1
+                self._last_click_ts = time.monotonic()
                 self._next_poll_interval = 0.65
             self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=str(data.get("step") or ""))
             return
@@ -1684,11 +1710,33 @@ class ChromiumCaptureManager:
                         with self._lock:
                             self._allowed_page_targets.discard(tid)
                             self._configured_targets.discard(tid)
+                            self._last_popup_blocked_ts = time.monotonic()
+                            self._stuck_ticks = 0
+                            self._next_poll_interval = 0.45
+                            primary_tid_refocus = self._primary_target_id
+                            primary_sid_refocus = self._primary_session_id
                         if ws is not None:
                             try:
                                 ws.send("Target.closeTarget", {"targetId": tid})
                             except Exception:
                                 pass
+                            if primary_tid_refocus:
+                                try:
+                                    ws.send("Target.activateTarget", {"targetId": primary_tid_refocus})
+                                except Exception:
+                                    pass
+                            if primary_sid_refocus:
+                                try:
+                                    ws.send(
+                                        "Runtime.evaluate",
+                                        {
+                                            "expression": "try { window.__aetherPopupBlockedAt = Date.now(); } catch (_) {}",
+                                            "returnByValue": False,
+                                        },
+                                        session_id=primary_sid_refocus,
+                                    )
+                                except Exception:
+                                    pass
                     else:
                         bind_allowed = False
                         with self._lock:
@@ -1779,7 +1827,12 @@ class ChromiumCaptureManager:
             frame_id = str(params.get("frameId") or "")
             redir_id = str(params.get("redirectedRequestId") or "")
             is_redirect = bool(redir_id)
+            is_response_stage = (
+                params.get("responseStatusCode") is not None
+                or params.get("responseHeaders") is not None
+            )
             req_headers = dict(req.get("headers") or {}) if isinstance(req.get("headers"), dict) else {}
+            resp_meta: dict[str, Any] | None = None
             with self._lock:
                 ws = self._ws
                 orig_url = self._context.get("orig_url", "")
@@ -1794,26 +1847,48 @@ class ChromiumCaptureManager:
                     and frame_id != primary_tid
                     and frame_id not in self._allowed_page_targets
                 )
-                prev_method, prev_url = self._recent_requests.get(redir_id, ("", "")) if redir_id else ("", "")
-                if len(self._recent_requests) >= 64:
-                    self._recent_requests.pop(next(iter(self._recent_requests)))
-                self._recent_requests[req_id] = (http_method.upper(), url)
+                if url and req_headers:
+                    if len(self._recent_req_headers) >= 64:
+                        self._recent_req_headers.pop(next(iter(self._recent_req_headers)))
+                    self._recent_req_headers[url] = dict(req_headers)
+                if not is_response_stage:
+                    prev_method, prev_url = self._recent_requests.get(redir_id, ("", "")) if redir_id else ("", "")
+                    if len(self._recent_requests) >= 64:
+                        self._recent_requests.pop(next(iter(self._recent_requests)))
+                    self._recent_requests[req_id] = (http_method.upper(), url)
+                else:
+                    prev_method, prev_url = ("", "")
                 bypassed = skip_pre or is_preintercept_bypassed(orig_url) or is_preintercept_bypassed(url)
-                intercept = (
-                    not unwrap
-                    and not bypassed
-                    and not claimed
-                    and not is_subframe
-                    and is_preintercept_download_url(
+                if is_response_stage:
+                    resp_meta = classify_cdp_response_download(
                         url,
-                        orig_url,
-                        current_url=cur_url,
-                        is_redirect=is_redirect,
+                        int(params.get("responseStatusCode") or 0),
+                        params.get("responseHeaders") or [],
                         method=http_method,
-                        redirect_from_method=prev_method,
-                        redirect_from_url=prev_url,
                     )
-                )
+                    intercept = (
+                        not unwrap
+                        and not bypassed
+                        and not claimed
+                        and not is_subframe
+                        and bool(resp_meta.get("is_download"))
+                    )
+                else:
+                    intercept = (
+                        not unwrap
+                        and not bypassed
+                        and not claimed
+                        and not is_subframe
+                        and is_preintercept_download_url(
+                            url,
+                            orig_url,
+                            current_url=cur_url,
+                            is_redirect=is_redirect,
+                            method=http_method,
+                            redirect_from_method=prev_method,
+                            redirect_from_url=prev_url,
+                        )
+                    )
                 pre_snap: tuple[dict[str, str], str, str, int] | None = None
                 if intercept:
                     self._preintercept_claimed = True
@@ -1831,13 +1906,19 @@ class ChromiumCaptureManager:
                 threading.Thread(
                     target=self._handle_preintercept_download,
                     args=(url, req_headers),
-                    kwargs={"session_snapshot": pre_snap, "request_id": req_id},
+                    kwargs={
+                        "session_snapshot": pre_snap,
+                        "request_id": req_id,
+                        "is_response_stage": is_response_stage,
+                        "response_meta": resp_meta,
+                    },
                     name="aether-cdp-preintercept",
                     daemon=True,
                 ).start()
             else:
                 try:
-                    ws.send("Fetch.continueRequest", {"requestId": req_id})
+                    cont_method = "Fetch.continueResponse" if is_response_stage else "Fetch.continueRequest"
+                    ws.send(cont_method, {"requestId": req_id})
                 except Exception:
                     pass
             return
@@ -2136,6 +2217,8 @@ class ChromiumCaptureManager:
         *,
         session_snapshot: tuple[dict[str, str], str, str, int] | None = None,
         request_id: str = "",
+        is_response_stage: bool = False,
+        response_meta: dict[str, Any] | None = None,
     ) -> None:
         if session_snapshot is not None:
             ctx, cur_page_url, ua, cur_seq = session_snapshot
@@ -2185,7 +2268,11 @@ class ChromiumCaptureManager:
         if cookie_hdr:
             extra_headers["Cookie"] = cookie_hdr
 
-        fname = _guess_preintercept_filename(final_url, orig_url)
+        resp_fname = str((response_meta or {}).get("filename") or "").strip()
+        resp_clen = int((response_meta or {}).get("content_length") or 0)
+        fname = sanitize_filename(resp_fname, "") if resp_fname else _guess_preintercept_filename(final_url, orig_url)
+        if not fname:
+            fname = _guess_preintercept_filename(final_url, orig_url)
         cap_state = {
             "orig_url": orig_url,
             "save_dir": save_dir,
@@ -2201,7 +2288,7 @@ class ChromiumCaptureManager:
             engine="http",
             resolved_url=final_url,
             filename=fname,
-            size_bytes=0,
+            size_bytes=resp_clen,
             supports_range=False,
             extra_headers=extra_headers,
             quality_label="Captured",
@@ -2259,7 +2346,8 @@ class ChromiumCaptureManager:
                 if ws_alive and ws_resume is not None:
                     try:
                         if same_sess:
-                            ws_resume.send("Fetch.continueRequest", {"requestId": request_id})
+                            resume_method = "Fetch.continueResponse" if is_response_stage else "Fetch.continueRequest"
+                            ws_resume.send(resume_method, {"requestId": request_id})
                         else:
                             ws_resume.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
                     except Exception:
@@ -2372,8 +2460,32 @@ class ChromiumCaptureManager:
         )
         cookie_hdr = _cookie_header_for_url(exported, final_url)
         extra_headers: dict[str, str] = {"User-Agent": self._user_agent}
-        if cap_state["referer"]:
-            extra_headers["Referer"] = cap_state["referer"]
+        _SAFE_DL_FORWARD_HEADERS = {
+            "accept": "Accept",
+            "accept-language": "Accept-Language",
+            "sec-ch-ua": "Sec-CH-UA",
+            "sec-ch-ua-mobile": "Sec-CH-UA-Mobile",
+            "sec-ch-ua-platform": "Sec-CH-UA-Platform",
+            "sec-fetch-dest": "Sec-Fetch-Dest",
+            "sec-fetch-mode": "Sec-Fetch-Mode",
+            "sec-fetch-site": "Sec-Fetch-Site",
+            "sec-fetch-user": "Sec-Fetch-User",
+            "upgrade-insecure-requests": "Upgrade-Insecure-Requests",
+        }
+        with self._lock:
+            cached_req_hdrs = dict(self._recent_req_headers.get(final_url) or {})
+        eff_referer = str(cap_state.get("referer") or "")
+        for k, v in cached_req_hdrs.items():
+            kl = str(k).lower()
+            sv = str(v or "").strip()
+            if not sv:
+                continue
+            if kl == "referer":
+                eff_referer = sv
+            elif kl in _SAFE_DL_FORWARD_HEADERS:
+                extra_headers[_SAFE_DL_FORWARD_HEADERS[kl]] = sv
+        if eff_referer:
+            extra_headers["Referer"] = eff_referer
         if cookie_hdr:
             extra_headers["Cookie"] = cookie_hdr
 
@@ -2407,6 +2519,13 @@ class ChromiumCaptureManager:
 
         if route_mode == "http" and probe_info is not None:
             resolved_url = str(probe_info.get("resolved_url") or final_url)
+            if probe_info.get("used_cffi_tls"):
+                mark_cffi = getattr(self.bridge.downloader, "mark_cffi_tls_host", None)
+                if callable(mark_cffi):
+                    try:
+                        mark_cffi(cap_state["orig_url"], final_url, resolved_url)
+                    except Exception:
+                        pass
             if resolved_url != final_url:
                 refreshed_ck = _cookie_header_for_url(exported, resolved_url)
                 if refreshed_ck:

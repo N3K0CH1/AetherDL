@@ -710,24 +710,63 @@
     return lbl + '|' + href + '|' + fAct + '|' + opVal;
   };
 
+  if (!window.__aetherNavHookInstalled) {
+    window.__aetherNavHookInstalled = true;
+    try {
+      const markNav = () => { window.__aetherNavPendingAt = Date.now(); };
+      window.addEventListener('beforeunload', markNav);
+      window.addEventListener('pagehide', markNav);
+    } catch (_) {}
+  }
+
+  const MAX_SAME_SIG_CLICKS = 3;
+  const POPUP_RETRY_COOLDOWN_MS = 350;
+  const NOOP_RETRY_COOLDOWN_MS = 1800;
+
   const isElementAlreadyClicked = (el, sig) => {
     if (!el || el.getAttribute('data-aether-clicked') !== '1') return false;
     const clicks = parseInt(el.getAttribute('data-aether-click-count') || '1', 10) || 1;
-    if (clicks >= 2) return true;
     const prevSig = el.getAttribute('data-aether-clicked-sig');
-    return prevSig === null || prevSig === '' || prevSig === sig;
+    if (prevSig !== null && prevSig !== '' && prevSig !== sig) {
+      // Button label/href/form changed (e.g. Step 1 -> Step 2 on reused node)
+      return clicks >= 4;
+    }
+    if (clicks >= MAX_SAME_SIG_CLICKS) return true;
+    const clickedAt = parseInt(el.getAttribute('data-aether-clicked-at') || '0', 10) || 0;
+    if (clickedAt <= 0) return true;
+    const now = Date.now();
+    const navPendingAt = Number(window.__aetherNavPendingAt || 0) || 0;
+    if (navPendingAt >= clickedAt) return true;
+    const popupBlockedAt = Number(window.__aetherPopupBlockedAt || 0) || 0;
+    if (popupBlockedAt >= (clickedAt - 200) && (now - clickedAt) >= POPUP_RETRY_COOLDOWN_MS) {
+      // A popunder/ad popup intercepted the prior click and was blocked/closed -> retry immediately
+      return false;
+    }
+    if ((now - clickedAt) >= NOOP_RETRY_COOLDOWN_MS) {
+      // Page stayed completely unchanged after click (silent popunder preventDefault) -> bounded retry
+      return false;
+    }
+    return true;
   };
+
+  const OVERLAY_PROTECTED_RE = /turnstile|recaptcha|hcaptcha|funcaptcha|friendlycaptcha|frc-captcha|captcha|securimage|cf-challenge|challenge-running|challenge-stage|arkose|geetest|altcha|consent|onetrust|qc-cmp|didomi|osano/i;
 
   // Neutralize transparent non-CAPTCHA clickjacking overlays covering our verified download CTA
   const neutralizeTransparentOverlay = (hitEl, targetEl, doc) => {
     if (!hitEl || hitEl === targetEl || (typeof targetEl.contains === 'function' && targetEl.contains(hitEl))) {
       return false;
     }
+    if (typeof hitEl.contains === 'function' && hitEl.contains(targetEl)) return false;
     if (isShadowHostOf(hitEl, targetEl)) return false;
     const tag = String(hitEl.tagName || '').toUpperCase();
-    if (tag === 'IFRAME' || tag === 'HTML' || tag === 'BODY') return false;
+    if (tag === 'IFRAME' || tag === 'HTML' || tag === 'BODY' || tag === 'FORM') return false;
     try {
       if ((hitEl.matches && hitEl.matches(GATE_SEL)) || (hitEl.querySelector && hitEl.querySelector(GATE_SEL))) {
+        return false;
+      }
+      const hitMeta = String(hitEl.id || '') + ' ' + String((typeof hitEl.className === 'string' ? hitEl.className : '') || (hitEl.getAttribute && hitEl.getAttribute('class')) || '');
+      if (OVERLAY_PROTECTED_RE.test(hitMeta)) return false;
+      if (hitEl.querySelector && hitEl.querySelector('form, input, button, select, textarea, iframe, img, svg, canvas, altcha-widget')) {
         return false;
       }
       const view = (doc && doc.defaultView) || window;
@@ -738,7 +777,30 @@
       const r = typeof hitEl.getBoundingClientRect === 'function' ? hitEl.getBoundingClientRect() : null;
       const vw = view.innerWidth || 1040;
       const vh = view.innerHeight || 760;
-      if (!r || (r.width * r.height) < (vw * vh * 0.45)) return false;
+      if (!r || r.width <= 0 || r.height <= 0) return false;
+      const isLargeShield = (r.width * r.height) >= (vw * vh * 0.45);
+      let isLocalizedBtnShield = false;
+      if (!isLargeShield && typeof targetEl.getBoundingClientRect === 'function') {
+        const tr = targetEl.getBoundingClientRect();
+        if (tr && tr.width > 0 && tr.height > 0) {
+          const ix = Math.max(0, Math.min(r.right, tr.right) - Math.max(r.left, tr.left));
+          const iy = Math.max(0, Math.min(r.bottom, tr.bottom) - Math.max(r.top, tr.top));
+          isLocalizedBtnShield = (ix * iy) >= (tr.width * tr.height * 0.7);
+        }
+      }
+      if (!isLargeShield && !isLocalizedBtnShield) return false;
+      if (tag === 'A') {
+        const href = String(hitEl.getAttribute('href') || '').trim();
+        if (href && !href.startsWith('#') && !/^javascript:/i.test(href)) {
+          const baseDocUrl = (doc && doc.URL) || locHref;
+          try {
+            const u = resolveUrl(href, baseDocUrl);
+            if (!isAdHost(u.hostname) && sameFamily(u.hostname, window.location.hostname)) {
+              return false;
+            }
+          } catch (_) {}
+        }
+      }
       const opacity = parseFloat(st.opacity === '' || st.opacity === undefined ? '1' : st.opacity);
       const txt = String(hitEl.innerText || hitEl.textContent || '').trim();
       const bg = String(st.backgroundColor || '').toLowerCase();
@@ -767,6 +829,7 @@
     el.setAttribute('data-aether-clicked', '1');
     el.setAttribute('data-aether-clicked-sig', sig);
     el.setAttribute('data-aether-click-count', String(nextClicks));
+    el.setAttribute('data-aether-clicked-at', String(Date.now()));
     window.__aetherLastClickedEl = el;
     const ownerDoc = el.ownerDocument || document;
     const docEntry = (_docEntryMap && _docEntryMap.get(ownerDoc)) || { frameEl: null, parentEntry: null };

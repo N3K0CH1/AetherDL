@@ -953,6 +953,92 @@ def _resolve_chromium_proxy_endpoint(
     return (f"{cli_scheme}://{hp}", user, pw)
 
 
+def classify_cdp_response_download(
+    url: str,
+    status_code: int,
+    response_headers: Any,
+    *,
+    method: str = "GET",
+) -> dict[str, Any]:
+    """Inspect CDP `Fetch.requestPaused` Response-stage headers to detect real file downloads host-agnostically."""
+    out: dict[str, Any] = {
+        "is_download": False,
+        "filename": "",
+        "content_length": 0,
+        "supports_range": False,
+    }
+    if (method or "GET").upper() != "GET":
+        return out
+    if int(status_code or 0) not in (200, 206):
+        return out
+    clean = (url or "").strip()
+    if not clean or not clean.lower().startswith(("http://", "https://")) or is_known_ad_url(clean):
+        return out
+
+    hdrs: dict[str, str] = {}
+    if isinstance(response_headers, dict):
+        for k, v in response_headers.items():
+            kl = str(k or "").strip().lower()
+            if kl:
+                hdrs[kl] = str(v or "").strip()
+    elif isinstance(response_headers, (list, tuple)):
+        for entry in response_headers:
+            if not isinstance(entry, dict):
+                continue
+            kl = str(entry.get("name") or "").strip().lower()
+            if kl:
+                hdrs[kl] = str(entry.get("value") or "").strip()
+
+    raw_cdisp = hdrs.get("content-disposition", "")
+    cdisp_low = raw_cdisp.lower()
+    cd_name = parse_content_disposition(raw_cdisp) if raw_cdisp else ""
+    raw_ctype = hdrs.get("content-type", "")
+    ctype = raw_ctype.split(";", 1)[0].strip().lower()
+    raw_clen = hdrs.get("content-length", "")
+    clen = int(raw_clen) if raw_clen.isdigit() else 0
+    if clen == 0 and int(status_code) == 206:
+        cr = hdrs.get("content-range", "")
+        if "/" in cr:
+            tot = cr.rsplit("/", 1)[-1].strip()
+            if tot.isdigit():
+                clen = int(tot)
+    ar_low = hdrs.get("accept-ranges", "").lower()
+    supports_range = ("bytes" in ar_low) or (int(status_code) == 206)
+
+    non_download_mimes = {
+        "",
+        "text/html",
+        "application/xhtml+xml",
+        "text/plain",
+        "text/css",
+        "text/javascript",
+        "application/javascript",
+        "application/x-javascript",
+        "application/json",
+        "application/xml",
+        "text/xml",
+        "image/svg+xml",
+        "application/wasm",
+    }
+    is_attachment = "attachment" in cdisp_low
+    is_html = ctype in ("text/html", "application/xhtml+xml")
+    is_binary_mime = (
+        ctype.startswith(("application/", "video/", "audio/"))
+        and ctype not in non_download_mimes
+        and ctype != "application/pdf"
+    )
+    is_dl = bool(
+        (is_attachment and not is_html)
+        or (cd_name and ctype not in non_download_mimes)
+        or (is_binary_mime and (clen == 0 or clen >= 16384))
+    )
+    out["is_download"] = is_dl
+    out["filename"] = sanitize_filename(cd_name, "") if cd_name else ""
+    out["content_length"] = clen
+    out["supports_range"] = supports_range
+    return out
+
+
 def _probe_with_optional_proxy(
     url: str,
     *,
@@ -960,17 +1046,18 @@ def _probe_with_optional_proxy(
     user_agent: str = USER_AGENT,
     proxy_url: str = "",
 ) -> dict[str, Any]:
-    """Call `probe_http` forwarding `proxy_url` when supported by `probe_http`."""
+    """Call `probe_http` forwarding `proxy_url` and `allow_cffi_fallback` when supported."""
     probe_fn = _wc_attr("probe_http", probe_http, _ORIG_PROBE_HTTP, "aether_dl.net_utils")
     clean_proxy = (proxy_url or "").strip()
+    kw: dict[str, Any] = {
+        "extra_headers": extra_headers,
+        "user_agent": user_agent,
+    }
     if clean_proxy and callable_accepts_kwarg(probe_fn, "proxy_url"):
-        return probe_fn(
-            url,
-            extra_headers=extra_headers,
-            user_agent=user_agent,
-            proxy_url=clean_proxy,
-        )
-    return probe_fn(url, extra_headers=extra_headers, user_agent=user_agent)
+        kw["proxy_url"] = clean_proxy
+    if callable_accepts_kwarg(probe_fn, "allow_cffi_fallback"):
+        kw["allow_cffi_fallback"] = True
+    return probe_fn(url, **kw)
 
 
 def _make_capture_download_item(

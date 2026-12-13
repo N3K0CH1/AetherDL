@@ -46,6 +46,10 @@ MANAGED_PACKAGES: list[dict[str, str]] = [
         "role": "Multi-Chunk HTTP/HTTPS Download Engine",
     },
     {
+        "name": "curl-cffi",
+        "role": "Browser-TLS Impersonation Engine (Chrome JA3/JA4 & HTTP/2)",
+    },
+    {
         "name": "socksio",
         "role": "SOCKS5 / SOCKS5h Proxy Protocol Engine",
     },

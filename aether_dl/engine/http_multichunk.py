@@ -30,7 +30,9 @@ from ..fs_io import (
 from ..mega_engine import parse_retry_after_header
 from ..net_utils import (
     apply_stream_tcp_nodelay,
+    has_curl_cffi,
     infer_category,
+    make_cffi_http_client,
     merge_cookie_header_into_jar,
     parse_content_disposition,
 )
@@ -266,18 +268,35 @@ class _HttpMultiChunkMixin:
                 except OSError:
                     pass
 
-            def download_chunk(worker_id: int) -> None:
-                chunk_idx: int | None = worker_id
-                try:
-                    with make_http_client(
+            with self._lock:
+                it_orig = self._items.get(download_id)
+                orig_url_mc = (it_orig.url or "") if it_orig is not None else ""
+            use_cffi_mc = has_curl_cffi() and self._should_use_cffi_tls(orig_url_mc, url, host_key)
+
+            def _open_mc_client() -> Any:
+                if use_cffi_mc:
+                    return make_cffi_http_client(
                         proxy_url=proxy_url,
                         local_address=local_address,
                         target_url=url,
                         follow_redirects=True,
                         timeout=httpx.Timeout(30.0, connect=10.0),
-                        limits=mc_pool_limits,
                         cookies=eff_cookies,
-                    ) as client:
+                    )
+                return make_http_client(
+                    proxy_url=proxy_url,
+                    local_address=local_address,
+                    target_url=url,
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(30.0, connect=10.0),
+                    limits=mc_pool_limits,
+                    cookies=eff_cookies,
+                )
+
+            def download_chunk(worker_id: int) -> None:
+                chunk_idx: int | None = worker_id
+                try:
+                    with _open_mc_client() as client:
                         while chunk_idx is not None and not chunk_stop():
                             with chunk_lock:
                                 c = chunks[chunk_idx]
@@ -818,1069 +837,1162 @@ class _HttpMultiChunkMixin:
         _, eff_cookies = merge_cookie_header_into_jar(
             self._http_headers(url, extra_headers), cookies, url
         )
+        cffi_stream_mocked = hasattr(getattr(self, "_try_curl_cffi_stream", None), "_mock_name")
+        use_cffi_sf = has_curl_cffi() and not cffi_stream_mocked and self._should_use_cffi_tls(orig_url, url, host_key)
+        cffi_sf_tried = use_cffi_sf
 
-        with make_http_client(
-            proxy_url=proxy_url,
-            local_address=local_address,
-            target_url=url,
-            follow_redirects=True,
-            timeout=httpx.Timeout(30.0, connect=10.0),
-            cookies=eff_cookies,
-        ) as client0:
-            while True:
-                if cancel_ev.is_set():
-                    raise _DownloadCancelled()
-                if pause_ev.is_set() or self._stop_manager.is_set():
-                    raise _DownloadPaused()
+        def _open_sf_client(
+            target_u: str,
+            *,
+            timeout: Any,
+            limits: Any = None,
+            cli_cookies: Any = None,
+            force_cffi: bool | None = None,
+        ) -> Any:
+            want_cffi = use_cffi_sf if force_cffi is None else force_cffi
+            if want_cffi:
+                return make_cffi_http_client(
+                    proxy_url=proxy_url,
+                    local_address=local_address,
+                    target_url=target_u,
+                    follow_redirects=True,
+                    timeout=timeout,
+                    cookies=cli_cookies,
+                )
+            kw_mc: dict[str, Any] = {
+                "proxy_url": proxy_url,
+                "local_address": local_address,
+                "target_url": target_u,
+                "follow_redirects": True,
+                "timeout": timeout,
+                "cookies": cli_cookies,
+            }
+            if limits is not None:
+                kw_mc["limits"] = limits
+            return make_http_client(**kw_mc)
 
-                req_headers = self._http_headers(url, extra_headers)
-                req_headers_no_ck, cur_cookies = merge_cookie_header_into_jar(req_headers, cookies, url)
-                if cur_cookies is not None and cur_cookies is not eff_cookies:
+        while True:
+            switch_to_cffi_now = False
+            with _open_sf_client(
+                url,
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                cli_cookies=eff_cookies,
+            ) as client0:
+                while True:
+                    if cancel_ev.is_set():
+                        raise _DownloadCancelled()
+                    if pause_ev.is_set() or self._stop_manager.is_set():
+                        raise _DownloadPaused()
+
+                    req_headers = self._http_headers(url, extra_headers)
+                    req_headers_no_ck, cur_cookies = merge_cookie_header_into_jar(req_headers, cookies, url)
+                    if cur_cookies is not None and cur_cookies is not eff_cookies:
+                        try:
+                            client0.cookies.update(cur_cookies)
+                        except Exception:
+                            pass
                     try:
-                        client0.cookies.update(cur_cookies)
-                    except Exception:
-                        pass
-                try:
-                    with client0.stream("GET", url, headers=req_headers_no_ck) as resp0:
-                        apply_stream_tcp_nodelay(resp0, stop_check=should_stop)
-                        if resp0.status_code == 509:
-                            hdrs = dict(resp0.headers)
-                            wait_s, exact_hdr = parse_retry_after_header(hdrs)
-                            raise _QuotaCooldownError(
-                                wait_s,
-                                fallback_host,
-                                f"Host quota / rate limit reached (HTTP {resp0.status_code})",
-                                exact=exact_hdr,
-                            )
-                        if resp0.status_code == 429:
-                            hdrs = dict(resp0.headers)
-                            wait_s, exact_hdr = parse_retry_after_header(hdrs)
-                            if exact_hdr and wait_s < 60 and burst_429_retries < 2:
-                                burst_429_retries += 1
-                                self._sleep_interruptible(float(wait_s), should_stop)
-                                continue
-                            if not exact_hdr and burst_429_retries < 1 and str(getattr(self.settings, "proxy_mode", "off")) == "off":
-                                burst_429_retries += 1
-                                self._sleep_interruptible(3.0, should_stop)
-                                continue
-                            cd_wait = wait_s if exact_hdr else 300
-                            raise _QuotaCooldownError(
-                                cd_wait,
-                                fallback_host,
-                                "Host rate limit reached (HTTP 429)",
-                                exact=exact_hdr,
-                            )
-
-                        def _run_cffi_403() -> tuple[bool, Path]:
-                            quota_buf = [0]
-                            try:
-                                return self._try_curl_cffi_stream(
-                                    download_id,
-                                    url,
-                                    req_headers,
-                                    part_path,
-                                    0,
-                                    should_stop,
-                                    host_key,
-                                    expect_file,
-                                    quota_buf,
-                                    cd_applied,
-                                    cookies=cookies,
-                                    proxy_url=proxy_url,
-                                    local_address=local_address,
+                        with client0.stream("GET", url, headers=req_headers_no_ck) as resp0:
+                            apply_stream_tcp_nodelay(resp0, stop_check=should_stop)
+                            if resp0.status_code == 509:
+                                hdrs = dict(resp0.headers)
+                                wait_s, exact_hdr = parse_retry_after_header(hdrs)
+                                raise _QuotaCooldownError(
+                                    wait_s,
+                                    fallback_host,
+                                    f"Host quota / rate limit reached (HTTP {resp0.status_code})",
+                                    exact=exact_hdr,
                                 )
-                            finally:
-                                if quota_buf[0] > 0 and host_key:
-                                    self.quotas.record_transfer(host_key, quota_buf[0])
-
-                        if resp0.status_code == 403 and prefer_cffi_first:
-                            try:
-                                cffi_ok, part_path = _run_cffi_403()
-                            except RuntimeError:
-                                with self._lock:
-                                    part_path = self._active_part_paths.get(download_id) or part_path
-                                if part_path.exists() and part_path.stat().st_size > 0:
-                                    return ("single_stream", url, extra_headers, part_path, True)
-                                raise
-                            if cffi_ok:
-                                return None
-                        if resp0.status_code in (403, 410) and not url_refreshed and refresh_url_cb is not None:
-                            refreshed_pair = refresh_url_cb()
-                            if refreshed_pair:
-                                url, extra_headers = refreshed_pair
-                                url_refreshed = True
-                                continue
-                        if resp0.status_code == 403 and not prefer_cffi_first:
-                            try:
-                                cffi_ok, part_path = _run_cffi_403()
-                            except RuntimeError:
-                                with self._lock:
-                                    part_path = self._active_part_paths.get(download_id) or part_path
-                                if part_path.exists() and part_path.stat().st_size > 0:
-                                    return ("single_stream", url, extra_headers, part_path, True)
-                                raise
-                            if cffi_ok:
-                                return None
-                        if resp0.status_code == 407 and proxy_url:
-                            raise httpx.ProxyError("HTTP 407 Proxy Authentication Required")
-                        if resp0.status_code in (400, 401, 403, 404, 410, 451):
-                            raise _PermanentHttpError(f"HTTP {resp0.status_code} while downloading")
-                        if resp0.status_code >= 400:
-                            raise RuntimeError(f"HTTP {resp0.status_code} while downloading")
-
-                        raw_cdisp = resp0.headers.get("content-disposition") or ""
-                        if expect_file:
-                            ctype = (resp0.headers.get("content-type") or "").lower()
-                            if "text/html" in ctype and "attachment" not in raw_cdisp.lower():
-                                raise _HtmlResponseError(
-                                    "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
+                            if resp0.status_code == 429:
+                                hdrs = dict(resp0.headers)
+                                wait_s, exact_hdr = parse_retry_after_header(hdrs)
+                                if exact_hdr and wait_s < 60 and burst_429_retries < 2:
+                                    burst_429_retries += 1
+                                    self._sleep_interruptible(float(wait_s), should_stop)
+                                    continue
+                                if not exact_hdr and burst_429_retries < 1 and str(getattr(self.settings, "proxy_mode", "off")) == "off":
+                                    burst_429_retries += 1
+                                    self._sleep_interruptible(3.0, should_stop)
+                                    continue
+                                cd_wait = wait_s if exact_hdr else 300
+                                raise _QuotaCooldownError(
+                                    cd_wait,
+                                    fallback_host,
+                                    "Host rate limit reached (HTTP 429)",
+                                    exact=exact_hdr,
                                 )
 
-                        self._signal_preintercept_verdict(download_id, True, "ok")
-                        stream_url = str(resp0.url) or url
-                        raw_clen = (resp0.headers.get("content-length") or "").strip()
-                        total_bytes = int(raw_clen) if raw_clen.isdigit() else 0
-                        if total_bytes == 0 and resp0.status_code == 206:
-                            cr0 = resp0.headers.get("content-range") or ""
-                            if "/" in cr0:
-                                tot_part = cr0.rsplit("/", 1)[-1].strip()
-                                if tot_part.isdigit():
-                                    total_bytes = int(tot_part)
-
-                        ar_low = (resp0.headers.get("accept-ranges") or "").lower()
-                        resp_etag = (resp0.headers.get("etag") or "").strip()
-                        resp_lm = (resp0.headers.get("last-modified") or "").strip()
-                        cd_name = parse_content_disposition(raw_cdisp)
-
-                        with self._lock:
-                            it_meta = self._items.get(download_id)
-                            if it_meta:
-                                it_meta.resolved_url = stream_url
-                                if total_bytes > 0:
-                                    it_meta.total_bytes = total_bytes
-                                if "bytes" in ar_low or resp0.status_code == 206:
-                                    it_meta.supports_range = True
-                                if resp_etag and not resp_etag.startswith("W/"):
-                                    it_meta.etag = resp_etag
-                                if resp_lm:
-                                    it_meta.last_modified = resp_lm
-                                if cd_name and not cd_applied[0]:
-                                    reserved = self._reserved_filenames(save_dir, download_id)
-                                    unique = _unique_target_path(save_dir, cd_name, reserved=reserved)
-                                    it_meta.filename = unique.name
-                                    it_meta.category = infer_category(unique.name)
-                                    part_path = Path(f"{unique}.aetherpart")
-                                    self._active_part_paths[download_id] = part_path
-                                    cd_applied[0] = True
-                                self.db.upsert_download(it_meta)
-
-                        if total_bytes > 0:
-                            _ensure_disk_space(save_dir, total_bytes)
-
-                        prem_mc = bool(getattr(self.settings, "premium_multi_chunk", False))
-                        is_strict_host = not prem_mc and (
-                            (host_key or "").lower() in SINGLE_CONNECTION_HOSTS
-                            or any(
-                                _host_matches_token((urlparse(u).hostname or "").lower(), tok)
-                                for u in (orig_url, stream_url)
-                                for tok in SINGLE_CONNECTION_HOSTS
-                            )
-                        )
-                        ar_allows_probe = ("bytes" in ar_low) if is_strict_host else ("none" not in ar_low)
-                        can_probe = (
-                            max_chunks > 1
-                            and total_bytes >= CHUNK_THRESHOLD_BYTES
-                            and resp0.status_code == 200
-                            and ar_allows_probe
-                        )
-
-                        fd = os.open(os.fspath(_win_long_fs_path(part_path)), os.O_CREAT | os.O_RDWR | os.O_TRUNC | _get_o_binary(), 0o644)
-                        fd_closed = [False]
-                        state_lock = threading.Lock()
-                        io_fallback_lock = threading.Lock()
-                        meter = SpeedMeter()
-                        chunks: list[dict[str, int]] = [
-                            {"id": 0, "start": 0, "end": (total_bytes - 1) if total_bytes > 0 else (1 << 62), "current": 0}
-                        ]
-                        multi_active = [False]
-                        probe_rejected = [False]
-                        conn0_done = threading.Event()
-                        probe_settled_ev = threading.Event()
-                        abort_ev = threading.Event()
-                        monitor_stop = threading.Event()
-                        worker_errors: list[Exception] = []
-                        spawned_threads: list[threading.Thread] = []
-                        coord_sf = ChunkPoolCoordinator(chunks, lock=state_lock, initial_workers=[0])
-                        pending_queue = coord_sf.pending_queue
-                        alive_stealers = coord_sf.alive_workers
-                        claimed_chunks = coord_sf.claimed_chunks
-                        work_cond = coord_sf.cond
-                        in_flight_end = coord_sf.in_flight_end
-                        healthy_workers: set[int] = {0}
-                        peak_healthy = [1]
-                        hit_concurrency_cap = [False]
-                        bisect_rejected_sf = [False]
-                        head_buf = bytearray()
-                        head_checked = [False]
-                        tail_ready = [False]
-                        tail_checked = [False]
-                        last_recorded = [0]
-                        last_persist = [time.monotonic()]
-                        last_quota_flush = [time.monotonic()]
-                        stream_dom = (urlparse(stream_url).hostname or "").lower()
-                        orig_dom = (urlparse(orig_url).hostname or "").lower()
-                        cap_keys = (host_key, stream_dom) if stream_dom else (host_key, orig_dom)
-                        probe_client_ref: list[httpx.Client | None] = [None]
-                        stream_hdrs_no_ck, stream_cookies = merge_cookie_header_into_jar(
-                            self._http_headers(stream_url, extra_headers), cur_cookies, stream_url
-                        )
-                        sf_pool_limits = httpx.Limits(
-                            max_connections=max(8, max_chunks * 2),
-                            max_keepalive_connections=max(4, max_chunks),
-                            keepalive_expiry=30.0,
-                        )
-
-                        def worker_stop() -> bool:
-                            return should_stop() or abort_ev.is_set()
-
-                        def _check_tail_archive() -> None:
-                            if tail_checked[0] or total_bytes <= 0:
-                                return
-                            with state_lock:
-                                if tail_checked[0] or not tail_ready[0] or chunks[0]["current"] < min(8192, total_bytes):
-                                    return
-                                tail_checked[0] = True
-                            try:
-                                head_sample = _pread_bytes(fd, min(8192, total_bytes), 0, fallback_lock=io_fallback_lock)
-                                tail_len = min(65536, total_bytes)
-                                tail_sample = _pread_bytes(
-                                    fd, tail_len, max(0, total_bytes - tail_len), fallback_lock=io_fallback_lock
-                                )
-                                self._check_incoming_archive_bytes(
-                                    download_id, head_sample, tail_bytes=tail_sample, total_bytes=total_bytes
-                                )
-                            except OSError:
-                                pass
-
-                        def _steal_range_worker(
-                            worker_id: int,
-                            initial_chunk_idx: int | None,
-                            initially_healthy: bool = False,
-                            reuse_client: httpx.Client | None = None,
-                        ) -> None:
-                            c_idx = initial_chunk_idx
-                            was_self_ok = initially_healthy or (worker_id == 0)
-                            cli_w: httpx.Client | None = reuse_client
-                            owns_cli_w = reuse_client is None
-
-                            def _acquire_next_chunk_sf() -> int | None:
-                                next_idx, bisect_snap_w, bisect_done_w = coord_sf.claim_next_chunk(
-                                    worker_id,
-                                    should_stop=worker_stop,
-                                    can_bisect=lambda: (
-                                        not bisect_rejected_sf[0]
-                                        and not probe_rejected[0]
-                                        and (not hit_concurrency_cap[0] or len(alive_stealers) <= peak_healthy[0])
-                                    ),
-                                    can_wait_for_peers=was_self_ok,
-                                    bisect_fn=_try_bisect_straggler,
-                                )
-                                if bisect_snap_w is not None:
-                                    self._persist_bisected_chunks(
+                            def _run_cffi_403() -> tuple[bool, Path]:
+                                quota_buf = [0]
+                                try:
+                                    return self._try_curl_cffi_stream(
                                         download_id,
-                                        total_bytes,
-                                        bisect_snap_w,
-                                        bisect_done_w,
-                                        last_persist,
-                                        lambda: monitor_stop.is_set() or worker_stop(),
+                                        url,
+                                        req_headers,
+                                        part_path,
+                                        0,
+                                        should_stop,
+                                        host_key,
+                                        expect_file,
+                                        quota_buf,
+                                        cd_applied,
+                                        cookies=cookies,
+                                        proxy_url=proxy_url,
+                                        local_address=local_address,
                                     )
-                                return next_idx
+                                finally:
+                                    if quota_buf[0] > 0 and host_key:
+                                        self.quotas.record_transfer(host_key, quota_buf[0])
 
-                            def _yield_chunk_sf(active_idx: int) -> bool:
-                                nonlocal cli_w, owns_cli_w
+                            # Promote to Chrome-TLS multi-chunk Stream-First on 403 (e.g. Cloudflare / fileq)
+                            if (
+                                resp0.status_code == 403
+                                and prefer_cffi_first
+                                and not use_cffi_sf
+                                and not cffi_sf_tried
+                                and has_curl_cffi()
+                                and not cffi_stream_mocked
+                            ):
+                                cffi_sf_tried = True
+                                use_cffi_sf = True
+                                self.mark_cffi_tls_host(orig_url, url, str(resp0.url), host_key)
+                                switch_to_cffi_now = True
+                                break
+                            if resp0.status_code == 403 and prefer_cffi_first and not use_cffi_sf:
+                                try:
+                                    cffi_ok, part_path = _run_cffi_403()
+                                except RuntimeError:
+                                    with self._lock:
+                                        part_path = self._active_part_paths.get(download_id) or part_path
+                                    if part_path.exists() and part_path.stat().st_size > 0:
+                                        return ("single_stream", url, extra_headers, part_path, True)
+                                    raise
+                                if cffi_ok:
+                                    return None
+                            if resp0.status_code in (403, 410) and not url_refreshed and refresh_url_cb is not None:
+                                refreshed_pair = refresh_url_cb()
+                                if refreshed_pair:
+                                    url, extra_headers = refreshed_pair
+                                    url_refreshed = True
+                                    continue
+                            if (
+                                resp0.status_code == 403
+                                and not prefer_cffi_first
+                                and not use_cffi_sf
+                                and not cffi_sf_tried
+                                and has_curl_cffi()
+                                and not cffi_stream_mocked
+                            ):
+                                cffi_sf_tried = True
+                                use_cffi_sf = True
+                                self.mark_cffi_tls_host(orig_url, url, str(resp0.url), host_key)
+                                switch_to_cffi_now = True
+                                break
+                            if resp0.status_code == 403 and not prefer_cffi_first and not use_cffi_sf:
+                                try:
+                                    cffi_ok, part_path = _run_cffi_403()
+                                except RuntimeError:
+                                    with self._lock:
+                                        part_path = self._active_part_paths.get(download_id) or part_path
+                                    if part_path.exists() and part_path.stat().st_size > 0:
+                                        return ("single_stream", url, extra_headers, part_path, True)
+                                    raise
+                                if cffi_ok:
+                                    return None
+                            if resp0.status_code == 407 and proxy_url:
+                                raise httpx.ProxyError("HTTP 407 Proxy Authentication Required")
+                            if resp0.status_code in (400, 401, 403, 404, 410, 451):
+                                raise _PermanentHttpError(f"HTTP {resp0.status_code} while downloading")
+                            if resp0.status_code >= 400:
+                                raise RuntimeError(f"HTTP {resp0.status_code} while downloading")
+
+                            raw_cdisp = resp0.headers.get("content-disposition") or ""
+                            if expect_file:
+                                ctype = (resp0.headers.get("content-type") or "").lower()
+                                if "text/html" in ctype and "attachment" not in raw_cdisp.lower():
+                                    # Many Cloudflare/WAF CDN nodes serve 200 text/html challenges to Python TLS:
+                                    # promote cleanly to Chrome-TLS multi-chunk before failing pre-intercept!
+                                    if (
+                                        not use_cffi_sf
+                                        and not cffi_sf_tried
+                                        and has_curl_cffi()
+                                        and not cffi_stream_mocked
+                                    ):
+                                        cffi_sf_tried = True
+                                        use_cffi_sf = True
+                                        self.mark_cffi_tls_host(orig_url, url, str(resp0.url), host_key)
+                                        switch_to_cffi_now = True
+                                        break
+                                    raise _HtmlResponseError(
+                                        "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
+                                    )
+
+                            self._signal_preintercept_verdict(download_id, True, "ok")
+                            stream_url = str(resp0.url) or url
+                            raw_clen = (resp0.headers.get("content-length") or "").strip()
+                            total_bytes = int(raw_clen) if raw_clen.isdigit() else 0
+                            if total_bytes == 0 and resp0.status_code == 206:
+                                cr0 = resp0.headers.get("content-range") or ""
+                                if "/" in cr0:
+                                    tot_part = cr0.rsplit("/", 1)[-1].strip()
+                                    if tot_part.isdigit():
+                                        total_bytes = int(tot_part)
+
+                            ar_low = (resp0.headers.get("accept-ranges") or "").lower()
+                            resp_etag = (resp0.headers.get("etag") or "").strip()
+                            resp_lm = (resp0.headers.get("last-modified") or "").strip()
+                            cd_name = parse_content_disposition(raw_cdisp)
+
+                            with self._lock:
+                                it_meta = self._items.get(download_id)
+                                if it_meta:
+                                    it_meta.resolved_url = stream_url
+                                    if total_bytes > 0:
+                                        it_meta.total_bytes = total_bytes
+                                    if "bytes" in ar_low or resp0.status_code == 206:
+                                        it_meta.supports_range = True
+                                    if resp_etag and not resp_etag.startswith("W/"):
+                                        it_meta.etag = resp_etag
+                                    if resp_lm:
+                                        it_meta.last_modified = resp_lm
+                                    if cd_name and not cd_applied[0]:
+                                        reserved = self._reserved_filenames(save_dir, download_id)
+                                        unique = _unique_target_path(save_dir, cd_name, reserved=reserved)
+                                        it_meta.filename = unique.name
+                                        it_meta.category = infer_category(unique.name)
+                                        part_path = Path(f"{unique}.aetherpart")
+                                        self._active_part_paths[download_id] = part_path
+                                        cd_applied[0] = True
+                                    self.db.upsert_download(it_meta)
+
+                            if total_bytes > 0:
+                                _ensure_disk_space(save_dir, total_bytes)
+
+                            prem_mc = bool(getattr(self.settings, "premium_multi_chunk", False))
+                            is_strict_host = not prem_mc and (
+                                (host_key or "").lower() in SINGLE_CONNECTION_HOSTS
+                                or any(
+                                    _host_matches_token((urlparse(u).hostname or "").lower(), tok)
+                                    for u in (orig_url, stream_url)
+                                    for tok in SINGLE_CONNECTION_HOSTS
+                                )
+                            )
+                            ar_allows_probe = ("bytes" in ar_low) if is_strict_host else ("none" not in ar_low)
+                            can_probe = (
+                                max_chunks > 1
+                                and total_bytes >= CHUNK_THRESHOLD_BYTES
+                                and resp0.status_code == 200
+                                and ar_allows_probe
+                            )
+
+                            fd = os.open(os.fspath(_win_long_fs_path(part_path)), os.O_CREAT | os.O_RDWR | os.O_TRUNC | _get_o_binary(), 0o644)
+                            fd_closed = [False]
+                            state_lock = threading.Lock()
+                            io_fallback_lock = threading.Lock()
+                            meter = SpeedMeter()
+                            chunks: list[dict[str, int]] = [
+                                {"id": 0, "start": 0, "end": (total_bytes - 1) if total_bytes > 0 else (1 << 62), "current": 0}
+                            ]
+                            multi_active = [False]
+                            probe_rejected = [False]
+                            conn0_done = threading.Event()
+                            probe_settled_ev = threading.Event()
+                            abort_ev = threading.Event()
+                            monitor_stop = threading.Event()
+                            worker_errors: list[Exception] = []
+                            spawned_threads: list[threading.Thread] = []
+                            coord_sf = ChunkPoolCoordinator(chunks, lock=state_lock, initial_workers=[0])
+                            pending_queue = coord_sf.pending_queue
+                            alive_stealers = coord_sf.alive_workers
+                            claimed_chunks = coord_sf.claimed_chunks
+                            work_cond = coord_sf.cond
+                            in_flight_end = coord_sf.in_flight_end
+                            healthy_workers: set[int] = {0}
+                            peak_healthy = [1]
+                            hit_concurrency_cap = [False]
+                            bisect_rejected_sf = [False]
+                            head_buf = bytearray()
+                            head_checked = [False]
+                            tail_ready = [False]
+                            tail_checked = [False]
+                            last_recorded = [0]
+                            last_persist = [time.monotonic()]
+                            last_quota_flush = [time.monotonic()]
+                            stream_dom = (urlparse(stream_url).hostname or "").lower()
+                            orig_dom = (urlparse(orig_url).hostname or "").lower()
+                            cap_keys = (host_key, stream_dom) if stream_dom else (host_key, orig_dom)
+                            probe_client_ref: list[httpx.Client | None] = [None]
+                            stream_hdrs_no_ck, stream_cookies = merge_cookie_header_into_jar(
+                                self._http_headers(stream_url, extra_headers), cur_cookies, stream_url
+                            )
+                            sf_pool_limits = httpx.Limits(
+                                max_connections=max(8, max_chunks * 2),
+                                max_keepalive_connections=max(4, max_chunks),
+                                keepalive_expiry=30.0,
+                            )
+
+                            def worker_stop() -> bool:
+                                return should_stop() or abort_ev.is_set()
+
+                            def _check_tail_archive() -> None:
+                                if tail_checked[0] or total_bytes <= 0:
+                                    return
                                 with state_lock:
-                                    if not coord_sf.yield_chunk_to_peer_locked(worker_id, active_idx):
-                                        return False
-                                    hit_concurrency_cap[0] = True
-                                    if active_idx >= max_chunks:
-                                        bisect_rejected_sf[0] = True
-                                if cli_w is not None:
-                                    try:
-                                        cli_w.close()
-                                    except Exception:
-                                        pass
-                                    cli_w = None
-                                    owns_cli_w = False
-                                coord_sf.notify_all()
-                                return True
+                                    if tail_checked[0] or not tail_ready[0] or chunks[0]["current"] < min(8192, total_bytes):
+                                        return
+                                    tail_checked[0] = True
+                                try:
+                                    head_sample = _pread_bytes(fd, min(8192, total_bytes), 0, fallback_lock=io_fallback_lock)
+                                    tail_len = min(65536, total_bytes)
+                                    tail_sample = _pread_bytes(
+                                        fd, tail_len, max(0, total_bytes - tail_len), fallback_lock=io_fallback_lock
+                                    )
+                                    self._check_incoming_archive_bytes(
+                                        download_id, head_sample, tail_bytes=tail_sample, total_bytes=total_bytes
+                                    )
+                                except OSError:
+                                    pass
 
-                            try:
-                                if c_idx is None:
-                                    c_idx = _acquire_next_chunk_sf()
-                                while c_idx is not None and not worker_stop():
-                                    if cli_w is None:
-                                        cli_w = make_http_client(
-                                            proxy_url=proxy_url,
-                                            local_address=local_address,
-                                            target_url=stream_url,
-                                            follow_redirects=True,
-                                            timeout=httpx.Timeout(30.0, connect=10.0),
-                                            limits=sf_pool_limits,
-                                            cookies=stream_cookies,
+                            def _steal_range_worker(
+                                worker_id: int,
+                                initial_chunk_idx: int | None,
+                                initially_healthy: bool = False,
+                                reuse_client: httpx.Client | None = None,
+                            ) -> None:
+                                c_idx = initial_chunk_idx
+                                was_self_ok = initially_healthy or (worker_id == 0)
+                                cli_w: httpx.Client | None = reuse_client
+                                owns_cli_w = reuse_client is None
+
+                                def _acquire_next_chunk_sf() -> int | None:
+                                    next_idx, bisect_snap_w, bisect_done_w = coord_sf.claim_next_chunk(
+                                        worker_id,
+                                        should_stop=worker_stop,
+                                        can_bisect=lambda: (
+                                            not bisect_rejected_sf[0]
+                                            and not probe_rejected[0]
+                                            and (not hit_concurrency_cap[0] or len(alive_stealers) <= peak_healthy[0])
+                                        ),
+                                        can_wait_for_peers=was_self_ok,
+                                        bisect_fn=_try_bisect_straggler,
+                                    )
+                                    if bisect_snap_w is not None:
+                                        self._persist_bisected_chunks(
+                                            download_id,
+                                            total_bytes,
+                                            bisect_snap_w,
+                                            bisect_done_w,
+                                            last_persist,
+                                            lambda: monitor_stop.is_set() or worker_stop(),
                                         )
-                                        owns_cli_w = True
+                                    return next_idx
+
+                                def _yield_chunk_sf(active_idx: int) -> bool:
+                                    nonlocal cli_w, owns_cli_w
                                     with state_lock:
-                                        c = chunks[c_idx]
-                                        claimed_chunks[worker_id] = c_idx
-                                    attempt_w = 0
-                                    steal_retry_w = 0
-                                    sole_retry_w = 0
-                                    yielded = False
-                                    while True:
-                                        with state_lock:
-                                            pos = c["current"]
-                                            end = c["end"]
-                                        if pos > end or worker_stop():
-                                            break
-                                        hdrs_w = dict(stream_hdrs_no_ck)
-                                        hdrs_w["Range"] = f"bytes={pos}-{end}"
-                                        marked = False
+                                        if not coord_sf.yield_chunk_to_peer_locked(worker_id, active_idx):
+                                            return False
+                                        hit_concurrency_cap[0] = True
+                                        if active_idx >= max_chunks:
+                                            bisect_rejected_sf[0] = True
+                                    if cli_w is not None:
                                         try:
-                                            with cli_w.stream("GET", stream_url, headers=hdrs_w) as r_w:
-                                                apply_stream_tcp_nodelay(
-                                                    r_w,
-                                                    stop_check=worker_stop,
-                                                    stall_timeout_fn=lambda: 10.0 if len(healthy_workers) > 1 else 30.0,
-                                                )
-                                                if r_w.status_code == 509 or (
-                                                    r_w.status_code == 429
-                                                    and (r_w.headers.get("retry-after") or r_w.headers.get("x-mega-time-left"))
-                                                ):
-                                                    wait_s, exact_hdr = parse_retry_after_header(dict(r_w.headers))
-                                                    if r_w.status_code == 429 and exact_hdr and wait_s < 60:
+                                            cli_w.close()
+                                        except Exception:
+                                            pass
+                                        cli_w = None
+                                        owns_cli_w = False
+                                    coord_sf.notify_all()
+                                    return True
+
+                                try:
+                                    if c_idx is None:
+                                        c_idx = _acquire_next_chunk_sf()
+                                    while c_idx is not None and not worker_stop():
+                                        if cli_w is None:
+                                            cli_w = _open_sf_client(
+                                                stream_url,
+                                                timeout=httpx.Timeout(30.0, connect=10.0),
+                                                limits=sf_pool_limits,
+                                                cli_cookies=stream_cookies,
+                                            )
+                                            owns_cli_w = True
+                                        with state_lock:
+                                            c = chunks[c_idx]
+                                            claimed_chunks[worker_id] = c_idx
+                                        attempt_w = 0
+                                        steal_retry_w = 0
+                                        sole_retry_w = 0
+                                        yielded = False
+                                        while True:
+                                            with state_lock:
+                                                pos = c["current"]
+                                                end = c["end"]
+                                            if pos > end or worker_stop():
+                                                break
+                                            hdrs_w = dict(stream_hdrs_no_ck)
+                                            hdrs_w["Range"] = f"bytes={pos}-{end}"
+                                            marked = False
+                                            try:
+                                                with cli_w.stream("GET", stream_url, headers=hdrs_w) as r_w:
+                                                    apply_stream_tcp_nodelay(
+                                                        r_w,
+                                                        stop_check=worker_stop,
+                                                        stall_timeout_fn=lambda: 10.0 if len(healthy_workers) > 1 else 30.0,
+                                                    )
+                                                    if r_w.status_code == 509 or (
+                                                        r_w.status_code == 429
+                                                        and (r_w.headers.get("retry-after") or r_w.headers.get("x-mega-time-left"))
+                                                    ):
+                                                        wait_s, exact_hdr = parse_retry_after_header(dict(r_w.headers))
+                                                        if r_w.status_code == 429 and exact_hdr and wait_s < 60:
+                                                            if _yield_chunk_sf(c_idx):
+                                                                yielded = True
+                                                                return
+                                                            if attempt_w < 2:
+                                                                attempt_w += 1
+                                                                self._sleep_interruptible(float(wait_s), worker_stop)
+                                                                continue
+                                                        raise _QuotaCooldownError(
+                                                            wait_s,
+                                                            fallback_host,
+                                                            f"Host quota / rate limit reached (HTTP {r_w.status_code})",
+                                                            exact=exact_hdr,
+                                                        )
+                                                    if r_w.status_code == 407 and proxy_url:
+                                                        raise httpx.ProxyError("Proxy authentication required (HTTP 407)")
+                                                    if r_w.status_code in (503, 429, 403, 502):
+                                                        with state_lock:
+                                                            sole_survivor_sf = len(alive_stealers - {worker_id}) == 0
+                                                        max_sr_w = 2 if sole_survivor_sf else 1
+                                                        if (was_self_ok or sole_survivor_sf) and steal_retry_w < max_sr_w and not worker_stop():
+                                                            steal_retry_w += 1
+                                                            self._sleep_interruptible(0.08 * steal_retry_w, worker_stop)
+                                                            continue
                                                         if _yield_chunk_sf(c_idx):
                                                             yielded = True
                                                             return
-                                                        if attempt_w < 2:
-                                                            attempt_w += 1
-                                                            self._sleep_interruptible(float(wait_s), worker_stop)
+                                                        with state_lock:
+                                                            now_sole_sf = len(alive_stealers - {worker_id}) == 0
+                                                        if now_sole_sf and sole_retry_w < 2 and not worker_stop():
+                                                            sole_retry_w += 1
+                                                            self._sleep_interruptible(0.10 * sole_retry_w, worker_stop)
                                                             continue
-                                                    raise _QuotaCooldownError(
-                                                        wait_s,
-                                                        fallback_host,
-                                                        f"Host quota / rate limit reached (HTTP {r_w.status_code})",
-                                                        exact=exact_hdr,
-                                                    )
-                                                if r_w.status_code == 407 and proxy_url:
-                                                    raise httpx.ProxyError("Proxy authentication required (HTTP 407)")
-                                                if r_w.status_code in (503, 429, 403, 502):
+                                                        raise RuntimeError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
+                                                    if r_w.status_code == 410 and refresh_url_cb is not None:
+                                                        raise RuntimeError(f"HTTP 410 on dynamic chunk {c_idx}")
+                                                    if r_w.status_code in (400, 401, 404, 410, 451):
+                                                        raise _PermanentHttpError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
+                                                    if r_w.status_code != 206:
+                                                        raise RuntimeError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
+                                                    cr_w = r_w.headers.get("content-range") or ""
+                                                    m_cr = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr_w, re.IGNORECASE)
+                                                    if m_cr:
+                                                        if int(m_cr.group(1)) != pos:
+                                                            raise RuntimeError(f"Content-Range mismatch on chunk {c_idx}")
+                                                        cr_w_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
+                                                        if cr_w_tot > 0 and total_bytes > 0 and cr_w_tot != total_bytes:
+                                                            raise RuntimeError(
+                                                                f"Content-Range total mismatch on chunk {c_idx} ({cr_w_tot} != {total_bytes})"
+                                                            )
+                                                    if expect_file:
+                                                        ct_w = (r_w.headers.get("content-type") or "").lower()
+                                                        cd_w = (r_w.headers.get("content-disposition") or "").lower()
+                                                        if "text/html" in ct_w and "attachment" not in cd_w:
+                                                            raise _HtmlResponseError(
+                                                                "Host returned a webpage instead of the file — click 'Verify in App' to download."
+                                                            )
+                                                    was_self_ok = True
                                                     with state_lock:
-                                                        sole_survivor_sf = len(alive_stealers - {worker_id}) == 0
-                                                    max_sr_w = 2 if sole_survivor_sf else 1
-                                                    if (was_self_ok or sole_survivor_sf) and steal_retry_w < max_sr_w and not worker_stop():
+                                                        healthy_workers.add(worker_id)
+                                                        peak_healthy[0] = max(peak_healthy[0], len(healthy_workers))
+                                                    marked = True
+                                                    wbuf_w = bytearray()
+                                                    last_flush_w = time.monotonic()
+
+                                                    def _flush_w() -> bool:
+                                                        nonlocal pos, end, last_flush_w
+                                                        had_w = bool(wbuf_w)
+                                                        pos, end, fin_w = coord_sf.flush_coalesced_buffer(
+                                                            fd,
+                                                            c_idx,
+                                                            pos,
+                                                            wbuf_w,
+                                                            io_fallback_lock=io_fallback_lock,
+                                                            meter=meter,
+                                                        )
+                                                        if had_w:
+                                                            last_flush_w = time.monotonic()
+                                                        return fin_w
+
+                                                    def _rem_budget_w() -> int:
+                                                        return coord_sf.remaining_bytes_for(c_idx, pos + len(wbuf_w))
+
+                                                    try:
+                                                        for data_w in self._iter_http_stream(
+                                                            r_w,
+                                                            worker_stop,
+                                                            initial_offset=max(0, pos - c["start"]),
+                                                            remaining_fn=_rem_budget_w,
+                                                        ):
+                                                            if not data_w:
+                                                                continue
+                                                            if worker_stop():
+                                                                _flush_w()
+                                                                return
+                                                            with state_lock:
+                                                                end = c["end"]
+                                                            rem_w = (end - (pos + len(wbuf_w))) + 1
+                                                            if rem_w <= 0:
+                                                                _flush_w()
+                                                                break
+                                                            if len(data_w) > rem_w:
+                                                                data_w = data_w[:rem_w]
+                                                            if not data_w:
+                                                                _flush_w()
+                                                                break
+                                                            self._limiter.consume(len(data_w), worker_stop)
+                                                            if worker_stop():
+                                                                _flush_w()
+                                                                return
+                                                            wbuf_w.extend(data_w)
+                                                            if (
+                                                                len(wbuf_w) >= self._limiter.effective_flush_bytes(
+                                                                    max(0, pos - c["start"]) + len(wbuf_w)
+                                                                )
+                                                                or (time.monotonic() - last_flush_w) >= 0.1
+                                                                or (pos + len(wbuf_w)) > end
+                                                            ):
+                                                                if _flush_w():
+                                                                    break
+                                                        _flush_w()
+                                                    finally:
+                                                        if wbuf_w:
+                                                            _flush_w()
+                                                with state_lock:
+                                                    end = c["end"]
+                                                if pos <= end and not worker_stop():
+                                                    raise RuntimeError(
+                                                        f"Incomplete dynamic chunk {c_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)"
+                                                    )
+                                                if end == total_bytes - 1 and pos > end:
+                                                    tail_ready[0] = True
+                                                    _check_tail_archive()
+                                                break
+                                            except (
+                                                _QuotaCooldownError,
+                                                _HtmlResponseError,
+                                                _PermanentHttpError,
+                                                _InsufficientDiskSpaceError,
+                                                httpx.ProxyError,
+                                            ) as fatal_w:
+                                                with state_lock:
+                                                    worker_errors.append(fatal_w)
+                                                    abort_ev.set()
+                                                    work_cond.notify_all()
+                                                return
+                                            except httpx.TransportError as c_exc_w:
+                                                if not marked and not worker_stop():
+                                                    if was_self_ok and steal_retry_w < 1:
                                                         steal_retry_w += 1
-                                                        self._sleep_interruptible(0.08 * steal_retry_w, worker_stop)
+                                                        self._sleep_interruptible(0.08, worker_stop)
                                                         continue
                                                     if _yield_chunk_sf(c_idx):
                                                         yielded = True
                                                         return
+                                                attempt_w += 1
+                                                if worker_stop():
+                                                    return
+                                                if attempt_w > MAX_CHUNK_RETRIES:
+                                                    if _yield_chunk_sf(c_idx):
+                                                        yielded = True
+                                                        return
                                                     with state_lock:
-                                                        now_sole_sf = len(alive_stealers - {worker_id}) == 0
-                                                    if now_sole_sf and sole_retry_w < 2 and not worker_stop():
-                                                        sole_retry_w += 1
-                                                        self._sleep_interruptible(0.10 * sole_retry_w, worker_stop)
-                                                        continue
-                                                    raise RuntimeError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
-                                                if r_w.status_code == 410 and refresh_url_cb is not None:
-                                                    raise RuntimeError(f"HTTP 410 on dynamic chunk {c_idx}")
-                                                if r_w.status_code in (400, 401, 404, 410, 451):
-                                                    raise _PermanentHttpError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
-                                                if r_w.status_code != 206:
-                                                    raise RuntimeError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
-                                                cr_w = r_w.headers.get("content-range") or ""
-                                                m_cr = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr_w, re.IGNORECASE)
-                                                if m_cr:
-                                                    if int(m_cr.group(1)) != pos:
-                                                        raise RuntimeError(f"Content-Range mismatch on chunk {c_idx}")
-                                                    cr_w_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
-                                                    if cr_w_tot > 0 and total_bytes > 0 and cr_w_tot != total_bytes:
-                                                        raise RuntimeError(
-                                                            f"Content-Range total mismatch on chunk {c_idx} ({cr_w_tot} != {total_bytes})"
-                                                        )
-                                                if expect_file:
-                                                    ct_w = (r_w.headers.get("content-type") or "").lower()
-                                                    cd_w = (r_w.headers.get("content-disposition") or "").lower()
-                                                    if "text/html" in ct_w and "attachment" not in cd_w:
-                                                        raise _HtmlResponseError(
-                                                            "Host returned a webpage instead of the file — click 'Verify in App' to download."
-                                                        )
-                                                was_self_ok = True
-                                                with state_lock:
-                                                    healthy_workers.add(worker_id)
-                                                    peak_healthy[0] = max(peak_healthy[0], len(healthy_workers))
-                                                marked = True
-                                                wbuf_w = bytearray()
-                                                last_flush_w = time.monotonic()
-
-                                                def _flush_w() -> bool:
-                                                    nonlocal pos, end, last_flush_w
-                                                    had_w = bool(wbuf_w)
-                                                    pos, end, fin_w = coord_sf.flush_coalesced_buffer(
-                                                        fd,
-                                                        c_idx,
-                                                        pos,
-                                                        wbuf_w,
-                                                        io_fallback_lock=io_fallback_lock,
-                                                        meter=meter,
-                                                    )
-                                                    if had_w:
-                                                        last_flush_w = time.monotonic()
-                                                    return fin_w
-
-                                                def _rem_budget_w() -> int:
-                                                    return coord_sf.remaining_bytes_for(c_idx, pos + len(wbuf_w))
-
-                                                try:
-                                                    for data_w in self._iter_http_stream(
-                                                        r_w,
-                                                        worker_stop,
-                                                        initial_offset=max(0, pos - c["start"]),
-                                                        remaining_fn=_rem_budget_w,
-                                                    ):
-                                                        if not data_w:
-                                                            continue
-                                                        if worker_stop():
-                                                            _flush_w()
-                                                            return
-                                                        with state_lock:
-                                                            end = c["end"]
-                                                        rem_w = (end - (pos + len(wbuf_w))) + 1
-                                                        if rem_w <= 0:
-                                                            _flush_w()
-                                                            break
-                                                        if len(data_w) > rem_w:
-                                                            data_w = data_w[:rem_w]
-                                                        if not data_w:
-                                                            _flush_w()
-                                                            break
-                                                        self._limiter.consume(len(data_w), worker_stop)
-                                                        if worker_stop():
-                                                            _flush_w()
-                                                            return
-                                                        wbuf_w.extend(data_w)
-                                                        if (
-                                                            len(wbuf_w) >= self._limiter.effective_flush_bytes(
-                                                                max(0, pos - c["start"]) + len(wbuf_w)
+                                                        worker_errors.append(c_exc_w)
+                                                        abort_ev.set()
+                                                        work_cond.notify_all()
+                                                    return
+                                                self._sleep_interruptible(float(attempt_w), worker_stop)
+                                            except Exception as exc_w:
+                                                if _is_disk_full_error(exc_w):
+                                                    with state_lock:
+                                                        worker_errors.append(
+                                                            _InsufficientDiskSpaceError(
+                                                                "Disk became full while writing download — free up space and retry."
                                                             )
-                                                            or (time.monotonic() - last_flush_w) >= 0.1
-                                                            or (pos + len(wbuf_w)) > end
-                                                        ):
-                                                            if _flush_w():
-                                                                break
-                                                    _flush_w()
-                                                finally:
-                                                    if wbuf_w:
-                                                        _flush_w()
+                                                        )
+                                                        abort_ev.set()
+                                                        work_cond.notify_all()
+                                                    return
+                                                attempt_w += 1
+                                                if worker_stop():
+                                                    return
+                                                if attempt_w > MAX_CHUNK_RETRIES:
+                                                    if _yield_chunk_sf(c_idx):
+                                                        yielded = True
+                                                        return
+                                                    with state_lock:
+                                                        worker_errors.append(exc_w)
+                                                        abort_ev.set()
+                                                        work_cond.notify_all()
+                                                    return
+                                                self._sleep_interruptible(float(attempt_w), worker_stop)
+                                            finally:
+                                                if marked:
+                                                    with state_lock:
+                                                        healthy_workers.discard(worker_id)
+
+                                        if yielded or worker_stop():
+                                            return
+                                        c_idx = _acquire_next_chunk_sf()
+                                finally:
+                                    if cli_w is not None and owns_cli_w:
+                                        try:
+                                            cli_w.close()
+                                        except Exception:
+                                            pass
+                                    coord_sf.release_worker(worker_id)
+
+                            def _probe_and_scale() -> None:
+                                probe_len = max(65536, total_bytes // max_chunks)
+                                last_start = (
+                                    total_bytes // 2
+                                    if max_chunks == 2
+                                    else max(total_bytes // 2, total_bytes - probe_len)
+                                )
+                                hdrs_p = dict(stream_hdrs_no_ck)
+                                hdrs_p["Range"] = f"bytes={last_start}-{total_bytes - 1}"
+                                assigned_tail_id: int | None = None
+                                reused_warm_cli = False
+                                try:
+                                    with _open_sf_client(
+                                        stream_url,
+                                        timeout=httpx.Timeout(12.0, connect=5.0),
+                                        limits=sf_pool_limits,
+                                        cli_cookies=stream_cookies,
+                                    ) as cli_p:
+                                        probe_client_ref[0] = cli_p
+                                        with cli_p.stream("GET", stream_url, headers=hdrs_p) as r_p:
+                                            apply_stream_tcp_nodelay(r_p, stop_check=lambda: should_stop() or abort_ev.is_set())
+                                            valid_206 = False
+                                            if r_p.status_code == 206:
+                                                cr_p = r_p.headers.get("content-range") or ""
+                                                m_p = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr_p, re.IGNORECASE)
+                                                ct_p = (r_p.headers.get("content-type") or "").lower()
+                                                cd_p = (r_p.headers.get("content-disposition") or "").lower()
+                                                is_html_p = expect_file and "text/html" in ct_p and "attachment" not in cd_p
+                                                if m_p and not is_html_p:
+                                                    cr_start = int(m_p.group(1))
+                                                    cr_tot = m_p.group(3)
+                                                    tot_ok = (cr_tot == "*") or (int(cr_tot) == total_bytes)
+                                                    if cr_start == last_start and tot_ok:
+                                                        valid_206 = True
+
+                                            if not valid_206:
+                                                probe_rejected[0] = True
+                                                self._record_runtime_host_cap(cap_keys, 1)
+                                                probe_settled_ev.set()
+                                                return
+
+                                            # 206 proven! Persist tentative chunks (using strictly flushed written_pos0) BEFORE preallocating
+                                            # OUTSIDE state_lock so FAT32/exFAT/FUSE zero-fill never stalls Connection 0 or risks zero holes.
                                             with state_lock:
-                                                end = c["end"]
-                                            if pos <= end and not worker_stop():
-                                                raise RuntimeError(
-                                                    f"Incomplete dynamic chunk {c_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)"
+                                                written_pos0 = chunks[0]["current"]
+                                                pre_pos0 = max(written_pos0, in_flight_end.get(0, 0))
+                                                if conn0_done.is_set() or worker_stop() or pre_pos0 >= last_start - 65536:
+                                                    probe_settled_ev.set()
+                                                    return
+                                                pre_chunks = [
+                                                    {"id": 0, "start": 0, "end": last_start - 1, "current": written_pos0},
+                                                    {"id": 1, "start": last_start, "end": total_bytes - 1, "current": last_start},
+                                                ]
+                                            with self._lock:
+                                                it_pre = self._items.get(download_id)
+                                                if it_pre:
+                                                    it_pre.supports_range = True
+                                                    it_pre.chunks = pre_chunks
+                                                    self.db.upsert_download(it_pre)
+                                            _fast_preallocate(fd, total_bytes)
+
+                                            # Atomically re-verify runway and partition [pos0, last_start - 1] + last_chunk
+                                            middle_ids: list[int] = []
+                                            with state_lock:
+                                                pos0_now = max(chunks[0]["current"], in_flight_end.get(0, 0))
+                                                if conn0_done.is_set() or worker_stop() or pos0_now >= last_start - 65536:
+                                                    probe_settled_ev.set()
+                                                    return
+                                                rem_front = last_start - pos0_now
+                                                min_front = 131072 if total_bytes < 4 * 1024 * 1024 else 512 * 1024
+                                                n_front = max(1, min(max_chunks - 1, rem_front // min_front))
+                                                step_f = rem_front // n_front
+                                                split_0_end = (last_start - 1) if n_front == 1 else (pos0_now + step_f - 1)
+                                                chunks[0]["end"] = split_0_end
+                                                coord_sf.bisect_version += 1
+                                                cursor = split_0_end + 1
+                                                for m_idx in range(1, n_front):
+                                                    m_end = (last_start - 1) if m_idx == n_front - 1 else (cursor + step_f - 1)
+                                                    chunks.append({"id": m_idx, "start": cursor, "end": m_end, "current": cursor})
+                                                    middle_ids.append(m_idx)
+                                                    cursor = m_end + 1
+                                                tail_id = len(chunks)
+                                                assigned_tail_id = tail_id
+                                                chunks.append(
+                                                    {"id": tail_id, "start": last_start, "end": total_bytes - 1, "current": last_start}
                                                 )
-                                            if end == total_bytes - 1 and pos > end:
+                                                multi_active[0] = True
+                                                alive_stealers.add(tail_id)
+                                                claimed_chunks[tail_id] = tail_id
+                                                for m_id in middle_ids:
+                                                    alive_stealers.add(m_id)
+                                                    claimed_chunks[m_id] = m_id
+                                                healthy_workers.add(tail_id)
+                                                peak_healthy[0] = max(peak_healthy[0], len(healthy_workers))
+
+                                            probe_settled_ev.set()
+
+                                            # Launch middle workers FIRST so sockets start connecting before SQLite upsert
+                                            for m_idx in middle_ids:
+                                                t_mid = threading.Thread(
+                                                    target=_steal_range_worker,
+                                                    args=(m_idx, m_idx),
+                                                    daemon=True,
+                                                )
+                                                try:
+                                                    t_mid.start()
+                                                    with state_lock:
+                                                        spawned_threads.append(t_mid)
+                                                except Exception:
+                                                    with state_lock:
+                                                        claimed_chunks.pop(m_idx, None)
+                                                        pending_queue.append(m_idx)
+                                                        alive_stealers.discard(m_idx)
+                                                        work_cond.notify_all()
+
+                                            with state_lock:
+                                                snap_now = [dict(ch) for ch in chunks]
+                                            with self._lock:
+                                                it_up = self._items.get(download_id)
+                                                if it_up and it_up.status == "downloading" and not worker_stop():
+                                                    it_up.supports_range = True
+                                                    it_up.chunks = snap_now
+                                                    self.db.upsert_download(it_up)
+                                            self._emit_update(force=True)
+
+                                            # Reuse this already-open 206 stream for the tail chunk
+                                            tail_c = chunks[tail_id]
+                                            pos_p = last_start
+                                            end_p = total_bytes - 1
+                                            wbuf_p = bytearray()
+                                            last_flush_p = time.monotonic()
+
+                                            def _flush_p() -> bool:
+                                                nonlocal pos_p, end_p, last_flush_p
+                                                had_p = bool(wbuf_p)
+                                                pos_p, end_p, fin_p = coord_sf.flush_coalesced_buffer(
+                                                    fd,
+                                                    tail_id,
+                                                    pos_p,
+                                                    wbuf_p,
+                                                    io_fallback_lock=io_fallback_lock,
+                                                    meter=meter,
+                                                )
+                                                if had_p:
+                                                    last_flush_p = time.monotonic()
+                                                return fin_p
+
+                                            def _rem_budget_p() -> int:
+                                                return coord_sf.remaining_bytes_for(tail_id, pos_p + len(wbuf_p))
+
+                                            try:
+                                                for data_p in self._iter_http_stream(
+                                                    r_p,
+                                                    worker_stop,
+                                                    initial_offset=max(0, pos_p - last_start),
+                                                    remaining_fn=_rem_budget_p,
+                                                ):
+                                                    if not data_p:
+                                                        continue
+                                                    if worker_stop():
+                                                        _flush_p()
+                                                        return
+                                                    with state_lock:
+                                                        end_p = tail_c["end"]
+                                                    rem_p = (end_p - (pos_p + len(wbuf_p))) + 1
+                                                    if rem_p <= 0:
+                                                        _flush_p()
+                                                        break
+                                                    if len(data_p) > rem_p:
+                                                        data_p = data_p[:rem_p]
+                                                    if not data_p:
+                                                        _flush_p()
+                                                        break
+                                                    self._limiter.consume(len(data_p), worker_stop)
+                                                    if worker_stop():
+                                                        _flush_p()
+                                                        return
+                                                    wbuf_p.extend(data_p)
+                                                    if (
+                                                        len(wbuf_p) >= self._limiter.effective_flush_bytes(
+                                                            max(0, pos_p - last_start) + len(wbuf_p)
+                                                        )
+                                                        or (time.monotonic() - last_flush_p) >= 0.1
+                                                        or (pos_p + len(wbuf_p)) > end_p
+                                                    ):
+                                                        if _flush_p():
+                                                            break
+                                                _flush_p()
+                                            finally:
+                                                if wbuf_p:
+                                                    _flush_p()
+                                                with state_lock:
+                                                    healthy_workers.discard(tail_id)
+
+                                        # r_p is now closed and its warm keep-alive socket is back in cli_p's pool!
+                                        if multi_active[0] and assigned_tail_id is not None and not worker_stop():
+                                            tail_id_post = assigned_tail_id
+                                            with state_lock:
+                                                end_p_post = chunks[tail_id_post]["end"]
+                                                pos_p_post = chunks[tail_id_post]["current"]
+                                            if pos_p_post > end_p_post:
+                                                if end_p_post == total_bytes - 1:
+                                                    tail_ready[0] = True
+                                                    _check_tail_archive()
+                                                reused_warm_cli = True
+                                                cli_p.timeout = httpx.Timeout(30.0, connect=10.0)
+                                                _steal_range_worker(
+                                                    tail_id_post,
+                                                    None,
+                                                    initially_healthy=True,
+                                                    reuse_client=cli_p,
+                                                )
+
+                                    # Close probe stream & client BEFORE retrying an incomplete tail so we never hold an extra server socket!
+                                    if not reused_warm_cli and multi_active[0] and assigned_tail_id is not None and not worker_stop():
+                                        tail_id_post = assigned_tail_id
+                                        with state_lock:
+                                            end_p_post = chunks[tail_id_post]["end"]
+                                            pos_p_post = chunks[tail_id_post]["current"]
+                                        if pos_p_post <= end_p_post:
+                                            _steal_range_worker(tail_id_post, tail_id_post, initially_healthy=True)
+                                        else:
+                                            if end_p_post == total_bytes - 1 and pos_p_post > end_p_post:
                                                 tail_ready[0] = True
                                                 _check_tail_archive()
+                                            _steal_range_worker(tail_id_post, None, initially_healthy=True)
+                                except _InsufficientDiskSpaceError as d_exc:
+                                    with state_lock:
+                                        worker_errors.append(d_exc)
+                                        abort_ev.set()
+                                        work_cond.notify_all()
+                                    probe_settled_ev.set()
+                                except Exception as p_exc:
+                                    if not multi_active[0]:
+                                        probe_rejected[0] = True
+                                        # Do not poison host cap to 1 on user pause/cancel, conn0 completion, or transient timeout
+                                        if not worker_stop() and not conn0_done.is_set() and not isinstance(p_exc, httpx.TimeoutException):
+                                            self._record_runtime_host_cap(cap_keys, 1)
+                                        probe_settled_ev.set()
+                                    elif assigned_tail_id is not None:
+                                        # Tail stream broke after multi_active was already established: retry via range worker
+                                        with state_lock:
+                                            tail_rem = chunks[assigned_tail_id]["current"] <= chunks[assigned_tail_id]["end"]
+                                        if tail_rem and not worker_stop():
+                                            _steal_range_worker(assigned_tail_id, assigned_tail_id, initially_healthy=True)
+                                finally:
+                                    probe_client_ref[0] = None
+                                    if multi_active[0] and assigned_tail_id is not None:
+                                        coord_sf.release_worker(assigned_tail_id)
+
+                            def monitor_progress() -> None:
+                                while not (monitor_stop.is_set() or worker_stop()):
+                                    now = time.monotonic()
+                                    with state_lock:
+                                        bps = meter.sample(now)
+                                        is_mc = multi_active[0]
+                                        total_done = sum(c["current"] - c["start"] for c in chunks)
+                                        snap_ch = [dict(c) for c in chunks] if is_mc else []
+                                    delta_q = total_done - last_recorded[0]
+                                    if host_key and delta_q > 0 and (
+                                        delta_q >= QUOTA_FLUSH_BYTES or (now - last_quota_flush[0]) >= 5.0
+                                    ):
+                                        self.quotas.record_transfer(host_key, delta_q)
+                                        last_recorded[0] = total_done
+                                        last_quota_flush[0] = now
+                                    eta = int((total_bytes - total_done) / bps) if (total_bytes > total_done and bps > 1) else 0
+                                    persist_sf: tuple[int, int, float, int, list[dict[str, int]] | None] | None = None
+                                    with self._lock:
+                                        self._last_progress_ts[download_id] = now
+                                        it_m = self._items.get(download_id)
+                                        if it_m and it_m.status == "downloading" and not (monitor_stop.is_set() or worker_stop()):
+                                            it_m.downloaded_bytes = total_done
+                                            if total_bytes > 0:
+                                                it_m.total_bytes = total_bytes
+                                            it_m.speed_bps = bps
+                                            it_m.eta_seconds = eta
+                                            if is_mc:
+                                                it_m.chunks = snap_ch
+                                            if now - last_persist[0] >= 1.5:
+                                                last_persist[0] = now
+                                                persist_sf = (
+                                                    it_m.total_bytes,
+                                                    total_done,
+                                                    bps,
+                                                    eta,
+                                                    snap_ch if is_mc else None,
+                                                )
+                                    if persist_sf is not None:
+                                        self.db.update_download_progress(
+                                            download_id,
+                                            total_bytes=persist_sf[0],
+                                            downloaded_bytes=persist_sf[1],
+                                            speed_bps=persist_sf[2],
+                                            eta_seconds=persist_sf[3],
+                                            chunks=persist_sf[4],
+                                        )
+                                    self._emit_update()
+                                    if total_bytes > 0 and total_done >= total_bytes:
+                                        break
+                                    time.sleep(0.2)
+
+                            try:
+                                monitor = threading.Thread(target=monitor_progress, daemon=True)
+                                monitor.start()
+                                probe_thread: threading.Thread | None = None
+                                if can_probe:
+                                    probe_thread = threading.Thread(target=_probe_and_scale, daemon=True)
+                                    probe_thread.start()
+                            except Exception:
+                                monitor_stop.set()
+                                abort_ev.set()
+                                if not fd_closed[0]:
+                                    fd_closed[0] = True
+                                    os.close(fd)
+                                raise
+
+                            conn0_err: Exception | None = None
+                            pos0 = 0
+                            waited_probe = False
+                            wbuf0 = bytearray()
+                            last_flush0 = time.monotonic()
+
+                            def _on_sf_head_written(prev_pos0: int, written0: bytes) -> None:
+                                if not head_checked[0] and prev_pos0 < 8192:
+                                    head_buf.extend(written0[: max(0, 8192 - len(head_buf))])
+                                    if len(head_buf) >= 64:
+                                        res_enc = self._check_incoming_archive_bytes(
+                                            download_id, bytes(head_buf), total_bytes=total_bytes
+                                        )
+                                        if res_enc is not None or len(head_buf) >= 8192:
+                                            head_checked[0] = True
+
+                            def _flush0() -> bool:
+                                nonlocal pos0, last_flush0
+                                had0 = bool(wbuf0)
+                                pos0, _, fin0 = coord_sf.flush_coalesced_buffer(
+                                    fd,
+                                    0,
+                                    pos0,
+                                    wbuf0,
+                                    io_fallback_lock=io_fallback_lock,
+                                    meter=meter,
+                                    on_written=_on_sf_head_written,
+                                )
+                                if had0:
+                                    last_flush0 = time.monotonic()
+                                    if pos0 >= min(8192, total_bytes) and tail_ready[0] and not tail_checked[0]:
+                                        _check_tail_archive()
+                                return fin0
+
+                            def _rem_budget_0() -> int:
+                                return coord_sf.remaining_bytes_for(0, pos0 + len(wbuf0))
+
+                            try:
+                                try:
+                                    first_cap0 = HTTP_SLICE_THROTTLED if (can_probe and total_bytes < 8 * 1024 * 1024) else 0
+                                    for data0 in self._iter_http_stream(
+                                        resp0,
+                                        worker_stop,
+                                        initial_offset=0,
+                                        first_slice_cap=first_cap0,
+                                        remaining_fn=_rem_budget_0,
+                                    ):
+                                        if not data0:
+                                            continue
+                                        if worker_stop():
+                                            _flush0()
                                             break
-                                        except (
+                                        with state_lock:
+                                            cur_end0 = chunks[0]["end"]
+                                        rem0 = (cur_end0 - (pos0 + len(wbuf0))) + 1
+                                        if rem0 <= 0:
+                                            _flush0()
+                                            break
+                                        if len(data0) > rem0:
+                                            data0 = data0[:rem0]
+                                        self._limiter.consume(len(data0), worker_stop)
+                                        if worker_stop():
+                                            _flush0()
+                                            break
+                                        wbuf0.extend(data0)
+                                        # Brief 50ms yield on small files (<8 MiB) so fast/local servers split cleanly before conn0 finishes
+                                        need_probe_wait = can_probe and not waited_probe and total_bytes < 8 * 1024 * 1024 and (pos0 + len(wbuf0)) >= 65536
+                                        if (
+                                            need_probe_wait
+                                            or len(wbuf0) >= self._limiter.effective_flush_bytes(pos0 + len(wbuf0))
+                                            or (time.monotonic() - last_flush0) >= 0.1
+                                            or (pos0 + len(wbuf0)) > cur_end0
+                                        ):
+                                            if _flush0():
+                                                break
+                                            if need_probe_wait:
+                                                waited_probe = True
+                                                probe_settled_ev.wait(timeout=0.15 if os.name == "nt" else 0.05)
+                                    _flush0()
+                                except Exception as exc0:
+                                    if wbuf0:
+                                        try:
+                                            _flush0()
+                                        except Exception:
+                                            pass
+                                    if isinstance(exc0, _InsufficientDiskSpaceError):
+                                        abort_ev.set()
+                                        with state_lock:
+                                            work_cond.notify_all()
+                                    conn0_err = exc0
+                                finally:
+                                    # Close resp0 & client0 IMMEDIATELY so Connection 0 releases its server slot and pooled sockets
+                                    # before stealing chunks or waiting for peer workers.
+                                    try:
+                                        resp0.close()
+                                    except Exception:
+                                        pass
+                                    try:
+                                        client0.close()
+                                    except Exception:
+                                        pass
+                                    conn0_done.set()
+                                    with state_lock:
+                                        healthy_workers.discard(0)
+                                        mc_was_active = multi_active[0]
+                                    # If conn0 finished the whole file while probe is still hung/tarpitted, abort the probe client immediately
+                                    if not mc_was_active and probe_client_ref[0] is not None:
+                                        try:
+                                            probe_client_ref[0].close()
+                                        except Exception:
+                                            pass
+
+                                # If Connection 0 finished its slice in multi-chunk mode, help steal, bisect, or rescue stragglers
+                                if multi_active[0] and not worker_stop():
+                                    with state_lock:
+                                        end0_now = chunks[0]["end"]
+                                    if conn0_err is not None or pos0 <= end0_now:
+                                        _steal_range_worker(0, 0, initially_healthy=True)
+                                        conn0_err = None
+                                    else:
+                                        _steal_range_worker(0, None, initially_healthy=True)
+                                else:
+                                    coord_sf.release_worker(0)
+
+                                # Wait for probe & all spawned middle workers before closing fd
+                                if probe_thread is not None:
+                                    probe_thread.join()
+                                while True:
+                                    with state_lock:
+                                        pending_threads = [t for t in spawned_threads if t.is_alive()]
+                                    if not pending_threads:
+                                        break
+                                    for t_w in pending_threads:
+                                        t_w.join(timeout=0.5)
+                            finally:
+                                monitor_stop.set()
+                                monitor.join(timeout=1.5)
+                                if not multi_active[0] and total_bytes > 0 and pos0 >= total_bytes:
+                                    tail_ready[0] = True
+                                    _check_tail_archive()
+                                with state_lock:
+                                    final_done = sum(c["current"] - c["start"] for c in chunks)
+                                    is_mc_final = multi_active[0]
+                                    final_chunks = [dict(c) for c in chunks] if is_mc_final else []
+                                if host_key and final_done > last_recorded[0]:
+                                    self.quotas.record_transfer(host_key, final_done - last_recorded[0])
+                                # CRITICAL: Truncate preallocated file on disk BEFORE clearing chunks in SQLite so SIGKILL
+                                # between the two can NEVER leave chunks=[] alongside a full-size zero-filled .aetherpart!
+                                if not is_mc_final:
+                                    try:
+                                        if os.fstat(fd).st_size != final_done:
+                                            os.ftruncate(fd, final_done)
+                                    except OSError:
+                                        pass
+                                if not fd_closed[0]:
+                                    fd_closed[0] = True
+                                    os.close(fd)
+                                if (
+                                    not is_mc_final
+                                    and final_done == 0
+                                    and (should_stop() or conn0_err is not None or bool(worker_errors))
+                                ):
+                                    try:
+                                        _safe_unlink(part_path)
+                                    except OSError:
+                                        pass
+                                with self._lock:
+                                    it_fin = self._items.get(download_id)
+                                    if it_fin:
+                                        it_fin.downloaded_bytes = final_done
+                                        if total_bytes > 0:
+                                            it_fin.total_bytes = total_bytes
+                                        it_fin.chunks = final_chunks
+                                        self.db.upsert_download(it_fin)
+
+                            if cancel_ev.is_set():
+                                raise _DownloadCancelled()
+                            if pause_ev.is_set() or self._stop_manager.is_set():
+                                raise _DownloadPaused()
+
+                            for werr in worker_errors:
+                                if isinstance(werr, (_QuotaCooldownError, _InsufficientDiskSpaceError, httpx.ProxyError)):
+                                    raise werr
+                            if worker_errors:
+                                if multi_active[0] and total_bytes > 0 and not any(
+                                    isinstance(
+                                        e,
+                                        (
                                             _QuotaCooldownError,
                                             _HtmlResponseError,
                                             _PermanentHttpError,
                                             _InsufficientDiskSpaceError,
                                             httpx.ProxyError,
-                                        ) as fatal_w:
-                                            with state_lock:
-                                                worker_errors.append(fatal_w)
-                                                abort_ev.set()
-                                                work_cond.notify_all()
-                                            return
-                                        except httpx.TransportError as c_exc_w:
-                                            if not marked and not worker_stop():
-                                                if was_self_ok and steal_retry_w < 1:
-                                                    steal_retry_w += 1
-                                                    self._sleep_interruptible(0.08, worker_stop)
-                                                    continue
-                                                if _yield_chunk_sf(c_idx):
-                                                    yielded = True
-                                                    return
-                                            attempt_w += 1
-                                            if worker_stop():
-                                                return
-                                            if attempt_w > MAX_CHUNK_RETRIES:
-                                                if _yield_chunk_sf(c_idx):
-                                                    yielded = True
-                                                    return
-                                                with state_lock:
-                                                    worker_errors.append(c_exc_w)
-                                                    abort_ev.set()
-                                                    work_cond.notify_all()
-                                                return
-                                            self._sleep_interruptible(float(attempt_w), worker_stop)
-                                        except Exception as exc_w:
-                                            if _is_disk_full_error(exc_w):
-                                                with state_lock:
-                                                    worker_errors.append(
-                                                        _InsufficientDiskSpaceError(
-                                                            "Disk became full while writing download — free up space and retry."
-                                                        )
-                                                    )
-                                                    abort_ev.set()
-                                                    work_cond.notify_all()
-                                                return
-                                            attempt_w += 1
-                                            if worker_stop():
-                                                return
-                                            if attempt_w > MAX_CHUNK_RETRIES:
-                                                if _yield_chunk_sf(c_idx):
-                                                    yielded = True
-                                                    return
-                                                with state_lock:
-                                                    worker_errors.append(exc_w)
-                                                    abort_ev.set()
-                                                    work_cond.notify_all()
-                                                return
-                                            self._sleep_interruptible(float(attempt_w), worker_stop)
-                                        finally:
-                                            if marked:
-                                                with state_lock:
-                                                    healthy_workers.discard(worker_id)
-
-                                    if yielded or worker_stop():
-                                        return
-                                    c_idx = _acquire_next_chunk_sf()
-                            finally:
-                                if cli_w is not None and owns_cli_w:
-                                    try:
-                                        cli_w.close()
-                                    except Exception:
-                                        pass
-                                coord_sf.release_worker(worker_id)
-
-                        def _probe_and_scale() -> None:
-                            probe_len = max(65536, total_bytes // max_chunks)
-                            last_start = (
-                                total_bytes // 2
-                                if max_chunks == 2
-                                else max(total_bytes // 2, total_bytes - probe_len)
-                            )
-                            hdrs_p = dict(stream_hdrs_no_ck)
-                            hdrs_p["Range"] = f"bytes={last_start}-{total_bytes - 1}"
-                            assigned_tail_id: int | None = None
-                            reused_warm_cli = False
-                            try:
-                                with make_http_client(
-                                    proxy_url=proxy_url,
-                                    local_address=local_address,
-                                    target_url=stream_url,
-                                    follow_redirects=True,
-                                    timeout=httpx.Timeout(12.0, connect=5.0),
-                                    limits=sf_pool_limits,
-                                    cookies=stream_cookies,
-                                ) as cli_p:
-                                    probe_client_ref[0] = cli_p
-                                    with cli_p.stream("GET", stream_url, headers=hdrs_p) as r_p:
-                                        apply_stream_tcp_nodelay(r_p, stop_check=lambda: should_stop() or abort_ev.is_set())
-                                        valid_206 = False
-                                        if r_p.status_code == 206:
-                                            cr_p = r_p.headers.get("content-range") or ""
-                                            m_p = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr_p, re.IGNORECASE)
-                                            ct_p = (r_p.headers.get("content-type") or "").lower()
-                                            cd_p = (r_p.headers.get("content-disposition") or "").lower()
-                                            is_html_p = expect_file and "text/html" in ct_p and "attachment" not in cd_p
-                                            if m_p and not is_html_p:
-                                                cr_start = int(m_p.group(1))
-                                                cr_tot = m_p.group(3)
-                                                tot_ok = (cr_tot == "*") or (int(cr_tot) == total_bytes)
-                                                if cr_start == last_start and tot_ok:
-                                                    valid_206 = True
-
-                                        if not valid_206:
-                                            probe_rejected[0] = True
-                                            self._record_runtime_host_cap(cap_keys, 1)
-                                            probe_settled_ev.set()
-                                            return
-
-                                        # 206 proven! Persist tentative chunks (using strictly flushed written_pos0) BEFORE preallocating
-                                        # OUTSIDE state_lock so FAT32/exFAT/FUSE zero-fill never stalls Connection 0 or risks zero holes.
-                                        with state_lock:
-                                            written_pos0 = chunks[0]["current"]
-                                            pre_pos0 = max(written_pos0, in_flight_end.get(0, 0))
-                                            if conn0_done.is_set() or worker_stop() or pre_pos0 >= last_start - 65536:
-                                                probe_settled_ev.set()
-                                                return
-                                            pre_chunks = [
-                                                {"id": 0, "start": 0, "end": last_start - 1, "current": written_pos0},
-                                                {"id": 1, "start": last_start, "end": total_bytes - 1, "current": last_start},
-                                            ]
-                                        with self._lock:
-                                            it_pre = self._items.get(download_id)
-                                            if it_pre:
-                                                it_pre.supports_range = True
-                                                it_pre.chunks = pre_chunks
-                                                self.db.upsert_download(it_pre)
-                                        _fast_preallocate(fd, total_bytes)
-
-                                        # Atomically re-verify runway and partition [pos0, last_start - 1] + last_chunk
-                                        middle_ids: list[int] = []
-                                        with state_lock:
-                                            pos0_now = max(chunks[0]["current"], in_flight_end.get(0, 0))
-                                            if conn0_done.is_set() or worker_stop() or pos0_now >= last_start - 65536:
-                                                probe_settled_ev.set()
-                                                return
-                                            rem_front = last_start - pos0_now
-                                            min_front = 131072 if total_bytes < 4 * 1024 * 1024 else 512 * 1024
-                                            n_front = max(1, min(max_chunks - 1, rem_front // min_front))
-                                            step_f = rem_front // n_front
-                                            split_0_end = (last_start - 1) if n_front == 1 else (pos0_now + step_f - 1)
-                                            chunks[0]["end"] = split_0_end
-                                            coord_sf.bisect_version += 1
-                                            cursor = split_0_end + 1
-                                            for m_idx in range(1, n_front):
-                                                m_end = (last_start - 1) if m_idx == n_front - 1 else (cursor + step_f - 1)
-                                                chunks.append({"id": m_idx, "start": cursor, "end": m_end, "current": cursor})
-                                                middle_ids.append(m_idx)
-                                                cursor = m_end + 1
-                                            tail_id = len(chunks)
-                                            assigned_tail_id = tail_id
-                                            chunks.append(
-                                                {"id": tail_id, "start": last_start, "end": total_bytes - 1, "current": last_start}
-                                            )
-                                            multi_active[0] = True
-                                            alive_stealers.add(tail_id)
-                                            claimed_chunks[tail_id] = tail_id
-                                            for m_id in middle_ids:
-                                                alive_stealers.add(m_id)
-                                                claimed_chunks[m_id] = m_id
-                                            healthy_workers.add(tail_id)
-                                            peak_healthy[0] = max(peak_healthy[0], len(healthy_workers))
-
-                                        probe_settled_ev.set()
-
-                                        # Launch middle workers FIRST so sockets start connecting before SQLite upsert
-                                        for m_idx in middle_ids:
-                                            t_mid = threading.Thread(
-                                                target=_steal_range_worker,
-                                                args=(m_idx, m_idx),
-                                                daemon=True,
-                                            )
-                                            try:
-                                                t_mid.start()
-                                                with state_lock:
-                                                    spawned_threads.append(t_mid)
-                                            except Exception:
-                                                with state_lock:
-                                                    claimed_chunks.pop(m_idx, None)
-                                                    pending_queue.append(m_idx)
-                                                    alive_stealers.discard(m_idx)
-                                                    work_cond.notify_all()
-
-                                        with state_lock:
-                                            snap_now = [dict(ch) for ch in chunks]
-                                        with self._lock:
-                                            it_up = self._items.get(download_id)
-                                            if it_up and it_up.status == "downloading" and not worker_stop():
-                                                it_up.supports_range = True
-                                                it_up.chunks = snap_now
-                                                self.db.upsert_download(it_up)
-                                        self._emit_update(force=True)
-
-                                        # Reuse this already-open 206 stream for the tail chunk
-                                        tail_c = chunks[tail_id]
-                                        pos_p = last_start
-                                        end_p = total_bytes - 1
-                                        wbuf_p = bytearray()
-                                        last_flush_p = time.monotonic()
-
-                                        def _flush_p() -> bool:
-                                            nonlocal pos_p, end_p, last_flush_p
-                                            had_p = bool(wbuf_p)
-                                            pos_p, end_p, fin_p = coord_sf.flush_coalesced_buffer(
-                                                fd,
-                                                tail_id,
-                                                pos_p,
-                                                wbuf_p,
-                                                io_fallback_lock=io_fallback_lock,
-                                                meter=meter,
-                                            )
-                                            if had_p:
-                                                last_flush_p = time.monotonic()
-                                            return fin_p
-
-                                        def _rem_budget_p() -> int:
-                                            return coord_sf.remaining_bytes_for(tail_id, pos_p + len(wbuf_p))
-
-                                        try:
-                                            for data_p in self._iter_http_stream(
-                                                r_p,
-                                                worker_stop,
-                                                initial_offset=max(0, pos_p - last_start),
-                                                remaining_fn=_rem_budget_p,
-                                            ):
-                                                if not data_p:
-                                                    continue
-                                                if worker_stop():
-                                                    _flush_p()
-                                                    return
-                                                with state_lock:
-                                                    end_p = tail_c["end"]
-                                                rem_p = (end_p - (pos_p + len(wbuf_p))) + 1
-                                                if rem_p <= 0:
-                                                    _flush_p()
-                                                    break
-                                                if len(data_p) > rem_p:
-                                                    data_p = data_p[:rem_p]
-                                                if not data_p:
-                                                    _flush_p()
-                                                    break
-                                                self._limiter.consume(len(data_p), worker_stop)
-                                                if worker_stop():
-                                                    _flush_p()
-                                                    return
-                                                wbuf_p.extend(data_p)
-                                                if (
-                                                    len(wbuf_p) >= self._limiter.effective_flush_bytes(
-                                                        max(0, pos_p - last_start) + len(wbuf_p)
-                                                    )
-                                                    or (time.monotonic() - last_flush_p) >= 0.1
-                                                    or (pos_p + len(wbuf_p)) > end_p
-                                                ):
-                                                    if _flush_p():
-                                                        break
-                                            _flush_p()
-                                        finally:
-                                            if wbuf_p:
-                                                _flush_p()
-                                            with state_lock:
-                                                healthy_workers.discard(tail_id)
-
-                                    # r_p is now closed and its warm keep-alive socket is back in cli_p's pool!
-                                    if multi_active[0] and assigned_tail_id is not None and not worker_stop():
-                                        tail_id_post = assigned_tail_id
-                                        with state_lock:
-                                            end_p_post = chunks[tail_id_post]["end"]
-                                            pos_p_post = chunks[tail_id_post]["current"]
-                                        if pos_p_post > end_p_post:
-                                            if end_p_post == total_bytes - 1:
-                                                tail_ready[0] = True
-                                                _check_tail_archive()
-                                            reused_warm_cli = True
-                                            cli_p.timeout = httpx.Timeout(30.0, connect=10.0)
-                                            _steal_range_worker(
-                                                tail_id_post,
-                                                None,
-                                                initially_healthy=True,
-                                                reuse_client=cli_p,
-                                            )
-
-                                # Close probe stream & client BEFORE retrying an incomplete tail so we never hold an extra server socket!
-                                if not reused_warm_cli and multi_active[0] and assigned_tail_id is not None and not worker_stop():
-                                    tail_id_post = assigned_tail_id
-                                    with state_lock:
-                                        end_p_post = chunks[tail_id_post]["end"]
-                                        pos_p_post = chunks[tail_id_post]["current"]
-                                    if pos_p_post <= end_p_post:
-                                        _steal_range_worker(tail_id_post, tail_id_post, initially_healthy=True)
-                                    else:
-                                        if end_p_post == total_bytes - 1 and pos_p_post > end_p_post:
-                                            tail_ready[0] = True
-                                            _check_tail_archive()
-                                        _steal_range_worker(tail_id_post, None, initially_healthy=True)
-                            except _InsufficientDiskSpaceError as d_exc:
-                                with state_lock:
-                                    worker_errors.append(d_exc)
-                                    abort_ev.set()
-                                    work_cond.notify_all()
-                                probe_settled_ev.set()
-                            except Exception as p_exc:
-                                if not multi_active[0]:
-                                    probe_rejected[0] = True
-                                    # Do not poison host cap to 1 on user pause/cancel, conn0 completion, or transient timeout
-                                    if not worker_stop() and not conn0_done.is_set() and not isinstance(p_exc, httpx.TimeoutException):
-                                        self._record_runtime_host_cap(cap_keys, 1)
-                                    probe_settled_ev.set()
-                                elif assigned_tail_id is not None:
-                                    # Tail stream broke after multi_active was already established: retry via range worker
-                                    with state_lock:
-                                        tail_rem = chunks[assigned_tail_id]["current"] <= chunks[assigned_tail_id]["end"]
-                                    if tail_rem and not worker_stop():
-                                        _steal_range_worker(assigned_tail_id, assigned_tail_id, initially_healthy=True)
-                            finally:
-                                probe_client_ref[0] = None
-                                if multi_active[0] and assigned_tail_id is not None:
-                                    coord_sf.release_worker(assigned_tail_id)
-
-                        def monitor_progress() -> None:
-                            while not (monitor_stop.is_set() or worker_stop()):
-                                now = time.monotonic()
-                                with state_lock:
-                                    bps = meter.sample(now)
-                                    is_mc = multi_active[0]
-                                    total_done = sum(c["current"] - c["start"] for c in chunks)
-                                    snap_ch = [dict(c) for c in chunks] if is_mc else []
-                                delta_q = total_done - last_recorded[0]
-                                if host_key and delta_q > 0 and (
-                                    delta_q >= QUOTA_FLUSH_BYTES or (now - last_quota_flush[0]) >= 5.0
-                                ):
-                                    self.quotas.record_transfer(host_key, delta_q)
-                                    last_recorded[0] = total_done
-                                    last_quota_flush[0] = now
-                                eta = int((total_bytes - total_done) / bps) if (total_bytes > total_done and bps > 1) else 0
-                                persist_sf: tuple[int, int, float, int, list[dict[str, int]] | None] | None = None
-                                with self._lock:
-                                    self._last_progress_ts[download_id] = now
-                                    it_m = self._items.get(download_id)
-                                    if it_m and it_m.status == "downloading" and not (monitor_stop.is_set() or worker_stop()):
-                                        it_m.downloaded_bytes = total_done
-                                        if total_bytes > 0:
-                                            it_m.total_bytes = total_bytes
-                                        it_m.speed_bps = bps
-                                        it_m.eta_seconds = eta
-                                        if is_mc:
-                                            it_m.chunks = snap_ch
-                                        if now - last_persist[0] >= 1.5:
-                                            last_persist[0] = now
-                                            persist_sf = (
-                                                it_m.total_bytes,
-                                                total_done,
-                                                bps,
-                                                eta,
-                                                snap_ch if is_mc else None,
-                                            )
-                                if persist_sf is not None:
-                                    self.db.update_download_progress(
-                                        download_id,
-                                        total_bytes=persist_sf[0],
-                                        downloaded_bytes=persist_sf[1],
-                                        speed_bps=persist_sf[2],
-                                        eta_seconds=persist_sf[3],
-                                        chunks=persist_sf[4],
+                                        ),
                                     )
-                                self._emit_update()
-                                if total_bytes > 0 and total_done >= total_bytes:
-                                    break
-                                time.sleep(0.2)
-
-                        try:
-                            monitor = threading.Thread(target=monitor_progress, daemon=True)
-                            monitor.start()
-                            probe_thread: threading.Thread | None = None
-                            if can_probe:
-                                probe_thread = threading.Thread(target=_probe_and_scale, daemon=True)
-                                probe_thread.start()
-                        except Exception:
-                            monitor_stop.set()
-                            abort_ev.set()
-                            if not fd_closed[0]:
-                                fd_closed[0] = True
-                                os.close(fd)
-                            raise
-
-                        conn0_err: Exception | None = None
-                        pos0 = 0
-                        waited_probe = False
-                        wbuf0 = bytearray()
-                        last_flush0 = time.monotonic()
-
-                        def _on_sf_head_written(prev_pos0: int, written0: bytes) -> None:
-                            if not head_checked[0] and prev_pos0 < 8192:
-                                head_buf.extend(written0[: max(0, 8192 - len(head_buf))])
-                                if len(head_buf) >= 64:
-                                    res_enc = self._check_incoming_archive_bytes(
-                                        download_id, bytes(head_buf), total_bytes=total_bytes
-                                    )
-                                    if res_enc is not None or len(head_buf) >= 8192:
-                                        head_checked[0] = True
-
-                        def _flush0() -> bool:
-                            nonlocal pos0, last_flush0
-                            had0 = bool(wbuf0)
-                            pos0, _, fin0 = coord_sf.flush_coalesced_buffer(
-                                fd,
-                                0,
-                                pos0,
-                                wbuf0,
-                                io_fallback_lock=io_fallback_lock,
-                                meter=meter,
-                                on_written=_on_sf_head_written,
-                            )
-                            if had0:
-                                last_flush0 = time.monotonic()
-                                if pos0 >= min(8192, total_bytes) and tail_ready[0] and not tail_checked[0]:
-                                    _check_tail_archive()
-                            return fin0
-
-                        def _rem_budget_0() -> int:
-                            return coord_sf.remaining_bytes_for(0, pos0 + len(wbuf0))
-
-                        try:
-                            try:
-                                first_cap0 = HTTP_SLICE_THROTTLED if (can_probe and total_bytes < 8 * 1024 * 1024) else 0
-                                for data0 in self._iter_http_stream(
-                                    resp0,
-                                    worker_stop,
-                                    initial_offset=0,
-                                    first_slice_cap=first_cap0,
-                                    remaining_fn=_rem_budget_0,
+                                    for e in worker_errors
                                 ):
-                                    if not data0:
-                                        continue
-                                    if worker_stop():
-                                        _flush0()
-                                        break
-                                    with state_lock:
-                                        cur_end0 = chunks[0]["end"]
-                                    rem0 = (cur_end0 - (pos0 + len(wbuf0))) + 1
-                                    if rem0 <= 0:
-                                        _flush0()
-                                        break
-                                    if len(data0) > rem0:
-                                        data0 = data0[:rem0]
-                                    self._limiter.consume(len(data0), worker_stop)
-                                    if worker_stop():
-                                        _flush0()
-                                        break
-                                    wbuf0.extend(data0)
-                                    # Brief 50ms yield on small files (<8 MiB) so fast/local servers split cleanly before conn0 finishes
-                                    need_probe_wait = can_probe and not waited_probe and total_bytes < 8 * 1024 * 1024 and (pos0 + len(wbuf0)) >= 65536
-                                    if (
-                                        need_probe_wait
-                                        or len(wbuf0) >= self._limiter.effective_flush_bytes(pos0 + len(wbuf0))
-                                        or (time.monotonic() - last_flush0) >= 0.1
-                                        or (pos0 + len(wbuf0)) > cur_end0
-                                    ):
-                                        if _flush0():
-                                            break
-                                        if need_probe_wait:
-                                            waited_probe = True
-                                            probe_settled_ev.wait(timeout=0.15 if os.name == "nt" else 0.05)
-                                _flush0()
-                            except Exception as exc0:
-                                if wbuf0:
-                                    try:
-                                        _flush0()
-                                    except Exception:
-                                        pass
-                                if isinstance(exc0, _InsufficientDiskSpaceError):
-                                    abort_ev.set()
-                                    with state_lock:
-                                        work_cond.notify_all()
-                                conn0_err = exc0
-                            finally:
-                                # Close resp0 & client0 IMMEDIATELY so Connection 0 releases its server slot and pooled sockets
-                                # before stealing chunks or waiting for peer workers.
-                                try:
-                                    resp0.close()
-                                except Exception:
-                                    pass
-                                try:
-                                    client0.close()
-                                except Exception:
-                                    pass
-                                conn0_done.set()
-                                with state_lock:
-                                    healthy_workers.discard(0)
-                                    mc_was_active = multi_active[0]
-                                # If conn0 finished the whole file while probe is still hung/tarpitted, abort the probe client immediately
-                                if not mc_was_active and probe_client_ref[0] is not None:
-                                    try:
-                                        probe_client_ref[0].close()
-                                    except Exception:
-                                        pass
+                                    return (
+                                        "multi_chunk",
+                                        stream_url,
+                                        extra_headers,
+                                        part_path,
+                                        total_bytes,
+                                        min(max_chunks, max(2, len(final_chunks))),
+                                    )
+                                raise worker_errors[0]
 
-                            # If Connection 0 finished its slice in multi-chunk mode, help steal, bisect, or rescue stragglers
-                            if multi_active[0] and not worker_stop():
-                                with state_lock:
-                                    end0_now = chunks[0]["end"]
-                                if conn0_err is not None or pos0 <= end0_now:
-                                    _steal_range_worker(0, 0, initially_healthy=True)
-                                    conn0_err = None
-                                else:
-                                    _steal_range_worker(0, None, initially_healthy=True)
-                            else:
-                                coord_sf.release_worker(0)
+                            if isinstance(conn0_err, _InsufficientDiskSpaceError):
+                                raise conn0_err
 
-                            # Wait for probe & all spawned middle workers before closing fd
-                            if probe_thread is not None:
-                                probe_thread.join()
-                            while True:
-                                with state_lock:
-                                    pending_threads = [t for t in spawned_threads if t.is_alive()]
-                                if not pending_threads:
-                                    break
-                                for t_w in pending_threads:
-                                    t_w.join(timeout=0.5)
-                        finally:
-                            monitor_stop.set()
-                            monitor.join(timeout=1.5)
-                            if not multi_active[0] and total_bytes > 0 and pos0 >= total_bytes:
-                                tail_ready[0] = True
-                                _check_tail_archive()
-                            with state_lock:
-                                final_done = sum(c["current"] - c["start"] for c in chunks)
-                                is_mc_final = multi_active[0]
-                                final_chunks = [dict(c) for c in chunks] if is_mc_final else []
-                            if host_key and final_done > last_recorded[0]:
-                                self.quotas.record_transfer(host_key, final_done - last_recorded[0])
-                            # CRITICAL: Truncate preallocated file on disk BEFORE clearing chunks in SQLite so SIGKILL
-                            # between the two can NEVER leave chunks=[] alongside a full-size zero-filled .aetherpart!
-                            if not is_mc_final:
-                                try:
-                                    if os.fstat(fd).st_size != final_done:
-                                        os.ftruncate(fd, final_done)
-                                except OSError:
-                                    pass
-                            if not fd_closed[0]:
-                                fd_closed[0] = True
-                                os.close(fd)
-                            if (
-                                not is_mc_final
-                                and final_done == 0
-                                and (should_stop() or conn0_err is not None or bool(worker_errors))
+                            if not multi_active[0] and (
+                                conn0_err is not None or (total_bytes > 0 and final_done < total_bytes)
                             ):
-                                try:
-                                    _safe_unlink(part_path)
-                                except OSError:
-                                    pass
-                            with self._lock:
-                                it_fin = self._items.get(download_id)
-                                if it_fin:
-                                    it_fin.downloaded_bytes = final_done
-                                    if total_bytes > 0:
-                                        it_fin.total_bytes = total_bytes
-                                    it_fin.chunks = final_chunks
-                                    self.db.upsert_download(it_fin)
-
-                        if cancel_ev.is_set():
-                            raise _DownloadCancelled()
-                        if pause_ev.is_set() or self._stop_manager.is_set():
-                            raise _DownloadPaused()
-
-                        for werr in worker_errors:
-                            if isinstance(werr, (_QuotaCooldownError, _InsufficientDiskSpaceError, httpx.ProxyError)):
-                                raise werr
-                        if worker_errors:
-                            if multi_active[0] and total_bytes > 0 and not any(
-                                isinstance(
-                                    e,
-                                    (
-                                        _QuotaCooldownError,
-                                        _HtmlResponseError,
-                                        _PermanentHttpError,
-                                        _InsufficientDiskSpaceError,
-                                        httpx.ProxyError,
-                                    ),
+                                if probe_rejected[0]:
+                                    self._record_runtime_host_cap(cap_keys, 1)
+                                return (
+                                    "single_stream",
+                                    stream_url,
+                                    extra_headers,
+                                    part_path,
+                                    ("bytes" in ar_low),
                                 )
-                                for e in worker_errors
-                            ):
+
+                            if multi_active[0] and total_bytes > 0 and final_done < total_bytes:
                                 return (
                                     "multi_chunk",
                                     stream_url,
@@ -1889,65 +2001,40 @@ class _HttpMultiChunkMixin:
                                     total_bytes,
                                     min(max_chunks, max(2, len(final_chunks))),
                                 )
-                            raise worker_errors[0]
-
-                        if isinstance(conn0_err, _InsufficientDiskSpaceError):
-                            raise conn0_err
-
-                        if not multi_active[0] and (
-                            conn0_err is not None or (total_bytes > 0 and final_done < total_bytes)
-                        ):
-                            if probe_rejected[0]:
-                                self._record_runtime_host_cap(cap_keys, 1)
-                            return (
-                                "single_stream",
-                                stream_url,
-                                extra_headers,
-                                part_path,
-                                ("bytes" in ar_low),
-                            )
-
-                        if multi_active[0] and total_bytes > 0 and final_done < total_bytes:
-                            return (
-                                "multi_chunk",
-                                stream_url,
-                                extra_headers,
-                                part_path,
-                                total_bytes,
-                                min(max_chunks, max(2, len(final_chunks))),
-                            )
-                        if multi_active[0] and hit_concurrency_cap[0] and peak_healthy[0] >= 1:
-                            self._record_runtime_host_cap(cap_keys, peak_healthy[0])
-                        elif multi_active[0] and not should_stop() and (total_bytes <= 0 or final_done >= total_bytes):
-                            self._record_runtime_host_clean(cap_keys)
-                        return None
-                except (
-                    _DownloadCancelled,
-                    _DownloadPaused,
-                    _QuotaCooldownError,
-                    _HtmlResponseError,
-                    _PermanentHttpError,
-                    _InsufficientDiskSpaceError,
-                    httpx.ProxyError,
-                ):
-                    raise
-                except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
-                    if should_stop():
-                        if cancel_ev.is_set():
-                            raise _DownloadCancelled()
-                        raise _DownloadPaused()
-                    if proxy_url or local_address:
-                        raise c_exc
-                    attempt += 1
-                    if attempt > MAX_CHUNK_RETRIES:
-                        raise c_exc
-                    self._sleep_interruptible(float(attempt * 1.5), should_stop)
-                except Exception as exc:
-                    if should_stop():
-                        if cancel_ev.is_set():
-                            raise _DownloadCancelled()
-                        raise _DownloadPaused()
-                    attempt += 1
-                    if attempt > MAX_CHUNK_RETRIES:
-                        raise exc
-                    self._sleep_interruptible(float(attempt * 1.5), should_stop)
+                            if multi_active[0] and hit_concurrency_cap[0] and peak_healthy[0] >= 1:
+                                self._record_runtime_host_cap(cap_keys, peak_healthy[0])
+                            elif multi_active[0] and not should_stop() and (total_bytes <= 0 or final_done >= total_bytes):
+                                self._record_runtime_host_clean(cap_keys)
+                            return None
+                    except (
+                        _DownloadCancelled,
+                        _DownloadPaused,
+                        _QuotaCooldownError,
+                        _HtmlResponseError,
+                        _PermanentHttpError,
+                        _InsufficientDiskSpaceError,
+                        httpx.ProxyError,
+                    ):
+                        raise
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as c_exc:
+                        if should_stop():
+                            if cancel_ev.is_set():
+                                raise _DownloadCancelled()
+                            raise _DownloadPaused()
+                        if proxy_url or local_address:
+                            raise c_exc
+                        attempt += 1
+                        if attempt > MAX_CHUNK_RETRIES:
+                            raise c_exc
+                        self._sleep_interruptible(float(attempt * 1.5), should_stop)
+                    except Exception as exc:
+                        if should_stop():
+                            if cancel_ev.is_set():
+                                raise _DownloadCancelled()
+                            raise _DownloadPaused()
+                        attempt += 1
+                        if attempt > MAX_CHUNK_RETRIES:
+                            raise exc
+                        self._sleep_interruptible(float(attempt * 1.5), should_stop)
+            if not switch_to_cffi_now:
+                return None

@@ -24,7 +24,7 @@ import time
 import weakref
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import httpx
 
@@ -1017,6 +1017,376 @@ def merge_cookie_header_into_jar(
     return hdrs, merged
 
 
+def has_curl_cffi() -> bool:
+    """Return True when the `curl_cffi` browser-TLS impersonation library is importable."""
+    try:
+        import curl_cffi  # type: ignore[import-not-found]
+        from curl_cffi import requests as _cr  # type: ignore[import-not-found]
+
+        return curl_cffi is not None and _cr is not None
+    except Exception:
+        return False
+
+
+class _CurlCffiStreamResponse:
+    """Thin `httpx.Response`-compatible streaming wrapper around a `curl_cffi` response."""
+
+    def __init__(self, raw_resp: Any, final_url: str) -> None:
+        self._raw = raw_resp
+        self.status_code: int = int(getattr(raw_resp, "status_code", 0) or 0)
+        self.url: str = str(getattr(raw_resp, "url", "") or final_url)
+        raw_hdrs = getattr(raw_resp, "headers", None) or {}
+        try:
+            items = list(raw_hdrs.items())
+        except Exception:
+            items = []
+        self.headers: httpx.Headers = httpx.Headers(items)
+        self.extensions: dict[str, Any] = {}
+        self._closed: bool = False
+
+    def iter_bytes(self, chunk_size: int | None = None):
+        sz = int(chunk_size or 262144)
+        try:
+            for chunk in self._raw.iter_content(chunk_size=sz):
+                if chunk:
+                    yield chunk
+        except Exception as exc:
+            raise _map_cffi_exception(exc) from exc
+
+    def iter_raw(self, chunk_size: int | None = None):
+        return self.iter_bytes(chunk_size=chunk_size)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        close_fn = getattr(self._raw, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "_CurlCffiStreamResponse":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+def _map_cffi_exception(exc: Exception) -> Exception:
+    """Translate `curl_cffi` transport/timeout errors into matching `httpx` exceptions."""
+    if isinstance(exc, (LoopbackRedirectBlocked, httpx.HTTPError)):
+        return exc
+    msg = str(exc)
+    low = msg.lower()
+    cls_name = type(exc).__name__.lower()
+    if "proxy" in low and ("407" in low or "auth" in low or "connect" in low or "tunnel" in low):
+        return httpx.ProxyError(msg)
+    if "timeout" in cls_name or "timed out" in low or "operation timed out" in low:
+        if "connect" in low:
+            return httpx.ConnectTimeout(msg)
+        return httpx.ReadTimeout(msg)
+    if "connect" in cls_name or "could not resolve" in low or "failed to connect" in low or "ssl" in low:
+        return httpx.ConnectError(msg)
+    return httpx.RemoteProtocolError(msg)
+
+
+class CurlCffiHttpClient:
+    """`httpx.Client`-compatible Chrome-TLS impersonation client backed by `curl_cffi.requests.Session`.
+
+    Supports `head()`, `stream("GET", ...)`, redirect-hop SSRF validation (`LoopbackRedirectBlocked`),
+    proxy/env isolation, `local_address` binding, and strict domain/path/Secure cookie scoping.
+    """
+
+    def __init__(
+        self,
+        *,
+        proxy_url: str | None = None,
+        local_address: str | None = None,
+        target_url: str = "",
+        follow_redirects: bool = True,
+        timeout: Any = 30.0,
+        headers: dict[str, str] | None = None,
+        cookies: Any = None,
+        impersonate: str = "chrome",
+    ) -> None:
+        self._proxy_url = normalize_proxy_url(proxy_url)
+        self._local_address = str(local_address or "").strip()
+        self._target_url = str(target_url or "")
+        self._follow_redirects = bool(follow_redirects)
+        self.timeout: Any = timeout
+        self._base_headers: dict[str, str] = dict(headers or {})
+        self.cookies: httpx.Cookies = httpx.Cookies()
+        if cookies is not None:
+            self._merge_cookies(cookies)
+        self._impersonate = impersonate
+        self._sess: Any = None
+        self._curl_opts: dict[Any, Any] = {}
+        self._closed: bool = False
+
+    def _merge_cookies(self, cookies: Any) -> None:
+        try:
+            self.cookies.update(cookies)
+            return
+        except Exception:
+            pass
+        jar = getattr(cookies, "jar", cookies)
+        try:
+            for ck in jar:
+                self.cookies.jar.set_cookie(ck)
+        except Exception:
+            pass
+
+    def _ensure_session(self) -> Any:
+        if self._sess is not None:
+            return self._sess
+        import curl_cffi  # type: ignore[import-not-found]
+        from curl_cffi import requests as curl_requests  # type: ignore[import-not-found]
+
+        opts: dict[Any, Any] = {}
+        curl_opt_cls = getattr(curl_cffi, "CurlOpt", None)
+        if curl_opt_cls is not None:
+            buf_opt = getattr(curl_opt_cls, "BUFFERSIZE", None)
+            if buf_opt is not None:
+                opts[buf_opt] = 524288
+            nodelay_opt = getattr(curl_opt_cls, "TCP_NODELAY", None)
+            if nodelay_opt is not None:
+                opts[nodelay_opt] = 1
+        if self._local_address and not self._proxy_url and not is_loopback_url(self._target_url):
+            ipres_opt = getattr(curl_opt_cls, "IPRESOLVE", None) if curl_opt_cls is not None else None
+            if ipres_opt is None:
+                raise RuntimeError("curl_cffi CurlOpt.IPRESOLVE unavailable for local_address binding")
+            opts[ipres_opt] = 2 if ":" in self._local_address else 1
+            if self._local_address not in ("0.0.0.0", "::"):
+                iface_opt = getattr(curl_opt_cls, "INTERFACE", None)
+                if iface_opt is not None:
+                    opts[iface_opt] = self._local_address
+        self._curl_opts = opts
+        sess = curl_requests.Session(impersonate=self._impersonate)
+        if opts:
+            sess_curl = getattr(sess, "curl", None)
+            setopt_fn = getattr(sess_curl, "setopt", None)
+            if callable(setopt_fn):
+                for opt_k, opt_v in opts.items():
+                    try:
+                        setopt_fn(opt_k, opt_v)
+                    except Exception:
+                        pass
+        self._sess = sess
+        return sess
+
+    def _timeout_arg(self) -> float | tuple[float, float]:
+        t = self.timeout
+        if isinstance(t, httpx.Timeout):
+            conn = float(t.connect) if t.connect is not None else 10.0
+            read = float(t.read) if t.read is not None else 30.0
+            return (conn, read)
+        if isinstance(t, (tuple, list)) and len(t) == 2:
+            return (float(t[0]), float(t[1]))
+        try:
+            val = float(t)
+            return val if val > 0 else 30.0
+        except (TypeError, ValueError):
+            return 30.0
+
+    def _sync_session_cookies(self, sess: Any, url: str) -> dict[str, str] | None:
+        jar = getattr(self.cookies, "jar", self.cookies)
+        now_ts = time.time()
+        p_url = urlparse(url)
+        u_https = p_url.scheme.lower() == "https"
+        set_fn = getattr(getattr(sess, "cookies", None), "set", None)
+        if callable(set_fn):
+            try:
+                for ck in jar:
+                    exp = getattr(ck, "expires", None)
+                    if exp is not None and exp < now_ts:
+                        continue
+                    is_sec = bool(getattr(ck, "secure", False))
+                    if is_sec and not u_https:
+                        continue
+                    dom_val = getattr(ck, "domain", "") or ""
+                    path_val = getattr(ck, "path", "/") or "/"
+                    try:
+                        set_fn(ck.name, ck.value or "", domain=dom_val, path=path_val, secure=is_sec)
+                    except TypeError:
+                        set_fn(ck.name, ck.value or "", domain=dom_val, path=path_val)
+                return None
+            except Exception:
+                pass
+        u_host = (p_url.hostname or "").lower()
+        u_path = p_url.path or "/"
+        matched: dict[str, str] = {}
+        try:
+            for ck in jar:
+                exp = getattr(ck, "expires", None)
+                if exp is not None and exp < now_ts:
+                    continue
+                if getattr(ck, "secure", False) and not u_https:
+                    continue
+                cdom = (getattr(ck, "domain", "") or "").lower().lstrip(".")
+                if not cdom or (u_host != cdom and not u_host.endswith("." + cdom)):
+                    continue
+                cpath = getattr(ck, "path", "/") or "/"
+                if cpath != "/" and not (u_path == cpath or u_path.startswith(cpath.rstrip("/") + "/")):
+                    continue
+                matched[ck.name] = ck.value or ""
+        except Exception:
+            pass
+        return matched or None
+
+    def _merge_headers(self, extra: dict[str, str] | None) -> dict[str, str]:
+        merged = dict(self._base_headers)
+        if extra:
+            lower_map = {k.lower(): k for k in merged}
+            for k, v in extra.items():
+                prev = lower_map.get(k.lower())
+                if prev and prev != k:
+                    del merged[prev]
+                merged[k] = v
+                lower_map[k.lower()] = k
+        return merged
+
+    def _send_with_redirects(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        stream: bool = False,
+    ) -> _CurlCffiStreamResponse:
+        sess = self._ensure_session()
+        merged_hdrs = self._merge_headers(headers)
+        req_hdrs, merged_jar = merge_cookie_header_into_jar(merged_hdrs, self.cookies, url)
+        if merged_jar is not None and merged_jar is not self.cookies:
+            self._merge_cookies(merged_jar)
+        cur_u = url
+        remote_origin = not is_loopback_url(url)
+        cur_method = method.upper()
+        cur_hdrs = dict(req_hdrs)
+        max_hops = 11 if self._follow_redirects else 1
+
+        for _hop in range(max_hops):
+            if remote_origin and is_loopback_url(cur_u):
+                raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address")
+            extra_ck = self._sync_session_cookies(sess, cur_u)
+            kw: dict[str, Any] = {
+                "headers": cur_hdrs,
+                "stream": stream,
+                "timeout": self._timeout_arg(),
+                "allow_redirects": False,
+            }
+            if extra_ck:
+                kw["cookies"] = extra_ck
+            if self._curl_opts:
+                kw["curl_options"] = dict(self._curl_opts)
+            if self._proxy_url and not is_loopback_url(cur_u):
+                kw["proxies"] = {"http": self._proxy_url, "https": self._proxy_url}
+            else:
+                kw["proxies"] = {"http": None, "https": None}
+
+            fn = getattr(sess, cur_method.lower(), None)
+            if not callable(fn):
+                fn = lambda target, **k: sess.request(cur_method, target, **k)
+            try:
+                try:
+                    raw = fn(cur_u, **kw)
+                except TypeError as te:
+                    msg = str(te)
+                    if "curl_options" in msg and "curl_options" in kw:
+                        kw_fb = dict(kw)
+                        kw_fb.pop("curl_options", None)
+                        raw = fn(cur_u, **kw_fb)
+                    else:
+                        raise
+            except Exception as exc:
+                raise _map_cffi_exception(exc) from exc
+
+            final_u = str(getattr(raw, "url", "") or cur_u)
+            if remote_origin and final_u and is_loopback_url(final_u):
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+                raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address")
+
+            sc = int(getattr(raw, "status_code", 0) or 0)
+            loc = (getattr(raw, "headers", None) or {}).get("location") or ""
+            if self._follow_redirects and sc in (301, 302, 303, 307, 308) and loc:
+                next_u = urljoin(cur_u, str(loc).strip())
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+                if remote_origin and is_loopback_url(next_u):
+                    raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address")
+                # Drop sensitive Authorization on cross-origin redirect
+                if (urlparse(next_u).hostname or "").lower() != (urlparse(cur_u).hostname or "").lower():
+                    cur_hdrs = {k: v for k, v in cur_hdrs.items() if k.lower() != "authorization"}
+                if sc == 303 and cur_method != "HEAD":
+                    cur_method = "GET"
+                cur_u = next_u
+                continue
+
+            return _CurlCffiStreamResponse(raw, final_u)
+
+        raise httpx.TooManyRedirects(f"Exceeded redirect limit for {url}")
+
+    def head(self, url: str, headers: dict[str, str] | None = None) -> _CurlCffiStreamResponse:
+        resp = self._send_with_redirects("HEAD", url, headers=headers, stream=False)
+        resp.close()
+        return resp
+
+    def stream(self, method: str, url: str, headers: dict[str, str] | None = None) -> _CurlCffiStreamResponse:
+        return self._send_with_redirects(method, url, headers=headers, stream=True)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        sess = self._sess
+        self._sess = None
+        if sess is not None:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def __enter__(self) -> "CurlCffiHttpClient":
+        self._ensure_session()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+def make_cffi_http_client(
+    *,
+    proxy_url: str | None = None,
+    local_address: str | None = None,
+    target_url: str = "",
+    follow_redirects: bool = True,
+    timeout: Any = 30.0,
+    headers: dict[str, str] | None = None,
+    cookies: Any = None,
+    impersonate: str = "chrome",
+    **_ignored: Any,
+) -> CurlCffiHttpClient:
+    """Create a `CurlCffiHttpClient` matching `make_http_client()`'s call signature."""
+    return CurlCffiHttpClient(
+        proxy_url=proxy_url,
+        local_address=local_address,
+        target_url=target_url,
+        follow_redirects=follow_redirects,
+        timeout=timeout,
+        headers=headers,
+        cookies=cookies,
+        impersonate=impersonate,
+    )
+
+
 def probe_http(
     url: str,
     extra_headers: dict[str, str] | None = None,
@@ -1025,6 +1395,7 @@ def probe_http(
     client: httpx.Client | None = None,
     proxy_url: str | None = None,
     local_address: str | None = None,
+    allow_cffi_fallback: bool = False,
 ) -> dict[str, Any]:
     """Perform fast HEAD (with Range GET & Referer fallback) probe to inspect headers."""
     base_headers: dict[str, str] = {
@@ -1158,7 +1529,45 @@ def probe_http(
         headers=req_base_headers,
         cookies=eff_owned_cookies,
     ) as owned_client:
-        return _run_probe(owned_client, {})
+        info = _run_probe(owned_client, {})
+
+    if allow_cffi_fallback and has_curl_cffi():
+        sc = int(info.get("status_code") or 500)
+        needs_cffi = (
+            sc in (403, 503)
+            or (bool(info.get("is_html")) and not bool(info.get("is_attachment")))
+            or (sc < 400 and not bool(info.get("supports_range")) and not bool(info.get("is_html")))
+        )
+        if needs_cffi:
+            try:
+                with make_cffi_http_client(
+                    proxy_url=norm_proxy,
+                    local_address=clean_local or None,
+                    target_url=url,
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(12.0, connect=8.0),
+                    headers=req_base_headers,
+                    cookies=eff_owned_cookies,
+                ) as cffi_client:
+                    cffi_info = _run_probe(cffi_client, {})
+                cffi_sc = int(cffi_info.get("status_code") or 500)
+                cffi_better = (
+                    (cffi_sc < 400 and not cffi_info.get("is_html") and (sc >= 400 or info.get("is_html")))
+                    or (
+                        cffi_sc < 400
+                        and not cffi_info.get("is_html")
+                        and bool(cffi_info.get("supports_range"))
+                        and not bool(info.get("supports_range"))
+                    )
+                )
+                if cffi_better:
+                    cffi_info["used_cffi_tls"] = True
+                    return cffi_info
+            except LoopbackRedirectBlocked:
+                raise
+            except Exception:
+                pass
+    return info
 
 
 def detect_captcha_or_challenge(html_text: str, status_code: int = 200) -> str | None:

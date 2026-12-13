@@ -35,6 +35,7 @@ from ..net_utils import (
     USER_AGENT,
     apply_stream_tcp_nodelay,
     callable_accepts_kwarg,
+    has_curl_cffi,
     infer_category,
     is_loopback_url,
     merge_cookie_header_into_jar,
@@ -565,6 +566,7 @@ class _HttpSingleAndProbeMixin:
         ) -> None:
             cur_chunks = mc_chunks
             url_refreshed_mc = False
+            cffi_retried_mc = False
             if_range_restarts = 0
             fallback_single = False
             single_preserve_range = mc_supports_range
@@ -587,11 +589,33 @@ class _HttpSingleAndProbeMixin:
                         local_address=local_address,
                     )
                     break
+                except _HtmlResponseError:
+                    if (
+                        not cffi_retried_mc
+                        and has_curl_cffi()
+                        and not self._should_use_cffi_tls(orig_url, mc_url, host_key)
+                    ):
+                        cffi_retried_mc = True
+                        self.mark_cffi_tls_host(orig_url, mc_url, host_key)
+                        continue
+                    raise
                 except _DownshiftToSingleStream as ds_exc:
                     ds_status = int(getattr(ds_exc, "status_code", 0) or 0)
                     preserve_range = bool(getattr(ds_exc, "preserve_range", True))
                     if_range_mismatch = bool(getattr(ds_exc, "if_range_mismatch", False))
                     single_preserve_range = preserve_range
+
+                    # If all workers got 403 due to non-browser TLS fingerprint (e.g. Cloudflare/fileq),
+                    # promote this host to Chrome-TLS multi-chunk and retry once before downshifting!
+                    if (
+                        ds_status == 403
+                        and not cffi_retried_mc
+                        and has_curl_cffi()
+                        and not self._should_use_cffi_tls(orig_url, mc_url, host_key)
+                    ):
+                        cffi_retried_mc = True
+                        self.mark_cffi_tls_host(orig_url, mc_url, host_key)
+                        continue
 
                     # Remote file changed since pause (If-Range returned 200 OK): unlink stale part BEFORE clearing DB
                     if if_range_mismatch and if_range_restarts < 2:
@@ -848,6 +872,50 @@ class _HttpSingleAndProbeMixin:
                     latest_r.filename = target_path.name
         _safe_replace(src_part, target_path)
         return target_path
+
+    def mark_cffi_tls_host(self, *urls_or_hosts: str, ttl: float = 1800.0) -> None:
+        """Remember hosts/origins that require Chrome-TLS impersonation (`curl_cffi`) for native multi-chunk."""
+        now = time.monotonic()
+        exp = now + max(30.0, float(ttl))
+        with self._lock:
+            table = getattr(self, "_cffi_tls_hosts", None)
+            if not isinstance(table, dict):
+                table = {}
+                self._cffi_tls_hosts = table
+            if len(table) >= 128:
+                expired = [k for k, v in table.items() if v <= now]
+                for k in expired:
+                    table.pop(k, None)
+                if len(table) >= 128:
+                    table.pop(next(iter(table)), None)
+            for raw in urls_or_hosts:
+                s = (raw or "").strip().lower()
+                if not s:
+                    continue
+                key = (urlparse(s).hostname or "").lower() if "://" in s else s
+                if key:
+                    table[key] = exp
+
+    def _should_use_cffi_tls(self, *urls_or_hosts: str) -> bool:
+        """Return True if any given host/URL was recently marked as requiring Chrome-TLS impersonation."""
+        now = time.monotonic()
+        with self._lock:
+            table = getattr(self, "_cffi_tls_hosts", None)
+            if not isinstance(table, dict) or not table:
+                return False
+            for raw in urls_or_hosts:
+                s = (raw or "").strip().lower()
+                if not s:
+                    continue
+                key = (urlparse(s).hostname or "").lower() if "://" in s else s
+                if not key:
+                    continue
+                exp = table.get(key)
+                if exp is not None:
+                    if exp > now:
+                        return True
+                    table.pop(key, None)
+        return False
 
     def _record_runtime_host_cap(
         self,

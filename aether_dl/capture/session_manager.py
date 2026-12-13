@@ -379,6 +379,11 @@ class CaptureSessionManager:
             "session_seq": expected_seq,
         }
 
+    def _on_webkit_popup_blocked(self) -> None:
+        """Reset stuck ticks when WebKitGTK blocks an ad popup so the assistant retries an absorbed click."""
+        with self._lock:
+            self._stuck_ticks = 0
+
     def _handle_webkit_flow_probe_result(self, raw_json: str, expected_seq: int) -> None:
         try:
             data = json.loads(raw_json) if raw_json else {}
@@ -627,6 +632,7 @@ class CaptureSessionManager:
                 on_load_finished=self._on_capture_load_finished,
                 on_unwrapped_url=self._on_unwrapped_url,
                 on_manual_navigate=self._on_manual_navigate,
+                on_popup_blocked=self._on_webkit_popup_blocked,
             )
             win_holder[0] = new_win
             self._window = new_win
@@ -1354,6 +1360,13 @@ class CaptureSessionManager:
 
         if route_mode == "http" and probe_info is not None:
             resolved_url = str(probe_info.get("resolved_url") or final_url)
+            if probe_info.get("used_cffi_tls"):
+                mark_cffi = getattr(self.bridge.downloader, "mark_cffi_tls_host", None)
+                if callable(mark_cffi):
+                    try:
+                        mark_cffi(cap_state["orig_url"], final_url, resolved_url)
+                    except Exception:
+                        pass
             if resolved_url != final_url:
                 if exported_cookies is not None:
                     refreshed_ck = _cookie_header_for_url(exported_cookies, resolved_url)

@@ -145,6 +145,7 @@ class DownloadManager(
         self._single_conn_hosts: set[str] = set()
         self._host_chunk_caps: dict[str, tuple[int, float]] = {}
         self._host_cap_set_at: dict[str, float] = {}
+        self._cffi_tls_hosts: dict[str, float] = {}
         self._speed_history: list[float] = [0.0] * 60
         self._peak_speed_bps: float = 0.0
         self._stop_manager = threading.Event()

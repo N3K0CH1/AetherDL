@@ -25,6 +25,13 @@
     return false;
   };
 
+  const markPopupBlocked = () => {
+    try {
+      window.__aetherPopupBlockedAt = Date.now();
+      window.__aetherPopupBlockedCount = (Number(window.__aetherPopupBlockedCount || 0) || 0) + 1;
+    } catch (_) {}
+  };
+
   const origOpen = window.open;
   if (typeof origOpen === 'function') {
     window.open = function(url, target, features) {
@@ -33,7 +40,10 @@
         if (raw && !raw.startsWith('about:') && !raw.startsWith('blob:') && !raw.startsWith('data:')) {
           const u = resolveUrl(raw, window.location.href);
           const h = (u.hostname || '').toLowerCase();
-          if (isAdHost(h)) return null;
+          if (isAdHost(h)) {
+            markPopupBlocked();
+            return null;
+          }
           // Ad-shortener unwrap sessions: the cross-domain popup IS the destination (mega.nz, 1fichier...),
           // so only ad networks are blocked; the native unwrap handlers decide what happens next.
           if (window.__aetherUnwrapMode === true) {
@@ -49,10 +59,12 @@
             ((DIRECT_BIN_EXT_RE.test(p) || isAttachmentQuery) && !allowAuth)
           );
           if (h && !allowAuth && !allowCdn && !sameFamily(h, window.location.hostname)) {
+            markPopupBlocked();
             return null;
           }
         }
       } catch (_) {
+        markPopupBlocked();
         return null;
       }
       return origOpen.call(window, url, target, features);
@@ -108,12 +120,14 @@
       if (isProtectedOverlay(el)) continue;
       let st;
       try { st = window.getComputedStyle(el); } catch (_) { continue; }
-      if (!st || st.position !== 'fixed' || st.pointerEvents === 'none') continue;
+      if (!st || (st.position !== 'fixed' && st.position !== 'absolute') || st.pointerEvents === 'none') continue;
       if (st.display === 'none' || st.visibility === 'hidden') continue;
       const z = parseInt(st.zIndex, 10);
       if (!(z > 999)) continue;
       const op = parseFloat(st.opacity === '' || st.opacity === undefined ? '1' : st.opacity);
-      if (!(op < 0.05)) continue;
+      const bg = String(st.backgroundColor || '').toLowerCase();
+      const isTransparent = op < 0.05 || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)';
+      if (!isTransparent) continue;
       if ((el.tagName || '').toUpperCase() === 'A') {
         const href = (el.getAttribute('href') || '').trim();
         if (href && !href.startsWith('#') && !href.toLowerCase().startsWith('javascript:')) {

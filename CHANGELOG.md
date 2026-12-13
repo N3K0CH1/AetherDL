@@ -2,6 +2,26 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.8] — 2026-12-13
+
+### Native Chrome-TLS Multi-Chunk Capture (`curl-cffi`), CDP Response-Stage Interception & Popunder Click-Retry
+
+- **Native Multi-Chunk Downloads on TLS-Fingerprinted Filehosters (`aether_dl/net_utils.py`, `aether_dl/engine/http_multichunk.py`, `aether_dl/engine/http_single.py`, `aether_dl/engine/manager.py`, `requirements.txt`, `requirements-windows.txt`, `aether_dl.spec`, `aether_dl/updater.py`):**
+  - Added `curl-cffi` as a packaged Linux/Windows runtime dependency (and `MANAGED_PACKAGES` entry) with an `httpx.Client`-compatible `CurlCffiHttpClient` adapter supporting Chrome JA3/JA4/HTTP2 TLS impersonation, pre-redirect remote → loopback SSRF blocking (`LoopbackRedirectBlocked`), proxy/env isolation, `local_address` binding, and strict domain/path/Secure cookie scoping.
+  - Enabled automatic Chrome-TLS fallback inside `probe_http(..., allow_cffi_fallback=True)` when plain `httpx` hits HTTP `403`/`503`, unexpected HTML challenges, or suppressed `Range` support, propagating `used_cffi_tls` into `DownloadManager.mark_cffi_tls_host()`.
+  - Upgraded Stream-First dynamic splitting (`_run_stream_first_dynamic_http`) and parallel multi-chunk downloads (`_run_multi_chunk_http`) to promote TLS-gated hosts (such as `fileq.net` and Cloudflare-protected storage nodes) cleanly onto parallel `CurlCffiHttpClient` Range workers on both HTTP `403` and `200 text/html` challenges — replacing single-connection `"Chrome Stream"` fallbacks with full native multi-chunk transfers.
+- **Host-Agnostic CDP `Response`-Stage Interception & Header Forwarding (`aether_dl/capture/policy.py`, `aether_dl/capture/chromium_manager.py`, `aether_dl/capture/session_manager.py`):**
+  - Extended CDP `Fetch.enable` to watch both `Request` and `Response` stages for `Document` navigations, classifying real file downloads (`Content-Disposition: attachment` or binary MIME + `Content-Length` / `Accept-Ranges`) via `classify_cdp_response_download()` regardless of URL shape.
+  - Resumed rejected `Response`-stage probes cleanly via `Fetch.continueResponse` so strict single-use tokens never fail.
+  - Cached Chromium's real document request headers (`Sec-CH-UA*`, `Sec-Fetch-*`, `Accept`, `Accept-Language`, `Referer`) and forwarded them into `Browser.downloadWillBegin` handoff probes as well.
+- **Popunder-Resilient Capture Flow Assistant (`aether_dl/capture/js/flow_assistant_probe.js`, `anti_overlay_guard.js`, `chromium_manager.py`, `webkit_manager.py`, `session_manager.py`):**
+  - Correlated blocked ad popups across `anti_overlay_guard.js` (`window.open`), Chromium CDP (`Target.closeTarget`), and WebKitGTK (`_on_create_popup`) via `window.__aetherPopupBlockedAt`, immediately re-activating the primary Chromium tab (`Target.activateTarget`) and shortening the next poll interval when a popup closes.
+  - Replaced the permanent 1-click button blacklist in `flow_assistant_probe.js` with bounded retry logic (hard-capped at 3 clicks per unchanged CTA): retries promptly (~350 ms) after a blocked popup absorbed click #1, retries after a ~1.8 s static no-op settle window for silent `preventDefault()` popunders, and never double-clicks once navigation (`beforeunload`/`pagehide`), a countdown, or a human gate is active.
+  - Hardened transparent ad-overlay peeling in `flow_assistant_probe.js` & `anti_overlay_guard.js` to neutralize localized button-sized and `position: absolute` transparent non-CAPTCHA click-hijack shields covering verified download buttons while preserving all CAPTCHA/Turnstile/auth/consent protections.
+- **Regression Coverage (`tests/test_v188_cffi_response_and_popunder.py`):** Added 8 new tests covering live Chrome-TLS `probe_http` & Stream-First multi-chunk promotion, `CurlCffiHttpClient` SSRF redirect blocking, CDP `Response`-stage `Fetch.continueResponse` & header forwarding, Chromium popup-close primary-tab refocus, and JavaScriptCore-executed popunder click-retry & localized overlay peeling (410/410 tests passing).
+
+---
+
 ## [1.8.7] — 2026-12-13
 
 ### Full-Codebase Reliability, Security, Capture & UI Polish Pass (32 Fixes)

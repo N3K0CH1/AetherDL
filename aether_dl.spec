@@ -141,6 +141,8 @@ hidden_imports = [
     "_cffi_backend",
     "certifi",
     "httpx",
+    "curl_cffi",
+    "curl_cffi.requests",
     "httpcore",
     "h11",
     "anyio",
@@ -177,6 +179,7 @@ hidden_imports = [
 
 for pkg_name in (
     "webview",
+    "curl_cffi",
     "pythonnet",
     "clr_loader",
     "yt_dlp_ejs",
@@ -210,6 +213,7 @@ for dist_name in (
     "yt-dlp",
     "yt-dlp-ejs",
     "httpx",
+    "curl-cffi",
     "httpcore",
     "socksio",
     "beautifulsoup4",

@@ -472,7 +472,14 @@ class TestPopunderRetryAndOverlayPeeling(unittest.TestCase):
             node = shutil.which("node")
             if not node:
                 self.skipTest("Neither JavaScriptCore 6.0 nor Node.js available")
-            proc = subprocess.run([node, "-e", f"console.log({script_body});"], capture_output=True, text=True, check=True)
+            proc = subprocess.run(
+                [node],
+                input=f"console.log({script_body});\n",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
             return json.loads(proc.stdout.strip())
 
     def test_flow_probe_retries_after_popunder_and_caps_at_3_clicks(self) -> None:

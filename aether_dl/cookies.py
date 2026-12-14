@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 try:
     from yt_dlp.cookies import extract_cookies_from_browser
 except ImportError:  # pragma: no cover
@@ -81,52 +83,65 @@ def _windows_browser_roots(
     }
 
 
-_LINUX_BROWSER_ROOTS: dict[str, list[Path]] = {
-    "firefox": [
-        _CFG / "mozilla" / "firefox",  # Firefox 147+
-        _VAR / "org.mozilla.firefox" / "config" / "mozilla" / "firefox",
-        _HOME / ".mozilla" / "firefox",
-        _VAR / "org.mozilla.firefox" / ".mozilla" / "firefox",
-        _SNAP / "firefox" / "common" / ".mozilla" / "firefox",
-    ],
-    "librewolf": [
-        _CFG / "librewolf" / "librewolf",
-        _VAR / "io.gitlab.librewolf-community" / "config" / "librewolf" / "librewolf",
-        _HOME / ".librewolf",
-        _VAR / "io.gitlab.librewolf-community" / ".librewolf",
-    ],
-    "waterfox": [
-        _HOME / ".waterfox",
-        _VAR / "net.waterfox.waterfox" / ".waterfox",
-    ],
-    "chrome": [
-        _CFG / "google-chrome",
-        _VAR / "com.google.Chrome" / "config" / "google-chrome",
-        _VAR / "com.google.ChromeDev" / "config" / "google-chrome-unstable",
-    ],
-    "chromium": [
-        _CFG / "chromium",
-        _VAR / "org.chromium.Chromium" / "config" / "chromium",
-        _VAR / "io.github.ungoogled_software.ungoogled_chromium" / "config" / "chromium",
-        _SNAP / "chromium" / "common" / "chromium",
-    ],
-    "brave": [
-        _CFG / "BraveSoftware" / "Brave-Browser",
-        _VAR / "com.brave.Browser" / "config" / "BraveSoftware" / "Brave-Browser",
-    ],
-    "edge": [
-        _CFG / "microsoft-edge",
-        _VAR / "com.microsoft.Edge" / "config" / "microsoft-edge",
-    ],
-    "vivaldi": [
-        _CFG / "vivaldi",
-        _VAR / "com.vivaldi.Vivaldi" / "config" / "vivaldi",
-    ],
-    "opera": [
-        _CFG / "opera",
-        _VAR / "com.opera.Opera" / "config" / "opera",
-    ],
-}
+def _linux_browser_roots(
+    home: Path | None = None,
+    xdg_config_home: Path | None = None,
+) -> dict[str, list[Path]]:
+    """Return standard Linux/Flatpak/Snap profile roots honoring current `HOME` & `XDG_CONFIG_HOME`."""
+    h = home if home is not None else Path.home()
+    cfg_raw = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    cfg = xdg_config_home if xdg_config_home is not None else (Path(cfg_raw) if cfg_raw else (h / ".config"))
+    var = h / ".var" / "app"
+    snap = h / "snap"
+    return {
+        "firefox": [
+            cfg / "mozilla" / "firefox",  # Firefox 147+
+            var / "org.mozilla.firefox" / "config" / "mozilla" / "firefox",
+            h / ".mozilla" / "firefox",
+            var / "org.mozilla.firefox" / ".mozilla" / "firefox",
+            snap / "firefox" / "common" / ".mozilla" / "firefox",
+        ],
+        "librewolf": [
+            cfg / "librewolf" / "librewolf",
+            var / "io.gitlab.librewolf-community" / "config" / "librewolf" / "librewolf",
+            h / ".librewolf",
+            var / "io.gitlab.librewolf-community" / ".librewolf",
+        ],
+        "waterfox": [
+            h / ".waterfox",
+            var / "net.waterfox.waterfox" / ".waterfox",
+        ],
+        "chrome": [
+            cfg / "google-chrome",
+            var / "com.google.Chrome" / "config" / "google-chrome",
+            var / "com.google.ChromeDev" / "config" / "google-chrome-unstable",
+        ],
+        "chromium": [
+            cfg / "chromium",
+            var / "org.chromium.Chromium" / "config" / "chromium",
+            var / "io.github.ungoogled_software.ungoogled_chromium" / "config" / "chromium",
+            snap / "chromium" / "common" / "chromium",
+        ],
+        "brave": [
+            cfg / "BraveSoftware" / "Brave-Browser",
+            var / "com.brave.Browser" / "config" / "BraveSoftware" / "Brave-Browser",
+        ],
+        "edge": [
+            cfg / "microsoft-edge",
+            var / "com.microsoft.Edge" / "config" / "microsoft-edge",
+        ],
+        "vivaldi": [
+            cfg / "vivaldi",
+            var / "com.vivaldi.Vivaldi" / "config" / "vivaldi",
+        ],
+        "opera": [
+            cfg / "opera",
+            var / "com.opera.Opera" / "config" / "opera",
+        ],
+    }
+
+
+_LINUX_BROWSER_ROOTS: dict[str, list[Path]] = _linux_browser_roots(_HOME, _CFG)
 
 _BROWSER_META: tuple[tuple[str, str, str], ...] = (
     ("firefox", "firefox", "Firefox"),
@@ -171,7 +186,7 @@ _capture_lock = threading.Lock()
 _cache: dict[tuple[str, str], tuple[float, float, CookieResult]] = {}
 _inflight_locks: dict[tuple[str, str], threading.Lock] = {}
 _PROFILE_CACHE_TTL = 5.0
-_profile_cache: dict[str, tuple[float, tuple[str, str, str], list[tuple[Path, float]]]] = {}
+_profile_cache: dict[str, tuple[float, tuple[str, ...], list[tuple[Path, float]]]] = {}
 _parsed_cookie_cache: dict[str, tuple[int, int, int, tuple[http.cookiejar.Cookie, ...]]] = {}
 
 
@@ -271,20 +286,21 @@ def _cookie_db_mtime(root: Path) -> float:
 
 
 def _candidate_roots_for_browser(key: str, entry: tuple[str, str, list[Path]]) -> list[Path]:
-    """Return candidate profile roots for `key` (honouring test overrides of `BROWSERS[key]`)."""
+    """Return candidate profile roots for `key` (honouring test overrides of `BROWSERS[key]` and runtime env)."""
     roots = entry[2]
     if roots is not _DEFAULT_ROOT_REFS.get(key):
         return list(roots)
+    linux_roots = _linux_browser_roots().get(key, [])
     if sys.platform == "win32":
         win_roots = _windows_browser_roots().get(key, [])
         combined: list[Path] = []
         seen: set[Path] = set()
-        for r in [*win_roots, *roots]:
+        for r in [*win_roots, *linux_roots]:
             if r not in seen:
                 seen.add(r)
                 combined.append(r)
         return combined
-    return list(roots)
+    return linux_roots
 
 
 def _detect_profiles_with_mtime(key: str, *, force: bool = False) -> list[tuple[Path, float]]:
@@ -293,6 +309,8 @@ def _detect_profiles_with_mtime(key: str, *, force: bool = False) -> list[tuple[
         return []
     env_sig = (
         sys.platform,
+        os.environ.get("HOME", ""),
+        os.environ.get("XDG_CONFIG_HOME", ""),
         os.environ.get("APPDATA", ""),
         os.environ.get("LOCALAPPDATA", ""),
     )
@@ -555,6 +573,58 @@ def _from_browser(key: str) -> CookieResult:
     return CookieResult(False, message=f"Couldn't read {label} cookies: {last_err}.{hint}", source=label)
 
 
+def _prune_stale_cookie_files(
+    *,
+    keep: int = 16,
+    max_age_seconds: float = 86400.0,
+    exclude: Path | None = None,
+    cache_dir: Path | None = None,
+) -> None:
+    """Prune stale `cookies-file-*.txt` snapshots in cache_dir (drop >24h old and keep at most newest 16)."""
+    try:
+        base_dir = cache_dir if cache_dir is not None else _cache_dir()
+        candidates = list(base_dir.glob("cookies-file-*.txt"))
+    except OSError:
+        return
+    if not candidates:
+        return
+    cutoff = time.time() - max_age_seconds
+    dated: list[tuple[float, Path]] = []
+    removed: list[Path] = []
+    has_excluded = False
+    for p in candidates:
+        if exclude is not None and p == exclude:
+            has_excluded = True
+            continue
+        try:
+            if not p.is_file():
+                continue
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if mtime < cutoff:
+            try:
+                p.unlink(missing_ok=True)
+                removed.append(p)
+            except OSError:
+                pass
+        else:
+            dated.append((mtime, p))
+    max_others = max(0, keep - (1 if has_excluded else 0))
+    if len(dated) > max_others:
+        dated.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, old_p in dated[max_others:]:
+            try:
+                old_p.unlink(missing_ok=True)
+                removed.append(old_p)
+            except OSError:
+                pass
+    if removed:
+        with _lock:
+            for rem in removed:
+                _parsed_cookie_cache.pop(str(rem), None)
+
+
 def _cache_hit_valid(hit: tuple[float, float, CookieResult] | None, mtime: float) -> CookieResult | None:
     if not hit or hit[1] != mtime:
         return None
@@ -635,6 +705,8 @@ def prepare(source: str, custom_file: str = "", force: bool = False) -> CookieRe
 
         with _lock:
             _cache[key] = (time.time(), fresh_mtime, result)
+        excl_p = Path(result.path) if (result.ok and result.path and source == "file") else None
+        _prune_stale_cookie_files(exclude=excl_p, cache_dir=excl_p.parent if excl_p is not None else None)
         return result
 
 
@@ -691,11 +763,17 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
     copy_path = runs_dir / f"{run_prefix}-{source or 'none'}-{content_sig}.txt"
     cutoff = time.time() - 86400
     try:
-        for old in runs_dir.iterdir():
-            if old != copy_path and old.is_file() and old.stat().st_mtime < cutoff:
-                old.unlink(missing_ok=True)
+        run_entries = list(runs_dir.iterdir())
     except OSError:
-        pass
+        run_entries = []
+    for old in run_entries:
+        if old == copy_path:
+            continue
+        try:
+            if old.is_file() and old.stat().st_mtime < cutoff:
+                old.unlink(missing_ok=True)
+        except OSError:
+            continue
     try:
         if copy_path.is_file():
             try:
@@ -794,6 +872,7 @@ def save_capture_cookies(cookies: list[dict[str, Any]]) -> None:
         _atomic_write_private(path, "\n".join(lines) + "\n")
     with _lock:
         _parsed_cookie_cache.pop(str(path), None)
+    _prune_stale_cookie_files(cache_dir=path.parent)
 
 
 def clear_capture_cookies() -> None:
@@ -835,6 +914,20 @@ def _cached_parsed_cookies(path: Path) -> tuple[http.cookiejar.Cookie, ...]:
         if len(_parsed_cookie_cache) >= 16:
             _parsed_cookie_cache.pop(next(iter(_parsed_cookie_cache)))
         _parsed_cookie_cache[key] = (ino, mtime_ns, size, cookies)
+    return cookies
+
+
+def load_capture_cookie_jar() -> httpx.Cookies:
+    """Load ONLY persisted in-app capture cookies into an `httpx.Cookies` jar (skipping desktop browser extraction)."""
+    cookies = httpx.Cookies()
+    try:
+        cap_path = _capture_cookies_path()
+    except OSError:
+        return cookies
+    with _capture_lock:
+        cap_cookies = _cached_parsed_cookies(cap_path) if cap_path.exists() else ()
+    for ck in cap_cookies:
+        cookies.jar.set_cookie(copy.deepcopy(ck))
     return cookies
 
 

@@ -69,7 +69,36 @@ def _mega_hook_target(name: str) -> Any:
 if hasattr(ftplib, "FTP_TLS"):
 
     class _ResumingFTP_TLS(ftplib.FTP_TLS):
-        """FTP_TLS subclass resuming the control channel's TLS session on data sockets (required by strict FTPS servers)."""
+        """Verified FTP_TLS subclass resuming the control channel's TLS session on data sockets (explicit & implicit 990)."""
+
+        def __init__(self, *args: Any, implicit: bool = False, **kwargs: Any) -> None:
+            if "context" not in kwargs or kwargs["context"] is None:
+                from ..net_utils import _default_ssl_context
+                kwargs["context"] = _default_ssl_context(http2=False)
+            self._implicit_tls = bool(implicit)
+            super().__init__(*args, **kwargs)
+
+        def connect(self, host: str = "", port: int = 0, timeout: Any = -999, source_address: Any = None) -> str:
+            if not self._implicit_tls:
+                return super().connect(host, port, timeout, source_address)
+            if host:
+                self.host = host
+            if port > 0:
+                self.port = port
+            if timeout != -999:
+                self.timeout = timeout
+            if source_address is not None:
+                self.source_address = source_address
+            raw_sock = socket.create_connection((self.host, self.port), self.timeout, source_address=self.source_address)
+            try:
+                self.sock = self.context.wrap_socket(raw_sock, server_hostname=self.host)
+            except Exception:
+                raw_sock.close()
+                raise
+            self.af = self.sock.family
+            self.file = self.sock.makefile("r", encoding=self.encoding)
+            self.welcome = self.getresp()
+            return self.welcome
 
         def ntransfercmd(self, cmd: str, rest: Any = None) -> tuple[Any, Any]:
             conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
@@ -570,6 +599,7 @@ class _ProtocolAdaptersMixin:
         removed_polls = 0
         unpause_attempts = 0
         rpc_err_streak = 0
+        session_ul_baseline: int | None = None if resumed_existing_gid else 0
 
         while not self._stop_manager.is_set():
             if cancel_ev.is_set():
@@ -656,7 +686,11 @@ class _ProtocolAdaptersMixin:
             dl_bps = float(st.get("downloadSpeed") or 0)
             ul_bps = float(st.get("uploadSpeed") or 0)
             session_ul_bytes = int(st.get("uploadLength") or 0)
-            cum_ul_bytes = max(prior_ul_bytes, session_ul_bytes) if resumed_existing_gid else (prior_ul_bytes + session_ul_bytes)
+            if session_ul_baseline is None:
+                session_ul_baseline = session_ul_bytes
+            elif session_ul_bytes < session_ul_baseline:
+                session_ul_baseline = 0
+            cum_ul_bytes = prior_ul_bytes + max(0, session_ul_bytes - session_ul_baseline)
             seeders = int(st.get("numSeeders") or 0)
             peers = int(st.get("connections") or 0)
             raw_ratio = (cum_ul_bytes / total) if total > 0 else 0.0
@@ -665,12 +699,24 @@ class _ProtocolAdaptersMixin:
 
             if total > checked_disk_total:
                 try:
-                    # Account for disk blocks already preallocated by the torrent daemon (e.g. aria2c file-allocation=falloc)
+                    # Account for disk blocks already preallocated by the torrent daemon (resolving relative paths & dirs)
                     alloc_on_disk = 0
                     for tf in st.get("files") or []:
                         tf_path = str((tf or {}).get("path") or "").strip()
-                        if tf_path:
-                            alloc_on_disk += _allocated_disk_bytes(Path(tf_path))
+                        if not tf_path:
+                            continue
+                        p_tf = Path(tf_path)
+                        if not p_tf.is_absolute():
+                            p_tf = save_dir / p_tf
+                        if p_tf.is_dir():
+                            try:
+                                for sub_f in p_tf.rglob("*"):
+                                    if sub_f.is_file():
+                                        alloc_on_disk += _allocated_disk_bytes(sub_f)
+                            except OSError:
+                                pass
+                        else:
+                            alloc_on_disk += _allocated_disk_bytes(p_tf)
                     _ensure_disk_space(save_dir, total, already_allocated=max(done, alloc_on_disk))
                     checked_disk_total = total
                 except Exception:
@@ -885,10 +931,12 @@ class _ProtocolAdaptersMixin:
             except OSError:
                 existing = 0
 
-        ftp_cls = _ResumingFTP_TLS if parsed.scheme.lower() == "ftps" else ftplib.FTP
-        ftp = ftp_cls()
+        is_ftps = parsed.scheme.lower() == "ftps"
+        if is_ftps and _ResumingFTP_TLS is not ftplib.FTP:
+            ftp = _ResumingFTP_TLS(implicit=(port == 990))
+        else:
+            ftp = ftplib.FTP()
         ftp_ok = False
-        preallocated = False
         written = existing
         try:
             ftp.connect(host, port, timeout=20)
@@ -965,7 +1013,7 @@ class _ProtocolAdaptersMixin:
                     mode = "ab" if use_rest else "wb"
 
                     ftp_wbuf = bytearray()
-                    ftp_recv_buf = bytearray(262144)
+                    ftp_recv_buf = bytearray(524288)
                     ftp_recv_mv = memoryview(ftp_recv_buf)
                     last_ftp_flush = time.monotonic()
 
@@ -1000,13 +1048,19 @@ class _ProtocolAdaptersMixin:
                             try:
                                 while not should_stop():
                                     try:
+                                        rate_bps_f = self._limiter._rate_bps
+                                        read_cap_f = (
+                                            max(16384, min(65536, rate_bps_f // 4))
+                                            if rate_bps_f > 0
+                                            else len(ftp_recv_mv)
+                                        )
                                         if hasattr(conn, "recv_into"):
-                                            n_rx = conn.recv_into(ftp_recv_mv)
+                                            n_rx = conn.recv_into(ftp_recv_mv[:read_cap_f])
                                             if n_rx <= 0:
                                                 break
                                             rx_view = ftp_recv_mv[:n_rx]
                                         else:
-                                            data = conn.recv(262144)
+                                            data = conn.recv(read_cap_f)
                                             if not data:
                                                 break
                                             n_rx = len(data)
@@ -1176,11 +1230,15 @@ class _ProtocolAdaptersMixin:
             ext_hint = ".mp3" if fmt_choice == "audio_mp3" else ".flac" if fmt_choice == "audio_flac" else (
                 f".{container}" if container in ("mp4", "webm", "mkv") else ".mp4"
             )
-            # Check if we are resuming existing yt-dlp .part files owned by this download's current stem
+            # Check if we are resuming existing yt-dlp .part/.ytdl or completed adaptive `.fNNN.*` stream files
             existing_part_bytes = 0
             try:
+                prefix_dot = f"{base_stem}."
                 for p in save_dir.iterdir():
-                    if p.is_file() and p.name.startswith(f"{base_stem}.") and p.name.endswith(".part"):
+                    if not p.is_file() or not p.name.startswith(prefix_dot):
+                        continue
+                    tail_n = p.name[len(prefix_dot):]
+                    if p.name.endswith((".part", ".ytdl")) or re.match(r"^f\d+\.", tail_n):
                         existing_part_bytes += p.stat().st_size
             except OSError:
                 existing_part_bytes = 0
@@ -1286,15 +1344,23 @@ class _ProtocolAdaptersMixin:
                     agg_done = sum(stream_done_by_file.values())
                     agg_total = sum(stream_total_by_file.values())
                 if delta > 0:
-                    self._limiter.consume(delta, ydl_stop)
+                    if self._limiter._rate_bps > 0:
+                        # Clear throttledratelimit dynamically if the user enabled a speed cap mid-download
+                        if active_ydl_ref[0] is not None:
+                            try:
+                                active_ydl_ref[0].params["throttledratelimit"] = None
+                            except Exception:
+                                pass
+                        self._limiter.consume(delta, ydl_stop)
                     if cancel_ev.is_set():
                         raise _DownloadCancelled()
                     if pause_ev.is_set() or self._stop_manager.is_set():
                         raise _DownloadPaused()
                 now = time.monotonic()
-                if (now - last_ydl_ui_tick[0]) < 0.1 and (agg_total <= 0 or agg_done < agg_total):
-                    return
-                last_ydl_ui_tick[0] = now
+                with ydl_state_lock:
+                    if (now - last_ydl_ui_tick[0]) < 0.1 and (agg_total <= 0 or agg_done < agg_total):
+                        return
+                    last_ydl_ui_tick[0] = now
                 persist_yd: tuple[int, int, float, int] | None = None
                 with self._lock:
                     self._last_progress_ts[download_id] = now
@@ -1403,13 +1469,21 @@ class _ProtocolAdaptersMixin:
             if clean_ydl_local and not is_loopback_url(url):
                 ydl_opts["source_address"] = clean_ydl_local
 
+        active_ydl_ref: list[Any] = [None]
+
         def run_ydl(opts: dict[str, Any]) -> None:
             with ydl_state_lock:
                 stream_done_by_file.clear()
                 stream_total_by_file.clear()
                 final_filepath.clear()
             with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
+                # Content-addressed cookie snapshots in runs/ are shared across concurrent workers: never rewrite/truncate!
+                ydl.save_cookies = lambda: None
+                active_ydl_ref[0] = ydl
+                try:
+                    info = ydl.extract_info(url, download=True)
+                finally:
+                    active_ydl_ref[0] = None
                 with ydl_state_lock:
                     if info and not final_filepath:
                         prepared = ydl.prepare_filename(info)
@@ -1417,9 +1491,13 @@ class _ProtocolAdaptersMixin:
 
         try:
             run_ydl(ydl_opts)
-        except (_DownloadCancelled, _DownloadPaused):
+        except (_DownloadCancelled, _DownloadPaused, _InsufficientDiskSpaceError):
             raise
         except Exception as first_exc:
+            if _is_disk_full_error(first_exc) or "no space left on device" in str(first_exc).lower():
+                raise _InsufficientDiskSpaceError(
+                    "Disk became full while writing media download — free up space and retry."
+                ) from first_exc
             # If live_from_start was unsupported by the broadcast, retry from current live edge
             if (
                 is_live
@@ -1435,14 +1513,19 @@ class _ProtocolAdaptersMixin:
                 try:
                     run_ydl(retry_live)
                     first_exc = None  # type: ignore[assignment]
-                except (_DownloadCancelled, _DownloadPaused):
+                except (_DownloadCancelled, _DownloadPaused, _InsufficientDiskSpaceError):
                     raise
                 except Exception as exc2:
                     first_exc = exc2
             if first_exc is not None:
+                low_err = f"{logger.last_error} {first_exc}".lower()
+                is_permanent_missing = any(
+                    tok in low_err for tok in ("http error 404", "video unavailable", "not found", "no space left")
+                )
                 # If cookies triggered a session/challenge failure on a public stream, retry once without cookies
                 if (
                     cookie_opts
+                    and not is_permanent_missing
                     and not cancel_ev.is_set()
                     and not pause_ev.is_set()
                     and not self._stop_manager.is_set()
@@ -1454,7 +1537,7 @@ class _ProtocolAdaptersMixin:
                     try:
                         run_ydl(no_ck_opts)
                         first_exc = None  # type: ignore[assignment]
-                    except (_DownloadCancelled, _DownloadPaused):
+                    except (_DownloadCancelled, _DownloadPaused, _InsufficientDiskSpaceError):
                         raise
                     except Exception:
                         pass

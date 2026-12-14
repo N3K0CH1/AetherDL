@@ -209,7 +209,12 @@ class _CdpWebSocket:
                             ev.set()
                     elif "method" in data and self._on_event is not None:
                         try:
-                            self._on_event(str(data["method"]), data.get("params") or {})
+                            raw_params = data.get("params")
+                            ev_params = dict(raw_params) if isinstance(raw_params, dict) else {}
+                            ev_sid = data.get("sessionId")
+                            if ev_sid and "_sessionId" not in ev_params:
+                                ev_params["_sessionId"] = str(ev_sid)
+                            self._on_event(str(data["method"]), ev_params)
                         except Exception:
                             pass
         except Exception:

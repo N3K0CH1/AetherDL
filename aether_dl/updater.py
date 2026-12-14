@@ -10,7 +10,9 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import platform
 import re
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -97,32 +99,122 @@ def _active_managed_packages() -> list[dict[str, str]]:
 
 
 def _wheel_matches_platform(filename: str) -> bool:
-    """Return True if a PEP 427 wheel filename has a platform tag compatible with the running OS/arch."""
+    """Return True if a PEP 427 wheel filename matches the running Python version/ABI and OS/arch/libc."""
     if not filename.endswith(".whl"):
         return False
     parts = filename[:-4].split("-")
     if len(parts) not in (5, 6):
         return False
-    plat = parts[-1].lower()
-    if plat == "any":
-        return True
-    mach = (os.uname().machine.lower() if hasattr(os, "uname") else "") or (
-        os.environ.get("PROCESSOR_ARCHITECTURE") or ""
-    ).lower()
-    is_arm = any(tok in mach for tok in ("arm", "aarch64"))
-    if sys.platform == "win32":
-        if "win" not in plat:
-            return False
-        if is_arm:
-            return "arm64" in plat
-        return "amd64" in plat or "win32" in plat
-    if sys.platform == "darwin":
-        if "macosx" not in plat:
-            return False
-        return ("arm64" in plat or "universal2" in plat) if is_arm else ("x86_64" in plat or "universal2" in plat)
-    if "linux" not in plat:
+    py_tags = [t.strip().lower() for t in parts[-3].split(".") if t.strip()]
+    abi_tags = [t.strip().lower() for t in parts[-2].split(".") if t.strip()]
+    plat_tags = [t.strip().lower() for t in parts[-1].split(".") if t.strip()]
+    if not py_tags or not abi_tags or not plat_tags:
         return False
-    return "aarch64" in plat if is_arm else ("x86_64" in plat or "amd64" in plat)
+
+    maj = int(sys.version_info[0])
+    min_v = int(sys.version_info[1])
+    cur_cp = f"cp{maj}{min_v}"
+    cur_py = f"py{maj}"
+    cur_py_full = f"py{maj}{min_v}"
+
+    def _py_tag_matches(pt: str, *, allow_older_cp: bool, allow_older_py: bool) -> bool:
+        if pt in (cur_py, cur_py_full, cur_cp):
+            return True
+        m_py = re.match(r"^(py|cp)(\d)(\d+)$", pt)
+        if not m_py or int(m_py.group(2)) != maj:
+            return False
+        kind = m_py.group(1)
+        tag_min = int(m_py.group(3))
+        if kind == "py":
+            return tag_min <= min_v if allow_older_py else tag_min == min_v
+        return tag_min <= min_v if allow_older_cp else tag_min == min_v
+
+    if "none" in abi_tags:
+        abi_ok = any(_py_tag_matches(pt, allow_older_cp=False, allow_older_py=True) for pt in py_tags)
+    elif "abi3" in abi_tags:
+        abi_ok = any(
+            pt == cur_py or (pt.startswith(f"cp{maj}") and _py_tag_matches(pt, allow_older_cp=True, allow_older_py=False))
+            for pt in py_tags
+        )
+    else:
+        abi_ok = any(
+            a == cur_cp or (a.startswith(cur_cp) and a[len(cur_cp) :] in ("", "m"))
+            for a in abi_tags
+        ) and any(_py_tag_matches(pt, allow_older_cp=False, allow_older_py=False) for pt in py_tags)
+    if not abi_ok:
+        return False
+
+    if "any" in plat_tags:
+        return True
+
+    is_64bit = struct.calcsize("P") == 8
+    raw_mach = (platform.machine() or (os.environ.get("PROCESSOR_ARCHITECTURE") or "")).strip().lower()
+    if not raw_mach and hasattr(os, "uname"):
+        try:
+            raw_mach = str(os.uname().machine or "").strip().lower()
+        except Exception:
+            raw_mach = ""
+    is_arm64 = raw_mach in ("aarch64", "arm64") or (raw_mach.startswith("armv8") and is_64bit)
+    is_armv7 = raw_mach.startswith("armv7") or raw_mach in ("armv7l", "armv7a", "armhf") or (
+        raw_mach.startswith("arm") and not is_64bit
+    )
+
+    if sys.platform == "win32":
+        for pt in plat_tags:
+            if not pt.startswith("win"):
+                continue
+            if is_arm64:
+                if "arm64" in pt:
+                    return True
+            elif is_64bit:
+                if pt == "win_amd64" or "amd64" in pt:
+                    return True
+            else:
+                if pt == "win32":
+                    return True
+        return False
+
+    if sys.platform == "darwin":
+        for pt in plat_tags:
+            if "macosx" not in pt:
+                continue
+            if is_arm64 and ("arm64" in pt or "universal2" in pt):
+                return True
+            if (not is_arm64) and ("x86_64" in pt or "universal2" in pt):
+                return True
+        return False
+
+    libc_name = (platform.libc_ver()[0] or "").strip().lower()
+    if "musl" in libc_name:
+        is_musl = True
+    elif libc_name == "glibc":
+        is_musl = False
+    else:
+        try:
+            is_musl = sys.platform.startswith("linux") and any(Path("/lib").glob("ld-musl-*.so*"))
+        except OSError:
+            is_musl = False
+
+    for pt in plat_tags:
+        if "linux" not in pt:
+            continue
+        if is_musl and "manylinux" in pt:
+            continue
+        if (not is_musl) and "musllinux" in pt:
+            continue
+        if is_arm64 and is_64bit:
+            if "aarch64" in pt:
+                return True
+        elif is_armv7:
+            if "armv7l" in pt:
+                return True
+        elif is_64bit:
+            if "x86_64" in pt or "amd64" in pt:
+                return True
+        else:
+            if "i686" in pt or "i386" in pt:
+                return True
+    return False
 
 
 def _win_no_window_kwargs() -> dict[str, Any]:
@@ -178,10 +270,10 @@ def get_updater_environment() -> dict[str, Any]:
         hint = (
             "pip is not available in this Python environment; run 'python -m ensurepip --upgrade' or reinstall via run.bat."
             if sys.platform == "win32"
-            else "pip is not available in this Python environment; update packages via your distro package manager or reinstall via ./install.sh."
+            else "pip is not available in this Python environment; update packages via your distro package manager or reinstall via the latest release installer (or ./install-desktop.sh into ~/.local/share/aether-dl)."
         )
     elif externally_managed:
-        hint = "AetherDL is running outside its virtual environment on an externally-managed system Python; update packages via your distro package manager or reinstall via ./install.sh."
+        hint = "AetherDL is running outside its virtual environment on an externally-managed system Python; update packages via your distro package manager or reinstall via the latest release installer (or ./install-desktop.sh into ~/.local/share/aether-dl)."
     return {
         "frozen": False,
         "in_venv": in_venv,
@@ -460,11 +552,13 @@ def _resolve_pip_proxy_arg(
 ) -> str:
     """Return an HTTP/HTTPS proxy URL suitable for `pip install --proxy`, tunneling SOCKS5 via LocalSocksHttpRelay."""
     explicit = (pip_proxy_url or "").strip()
-    if explicit:
-        return explicit
-    norm = normalize_proxy_url(proxy_url)
-    if not norm:
+    raw_target = explicit or (proxy_url or "").strip()
+    if not raw_target:
         return ""
+    raw_scheme = (urlparse(raw_target).scheme or "").lower()
+    norm = normalize_proxy_url(raw_target)
+    if not norm:
+        return explicit
     parsed = urlparse(norm)
     scheme = (parsed.scheme or "").lower()
     if scheme in ("socks5", "socks5h") and parsed.hostname and parsed.port:
@@ -473,10 +567,10 @@ def _resolve_pip_proxy_arg(
             socks_port=int(parsed.port),
             username=unquote(parsed.username) if parsed.username is not None else "",
             password=unquote(parsed.password) if parsed.password is not None else "",
-            remote_dns=(scheme != "socks5"),
+            remote_dns=(raw_scheme != "socks5"),
         )
         return relay.proxy_url
-    return norm
+    return explicit if explicit else norm
 
 
 def fetch_latest_pypi_version(

@@ -13,7 +13,7 @@ from ..debrid import DEBRID_CDN_HINTS
 from ..net_utils import sanitize_filename
 
 CHUNK_THRESHOLD_BYTES = 1024 * 1024  # 1 MiB
-QUOTA_FLUSH_BYTES = 32 * 1024 * 1024  # 32 MiB (also flushed every 5s and on pause/complete)
+QUOTA_FLUSH_BYTES = 128 * 1024 * 1024  # 128 MiB (also flushed every 5s and on pause/complete)
 COALESCE_WRITE_BYTES = 256 * 1024  # 256 KiB baseline coalesced writes
 HTTP_SLICE_THROTTLED = 64 * 1024  # 64 KiB responsive slices under speed limit
 HTTP_SLICE_BASE = 256 * 1024  # 256 KiB initial high-throughput slice

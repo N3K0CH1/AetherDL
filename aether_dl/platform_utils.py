@@ -658,6 +658,18 @@ def _win_reveal_via_shell32(win_target: str) -> bool:
                 pass
 
 
+def _resolve_existing_path(target: Path, exists_path: str | Path) -> Path:
+    """Resolve an existing path via its Win32 extended-length handle when needed, with safe fallback."""
+    cand = exists_path if isinstance(exists_path, Path) else Path(exists_path)
+    try:
+        return cand.resolve()
+    except OSError:
+        try:
+            return target.resolve()
+        except OSError:
+            return cand
+
+
 def open_path(path: str | Path) -> bool:
     """Open an existing file or folder with the user's default handler on Windows or Linux."""
     if not str(path).strip():
@@ -666,7 +678,7 @@ def open_path(path: str | Path) -> bool:
     exists_path = _win_long_fs_path(target) if _on_windows() else str(target)
     if not os.path.exists(exists_path):
         return False
-    resolved = target.resolve()
+    resolved = _resolve_existing_path(target, exists_path)
     if _on_windows():
         win_target = _normalize_win_shell_path(resolved)
         startfile = getattr(os, "startfile", None)
@@ -773,7 +785,7 @@ def reveal_in_file_manager(path: str | Path, *, select_dir: bool = False) -> boo
     if os.path.isdir(exists_path) and not select_dir:
         return open_path(target)
 
-    resolved = target.resolve()
+    resolved = _resolve_existing_path(target, exists_path)
     if on_win:
         win_target = _normalize_win_shell_path(resolved)
         # explorer.exe parses commas as argument separators and fails on >=260-char paths; use Shell32 PIDL API.

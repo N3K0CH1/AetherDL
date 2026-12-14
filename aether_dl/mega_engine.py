@@ -841,9 +841,36 @@ def _stream_mega_parallel(
         abort_ev = threading.Event()
         downshift_ev = threading.Event()
         errors: list[Exception] = []
+        in_flight_end: dict[int, int] = {}
         head_buf = bytearray()
         head_done = [base_offset > 0]
         last_report = [0.0]
+        mega_split_min = 2 * 1024 * 1024  # 2 MiB straggler bisection threshold
+
+        def _steal_mega_straggler_locked() -> int | None:
+            """Bisect largest remaining MEGA chunk >= 2 MiB safely respecting `in_flight_end` (caller holds `lock`)."""
+            if len(chunks) >= 48:
+                return None
+            best_idx = -1
+            best_rem = 0
+            for idx, ch in enumerate(chunks):
+                eff_cur = max(ch["current"], in_flight_end.get(idx, 0))
+                rem = (ch["end"] - eff_cur) + 1
+                if rem > best_rem:
+                    best_rem = rem
+                    best_idx = idx
+            if best_idx < 0 or best_rem < mega_split_min:
+                return None
+            victim = chunks[best_idx]
+            cur = max(victim["current"], in_flight_end.get(best_idx, 0))
+            old_end = victim["end"]
+            mid = cur + ((old_end - cur + 1) // 2)
+            if mid <= cur or mid > old_end:
+                return None
+            victim["end"] = mid - 1
+            new_id = len(chunks)
+            chunks.append({"id": new_id, "start": mid, "end": old_end, "current": mid})
+            return new_id
         pool_limits = httpx.Limits(
             max_connections=max(8, eff_workers * 2),
             max_keepalive_connections=max(4, eff_workers),
@@ -872,195 +899,228 @@ def _stream_mega_parallel(
             limits=pool_limits,
             headers={"User-Agent": USER_AGENT, "Connection": "keep-alive", "Accept-Encoding": "identity"},
         ) as cli:
-            def worker(chunk_idx: int) -> None:
-                c = chunks[chunk_idx]
-                end = c["end"]
-                pos = c["current"]
-                buf = bytearray()
+            def worker(initial_chunk_idx: int) -> None:
+                chunk_idx: int | None = initial_chunk_idx
                 out_buf = bytearray(MEGA_STREAM_CHUNK_MAX + 64)
-                last_flush = time.monotonic()
-
-                def _flush_buf(dec_obj: Any) -> None:
-                    nonlocal pos, last_flush, out_buf
-                    n_in = len(buf)
-                    if n_in <= 0:
-                        return
-                    if hasattr(dec_obj, "update_into"):
-                        need = n_in + 32
-                        if len(out_buf) < need:
-                            out_buf = bytearray(need)
-                        n_plain = dec_obj.update_into(buf, out_buf)
-                        buf.clear()
-                        mv = memoryview(out_buf)[:n_plain]
-                        try:
-                            _pwrite_all(fd, mv, pos, fallback_lock=io_fallback_lock)
-                        except OSError as io_exc:
-                            mv.release()
-                            if _is_disk_full_error(io_exc):
-                                raise _InsufficientDiskSpaceError(
-                                    "Disk became full while writing MEGA download — free up space and retry."
-                                ) from io_exc
-                            raise
-                        head_slice = bytes(mv[: max(0, 8192 - len(head_buf))]) if (
-                            chunk_idx == 0 and on_head_bytes is not None and not head_done[0] and pos < 8192
-                        ) else b""
-                        mv.release()
-                    else:
-                        plain = dec_obj.update(bytes(buf))
-                        buf.clear()
-                        n_plain = len(plain)
-                        try:
-                            _pwrite_all(fd, plain, pos, fallback_lock=io_fallback_lock)
-                        except OSError as io_exc:
-                            if _is_disk_full_error(io_exc):
-                                raise _InsufficientDiskSpaceError(
-                                    "Disk became full while writing MEGA download — free up space and retry."
-                                ) from io_exc
-                            raise
-                        head_slice = plain[: max(0, 8192 - len(head_buf))] if (
-                            chunk_idx == 0 and on_head_bytes is not None and not head_done[0] and pos < 8192
-                        ) else b""
-                    prev_pos = pos
-                    pos += n_plain
-                    last_flush = time.monotonic()
-                    if head_slice:
-                        if prev_pos == len(head_buf):
-                            head_buf.extend(head_slice)
-                            if len(head_buf) >= 64:
-                                on_head_bytes(bytes(head_buf), total_size)
-                                if len(head_buf) >= 8192:
-                                    head_done[0] = True
-                        else:
-                            head_done[0] = True
-                    now_t = time.monotonic()
-                    report_done: int | None = None
-                    snap_ch: list[dict[str, int]] | None = None
-                    with lock:
-                        c["current"] = pos
-                        if (now_t - last_report[0]) >= 0.12 or pos > end:
-                            last_report[0] = now_t
-                            report_done = base_offset + sum(ch["current"] - ch["start"] for ch in chunks)
-                            if on_chunks_update is not None:
-                                snap_ch = _snapshot_chunks()
-                    if report_done is not None:
-                        with cb_lock:
-                            if on_chunks_update is not None and snap_ch is not None:
-                                on_chunks_update(snap_ch, report_done, total_size)
-                            else:
-                                on_chunk(report_done, total_size)
-
                 try:
-                    for w_try in range(3):
-                        if pos > end or w_stop():
-                            break
-                        dec, _ = make_ctr_decryptor(aes_key, iv_nonce, offset=pos)
-                        iter_chunk_sz = (
-                            MEGA_STREAM_CHUNK_THROTTLED
-                            if _is_rate_throttled(consume_rate, throttle)
-                            else None
-                        )
-                        try:
-                            req_end = end
-                            with cli.stream("GET", dl_url, headers={"Range": f"bytes={pos}-{req_end}"}) as resp:
-                                apply_stream_tcp_nodelay(
-                                    resp,
-                                    stop_check=w_stop,
-                                    stall_timeout_fn=lambda: 12.0 if eff_workers > 1 else 30.0,
-                                )
-                                if resp.status_code == 509:
-                                    raise MegaQuotaExceeded(parse_mega_time_left(resp.headers))
-                                if resp.status_code == 200 or resp.status_code == 429:
-                                    downshift_ev.set()
+                    while chunk_idx is not None and not w_stop():
+                        with lock:
+                            c = chunks[chunk_idx]
+                            end = c["end"]
+                            pos = c["current"]
+                        buf = bytearray()
+                        last_flush = time.monotonic()
+
+                        def _flush_buf(dec_obj: Any) -> None:
+                            nonlocal pos, end, last_flush, out_buf
+                            assert chunk_idx is not None
+                            n_in = len(buf)
+                            if n_in <= 0:
+                                return
+                            with lock:
+                                cur_end = c["end"]
+                                end = cur_end
+                                rem_now = (cur_end - pos) + 1
+                                if rem_now <= 0:
+                                    buf.clear()
                                     return
-                                if resp.status_code in (502, 503):
+                                if n_in > rem_now:
+                                    del buf[rem_now:]
+                                    n_in = rem_now
+                                in_flight_end[chunk_idx] = pos + n_in
+                            try:
+                                if hasattr(dec_obj, "update_into"):
+                                    need = n_in + 32
+                                    if len(out_buf) < need:
+                                        out_buf = bytearray(need)
+                                    n_plain = dec_obj.update_into(buf, out_buf)
+                                    buf.clear()
+                                    mv = memoryview(out_buf)[:n_plain]
+                                    try:
+                                        try:
+                                            _pwrite_all(fd, mv, pos, fallback_lock=io_fallback_lock)
+                                        except OSError as io_exc:
+                                            if _is_disk_full_error(io_exc):
+                                                raise _InsufficientDiskSpaceError(
+                                                    "Disk became full while writing MEGA download — free up space and retry."
+                                                ) from io_exc
+                                            raise
+                                        head_slice = bytes(mv[: max(0, 8192 - len(head_buf))]) if (
+                                            chunk_idx == 0 and on_head_bytes is not None and not head_done[0] and pos < 8192
+                                        ) else b""
+                                    finally:
+                                        mv.release()
+                                else:
+                                    plain = dec_obj.update(bytes(buf))
+                                    buf.clear()
+                                    n_plain = len(plain)
+                                    try:
+                                        _pwrite_all(fd, plain, pos, fallback_lock=io_fallback_lock)
+                                    except OSError as io_exc:
+                                        if _is_disk_full_error(io_exc):
+                                            raise _InsufficientDiskSpaceError(
+                                                "Disk became full while writing MEGA download — free up space and retry."
+                                            ) from io_exc
+                                        raise
+                                    head_slice = plain[: max(0, 8192 - len(head_buf))] if (
+                                        chunk_idx == 0 and on_head_bytes is not None and not head_done[0] and pos < 8192
+                                    ) else b""
+                            except Exception:
+                                with lock:
+                                    in_flight_end.pop(chunk_idx, None)
+                                raise
+                            prev_pos = pos
+                            pos += n_plain
+                            last_flush = time.monotonic()
+                            if head_slice:
+                                if prev_pos == len(head_buf):
+                                    head_buf.extend(head_slice)
+                                    if len(head_buf) >= 64:
+                                        on_head_bytes(bytes(head_buf), total_size)
+                                        if len(head_buf) >= 8192:
+                                            head_done[0] = True
+                                else:
+                                    head_done[0] = True
+                            now_t = time.monotonic()
+                            report_done: int | None = None
+                            snap_ch: list[dict[str, int]] | None = None
+                            with lock:
+                                c["current"] = pos
+                                in_flight_end.pop(chunk_idx, None)
+                                end = c["end"]
+                                if (now_t - last_report[0]) >= 0.12 or pos > end:
+                                    last_report[0] = now_t
+                                    report_done = base_offset + sum(ch["current"] - ch["start"] for ch in chunks)
+                                    if on_chunks_update is not None:
+                                        snap_ch = _snapshot_chunks()
+                            if report_done is not None:
+                                with cb_lock:
+                                    if on_chunks_update is not None and snap_ch is not None:
+                                        on_chunks_update(snap_ch, report_done, total_size)
+                                    else:
+                                        on_chunk(report_done, total_size)
+
+                        for w_try in range(3):
+                            with lock:
+                                end = c["end"]
+                            if pos > end or w_stop():
+                                break
+                            dec, _ = make_ctr_decryptor(aes_key, iv_nonce, offset=pos)
+                            iter_chunk_sz = (
+                                MEGA_STREAM_CHUNK_THROTTLED
+                                if _is_rate_throttled(consume_rate, throttle)
+                                else None
+                            )
+                            try:
+                                req_end = end
+                                with cli.stream("GET", dl_url, headers={"Range": f"bytes={pos}-{req_end}"}) as resp:
+                                    apply_stream_tcp_nodelay(
+                                        resp,
+                                        stop_check=w_stop,
+                                        stall_timeout_fn=lambda: 12.0 if eff_workers > 1 else 30.0,
+                                    )
+                                    if resp.status_code == 509:
+                                        raise MegaQuotaExceeded(parse_mega_time_left(resp.headers))
+                                    if resp.status_code == 200 or resp.status_code == 429:
+                                        downshift_ev.set()
+                                        return
+                                    if resp.status_code in (502, 503):
+                                        if w_try < 2 and _retry_sleep(0.35 * (w_try + 1)):
+                                            continue
+                                        downshift_ev.set()
+                                        return
+                                    if resp.status_code != 206:
+                                        raise RuntimeError(f"MEGA stream returned HTTP {resp.status_code}")
+                                    cr = resp.headers.get("content-range") or ""
+                                    m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
+                                    if m_cr and int(m_cr.group(1)) != pos:
+                                        downshift_ev.set()
+                                        return
+                                    use_raw_m = (
+                                        isinstance(resp, httpx.Response)
+                                        and callable(getattr(resp, "iter_raw", None))
+                                        and not getattr(resp, "is_stream_consumed", False)
+                                        and not getattr(resp, "is_closed", False)
+                                        and not hasattr(resp, "_content")
+                                        and (resp.headers.get("content-encoding") or "").strip().lower() in ("", "identity")
+                                    )
+                                    chunk_src = (
+                                        resp.iter_raw(chunk_size=iter_chunk_sz)
+                                        if use_raw_m
+                                        else resp.iter_bytes(chunk_size=iter_chunk_sz)
+                                    )
+                                    try:
+                                        for enc_chunk in chunk_src:
+                                            if not enc_chunk:
+                                                continue
+                                            if w_stop():
+                                                break
+                                            cur_end_v = c["end"]
+                                            end = cur_end_v
+                                            rem = (cur_end_v - (pos + len(buf))) + 1
+                                            if rem <= 0:
+                                                break
+                                            if len(enc_chunk) > rem:
+                                                enc_chunk = enc_chunk[:rem]
+                                            _consume_rate_responsive(
+                                                consume_rate, len(enc_chunk), w_stop, throttle=throttle
+                                            )
+                                            if w_stop():
+                                                break
+                                            buf.extend(enc_chunk)
+                                            transferred_worker = (pos - c["start"]) + len(buf)
+                                            coalesce_limit = _select_mega_chunk_size(
+                                                transferred_worker, consume_rate=consume_rate, throttle=throttle
+                                            )
+                                            if (
+                                                len(buf) >= coalesce_limit
+                                                or (time.monotonic() - last_flush) >= 0.1
+                                                or (pos + len(buf)) > cur_end_v
+                                            ):
+                                                _flush_buf(dec)
+                                            if pos > end and end < req_end:
+                                                break
+                                    finally:
+                                        if buf:
+                                            _flush_buf(dec)
+                                    if not w_stop():
+                                        tail = dec.finalize()
+                                        if tail and pos <= end:
+                                            tail = tail[: (end - pos) + 1]
+                                            _pwrite_all(fd, tail, pos, fallback_lock=io_fallback_lock)
+                                            pos += len(tail)
+                                            with lock:
+                                                c["current"] = pos
+                                with lock:
+                                    end = c["end"]
+                                if pos <= end and not w_stop():
                                     if w_try < 2 and _retry_sleep(0.35 * (w_try + 1)):
                                         continue
-                                    downshift_ev.set()
-                                    return
-                                if resp.status_code != 206:
-                                    raise RuntimeError(f"MEGA stream returned HTTP {resp.status_code}")
-                                cr = resp.headers.get("content-range") or ""
-                                m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
-                                if m_cr and int(m_cr.group(1)) != pos:
-                                    downshift_ev.set()
-                                    return
-                                use_raw_m = (
-                                    isinstance(resp, httpx.Response)
-                                    and callable(getattr(resp, "iter_raw", None))
-                                    and not getattr(resp, "is_stream_consumed", False)
-                                    and not getattr(resp, "is_closed", False)
-                                    and not hasattr(resp, "_content")
-                                    and (resp.headers.get("content-encoding") or "").strip().lower() in ("", "identity")
-                                )
-                                chunk_src = (
-                                    resp.iter_raw(chunk_size=iter_chunk_sz)
-                                    if use_raw_m
-                                    else resp.iter_bytes(chunk_size=iter_chunk_sz)
-                                )
-                                try:
-                                    for enc_chunk in chunk_src:
-                                        if not enc_chunk:
-                                            continue
-                                        if w_stop():
-                                            break
-                                        rem = (end - (pos + len(buf))) + 1
-                                        if rem <= 0:
-                                            break
-                                        if len(enc_chunk) > rem:
-                                            enc_chunk = enc_chunk[:rem]
-                                        _consume_rate_responsive(
-                                            consume_rate, len(enc_chunk), w_stop, throttle=throttle
-                                        )
-                                        if w_stop():
-                                            break
-                                        buf.extend(enc_chunk)
-                                        transferred_worker = (pos - c["start"]) + len(buf)
-                                        coalesce_limit = _select_mega_chunk_size(
-                                            transferred_worker, consume_rate=consume_rate, throttle=throttle
-                                        )
-                                        if (
-                                            len(buf) >= coalesce_limit
-                                            or (time.monotonic() - last_flush) >= 0.1
-                                            or (pos + len(buf)) > end
-                                        ):
-                                            _flush_buf(dec)
-                                        if pos > end and end < req_end:
-                                            break
-                                finally:
-                                    if buf:
-                                        _flush_buf(dec)
-                                if not w_stop():
-                                    tail = dec.finalize()
-                                    if tail and pos <= end:
-                                        tail = tail[: (end - pos) + 1]
-                                        _pwrite_all(fd, tail, pos, fallback_lock=io_fallback_lock)
-                                        pos += len(tail)
-                                        with lock:
-                                            c["current"] = pos
-                            if pos <= end and not w_stop():
-                                if w_try < 2 and _retry_sleep(0.35 * (w_try + 1)):
-                                    continue
+                                    if w_stop():
+                                        return
+                                    raise RuntimeError(
+                                        f"Incomplete MEGA chunk {chunk_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)"
+                                    )
+                                break
+                            except (MegaQuotaExceeded, _InsufficientDiskSpaceError, httpx.ProxyError):
+                                raise
+                            except (httpx.TransportError, httpx.TimeoutException, TimeoutError):
+                                # A sibling's abort/downshift (or a user stop) interrupted this socket: exit quietly so a
+                                # synthetic "Transfer stopped" ReadTimeout never masks the real failure.
                                 if w_stop():
                                     return
-                                raise RuntimeError(
-                                    f"Incomplete MEGA chunk {chunk_idx} ({pos - c['start']} / {end - c['start'] + 1} bytes)"
-                                )
+                                # Retry transient socket glitches per-worker instead of discarding all 5 healthy peer chunks!
+                                if w_try < 2 and not isinstance(
+                                    sys.exc_info()[1], (httpx.ConnectError, httpx.ConnectTimeout)
+                                ):
+                                    if _retry_sleep(0.35 * (w_try + 1)):
+                                        continue
+                                    return
+                                raise
+                        if w_stop():
                             break
-                        except (MegaQuotaExceeded, _InsufficientDiskSpaceError, httpx.ProxyError):
-                            raise
-                        except (httpx.TransportError, httpx.TimeoutException, TimeoutError):
-                            # A sibling's abort/downshift (or a user stop) interrupted this socket: exit quietly so a
-                            # synthetic "Transfer stopped" ReadTimeout never masks the real failure.
-                            if w_stop():
-                                return
-                            # Retry transient socket glitches per-worker instead of discarding all 5 healthy peer chunks!
-                            if w_try < 2 and not isinstance(
-                                sys.exc_info()[1], (httpx.ConnectError, httpx.ConnectTimeout)
-                            ):
-                                if _retry_sleep(0.35 * (w_try + 1)):
-                                    continue
-                                return
-                            raise
+                        with lock:
+                            chunk_idx = _steal_mega_straggler_locked()
                 except Exception:
                     abort_ev.set()
                     raise
@@ -1399,44 +1459,47 @@ def stream_mega_file(
                                 n_plain = dec.update_into(enc_buf, plain_out)
                                 enc_buf.clear()
                                 mv = memoryview(plain_out)[:n_plain]
+                                sent = 0
                                 try:
-                                    sent = 0
-                                    while sent < n_plain:
-                                        wn = fp_obj.write(mv[sent:])
-                                        if not wn or wn <= 0:
-                                            raise OSError("Short MEGA write returned 0 bytes")
-                                        sent += wn
-                                except OSError as io_exc:
+                                    try:
+                                        while sent < n_plain:
+                                            wn = fp_obj.write(mv[sent:])
+                                            if not wn or wn <= 0:
+                                                raise OSError("Short MEGA write returned 0 bytes")
+                                            sent += wn
+                                    except OSError as io_exc:
+                                        written += sent
+                                        if _is_disk_full_error(io_exc):
+                                            raise _InsufficientDiskSpaceError(
+                                                "Disk became full while writing MEGA download — free up space and retry."
+                                            ) from io_exc
+                                        raise
+                                    head_slice = bytes(mv[: max(0, 8192 - len(head_buf))]) if (
+                                        not head_sent and on_head_bytes is not None and written < 8192
+                                    ) else b""
+                                finally:
                                     mv.release()
-                                    if _is_disk_full_error(io_exc):
-                                        raise _InsufficientDiskSpaceError(
-                                            "Disk became full while writing MEGA download — free up space and retry."
-                                        ) from io_exc
-                                    raise
-                                head_slice = bytes(mv[: max(0, 8192 - len(head_buf))]) if (
-                                    not head_sent and on_head_bytes is not None and written < 8192
-                                ) else b""
-                                mv.release()
                             else:
                                 plain_chunk = dec.update(bytes(enc_buf))
                                 enc_buf.clear()
                                 n_plain = len(plain_chunk)
                                 mv_fb = memoryview(plain_chunk)
+                                sent = 0
                                 try:
-                                    sent = 0
                                     while sent < n_plain:
                                         wn = fp_obj.write(mv_fb[sent:])
                                         if not wn or wn <= 0:
                                             raise OSError("Short MEGA write returned 0 bytes")
                                         sent += wn
                                 except OSError as io_exc:
-                                    mv_fb.release()
+                                    written += sent
                                     if _is_disk_full_error(io_exc):
                                         raise _InsufficientDiskSpaceError(
                                             "Disk became full while writing MEGA download — free up space and retry."
                                         ) from io_exc
                                     raise
-                                mv_fb.release()
+                                finally:
+                                    mv_fb.release()
                                 head_slice = plain_chunk[: max(0, 8192 - len(head_buf))] if (
                                     not head_sent and on_head_bytes is not None and written < 8192
                                 ) else b""
@@ -1452,9 +1515,28 @@ def stream_mega_file(
                             last_flush = now_f
                             on_chunk(written, total_size)
 
+                    use_raw_s = (
+                        isinstance(resp, httpx.Response)
+                        and callable(getattr(resp, "iter_raw", None))
+                        and not getattr(resp, "is_stream_consumed", False)
+                        and not getattr(resp, "is_closed", False)
+                        and not hasattr(resp, "_content")
+                        and (resp.headers.get("content-encoding") or "").strip().lower() in ("", "identity")
+                    )
+                    single_src = (
+                        resp.iter_raw(chunk_size=iter_chunk_sz)
+                        if use_raw_s
+                        else resp.iter_bytes(chunk_size=iter_chunk_sz)
+                    )
                     with open(_win_long_fs_path(part_path), mode, buffering=0) as fp:
+                        if offset == 0 and total_size > 0:
+                            try:
+                                from .fs_io import _fast_preallocate
+                                _fast_preallocate(fp.fileno(), total_size, keep_size=True)
+                            except OSError:
+                                pass
                         try:
-                            for enc_chunk in resp.iter_bytes(chunk_size=iter_chunk_sz):
+                            for enc_chunk in single_src:
                                 if not enc_chunk:
                                     continue
                                 if should_stop():

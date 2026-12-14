@@ -21,6 +21,7 @@ from .net_utils import (
     extract_proxy_secret_variants,
     filename_from_url,
     infer_category,
+    is_loopback_url,
     normalize_proxy_url,
     redact_proxy_error,
     redact_secret_tokens,
@@ -28,6 +29,7 @@ from .net_utils import (
     sanitize_filename,
 )
 from .proxy_manager import redact_proxy_secrets
+from .quotas import host_key_from_url
 
 _TORBOX_POLL_ATTEMPTS = 10
 _TORBOX_POLL_INTERVAL = 0.5
@@ -301,15 +303,15 @@ def is_debrid_supported_host(
     proxy_url: str | None = None,
 ) -> bool | None:
     """Return True if url's host is in the provider's supported domain list, False if not, or None if list unavailable."""
+    doms = get_provider_domains(provider, api_key, proxy_url=proxy_url)
+    if doms:
+        host = (urlparse(url).hostname or "").lower().lstrip(".")
+        if not host:
+            return False
+        return any(host == d or host.endswith(f".{d}") for d in doms)
     if is_debrid_only_host(url):
         return True
-    doms = get_provider_domains(provider, api_key, proxy_url=proxy_url)
-    if not doms:
-        return None
-    host = (urlparse(url).hostname or "").lower().lstrip(".")
-    if not host:
-        return False
-    return any(host == d or host.endswith(f".{d}") for d in doms)
+    return None
 
 
 def _safe_json(resp: httpx.Response) -> dict[str, Any]:
@@ -626,6 +628,20 @@ def unrestrict_link(
                             size = _safe_int(best.get("size"))
             if not direct:
                 raise RuntimeError(f"{_PROVIDER_LABELS.get(prov, prov.upper())}: Provider did not return a direct download URL")
+            try:
+                parsed_direct = urlparse(direct)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"{_PROVIDER_LABELS.get(prov, prov.upper())}: Provider returned a malformed download URL"
+                ) from exc
+            if (
+                parsed_direct.scheme.lower() not in ("http", "https")
+                or not (parsed_direct.hostname or "").strip()
+                or is_loopback_url(direct)
+            ):
+                raise RuntimeError(
+                    f"{_PROVIDER_LABELS.get(prov, prov.upper())}: Provider returned an invalid or unsafe download URL"
+                )
     except Exception as exc:
         if raise_on_transport_error and isinstance(
             exc, (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout)
@@ -638,6 +654,7 @@ def unrestrict_link(
             filename=filename_from_url(url),
             package_name=f"Debrid ({label})",
             engine="http",
+            host_key=host_key_from_url(url),
             selected=False,
             can_open_browser=True,
             status="error",

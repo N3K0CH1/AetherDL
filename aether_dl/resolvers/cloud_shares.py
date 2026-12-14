@@ -19,6 +19,7 @@ from ..net_utils import (
     detect_captcha_or_challenge,
     extract_probe_info,
     filename_from_url,
+    is_loopback_url,
     redact_proxy_error as _redact_proxy_error,
     sanitize_filename,
 )
@@ -302,6 +303,20 @@ def _resolve_yandex_disk(url: str, *, proxy_url: str | None = None) -> list[Grab
     return [_make_error_item(url, "Yandex Disk", "Could not locate downloadable Yandex Disk file")]
 
 
+_SAFE_API_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d+)?$")
+
+
+def _is_valid_remote_api_host(raw_host: str) -> bool:
+    """Validate an API-supplied hostname[:port] and reject loopback/SSRF targets."""
+    h = str(raw_host or "").strip()
+    if not h or not _SAFE_API_HOST_RE.match(h):
+        return False
+    host_only = h.split(":", 1)[0].strip().lower()
+    if not host_only or ".." in host_only or host_only.startswith(".") or host_only.endswith("."):
+        return False
+    return not is_loopback_url(f"https://{h}/")
+
+
 def parse_pcloud_json(payload: dict[str, Any], url: str, fallback_name: str = "") -> list[GrabbedItem]:
     """Parse pCloud getpublinkdownload JSON response into a direct GrabbedItem."""
     if payload.get("result") != 0:
@@ -309,9 +324,12 @@ def parse_pcloud_json(payload: dict[str, Any], url: str, fallback_name: str = ""
         return [_make_error_item(url, "pCloud", err)]
     hosts = payload.get("hosts") or []
     path = str(payload.get("path") or "")
-    if not hosts or not path:
+    if not hosts or not path or not path.startswith("/"):
         return []
-    direct = f"https://{hosts[0]}{path}"
+    host0 = str(hosts[0] or "").strip()
+    if not _is_valid_remote_api_host(host0):
+        return []
+    direct = f"https://{host0}{path}"
     fname = sanitize_filename(fallback_name or filename_from_url(path) or "pcloud_download")
     return [
         _make_direct_item(
@@ -411,16 +429,21 @@ def parse_swisstransfer_json(payload: dict[str, Any], link_uuid: str, url: str) 
     """Parse SwissTransfer /api/links/{uuid} metadata payload."""
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     container = data.get("container") or {}
-    download_host = str(data.get("downloadHost") or "download.swisstransfer.com")
+    download_host = str(data.get("downloadHost") or "download.swisstransfer.com").strip()
+    if not _is_valid_remote_api_host(download_host):
+        return []
     files = container.get("files") or []
     pkg = sanitize_filename(str(container.get("message") or f"SwissTransfer ({link_uuid[:8]})"))
     items: list[GrabbedItem] = []
     for f in files:
-        fid = str(f.get("UUID") or f.get("uuid") or "")
+        fid = str(f.get("UUID") or f.get("uuid") or "").strip()
         fname = sanitize_filename(str(f.get("fileName") or "file"))
-        if not fid:
+        if not fid or "/" in fid or "\\" in fid or ".." in fid:
             continue
-        dl_url = f"https://{download_host}/api/download/{link_uuid}/{fid}"
+        dl_path = f"/api/download/{link_uuid}/{fid}"
+        if not dl_path.startswith("/"):
+            continue
+        dl_url = f"https://{download_host}{dl_path}"
         items.append(
             _make_direct_item(
                 url=dl_url,

@@ -178,6 +178,27 @@ def set_windows_app_user_model_id(app_id: str = APP_ID) -> bool:
         return False
 
 
+def _ensure_win_aumid_registered(app_id: str = APP_ID, display_name: str = APP_NAME) -> bool:
+    """Register per-user `HKCU\\Software\\Classes\\AppUserModelId\\<app_id>` so portable ZIP & source runs show Win10/11 toasts."""
+    if sys.platform != "win32" and os.name != "nt":
+        return False
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return False
+    subkey = rf"Software\Classes\AppUserModelId\{app_id}"
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, str(display_name or APP_NAME))
+            icon_path = resolve_app_icon_path()
+            if icon_path is not None:
+                winreg.SetValueEx(key, "IconUri", 0, winreg.REG_SZ, str(icon_path))
+            winreg.SetValueEx(key, "ShowInSettings", 0, winreg.REG_DWORD, 1)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def acquire_windows_app_mutex_ex(name: str = AETHER_WIN32_MUTEX_NAME) -> tuple[int, bool]:
     """Create/open named Win32 mutex and return `(handle, already_exists)` atomically."""
     win_dll_cls = getattr(ctypes, "WinDLL", None)
@@ -303,12 +324,16 @@ def _decode_utf16le_from_ptr(ptr_addr: int, *, max_bytes: int = 0) -> str:
     """Decode null-terminated UTF-16LE (`CF_UNICODETEXT`) from a 64-bit memory address safely."""
     if ctypes.wstring_at is not _ORIG_WSTRING_AT:
         return ctypes.wstring_at(ptr_addr)
-    max_units = 1_048_576
     if max_bytes > 0:
-        max_units = min(max_units, max_bytes // 2)
+        nbytes = min(int(max_bytes), 1_048_576) & ~1
+        if nbytes <= 0:
+            return ""
+        return ctypes.string_at(ptr_addr, nbytes).decode("utf-16-le", errors="replace").split("\x00", 1)[0]
+    if sys.platform == "win32":
+        return _ORIG_WSTRING_AT(ptr_addr)
     u16_ptr = ctypes.cast(ctypes.c_void_p(ptr_addr), ctypes.POINTER(ctypes.c_uint16))
     n = 0
-    while n < max_units and u16_ptr[n] != 0:
+    while n < 524_288 and u16_ptr[n] != 0:
         n += 1
     return ctypes.string_at(ptr_addr, n * 2).decode("utf-16-le", errors="replace")
 
@@ -992,6 +1017,11 @@ class WinAetherWindow:
         self._ui_queue: queue.SimpleQueue[Callable[[], Any] | None] = queue.SimpleQueue()
         self._ui_dispatch_thread: threading.Thread | None = None
 
+        # Bounded coalescing queue + single worker for native Windows toast notifications
+        self._notif_lock = threading.Lock()
+        self._notif_queue: queue.Queue[tuple[str, str] | None] = queue.Queue(maxsize=4)
+        self._notif_thread: threading.Thread | None = None
+
         self.db = db if db is not None else Database()
         self.settings = self.db.load_settings()
         self.downloader = DownloadManager(self.db, self.settings)
@@ -1002,6 +1032,7 @@ class WinAetherWindow:
         self._instance_path = instance_path
 
         if start_background_services:
+            _ensure_win_aumid_registered(APP_ID, APP_NAME)
             self._start_ui_dispatcher()
             self.set_clipboard_monitor(bool(self.settings.clipboard_monitor))
 
@@ -1609,15 +1640,36 @@ class WinAetherWindow:
         threading.Thread(target=_worker, name="aether-win-pick-cookies", daemon=True).start()
 
     # ---------------- Native Windows Toast Notifications ----------------
-    def send_notification(self, title: str, body: str) -> None:
-        if not bool(getattr(self.settings, "notifications", True)):
-            return
-        clean_title = str(title or APP_NAME)[:200]
-        clean_body = str(body or "")[:400]
+    def _ensure_notif_worker(self) -> None:
+        with self._notif_lock:
+            if self._notif_thread is not None and self._notif_thread.is_alive():
+                return
+            if self._resources_shut_down:
+                return
+            t = threading.Thread(target=self._notif_worker_loop, name="aether-win-toast", daemon=True)
+            self._notif_thread = t
+            t.start()
 
-        def _worker() -> None:
+    def _notif_worker_loop(self) -> None:
+        encoded_cmd = base64.b64encode(_PS_TOAST_SCRIPT.encode("utf-16-le")).decode("ascii")
+        while not self._stop_event.is_set():
+            item = self._notif_queue.get()
+            if item is None:
+                break
+            clean_title, clean_body = item
+            dropped = 0
+            while True:
+                try:
+                    nxt = self._notif_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if nxt is None:
+                    return
+                clean_title, clean_body = nxt
+                dropped += 1
+            if dropped > 0 and clean_body:
+                clean_body = f"{clean_body} (+{dropped} more)"[:400]
             try:
-                encoded_cmd = base64.b64encode(_PS_TOAST_SCRIPT.encode("utf-16-le")).decode("ascii")
                 env = os.environ.copy()
                 env["AETHER_APP_ID"] = APP_ID
                 env["AETHER_NOTIF_TITLE"] = clean_title
@@ -1643,7 +1695,21 @@ class WinAetherWindow:
             except Exception:  # noqa: BLE001 - never raise if notifications or PowerShell are disabled
                 pass
 
-        threading.Thread(target=_worker, name="aether-win-toast", daemon=True).start()
+    def send_notification(self, title: str, body: str) -> None:
+        if self._resources_shut_down or not bool(getattr(self.settings, "notifications", True)):
+            return
+        clean_title = str(title or APP_NAME)[:200]
+        clean_body = str(body or "")[:400]
+        self._ensure_notif_worker()
+        while True:
+            try:
+                self._notif_queue.put_nowait((clean_title, clean_body))
+                break
+            except queue.Full:
+                try:
+                    self._notif_queue.get_nowait()
+                except queue.Empty:
+                    pass
 
     # ---------------- Capture Browser Integration (Edge / Chrome / Brave CDP) ----------------
     def open_capture_window(
@@ -1684,6 +1750,14 @@ class WinAetherWindow:
         self._stop_event.set()
         self._clip_enabled_ev.set()
         self._ui_queue.put(None)
+        try:
+            self._notif_queue.put_nowait(None)
+        except queue.Full:
+            try:
+                self._notif_queue.get_nowait()
+                self._notif_queue.put_nowait(None)
+            except Exception:  # noqa: BLE001
+                pass
 
         if self._loopback is not None:
             try:
@@ -1758,6 +1832,7 @@ def run_windows_app(argv: list[str] | None = None) -> int:
         )
 
     set_windows_app_user_model_id(APP_ID)
+    _ensure_win_aumid_registered(APP_ID, APP_NAME)
     win: WinAetherWindow | None = None
     loopback: _LocalHostBridgeServer | None = None
     try:

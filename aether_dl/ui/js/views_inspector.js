@@ -107,8 +107,13 @@
     const qualityMeta = d.quality_label && d.quality_label !== "Direct" ? `<span>•</span><span>${esc(d.quality_label)}</span>` : "";
     const bitrateMeta = d.bitrate_kbps > 0 ? `<span>•</span><span class="dl-meta-mono">${esc(formatBitrate(d.bitrate_kbps))}</span>` : "";
     const hasExtracted = d.status === "completed" && !!(d.extracted_dir && String(d.extracted_dir).trim());
+    const openExtLbl = t("dl.card.open_extracted", "Open Extracted Folder");
+    const inspectLbl = t("ctx.inspect_chunks", "Inspect Details");
+    const folderLbl = d.status === "completed" ? t("inspector.show_folder", "Show in Folder") : t("history.open_folder", "Open Folder");
+    const rmTitle = isConfirmingRm ? "Click again to cancel & remove transfer" : "Remove (Shift+Click skips confirm)";
+    const rmAria = isConfirmingRm ? t("dl.card.cancel_confirm", "Cancel?") : t("ctx.remove_list", "Remove from List");
     const extractedBtnHtml = hasExtracted
-      ? `<button type="button" class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>`
+      ? `<button type="button" class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(openExtLbl)}" aria-label="${esc(openExtLbl)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>`
       : "";
     return `
       <article class="dl-card glass-card status-${esc(d.status)}${inspectedCls}" tabindex="0" data-id="${esc(d.id)}" data-status="${esc(d.status)}" data-can-verify="${canVerifyInApp(d) ? "1" : "0"}" data-has-extracted="${hasExtracted ? "1" : "0"}" data-category="${esc(d.status === "failed" ? "failed" : d.category)}" data-thumb="${esc(d.thumbnail || "")}" data-live="${d.is_live ? "1" : "0"}">
@@ -124,10 +129,10 @@
               <span data-role="quota-chip-wrap">${quotaChipHtml}</span>
             </div>
             <div class="dl-meta-row" data-role="meta-row">
-              <span>${esc(d.package_name)}</span>
-              <span>•</span>
+              ${d.status === "downloading" ? `<span class="dl-meta-mono dl-speed-active">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span class="dl-meta-mono dl-eta-active">${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(d.eta_seconds) }))}</span><span>•</span>` : ""}
               <span class="dl-meta-mono">${esc(sizeStr)}</span>
-              ${d.status === "downloading" ? `<span>•</span><span class="dl-meta-mono dl-speed-active">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span>${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(d.eta_seconds) }))}</span>` : ""}
+              <span>•</span>
+              <span>${esc(d.package_name)}</span>
               ${chunkCountBadge}
               ${qualityMeta}
               ${bitrateMeta}
@@ -139,13 +144,13 @@
             <span class="dl-meta-mono" data-role="pct">${esc(pctText)}</span>
             <span data-role="primary-btn">${primaryActionButtonHtml(d)}</span>
             <span data-role="extracted-btn">${extractedBtnHtml}</span>
-            <button type="button" class="icon-btn dl-inspect-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(t("ctx.inspect_chunks", "Inspect Details"))}">
+            <button type="button" class="icon-btn dl-inspect-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(inspectLbl)}" aria-label="${esc(inspectLbl)}">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01" stroke-linecap="round"/></svg>
             </button>
-            <button type="button" class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(d.status === "completed" ? t("inspector.show_folder", "Show in Folder") : t("history.open_folder", "Open Folder"))}">
+            <button type="button" class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(folderLbl)}" aria-label="${esc(folderLbl)}">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
             </button>
-            <button type="button" class="icon-btn danger${isConfirmingRm ? " confirming" : ""}" data-dl-act="remove" data-id="${esc(d.id)}" title="${isConfirmingRm ? "Click again to cancel & remove transfer" : "Remove (Shift+Click skips confirm)"}">
+            <button type="button" class="icon-btn danger${isConfirmingRm ? " confirming" : ""}" data-dl-act="remove" data-id="${esc(d.id)}" title="${esc(rmTitle)}" aria-label="${esc(rmAria)}">
               ${isConfirmingRm ? esc(t("dl.card.cancel_confirm", "Cancel?")) : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>`}
             </button>
           </div>
@@ -215,7 +220,9 @@
       if (pWrap) pWrap.innerHTML = primaryActionButtonHtml(d);
       const folderBtn = card.querySelector('[data-dl-act="open-folder"]');
       if (folderBtn) {
-        folderBtn.title = d.status === "completed" ? t("inspector.show_folder", "Show in Folder") : t("history.open_folder", "Open Folder");
+        const fl = d.status === "completed" ? t("inspector.show_folder", "Show in Folder") : t("history.open_folder", "Open Folder");
+        folderBtn.title = fl;
+        folderBtn.setAttribute("aria-label", fl);
       }
     } else if (chip && chip.textContent !== statusLabel) {
       chip.textContent = statusLabel;
@@ -225,8 +232,9 @@
       card.dataset.hasExtracted = nextExtracted;
       const extWrap = card.querySelector('[data-role="extracted-btn"]');
       if (extWrap) {
+        const extLbl = t("dl.card.open_extracted", "Open Extracted Folder");
         extWrap.innerHTML = hasExtracted
-          ? `<button type="button" class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>`
+          ? `<button type="button" class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(extLbl)}" aria-label="${esc(extLbl)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>`
           : "";
       }
     }
@@ -269,10 +277,10 @@
     const metaEl = card.querySelector('[data-role="meta-row"]');
     if (metaEl) {
       const nextMeta = `
-        <span>${esc(d.package_name)}</span>
-        <span>•</span>
+        ${d.status === "downloading" ? `<span class="dl-meta-mono dl-speed-active">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span class="dl-meta-mono dl-eta-active">${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(d.eta_seconds) }))}</span><span>•</span>` : ""}
         <span class="dl-meta-mono">${esc(sizeStr)}</span>
-        ${d.status === "downloading" ? `<span>•</span><span class="dl-meta-mono dl-speed-active">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span>${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(d.eta_seconds) }))}</span>` : ""}
+        <span>•</span>
+        <span>${esc(d.package_name)}</span>
         ${chunkCountBadge}
         ${qualityMeta}
         ${bitrateMeta}
@@ -289,6 +297,7 @@
       if (rmBtn.classList.contains("confirming") !== wantConfirm) {
         rmBtn.classList.toggle("confirming", wantConfirm);
         rmBtn.title = wantConfirm ? "Click again to cancel & remove transfer" : "Remove (Shift+Click skips confirm)";
+        rmBtn.setAttribute("aria-label", wantConfirm ? t("dl.card.cancel_confirm", "Cancel?") : t("ctx.remove_list", "Remove from List"));
         rmBtn.innerHTML = wantConfirm
           ? esc(t("dl.card.cancel_confirm", "Cancel?"))
           : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>`;
@@ -452,7 +461,7 @@
           <div class="grab-controls">
             ${g.can_open_browser ? `<button class="glass-btn primary glow-cta compact-btn" data-grab-verify-app="${esc(g.id)}" data-url="${esc(g.url)}" type="button" title="Complete human verification inside AetherDL with ad/popup blocking; solved cookies are reused automatically">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button><button class="glass-btn subtle open-browser-btn" data-grab-open-browser="${esc(g.url)}" type="button" title="Open link in external system browser">${esc(t("grabber.card.browser_btn", "Browser"))}</button>` : ""}
             <button class="glass-btn subtle compact-btn" data-grab-retry="${esc(g.id)}" type="button" title="${esc(t("inspector.retry", "Re-analyze this link"))}">${esc(t("inspector.retry", "Retry"))}</button>
-            <button type="button" class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="${esc(t("ctx.remove_grabber", "Remove"))}">
+            <button type="button" class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="${esc(t("ctx.remove_grabber", "Remove"))}" aria-label="${esc(t("ctx.remove_grabber", "Remove"))}">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
             </button>
           </div>
@@ -534,13 +543,13 @@
           ${formatSelect}
           ${codecSelect}
           ${liveStartToggle}
-          <button type="button" class="icon-btn" data-grab-start-one="${esc(g.id)}" title="Download this item immediately">
+          <button type="button" class="icon-btn" data-grab-start-one="${esc(g.id)}" title="Download this item immediately" aria-label="Download this item immediately">
             <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
           </button>
-          <button type="button" class="icon-btn" data-grab-dir="${esc(g.id)}" title="Save folder: ${esc(g.save_dir || state.settings.download_dir)}">
+          <button type="button" class="icon-btn" data-grab-dir="${esc(g.id)}" title="Save folder: ${esc(g.save_dir || state.settings.download_dir)}" aria-label="${esc(t("ctx.set_save_folder", "Set Save Folder…"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
           </button>
-          <button type="button" class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="${esc(t("ctx.remove_grabber", "Remove"))}">
+          <button type="button" class="icon-btn danger" data-grab-rm="${esc(g.id)}" title="${esc(t("ctx.remove_grabber", "Remove"))}" aria-label="${esc(t("ctx.remove_grabber", "Remove"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
@@ -664,11 +673,11 @@
               <input type="checkbox" class="grab-checkbox" data-pkg-check="${esc(pkgName)}" ${allChecked ? "checked" : ""} ${readyItems.length === 0 ? "disabled" : ""} />
               <span class="pkg-title" title="${esc(pkgName)}">${esc(pkgName)}</span>
               <span class="chip" data-pkg-chip="${esc(pkgName)}">${esc(pkgChipText)}</span>
-              ${readyItems.length > 0 ? `<button class="icon-btn" data-pkg-start="${esc(pkgName)}" title="${pkgStartTip}" type="button"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>` : ""}
-              <button class="icon-btn" data-pkg-dir="${esc(pkgName)}" title="${pkgDirTip}" type="button">
+              ${readyItems.length > 0 ? `<button class="icon-btn" data-pkg-start="${esc(pkgName)}" title="${pkgStartTip}" aria-label="${pkgStartTip}" type="button"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>` : ""}
+              <button class="icon-btn" data-pkg-dir="${esc(pkgName)}" title="${pkgDirTip}" aria-label="${pkgDirTip}" type="button">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
               </button>
-              <button class="icon-btn danger" data-pkg-rm="${esc(pkgName)}" title="${pkgRmTip}" type="button">
+              <button class="icon-btn danger" data-pkg-rm="${esc(pkgName)}" title="${pkgRmTip}" aria-label="${pkgRmTip}" type="button">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
               </button>
             </div>
@@ -803,20 +812,20 @@
         </div>
         <div class="grab-controls">
           <button type="button" class="glass-btn subtle" data-dl-act="open-file" data-id="${esc(d.id)}">${esc(t("history.open_btn", "Open"))}</button>
-          ${d.extracted_dir ? `<button type="button" class="icon-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>` : ""}
-          <button type="button" class="icon-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(t("ctx.inspect_sha", "Inspect & Verify SHA-256"))}">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          </button>
-          <button type="button" class="icon-btn" data-dl-act="redownload" data-id="${esc(d.id)}" title="${esc(t("inspector.redownload", "Re-download"))}">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
-          </button>
-          <button type="button" class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(t("history.open_folder", "Open Folder"))}">
+          <button type="button" class="icon-btn" data-dl-act="open-folder" data-id="${esc(d.id)}" title="${esc(t("history.open_folder", "Open Folder"))}" aria-label="${esc(t("history.open_folder", "Open Folder"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
           </button>
-          <button type="button" class="icon-btn" data-dl-act="copy-url" data-id="${esc(d.id)}" title="${esc(t("ctx.copy_url", "Copy URL"))}">
+          ${d.extracted_dir ? `<button type="button" class="icon-btn hist-sec-btn" data-dl-act="open-extracted" data-id="${esc(d.id)}" title="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}" aria-label="${esc(t("dl.card.open_extracted", "Open Extracted Folder"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg></button>` : ""}
+          <button type="button" class="icon-btn hist-sec-btn" data-dl-act="inspect" data-id="${esc(d.id)}" title="${esc(t("ctx.inspect_sha", "Inspect & Verify SHA-256"))}" aria-label="${esc(t("ctx.inspect_sha", "Inspect & Verify SHA-256"))}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          </button>
+          <button type="button" class="icon-btn hist-sec-btn" data-dl-act="redownload" data-id="${esc(d.id)}" title="${esc(t("inspector.redownload", "Re-download"))}" aria-label="${esc(t("inspector.redownload", "Re-download"))}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          </button>
+          <button type="button" class="icon-btn hist-sec-btn" data-dl-act="copy-url" data-id="${esc(d.id)}" title="${esc(t("ctx.copy_url", "Copy URL"))}" aria-label="${esc(t("ctx.copy_url", "Copy URL"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
           </button>
-          <button type="button" class="icon-btn danger" data-dl-act="remove" data-id="${esc(d.id)}" title="${esc(t("ctx.remove_history", "Remove from History"))}">
+          <button type="button" class="icon-btn danger hist-sec-btn" data-dl-act="remove" data-id="${esc(d.id)}" title="${esc(t("ctx.remove_history", "Remove from History"))}" aria-label="${esc(t("ctx.remove_history", "Remove from History"))}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
@@ -874,6 +883,7 @@
     if (!item.chunks || item.chunks.length <= 1 || item.status === "completed" || item.status === "extracting") {
       return "";
     }
+    const isDl = item.status === "downloading";
     return `<div class="insp-block" id="insp-chunks-block">
       <div class="insp-label">${esc(t("inspector.parallel_chunks", "Parallel Chunk Connections ({count})", { count: item.chunks.length }))}</div>
       <div class="chunk-bars-list" id="insp-chunks">
@@ -883,10 +893,11 @@
           const cur = Number(c.current || 0);
           const span = Math.max(1, end - start + 1);
           const cpct = Math.max(0, Math.min(100, ((cur - start) / span) * 100));
+          const fillCls = cpct >= 99.9 ? " is-done" : (isDl && cpct > 0 ? " is-active" : "");
           const num = (c.id !== undefined ? c.id : idx) + 1;
           return `<div class="chunk-bar-row">
             <span class="chunk-label">${esc(t("inspector.chunk_num", "Chunk {num}", { num }))}</span>
-            <div class="progress-track"><div class="progress-fill" style="width:${cpct.toFixed(1)}%"></div></div>
+            <div class="progress-track"><div class="progress-fill${fillCls}" style="width:${cpct.toFixed(1)}%"></div></div>
             <span class="chunk-pct">${cpct.toFixed(0)}%</span>
           </div>`;
         }).join("")}
@@ -1092,6 +1103,7 @@
         const fills = $$("#insp-chunks .progress-fill");
         const pcts = $$("#insp-chunks .chunk-pct");
         if (fills.length === item.chunks.length) {
+          const isDlChunk = item.status === "downloading";
           item.chunks.forEach((c, idx) => {
             const start = Number(c.start || 0);
             const end = Number(c.end || 0);
@@ -1102,6 +1114,8 @@
             const nextLbl = t("inspector.chunk_num", "Chunk {num}", { num });
             if (labels[idx] && labels[idx].textContent !== nextLbl) labels[idx].textContent = nextLbl;
             fills[idx].style.width = `${cpct.toFixed(1)}%`;
+            fills[idx].classList.toggle("is-done", cpct >= 99.9);
+            fills[idx].classList.toggle("is-active", isDlChunk && cpct > 0 && cpct < 99.9);
             if (pcts[idx]) pcts[idx].textContent = `${cpct.toFixed(0)}%`;
           });
         } else if (chunksSlot) {
@@ -1212,7 +1226,7 @@
           <div class="insp-label">${esc(t("inspector.source_url", "Source URL"))}</div>
           <button type="button" class="glass-btn subtle compact-btn" id="btn-insp-copy">${esc(t("inspector.copy_url", "Copy URL"))}</button>
         </div>
-        <div class="insp-value">${esc(item.url)}</div>
+        <div class="insp-value insp-url-val" title="${esc(item.url)}">${esc(item.url)}</div>
       </div>
       <div class="insp-block">
         <div class="insp-block-head">
@@ -1243,6 +1257,8 @@
         ${["queued", "paused"].includes(item.status) && item.engine !== "webkit" ? `<button class="glass-btn subtle compact-btn" id="btn-insp-force" type="button">${esc(t("inspector.force_start", "Force Start"))}</button>` : ""}
         ${showVerifyInsp ? `<button class="glass-btn primary compact-btn" id="btn-insp-verify-app" type="button">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button>` : ""}
         <button class="glass-btn subtle compact-btn" id="btn-insp-redownload" type="button">${esc(t("inspector.redownload", "Re-download"))}</button>
+      </div>
+      <div class="inspector-footer-danger">
         <button class="glass-btn btn-danger-outline compact-btn" id="btn-insp-delete-disk" type="button">${esc(confirmDelete ? t("inspector.confirm_delete", "Confirm Delete File?") : t("inspector.delete_file", "Delete File"))}</button>
       </div>`;
     if (footerEl) {

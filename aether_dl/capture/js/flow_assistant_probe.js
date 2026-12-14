@@ -750,7 +750,7 @@
     const popupBlockedAt = Number(window.__aetherPopupBlockedAt || 0) || 0;
     const navPendingAt = Number(window.__aetherNavPendingAt || 0) || 0;
     const navStillFresh = navPendingAt >= clickedAt && (now - navPendingAt) < NAV_PENDING_TTL_MS;
-    if (popupBlockedAt >= (clickedAt - 200) && (now - clickedAt) >= POPUP_RETRY_COOLDOWN_MS && popupBlockedAt >= navPendingAt) {
+    if (popupBlockedAt >= (clickedAt - 200) && (now - clickedAt) >= POPUP_RETRY_COOLDOWN_MS && (popupBlockedAt + 250) >= navPendingAt) {
       // A popunder/ad popup intercepted the prior click and was blocked/closed -> retry immediately
       return false;
     }

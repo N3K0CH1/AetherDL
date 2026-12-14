@@ -412,12 +412,11 @@
       }
     });
 
-    // Live 1s countdown ticker for host quota reset pills (idle-safe: no DOM churn when no cooldowns exist)
+    // Live 1s countdown ticker for host quota reset pills (idle-safe: zero DOM queries when idle)
     let prevActiveQuotaCount = 0;
     let prevActiveRouteCdCount = 0;
+    let hadActiveTimers = false;
     setInterval(() => {
-      const countdownEls = $$("[data-quota-reset]");
-      const directRouteEls = $$("[data-route-direct-reset]");
       const nowSec = Date.now() / 1000;
       const quotaHosts = (state.quotas && state.quotas.hosts) || [];
       const liveCooldowns = quotaHosts.filter((h) => hostCooldownResetAt(h, nowSec) > 0).length;
@@ -429,6 +428,16 @@
           });
         }
       });
+      const liveDownloadQuotas = (state.downloads || []).some(
+        (d) => d && d.status === "paused" && Number(d.quota_reset_at || 0) > nowSec
+      );
+      const hasActiveTimers = liveCooldowns > 0 || liveRouteCds > 0 || liveDownloadQuotas;
+      if (!hasActiveTimers && !hadActiveTimers) {
+        return;
+      }
+      hadActiveTimers = hasActiveTimers;
+      const countdownEls = $$("[data-quota-reset]");
+      const directRouteEls = $$("[data-route-direct-reset]");
       let anyFinished =
         (prevActiveQuotaCount > 0 && liveCooldowns < prevActiveQuotaCount) ||
         (prevActiveRouteCdCount > 0 && liveRouteCds < prevActiveRouteCdCount);
@@ -697,7 +706,11 @@
         }
         return false;
       };
-      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && kLow === "v" && !inEditable) {
+      const VIEW_SHORTCUTS = { "1": "downloads", "2": "grabber", "3": "history", "4": "quotas", "5": "settings" };
+      if (pureCtrlOrMeta && !inEditable && VIEW_SHORTCUTS[e.key]) {
+        e.preventDefault();
+        switchView(VIEW_SHORTCUTS[e.key]);
+      } else if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && kLow === "v" && !inEditable) {
         e.preventDefault();
         runCommand("paste-grab");
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key === "Enter" && !inEditable) {

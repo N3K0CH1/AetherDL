@@ -74,21 +74,32 @@ class SpeedMeter:
 
 
 class TokenBucketLimiter:
-    """Thread-safe shared bandwidth limiter across all active workers."""
+    """Thread-safe reservation-based shared bandwidth limiter across all active workers (zero starvation/jitter)."""
 
     def __init__(self, kbps: int = 0) -> None:
         self._lock = threading.Lock()
         self._rate_bps = max(0, kbps) * 1024
-        self._burst = max(65536.0, float(self._rate_bps) * 0.25) if self._rate_bps > 0 else 0.0
+        self._burst = self._calc_burst(self._rate_bps)
         self._tokens = self._burst
         self._last = time.monotonic()
+        self._next_free_mono = self._last
+        self._generation = 0
+
+    @staticmethod
+    def _calc_burst(rate_bps: int) -> float:
+        if rate_bps <= 0:
+            return 0.0
+        return max(16384.0, min(524288.0, float(rate_bps) * 0.25))
 
     def set_limit_kbps(self, kbps: int) -> None:
         with self._lock:
             self._rate_bps = max(0, int(kbps)) * 1024
-            self._burst = max(65536.0, float(self._rate_bps) * 0.25) if self._rate_bps > 0 else 0.0
+            self._burst = self._calc_burst(self._rate_bps)
             self._tokens = self._burst
-            self._last = time.monotonic()
+            now = time.monotonic()
+            self._last = now
+            self._next_free_mono = now
+            self._generation += 1
 
     def effective_flush_bytes(self, transferred_bytes: int = 0) -> int:
         """Adaptive write coalescing threshold: 256 KiB -> 512 KiB -> 1 MiB unlimited; proportional when throttled."""
@@ -109,24 +120,32 @@ class TokenBucketLimiter:
     def consume(self, num_bytes: int, stop_check: Callable[[], bool]) -> None:
         if num_bytes <= 0 or self._rate_bps <= 0:
             return
-        remaining = float(num_bytes)
-        while remaining > 0.0:
-            with self._lock:
-                if self._rate_bps <= 0:
-                    return
-                now = time.monotonic()
-                elapsed = max(0.0, now - self._last)
-                self._last = now
-                burst = max(65536.0, float(self._rate_bps) * 0.25)
-                self._tokens = min(burst, self._tokens + elapsed * self._rate_bps)
-                if self._tokens >= remaining:
-                    self._tokens -= remaining
-                    return
-                if self._tokens >= 1.0:
-                    remaining -= self._tokens
-                    self._tokens = 0.0
-                target_chunk = min(remaining, burst)
-                needed = target_chunk / self._rate_bps
-            if stop_check():
+        with self._lock:
+            rate = self._rate_bps
+            if rate <= 0:
                 return
-            time.sleep(min(0.15, max(0.01, needed)))
+            gen = self._generation
+            now = time.monotonic()
+            max_burst_s = min(0.25, self._burst / rate) if rate > 0 else 0.0
+            my_dur = float(num_bytes) / float(rate)
+            # Advance reservation slot atomically so concurrent workers never starve each other.
+            start_slot = max(now - max_burst_s, self._next_free_mono)
+            target_mono = start_slot + my_dur
+            self._next_free_mono = target_mono
+            self._last = now
+        while True:
+            now_w = time.monotonic()
+            rem = target_mono - now_w
+            if rem <= 0.0:
+                return
+            if stop_check():
+                # Refund unused future reservation so pausing/cancelling one worker never stalls sibling downloads!
+                refund = min(rem, my_dur)
+                if refund > 0.0:
+                    with self._lock:
+                        if self._generation == gen:
+                            self._next_free_mono = max(now_w, self._next_free_mono - refund)
+                return
+            if self._rate_bps <= 0 or self._generation != gen:
+                return
+            time.sleep(min(0.05, rem))

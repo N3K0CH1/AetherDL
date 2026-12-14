@@ -66,7 +66,34 @@
   outline-offset: -2px;
 }
 
-.dl-card,
+.dl-card {
+  --card-edge: color-mix(in srgb, var(--cat-color) 72%, transparent);
+  box-shadow:
+    inset 3px 0 0 0 var(--card-edge),
+    inset 0 1px 0.5px var(--card-specular-refraction),
+    inset 0 2px 10px -4px var(--card-specular-rim),
+    inset 0 -1px 0.5px var(--specular-bottom),
+    var(--card-shadow);
+}
+
+.dl-card.status-downloading,
+.dl-card.status-seeding {
+  --card-edge: var(--cat-color);
+}
+.dl-card.status-extracting {
+  --card-edge: var(--accent-indigo);
+}
+.dl-card.status-completed {
+  --card-edge: var(--accent-emerald);
+}
+.dl-card.status-paused,
+.dl-card.status-queued {
+  --card-edge: var(--accent-amber);
+}
+.dl-card.status-failed {
+  --card-edge: var(--accent-rose);
+}
+
 .grabber-pkg,
 .pkg-group,
 .quota-card,
@@ -79,7 +106,15 @@
     var(--card-shadow);
 }
 
-html[data-theme="light"] .dl-card:not(.inspected),
+html[data-theme="light"] .dl-card:not(.inspected) {
+  box-shadow:
+    inset 3px 0 0 0 var(--card-edge),
+    inset 0 1px 0.5px var(--card-specular-refraction),
+    inset 0 2px 12px -4px var(--card-specular-rim),
+    inset 0 -1px 0.5px var(--specular-bottom),
+    var(--card-shadow);
+}
+
 html[data-theme="light"] .grabber-pkg,
 html[data-theme="light"] .pkg-group,
 html[data-theme="light"] .quota-card,
@@ -95,9 +130,26 @@ html[data-theme="light"] .settings-card {
 .dl-card.status-downloading:not(.inspected),
 .dl-card.status-extracting:not(.inspected) {
   box-shadow:
-    inset 0 1px 0.5px color-mix(in srgb, var(--cat-color) 42%, var(--card-specular-refraction)),
+    inset 3px 0 0 0 var(--card-edge),
+    inset 0 1px 0.5px color-mix(in srgb, var(--cat-color) 44%, var(--card-specular-refraction)),
     inset 0 2px 10px -4px var(--card-specular-rim),
     0 0 calc(20px * var(--glow-strength)) color-mix(in srgb, var(--cat-color) 20%, transparent),
+    var(--card-shadow);
+}
+
+.dl-card.inspected {
+  box-shadow:
+    inset 3px 0 0 0 var(--accent-cyan),
+    inset 0 1px 0.5px var(--card-specular-refraction),
+    0 0 0 1px color-mix(in srgb, var(--accent-cyan) 36%, transparent),
+    0 0 calc(20px * var(--glow-strength)) color-mix(in srgb, var(--accent-cyan) 20%, transparent);
+}
+
+[data-history-card]:not(.inspected) {
+  box-shadow:
+    inset 3px 0 0 0 color-mix(in srgb, var(--accent-emerald) 66%, transparent),
+    inset 0 1px 0.5px var(--card-specular-refraction),
+    inset 0 -1px 0.5px var(--specular-bottom),
     var(--card-shadow);
 }
 
@@ -139,14 +191,38 @@ html[data-glow="none"] .dl-card[data-status="downloading"] .progress-fill::befor
   animation: none;
 }
 
-/* Live Queue Summary Pill in Downloads Toolbar */
+/* Live Queue Summary Pill & 32px-Aligned Downloads Toolbar */
+#view-downloads .filter-pills {
+  min-height: 32px;
+  padding: 3px;
+}
+
 #view-downloads .filter-pill {
-  padding: 5px 9px;
+  height: 26px;
+  padding: 0 9px;
   font-size: 11.8px;
 }
 
+#view-downloads .toolbar-right {
+  gap: 6px;
+}
+
+#view-downloads .toolbar-right #search-downloads {
+  height: 32px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+#view-downloads .toolbar-right .custom-select-trigger.compact {
+  height: 32px;
+  padding: 0 26px 0 10px;
+  display: inline-flex;
+  align-items: center;
+}
+
 #view-downloads .toolbar-right .glass-btn {
-  padding: 6px 11px;
+  height: 32px;
+  padding: 0 11px;
   font-size: 12px;
 }
 
@@ -275,15 +351,15 @@ html[data-theme="light"] .updater-banner.frozen-banner {
   color: #0c4a6e;
 }
 
-/* Keep trailing orb on active determinate progress bars */
+/* Keep trailing pearl on active determinate progress bars */
 .progress-fill::after {
   content: "";
   position: absolute;
   right: 0;
   top: 50%;
   transform: translateY(-50%);
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 0 8px #fff, 0 0 12px var(--cat-color);
@@ -301,45 +377,7 @@ html[data-density="compact"] .progress-fill::after,
   border-radius: var(--radius-lg);
 }
 
-/* State-Adaptive Omnibar, Sticky LinkGrabber Batch Dock, Quotas Strip & Settings Polish */
-.omnibar-shell.is-empty #btn-grab-links {
-  display: none;
-}
-
-.omnibar-shell.is-empty #btn-download-now {
-  opacity: 0.76;
-  box-shadow: none;
-}
-
-.omnibar-shell.is-empty #btn-download-now:hover {
-  opacity: 0.96;
-}
-
-.omnibar-shell.is-empty .omnibar-paste-btn {
-  border-color: color-mix(in srgb, var(--accent-cyan) 42%, transparent);
-  background: linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--accent-cyan) 16%, transparent),
-    color-mix(in srgb, var(--accent-indigo) 12%, transparent)
-  );
-  color: var(--text-primary);
-  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent-cyan) 18%, transparent);
-}
-
-html[data-theme="light"] .omnibar-shell.is-empty .omnibar-paste-btn {
-  border-color: rgba(3, 105, 161, 0.36);
-  background: linear-gradient(135deg, rgba(3, 105, 161, 0.12), rgba(67, 56, 202, 0.08));
-  box-shadow: 0 3px 10px rgba(3, 105, 161, 0.10);
-}
-
-.omnibar-shell:focus-within {
-  box-shadow:
-    0 0 0 1.5px rgba(56, 189, 248, 0.45),
-    0 0 calc(26px * var(--glow-strength)) rgba(56, 189, 248, 0.22),
-    inset 0 1px 0 var(--specular-top),
-    var(--glass-shadow);
-}
-
+/* Elevated Floating Glass LinkGrabber Batch Dock, Quotas Strip & Settings Polish */
 .grabber-batch-bar {
   display: flex;
   align-items: center;
@@ -350,17 +388,22 @@ html[data-theme="light"] .omnibar-shell.is-empty .omnibar-paste-btn {
   border-radius: var(--radius-lg);
   margin-top: 8px;
   flex-shrink: 0;
-  border-color: rgba(56, 189, 248, 0.26);
+  background: var(--refraction-fill), var(--dropdown-bg);
+  backdrop-filter: blur(26px) saturate(190%);
+  -webkit-backdrop-filter: blur(26px) saturate(190%);
+  border-color: color-mix(in srgb, var(--accent-cyan) 30%, var(--card-border));
   box-shadow:
-    inset 0 1px 0 var(--specular-top),
-    0 -6px 24px rgba(2, 6, 18, 0.22);
+    inset 0 1px 0.5px var(--card-specular-refraction),
+    0 -8px 28px rgba(1, 4, 14, 0.32),
+    0 8px 20px rgba(1, 4, 14, 0.24);
 }
 
 html[data-theme="light"] .grabber-batch-bar {
-  border-color: rgba(3, 105, 161, 0.22);
+  border-color: rgba(3, 105, 161, 0.24);
   box-shadow:
-    inset 0 1px 0 var(--specular-top),
-    0 -4px 16px rgba(15, 23, 42, 0.06);
+    inset 0 1px 0.5px var(--card-specular-refraction),
+    0 -6px 20px rgba(15, 23, 42, 0.08),
+    0 6px 16px rgba(15, 23, 42, 0.06);
 }
 
 .grabber-batch-left,
@@ -473,18 +516,25 @@ html[data-theme="light"] .grabber-batch-bar {
 }
 
 .dl-inspect-btn {
-  opacity: 0.65;
+  opacity: 0.62;
   transition: opacity 0.16s ease, color 0.16s ease, border-color 0.16s ease;
 }
 .dl-card:hover .dl-inspect-btn,
 .dl-card.inspected .dl-inspect-btn,
+.dl-card:focus-within .dl-inspect-btn,
 .dl-inspect-btn:focus-visible {
   opacity: 1;
 }
 
 html[data-theme="light"] .filter-pills {
   background: rgba(15, 23, 42, 0.045);
-  border-color: rgba(15, 23, 42, 0.1);
+  border-color: rgba(15, 23, 42, 0.10);
+}
+
+html[data-theme="light"] .filter-pill.active,
+html[data-theme="light"] .menu-pill.active {
+  color: #ffffff;
+  box-shadow: 0 3px 12px rgba(3, 105, 161, 0.22);
 }
 
 /* Responsive Breakpoints */
@@ -723,7 +773,14 @@ html[data-theme="light"] .filter-pills {
   .speed-sparkline,
   .grab-name-input,
   .dl-inspect-btn,
+  .hist-sec-btn,
+  .sidebar-categories,
+  .window-shell::before,
   .omnibar-shell,
+  .omnibar-shell:not(.is-empty) #btn-grab-links,
+  .omnibar-shell:not(.is-empty) #btn-download-now,
+  .omnibar-shell:not(.is-empty) #omnibar-line-count,
+  .omnibar-shell:not(.is-empty) #btn-omnibar-clear,
   .grabber-batch-bar {
     animation: none !important;
     transition: none !important;

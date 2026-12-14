@@ -462,11 +462,14 @@
     });
     $$(".cat-filter-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        $$(".cat-filter-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
+        $$(".cat-filter-btn").forEach((b) => {
+          const isAct = b === btn;
+          b.classList.toggle("active", isAct);
+          b.setAttribute("aria-pressed", isAct ? "true" : "false");
+        });
         state.filterCategory = btn.dataset.catFilter;
         syncActiveCategoryChips();
-    renderQueueSummary();
+        renderQueueSummary();
         state.renderedDownloadIds = [];
         state.renderedHistorySig = "";
         if (state.activeView === "history") {
@@ -480,7 +483,11 @@
             });
             if (catItems.length > 0 && !matchesCurrentStatus) {
               state.filterStatus = "all";
-              $$("#view-downloads .filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.filter === "all"));
+              $$("#view-downloads .filter-pill").forEach((p) => {
+                const isAct = p.dataset.filter === "all";
+                p.classList.toggle("active", isAct);
+                p.setAttribute("aria-pressed", isAct ? "true" : "false");
+              });
             }
           }
           switchView("downloads");
@@ -500,7 +507,11 @@
         switchView("downloads");
         if (state.activeCount > 0) {
           state.filterStatus = "active";
-          $$("#view-downloads .filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.filter === "active"));
+          $$("#view-downloads .filter-pill").forEach((p) => {
+            const isAct = p.dataset.filter === "active";
+            p.classList.toggle("active", isAct);
+            p.setAttribute("aria-pressed", isAct ? "true" : "false");
+          });
           // Jumping to active transfers must actually show them: drop a conflicting search
           // query / category filter that would otherwise hide every active card.
           if (state.searchDownloads) {
@@ -711,8 +722,11 @@
     // Downloads toolbar (strictly scoped so Quotas & Settings pills never collide)
     $$("#view-downloads .filter-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
-        $$("#view-downloads .filter-pill").forEach((p) => p.classList.remove("active"));
-        btn.classList.add("active");
+        $$("#view-downloads .filter-pill").forEach((p) => {
+          const isAct = p === btn;
+          p.classList.toggle("active", isAct);
+          p.setAttribute("aria-pressed", isAct ? "true" : "false");
+        });
         state.filterStatus = btn.dataset.filter || "all";
         state.renderedDownloadIds = [];
         renderDownloads();
@@ -885,8 +899,16 @@
           state.filterCategory = "all";
           state.searchDownloads = "";
           $("#search-downloads").value = "";
-          $$("#view-downloads .filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.filter === "all"));
-          $$(".cat-filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.catFilter === "all"));
+          $$("#view-downloads .filter-pill").forEach((p) => {
+            const isAct = p.dataset.filter === "all";
+            p.classList.toggle("active", isAct);
+            p.setAttribute("aria-pressed", isAct ? "true" : "false");
+          });
+          $$(".cat-filter-btn").forEach((b) => {
+            const isAct = b.dataset.catFilter === "all";
+            b.classList.toggle("active", isAct);
+            b.setAttribute("aria-pressed", isAct ? "true" : "false");
+          });
           syncActiveCategoryChips();
     renderQueueSummary();
           state.renderedDownloadIds = [];
@@ -1294,7 +1316,11 @@
         state.searchHistory = "";
         state.filterCategory = "all";
         $("#search-history").value = "";
-        $$(".cat-filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.catFilter === "all"));
+        $$(".cat-filter-btn").forEach((b) => {
+          const isAct = b.dataset.catFilter === "all";
+          b.classList.toggle("active", isAct);
+          b.setAttribute("aria-pressed", isAct ? "true" : "false");
+        });
         syncActiveCategoryChips();
         renderQueueSummary();
         state.renderedDownloadIds = [];

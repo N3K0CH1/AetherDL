@@ -1437,6 +1437,7 @@ def _ydl_extract(
     try:
         with _YTDLP_EXTRACT_SEMAPHORE:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.save_cookies = lambda: None  # type: ignore[method-assign]
                 info = ydl.extract_info(url, download=False)
         return info, _redact_proxy_error(logger.last_error, proxy_url)
     except Exception as exc:

@@ -110,6 +110,7 @@ hidden_imports = [
     "aether_dl.window_common",
     "aether_dl.win_window",
     "aether_dl.bridge",
+    "aether_dl.bridge_pkg",
     "aether_dl.database",
     "aether_dl.downloader",
     "aether_dl.fs_io",
@@ -246,6 +247,8 @@ for sub_pkg in ("aether_dl", "yt_dlp_ejs"):
     except Exception:
         pass
 
+hidden_imports = [m for m in hidden_imports if m != "aether_dl.app_window"]
+
 a = Analysis(
     [str(ROOT_DIR / "scripts" / "pyinstaller_entry.py")],
     pathex=[str(ROOT_DIR)],
@@ -255,7 +258,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["gi", "tkinter", "pytest"],
+    excludes=["gi", "tkinter", "pytest", "aether_dl.app_window"],
     noarchive=False,
     optimize=0,
 )

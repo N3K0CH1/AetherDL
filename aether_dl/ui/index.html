@@ -52,23 +52,23 @@
             <div class="menu-root">
               <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.file">File</button>
               <div class="menu-dropdown glass-surface" role="menu">
-                <button class="menu-action" type="button" data-cmd="focus-omnibar">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="focus-omnibar">
                   <span data-i18n="menu.file.add_links">Add Links</span><kbd>Ctrl+N</kbd>
                 </button>
-                <button class="menu-action" type="button" data-cmd="paste-grab">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="paste-grab">
                   <span data-i18n="menu.file.paste_grab">Paste &amp; Analyze Clipboard</span><kbd>Ctrl+Shift+V</kbd>
                 </button>
-                <button class="menu-action" type="button" data-cmd="import-file">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="import-file">
                   <span data-i18n="menu.file.import">Import Links or .torrent…</span><kbd>Ctrl+I</kbd>
                 </button>
-                <button class="menu-action" type="button" data-cmd="open-downloads-dir">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="open-downloads-dir">
                   <span data-i18n="menu.file.open_dir">Open Downloads Folder</span><kbd>Ctrl+O</kbd>
                 </button>
-                <button class="menu-action" type="button" data-cmd="open-settings">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="open-settings">
                   <span data-i18n="menu.file.settings">Settings</span><kbd>Ctrl+,</kbd>
                 </button>
                 <div class="menu-sep"></div>
-                <button class="menu-action danger" type="button" data-cmd="quit">
+                <button class="menu-action danger" role="menuitem" type="button" data-cmd="quit">
                   <span data-i18n="menu.file.quit">Quit AetherDL</span><kbd>Ctrl+Q</kbd>
                 </button>
               </div>
@@ -78,17 +78,17 @@
             <div class="menu-root">
               <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.downloads">Downloads</button>
               <div class="menu-dropdown glass-surface" role="menu">
-                <button class="menu-action" type="button" data-cmd="start-all">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="start-all">
                   <span data-i18n="menu.downloads.start_all">Start / Resume All</span><kbd>F5</kbd>
                 </button>
-                <button class="menu-action" type="button" data-cmd="pause-all">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="pause-all">
                   <span data-i18n="menu.downloads.pause_all">Pause All</span><kbd>F6</kbd>
                 </button>
-                <button class="menu-action" type="button" data-cmd="clear-completed">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="clear-completed">
                   <span data-i18n="menu.downloads.clear_completed">Clear Completed</span>
                 </button>
                 <div class="menu-sep"></div>
-                <button class="menu-action" type="button" data-cmd="toggle-auto-extract">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="toggle-auto-extract">
                   <span data-i18n="menu.downloads.auto_extract">Auto-Extract Archives</span>
                   <span class="menu-check" id="menu-check-extract">✓</span>
                 </button>
@@ -109,23 +109,23 @@
             <div class="menu-root">
               <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.grabber">LinkGrabber</button>
               <div class="menu-dropdown glass-surface" role="menu">
-                <button class="menu-action" type="button" data-cmd="toggle-clipboard">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="toggle-clipboard">
                   <span data-i18n="menu.grabber.clipboard">Clipboard Monitor</span>
                   <span style="display:flex;align-items:center;gap:8px"><kbd>Ctrl+M</kbd><span class="menu-check" id="menu-check-clip">✓</span></span>
                 </button>
-                <button class="menu-action" type="button" data-cmd="toggle-deep-scan">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="toggle-deep-scan">
                   <span data-i18n="menu.grabber.deep_scan">Deep Webpage Link Scan</span>
                   <span class="menu-check" id="menu-check-deep">✓</span>
                 </button>
-                <button class="menu-action" type="button" data-cmd="toggle-auto-direct">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="toggle-auto-direct">
                   <span data-i18n="menu.grabber.auto_direct">Auto-Start Direct Links</span>
                   <span class="menu-check" id="menu-check-autodirect">✓</span>
                 </button>
                 <div class="menu-sep"></div>
-                <button class="menu-action" type="button" data-cmd="grabber-start-selected">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="grabber-start-selected">
                   <span data-i18n="menu.grabber.start_selected">Send Selected to Downloads</span><kbd>Ctrl+Enter</kbd>
                 </button>
-                <button class="menu-action danger" type="button" data-cmd="grabber-clear">
+                <button class="menu-action danger" role="menuitem" type="button" data-cmd="grabber-clear">
                   <span data-i18n="menu.grabber.clear">Clear LinkGrabber</span>
                 </button>
               </div>
@@ -135,23 +135,23 @@
             <div class="menu-root">
               <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.tools">Tools</button>
               <div class="menu-dropdown glass-surface" role="menu">
-                <button class="menu-action" type="button" data-cmd="open-cmd-palette">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="open-cmd-palette">
                   <span data-i18n="menu.tools.cmd_palette">Command Palette…</span><kbd>Ctrl+K</kbd>
                 </button>
                 <div class="menu-sep"></div>
-                <button class="menu-action" type="button" data-cmd="open-capture-prompt">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="open-capture-prompt">
                   <span data-i18n="menu.tools.capture">Built-in Browser Capture…</span>
                 </button>
-                <button class="menu-action" type="button" data-cmd="open-quotas">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="open-quotas">
                   <span data-i18n="menu.tools.quotas">Host Quotas &amp; Limits</span>
                 </button>
-                <button class="menu-action" type="button" data-cmd="open-batch-gen">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="open-batch-gen">
                   <span data-i18n="menu.tools.batch_gen">Batch Link Pattern Generator…</span><kbd>Ctrl+B</kbd>
                 </button>
-                <button class="menu-action" type="button" data-cmd="open-updater">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="open-updater">
                   <span data-i18n="menu.tools.updater">Package &amp; Engine Updater…</span>
                 </button>
-                <button class="menu-action" type="button" data-cmd="open-engines">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="open-engines">
                   <span data-i18n="menu.tools.engines">Inspect Active Engines…</span>
                 </button>
               </div>
@@ -161,10 +161,10 @@
             <div class="menu-root">
               <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.view">View</button>
               <div class="menu-dropdown glass-surface" role="menu">
-                <button class="menu-action" type="button" data-cmd="toggle-theme">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="toggle-theme">
                   <span data-i18n="menu.view.toggle_theme">Switch Dark / Light Theme</span><kbd>Ctrl+T</kbd>
                 </button>
-                <button class="menu-action" type="button" data-cmd="toggle-speed-graph">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="toggle-speed-graph">
                   <span data-i18n="menu.view.speed_graph">Show Live Speed Graph</span>
                   <span class="menu-check" id="menu-check-graph">✓</span>
                 </button>
@@ -189,16 +189,16 @@
             <div class="menu-root">
               <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" data-i18n="menu.help">Help</button>
               <div class="menu-dropdown glass-surface" role="menu">
-                <button class="menu-action" type="button" data-cmd="open-shortcuts">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="open-shortcuts">
                   <span data-i18n="menu.help.shortcuts">Keyboard Shortcuts</span><kbd>?</kbd>
                 </button>
-                <button class="menu-action" type="button" data-cmd="open-about">
+                <button class="menu-action" role="menuitem" type="button" data-cmd="open-about">
                   <span data-i18n="menu.help.about">About AetherDL</span>
                 </button>
                 <div class="menu-sep"></div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.version_label">Version</span>
-                  <span class="version-badge" id="menu-version-badge">Version 1.8.10</span>
+                  <span class="version-badge" id="menu-version-badge">Version 1.8.11</span>
                 </div>
                 <div class="menu-meta-row">
                   <span data-i18n="menu.help.developer">Developer</span>
@@ -261,7 +261,7 @@
           <div class="sidebar-scroll">
             <div class="sidebar-section-label" data-i18n="sidebar.section.transfers">TRANSFERS</div>
             <nav class="sidebar-nav" aria-label="Transfers">
-              <button class="nav-btn active" data-view="downloads" type="button">
+              <button class="nav-btn active" data-view="downloads" aria-current="page" type="button">
                 <span class="nav-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M12 3v12m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/>
@@ -269,7 +269,7 @@
                   </svg>
                 </span>
                 <span class="nav-label" data-i18n="nav.downloads">Downloads</span>
-                <span class="nav-badge" id="badge-downloads">0</span>
+                <span class="nav-badge is-zero" id="badge-downloads">0</span>
               </button>
 
               <button class="nav-btn" data-view="grabber" type="button">
@@ -280,7 +280,7 @@
                   </svg>
                 </span>
                 <span class="nav-label" data-i18n="nav.grabber">LinkGrabber</span>
-                <span class="nav-badge accent" id="badge-grabber">0</span>
+                <span class="nav-badge accent is-zero" id="badge-grabber">0</span>
               </button>
 
               <button class="nav-btn" data-view="history" type="button">
@@ -291,7 +291,7 @@
                   </svg>
                 </span>
                 <span class="nav-label" data-i18n="nav.history">Completed</span>
-                <span class="nav-badge" id="badge-history">0</span>
+                <span class="nav-badge is-zero" id="badge-history">0</span>
               </button>
             </nav>
 
@@ -320,93 +320,97 @@
               </button>
             </nav>
 
-            <div class="sidebar-divider"></div>
-            <div class="sidebar-section-label" data-i18n="sidebar.section.categories">CATEGORIES</div>
-            <div class="category-nav" id="category-nav">
-              <button class="cat-filter-btn active span-2" data-cat-filter="all" type="button">
-                <span class="cat-dot all"></span>
-                <span class="cat-label" data-i18n="cat.all">All Types</span>
-                <span class="cat-count" id="cat-count-all">0</span>
-              </button>
-              <button class="cat-filter-btn" data-cat-filter="video" type="button">
-                <span class="cat-dot video"></span>
-                <span class="cat-label" data-i18n="cat.video">Video</span>
-                <span class="cat-count" id="cat-count-video">0</span>
-              </button>
-              <button class="cat-filter-btn" data-cat-filter="audio" type="button">
-                <span class="cat-dot audio"></span>
-                <span class="cat-label" data-i18n="cat.audio">Audio</span>
-                <span class="cat-count" id="cat-count-audio">0</span>
-              </button>
-              <button class="cat-filter-btn" data-cat-filter="archive" type="button">
-                <span class="cat-dot archive"></span>
-                <span class="cat-label" data-i18n="cat.archive">Archives</span>
-                <span class="cat-count" id="cat-count-archive">0</span>
-              </button>
-              <button class="cat-filter-btn" data-cat-filter="software" type="button">
-                <span class="cat-dot software"></span>
-                <span class="cat-label" data-i18n="cat.software">Software</span>
-                <span class="cat-count" id="cat-count-software">0</span>
-              </button>
-              <button class="cat-filter-btn" data-cat-filter="document" type="button">
-                <span class="cat-dot document"></span>
-                <span class="cat-label" data-i18n="cat.document">Docs</span>
-                <span class="cat-count" id="cat-count-document">0</span>
-              </button>
-              <button class="cat-filter-btn" data-cat-filter="image" type="button">
-                <span class="cat-dot image"></span>
-                <span class="cat-label" data-i18n="cat.image">Images</span>
-                <span class="cat-count" id="cat-count-image">0</span>
-              </button>
-              <button class="cat-filter-btn span-2" data-cat-filter="other" type="button">
-                <span class="cat-dot other"></span>
-                <span class="cat-label" data-i18n="cat.other">Other</span>
-                <span class="cat-count" id="cat-count-other">0</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Live Bandwidth Sparkline Widget -->
-          <div class="speed-widget glass-card" id="speed-widget" data-idle="true">
-            <div class="speed-widget-head">
-              <span class="speed-widget-title" data-i18n="widget.live_throughput">LIVE THROUGHPUT</span>
-              <span class="speed-widget-value" id="widget-speed-val">0 B/s</span>
-            </div>
-            <svg class="speed-sparkline" viewBox="0 0 216 48" preserveAspectRatio="none">
-              <defs>
-                <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="var(--accent-cyan)" stop-opacity="0.45"/>
-                  <stop offset="100%" stop-color="var(--accent-cyan)" stop-opacity="0.0"/>
-                </linearGradient>
-                <linearGradient id="sparkStroke" x1="0" y1="0" x2="1" y2="0">
-                  <stop offset="0%" stop-color="var(--accent-cyan)"/>
-                  <stop offset="50%" stop-color="var(--accent-indigo)"/>
-                  <stop offset="100%" stop-color="var(--accent-pink)"/>
-                </linearGradient>
-              </defs>
-              <line class="spark-grid-line" x1="0" y1="16" x2="216" y2="16" vector-effect="non-scaling-stroke"/>
-              <line class="spark-grid-line" x1="0" y1="32" x2="216" y2="32" vector-effect="non-scaling-stroke"/>
-              <line id="spark-idle-line" class="spark-idle-line" x1="0" y1="42" x2="216" y2="42" vector-effect="non-scaling-stroke"/>
-              <path id="spark-area" d="M0 48 L216 48 Z" fill="url(#sparkFill)" class="hidden"/>
-              <path id="spark-line" d="M0 46 L216 46" fill="none" stroke="url(#sparkStroke)" stroke-width="2.1" stroke-linecap="round" vector-effect="non-scaling-stroke" class="hidden"/>
-              <circle id="spark-dot" class="spark-dot hidden" cx="212" cy="42" r="2.8"/>
-            </svg>
-            <div class="speed-widget-meta">
-              <span id="widget-active-meta">0 active</span>
-              <span id="widget-peak-meta">Peak: 0 B/s</span>
-            </div>
-          </div>
-
-          <!-- Quick Status Toggles -->
-          <div class="sidebar-footer">
-            <button type="button" class="quick-toggle-card glass-card" id="btn-quick-clipboard" title="Toggle Automatic Clipboard URL Capture (Ctrl+M)" data-i18n-title="sidebar.clip_watch_title">
-              <span class="toggle-indicator" id="clip-indicator"></span>
-              <div class="toggle-text">
-                <div class="toggle-title" data-i18n="sidebar.clip_watch">Clipboard Watch</div>
-                <div class="toggle-sub" id="clip-status-label" data-i18n="sidebar.clip_active">Active</div>
+            <div class="sidebar-categories" id="sidebar-categories">
+              <div class="sidebar-divider"></div>
+              <div class="sidebar-section-label" data-i18n="sidebar.section.categories">CATEGORIES</div>
+              <div class="category-nav" id="category-nav">
+                <button class="cat-filter-btn active span-2" data-cat-filter="all" aria-pressed="true" type="button">
+                  <span class="cat-dot all"></span>
+                  <span class="cat-label" data-i18n="cat.all">All Types</span>
+                  <span class="cat-count" id="cat-count-all">0</span>
+                </button>
+                <button class="cat-filter-btn" data-cat-filter="video" aria-pressed="false" type="button">
+                  <span class="cat-dot video"></span>
+                  <span class="cat-label" data-i18n="cat.video">Video</span>
+                  <span class="cat-count" id="cat-count-video">0</span>
+                </button>
+                <button class="cat-filter-btn" data-cat-filter="audio" aria-pressed="false" type="button">
+                  <span class="cat-dot audio"></span>
+                  <span class="cat-label" data-i18n="cat.audio">Audio</span>
+                  <span class="cat-count" id="cat-count-audio">0</span>
+                </button>
+                <button class="cat-filter-btn" data-cat-filter="archive" aria-pressed="false" type="button">
+                  <span class="cat-dot archive"></span>
+                  <span class="cat-label" data-i18n="cat.archive">Archives</span>
+                  <span class="cat-count" id="cat-count-archive">0</span>
+                </button>
+                <button class="cat-filter-btn" data-cat-filter="software" aria-pressed="false" type="button">
+                  <span class="cat-dot software"></span>
+                  <span class="cat-label" data-i18n="cat.software">Software</span>
+                  <span class="cat-count" id="cat-count-software">0</span>
+                </button>
+                <button class="cat-filter-btn" data-cat-filter="document" aria-pressed="false" type="button">
+                  <span class="cat-dot document"></span>
+                  <span class="cat-label" data-i18n="cat.document">Docs</span>
+                  <span class="cat-count" id="cat-count-document">0</span>
+                </button>
+                <button class="cat-filter-btn" data-cat-filter="image" aria-pressed="false" type="button">
+                  <span class="cat-dot image"></span>
+                  <span class="cat-label" data-i18n="cat.image">Images</span>
+                  <span class="cat-count" id="cat-count-image">0</span>
+                </button>
+                <button class="cat-filter-btn span-2" data-cat-filter="other" aria-pressed="false" type="button">
+                  <span class="cat-dot other"></span>
+                  <span class="cat-label" data-i18n="cat.other">Other</span>
+                  <span class="cat-count" id="cat-count-other">0</span>
+                </button>
               </div>
-              <span class="mini-switch-pill" id="clip-switch-pill" aria-hidden="true"></span>
-            </button>
+            </div>
+          </div>
+
+          <!-- Unified Sidebar Bottom Dock (Live Throughput + Slim Clipboard Watch) -->
+          <div class="sidebar-dock">
+            <div class="speed-widget glass-card" id="speed-widget" data-idle="true">
+              <div class="speed-widget-head">
+                <span class="speed-widget-title" data-i18n="widget.live_throughput">LIVE THROUGHPUT</span>
+                <span class="speed-widget-value" id="widget-speed-val">0 B/s</span>
+              </div>
+              <svg class="speed-sparkline" viewBox="0 0 216 48" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="var(--accent-cyan)" stop-opacity="0.45"/>
+                    <stop offset="100%" stop-color="var(--accent-cyan)" stop-opacity="0.0"/>
+                  </linearGradient>
+                  <linearGradient id="sparkStroke" x1="0" y1="0" x2="1" y2="0">
+                    <stop offset="0%" stop-color="var(--accent-cyan)"/>
+                    <stop offset="50%" stop-color="var(--accent-indigo)"/>
+                    <stop offset="100%" stop-color="var(--accent-pink)"/>
+                  </linearGradient>
+                </defs>
+                <line class="spark-grid-line" x1="0" y1="16" x2="216" y2="16" vector-effect="non-scaling-stroke"/>
+                <line class="spark-grid-line" x1="0" y1="32" x2="216" y2="32" vector-effect="non-scaling-stroke"/>
+                <line id="spark-idle-line" class="spark-idle-line" x1="0" y1="42" x2="216" y2="42" vector-effect="non-scaling-stroke"/>
+                <path id="spark-area" d="M0 48 L216 48 Z" fill="url(#sparkFill)" class="hidden"/>
+                <path id="spark-line" d="M0 46 L216 46" fill="none" stroke="url(#sparkStroke)" stroke-width="2.1" stroke-linecap="round" vector-effect="non-scaling-stroke" class="hidden"/>
+                <circle id="spark-dot" class="spark-dot hidden" cx="212" cy="42" r="2.8"/>
+              </svg>
+              <div class="speed-widget-meta">
+                <span id="widget-active-meta">0 active</span>
+                <span id="widget-peak-meta">Peak: 0 B/s</span>
+              </div>
+            </div>
+
+            <!-- Quick Status Toggle -->
+            <div class="sidebar-footer">
+              <button type="button" class="quick-toggle-card glass-card" id="btn-quick-clipboard" role="switch" aria-checked="true" title="Toggle Automatic Clipboard URL Capture (Ctrl+M)" data-i18n-title="sidebar.clip_watch_title">
+                <span class="toggle-indicator" id="clip-indicator"></span>
+                <div class="toggle-text">
+                  <div class="toggle-title" data-i18n="sidebar.clip_watch">Clipboard Watch</div>
+                  <div class="toggle-sub" id="clip-status-label" data-i18n="sidebar.clip_active">Active</div>
+                </div>
+                <span class="mini-switch-pill" id="clip-switch-pill" aria-hidden="true"></span>
+              </button>
+            </div>
           </div>
         </aside>
 
@@ -415,7 +419,7 @@
           <!-- Universal Omnibar -->
           <section class="omnibar-shell glass-surface" id="omnibar-shell">
             <div class="scan-beam"></div>
-            <div class="omnibar-icon" title="Universal Link Engine">
+            <div class="omnibar-icon" title="Universal Link Engine" data-i18n-title="omnibar.engine_title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke-linecap="round"/>
                 <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke-linecap="round"/>
@@ -430,7 +434,7 @@
               data-i18n-placeholder="omnibar.placeholder"
               spellcheck="false"
             ></textarea>
-            <span class="analyzing-pill compact hidden" id="omnibar-analyzing-pill" title="Probing links in background">
+            <span class="analyzing-pill compact hidden" id="omnibar-analyzing-pill" title="Probing links in background" data-i18n-title="omnibar.probing_title">
               <span class="spinner-dot"></span>
               <span id="omnibar-analyzing-text" data-i18n="omnibar.probing">Probing…</span>
             </span>
@@ -447,17 +451,17 @@
               </button>
             </div>
             <div class="omnibar-actions">
-              <button class="glass-btn subtle omnibar-paste-btn" id="btn-paste-grab" title="Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)" type="button">
+              <button class="glass-btn subtle omnibar-paste-btn" id="btn-paste-grab" title="Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)" data-i18n-title="omnibar.paste_grab_title" type="button">
                 <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                   <rect x="8" y="3" width="8" height="4" rx="1.2"/>
                   <path d="M16 5h2a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2" stroke-linecap="round"/>
                 </svg>
                 <span data-i18n="omnibar.paste_grab">Paste &amp; Grab</span>
               </button>
-              <button class="glass-btn subtle" id="btn-grab-links" title="Inspect &amp; pick formats in LinkGrabber (Enter)" type="button">
+              <button class="glass-btn subtle" id="btn-grab-links" title="Inspect &amp; pick formats in LinkGrabber (Enter)" data-i18n-title="omnibar.grab_links_title" type="button">
                 <span data-i18n="omnibar.grab_links">Grab Links</span>
               </button>
-              <button class="glass-btn primary glow-cta" id="btn-download-now" title="Start downloading immediately (Ctrl+Shift+Enter)" type="button">
+              <button class="glass-btn primary glow-cta" id="btn-download-now" title="Start downloading immediately (Ctrl+Shift+Enter)" data-i18n-title="omnibar.download_now_title" type="button">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
                   <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
@@ -471,28 +475,28 @@
             <div class="view-toolbar">
               <div class="toolbar-left">
                 <div class="filter-pills glass-surface">
-                  <button class="filter-pill active" data-filter="all" type="button"><span data-i18n="dl.filter.all">All</span></button>
-                  <button class="filter-pill" data-filter="active" type="button"><span data-i18n="dl.filter.active">Active</span><span class="pill-count hidden" id="dl-count-active"></span></button>
-                  <button class="filter-pill" data-filter="queued" type="button"><span data-i18n="dl.filter.queued">Queued</span><span class="pill-count hidden" id="dl-count-queued"></span></button>
-                  <button class="filter-pill" data-filter="paused" type="button"><span data-i18n="dl.filter.paused">Paused</span><span class="pill-count hidden" id="dl-count-paused"></span></button>
-                  <button class="filter-pill" data-filter="completed" type="button"><span data-i18n="dl.filter.completed">Completed</span><span class="pill-count hidden" id="dl-count-completed"></span></button>
-                  <button class="filter-pill" data-filter="failed" type="button"><span data-i18n="dl.filter.failed">Failed</span><span class="pill-count hidden" id="dl-count-failed"></span></button>
+                  <button class="filter-pill active" data-filter="all" aria-pressed="true" type="button"><span data-i18n="dl.filter.all">All</span></button>
+                  <button class="filter-pill" data-filter="active" aria-pressed="false" type="button"><span data-i18n="dl.filter.active">Active</span><span class="pill-count hidden" id="dl-count-active"></span></button>
+                  <button class="filter-pill" data-filter="queued" aria-pressed="false" type="button"><span data-i18n="dl.filter.queued">Queued</span><span class="pill-count hidden" id="dl-count-queued"></span></button>
+                  <button class="filter-pill" data-filter="paused" aria-pressed="false" type="button"><span data-i18n="dl.filter.paused">Paused</span><span class="pill-count hidden" id="dl-count-paused"></span></button>
+                  <button class="filter-pill" data-filter="completed" aria-pressed="false" type="button"><span data-i18n="dl.filter.completed">Completed</span><span class="pill-count hidden" id="dl-count-completed"></span></button>
+                  <button class="filter-pill" data-filter="failed" aria-pressed="false" type="button"><span data-i18n="dl.filter.failed">Failed</span><span class="pill-count hidden" id="dl-count-failed"></span></button>
                 </div>
-                <button class="active-cat-chip hidden" id="dl-active-cat-chip" type="button" title="Click to clear category filter"></button>
+                <button class="active-cat-chip hidden" id="dl-active-cat-chip" type="button" title="Click to clear category filter" data-i18n-title="cat.clear_filter_title"></button>
                 <span class="dl-queue-summary glass-pill hidden" id="dl-queue-summary" role="status" aria-live="polite" title="Total remaining queue size and estimated completion time" data-i18n-title="dl.queue_summary_title"></span>
               </div>
               <div class="toolbar-right">
                 <input type="search" id="search-downloads" class="glass-input compact" placeholder="Search transfers…" data-i18n-placeholder="dl.search_placeholder" />
-                <select class="glass-select" id="dl-sort" data-custom-select="true" data-compact="true" title="Sort transfers">
+                <select class="glass-select" id="dl-sort" data-custom-select="true" data-compact="true" title="Sort transfers" data-i18n-title="dl.sort_title">
                   <option value="queue" data-i18n="dl.sort.queue">Queue Order</option>
                   <option value="active" data-i18n="dl.sort.active">Active First</option>
                   <option value="newest" data-i18n="dl.sort.newest">Newest</option>
                   <option value="name" data-i18n="dl.sort.name">Name A–Z</option>
                   <option value="size" data-i18n="dl.sort.size">Largest</option>
                 </select>
-                <button class="glass-btn subtle hidden" id="btn-retry-failed" title="Re-queue all failed transfers" type="button" data-i18n="dl.retry_failed">Retry Failed</button>
-                <button class="glass-btn subtle" id="btn-start-all" title="Start or resume all transfers (F5)" type="button" data-i18n="dl.start_all">Start All</button>
-                <button class="glass-btn subtle" id="btn-pause-all" title="Pause all active transfers (F6)" type="button" data-i18n="dl.pause_all">Pause All</button>
+                <button class="glass-btn subtle hidden" id="btn-retry-failed" title="Re-queue all failed transfers" data-i18n-title="dl.retry_failed_title" type="button" data-i18n="dl.retry_failed">Retry Failed</button>
+                <button class="glass-btn subtle" id="btn-start-all" title="Start or resume all transfers (F5)" data-i18n-title="dl.start_all_title" type="button" data-i18n="dl.start_all">Start All</button>
+                <button class="glass-btn subtle" id="btn-pause-all" title="Pause all active transfers (F6)" data-i18n-title="dl.pause_all_title" type="button" data-i18n="dl.pause_all">Pause All</button>
                 <button class="glass-btn subtle" id="btn-clear-completed" type="button" data-i18n="dl.clear_done">Clear Done</button>
               </div>
             </div>
@@ -511,7 +515,7 @@
               </div>
               <div class="toolbar-right">
                 <input type="search" id="search-grabber" class="glass-input compact hidden" placeholder="Filter staged…" data-i18n-placeholder="grabber.search_placeholder" />
-                <select class="glass-select hidden" id="grabber-batch-format" data-custom-select="true" title="Set quality for all media links">
+                <select class="glass-select hidden" id="grabber-batch-format" data-custom-select="true" title="Set quality for all media links" data-i18n-title="grabber.batch_fmt_title">
                   <option value="" data-i18n="grabber.batch_fmt.placeholder">Batch Quality…</option>
                   <option value="best" data-i18n="grabber.batch_fmt.best">All: Best Quality</option>
                   <option value="2160p" data-i18n="grabber.batch_fmt.2160p">All: 4K (2160p)</option>
@@ -523,10 +527,10 @@
                   <option value="audio_mp3" data-i18n="grabber.batch_fmt.mp3">All: MP3 320k</option>
                   <option value="audio_flac" data-i18n="grabber.batch_fmt.flac">All: FLAC Lossless</option>
                 </select>
-                <button class="glass-btn subtle hidden" id="btn-grabber-sort-fastest" title="Move Debrid &amp; fast uncapped mirrors to the top" type="button" data-i18n="grabber.fastest_first">Fastest First</button>
-                <button class="glass-btn subtle hidden" id="btn-grabber-batch-dir" title="Set destination folder for all staged items" type="button" data-i18n="grabber.folder_all">Folder for All…</button>
-                <button class="glass-btn subtle hidden" id="btn-grabber-retry-failed" title="Re-analyze all failed extraction cards" type="button" data-i18n="dl.retry_failed">Retry Failed</button>
-                <button class="glass-btn subtle btn-danger-outline hidden" id="btn-grabber-clear-errors" title="Remove all failed extraction cards" type="button" data-i18n="grabber.clear_errors">Clear Errors</button>
+                <button class="glass-btn subtle hidden" id="btn-grabber-sort-fastest" title="Move Debrid &amp; fast uncapped mirrors to the top" data-i18n-title="grabber.fastest_first_title" type="button" data-i18n="grabber.fastest_first">Fastest First</button>
+                <button class="glass-btn subtle hidden" id="btn-grabber-batch-dir" title="Set destination folder for all staged items" data-i18n-title="grabber.folder_all_title" type="button" data-i18n="grabber.folder_all">Folder for All…</button>
+                <button class="glass-btn subtle hidden" id="btn-grabber-retry-failed" title="Re-analyze all failed extraction cards" data-i18n-title="grabber.retry_failed_title" type="button" data-i18n="dl.retry_failed">Retry Failed</button>
+                <button class="glass-btn subtle btn-danger-outline hidden" id="btn-grabber-clear-errors" title="Remove all failed extraction cards" data-i18n-title="grabber.clear_errors_title" type="button" data-i18n="grabber.clear_errors">Clear Errors</button>
               </div>
             </div>
             <div class="cards-scroll" id="grabber-list"></div>
@@ -549,11 +553,11 @@
             <div class="view-toolbar">
               <div class="toolbar-left">
                 <h2 class="view-heading" data-i18n="history.heading">Completed Downloads</h2>
-                <button class="active-cat-chip hidden" id="hist-active-cat-chip" type="button" title="Click to clear category filter"></button>
+                <button class="active-cat-chip hidden" id="hist-active-cat-chip" type="button" title="Click to clear category filter" data-i18n-title="cat.clear_filter_title"></button>
               </div>
               <div class="toolbar-right">
                 <input type="search" id="search-history" class="glass-input compact" placeholder="Search completed…" data-i18n-placeholder="history.search_placeholder" />
-                <select class="glass-select" id="hist-sort" data-custom-select="true" data-compact="true" title="Sort completed">
+                <select class="glass-select" id="hist-sort" data-custom-select="true" data-compact="true" title="Sort completed" data-i18n-title="history.sort_title">
                   <option value="newest" data-i18n="dl.sort.newest">Newest</option>
                   <option value="name" data-i18n="dl.sort.name">Name A–Z</option>
                   <option value="size" data-i18n="dl.sort.size">Largest</option>
@@ -569,13 +573,13 @@
           <section class="view-pane" id="view-quotas">
             <div class="view-toolbar">
               <div class="filter-pills glass-surface">
-                <button class="filter-pill quota-filter-pill active" data-qfilter="all" type="button"><span data-i18n="quotas.filter.all">All Hosts</span></button>
-                <button class="filter-pill quota-filter-pill" data-qfilter="cooldown" type="button"><span data-i18n="quotas.filter.cooldown">Cooling Down</span><span class="pill-count hidden" id="quota-count-cooldown"></span></button>
-                <button class="filter-pill quota-filter-pill" data-qfilter="used" type="button"><span data-i18n="quotas.filter.used">With Usage</span><span class="pill-count hidden" id="quota-count-used"></span></button>
+                <button class="filter-pill quota-filter-pill active" data-qfilter="all" aria-pressed="true" type="button"><span data-i18n="quotas.filter.all">All Hosts</span></button>
+                <button class="filter-pill quota-filter-pill" data-qfilter="cooldown" aria-pressed="false" type="button"><span data-i18n="quotas.filter.cooldown">Cooling Down</span><span class="pill-count hidden" id="quota-count-cooldown"></span></button>
+                <button class="filter-pill quota-filter-pill" data-qfilter="used" aria-pressed="false" type="button"><span data-i18n="quotas.filter.used">With Usage</span><span class="pill-count hidden" id="quota-count-used"></span></button>
               </div>
               <div class="toolbar-right">
                 <input type="search" id="search-quotas" class="glass-input compact" placeholder="Filter filehosts…" data-i18n-placeholder="quotas.search_placeholder" />
-                <label class="quota-inline-switch" title="Automatically resume quota-paused downloads once timer expires">
+                <label class="quota-inline-switch" title="Automatically resume quota-paused downloads once timer expires" data-i18n-title="quotas.auto_resume_title">
                   <input type="checkbox" id="quotas-tab-auto-resume" class="glass-switch" />
                   <span data-i18n="quotas.auto_resume">Auto-Resume</span>
                 </label>
@@ -606,12 +610,12 @@
           <section class="view-pane" id="view-settings">
             <div class="view-toolbar">
               <div class="filter-pills glass-surface" id="settings-cat-bar">
-                <button class="filter-pill settings-filter-pill active" data-settings-cat="all" data-sgroup="all" type="button"><span data-i18n="settings.cat.all">All</span></button>
-                <button class="filter-pill settings-filter-pill" data-settings-cat="interface" data-sgroup="appearance" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2"/></svg><span data-i18n="settings.cat.interface">Interface</span></button>
-                <button class="filter-pill settings-filter-pill" data-settings-cat="downloads" data-sgroup="general" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" stroke-linejoin="round"/></svg><span data-i18n="settings.cat.downloads">Downloads &amp; Speed</span></button>
-                <button class="filter-pill settings-filter-pill" data-settings-cat="network" data-sgroup="browser" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/></svg><span data-i18n="settings.cat.network">Proxies &amp; Capture</span></button>
-                <button class="filter-pill settings-filter-pill" data-settings-cat="media" data-sgroup="torrent" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" stroke-linejoin="round"/></svg><span data-i18n="settings.cat.media">Media &amp; Torrents</span></button>
-                <button class="filter-pill settings-filter-pill" data-settings-cat="integrations" data-sgroup="debrid" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z" stroke-linejoin="round"/></svg><span data-i18n="settings.cat.integrations">Integrations</span></button>
+                <button class="filter-pill settings-filter-pill active" data-settings-cat="all" data-sgroup="all" aria-pressed="true" type="button"><span data-i18n="settings.cat.all">All</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="interface" data-sgroup="appearance" aria-pressed="false" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2"/></svg><span data-i18n="settings.cat.interface">Interface</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="downloads" data-sgroup="general" aria-pressed="false" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" stroke-linejoin="round"/></svg><span data-i18n="settings.cat.downloads">Downloads &amp; Speed</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="network" data-sgroup="browser" aria-pressed="false" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/></svg><span data-i18n="settings.cat.network">Proxies &amp; Capture</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="media" data-sgroup="torrent" aria-pressed="false" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" stroke-linejoin="round"/></svg><span data-i18n="settings.cat.media">Media &amp; Torrents</span></button>
+                <button class="filter-pill settings-filter-pill" data-settings-cat="integrations" data-sgroup="debrid" aria-pressed="false" type="button"><svg class="pill-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z" stroke-linejoin="round"/></svg><span data-i18n="settings.cat.integrations">Integrations</span></button>
               </div>
               <div class="toolbar-right">
                 <input type="search" id="search-settings" class="glass-input compact" placeholder="Search settings…" data-i18n-placeholder="settings.search_placeholder" />
@@ -619,6 +623,9 @@
             </div>
             <div class="settings-scroll">
               <div class="empty-state glass-surface hidden" id="settings-search-empty">
+                <div class="empty-orb">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5" stroke-linecap="round"/></svg>
+                </div>
                 <h3 data-i18n="settings.search_empty_title">No Matching Settings</h3>
                 <p data-i18n="settings.search_empty_desc">No preference matches your search query.</p>
                 <div class="empty-actions">
@@ -776,7 +783,7 @@
                   <h3 class="settings-card-title">
                     <span class="settings-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
                     <span data-i18n="settings.pw.title">Archive Passwords</span>
-                    <button class="glass-btn subtle compact-btn pw-mask-toggle hidden" id="btn-toggle-archive-pw-mask" type="button" title="Reveal or mask saved passwords" data-i18n="common.show">Show</button>
+                    <button class="glass-btn subtle compact-btn pw-mask-toggle hidden" id="btn-toggle-archive-pw-mask" type="button" title="Reveal or mask saved passwords" data-i18n-title="settings.pw.mask_title" data-i18n="common.show">Show</button>
                     <span class="pw-count-badge" id="archive-pw-count">0 saved</span>
                   </h3>
                   <div class="setting-row column">
@@ -1132,7 +1139,7 @@
                     <label data-i18n="settings.debrid.key_label">API Token / Key</label>
                     <div class="input-with-btn">
                       <input type="password" id="set-debrid-api-key" class="glass-input" placeholder="Paste API key…" data-i18n-placeholder="settings.debrid.key_placeholder" autocomplete="off" />
-                      <button class="glass-btn subtle" id="btn-toggle-debrid-key" type="button" title="Show or hide API key" data-i18n="common.show">Show</button>
+                      <button class="glass-btn subtle" id="btn-toggle-debrid-key" type="button" title="Show or hide API key" data-i18n-title="settings.debrid.toggle_key_title" data-i18n="common.show">Show</button>
                       <button class="glass-btn subtle" id="btn-test-debrid" type="button" data-i18n="settings.debrid.test_key">Test Key</button>
                     </div>
                     <div class="switch-sub" id="debrid-test-status" data-i18n="settings.debrid.enter_key_hint">Enter key and click Test Key to verify account</div>
@@ -1169,17 +1176,17 @@
             <div class="telemetry-left">
               <span class="telemetry-item" id="telemetry-disk">Disk: --</span>
               <span class="pill-sep">•</span>
-              <button class="telemetry-link telemetry-slots-btn" id="telemetry-slots" title="Click to configure Max Concurrent Downloads" type="button">Slots: 0 / 3</button>
+              <button class="telemetry-link telemetry-slots-btn" id="telemetry-slots" title="Click to configure Max Concurrent Downloads" data-i18n-title="telemetry.slots_title" type="button">Slots: 0 / 3</button>
               <span class="pill-sep">•</span>
-              <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" type="button">Limit: Unlimited</button>
+              <button class="telemetry-link" id="telemetry-speed-btn" title="Click to configure Speed Limit" data-i18n-title="telemetry.speed_title" type="button">Limit: Unlimited</button>
               <span class="pill-sep hidden" id="telemetry-proxy-sep">•</span>
-              <button class="telemetry-link telemetry-proxy hidden" id="telemetry-proxy-btn" title="Proxy routing active — click to configure Proxies &amp; Capture" type="button"></button>
+              <button class="telemetry-link telemetry-proxy hidden" id="telemetry-proxy-btn" title="Proxy routing active — click to configure Proxies &amp; Capture" data-i18n-title="telemetry.proxy_title" type="button"></button>
               <span class="pill-sep hidden" id="telemetry-debrid-sep">•</span>
-              <button class="telemetry-link telemetry-debrid hidden" id="telemetry-debrid-btn" title="Debrid active — click to configure" type="button"></button>
+              <button class="telemetry-link telemetry-debrid hidden" id="telemetry-debrid-btn" title="Debrid active — click to configure" data-i18n-title="telemetry.debrid_title" type="button"></button>
             </div>
             <div class="telemetry-right">
-              <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" type="button"></button>
-              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.8.10</span>
+              <button class="telemetry-link telemetry-quota hidden" id="telemetry-quota-btn" title="View active host cooldowns" data-i18n-title="telemetry.quota_title" type="button"></button>
+              <span class="telemetry-ver" id="telemetry-ver-label">AetherDL v1.8.11</span>
             </div>
           </footer>
         </main>
@@ -1188,7 +1195,7 @@
         <div class="inspector-backdrop hidden" id="inspector-backdrop"></div>
 
         <!-- Docked Right-Side Liquid Glass Inspector Pane -->
-        <aside class="inspector-drawer glass-surface hidden" id="inspector-drawer">
+        <aside class="inspector-drawer glass-surface hidden" id="inspector-drawer" aria-label="Transfer Inspector" data-i18n-aria="inspector.kicker">
           <div class="inspector-head">
             <div>
               <div class="inspector-kicker" data-i18n="inspector.kicker">TRANSFER INSPECTOR</div>
@@ -1236,7 +1243,7 @@
             autocomplete="off"
             spellcheck="false"
           />
-          <button type="button" class="cmd-esc-btn" id="btn-cmd-palette-close" title="Close (Esc)">Esc</button>
+          <button type="button" class="cmd-esc-btn" id="btn-cmd-palette-close" title="Close (Esc)" data-i18n-title="cmd.close_title">Esc</button>
         </div>
         <div class="cmd-palette-list" id="cmd-palette-list" role="listbox"></div>
         <div class="cmd-palette-foot">

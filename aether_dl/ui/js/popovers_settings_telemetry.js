@@ -277,7 +277,7 @@
       .map((it) =>
         it.sep
           ? `<div class="menu-sep"></div>`
-          : `<button type="button" class="ctx-item ${it.danger ? "danger" : ""}" data-ctx-idx="${it.idx}">
+          : `<button type="button" role="menuitem" class="ctx-item ${it.danger ? "danger" : ""}" data-ctx-idx="${it.idx}">
                <span>${esc(it.label)}</span>
                ${it.hint ? `<span style="font-size:11px;color:var(--text-muted)">${esc(it.hint)}</span>` : ""}
              </button>`
@@ -514,6 +514,8 @@
     });
 
     $("#clip-indicator").classList.toggle("on", !!state.settings.clipboard_monitor);
+    const clipBtn = $("#btn-quick-clipboard");
+    if (clipBtn) clipBtn.setAttribute("aria-checked", state.settings.clipboard_monitor ? "true" : "false");
     const clipPill = $("#clip-switch-pill");
     if (clipPill) clipPill.classList.toggle("on", !!state.settings.clipboard_monitor);
     $("#clip-status-label").textContent = state.settings.clipboard_monitor
@@ -1401,7 +1403,9 @@
     state.settingsGroup = normalizeSettingsCat(group || "all");
     $$("#view-settings .settings-filter-pill").forEach((p) => {
       const pillCat = normalizeSettingsCat(p.dataset.settingsCat || p.dataset.sgroup || "all");
-      p.classList.toggle("active", pillCat === state.settingsGroup);
+      const isAct = pillCat === state.settingsGroup;
+      p.classList.toggle("active", isAct);
+      p.setAttribute("aria-pressed", isAct ? "true" : "false");
     });
     const scrollEl = $("#view-settings .settings-scroll");
     if (scrollEl) scrollEl.scrollTop = 0;
@@ -1442,7 +1446,11 @@
 
   function clearCategoryFilter() {
     state.filterCategory = "all";
-    $$(".cat-filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.catFilter === "all"));
+    $$(".cat-filter-btn").forEach((b) => {
+      const isAct = b.dataset.catFilter === "all";
+      b.classList.toggle("active", isAct);
+      b.setAttribute("aria-pressed", isAct ? "true" : "false");
+    });
     syncActiveCategoryChips();
     renderQueueSummary();
     state.renderedDownloadIds = [];
@@ -1475,7 +1483,16 @@
       renderArchivePasswordsList();
     }
     state.activeView = viewName;
-    $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === viewName));
+    $$(".nav-btn").forEach((b) => {
+      const isAct = b.dataset.view === viewName;
+      b.classList.toggle("active", isAct);
+      if (isAct) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
+    });
+    const sideCats = $("#sidebar-categories");
+    if (sideCats) {
+      sideCats.classList.toggle("sidebar-cats-muted", viewName !== "downloads" && viewName !== "history");
+    }
     $$(".view-pane").forEach((v) => v.classList.toggle("active", v.id === `view-${viewName}`));
     const omnibarShell = $("#omnibar-shell");
     if (omnibarShell) {
@@ -1703,9 +1720,15 @@
     });
 
     const unfinishedN = activeN + queuedN + pausedN + failedN;
-    $("#badge-downloads").textContent = unfinishedN;
-    $("#badge-grabber").textContent = state.grabbed.length;
-    $("#badge-history").textContent = completed;
+    const dlBadge = $("#badge-downloads");
+    dlBadge.textContent = unfinishedN;
+    dlBadge.classList.toggle("is-zero", unfinishedN === 0);
+    const grabBadge = $("#badge-grabber");
+    grabBadge.textContent = state.grabbed.length;
+    grabBadge.classList.toggle("is-zero", state.grabbed.length === 0);
+    const histBadge = $("#badge-history");
+    histBadge.textContent = completed;
+    histBadge.classList.toggle("is-zero", completed === 0);
 
     if (!state.grabbed.length && state.searchGrabber) {
       state.searchGrabber = "";

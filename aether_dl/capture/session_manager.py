@@ -351,7 +351,10 @@ class CaptureSessionManager:
         with self._lock:
             if (
                 self._session_seq != expected_seq
-                or any(int(st.get("session_seq") or 0) == expected_seq for st in self._live_downloads.values())
+                or any(
+                    int(st.get("session_seq") or 0) == expected_seq and st.get("verified", True)
+                    for st in self._live_downloads.values()
+                )
             ):
                 self._flow_timer_id = None
                 return False
@@ -401,7 +404,10 @@ class CaptureSessionManager:
         with self._lock:
             if (
                 self._session_seq != expected_seq
-                or any(int(st.get("session_seq") or 0) == expected_seq for st in self._live_downloads.values())
+                or any(
+                    int(st.get("session_seq") or 0) == expected_seq and st.get("verified", True)
+                    for st in self._live_downloads.values()
+                )
             ):
                 return
             win = self._window
@@ -1226,10 +1232,6 @@ class CaptureSessionManager:
         wdm.clear(WebKit.WebsiteDataTypes.ALL, 0, None, _finished)
 
     def _on_download_started(self, _session: Any, wk_dl: Any) -> None:
-        self._cancel_hidden_timers()
-        self._cancel_flow_timer()
-        self._hidden_mode = False
-        self._emit_assistant_status(active=False, phase="idle")
         ctx = dict(self._context or {})
         cap_id = uuid.uuid4().hex[:10]
         referer = self._window.current_uri() if self._window is not None else ctx.get("orig_url", "")
@@ -1238,6 +1240,7 @@ class CaptureSessionManager:
         cap_state: dict[str, Any] = {
             "id": cap_id,
             "session_seq": cur_wk_seq,
+            "verified": False,
             "wk_dl": wk_dl,
             "wk_session": _session,
             "orig_url": ctx.get("orig_url", "") or referer,
@@ -1283,6 +1286,12 @@ class CaptureSessionManager:
             except Exception:
                 pass
             return True
+        with self._lock:
+            cap_state["verified"] = True
+        self._cancel_hidden_timers()
+        self._cancel_flow_timer()
+        self._hidden_mode = False
+        self._emit_assistant_status(active=False, phase="idle")
         total_bytes = int(resp.get_content_length() or 0) if resp else 0
         mime = str(resp.get_mime_type() or "") if resp else ""
         sugg = suggested or (resp.get_suggested_filename() if resp else "") or filename_from_url(final_url, mime)

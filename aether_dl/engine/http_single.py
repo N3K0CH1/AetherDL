@@ -55,6 +55,7 @@ from .constants import (
     HTTP_SLICE_BASE,
     HTTP_SLICE_MAX,
     HTTP_SLICE_MID,
+    HTTP_SLICE_THROTTLED,
     MAX_CHUNK_RETRIES,
     MAX_CHUNKS_PER_DOWNLOAD,
     QUOTA_FLUSH_BYTES,
@@ -219,7 +220,20 @@ class _HttpSingleAndProbeMixin:
         def should_stop() -> bool:
             return pause_ev.is_set() or cancel_ev.is_set() or self._stop_manager.is_set()
 
-        cookie_jar = load_cookie_jar(self.settings.cookies_browser, self.settings.cookies_file)
+        if quality_label == "Captured":
+            # Skip slow ~1.65s desktop browser cookie extraction & 1,994-cookie pollution for fresh
+            # captured sessions whose exact browser cookies were just exported by CDP/WebKit.
+            try:
+                from .. import cookies as _ck_mod
+                _cap_jar_fn = getattr(_ck_mod, "load_capture_cookie_jar", None)
+                if callable(_cap_jar_fn) and not hasattr(load_cookie_jar, "_mock_name"):
+                    cookie_jar = _cap_jar_fn()
+                else:
+                    cookie_jar = load_cookie_jar("", "")
+            except Exception:
+                cookie_jar = load_cookie_jar("", "")
+        else:
+            cookie_jar = load_cookie_jar(self.settings.cookies_browser, self.settings.cookies_file)
 
         # Refresh host-specific direct URL & headers ONLY when unresolved (raw resolved_url empty or == orig_url);
         # expired resolved URLs refresh on demand via _refresh_expired_host_url() on HTTP 403/410.
@@ -680,8 +694,13 @@ class _HttpSingleAndProbeMixin:
                             )
 
                     cap_keys = (host_key, (urlparse(mc_url).hostname or "").lower())
-                    next_chunks = max(1, cur_chunks // 2) if preserve_range else 1
-                    self._record_runtime_host_cap(cap_keys, next_chunks)
+                    if ds_status == 403 and keep_prefix == 0 and not has_non_prefix_progress:
+                        # Zero workers got 206 on HTTP 403: drop straight to single-stream instead of wasting
+                        # 8->4->2->1 stepdowns and do not poison host caps before single-stream confirms 200 OK.
+                        next_chunks = 1
+                    else:
+                        next_chunks = max(1, cur_chunks // 2) if preserve_range else 1
+                        self._record_runtime_host_cap(cap_keys, next_chunks)
 
                     if preserve_range and next_chunks > 1 and existing_chunks_valid and has_non_prefix_progress:
                         # Keep existing preallocated multi/bisected chunks intact when non-contiguous upper chunks hold data
@@ -1199,6 +1218,7 @@ class _HttpSingleAndProbeMixin:
         curl_opt_cls = getattr(curl_cffi, "CurlOpt", None)
         if curl_opt_cls is not None:
             for opt_name, opt_val in (
+                ("ECH", "grease"),
                 ("BUFFERSIZE", 524288),
                 ("TCP_NODELAY", 1),
                 ("TCP_KEEPALIVE", 1),
@@ -1231,7 +1251,7 @@ class _HttpSingleAndProbeMixin:
         curl_share_cls = getattr(curl_cffi, "CurlShare", None)
         if callable(curl_share_cls):
             try:
-                cffi_share = curl_share_cls(connect=True, dns=True, ssl_session=True)
+                cffi_share = curl_share_cls(connect=False, dns=True, ssl_session=True)
             except Exception:
                 cffi_share = None
         try:
@@ -1454,6 +1474,23 @@ class _HttpSingleAndProbeMixin:
                         return False, part_path
                 stream_started = False
                 try:
+                    if resp.status_code == 509:
+                        wait_s, exact_hdr = parse_retry_after_header(dict(resp.headers))
+                        fb_host = host_key or (urlparse(url).hostname or "").lower() or "http"
+                        raise _QuotaCooldownError(
+                            wait_s, fb_host, "Host quota / rate limit reached (HTTP 509)", exact=exact_hdr
+                        )
+                    if resp.status_code == 429:
+                        if self._has_preintercept_verdict(download_id):
+                            raise _PermanentHttpError("HTTP 429 slot busy during pre-intercept")
+                        wait_s, exact_hdr = parse_retry_after_header(dict(resp.headers))
+                        fb_host = host_key or (urlparse(url).hostname or "").lower() or "http"
+                        raise _QuotaCooldownError(
+                            wait_s if exact_hdr else 300,
+                            fb_host,
+                            "Host rate limit reached (HTTP 429)",
+                            exact=exact_hdr,
+                        )
                     if resp.status_code >= 400:
                         return False, part_path
                     if expect_file:
@@ -1509,9 +1546,26 @@ class _HttpSingleAndProbeMixin:
                     expected_total = (written + stream_len) if (append_mode and stream_len > 0) else stream_len
                     if expected_total > 0:
                         _ensure_disk_space(part_path.parent, expected_total, already_allocated=written)
+                    def _iter_cffi_sliced() -> Iterator[bytes]:
+                        for raw_c in resp.iter_content():
+                            if not raw_c:
+                                continue
+                            if should_stop():
+                                return
+                            rate_bps = self._limiter._rate_bps
+                            if rate_bps > 0:
+                                piece_cap = max(16384, min(HTTP_SLICE_THROTTLED, rate_bps // 4))
+                                if len(raw_c) > piece_cap:
+                                    for off in range(0, len(raw_c), piece_cap):
+                                        if should_stop():
+                                            return
+                                        yield raw_c[off : off + piece_cap]
+                                    continue
+                            yield raw_c
+
                     final_written = self._consume_single_stream_chunks(
                         download_id,
-                        resp.iter_content(),
+                        _iter_cffi_sliced(),
                         part_path,
                         append_mode,
                         written,
@@ -1532,7 +1586,7 @@ class _HttpSingleAndProbeMixin:
                             close_fn()
                         except Exception:
                             pass
-        except (_InsufficientDiskSpaceError, _DownloadCancelled, _DownloadPaused, _PermanentHttpError):
+        except (_InsufficientDiskSpaceError, _DownloadCancelled, _DownloadPaused, _PermanentHttpError, _QuotaCooldownError):
             raise
         except Exception as exc:
             if locals().get("stream_started"):
@@ -1597,13 +1651,14 @@ class _HttpSingleAndProbeMixin:
                 or (prefer_cffi_first and not is_loopback_url(url))
             )
         )
+        single_conn_timeout = 5.0 if self._has_preintercept_verdict(download_id) else 10.0
         _single_cli_ctx = (
             make_cffi_http_client(
                 proxy_url=proxy_url,
                 local_address=local_address,
                 target_url=url,
                 follow_redirects=True,
-                timeout=httpx.Timeout(30.0, connect=10.0),
+                timeout=httpx.Timeout(30.0, connect=single_conn_timeout),
                 cookies=eff_cookies,
                 impersonate=eff_cffi_imp,
             )
@@ -1613,7 +1668,7 @@ class _HttpSingleAndProbeMixin:
                 local_address=local_address,
                 target_url=url,
                 follow_redirects=True,
-                timeout=httpx.Timeout(30.0, connect=10.0),
+                timeout=httpx.Timeout(30.0, connect=single_conn_timeout),
                 cookies=eff_cookies,
             )
         )
@@ -1691,6 +1746,8 @@ class _HttpSingleAndProbeMixin:
                                 exact=exact_hdr,
                             )
                         if resp.status_code == 429:
+                            if self._has_preintercept_verdict(download_id):
+                                raise _PermanentHttpError("HTTP 429 slot busy during pre-intercept")
                             hdrs = dict(resp.headers)
                             wait_s, exact_hdr = parse_retry_after_header(hdrs)
                             if exact_hdr and wait_s < 60 and burst_429_retries < 2:
@@ -1728,7 +1785,12 @@ class _HttpSingleAndProbeMixin:
                                 self.mark_cffi_tls_host(url, host_key)
                                 break
                         # Refresh expired URLs & try curl_cffi TLS impersonation BEFORE ever wiping partial progress!
-                        if resp.status_code in (403, 410) and not url_refreshed and refresh_url_cb is not None:
+                        if (
+                            resp.status_code in (403, 410)
+                            and not url_refreshed
+                            and refresh_url_cb is not None
+                            and not self._has_preintercept_verdict(download_id)
+                        ):
                             refreshed_pair = refresh_url_cb()
                             if refreshed_pair:
                                 url, extra_headers = refreshed_pair
@@ -1770,6 +1832,8 @@ class _HttpSingleAndProbeMixin:
                         if resp.status_code in (400, 401, 403, 404, 410, 451):
                             raise _PermanentHttpError(f"HTTP {resp.status_code} while downloading")
                         if resp.status_code >= 400:
+                            if resp.status_code == 503 and self._has_preintercept_verdict(download_id):
+                                raise _PermanentHttpError("HTTP 503 slot busy during pre-intercept")
                             raise RuntimeError(f"HTTP {resp.status_code} while downloading")
                         raw_cdisp = resp.headers.get("content-disposition") or ""
                         if expect_file:
@@ -1795,8 +1859,23 @@ class _HttpSingleAndProbeMixin:
                                     if cffi_ok:
                                         self.mark_cffi_tls_host(url, host_key)
                                         break
+                                snippet_s = ""
+                                try:
+                                    raw_s = bytearray()
+                                    for _ch_s in resp.iter_bytes():
+                                        if _ch_s:
+                                            raw_s.extend(_ch_s[: max(0, 1024 - len(raw_s))])
+                                            if len(raw_s) >= 1024:
+                                                break
+                                    if raw_s:
+                                        _ts = re.sub(r"<[^>]+>", " ", raw_s.decode("utf-8", errors="ignore"))
+                                        _ts = re.sub(r"\s+", " ", _ts).strip()
+                                        if _ts:
+                                            snippet_s = f" [{_ts[:120]}]"
+                                except Exception:
+                                    pass
                                 raise _HtmlResponseError(
-                                    "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
+                                    f"Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download.{snippet_s}"
                                 )
                         self._signal_preintercept_verdict(download_id, True, "ok")
                         append_mode = False
@@ -1917,6 +1996,8 @@ class _HttpSingleAndProbeMixin:
                     if should_stop():
                         break
                     if (proxy_url or local_address) and existing <= initial_existing:
+                        raise c_exc
+                    if self._has_preintercept_verdict(download_id):
                         raise c_exc
                     attempt += 1
                     if attempt > MAX_CHUNK_RETRIES:

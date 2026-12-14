@@ -137,6 +137,7 @@ class AetherCaptureWindow:
         ucm = WebKit.UserContentManager()
         self._ucm = ucm
         self._unwrap_script: Any = None
+        self._overlay_guard_script: Any = None
         try:
             # Use human-gate-aware CMP CSS injector so CAPTCHA / Turnstile pages are never altered
             ucm.add_script(
@@ -157,15 +158,26 @@ class AetherCaptureWindow:
                     None,
                 )
             )
-            ucm.add_script(
-                WebKit.UserScript(
-                    ANTI_OVERLAY_POPUP_GUARD_JS,
-                    WebKit.UserContentInjectedFrames.TOP_FRAME,
-                    WebKit.UserScriptInjectionTime.START,
-                    None,
-                    None,
-                )
+            # Register __aetherUnwrapMode BEFORE ANTI_OVERLAY_POPUP_GUARD_JS so document-START
+            # execution order always defines the unwrap flag ahead of the popup guard.
+            init_unwrap = WebKit.UserScript(
+                "window.__aetherUnwrapMode = false;",
+                WebKit.UserContentInjectedFrames.TOP_FRAME,
+                WebKit.UserScriptInjectionTime.START,
+                None,
+                None,
             )
+            ucm.add_script(init_unwrap)
+            self._unwrap_script = init_unwrap
+            guard_script = WebKit.UserScript(
+                ANTI_OVERLAY_POPUP_GUARD_JS,
+                WebKit.UserContentInjectedFrames.TOP_FRAME,
+                WebKit.UserScriptInjectionTime.START,
+                None,
+                None,
+            )
+            ucm.add_script(guard_script)
+            self._overlay_guard_script = guard_script
             filter_dir = Path(_session_dirs()[1]) / "filters"
             filter_dir.mkdir(parents=True, exist_ok=True)
             store = WebKit.UserContentFilterStore.new(str(filter_dir))
@@ -397,9 +409,18 @@ class AetherCaptureWindow:
             ucm = getattr(self, "_ucm", None)
             if ucm is not None and WebKit is not None:
                 prev_script = getattr(self, "_unwrap_script", None)
-                if prev_script is not None and hasattr(ucm, "remove_script"):
+                guard_script = getattr(self, "_overlay_guard_script", None)
+                can_remove = hasattr(ucm, "remove_script")
+                if prev_script is not None and can_remove:
                     try:
                         ucm.remove_script(prev_script)
+                    except Exception:
+                        pass
+                removed_guard = False
+                if guard_script is not None and can_remove:
+                    try:
+                        ucm.remove_script(guard_script)
+                        removed_guard = True
                     except Exception:
                         pass
                 new_script = WebKit.UserScript(
@@ -411,6 +432,8 @@ class AetherCaptureWindow:
                 )
                 ucm.add_script(new_script)
                 self._unwrap_script = new_script
+                if removed_guard and guard_script is not None:
+                    ucm.add_script(guard_script)
         except Exception:
             pass
         try:

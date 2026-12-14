@@ -10,6 +10,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 import html as html_lib
+import json
 import re
 import sys
 import threading
@@ -143,15 +144,12 @@ def _resolve_mediafire_file(
         )
     except Exception as exc:
         _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
-
-    fname = filename_from_url(direct)
-    return _make_direct_item(
-        url=url,
-        resolved_url=direct,
-        filename=fname,
-        package_name="MediaFire",
-        extra_headers=extra,
-    )
+        return _make_error_item(
+            url,
+            "MediaFire",
+            f"MediaFire probe failed: {_redact_proxy_error(str(exc), proxy_url)}",
+            can_open_browser=True,
+        )
 
 
 def _resolve_mediafire(
@@ -1235,7 +1233,7 @@ def parse_qiwigg_html(html_text: str, page_url: str) -> tuple[str | None, str]:
         el = soup.select_one(sel)
         if el and el.get("href"):
             return urljoin(page_url, str(el["href"]).strip()), fname
-    m = re.search(r"""https?://(?:spyderrock\.com|qiwi\.lol)/[^\s"'<>]+""", html_text)
+    m = re.search(r"""https?://(?:[a-z0-9-]+\.)*(?:spyderrock\.com|qiwi\.lol)/[^\s"'<>]+""", html_text, re.IGNORECASE)
     return (m.group(0), fname) if m else (None, fname)
 
 
@@ -1321,7 +1319,12 @@ def _resolve_sendcm_or_datanodes(
                 if cd_msg:
                     return [_make_error_item(url, label, cd_msg, can_open_browser=True)]
             soup = BeautifulSoup(html_text, "lxml")
-            form = soup.find("form", {"name": "F1"}) or soup.find("form")
+            form = soup.find("form", {"name": "F1"})
+            if form is None:
+                for cand_form in soup.find_all("form"):
+                    if cand_form.find("input", {"name": "op"}) or cand_form.find("input", {"name": "id"}):
+                        form = cand_form
+                        break
             if form:
                 data: dict[str, str] = {}
                 for inp in form.find_all("input"):
@@ -1331,6 +1334,7 @@ def _resolve_sendcm_or_datanodes(
                 action = urljoin(page_eff_url, str(form.get("action") or ""))
                 loc = ""
                 post_html = ""
+                ct_post = ""
                 with client.stream(
                     "POST",
                     action,
@@ -1341,15 +1345,42 @@ def _resolve_sendcm_or_datanodes(
                     loc = str(post_r.headers.get("location") or "")
                     if not loc:
                         ct_post = str(post_r.headers.get("content-type") or "").lower()
-                        if "html" in ct_post or "text/" in ct_post or not ct_post:
-                            chunks_p: list[bytes] = []
-                            read_p = 0
-                            for ch_p in post_r.iter_bytes(chunk_size=16384):
-                                chunks_p.append(ch_p)
-                                read_p += len(ch_p)
-                                if read_p >= 524288:
-                                    break
-                            post_html = b"".join(chunks_p).decode("utf-8", errors="replace")
+                        if "html" in ct_post or "text/" in ct_post or "json" in ct_post or not ct_post:
+                            post_html = _read_bounded_text(post_r, max_bytes=524288)
+                if not loc and post_html:
+                    stripped_post = post_html.lstrip()
+                    if "json" in ct_post or stripped_post.startswith("{"):
+                        try:
+                            j_payload = json.loads(post_html)
+                            if isinstance(j_payload, dict):
+                                raw_j_url = j_payload.get("url") or (
+                                    (j_payload.get("data") or {}).get("url")
+                                    if isinstance(j_payload.get("data"), dict)
+                                    else None
+                                )
+                                if isinstance(raw_j_url, str) and raw_j_url.strip():
+                                    loc = raw_j_url.strip()
+                        except Exception:
+                            pass
+                    if not loc:
+                        post_soup = BeautifulSoup(post_html, "lxml")
+                        for a_tag in post_soup.find_all("a", href=True):
+                            href_s = str(a_tag.get("href") or "").strip()
+                            if not href_s:
+                                continue
+                            abs_href = urljoin(page_eff_url, href_s)
+                            href_path = urlparse(abs_href).path or ""
+                            if "/d/" in href_path or "/cgi-bin/dl.cgi" in href_path:
+                                loc = abs_href
+                                break
+                        if not loc:
+                            m_dl = re.search(
+                                r"""https?://[^\s"'<>]+(?:/d/|/cgi-bin/dl\.cgi)[^\s"'<>]*""",
+                                post_html,
+                                re.IGNORECASE,
+                            )
+                            if m_dl:
+                                loc = html_lib.unescape(m_dl.group(0))
                 if loc:
                     loc = urljoin(page_eff_url, loc)
                 if loc and loc.startswith(("http://", "https://")):

@@ -378,15 +378,18 @@ def _safe_rmtree(path: Path | str, *, retries: int = 6, delay: float = 0.04) -> 
 
 
 def _init_linux_fallocate() -> Any:
-    """Resolve Linux fallocate(2) directly (no glibc zero-fill fallback on exFAT/FUSE)."""
+    """Resolve Linux fallocate(2) directly via CDLL(None) (zero subprocesses, glibc+musl+Flatpak+NixOS)."""
     if sys.platform != "linux" or sys.maxsize <= (1 << 32):
         return None
     try:
-        libc_name = ctypes.util.find_library("c")
-        if not libc_name:
-            return None
-        libc = ctypes.CDLL(libc_name, use_errno=True)
+        libc = ctypes.CDLL(None, use_errno=True)
         fn = getattr(libc, "fallocate64", None) or getattr(libc, "fallocate", None)
+        if fn is None:
+            libc_name = ctypes.util.find_library("c")
+            if not libc_name:
+                return None
+            libc = ctypes.CDLL(libc_name, use_errno=True)
+            fn = getattr(libc, "fallocate64", None) or getattr(libc, "fallocate", None)
         if fn is None:
             return None
         fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
@@ -465,10 +468,15 @@ def _fast_preallocate(fd: int, total_bytes: int, *, keep_size: bool = False) -> 
     )
     if falloc_fn is not None and cur_size < total_bytes:
         mode = 1 if keep_size else 0  # FALLOC_FL_KEEP_SIZE = 0x01 on Linux
-        rc = falloc_fn(fd, mode, 0, int(total_bytes))
-        if rc == 0:
-            return
-        err = ctypes.get_errno()
+        while True:
+            ctypes.set_errno(0)
+            rc = falloc_fn(fd, mode, 0, int(total_bytes))
+            if rc == 0:
+                return
+            err = ctypes.get_errno()
+            if err == errno.EINTR:
+                continue
+            break
         if err == errno.ENOSPC:
             raise _InsufficientDiskSpaceError(
                 f"Not enough disk space to preallocate {total_bytes / (1024 * 1024):.1f} MB"
@@ -477,17 +485,13 @@ def _fast_preallocate(fd: int, total_bytes: int, *, keep_size: bool = False) -> 
             # Filesystems without FALLOC_FL_KEEP_SIZE (exFAT/FAT32/FUSE): never inflate st_size for keep_size callers
             return
         # EOPNOTSUPP / EINVAL / ENOSYS on exFAT, FAT32, FUSE, tmpfs -> instant fallback to ftruncate
-    if keep_size:
-        return
-    if sys.platform == "win32" and cur_size < total_bytes:
-        _mark_windows_sparse(fd)
-    elif sys.platform == "darwin" and cur_size < total_bytes:
+    if sys.platform == "darwin" and cur_size < total_bytes:
         try:
             import fcntl
             import struct
 
             f_preallocate = getattr(fcntl, "F_PREALLOCATE", 42)
-            # struct fstore { unsigned int fst_flags; int fst_posmode; off_t fst_offset; off_t fst_length; off_t fst_bytesalloc; }
+            # F_PREALLOCATE reserves extents without inflating st_size (safe for both keep_size=True and False)
             fstore = struct.pack("Iiqqq", 0x00000002, 3, 0, int(total_bytes - cur_size), 0)
             try:
                 fcntl.fcntl(fd, f_preallocate, fstore)
@@ -496,6 +500,10 @@ def _fast_preallocate(fd: int, total_bytes: int, *, keep_size: bool = False) -> 
                 fcntl.fcntl(fd, f_preallocate, fstore_all)
         except Exception:
             pass
+    if keep_size:
+        return
+    if sys.platform == "win32" and cur_size < total_bytes:
+        _mark_windows_sparse(fd)
     if cur_size != total_bytes:
         try:
             os.ftruncate(fd, total_bytes)
@@ -524,10 +532,12 @@ def _allocated_disk_bytes(path: Path) -> int:
 def _win_allocated_disk_bytes(path: Path, st_size: int) -> int:
     """Return NTFS on-disk bytes via `GetCompressedFileSizeW` (sparse/compressed aware), clamped to `st_size`."""
     try:
-        win_dll_cls = getattr(ctypes, "WinDLL", None)
-        if not callable(win_dll_cls):
-            return 0
-        k32 = win_dll_cls("kernel32", use_last_error=True)
+        k32, _ = _get_win32_io_kernel32()
+        if k32 is None:
+            win_dll_cls = getattr(ctypes, "WinDLL", None)
+            if not callable(win_dll_cls):
+                return 0
+            k32 = win_dll_cls("kernel32", use_last_error=True)
         get_size = getattr(k32, "GetCompressedFileSizeW", None)
         if not callable(get_size):
             return 0

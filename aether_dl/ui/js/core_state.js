@@ -45,7 +45,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.8.10",
+      version: "1.8.11",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
@@ -535,12 +535,14 @@
       return `<button type="button" class="glass-btn subtle compact-btn" data-dl-act="stop-seeding" data-id="${esc(d.id)}" title="Finish torrent and stop seeding">${esc(t("dl.card.stop_seeding", "Stop Seeding"))}</button>`;
     }
     if (d.status === "downloading" || d.status === "queued") {
+      const moveTopLbl = t("ctx.move_top", "Move to Top of Queue");
+      const pauseLbl = t("inspector.pause", "Pause");
       const moveTopBtn = d.status === "queued"
-        ? `<button type="button" class="icon-btn dl-move-top-btn" data-dl-act="move-top" data-id="${esc(d.id)}" title="${esc(t("ctx.move_top", "Move to Top of Queue"))}">
+        ? `<button type="button" class="icon-btn dl-move-top-btn" data-dl-act="move-top" data-id="${esc(d.id)}" title="${esc(moveTopLbl)}" aria-label="${esc(moveTopLbl)}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 19V5m0 0-5 5m5-5 5 5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>`
         : "";
-      return `${moveTopBtn}<button type="button" class="icon-btn" data-dl-act="pause" data-id="${esc(d.id)}" title="${esc(t("inspector.pause", "Pause"))}">
+      return `${moveTopBtn}<button type="button" class="icon-btn" data-dl-act="pause" data-id="${esc(d.id)}" title="${esc(pauseLbl)}" aria-label="${esc(pauseLbl)}">
         <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
       </button>`;
     }
@@ -548,7 +550,8 @@
       if (d.engine === "webkit") {
         return `<button type="button" class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Re-verify &amp; capture inside AetherDL browser window">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button>`;
       }
-      return `<button type="button" class="icon-btn" data-dl-act="resume" data-id="${esc(d.id)}" title="${esc(t("inspector.resume", "Resume"))}">
+      const resumeLbl = t("inspector.resume", "Resume");
+      return `<button type="button" class="icon-btn" data-dl-act="resume" data-id="${esc(d.id)}" title="${esc(resumeLbl)}" aria-label="${esc(resumeLbl)}">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
       </button>`;
     }
@@ -556,14 +559,16 @@
       const capBtn = canVerifyInApp(d)
         ? `<button type="button" class="glass-btn subtle compact-btn" data-dl-act="verify-app" data-id="${esc(d.id)}" title="Verify / capture inside AetherDL browser window">${esc(t("dl.card.verify_in_app", "Verify in App"))}</button>`
         : "";
+      const retryLbl = t("inspector.retry", "Retry");
       const retryBtn = d.engine !== "webkit"
-        ? `<button type="button" class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="${esc(t("inspector.retry", "Retry"))}">
+        ? `<button type="button" class="icon-btn" data-dl-act="retry" data-id="${esc(d.id)}" title="${esc(retryLbl)}" aria-label="${esc(retryLbl)}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
           </button>`
         : "";
       return `${capBtn}${retryBtn}`;
     }
-    return `<button type="button" class="icon-btn" data-dl-act="open-file" data-id="${esc(d.id)}" title="${esc(t("inspector.open_file", "Open File"))}">
+    const openFileLbl = t("inspector.open_file", "Open File");
+    return `<button type="button" class="icon-btn" data-dl-act="open-file" data-id="${esc(d.id)}" title="${esc(openFileLbl)}" aria-label="${esc(openFileLbl)}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7m0-7L10 14"/><path d="M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6"/></svg>
     </button>`;
   }

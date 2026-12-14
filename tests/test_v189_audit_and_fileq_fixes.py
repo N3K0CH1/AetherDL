@@ -97,14 +97,17 @@ class TestV189CurlCffiAndFileqCapture(unittest.TestCase):
         # Streaming MUST pass curl_cffi's native (connect, read) tuple timeout (never curl_options on request(), which raises TypeError on curl_cffi 0.17+)
         self.assertEqual(captured_kwargs.get("timeout"), (8.0, 15.0))
         self.assertIsNone(captured_kwargs.get("accept_encoding"))
-        self.assertEqual(captured_kwargs.get("stream_buffer_chunks"), 256)
+        self.assertEqual(captured_kwargs.get("stream_buffer_chunks"), 32)
         self.assertNotIn("curl_options", captured_kwargs)
 
         sent_hdrs = {k.lower(): v for k, v in (captured_kwargs.get("headers") or {}).items()}
         self.assertEqual(sent_hdrs.get("sec-ch-ua"), '"Google Chrome";v="131"')
         self.assertEqual(sent_hdrs.get("sec-ch-ua-platform"), '"Linux"')
-        self.assertNotIn("sec-fetch-user", sent_hdrs)
-        self.assertNotIn("upgrade-insecure-requests", sent_hdrs)
+        # Nav-only headers are explicitly suppressed (None) on Range requests so curl_cffi default_headers cannot re-inject them
+        self.assertIsNone(sent_hdrs.get("sec-fetch-user"))
+        self.assertIsNone(sent_hdrs.get("upgrade-insecure-requests"))
+        self.assertIsNone(sent_hdrs.get("sec-fetch-mode"))
+        self.assertIsNone(sent_hdrs.get("sec-fetch-dest"))
         self.assertIn("Chrome/131.0.0.0", sent_hdrs.get("user-agent", ""))
         self.assertNotIn("HeadlessChrome", sent_hdrs.get("user-agent", ""))
         self.assertEqual(sent_hdrs.get("accept-language"), "en-US,en;q=0.9")

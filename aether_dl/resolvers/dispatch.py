@@ -9,10 +9,15 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-from ..debrid import is_debrid_only_host as _orig_is_debrid_only_host, unrestrict_link as _orig_unrestrict_link
+from ..debrid import (
+    is_debrid_only_host as _orig_is_debrid_only_host,
+    is_debrid_supported_host as _orig_is_debrid_supported_host,
+    unrestrict_link as _orig_unrestrict_link,
+)
 from ..mega_engine import MegaQuotaExceeded, resolve_mega_url as _orig_resolve_mega_url
 from ..models import GrabbedItem
 from ..net_utils import callable_accepts_kwarg
+from ..quotas import host_key_from_url
 from .cloud_shares import (
     _resolve_box_or_mailru_or_viking as _orig_resolve_box_or_mailru_or_viking,
     _resolve_gdrive as _orig_resolve_gdrive,
@@ -68,6 +73,19 @@ def _call_resolve_generic_direct(*args: Any, **kwargs: Any) -> list[GrabbedItem]
     return _disp("_resolve_generic_direct", _orig_resolve_generic_direct, "aether_dl.resolvers.common")(
         *args, **kwargs
     )
+
+
+def _call_is_debrid_supported(
+    url: str,
+    provider: str,
+    api_key: str,
+    *,
+    proxy_url: str | None = None,
+) -> bool | None:
+    sup_fn = _disp("is_debrid_supported_host", _orig_is_debrid_supported_host, "aether_dl.debrid")
+    if proxy_url and callable_accepts_kwarg(sup_fn, "proxy_url"):
+        return sup_fn(url, provider, api_key, proxy_url=proxy_url)
+    return sup_fn(url, provider, api_key)
 
 
 def _call_unrestrict_debrid(
@@ -184,7 +202,9 @@ def _resolve_file_host_inner(
     # Premium/Captcha-heavy hosters handled via optional Debrid account (bypasses proxy unless proxy_bypass_debrid=False)
     is_debrid_only_fn = _disp("is_debrid_only_host", _orig_is_debrid_only_host, "aether_dl.debrid")
     if is_debrid_only_fn(url):
-        if has_debrid:
+        if has_debrid and _call_is_debrid_supported(
+            url, debrid_provider, debrid_api_key, proxy_url=deb_proxy
+        ) is True:
             item = _call_unrestrict_debrid(
                 debrid_provider,
                 debrid_api_key,
@@ -192,15 +212,18 @@ def _resolve_file_host_inner(
                 proxy_url=deb_proxy,
             )
             if item:
+                if item.status == "error" and not item.host_key:
+                    item.host_key = host_key_from_url(url)
                 return [item]
-        return [
-            _make_error_item(
-                url,
-                host,
-                f"{host} requires interactive verification (CAPTCHA/timer) or Debrid. Click 'Verify in App' to download cleanly with ad-blocking, or configure a Debrid key in Settings.",
-                can_open_browser=True,
-            )
-        ]
+        err_item = _make_error_item(
+            url,
+            host,
+            f"{host} requires interactive verification (CAPTCHA/timer) or Debrid. Click 'Verify in App' to download cleanly with ad-blocking, or configure a Debrid key in Settings.",
+            can_open_browser=True,
+        )
+        if not err_item.host_key:
+            err_item.host_key = host_key_from_url(url)
+        return [err_item]
 
     res: list[GrabbedItem] | None = None
     p_kw = {"proxy_url": proxy_url} if proxy_url else {}
@@ -340,7 +363,9 @@ def _resolve_file_host_inner(
         elif _looks_like_nextcloud_url(parsed):
             res = _disp("_resolve_nextcloud", _orig_resolve_nextcloud, _cs)(url, cookies=cookies, **p_kw) or None
     except HostCooldownDetected as cd_exc:
-        if has_debrid:
+        if has_debrid and _call_is_debrid_supported(
+            url, debrid_provider, debrid_api_key, proxy_url=deb_proxy
+        ) is not False:
             debrid_item = _call_unrestrict_debrid(
                 debrid_provider,
                 debrid_api_key,
@@ -360,6 +385,9 @@ def _resolve_file_host_inner(
         and res[0].status == "error"
         and res[0].can_open_browser
         and has_debrid
+        and _call_is_debrid_supported(
+            url, debrid_provider, debrid_api_key, proxy_url=deb_proxy
+        ) is not False
     ):
         debrid_item = _call_unrestrict_debrid(
             debrid_provider,

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 import time
 from pathlib import Path
@@ -103,9 +104,8 @@ class AetherWindow(_GtkApplicationWindowBase):
 
         self.webview = WebKit.WebView(user_content_manager=ucm)
         ws = self.webview.get_settings()
-        ws.set_enable_developer_extras(True)
+        ws.set_enable_developer_extras(os.environ.get("AETHER_DEVTOOLS") == "1")
         ws.set_allow_file_access_from_file_urls(True)
-        ws.set_allow_universal_access_from_file_urls(True)
         ws.set_enable_smooth_scrolling(True)
 
         self.set_theme_bg(self.settings.theme)
@@ -743,9 +743,19 @@ class AetherApplication(_GtkApplicationBase):
         if args and self._window is not None:
             window = self._window
             resolved_items: list[tuple[str, str, str]] = []
+            seen_double_dash = False
             for arg in args:
                 raw_arg = str(arg or "")
-                low = raw_arg.strip().lower()
+                stripped = raw_arg.strip()
+                if not stripped:
+                    continue
+                if not seen_double_dash:
+                    if stripped == "--":
+                        seen_double_dash = True
+                        continue
+                    if stripped.startswith("-"):
+                        continue
+                low = stripped.lower()
                 if low.startswith(CLI_URL_PREFIXES):
                     resolved_items.append(("text", raw_arg, raw_arg))
                     continue
@@ -762,6 +772,8 @@ class AetherApplication(_GtkApplicationBase):
                     continue
                 else:
                     resolved_items.append(("text", raw_arg, raw_arg))
+            if not resolved_items:
+                return 0
 
             def _process_cli_args() -> None:
                 collected: list[str] = []

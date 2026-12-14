@@ -36,7 +36,10 @@ def _sanitize_route_label(label: str) -> str:
     """Ensure route_label never contains embedded proxy credentials."""
     if not label:
         return ""
-    cleaned = _URL_CREDS_RE.sub(r"\1", str(label))
+    s = str(label)
+    if "@" not in s and ":" not in s:
+        return s.strip()
+    cleaned = _URL_CREDS_RE.sub(r"\1", s)
     cleaned = _BARE_CREDS_RE.sub("", cleaned)
     cleaned = _IPV6_COLON_CREDS_RE.sub(r"\1:\2", cleaned)
     cleaned = _COLON_FOUR_CREDS_RE.sub(r"\1:\2", cleaned)

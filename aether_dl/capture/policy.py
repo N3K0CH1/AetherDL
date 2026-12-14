@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import locale
 import os
 import re
 import shutil
@@ -183,6 +184,8 @@ _PREINTERCEPT_SERVER_SUBDOMAIN_RE = re.compile(
 )
 _PREINTERCEPT_SAME_HOST_DL_RE = re.compile(r"^/download/([a-z0-9_-]{4,})/?$")
 _PREINTERCEPT_TRAILING_DL_RE = re.compile(r"^/[a-z0-9_-]{4,}/download/?$")
+_PREINTERCEPT_XFS_STORAGE_RE = re.compile(r"^/d/[a-z0-9_-]{12,}/([^/]+)$")
+_PREINTERCEPT_XFS_NON_FILE_TAILS: frozenset[str] = frozenset({"view", "edit", "preview", "share", "info", "embed", "watch"})
 _PREINTERCEPT_TOKEN_QUERY_KEYS = ("key", "token", "hash", "sig", "expires", "download", "attachment", "file")
 _PREINTERCEPT_CDN_HOSTS = (
     "drive.usercontent.google.com",
@@ -305,6 +308,8 @@ def is_known_ad_url(url: str) -> bool:
         return True
     if re.search(r"(?:^|\.)[a-z0-9]{7,}\.(?:shop|click|top|buzz)$", host):
         return True
+    if re.search(r"(?:^|[.-])(?:popunder|pop-?ads?|adserver|adtrack|adclick|clicktrack)(?:[.-]|$)", host):
+        return True
     return False
 
 
@@ -394,13 +399,20 @@ def is_preintercept_download_url(
     non_file_api_tail = path_low.endswith(("/info", "/thumbnail", "/preview", "/status", "/check"))
     if same_site and host != orig_host and is_server_sub and path_low != "/" and not non_file_api_tail:
         return True
-    if orig_host and host != orig_host and is_server_sub and not non_file_api_tail and (
+    if (not orig_host or host != orig_host) and is_server_sub and not non_file_api_tail and (
         "/dl/" in path_low or "/download" in path_low or "/d/" in path_low or "/get/" in path_low or "/cgi-bin/dl.cgi" in path_low or has_token_query
     ):
         return True
 
     if "/cgi-bin/dl.cgi/" in path_low or path_low.endswith("/cgi-bin/dl.cgi"):
         return True
+    m_xfs = _PREINTERCEPT_XFS_STORAGE_RE.match(path_low)
+    if m_xfs and not non_file_api_tail:
+        xfs_tail = m_xfs.group(1).strip().lower()
+        if xfs_tail and xfs_tail not in _PREINTERCEPT_XFS_NON_FILE_TAILS and (
+            is_server_sub or same_site or "." in xfs_tail
+        ):
+            return True
     if path_low.startswith(("/api/file/", "/api/files/")) and not non_file_api_tail:
         return True
     if same_site and orig_host:
@@ -449,6 +461,173 @@ def is_preintercept_download_url(
                 return True
 
     return False
+
+
+def is_safe_subframe_preintercept_url(url: str, primary_url: str, orig_url: str = "") -> bool:
+    """Return True when a Request-stage subframe/new-tab pre-intercept URL is unmistakably a file download (never an ad)."""
+    clean = (url or "").strip()
+    if not clean or is_known_ad_url(clean):
+        return False
+    parsed = urlparse(clean)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    path_low = (parsed.path or "/").lower()
+    if (
+        path_low.endswith(_PREINTERCEPT_BIN_EXTS)
+        or bool(re.search(r"\.(?:\d{3}|r\d{2})$", path_low))
+        or "/d/" in path_low
+        or "/dl/" in path_low
+        or "/cgi-bin/dl.cgi" in path_low
+        or "/download" in path_low
+    ):
+        return True
+    reg_target = _registrable_domain(host)
+    for ref in (primary_url, orig_url):
+        ref_host = (urlparse(ref or "").hostname or "").lower()
+        if ref_host and reg_target and reg_target == _registrable_domain(ref_host):
+            return True
+    return False
+
+
+def format_accept_language(raw: str) -> str:
+    """Format a browser `navigator.languages` / system locale string into a Chrome-style `Accept-Language` header."""
+    clean = str(raw or "").strip()
+    if not clean:
+        return ""
+    if ";q=" in clean.lower():
+        return clean
+    parts: list[str] = []
+    seen: set[str] = set()
+    for tok in clean.split(","):
+        t = tok.strip().split(".", 1)[0].split("@", 1)[0].replace("_", "-")
+        if not t or t.upper() in ("C", "POSIX"):
+            continue
+        if not re.match(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$", t):
+            continue
+        low = t.lower()
+        if low not in seen:
+            seen.add(low)
+            parts.append(t)
+        if "-" in t:
+            base = t.split("-", 1)[0]
+            if base.lower() not in seen:
+                seen.add(base.lower())
+                parts.append(base)
+        if len(parts) >= 4:
+            break
+    if not parts:
+        return ""
+    out = [parts[0]]
+    for idx, tag in enumerate(parts[1:], start=1):
+        q = max(1, 10 - idx)
+        out.append(f"{tag};q=0.{q}")
+    return ",".join(out)
+
+
+def default_accept_language() -> str:
+    """Derive a realistic default `Accept-Language` header from the OS locale (fallback `en-US,en;q=0.9`)."""
+    candidates: list[str] = []
+    try:
+        loc_code = locale.getlocale()[0]
+        if loc_code:
+            candidates.append(str(loc_code))
+    except Exception:
+        pass
+    for env_k in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        val = (os.environ.get(env_k) or "").strip()
+        if val:
+            candidates.append(val.replace(":", ","))
+    for cand in candidates:
+        formatted = format_accept_language(cand)
+        if formatted:
+            return formatted
+    return "en-US,en;q=0.9"
+
+
+def build_cdp_fetch_enable_params(*, handle_auth: bool = False) -> dict[str, Any]:
+    """Build CDP `Fetch.enable` parameters for Document + Other Request/Response interception."""
+    params: dict[str, Any] = {
+        "patterns": [
+            {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"},
+            {"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"},
+            {"urlPattern": "*", "resourceType": "Other", "requestStage": "Request"},
+            {"urlPattern": "*", "resourceType": "Other", "requestStage": "Response"},
+        ],
+    }
+    if handle_auth:
+        params["handleAuthRequests"] = True
+    return params
+
+
+def build_headless_ua_override(raw_ua: str) -> tuple[str, dict[str, Any]]:
+    """Return `(clean_ua, userAgentMetadata)` stripping HeadlessChrome for CDP `Emulation.setUserAgentOverride`."""
+    clean_ua = re.sub(r"HeadlessChrome/", "Chrome/", raw_ua or USER_AGENT)
+    m_ver = re.search(r"Chrome/(\d+)\.(\d+\.\d+\.\d+)", clean_ua)
+    maj_v = m_ver.group(1) if m_ver else "131"
+    full_v = f"{maj_v}.{m_ver.group(2)}" if m_ver else "131.0.0.0"
+    plat = "Windows" if sys.platform == "win32" else ("macOS" if sys.platform == "darwin" else "Linux")
+    ua_meta = {
+        "brands": [
+            {"brand": "Google Chrome", "version": maj_v},
+            {"brand": "Chromium", "version": maj_v},
+            {"brand": "Not_A Brand", "version": "24"},
+        ],
+        "fullVersionList": [
+            {"brand": "Google Chrome", "version": full_v},
+            {"brand": "Chromium", "version": full_v},
+            {"brand": "Not_A Brand", "version": "24.0.0.0"},
+        ],
+        "fullVersion": full_v,
+        "platform": plat,
+        "platformVersion": "6.0.0" if plat == "Linux" else "10.0.0",
+        "architecture": "x86",
+        "model": "",
+        "mobile": False,
+        "bitness": "64",
+    }
+    return clean_ua, ua_meta
+
+
+def build_capture_request_headers(
+    req_headers: dict[str, Any],
+    *,
+    ua: str,
+    referer: str,
+    cookie_hdr: str,
+    fallback_accept_language: str = "",
+) -> dict[str, str]:
+    """Build sanitized Chromium-coherent headers for native HTTP handoff (preserving Client Hints & Accept-Language)."""
+    extra_headers: dict[str, str] = {"User-Agent": re.sub(r"HeadlessChrome/", "Chrome/", ua or USER_AGENT)}
+    safe_map = {
+        "accept": "Accept",
+        "accept-language": "Accept-Language",
+        "sec-fetch-site": "Sec-Fetch-Site",
+        "sec-ch-ua": "Sec-CH-UA",
+        "sec-ch-ua-mobile": "Sec-CH-UA-Mobile",
+        "sec-ch-ua-platform": "Sec-CH-UA-Platform",
+    }
+    eff_referer = referer
+    for k, v in req_headers.items():
+        kl = str(k).lower()
+        sv = str(v or "").strip()
+        if not sv:
+            continue
+        if kl == "referer":
+            eff_referer = sv
+        elif kl == "user-agent":
+            extra_headers["User-Agent"] = re.sub(r"HeadlessChrome/", "Chrome/", sv)
+        elif kl in safe_map:
+            if kl == "sec-ch-ua":
+                sv = sv.replace("HeadlessChrome", "Google Chrome")
+            extra_headers[safe_map[kl]] = sv
+    if "Accept-Language" not in extra_headers:
+        extra_headers["Accept-Language"] = fallback_accept_language or default_accept_language()
+    if eff_referer:
+        extra_headers["Referer"] = eff_referer
+    if cookie_hdr:
+        extra_headers["Cookie"] = cookie_hdr
+    return extra_headers
 
 
 def _guess_preintercept_filename(url: str, orig_url: str) -> str:
@@ -1047,7 +1226,7 @@ def classify_cdp_response_download(
     is_attachment = "attachment" in cdisp_low
     is_html = ctype in ("text/html", "application/xhtml+xml")
     is_binary_mime = (
-        ctype.startswith(("application/", "video/", "audio/"))
+        ctype.startswith(("application/", "video/", "audio/", "binary/"))
         and ctype not in non_download_mimes
         and ctype != "application/pdf"
     )

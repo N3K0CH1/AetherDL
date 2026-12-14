@@ -27,31 +27,43 @@ class _ReconnectMixin:
 
     def _probe_direct_ip(self, probe_url: str | None = None) -> str:
         """Query current direct exit IP bypassing all proxies and environment proxy variables."""
-        target = str(probe_url or self._ip_probe_url or "https://api.ipify.org?format=json")
-        try:
-            with make_http_client(
-                proxy_url=None,
-                target_url=target,
-                trust_env=False,
-                follow_redirects=True,
-                timeout=httpx.Timeout(6.0, connect=4.0),
-            ) as client:
-                resp = client.get(target, headers={"Accept": "application/json, text/plain;q=0.9"})
-            if resp.status_code >= 400:
-                return ""
+        explicit = str(probe_url or "").strip()
+        if explicit:
+            candidates = (explicit,)
+        else:
+            primary = str(self._ip_probe_url or "https://api.ipify.org?format=json").strip()
+            candidates = (
+                (primary,)
+                if primary != "https://api.ipify.org?format=json"
+                else (primary, "https://icanhazip.com", "https://ifconfig.me/ip")
+            )
+        for target in candidates:
             try:
-                payload = resp.json()
-                if isinstance(payload, dict):
-                    raw_ip = payload.get("ip") or payload.get("origin") or payload.get("query") or ""
-                    clean_ip = str(raw_ip).split(",")[0].strip()[:64]
-                    if clean_ip:
-                        return clean_ip
+                with make_http_client(
+                    proxy_url=None,
+                    target_url=target,
+                    trust_env=False,
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(6.0, connect=4.0),
+                ) as client:
+                    resp = client.get(target, headers={"Accept": "application/json, text/plain;q=0.9"})
+                if resp.status_code >= 400:
+                    continue
+                try:
+                    payload = resp.json()
+                    if isinstance(payload, dict):
+                        raw_ip = payload.get("ip") or payload.get("origin") or payload.get("query") or ""
+                        clean_ip = str(raw_ip).split(",")[0].strip()[:64]
+                        if clean_ip:
+                            return clean_ip
+                except Exception:
+                    pass
+                txt = resp.text.strip().splitlines()[0].strip() if resp.text else ""
+                if txt:
+                    return redact_proxy_secrets(txt)[:64]
             except Exception:
-                pass
-            txt = resp.text.strip().splitlines()[0].strip() if resp.text else ""
-            return redact_proxy_secrets(txt)[:64]
-        except Exception:
-            return ""
+                continue
+        return ""
 
     @staticmethod
     def _is_item_resumable_across_reconnect(item: DownloadItem) -> bool:
@@ -400,6 +412,7 @@ class _ReconnectMixin:
                             woken.append(it)
                     if woken:
                         self.db.upsert_downloads_batch(woken)
+                        self._scheduler_wake.set()
 
                 msg = f"Reconnected successfully ({old_ip or 'offline'} -> {new_ip})"
                 result_ok = {
@@ -442,6 +455,8 @@ class _ReconnectMixin:
                             resumed_items.append(it_p)
                     if resumed_items:
                         self.db.upsert_downloads_batch(resumed_items)
+                        self._scheduler_wake.set()
+            self._scheduler_wake.set()
             self._emit_update(force=True)
 
     def test_reconnect(self, *, probe_url: str | None = None) -> dict[str, Any]:

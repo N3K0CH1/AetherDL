@@ -329,8 +329,12 @@ class TestV182LinuxHeadlessCaptureAndVerifiedPreintercept(unittest.TestCase):
                     )
                 )
                 self.assertEqual(len(opened_kwargs), 1)
-                self.assertTrue(opened_kwargs[0]["skip_preintercept"])
+                # Exact-URL bypass marks ONLY the failed resolved URL so fresh s2.fileq.net tokens still pre-intercept!
+                self.assertFalse(opened_kwargs[0]["skip_preintercept"])
                 self.assertTrue(opened_kwargs[0]["hidden_first"])
+                from aether_dl.capture.policy import is_preintercept_bypassed
+                self.assertTrue(is_preintercept_bypassed("https://fs3.fileq.net/d/tok/G-RJ01555449-OB.rar"))
+                self.assertFalse(is_preintercept_bypassed("https://s2.fileq.net/d/newtok/G-RJ01555449-OB.rar"))
             finally:
                 bridge.shutdown()
                 dm.shutdown()

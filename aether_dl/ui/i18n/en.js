@@ -624,7 +624,32 @@
       "toast.pw_none_saved": "{name} is encrypted and no Archive Passwords are saved yet.",
       "toast.sha_copied": "SHA-256 digest copied to clipboard",
       "toast.url_copied": "URL copied to clipboard",
-      "settings.browser.none_sub": "No verification browser found — install Google Chrome, Microsoft Edge, or Brave to verify protected links in-app"
+      "settings.browser.none_sub": "No verification browser found — install Google Chrome, Microsoft Edge, or Brave to verify protected links in-app",
+      "omnibar.engine_title": "Universal Link Engine",
+      "omnibar.probing_title": "Probing links in background",
+      "omnibar.paste_grab_title": "Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)",
+      "omnibar.grab_links_title": "Inspect & pick formats in LinkGrabber (Enter)",
+      "omnibar.download_now_title": "Start downloading immediately (Ctrl+Shift+Enter)",
+      "cat.clear_filter_title": "Click to clear category filter",
+      "dl.sort_title": "Sort transfers",
+      "dl.retry_failed_title": "Re-queue all failed transfers",
+      "dl.start_all_title": "Start or resume all transfers (F5)",
+      "dl.pause_all_title": "Pause all active transfers (F6)",
+      "grabber.batch_fmt_title": "Set quality for all media links",
+      "grabber.fastest_first_title": "Move Debrid & fast uncapped mirrors to the top",
+      "grabber.folder_all_title": "Set destination folder for all staged items",
+      "grabber.retry_failed_title": "Re-analyze all failed extraction cards",
+      "grabber.clear_errors_title": "Remove all failed extraction cards",
+      "history.sort_title": "Sort completed",
+      "quotas.auto_resume_title": "Automatically resume quota-paused downloads once timer expires",
+      "settings.pw.mask_title": "Reveal or mask saved passwords",
+      "settings.debrid.toggle_key_title": "Show or hide API key",
+      "telemetry.slots_title": "Click to configure Max Concurrent Downloads",
+      "telemetry.speed_title": "Click to configure Speed Limit",
+      "telemetry.proxy_title": "Proxy routing active — click to configure Proxies & Capture",
+      "telemetry.debrid_title": "Debrid active — click to configure",
+      "telemetry.quota_title": "View active host cooldowns",
+      "cmd.close_title": "Close (Esc)"
     }
   });
 })(typeof globalThis !== "undefined" ? globalThis : window);

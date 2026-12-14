@@ -150,6 +150,7 @@ class DownloadManager(
         self._peak_speed_bps: float = 0.0
         self._stop_manager = threading.Event()
         self._scheduler_wake = threading.Event()
+        self._force_queued_ids: set[str] = set()
         self._on_archive_passwords_changed: Callable[[str], None] | None = None
         self._last_broadcast = 0.0
 
@@ -670,7 +671,14 @@ class DownloadManager(
                 h = _normalize_infohash_hex(str(parse_magnet_url(cand).get("info_hash") or ""))
                 if h:
                     return h
-        b64_data = load_torrent_b64_from_resolved(item.resolved_url or "")
+        # Fast O(1) stem extraction for `torrent-file://.../<40_or_64_hex>.torrent` (avoids disk read + bdecode under _lock)
+        res_u = str(item.resolved_url or "")
+        if res_u.startswith("torrent-file://"):
+            tf_stem = Path(res_u[len("torrent-file://") :]).stem
+            h_stem = _normalize_infohash_hex(tf_stem)
+            if h_stem:
+                return h_stem
+        b64_data = load_torrent_b64_from_resolved(res_u)
         if b64_data:
             try:
                 meta = parse_torrent_bytes(base64.b64decode(b64_data))
@@ -778,12 +786,17 @@ class DownloadManager(
                 item.quota_reset_at = 0.0
                 if item.host_key and self._earliest_item_cooldown(item) > 0.0:
                     self.quotas.clear_cooldown(item.host_key)
-                if download_id in self._active_threads and self._active_threads[download_id].is_alive():
-                    # Previous worker is still unwinding from pause; queue with top priority so scheduler starts it immediately
+                if self._reconnect_pending or (
+                    download_id in self._active_threads and self._active_threads[download_id].is_alive()
+                ):
+                    # Reconnect is in flight or previous worker is still unwinding; queue with force-start override
+                    # so scheduler launches it immediately once safe (even if max_concurrent slots are full).
                     item.status = "queued"
+                    self._force_queued_ids.add(download_id)
                     self.db.upsert_download(item)
                     early_emit = True
                 else:
+                    self._force_queued_ids.discard(download_id)
                     pause_ev = threading.Event()
                     cancel_ev = threading.Event()
                     self._pause_flags[item.id] = pause_ev
@@ -798,6 +811,8 @@ class DownloadManager(
                     )
                     self._active_threads[item.id] = worker
                     worker.start()
+        if early_emit:
+            self._scheduler_wake.set()
         self._emit_update(force=True)
         if early_emit:
             return
@@ -1094,7 +1109,7 @@ class DownloadManager(
                 rpc.remove(torrent_gid, delete_files=delete_file)
             except TypeError:
                 rpc.remove(torrent_gid)
-        if part_path and part_path.exists():
+        if part_path and part_path.exists() and not (os.name == "nt" and has_live_worker):
             try:
                 _safe_unlink(part_path)
             except OSError:
@@ -1232,6 +1247,7 @@ class DownloadManager(
                 removed = self._items.pop(did, None)
                 if removed and (removed.resolved_url or "").startswith("torrent-file://"):
                     candidate_refs.append(removed.resolved_url[len("torrent-file://") :])
+            still_in_use: set[str] = set()
             if candidate_refs:
                 still_in_use = {
                     it.resolved_url[len("torrent-file://") :]
@@ -1457,19 +1473,36 @@ class DownloadManager(
                         if (it_a := self._items.get(did)) is not None and it_a.status not in ("seeding", "extracting")
                     )
                     slots = max(0, self.settings.max_concurrent - active_count)
-                    if slots > 0 and not self._reconnect_pending:
-                        queued = sorted(
-                            (
-                                i
-                                for i in self._items.values()
-                                if i.status == "queued"
-                                and i.id not in self._active_threads
-                                and not (i.host_key and self._earliest_item_cooldown(i) > 0.0)
-                            ),
-                            key=lambda x: (-x.priority, x.created_at),
-                        )
+                    if not self._reconnect_pending:
+                        forced_ready = [
+                            self._items[fid]
+                            for fid in list(self._force_queued_ids)
+                            if fid in self._items
+                            and self._items[fid].status == "queued"
+                            and fid not in self._active_threads
+                        ]
+                        for fid in list(self._force_queued_ids):
+                            it_f = self._items.get(fid)
+                            if it_f is None or it_f.status != "queued":
+                                self._force_queued_ids.discard(fid)
+                        to_launch: list[DownloadItem] = list(forced_ready)
+                        forced_ids_set = {it.id for it in forced_ready}
+                        if slots > 0:
+                            queued = sorted(
+                                (
+                                    i
+                                    for i in self._items.values()
+                                    if i.status == "queued"
+                                    and i.id not in self._active_threads
+                                    and i.id not in forced_ids_set
+                                    and not (i.host_key and self._earliest_item_cooldown(i) > 0.0)
+                                ),
+                                key=lambda x: (-x.priority, x.created_at),
+                            )
+                            to_launch.extend(queued[:slots])
                         started_items: list[DownloadItem] = []
-                        for item in queued[:slots]:
+                        for item in to_launch:
+                            self._force_queued_ids.discard(item.id)
                             pause_ev = threading.Event()
                             cancel_ev = threading.Event()
                             self._pause_flags[item.id] = pause_ev

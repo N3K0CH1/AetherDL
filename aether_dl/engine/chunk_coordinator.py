@@ -91,6 +91,12 @@ class ChunkPoolCoordinator:
         with self.lock:
             self.cond.notify_all()
 
+    def register_claimed_chunks_locked(self, chunk_ids: Iterable[int]) -> None:
+        """Record claim timestamps for dynamically spawned chunks so pre-first-byte stall rescue covers them."""
+        now = time.monotonic()
+        for cid in chunk_ids:
+            self.chunk_claimed_ts.setdefault(int(cid), now)
+
     def has_other_alive_workers_locked(self, worker_id: int) -> bool:
         """Return True if at least one peer worker other than `worker_id` is still alive (caller holds `self.lock`)."""
         for wid in self.alive_workers:
@@ -193,18 +199,9 @@ class ChunkPoolCoordinator:
         *,
         bisect_fn: Callable[..., int | None] = _try_bisect_straggler,
     ) -> int | None:
-        """Bisect the largest remaining active chunk (caller holds `self.lock`), with stalled-straggler rescue."""
-        kw: dict[str, object] = {"in_flight_end": self.in_flight_end}
-        if self.min_split_bytes is not None:
-            kw["min_split_bytes"] = self.min_split_bytes
-        if self.max_total_chunks is not None:
-            kw["max_total_chunks"] = self.max_total_chunks
-        new_id = bisect_fn(self.chunks, **kw)
-        if new_id is not None:
-            self.bisect_version += 1
-            return new_id
-        # Adaptive slow/stalled straggler rescue: if a chunk with >= 512 KiB left is stalled >= 2.5s
-        # or dripping < 15% of active peer speed (ETA > 2.5s), bisect down to 512 KiB.
+        """ETA-aware, speed-weighted straggler bisection (caller holds `self.lock`), prioritizing stalled/slow chunks."""
+        max_chunks = self.max_total_chunks or 128
+        min_split = self.min_split_bytes if self.min_split_bytes is not None else DYNAMIC_SPLIT_MIN_BYTES
         is_default_bisector = bisect_fn is _try_bisect_straggler or (
             getattr(bisect_fn, "__name__", "") == "_try_bisect_straggler"
             and _resolve_facade_attr(
@@ -216,42 +213,112 @@ class ChunkPoolCoordinator:
             )
             is _try_bisect_straggler
         )
-        if is_default_bisector and len(self.chunks) < (self.max_total_chunks or 128):
-            now = time.monotonic()
-            # Use ALL observed chunk speeds (not only currently claimed ones) so the final 1-straggler
-            # tail still compares against fast peer workers that just finished!
-            observed_speeds = sorted(sp for sp in self.chunk_speed_ewma.values() if sp > 0.0)
-            ref_sp = observed_speeds[len(observed_speeds) // 2] if observed_speeds else 0.0
-            stalled_idx = -1
-            stalled_rem = 0
+        if not is_default_bisector:
+            kw: dict[str, object] = {"in_flight_end": self.in_flight_end}
+            if self.min_split_bytes is not None:
+                kw["min_split_bytes"] = self.min_split_bytes
+            if self.max_total_chunks is not None:
+                kw["max_total_chunks"] = self.max_total_chunks
+            new_id = bisect_fn(self.chunks, **kw)
+            if new_id is not None:
+                self.bisect_version += 1
+            return new_id
+
+        if len(self.chunks) >= max_chunks:
+            return None
+
+        now = time.monotonic()
+        observed_speeds = sorted(sp for sp in self.chunk_speed_ewma.values() if sp > 0.0)
+        ref_sp = observed_speeds[len(observed_speeds) // 2] if observed_speeds else 0.0
+        has_speed_telemetry = bool(observed_speeds)
+
+        # Priority 1: Rescuing stalled chunks (post-first-byte >= 2.0s or pre-first-byte >= 4.0s) down to 64 KiB.
+        stalled_idx = -1
+        stalled_rem = 0
+        stalled_min = min(64 * 1024, max(2, min_split))
+        for idx, ch in enumerate(self.chunks):
+            eff_cur = max(ch["current"], self.in_flight_end.get(idx, 0))
+            rem = (ch["end"] - eff_cur) + 1
+            if rem < stalled_min:
+                continue
+            last_ts = self.chunk_last_byte_ts.get(idx)
+            claimed_ts = self.chunk_claimed_ts.get(idx)
+            is_stalled = (last_ts is not None and (now - last_ts) >= 2.0) or (
+                last_ts is None and claimed_ts is not None and (now - claimed_ts) >= 4.0
+            )
+            if is_stalled and rem > stalled_rem:
+                stalled_rem = rem
+                stalled_idx = idx
+
+        if stalled_idx >= 0:
+            victim = self.chunks[stalled_idx]
+            cur = max(victim["current"], self.in_flight_end.get(stalled_idx, 0))
+            old_end = victim["end"]
+            rem = (old_end - cur) + 1
+            # Steal 75% of a stalled chunk in one shot (leave at least 32 KiB / 1 byte for victim in case it recovers).
+            victim_share = max(1, min(rem // 2, max(32 * 1024, rem // 4)))
+            mid = cur + victim_share
+            if cur < mid <= old_end:
+                victim["end"] = mid - 1
+                rid = len(self.chunks)
+                self.chunks.append({"id": rid, "start": mid, "end": old_end, "current": mid})
+                self.bisect_version += 1
+                return rid
+
+        # Priority 2: When speed telemetry is active, pick highest-ETA candidate (skipping hot sockets finishing < 0.5s)
+        # and use speed-weighted proportional splits so slow/dripping stragglers are rescued in 1-2 hops.
+        if has_speed_telemetry:
+            best_idx = -1
+            best_eta = 0.0
+            best_sp = 0.0
+            drip_min = min(256 * 1024, max(2, min_split))
             for idx, ch in enumerate(self.chunks):
                 eff_cur = max(ch["current"], self.in_flight_end.get(idx, 0))
                 rem = (ch["end"] - eff_cur) + 1
-                if rem < 256 * 1024:
+                if rem < drip_min:
                     continue
-                last_ts = self.chunk_last_byte_ts.get(idx)
-                claimed_ts = self.chunk_claimed_ts.get(idx)
                 sp = self.chunk_speed_ewma.get(idx, 0.0)
-                # Detect both post-first-byte stalls (>= 2.5s) AND hung pre-first-byte connect/TTFB stalls (>= 5.0s)
-                is_stalled = (last_ts is not None and (now - last_ts) >= 2.5) or (
-                    last_ts is None and claimed_ts is not None and (now - claimed_ts) >= 5.0
-                )
-                is_dripping = ref_sp > 0.0 and sp > 0.0 and sp < (0.20 * ref_sp) and (rem / sp) > 2.0
-                if (is_stalled or is_dripping) and rem > stalled_rem:
-                    stalled_rem = rem
-                    stalled_idx = idx
-            if stalled_idx >= 0:
-                victim = self.chunks[stalled_idx]
-                cur = max(victim["current"], self.in_flight_end.get(stalled_idx, 0))
+                is_dripping = ref_sp > 0.0 and sp > 0.0 and sp < (0.25 * ref_sp) and (rem / sp) > 1.5
+                if rem < min_split and not is_dripping:
+                    continue
+                eff_sp = sp if sp > 0.0 else ref_sp
+                eta = rem / max(eff_sp, 1.0)
+                # Do not tear down a warm socket that will finish in < 0.5s before a new Range TTFB even lands!
+                if sp > 0.0 and len(observed_speeds) >= 2 and eta < 0.5 and not is_dripping:
+                    continue
+                if eta > best_eta:
+                    best_eta = eta
+                    best_idx = idx
+                    best_sp = sp
+            if best_idx >= 0:
+                victim = self.chunks[best_idx]
+                cur = max(victim["current"], self.in_flight_end.get(best_idx, 0))
                 old_end = victim["end"]
-                mid = cur + ((old_end - cur + 1) // 2)
+                rem = (old_end - cur) + 1
+                if best_sp > 0.0 and ref_sp > best_sp * 1.5:
+                    prop_share = int(rem * best_sp / (best_sp + ref_sp))
+                    victim_share = max(1, min(rem // 2, max(64 * 1024, rem // 8, prop_share)))
+                else:
+                    victim_share = rem // 2
+                mid = cur + victim_share
                 if cur < mid <= old_end:
                     victim["end"] = mid - 1
                     rid = len(self.chunks)
                     self.chunks.append({"id": rid, "start": mid, "end": old_end, "current": mid})
                     self.bisect_version += 1
                     return rid
-        return None
+            return None
+
+        # Priority 3: Cold-start / unit-test fallback without speed telemetry yet -> standard 50/50 largest split.
+        kw_cold: dict[str, object] = {
+            "in_flight_end": self.in_flight_end,
+            "min_split_bytes": min_split,
+            "max_total_chunks": max_chunks,
+        }
+        new_id = bisect_fn(self.chunks, **kw_cold)
+        if new_id is not None:
+            self.bisect_version += 1
+        return new_id
 
     def yield_chunk_to_peer_locked(self, worker_id: int, chunk_idx: int, *, allow: bool = True) -> bool:
         """Hand `chunk_idx` back to `pending_queue` if at least one peer worker is alive (caller holds `self.lock`)."""

@@ -61,6 +61,7 @@ class Database:
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.execute("PRAGMA cache_size=-8000;")
+            self._conn.execute("PRAGMA mmap_size=67108864;")
             # Restrict WAL/SHM sidecar permissions too (they hold proxy passwords, debrid keys & cookies)
             for suffix in ("", "-wal", "-shm"):
                 p_sec = Path(f"{self.db_path}{suffix}")
@@ -192,6 +193,14 @@ class Database:
                 """
             )
             self._conn.commit()
+            # Restrict WAL/SHM sidecar permissions AFTER first commit (fresh installs create -wal/-shm during commit)
+            for suffix in ("", "-wal", "-shm"):
+                p_sec = Path(f"{self.db_path}{suffix}")
+                if p_sec.exists():
+                    try:
+                        os.chmod(p_sec, 0o600)
+                    except OSError:
+                        pass
 
     def _init_host_cooldowns_schema(self) -> None:
         """Create or safely migrate host_cooldowns to composite PRIMARY KEY (host_key, route_id)."""
@@ -339,6 +348,14 @@ class Database:
                 """
             )
             self._conn.commit()
+            # Restrict WAL/SHM sidecar permissions AFTER first commit (fresh installs create -wal/-shm during commit)
+            for suffix in ("", "-wal", "-shm"):
+                p_sec = Path(f"{self.db_path}{suffix}")
+                if p_sec.exists():
+                    try:
+                        os.chmod(p_sec, 0o600)
+                    except OSError:
+                        pass
 
     def close(self) -> None:
         with self._lock:

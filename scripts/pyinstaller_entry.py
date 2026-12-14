@@ -70,13 +70,23 @@ def _try_wrap_win32_std_handle(k32: Any, std_id: int) -> Any:
         return None
 
 
+def _has_cli_info_flag(argv: list[str]) -> bool:
+    """Return True if a CLI info flag appears before the `--` end-of-options delimiter."""
+    cli_info_flags = ("--version", "-V", "--help", "-h")
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in cli_info_flags:
+            return True
+    return False
+
+
 def _ensure_valid_stdio() -> None:
     """Attach parent console or redirected pipe for CLI flags under `console=False` and guard `None` streams."""
-    cli_info_flags = ("--version", "-V", "--help", "-h")
     if (
         sys.platform == "win32"
         and sys.stdout is None
-        and any(arg in cli_info_flags for arg in sys.argv[1:])
+        and _has_cli_info_flag(sys.argv[1:])
     ):
         windll = getattr(ctypes, "windll", None)
         if windll is not None and hasattr(windll, "kernel32"):

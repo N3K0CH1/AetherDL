@@ -192,6 +192,14 @@ class LibtorrentSessionManager:
                 "peer_connect_timeout": 8,
                 "request_timeout": 20,
                 "rate_limit_ip_overhead": False,
+                "strict_end_game_mode": False,
+                "allow_multiple_connections_per_ip": True,
+                "smooth_connects": False,
+                "max_concurrent_http_announces": 75,
+                "inactivity_timeout": 30,
+                "no_atime_storage": True,
+                "max_peerlist_size": 4000,
+                "request_queue_time": 3,
                 "alert_mask": 0,
             }
             if sys.platform == "win32":
@@ -472,6 +480,7 @@ class LibtorrentSessionManager:
             meta_done_gids = self._meta_processed_gids
             need_seq = gid in self._sequential_gids and gid not in self._seq_applied_gids
             need_save = gid not in self._saved_meta_gids and gid not in self._private_gids
+            raw_meta_to_save: bytes | None = None
             if has_meta and (gid not in meta_done_gids or not bt_name or need_seq or need_save):
                 try:
                     ti_obj = handle.torrent_file()
@@ -484,7 +493,7 @@ class LibtorrentSessionManager:
                         if gid in self._sequential_gids and gid not in self._seq_applied_gids and lt is not None:
                             self._seq_applied_gids.add(gid)
                             self._enable_sequential(handle, lt)
-                        # Cache public P2P-resolved metadata to disk once so future resumes/re-adds are instant
+                        # Cache public P2P-resolved metadata to disk OUTSIDE self._lock so future resumes are instant
                         if (
                             gid not in self._saved_meta_gids
                             and gid not in self._private_gids
@@ -495,7 +504,7 @@ class LibtorrentSessionManager:
                             try:
                                 raw_gen = lt.bencode(lt.create_torrent(ti_obj).generate())
                                 if isinstance(raw_gen, bytes) and raw_gen and not _is_raw_torrent_private(raw_gen):
-                                    save_torrent_bytes_to_disk(raw_gen, overwrite=False)
+                                    raw_meta_to_save = raw_gen
                             except Exception:
                                 pass
                         meta_done_gids.add(gid)
@@ -519,7 +528,7 @@ class LibtorrentSessionManager:
             else:
                 a_status = "active"
 
-            return _normalized_bt_status(
+            result_dict = _normalized_bt_status(
                 gid=gid,
                 status=a_status,
                 total_bytes=total,
@@ -531,6 +540,12 @@ class LibtorrentSessionManager:
                 seeders=seeders,
                 name=bt_name,
             )
+        if raw_meta_to_save:
+            try:
+                save_torrent_bytes_to_disk(raw_meta_to_save, overwrite=False)
+            except Exception:
+                pass
+        return result_dict
 
     def pause(self, gid: str) -> None:
         with self._lock:

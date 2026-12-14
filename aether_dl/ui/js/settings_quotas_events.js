@@ -364,8 +364,11 @@
     // ---------------- Host Quotas Workspace Controls ----------------
     $$("#view-quotas .quota-filter-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
-        $$("#view-quotas .quota-filter-pill").forEach((p) => p.classList.remove("active"));
-        btn.classList.add("active");
+        $$("#view-quotas .quota-filter-pill").forEach((p) => {
+          const isAct = p === btn;
+          p.classList.toggle("active", isAct);
+          p.setAttribute("aria-pressed", isAct ? "true" : "false");
+        });
         state.quotaFilter = btn.dataset.qfilter || "all";
         renderQuotasView();
       });
@@ -394,7 +397,11 @@
           state.quotaFilter = "all";
           state.searchQuotas = "";
           if ($("#search-quotas")) $("#search-quotas").value = "";
-          $$("#view-quotas .quota-filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.qfilter === "all"));
+          $$("#view-quotas .quota-filter-pill").forEach((p) => {
+            const isAct = p.dataset.qfilter === "all";
+            p.classList.toggle("active", isAct);
+            p.setAttribute("aria-pressed", isAct ? "true" : "false");
+          });
           renderQuotasView();
           return;
         }

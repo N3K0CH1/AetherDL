@@ -7,35 +7,57 @@ setlocal EnableExtensions
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 
-if defined PYTHONPATH (
-    set "PYTHONPATH=%SCRIPT_DIR%;%PYTHONPATH%"
-) else (
-    set "PYTHONPATH=%SCRIPT_DIR%"
-)
+if defined PYTHONPATH goto :append_pypath
+set "PYTHONPATH=%SCRIPT_DIR%"
+goto :check_args
 
+:append_pypath
+set "PYTHONPATH=%SCRIPT_DIR%;%PYTHONPATH%"
+
+:check_args
 set "USE_CONSOLE=0"
-if /i "%~1"=="--version" set "USE_CONSOLE=1"
-if /i "%~1"=="-V" set "USE_CONSOLE=1"
-if /i "%~1"=="--help" set "USE_CONSOLE=1"
-if /i "%~1"=="-h" set "USE_CONSOLE=1"
+setlocal EnableDelayedExpansion
+set "ARG1=%~1"
+if /i "!ARG1!"=="--version" set "USE_CONSOLE=1"
+if /i "!ARG1!"=="-V" set "USE_CONSOLE=1"
+if /i "!ARG1!"=="--help" set "USE_CONSOLE=1"
+if /i "!ARG1!"=="-h" set "USE_CONSOLE=1"
+endlocal & set "USE_CONSOLE=%USE_CONSOLE%"
 
 if exist "%SCRIPT_DIR%\.venv\Scripts\python.exe" goto :run_venv
 
+if "%USE_CONSOLE%"=="0" (
+    where pyw >nul 2>nul
+    if not errorlevel 1 goto :run_pyw
+)
 where py >nul 2>nul
-if %ERRORLEVEL% EQU 0 goto :run_py
+if not errorlevel 1 goto :run_py
 
+if "%USE_CONSOLE%"=="0" (
+    where pythonw >nul 2>nul
+    if not errorlevel 1 goto :run_pythonw
+)
 python -m aether_dl.main %*
 exit /b %ERRORLEVEL%
 
 :run_venv
 set "PATH=%SCRIPT_DIR%\.venv\Scripts;%PATH%"
-if "%USE_CONSOLE%"=="0" if exist "%SCRIPT_DIR%\.venv\Scripts\pythonw.exe" (
-    start "" "%SCRIPT_DIR%\.venv\Scripts\pythonw.exe" -m aether_dl.main %*
-    exit /b 0
-)
+if "%USE_CONSOLE%"=="0" if exist "%SCRIPT_DIR%\.venv\Scripts\pythonw.exe" goto :run_venv_gui
 "%SCRIPT_DIR%\.venv\Scripts\python.exe" -m aether_dl.main %*
+exit /b %ERRORLEVEL%
+
+:run_venv_gui
+start "" "%SCRIPT_DIR%\.venv\Scripts\pythonw.exe" -m aether_dl.main %*
+exit /b %ERRORLEVEL%
+
+:run_pyw
+start "" pyw -3 -m aether_dl.main %*
 exit /b %ERRORLEVEL%
 
 :run_py
 py -3 -m aether_dl.main %*
+exit /b %ERRORLEVEL%
+
+:run_pythonw
+start "" pythonw -m aether_dl.main %*
 exit /b %ERRORLEVEL%

@@ -373,6 +373,9 @@
       const hasQuotaFilter = state.quotaFilter !== "all" || !!q;
       container.innerHTML = `
         <div class="empty-state glass-surface" style="grid-column:1 / -1">
+          <div class="empty-orb">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2a10 10 0 1 0 10 10H12V2Z" stroke-linejoin="round"/><path d="M21.2 8.2A10 10 0 0 0 15.8 2.8" stroke-linecap="round"/></svg>
+          </div>
           <h3>${esc(t("quotas.empty_title", "No Matching File Hosts"))}</h3>
           <p>${esc(t("quotas.empty_desc", "Adjust your Host Quotas filter or search query to inspect rolling device usage and cooldown timers."))}</p>
           ${hasQuotaFilter ? `<div class="empty-actions"><button class="glass-btn subtle" data-quota-reset-filter="1" type="button">${esc(t("quotas.reset_filter", "Reset Filter"))}</button></div>` : ""}

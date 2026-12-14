@@ -464,31 +464,35 @@ class _ArchiveAndWebKitMixin:
         """If finished_path is part of a multi-part archive and all sibling items completed, return volume 1."""
         save_dir = finished_path.parent
         dir_res = str(save_dir.resolve()) if save_dir.exists() else str(save_dir)
-        resolved_cache: dict[str, str] = {}
+        # Snapshot raw item metadata quickly under _lock so Path.resolve() & iterdir() run OUTSIDE global _lock
         with self._lock:
-            same_dir_items: list[tuple[str, DownloadItem]] = []
-            for did, it in self._items.items():
-                sd = it.save_dir
-                it_dir = resolved_cache.get(sd)
-                if it_dir is None:
-                    p = Path(sd)
-                    it_dir = str(p.resolve()) if p.exists() else sd
-                    resolved_cache[sd] = it_dir
-                if it_dir == dir_res:
-                    same_dir_items.append((did, it))
-            sibling_names = {it.filename or "" for _did, it in same_dir_items}
-            info = self._split_set_key_for_name(finished_path.name, save_dir, sibling_names)
-            if info is None:
+            raw_items = [
+                (did, it.save_dir, it.filename or "", it.status, did in self._downloaded_ready_ids)
+                for did, it in self._items.items()
+            ]
+        resolved_cache: dict[str, str] = {}
+        same_dir_items: list[tuple[str, str, str, bool]] = []
+        for did, sd, fname, status, is_ready in raw_items:
+            it_dir = resolved_cache.get(sd)
+            if it_dir is None:
+                p = Path(sd)
+                it_dir = str(p.resolve()) if p.exists() else sd
+                resolved_cache[sd] = it_dir
+            if it_dir == dir_res:
+                same_dir_items.append((did, fname, status, is_ready))
+        sibling_names = {fname for _did, fname, _st, _rdy in same_dir_items}
+        info = self._split_set_key_for_name(finished_path.name, save_dir, sibling_names)
+        if info is None:
+            return None
+        base_key, _vol = info
+        for did, fname, status, is_ready in same_dir_items:
+            if exclude_download_id and did == exclude_download_id:
+                continue
+            it_info = self._split_set_key_for_name(fname, save_dir, sibling_names)
+            if it_info is None or it_info[0] != base_key:
+                continue
+            if status not in ("completed", "extracting") and not is_ready:
                 return None
-            base_key, _vol = info
-            for did, it in same_dir_items:
-                if exclude_download_id and did == exclude_download_id:
-                    continue
-                it_info = self._split_set_key_for_name(it.filename or "", save_dir, sibling_names)
-                if it_info is None or it_info[0] != base_key:
-                    continue
-                if it.status not in ("completed", "extracting") and did not in self._downloaded_ready_ids:
-                    return None
         # Find volume 1 on disk in save_dir (handles .part1.rar, .001, and old-style .rar + .r00)
         try:
             disk_entries = [p for p in save_dir.iterdir() if p.is_file()]
@@ -616,59 +620,65 @@ class _ArchiveAndWebKitMixin:
             except Exception:
                 pre_detected_enc = None
 
+        removed_mid_promote = False
         with self._lock:
             item = self._items.get(download_id)
             if not item:
-                return
-            if actual_size <= 0:
-                actual_size = item.downloaded_bytes
-            item.filename = final_target.name
-            item.category = infer_category(final_target.name)
-            item.extra_headers = _scrub_cookie_header(item.extra_headers)
-            item.total_bytes = actual_size if actual_size > 0 else item.total_bytes
-            item.downloaded_bytes = item.total_bytes
-            item.speed_bps = 0.0
-            item.eta_seconds = 0
-            host_key = item.host_key
-            same_dir_names = {
-                it.filename or ""
-                for it in self._items.values()
-                if it.save_dir == item.save_dir
-            }
-            split_info = self._split_set_key_for_name(
-                final_target.name,
-                final_target.parent,
-                same_dir_names,
-            )
-            extract_target: Path | None = None
-            extract_set_key = ""
-            if bool(item.auto_extract) and final_target.is_file() and _is_extractable_archive_name(final_target.name):
-                if split_info is None:
-                    set_k = str(final_target.resolve())
-                    if set_k not in self._extracting_sets:
-                        self._extracting_sets.add(set_k)
-                        extract_set_key = set_k
-                        extract_target = final_target
-                else:
-                    set_k = f"{final_target.parent.resolve()}::{split_info[0]}"
-                    if set_k not in self._extracting_sets:
-                        cand_v1 = self._find_ready_multipart_volume1(final_target, exclude_download_id=download_id)
-                        if cand_v1 is not None:
+                removed_mid_promote = True
+            else:
+                if actual_size <= 0:
+                    actual_size = item.downloaded_bytes
+                item.filename = final_target.name
+                item.category = infer_category(final_target.name)
+                item.extra_headers = _scrub_cookie_header(item.extra_headers)
+                item.total_bytes = actual_size if actual_size > 0 else item.total_bytes
+                item.downloaded_bytes = item.total_bytes
+                item.speed_bps = 0.0
+                item.eta_seconds = 0
+                host_key = item.host_key
+                same_dir_names = {
+                    it.filename or ""
+                    for it in self._items.values()
+                    if it.save_dir == item.save_dir
+                }
+                split_info = self._split_set_key_for_name(
+                    final_target.name,
+                    final_target.parent,
+                    same_dir_names,
+                )
+                extract_target: Path | None = None
+                extract_set_key = ""
+                if bool(item.auto_extract) and final_target.is_file() and _is_extractable_archive_name(final_target.name):
+                    if split_info is None:
+                        set_k = str(final_target.resolve())
+                        if set_k not in self._extracting_sets:
                             self._extracting_sets.add(set_k)
                             extract_set_key = set_k
-                            extract_target = cand_v1
-            elif pre_detected_enc is True and not item.password_protected:
-                item.password_protected = True
-            do_extract = extract_target is not None
-            wk_extract_cancel = threading.Event()
-            if do_extract:
-                item.status = "extracting"
-                self._manual_extract_cancels[download_id] = wk_extract_cancel
-            else:
-                item.status = "completed"
-                item.completed_at = time.time()
-                notify_msg = ("Download Completed", f"{item.filename} is ready in {item.save_dir}")
-            self.db.upsert_download(item)
+                            extract_target = final_target
+                    else:
+                        set_k = f"{final_target.parent.resolve()}::{split_info[0]}"
+                        if set_k not in self._extracting_sets:
+                            cand_v1 = self._find_ready_multipart_volume1(final_target, exclude_download_id=download_id)
+                            if cand_v1 is not None:
+                                self._extracting_sets.add(set_k)
+                                extract_set_key = set_k
+                                extract_target = cand_v1
+                elif pre_detected_enc is True and not item.password_protected:
+                    item.password_protected = True
+                do_extract = extract_target is not None
+                wk_extract_cancel = threading.Event()
+                if do_extract:
+                    item.status = "extracting"
+                    self._manual_extract_cancels[download_id] = wk_extract_cancel
+                else:
+                    item.status = "completed"
+                    item.completed_at = time.time()
+                    notify_msg = ("Download Completed", f"{item.filename} is ready in {item.save_dir}")
+                self.db.upsert_download(item)
+
+        if removed_mid_promote:
+            self._discard_cancelled_output(download_id, final_target, str(final_target.parent))
+            return
 
         if host_key and actual_size > 0:
             self.quotas.record_transfer(host_key, actual_size)

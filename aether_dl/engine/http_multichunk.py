@@ -87,8 +87,10 @@ class _HttpMultiChunkMixin:
                 it_b.downloaded_bytes = done_now
                 bps_b = float(it_b.speed_bps or 0.0)
                 eta_b = int(it_b.eta_seconds or 0)
-                last_persist[0] = now_b
-                should_persist = True
+                # Debounce rapid end-game bisection SQLite commits to >= 0.5s (immediate on initial split)
+                if (now_b - last_persist[0]) >= 0.5 or len(snap_chunks) <= 2:
+                    last_persist[0] = now_b
+                    should_persist = True
         if not should_persist:
             return
         try:
@@ -279,6 +281,8 @@ class _HttpMultiChunkMixin:
             use_cffi_mc = has_curl_cffi() and (
                 force_cffi or self._should_use_cffi_tls(orig_url_mc, url, host_key)
             )
+            eff_mc_imp = _infer_cffi_impersonate((extra_headers or {}).get("User-Agent"))
+            initial_chunk_count = len(chunks)
 
             def _open_mc_client() -> Any:
                 if use_cffi_mc:
@@ -289,6 +293,7 @@ class _HttpMultiChunkMixin:
                         follow_redirects=True,
                         timeout=httpx.Timeout(30.0, connect=10.0),
                         cookies=eff_cookies,
+                        impersonate=eff_mc_imp,
                     )
                 return make_http_client(
                     proxy_url=proxy_url,
@@ -322,7 +327,7 @@ class _HttpMultiChunkMixin:
                                     ):
                                         return False
                                     hit_concurrency_cap[0] = True
-                                    if chunk_idx >= num_chunks:
+                                    if chunk_idx >= initial_chunk_count:
                                         bisect_rejected[0] = True
                                 try:
                                     client.close()
@@ -357,7 +362,7 @@ class _HttpMultiChunkMixin:
                                             hdrs = dict(resp.headers)
                                             wait_s, exact_hdr = parse_retry_after_header(hdrs)
                                             if resp.status_code == 429 and exact_hdr and wait_s < 60:
-                                                if chunk_idx >= num_chunks and _yield_chunk_to_survivors():
+                                                if chunk_idx >= initial_chunk_count and _yield_chunk_to_survivors():
                                                     yielded_chunk = True
                                                     return
                                                 if attempt < 2:
@@ -782,9 +787,18 @@ class _HttpMultiChunkMixin:
                     it.downloaded_bytes = final_done
                     self.db.upsert_download(it)
 
-            # Prioritize quota cooldown and proxy errors over downshift so rate-limited/dead routes fail over cleanly
+            # Prioritize quota, disk-full, permanent, HTML, and proxy errors over downshift
             for werr in worker_errors:
-                if isinstance(werr, (_QuotaCooldownError, httpx.ProxyError)) and not cancel_ev.is_set():
+                if isinstance(
+                    werr,
+                    (
+                        _QuotaCooldownError,
+                        _InsufficientDiskSpaceError,
+                        _PermanentHttpError,
+                        _HtmlResponseError,
+                        httpx.ProxyError,
+                    ),
+                ) and not cancel_ev.is_set():
                     raise werr
             if downshift_ev.is_set() and not cancel_ev.is_set() and not pause_ev.is_set() and not self._stop_manager.is_set():
                 ds = _DownshiftToSingleStream()
@@ -902,9 +916,10 @@ class _HttpMultiChunkMixin:
 
         while True:
             switch_to_cffi_now = False
+            sf_conn_timeout = 5.0 if self._has_preintercept_verdict(download_id) else 10.0
             with _open_sf_client(
                 url,
-                timeout=httpx.Timeout(30.0, connect=10.0),
+                timeout=httpx.Timeout(30.0, connect=sf_conn_timeout),
                 cli_cookies=eff_cookies,
             ) as client0:
                 while True:
@@ -1002,7 +1017,12 @@ class _HttpMultiChunkMixin:
                                     raise
                                 if cffi_ok:
                                     return None
-                            if resp0.status_code in (403, 410) and not url_refreshed and refresh_url_cb is not None:
+                            if (
+                                resp0.status_code in (403, 410)
+                                and not url_refreshed
+                                and refresh_url_cb is not None
+                                and not self._has_preintercept_verdict(download_id)
+                            ):
                                 refreshed_pair = refresh_url_cb()
                                 if refreshed_pair:
                                     url, extra_headers = refreshed_pair
@@ -1059,8 +1079,23 @@ class _HttpMultiChunkMixin:
                                         cffi_promoted_here = True
                                         switch_to_cffi_now = True
                                         break
+                                    snippet_txt = ""
+                                    try:
+                                        raw_snip = bytearray()
+                                        for _ch_h in resp0.iter_bytes():
+                                            if _ch_h:
+                                                raw_snip.extend(_ch_h[: max(0, 1024 - len(raw_snip))])
+                                                if len(raw_snip) >= 1024:
+                                                    break
+                                        if raw_snip:
+                                            _txt = re.sub(r"<[^>]+>", " ", raw_snip.decode("utf-8", errors="ignore"))
+                                            _txt = re.sub(r"\s+", " ", _txt).strip()
+                                            if _txt:
+                                                snippet_txt = f" [{_txt[:120]}]"
+                                    except Exception:
+                                        pass
                                     raise _HtmlResponseError(
-                                        "Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download."
+                                        f"Host returned a webpage instead of the file (login, quota, or verification gate) — click 'Verify in App' to download.{snippet_txt}"
                                     )
 
                             self._signal_preintercept_verdict(download_id, True, "ok")
@@ -1133,6 +1168,7 @@ class _HttpMultiChunkMixin:
                             ]
                             multi_active = [False]
                             probe_rejected = [False]
+                            probe_using_fd = [False]
                             conn0_done = threading.Event()
                             probe_settled_ev = threading.Event()
                             abort_ev = threading.Event()
@@ -1183,6 +1219,12 @@ class _HttpMultiChunkMixin:
 
                             def worker_stop() -> bool:
                                 return should_stop() or abort_ev.is_set()
+
+                            apply_stream_tcp_nodelay(
+                                resp0,
+                                stop_check=worker_stop,
+                                stall_timeout_fn=lambda: 10.0 if len(healthy_workers) > 1 else 30.0,
+                            )
 
                             def _check_tail_archive() -> None:
                                 if tail_checked[0] or total_bytes <= 0:
@@ -1536,7 +1578,11 @@ class _HttpMultiChunkMixin:
                                     ) as cli_p:
                                         probe_client_ref[0] = cli_p
                                         with cli_p.stream("GET", stream_url, headers=hdrs_p) as r_p:
-                                            apply_stream_tcp_nodelay(r_p, stop_check=lambda: should_stop() or abort_ev.is_set())
+                                            apply_stream_tcp_nodelay(
+                                                r_p,
+                                                stop_check=lambda: should_stop() or abort_ev.is_set() or (not multi_active[0] and conn0_done.is_set()),
+                                                stall_timeout_fn=lambda: 8.0 if not multi_active[0] else (10.0 if len(healthy_workers) > 1 else 30.0),
+                                            )
                                             valid_206 = False
                                             if r_p.status_code == 206:
                                                 cr_p = r_p.headers.get("content-range") or ""
@@ -1562,20 +1608,25 @@ class _HttpMultiChunkMixin:
                                             with state_lock:
                                                 written_pos0 = chunks[0]["current"]
                                                 pre_pos0 = max(written_pos0, in_flight_end.get(0, 0))
-                                                if conn0_done.is_set() or worker_stop() or pre_pos0 >= last_start - 65536:
+                                                if conn0_done.is_set() or fd_closed[0] or worker_stop() or pre_pos0 >= last_start - 65536:
                                                     probe_settled_ev.set()
                                                     return
+                                                probe_using_fd[0] = True
                                                 pre_chunks = [
                                                     {"id": 0, "start": 0, "end": last_start - 1, "current": written_pos0},
                                                     {"id": 1, "start": last_start, "end": total_bytes - 1, "current": last_start},
                                                 ]
-                                            with self._lock:
-                                                it_pre = self._items.get(download_id)
-                                                if it_pre:
-                                                    it_pre.supports_range = True
-                                                    it_pre.chunks = pre_chunks
-                                                    self.db.upsert_download(it_pre)
-                                            _fast_preallocate(fd, total_bytes)
+                                            try:
+                                                with self._lock:
+                                                    it_pre = self._items.get(download_id)
+                                                    if it_pre:
+                                                        it_pre.supports_range = True
+                                                        it_pre.chunks = pre_chunks
+                                                        self.db.upsert_download(it_pre)
+                                                _fast_preallocate(fd, total_bytes)
+                                            finally:
+                                                with state_lock:
+                                                    probe_using_fd[0] = False
 
                                             # Atomically re-verify runway and partition [pos0, last_start - 1] + last_chunk
                                             middle_ids: list[int] = []
@@ -1608,6 +1659,7 @@ class _HttpMultiChunkMixin:
                                                 for m_id in middle_ids:
                                                     alive_stealers.add(m_id)
                                                     claimed_chunks[m_id] = m_id
+                                                coord_sf.register_claimed_chunks_locked([tail_id, *middle_ids])
                                                 healthy_workers.add(tail_id)
                                                 peak_healthy[0] = max(peak_healthy[0], len(healthy_workers))
 
@@ -1862,7 +1914,7 @@ class _HttpMultiChunkMixin:
                                             head_checked[0] = True
 
                             _cached_bver_0 = coord_sf.bisect_version
-                            _cached_end_0 = total_bytes - 1
+                            _cached_end_0 = chunks[0]["end"]
 
                             def _flush0() -> bool:
                                 nonlocal pos0, last_flush0, _cached_end_0
@@ -1918,10 +1970,11 @@ class _HttpMultiChunkMixin:
                                             break
                                         if len(data0) > rem0:
                                             data0 = data0[:rem0]
-                                        self._limiter.consume(len(data0), worker_stop)
-                                        if worker_stop():
-                                            _flush0()
-                                            break
+                                        if self._limiter._rate_bps > 0:
+                                            self._limiter.consume(len(data0), worker_stop)
+                                            if worker_stop():
+                                                _flush0()
+                                                break
                                         wbuf0.extend(data0)
                                         # Brief yield on small files (<8 MiB) so fast/local servers split cleanly before conn0 finishes
                                         need_probe_wait = can_probe and not waited_probe and total_bytes < 8 * 1024 * 1024 and (pos0 + len(wbuf0)) >= 65536
@@ -1982,9 +2035,20 @@ class _HttpMultiChunkMixin:
                                 else:
                                     coord_sf.release_worker(0)
 
-                                # Wait for probe & all spawned middle workers before closing fd
+                                # Wait for probe & all spawned middle workers before closing fd; do not block
+                                # completion on a tarpitted probe that never entered multi-chunk or touched fd.
                                 if probe_thread is not None:
-                                    probe_thread.join()
+                                    with state_lock:
+                                        must_wait_probe = multi_active[0] or probe_using_fd[0]
+                                    if must_wait_probe:
+                                        probe_thread.join()
+                                    else:
+                                        probe_thread.join(timeout=0.15)
+                                        with state_lock:
+                                            if multi_active[0] or probe_using_fd[0]:
+                                                must_wait_probe = True
+                                        if must_wait_probe:
+                                            probe_thread.join()
                                 while True:
                                     with state_lock:
                                         pending_threads = [t for t in spawned_threads if t.is_alive()]
@@ -2110,7 +2174,13 @@ class _HttpMultiChunkMixin:
                             if cancel_ev.is_set():
                                 raise _DownloadCancelled()
                             raise _DownloadPaused()
-                        if proxy_url or local_address:
+                        # If curl_cffi failed at connect/TLS/ECH, immediately fall back to plain httpx instead of
+                        # stalling retries (critical for Cloudflare/Fileq pre-intercept verdict speed!).
+                        if use_cffi_sf:
+                            use_cffi_sf = False
+                            switch_to_cffi_now = True
+                            break
+                        if proxy_url or local_address or self._has_preintercept_verdict(download_id):
                             raise c_exc
                         attempt += 1
                         if attempt > MAX_CHUNK_RETRIES:

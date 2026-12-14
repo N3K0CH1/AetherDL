@@ -270,6 +270,70 @@ def _is_usable_global_ipv6(addr_str: str) -> bool:
     return bool(ip.is_global)
 
 
+def _is_mullvad_tunnel_active(target_ip: str = "10.64.0.1") -> bool:
+    """Verify that `target_ip` routes through a WireGuard/Mullvad tunnel interface before probing RFC 1918 space."""
+    if sys.platform.startswith("linux"):
+        try:
+            target_int = struct.unpack("=I", ipaddress.IPv4Address(target_ip).packed)[0]
+        except ValueError:
+            return False
+        best_prefix = -1
+        best_metric = 1 << 30
+        best_iface = ""
+        try:
+            with open("/proc/net/route", "r", encoding="utf-8", errors="ignore") as fh:
+                next(fh, None)
+                for line in fh:
+                    fields = line.split()
+                    if len(fields) < 8:
+                        continue
+                    try:
+                        flags = int(fields[3], 16)
+                        if not (flags & 0x1):  # RTF_UP
+                            continue
+                        dest = int(fields[1], 16)
+                        mask = int(fields[7], 16)
+                        metric = int(fields[6])
+                    except ValueError:
+                        continue
+                    if (target_int & mask) == (dest & mask):
+                        prefix_len = mask.bit_count()
+                        if prefix_len > best_prefix or (prefix_len == best_prefix and metric < best_metric):
+                            best_prefix = prefix_len
+                            best_metric = metric
+                            best_iface = fields[0].strip()
+        except OSError:
+            return False
+        if not best_iface:
+            return False
+        if best_iface.lower().startswith(("wg", "mullvad")):
+            return True
+        try:
+            with open(f"/sys/class/net/{best_iface}/type", "r", encoding="utf-8", errors="ignore") as tf:
+                if tf.read().strip() == "65534":  # ARPHRD_NONE (WireGuard / tunnel)
+                    return True
+        except OSError:
+            pass
+        return False
+
+    if sys.platform == "win32" or os.name == "nt":
+        try:
+            import psutil  # type: ignore[import-not-found]
+
+            stats = psutil.net_if_stats()
+            for if_name, st in stats.items():
+                if not getattr(st, "isup", False):
+                    continue
+                low_if = str(if_name or "").strip().lower()
+                if "mullvad" in low_if or "wireguard" in low_if or low_if.startswith("wg"):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    return False
+
+
 def _probe_socks5_noauth_handshake(host: str, port: int, timeout: float = 0.08) -> int | None:
     """Perform a non-destructive RFC 1928 SOCKS5 greeting (`0x05 0x01 0x00 -> 0x05 0x00`).
     Returns round-trip latency in ms if a genuine unauthenticated SOCKS5 listener responds; otherwise None."""
@@ -524,11 +588,44 @@ def parse_proxy_line(line: str) -> dict[str, Any] | None:
         if not rest:
             return None
 
-        # Support non-standard provider export format: scheme://host:port:user:pass (never split '#' in pass!)
-        m_v6_4 = re.match(r"^\[([^\]]+)\]:(\d+):([^:]*):(.*)$", rest) if rest.startswith("[") else None
+        def _is_valid_authority_prefix(prefix: str) -> bool:
+            if "@" in prefix:
+                _u, _after_at = prefix.rsplit("@", 1)
+                _hp_cand = _after_at.split("/", 1)[0].strip()
+                return _parse_host_port(_hp_cand) is not None
+            _hp_cand = prefix.split("/", 1)[0].strip()
+            return _parse_host_port(_hp_cand) is not None
+
+        def _has_standard_userinfo_authority(spec: str) -> bool:
+            if "@" not in spec:
+                return False
+            cand = spec
+            s_end = len(cand)
+            while True:
+                h_pos = cand.rfind("#", 0, s_end)
+                if h_pos < 0:
+                    break
+                pref = cand[:h_pos].strip()
+                if _is_valid_authority_prefix(pref):
+                    cand = pref
+                    break
+                s_end = h_pos
+            if "@" not in cand:
+                return False
+            _u, after_at = cand.rsplit("@", 1)
+            return _parse_host_port(after_at.split("/", 1)[0].strip()) is not None
+
+        # Test standard userinfo@authority BEFORE non-standard host:port:user:pass fallback so passwords
+        # containing `:digits:text:` before `@` (e.g. socks5://user:1234:pass:word@1.2.3.4:1080) parse cleanly.
+        use_standard_url = _has_standard_userinfo_authority(rest)
+        m_v6_4 = (
+            re.match(r"^\[([^\]]+)\]:(\d+):([^:]*):(.*)$", rest)
+            if (not use_standard_url and rest.startswith("["))
+            else None
+        )
         m_v4_4 = (
             re.match(r"^([^:@/#]+):(\d+):([^:@/#]*):(.*)$", rest)
-            if (not rest.startswith("[") and rest.count(":") >= 3)
+            if (not use_standard_url and not rest.startswith("[") and rest.count(":") >= 3)
             else None
         )
         if m_v6_4 is not None:
@@ -549,14 +646,6 @@ def parse_proxy_line(line: str) -> dict[str, Any] | None:
             # Strip trailing #fragment ONLY when the prefix before '#' is already a valid authority[/path]
             # so literal '#' inside passwords (socks5://user:p#ss@host:port) is preserved while '@' inside
             # fragments (http://host:port#tag@office) is never misparsed as userinfo@hostport.
-            def _is_valid_authority_prefix(prefix: str) -> bool:
-                if "@" in prefix:
-                    _u, _after_at = prefix.rsplit("@", 1)
-                    _hp_cand = _after_at.split("/", 1)[0].strip()
-                    return _parse_host_port(_hp_cand) is not None
-                _hp_cand = prefix.split("/", 1)[0].strip()
-                return _parse_host_port(_hp_cand) is not None
-
             search_end = len(rest)
             while True:
                 h_idx = rest.rfind("#", 0, search_end)
@@ -1756,7 +1845,7 @@ class ProxyManager:
             ui_proxy = self._to_ui_proxy(target)
         # Relay teardown joins threads (up to ~2s each): never do it while holding the pool lock
         for rh, rp in relay_endpoints_to_close:
-            self._close_relays_for_host_port(rh, rp)
+            self._close_relays_for_host_port(rh, rp, force_close_all=endpoint_changed)
         if q_cleared:
             self._notify_state_change()
         return ui_proxy
@@ -2069,6 +2158,8 @@ class ProxyManager:
 
         def _check_socks_spec(spec: tuple[str, str, str, int, bool, int, float]) -> dict[str, Any] | None:
             auto_id, label, host, port, tor_iso, prio, spec_to = spec
+            if host == "10.64.0.1" and not _is_mullvad_tunnel_active():
+                return None
             eff_to = min(max(0.02, float(timeout)), spec_to) if timeout < spec_to else spec_to
             lat_ms = _probe_socks5_noauth_handshake(host, port, timeout=eff_to)
             if lat_ms is None:
@@ -2598,28 +2689,31 @@ class ProxyManager:
         """Return (proxy_server_arg, auth_user, auth_pass) managed by this ProxyManager instance."""
         return ensure_chromium_proxy_endpoint(route, registry=self._relays, lock=self._relay_lock)
 
-    def _close_relays_for_host_port(self, host: str, port: int) -> None:
+    def _close_relays_for_host_port(self, host: str, port: int, *, force_close_all: bool = False) -> None:
         to_close: list[LocalSocksHttpRelay] = []
         h_low = host.lower()
         p_int = int(port)
         active_creds: set[tuple[str, str]] = set()
         has_active_rotating = False
-        try:
-            with self._lock:
-                for p in self.db.list_proxies():
-                    if not p.get("enabled", True):
-                        continue
-                    if str(p.get("host") or "").lower() != h_low or int(p.get("port") or 0) != p_int:
-                        continue
-                    u_str = str(p.get("username") or "")
-                    pw_str = str(p.get("password") or "")
-                    active_creds.add((u_str, pw_str))
-                    if "{" in u_str or "{" in pw_str or bool(p.get("tor_isolate")):
-                        has_active_rotating = True
-        except Exception:
-            pass
+        if not force_close_all:
+            try:
+                with self._lock:
+                    for p in self.db.list_proxies():
+                        if not p.get("enabled", True):
+                            continue
+                        if str(p.get("host") or "").lower() != h_low or int(p.get("port") or 0) != p_int:
+                            continue
+                        u_str = str(p.get("username") or "")
+                        pw_str = str(p.get("password") or "")
+                        active_creds.add((u_str, pw_str))
+                        if "{" in u_str or "{" in pw_str or bool(p.get("tor_isolate")):
+                            has_active_rotating = True
+            except Exception:
+                pass
 
         def _should_keep(k: tuple[str, int, str, str, bool]) -> bool:
+            if force_close_all:
+                return False
             if (k[2], k[3]) in active_creds:
                 return True
             if has_active_rotating:

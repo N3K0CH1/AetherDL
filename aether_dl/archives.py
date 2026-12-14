@@ -1005,14 +1005,19 @@ def _extract_archive_into(
                 and isinstance(tar_exc, (tarfile.ReadError, _TAR_COMPRESSION_ERR))
                 and (bsdtar_bin or sevenz)
             ):
+                _tz_run_kw: dict[str, Any] = {
+                    "register_proc": register_proc,
+                    "unregister_proc": unregister_proc,
+                }
+                if cancel_check is not None and callable_accepts_kwarg(run_cmd_fn, "cancel_check"):
+                    _tz_run_kw["cancel_check"] = cancel_check
                 if bsdtar_bin:
                     _abort_if_cancelled()
                     _reset_dest_for_attempt()
                     try:
                         run_cmd_fn(
                             [bsdtar_bin, "-xf", _norm_cli_path(archive_path), "-C", _norm_cli_path(dest_dir)],
-                            register_proc=register_proc,
-                            unregister_proc=unregister_proc,
+                            **_tz_run_kw,
                         )
                         return dest_dir
                     except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError, _TAR_FILTER_ERR):
@@ -1026,8 +1031,7 @@ def _extract_archive_into(
                     try:
                         run_cmd_fn(
                             [sevenz, "x", "-y", f"-o{_norm_cli_path(dest_dir)}", _norm_cli_path(archive_path)],
-                            register_proc=register_proc,
-                            unregister_proc=unregister_proc,
+                            **_tz_run_kw,
                         )
                         inner_tars = [p for p in dest_dir.iterdir() if p.is_file() and p.name.lower().endswith(".tar")]
                         if len(inner_tars) == 1:
@@ -1063,17 +1067,20 @@ def _extract_archive_into(
     candidates = (clean_pwds + [""]) if is_encrypted else ([""] + clean_pwds)
     last_exc: Exception | None = None
 
-    def _run_7z(pw: str, src: Path | None = None) -> None:
-        assert sevenz is not None
-        # Always pass -p (even empty -p) so 7z exits immediately instead of hanging 30m on /dev/tty or CONIN$
-        cmd = [sevenz, "x", "-y", f"-p{pw}", f"-o{_norm_cli_path(dest_dir)}", _norm_cli_path(src if src is not None else archive_path)]
-        run_kw: dict[str, Any] = {
+    def _invoke_run_cmd(cmd: list[str]) -> None:
+        run_kw_all: dict[str, Any] = {
             "register_proc": register_proc,
             "unregister_proc": unregister_proc,
         }
         if cancel_check is not None and callable_accepts_kwarg(run_cmd_fn, "cancel_check"):
-            run_kw["cancel_check"] = cancel_check
-        run_cmd_fn(cmd, **run_kw)
+            run_kw_all["cancel_check"] = cancel_check
+        run_cmd_fn(cmd, **run_kw_all)
+
+    def _run_7z(pw: str, src: Path | None = None) -> None:
+        assert sevenz is not None
+        # Always pass -p (even empty -p) so 7z exits immediately instead of hanging 30m on /dev/tty or CONIN$
+        cmd = [sevenz, "x", "-y", f"-p{pw}", f"-o{_norm_cli_path(dest_dir)}", _norm_cli_path(src if src is not None else archive_path)]
+        _invoke_run_cmd(cmd)
 
     def _run_bsdtar(pw: str, src: Path | None = None) -> None:
         assert bsdtar_bin is not None
@@ -1081,13 +1088,7 @@ def _extract_archive_into(
         if pw:
             cmd.extend(["--passphrase", pw])
         cmd.extend(["-xf", _norm_cli_path(src if src is not None else archive_path), "-C", _norm_cli_path(dest_dir)])
-        run_kw_b: dict[str, Any] = {
-            "register_proc": register_proc,
-            "unregister_proc": unregister_proc,
-        }
-        if cancel_check is not None and callable_accepts_kwarg(run_cmd_fn, "cancel_check"):
-            run_kw_b["cancel_check"] = cancel_check
-        run_cmd_fn(cmd, **run_kw_b)
+        _invoke_run_cmd(cmd)
 
     def _is_non_password_fatal(exc: Exception) -> bool:
         if isinstance(exc, _InsufficientDiskSpaceError):
@@ -1290,11 +1291,7 @@ def _extract_archive_into(
                     if pw:
                         uz_cmd.extend(["-P", pw])
                     uz_cmd.extend([_norm_cli_path(archive_path), "-d", _norm_cli_path(dest_dir)])
-                    run_cmd_fn(
-                        uz_cmd,
-                        register_proc=register_proc,
-                        unregister_proc=unregister_proc,
-                    )
+                    _invoke_run_cmd(uz_cmd)
                     return dest_dir
                 except Exception as uz_exc:
                     _abort_if_cancelled()
@@ -1315,6 +1312,7 @@ def _extract_archive_into(
         raise _password_failure_error()
 
     is_split_rar_num = bool(re.search(r"\.rar\.\d{3}$", lower))
+    is_split_zip_num = bool(re.search(r"\.zip\.\d{3}$", lower))
     is_split_tar_num = bool(
         re.search(r"\.(?:tgz|txz|tbz2|tzst|tar(?:\.(?:gz|xz|bz2|zst))?)\.\d{3}$", lower)
     )
@@ -1359,7 +1357,7 @@ def _extract_archive_into(
                     )
                     dest_with_sep = norm_dest if norm_dest.endswith(("\\", "/")) else (norm_dest + sep_ch)
                     rar_cmd = [unrar, "x", "-y", "-o+", pw_arg, norm_arc, dest_with_sep]
-                run_cmd_fn(rar_cmd, register_proc=register_proc, unregister_proc=unregister_proc)
+                _invoke_run_cmd(rar_cmd)
 
             if is_split_rar_num and not sevenz:
                 # Byte-split `.rar.001/.002` (not native RAR volumes): reassemble into a temp `.rar` for unrar/bsdtar
@@ -1520,6 +1518,58 @@ def _extract_archive_into(
                     _reset_dest_for_attempt()
                     try:
                         _run_7z(pw)
+                        if is_split_zip_num:
+                            # 7z treats `.zip.001` as a Split wrapper and only outputs `dest_dir/<name>.zip`
+                            # (ignoring `-p{pw}`); unwrap it directly so encrypted `.zip.001` fails loudly if locked!
+                            inner_zips = [
+                                p for p in dest_dir.iterdir()
+                                if p.is_file() and p.name.lower().endswith(".zip")
+                            ]
+                            if len(inner_zips) == 1 and len(list(dest_dir.iterdir())) == 1:
+                                reassembled_zip = inner_zips[0]
+                                inner_enc_z = detect_enc_fn(reassembled_zip) is True
+                                if inner_enc_z and not clean_pwds:
+                                    _cleanup_failed_dest()
+                                    raise _ArchivePasswordError(
+                                        "Archive is password-protected (add passwords in Settings → Archive Passwords)"
+                                    )
+                                inner_cands_z = (clean_pwds + [""]) if inner_enc_z else candidates
+                                inner_ok_z = False
+                                inner_last_z: Exception | None = None
+                                for ipw in inner_cands_z:
+                                    _abort_if_cancelled()
+                                    try:
+                                        _run_7z(ipw, reassembled_zip)
+                                        inner_ok_z = True
+                                        break
+                                    except Exception as iz_exc:
+                                        _abort_if_cancelled()
+                                        inner_last_z = iz_exc
+                                        if _is_non_password_fatal(iz_exc):
+                                            _cleanup_failed_dest()
+                                            raise
+                                    try:
+                                        extract_zip_fn(reassembled_zip, dest_dir, password=ipw, cancel_check=cancel_check)
+                                        inner_ok_z = True
+                                        break
+                                    except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
+                                        _cleanup_failed_dest()
+                                        raise
+                                    except Exception as iz_exc2:
+                                        _abort_if_cancelled()
+                                        inner_last_z = iz_exc2
+                                        if _is_non_password_fatal(iz_exc2):
+                                            _cleanup_failed_dest()
+                                            raise
+                                if not inner_ok_z:
+                                    is_encrypted = is_encrypted or bool(inner_enc_z)
+                                    last_exc = inner_last_z
+                                    _cleanup_failed_dest()
+                                    raise _password_failure_error()
+                                try:
+                                    _safe_unlink(reassembled_zip)
+                                except OSError:
+                                    pass
                         if is_split_tar_num:
                             inner_files = [p for p in dest_dir.iterdir() if p.is_file()]
                             if len(inner_files) == 1 and inner_files[0].name.lower().endswith(
@@ -1561,7 +1611,7 @@ def _extract_archive_into(
                                 except OSError:
                                     pass
                         return dest_dir
-                    except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError, _TAR_FILTER_ERR):
+                    except (_ArchivePasswordError, _DownloadCancelled, _InsufficientDiskSpaceError, ValueError, _TAR_FILTER_ERR):
                         _cleanup_failed_dest()
                         raise
                     except Exception as exc:
@@ -1604,14 +1654,10 @@ def _extract_archive_into(
                                     if bsdtar_bin and (pw or not is_encrypted):
                                         _reset_dest_for_attempt()
                                         try:
-                                            run_cmd_fn(
-                                                (
-                                                    [bsdtar_bin, "--passphrase", pw, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)]
-                                                    if pw
-                                                    else [bsdtar_bin, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)]
-                                                ),
-                                                register_proc=register_proc,
-                                                unregister_proc=unregister_proc,
+                                            _invoke_run_cmd(
+                                                [bsdtar_bin, "--passphrase", pw, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)]
+                                                if pw
+                                                else [bsdtar_bin, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)]
                                             )
                                             break
                                         except Exception as b_exc:
@@ -1632,10 +1678,8 @@ def _extract_archive_into(
                             except (tarfile.ReadError, _TAR_COMPRESSION_ERR):
                                 if joined_low.endswith((".tar.zst", ".tzst")) and bsdtar_bin:
                                     _reset_dest_for_attempt()
-                                    run_cmd_fn(
-                                        [bsdtar_bin, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)],
-                                        register_proc=register_proc,
-                                        unregister_proc=unregister_proc,
+                                    _invoke_run_cmd(
+                                        [bsdtar_bin, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)]
                                     )
                                 else:
                                     raise
@@ -1663,10 +1707,8 @@ def _extract_archive_into(
                                 if bsdtar_bin and not is_encrypted and not pw:
                                     _reset_dest_for_attempt()
                                     try:
-                                        run_cmd_fn(
-                                            [bsdtar_bin, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)],
-                                            register_proc=register_proc,
-                                            unregister_proc=unregister_proc,
+                                        _invoke_run_cmd(
+                                            [bsdtar_bin, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)]
                                         )
                                         break
                                     except Exception as b_exc:

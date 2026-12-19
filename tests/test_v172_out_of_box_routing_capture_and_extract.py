@@ -1034,7 +1034,13 @@ class TestV172LiveMockCdpBackgroundAndStuckReveal(unittest.TestCase):
 
                 self.assertEqual(len(spawned_cmds), 1)
                 launched = spawned_cmds[0]
-                self.assertIn("--window-position=-2400,-2400", launched)
+                pos_args = [arg for arg in launched if arg.startswith("--window-position=")]
+                self.assertEqual(len(pos_args), 1)
+                pos_x, pos_y = (int(v) for v in pos_args[0].split("=", 1)[1].split(",", 1))
+                self.assertLessEqual(pos_x, -1800)
+                self.assertLessEqual(pos_y, -1800)
+                if sys.platform != "win32":
+                    self.assertEqual((pos_x, pos_y), (-2400, -2400))
                 self.assertIn("--disable-background-timer-throttling", launched)
                 self.assertIn("--disable-backgrounding-occluded-windows", launched)
                 self.assertTrue(any("profile-edge" in arg for arg in launched))

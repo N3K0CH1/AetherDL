@@ -210,7 +210,7 @@ class V1812CaptureAndCookiesTests(unittest.TestCase):
             home = Path(td)
             snap_common = home / "snap" / "chromium" / "common"
             snap_common.mkdir(parents=True)
-            with patch("pathlib.Path.home", return_value=home):
+            with patch("sys.platform", "linux"), patch("pathlib.Path.home", return_value=home):
                 root = chromium_manager.ChromiumCaptureManager._resolve_capture_root(
                     {"path": "/snap/bin/chromium", "kind": "native"}
                 )

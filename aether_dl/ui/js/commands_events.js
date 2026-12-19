@@ -171,28 +171,28 @@
         updateSetting({ show_speed_graph: !state.settings.show_speed_graph });
         break;
       case "open-batch-gen":
-        openBatchGeneratorModal();
+        openBatchGeneratorModal(cmdOpener);
         break;
       case "open-quotas":
         openQuotasModal();
         break;
       case "open-capture-prompt":
-        openCapturePromptModal();
+        openCapturePromptModal(cmdOpener);
         break;
       case "open-shortcuts":
-        openShortcutsModal();
+        openShortcutsModal(cmdOpener);
         break;
       case "open-engines":
         openEnginesModal(cmdOpener);
         break;
       case "open-updater":
-        openUpdaterModal();
+        openUpdaterModal(cmdOpener);
         break;
       case "open-about":
-        openAboutModal();
+        openAboutModal(cmdOpener);
         break;
       case "open-cmd-palette":
-        openCommandPalette();
+        openCommandPalette(cmdOpener);
         break;
       case "proxy-test-all":
         testAllProxies();
@@ -438,8 +438,8 @@
     const menubar = $(".menubar");
     menubar.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .status-pill, .capture-assistant-pill")) return;
-      if (!$("#modal-backdrop").classList.contains("hidden")) return;
+      if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .menu-items, .window-controls, .status-pill, .capture-assistant-pill")) return;
+      if (!$("#modal-backdrop").classList.contains("hidden") || state.cmdPaletteOpen) return;
       closeAllMenus();
       closeSelectPortal();
       closeContextMenu();
@@ -447,7 +447,7 @@
       callBackend("window_begin_drag").catch(() => {});
     });
     menubar.addEventListener("dblclick", (e) => {
-      if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .status-pill, .capture-assistant-pill")) return;
+      if (e.target.closest("button, a, input, select, textarea, .menu-dropdown, .menu-items, .window-controls, .status-pill, .capture-assistant-pill")) return;
       if (!$("#modal-backdrop").classList.contains("hidden") || state.cmdPaletteOpen) return;
       callBackend("window_toggle_maximize").catch(() => {});
     });
@@ -521,9 +521,10 @@
           }
           if (state.filterCategory && state.filterCategory !== "all") {
             clearCategoryFilter();
+          } else {
+            state.renderedDownloadIds = [];
+            renderDownloads();
           }
-          state.renderedDownloadIds = [];
-          renderDownloads();
         }
       });
     }
@@ -1081,8 +1082,9 @@
           idx: idx++,
           label: t("ctx.copy_source_url", "Copy Source URL"),
           run: () => {
-            callBackend("copy_text", { text: item.url }).catch(() => {});
-            showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success");
+            callBackend("copy_text", { text: item.url })
+              .then(() => showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success"))
+              .catch((err) => showToast("Copy Failed", err.message, "error"));
           },
         });
         menuItems.push({
@@ -1127,8 +1129,9 @@
             idx: 5,
             label: t("ctx.copy_source_url", "Copy Source URL"),
             run: () => {
-              callBackend("copy_text", { text: item.url }).catch(() => {});
-              showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success");
+              callBackend("copy_text", { text: item.url })
+                .then(() => showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success"))
+                .catch((err) => showToast("Copy Failed", err.message, "error"));
             },
           },
           { idx: 6, label: t("ctx.redownload_copy", "Re-download Copy"), run: () => callBackend("download_redownload", { id: item.id }).catch(onErr) },
@@ -1192,9 +1195,11 @@
             callBackend("pick_folder", { initial: initDir })
               .then((res) => {
                 if (res && res.path) {
+                  const currentPkgItems = getVisibleGrabbedItems().filter((x) => (x.package_name || "Grabbed Links") === pkgName);
+                  if (!currentPkgItems.length) return;
                   const isFilteredNow = !!state.searchGrabber.trim();
                   const dirPayload = isFilteredNow
-                    ? { package_name: pkgName, save_dir: res.path, ids: visPkgItems.map((x) => x.id) }
+                    ? { package_name: pkgName, save_dir: res.path, ids: currentPkgItems.map((x) => x.id) }
                     : { package_name: pkgName, save_dir: res.path };
                   callBackend("grabber_set_package_dir", dirPayload).catch(onPkgErr);
                 }
@@ -1249,8 +1254,9 @@
           idx: idx++,
           label: t("ctx.copy_url", "Copy URL"),
           run: () => {
-            callBackend("copy_text", { text: gItem.url }).catch(() => {});
-            showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success");
+            callBackend("copy_text", { text: gItem.url })
+              .then(() => showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success"))
+              .catch((err) => showToast("Copy Failed", err.message, "error"));
           },
         });
         menuItems.push({ sep: true });
@@ -1347,8 +1353,9 @@
             .then(() => showToast("Queued", `Re-downloading ${item.filename}`, "info", { onClick: () => switchView("downloads"), hint: t("toast.hint_view_downloads", "Click to view Downloads →") }))
             .catch(onErr);
         } else if (act === "copy-url") {
-          callBackend("copy_text", { text: item.url }).catch(() => {});
-          showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success");
+          callBackend("copy_text", { text: item.url })
+            .then(() => showToast(t("toast.copied", "Copied"), t("toast.url_copied", "URL copied to clipboard"), "success"))
+            .catch((err) => showToast("Copy Failed", err.message, "error"));
         } else if (act === "remove") {
           if (state.removeConfirmId === id) resetRemoveConfirm(false);
           if (state.inspectedId === id) {
@@ -1455,17 +1462,44 @@
       }
       const cont = e.target.closest("[data-grab-container]");
       if (cont) {
-        callBackend("grabber_update_item", { id: cont.dataset.grabContainer, selected_container: cont.value }).catch(() => {});
+        const gid = cont.dataset.grabContainer;
+        const gItem = state.grabbed.find((x) => x.id === gid);
+        const prevVal = gItem ? gItem.selected_container : undefined;
+        callBackend("grabber_update_item", { id: gid, selected_container: cont.value }).catch((err) => {
+          if (cont.isConnected !== false && prevVal !== undefined && prevVal !== null) {
+            cont.value = prevVal;
+            if (cont._syncCustomLabel) cont._syncCustomLabel();
+          }
+          showToast("Update Failed", err.message, "error");
+        });
         return;
       }
       const fmt = e.target.closest("[data-grab-fmt]");
       if (fmt) {
-        callBackend("grabber_update_item", { id: fmt.dataset.grabFmt, selected_format: fmt.value }).catch(() => {});
+        const gid = fmt.dataset.grabFmt;
+        const gItem = state.grabbed.find((x) => x.id === gid);
+        const prevVal = gItem ? gItem.selected_format : undefined;
+        callBackend("grabber_update_item", { id: gid, selected_format: fmt.value }).catch((err) => {
+          if (fmt.isConnected !== false && prevVal !== undefined && prevVal !== null) {
+            fmt.value = prevVal;
+            if (fmt._syncCustomLabel) fmt._syncCustomLabel();
+          }
+          showToast("Update Failed", err.message, "error");
+        });
         return;
       }
       const codecSel = e.target.closest("[data-grab-codec]");
       if (codecSel) {
-        callBackend("grabber_update_item", { id: codecSel.dataset.grabCodec, selected_codec: codecSel.value }).catch(() => {});
+        const gid = codecSel.dataset.grabCodec;
+        const gItem = state.grabbed.find((x) => x.id === gid);
+        const prevVal = gItem ? gItem.selected_codec : undefined;
+        callBackend("grabber_update_item", { id: gid, selected_codec: codecSel.value }).catch((err) => {
+          if (codecSel.isConnected !== false && prevVal !== undefined && prevVal !== null) {
+            codecSel.value = prevVal;
+            if (codecSel._syncCustomLabel) codecSel._syncCustomLabel();
+          }
+          showToast("Update Failed", err.message, "error");
+        });
         return;
       }
       const nameIn = e.target.closest("[data-grab-name]");

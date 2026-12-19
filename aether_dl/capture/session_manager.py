@@ -298,7 +298,7 @@ class CaptureSessionManager:
 
     def reveal_active_browser(self) -> bool:
         """Reveal the currently active hidden capture browser (Chromium or WebKitGTK) on user request."""
-        if self._chromium.is_running():
+        if self._chromium.is_running() or bool(getattr(self._chromium, "_promoting_headless", False)):
             threading.Thread(
                 target=self._chromium.reveal_window,
                 name="aether-cdp-reveal",
@@ -1183,18 +1183,21 @@ class CaptureSessionManager:
         clear_capture_cookies()
         state_lock = threading.Lock()
         extra_sessions: list[Any] = []
-        has_wk_sessions = WebKit is not None
-        if has_wk_sessions:
+        base_session: Any = None
+        if WebKit is not None:
             with self._lock:
+                base_session = self._session
                 cands = [*self._ephemeral_sessions.values(), self._window_session, self._active_webkit_session]
                 self._ephemeral_sessions.clear()
+                self._active_webkit_session = None
             seen_ids: set[int] = set()
             for s in cands:
-                if s is None or s is self._session or id(s) in seen_ids:
+                if s is None or s is base_session or id(s) in seen_ids:
                     continue
                 seen_ids.add(id(s))
                 extra_sessions.append(s)
-        pending = [(2 + len(extra_sessions)) if has_wk_sessions else 1]
+        wk_targets = ([base_session] if base_session is not None else []) + extra_sessions
+        pending = [1 + len(wk_targets)]
 
         def _finish_one() -> None:
             done_all = False
@@ -1212,10 +1215,8 @@ class CaptureSessionManager:
             _finish_one()
 
         threading.Thread(target=_clear_chromium, name="aether-cdp-clear", daemon=True).start()
-        if not has_wk_sessions:
+        if not wk_targets:
             return
-        session = self._ensure_session()
-        wdm = session.get_website_data_manager()
 
         def _finished(_wdm: Any, res: Any) -> None:
             try:
@@ -1224,12 +1225,11 @@ class CaptureSessionManager:
                 pass
             _finish_one()
 
-        for extra in extra_sessions:
+        for sess in wk_targets:
             try:
-                extra.get_website_data_manager().clear(WebKit.WebsiteDataTypes.ALL, 0, None, _finished)
+                sess.get_website_data_manager().clear(WebKit.WebsiteDataTypes.ALL, 0, None, _finished)
             except Exception:
                 _finish_one()
-        wdm.clear(WebKit.WebsiteDataTypes.ALL, 0, None, _finished)
 
     def _on_download_started(self, _session: Any, wk_dl: Any) -> None:
         ctx = dict(self._context or {})

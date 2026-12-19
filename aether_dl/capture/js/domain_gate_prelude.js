@@ -225,7 +225,7 @@
     const h = (host || '').toLowerCase();
     if (!h) return false;
     if (matchesDomainList(h, AD_DOMAINS)) return true;
-    return /(?:^|\.)[a-z0-9]{7,}\.(?:shop|click|top|buzz)$/i.test(h);
+    return /(?:^|\.)(?=[a-z0-9]*[a-z])(?=[a-z0-9]*\d)(?:(?=[a-z0-9]{12,}\.)|(?=(?:[a-z0-9]*\d){2}))[a-z0-9]{8,}\.(?:shop|click|top|buzz)$/i.test(h);
   };
 
   const regDomain = (host) => {

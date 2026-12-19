@@ -9,10 +9,39 @@
   // Embedded widgets the user already solved (filled response token) are skipped; any unsolved visible
   // widget, interstitial or image/text captcha reveals the window with ZERO clicks.
   let sawVerifiedGate = false;
+  const _hpDeepQuery = (sel, maxCount = 60) => {
+    const out = [];
+    const seen = new Set();
+    const visit = (root) => {
+      if (!root || out.length >= maxCount) return;
+      try {
+        const hits = root.querySelectorAll ? root.querySelectorAll(sel) : [];
+        for (let i = 0; i < hits.length && out.length < maxCount; i++) {
+          if (!seen.has(hits[i])) {
+            seen.add(hits[i]);
+            out.push(hits[i]);
+          }
+        }
+        const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (let i = 0; i < all.length && out.length < maxCount; i++) {
+          const el = all[i];
+          if (el.shadowRoot) visit(el.shadowRoot);
+          if ((el.tagName || '').toUpperCase() === 'IFRAME') {
+            try {
+              const cd = el.contentDocument || (el.contentWindow && el.contentWindow.document);
+              if (cd) visit(cd);
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    };
+    visit(document);
+    return out;
+  };
   const gateNodes = document.querySelectorAll(GATE_BASE_SELECTORS.join(','));
   for (let i = 0; i < gateNodes.length; i++) {
     if (!isNotDisplayHidden(gateNodes[i])) continue;
-    if (isGateWidgetVerified(gateNodes[i])) {
+    if (isGateWidgetVerified(gateNodes[i], _hpDeepQuery)) {
       sawVerifiedGate = true;
       continue;
     }
@@ -26,7 +55,7 @@
         ? (tel.parentElement || tel)
         : tel;
       if (!isNotDisplayHidden(checkNode)) continue;
-      if (isGateWidgetVerified(tel)) {
+      if (isGateWidgetVerified(tel, _hpDeepQuery)) {
         sawVerifiedGate = true;
         continue;
       }

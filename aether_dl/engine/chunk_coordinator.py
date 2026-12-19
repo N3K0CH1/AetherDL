@@ -85,6 +85,8 @@ class ChunkPoolCoordinator:
         self.chunk_claimed_ts: dict[int, float] = {w_id: now_init for w_id in init_list}
         self.chunk_last_byte_ts: dict[int, float] = {}
         self.chunk_speed_ewma: dict[int, float] = {}
+        self.stall_exempt_fn: Callable[[int], bool] | None = None
+        self._min_stall_s: float = 2.0
 
     def notify_all(self) -> None:
         """Wake any backup stealer workers parked on `self.cond`."""
@@ -198,6 +200,7 @@ class ChunkPoolCoordinator:
         self,
         *,
         bisect_fn: Callable[..., int | None] = _try_bisect_straggler,
+        min_stall_s: float | None = None,
     ) -> int | None:
         """ETA-aware, speed-weighted straggler bisection (caller holds `self.lock`), prioritizing stalled/slow chunks."""
         max_chunks = self.max_total_chunks or 128
@@ -232,19 +235,31 @@ class ChunkPoolCoordinator:
         ref_sp = observed_speeds[len(observed_speeds) // 2] if observed_speeds else 0.0
         has_speed_telemetry = bool(observed_speeds)
 
-        # Priority 1: Rescuing stalled chunks (post-first-byte >= 2.0s or pre-first-byte >= 4.0s) down to 64 KiB.
+        # Priority 1: Rescuing stalled active chunks (post-first-byte >= eff_stall_s or pre-first-byte >= 2*eff_stall_s) down to 64 KiB.
+        eff_stall_s = max(2.0, float(self._min_stall_s if min_stall_s is None else min_stall_s))
+        pre_first_stall_s = max(4.0, eff_stall_s * 2.0)
+        pending_set = set(self.pending_queue)
+        active_claimed = set(self.claimed_chunks.values())
         stalled_idx = -1
         stalled_rem = 0
         stalled_min = min(64 * 1024, max(2, min_split))
         for idx, ch in enumerate(self.chunks):
+            if idx in pending_set or idx not in active_claimed:
+                continue
+            if self.stall_exempt_fn is not None:
+                try:
+                    if self.stall_exempt_fn(idx):
+                        continue
+                except Exception:
+                    pass
             eff_cur = max(ch["current"], self.in_flight_end.get(idx, 0))
             rem = (ch["end"] - eff_cur) + 1
             if rem < stalled_min:
                 continue
             last_ts = self.chunk_last_byte_ts.get(idx)
             claimed_ts = self.chunk_claimed_ts.get(idx)
-            is_stalled = (last_ts is not None and (now - last_ts) >= 2.0) or (
-                last_ts is None and claimed_ts is not None and (now - claimed_ts) >= 4.0
+            is_stalled = (last_ts is not None and (now - last_ts) >= eff_stall_s) or (
+                last_ts is None and claimed_ts is not None and (now - claimed_ts) >= pre_first_stall_s
             )
             if is_stalled and rem > stalled_rem:
                 stalled_rem = rem
@@ -325,6 +340,7 @@ class ChunkPoolCoordinator:
         if not allow or not self.has_other_alive_workers_locked(worker_id):
             return False
         self.claimed_chunks.pop(worker_id, None)
+        self.chunk_last_byte_ts.pop(chunk_idx, None)
         self.pending_queue.append(chunk_idx)
         self.alive_workers.discard(worker_id)
         self.cond.notify_all()

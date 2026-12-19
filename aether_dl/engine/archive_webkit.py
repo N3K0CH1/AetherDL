@@ -611,7 +611,8 @@ class _ArchiveAndWebKitMixin:
         elif final_target.exists():
             actual_size = final_target.stat().st_size
         else:
-            actual_size = 0
+            self.fail_webkit_download(download_id, "Downloaded file is missing from disk")
+            return
 
         pre_detected_enc: bool | None = None
         if final_target.is_file() and _is_extractable_archive_name(final_target.name):

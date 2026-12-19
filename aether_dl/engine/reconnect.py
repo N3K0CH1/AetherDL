@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import subprocess
 import time
@@ -16,7 +17,7 @@ import httpx
 from ..fs_io import _kill_process_tree as _fs_kill_process_tree, _popen_session_kwargs
 from ..models import DownloadItem
 from ..net_utils import clear_network_caches
-from ..proxy_manager import DUAL_STACK_DIRECT_IDS, redact_proxy_secrets
+from ..proxy_manager import DUAL_STACK_DIRECT_IDS
 from ..quotas import is_ip_scoped_quota_host
 from .constants import RECONNECT_MIN_INTERVAL_SECONDS
 from .hooks import make_http_client
@@ -55,12 +56,18 @@ class _ReconnectMixin:
                         raw_ip = payload.get("ip") or payload.get("origin") or payload.get("query") or ""
                         clean_ip = str(raw_ip).split(",")[0].strip()[:64]
                         if clean_ip:
-                            return clean_ip
+                            try:
+                                return str(ipaddress.ip_address(clean_ip))
+                            except ValueError:
+                                pass
                 except Exception:
                     pass
                 txt = resp.text.strip().splitlines()[0].strip() if resp.text else ""
                 if txt:
-                    return redact_proxy_secrets(txt)[:64]
+                    try:
+                        return str(ipaddress.ip_address(txt))
+                    except ValueError:
+                        continue
             except Exception:
                 continue
         return ""

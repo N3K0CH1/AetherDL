@@ -145,7 +145,12 @@
     const skipBtn = $("#btn-modal-pw-skip");
     const pauseBtn = $("#btn-modal-pw-pause");
 
-    if (pwInput) setTimeout(() => pwInput.focus(), 30);
+    const pwSeq = modalSessionSeq;
+    if (pwInput) setTimeout(() => {
+      if (modalSessionSeq === pwSeq && pwInput.isConnected !== false && !$("#modal-backdrop").classList.contains("hidden")) {
+        pwInput.focus();
+      }
+    }, 30);
     if (toggleBtn && pwInput) {
       toggleBtn.addEventListener("click", () => {
         const hidden = pwInput.type === "password";
@@ -683,7 +688,7 @@
 
         return `
           <div class="proxy-row${enabled ? "" : " is-disabled"}" data-proxy-id="${esc(p.id)}">
-            <input type="checkbox" class="grab-checkbox" data-proxy-toggle="${esc(p.id)}" ${enabled ? "checked" : ""} />
+            <input type="checkbox" class="grab-checkbox" data-proxy-toggle="${esc(p.id)}" aria-label="Enable proxy ${esc(displayLabel)}" ${enabled ? "checked" : ""} />
             <span class="proxy-health-dot ${dotCls}" ${statusTip ? `title="${esc(statusTip)}"` : ""}></span>
             <div class="proxy-info">
               <div class="proxy-label-line">
@@ -697,10 +702,10 @@
             </div>
             <span class="proxy-status-badge ${statusCls}" ${statusTip ? `title="${esc(statusTip)}"` : ""}>${esc(statusText)}</span>
             <div class="proxy-row-actions">
-              <button type="button" class="icon-btn" data-proxy-test="${esc(p.id)}" title="Test Proxy" ${isTesting ? "disabled" : ""}>
+              <button type="button" class="icon-btn" data-proxy-test="${esc(p.id)}" title="Test Proxy" aria-label="Test proxy ${esc(displayLabel)}" ${isTesting ? "disabled" : ""}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
-              <button type="button" class="icon-btn danger" data-proxy-rm="${esc(p.id)}" title="Remove Proxy">
+              <button type="button" class="icon-btn danger" data-proxy-rm="${esc(p.id)}" title="Remove Proxy" aria-label="Remove proxy ${esc(displayLabel)}">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
               </button>
             </div>
@@ -709,7 +714,10 @@
       .join("");
   }
 
+  let proxyAddInFlight = false;
+
   function addProxiesFromBulkInput() {
+    if (proxyAddInFlight) return;
     const inp = $("#proxy-bulk-input");
     if (!inp) return;
     const text = inp.value.trim();
@@ -717,12 +725,19 @@
       inp.focus();
       return;
     }
+    const addBtn = $("#btn-proxy-add");
+    proxyAddInFlight = true;
+    if (addBtn) addBtn.disabled = true;
     callBackend("proxy_add", { text })
       .then((res) => {
         inp.value = "";
         applyProxyPayload(res, { mode: "upsert" });
       })
-      .catch((err) => showToast("Proxy Import Error", redactProxyDisplay(err.message), "error"));
+      .catch((err) => showToast("Proxy Import Error", redactProxyDisplay(err.message), "error"))
+      .finally(() => {
+        proxyAddInFlight = false;
+        if (addBtn && addBtn.isConnected !== false) addBtn.disabled = false;
+      });
   }
 
   function discoverLocalProxies() {
@@ -965,7 +980,7 @@
     }
   }
 
-  function openCommandPalette() {
+  function openCommandPalette(openerOverride = null) {
     const backdrop = $("#cmd-palette-backdrop");
     const inp = $("#cmd-palette-input");
     if (!backdrop || !inp) return;
@@ -973,7 +988,10 @@
     const modalWasOpen = modalBackdrop && !modalBackdrop.classList.contains("hidden");
     if (!state.cmdPaletteOpen) {
       let resolvedOpener = null;
-      if (modalWasOpen && state.modalOpenerEl) {
+      if (openerOverride) {
+        const inMenu = openerOverride.closest ? openerOverride.closest(".menu-root") : null;
+        resolvedOpener = inMenu ? (inMenu.querySelector(".menu-trigger") || openerOverride) : openerOverride;
+      } else if (modalWasOpen && state.modalOpenerEl) {
         resolvedOpener = state.modalOpenerEl;
       } else if (state.telemetryPopAnchor) {
         resolvedOpener = state.telemetryPopAnchor;
@@ -1058,7 +1076,7 @@
     switchView("quotas");
   }
 
-  function openCapturePromptModal() {
+  function openCapturePromptModal(openerOverride = null) {
     const capInfo = state.captureBrowsers;
     const activeBr = capInfo && Array.isArray(capInfo.browsers)
       ? capInfo.browsers.find((b) => b.id === capInfo.active_browser)
@@ -1080,7 +1098,8 @@
        <div style="display:flex;justify-content:flex-end;gap:8px">
          <button class="glass-btn subtle" id="btn-cap-cancel" type="button">${esc(t("common.cancel", "Cancel"))}</button>
          <button class="glass-btn primary glow-cta" id="btn-cap-open" type="button">${esc(t("modal.capture.open_btn", "Open Capture Window"))}</button>
-       </div>`
+       </div>`,
+      openerOverride
     );
     const inp = $("#capture-url-input");
     const hintEl = $("#capture-url-hint");
@@ -1123,10 +1142,14 @@
         submit();
       }
     });
-    setTimeout(() => inp.focus(), 40);
+    setTimeout(() => {
+      if (modalSessionSeq === capSeq && inp.isConnected !== false && !$("#modal-backdrop").classList.contains("hidden")) {
+        inp.focus();
+      }
+    }, 40);
   }
 
-  function openBatchGeneratorModal() {
+  function openBatchGeneratorModal(openerOverride = null) {
     const batchDesc = esc(
       t("modal.batch.desc", "Generate numbered sequences using [start-end] syntax (leading zeros are preserved automatically):")
     ).replace(/\[[^\]]+\]/, (m) => `<code>${m}</code>`);
@@ -1138,7 +1161,8 @@
        <div style="display:flex;justify-content:flex-end;gap:8px">
          <button class="glass-btn subtle" id="btn-batch-grab" type="button" disabled>${esc(t("modal.batch.send_grabber", "Send to LinkGrabber"))}</button>
          <button class="glass-btn primary glow-cta" id="btn-batch-dl-now" type="button" disabled>${esc(t("modal.batch.dl_all_now", "Download All Now"))}</button>
-       </div>`
+       </div>`,
+      openerOverride
     );
     const patIn = $("#batch-pattern-input");
     const preview = $("#batch-preview");
@@ -1227,7 +1251,12 @@
     });
     grabBtn.onclick = () => submitBatch(false);
     dlBtn.onclick = () => submitBatch(true);
-    setTimeout(() => patIn.focus(), 40);
+    const batchSeq = modalSessionSeq;
+    setTimeout(() => {
+      if (modalSessionSeq === batchSeq && patIn.isConnected !== false && !$("#modal-backdrop").classList.contains("hidden")) {
+        patIn.focus();
+      }
+    }, 40);
   }
 
   function openLegalDocModal(docName) {
@@ -1257,7 +1286,7 @@
       });
   }
 
-  function openAboutModal() {
+  function openAboutModal(openerOverride = null) {
     const dev = state.app.developer || "N3K0CH1";
     const copy = state.app.copyright || "Copyright (C) 2026 N3K0CH1";
     const lic = state.app.license || "GPL-3.0-or-later";
@@ -1287,7 +1316,8 @@
            <button type="button" class="glass-btn subtle compact-btn" id="btn-about-license">${esc(t("about.view_license", "View License (GPL-3.0)"))}</button>
            <button type="button" class="glass-btn subtle compact-btn" id="btn-about-notice">${esc(t("about.view_notice", "View Notice & Terms"))}</button>
          </div>
-       </div>`
+       </div>`,
+      openerOverride
     );
     const licBtn = $("#btn-about-license");
     const notBtn = $("#btn-about-notice");
@@ -1295,7 +1325,7 @@
     if (notBtn) notBtn.addEventListener("click", () => openLegalDocModal("NOTICE"));
   }
 
-  function openShortcutsModal() {
+  function openShortcutsModal(openerOverride = null) {
     const rows = [
       [t("cmd.trigger_label", "Command Palette"), "Ctrl + K"],
       [t("shortcuts.row.search", "Focus Search in Active View"), "/ or Ctrl + F"],
@@ -1317,7 +1347,8 @@
     ];
     openModal(
       t("shortcuts.title", "Keyboard Shortcuts"),
-      rows.map(([label, key]) => `<div class="shortcut-row"><span>${esc(label)}</span><kbd class="chip">${esc(key)}</kbd></div>`).join("")
+      rows.map(([label, key]) => `<div class="shortcut-row"><span>${esc(label)}</span><kbd class="chip">${esc(key)}</kbd></div>`).join(""),
+      openerOverride
     );
   }
 
@@ -1399,7 +1430,7 @@
     }).catch((err) => showToast("Engine Inspection Failed", err.message, "error"));
   }
 
-  function renderUpdaterModal() {
+  function renderUpdaterModal(openerOverride = null) {
     const data = state.updaterData;
     const envInfo = (data && data.environment && typeof data.environment === "object") ? data.environment : {};
     const isFrozen = Boolean(envInfo.frozen || (data && data.frozen));
@@ -1504,7 +1535,7 @@
       : `<div class="updater-row"><span style="color:var(--text-muted)">${esc(state.updaterChecking ? t("updater.fetching", "Fetching installed & latest PyPI versions…") : t("updater.empty", "No package status loaded yet. Click Check Again to retry."))}</span></div>`;
 
     const prevModalScroll = state.updaterModalOpen ? ($("#modal-content").scrollTop || 0) : 0;
-    openModal(t("updater.title", "Package & Engine Updater"), `${toolbarHtml}${frozenBannerHtml}${envWarnHtml}${bannerHtml}${rowsHtml}`);
+    openModal(t("updater.title", "Package & Engine Updater"), `${toolbarHtml}${frozenBannerHtml}${envWarnHtml}${bannerHtml}${rowsHtml}`, openerOverride);
     state.updaterModalOpen = true;
     if (prevModalScroll > 0) $("#modal-content").scrollTop = prevModalScroll;
 
@@ -1599,11 +1630,11 @@
       });
   }
 
-  function openUpdaterModal() {
+  function openUpdaterModal(openerOverride = null) {
     state.updaterModalOpen = false;
     const shouldCheck = !state.updatingNames || state.updatingNames.size === 0;
     if (shouldCheck) state.updaterChecking = true;
-    renderUpdaterModal();
+    renderUpdaterModal(openerOverride);
     if (shouldCheck) runCheckUpdates(true);
   }
 

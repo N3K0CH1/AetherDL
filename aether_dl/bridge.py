@@ -47,6 +47,7 @@ from .cookies import installed_browsers, prepare as prepare_cookies
 from .database import Database
 from .debrid import invalidate_domain_cache, is_debrid_cdn_url, is_debrid_only_host, test_account as test_debrid_account
 from .downloader import DownloadManager
+from .fs_io import _win_long_fs_path
 from .link_analyzer import (
     analyze_url,
     classify_host_speed,
@@ -96,7 +97,7 @@ def reveal_in_file_manager(path: str | Path) -> bool:
     )
     if callable(fn):
         try:
-            is_dir = Path(path).is_dir()
+            is_dir = os.path.isdir(_win_long_fs_path(Path(path)))
         except OSError:
             is_dir = False
         if is_dir and callable_accepts_kwarg(fn, "select_dir"):
@@ -752,17 +753,17 @@ class Bridge(BridgeProxyMixin, BridgeGrabberMixin, BridgeCaptureMixin):
         if not raw_path:
             raise FileNotFoundError("File not found: empty path")
         path = Path(raw_path)
-        if not path.exists() and path.suffix.lower() == ".torrent":
+        if not os.path.exists(_win_long_fs_path(path)) and path.suffix.lower() == ".torrent":
             stripped = path.with_suffix("")
-            if stripped.exists():
+            if os.path.exists(_win_long_fs_path(stripped)):
                 path = stripped
-        if not path.exists() and item_fname:
+        if not os.path.exists(_win_long_fs_path(path)) and item_fname:
             alt = Path(item_sdir) / item_fname
-            if alt.exists():
+            if os.path.exists(_win_long_fs_path(alt)):
                 path = alt
-            elif alt.suffix.lower() == ".torrent" and alt.with_suffix("").exists():
+            elif alt.suffix.lower() == ".torrent" and os.path.exists(_win_long_fs_path(alt.with_suffix(""))):
                 path = alt.with_suffix("")
-        if path.exists():
+        if os.path.exists(_win_long_fs_path(path)):
             if not open_path(path):
                 raise RuntimeError("No application found to open this file")
             return {"ok": True}
@@ -799,29 +800,37 @@ class Bridge(BridgeProxyMixin, BridgeGrabberMixin, BridgeCaptureMixin):
         if not raw_path and item_dict is not None:
             base_dir = Path(item_sdir)
             cand = base_dir / item_fname if item_fname else base_dir
-            if not cand.exists() and cand.suffix.lower() == ".torrent" and cand.with_suffix("").exists():
+            if (
+                not os.path.exists(_win_long_fs_path(cand))
+                and cand.suffix.lower() == ".torrent"
+                and os.path.exists(_win_long_fs_path(cand.with_suffix("")))
+            ):
                 cand = cand.with_suffix("")
-            raw_path = str(cand if cand.exists() else base_dir)
+            raw_path = str(cand if os.path.exists(_win_long_fs_path(cand)) else base_dir)
         path = Path(raw_path or self.settings.download_dir)
-        if not path.exists() and path.suffix.lower() == ".torrent" and path.with_suffix("").exists():
+        if (
+            not os.path.exists(_win_long_fs_path(path))
+            and path.suffix.lower() == ".torrent"
+            and os.path.exists(_win_long_fs_path(path.with_suffix("")))
+        ):
             path = path.with_suffix("")
         matched_item = False
-        if extra_fname and path.is_dir():
+        if extra_fname and os.path.isdir(_win_long_fs_path(path)):
             cand_f = path / extra_fname
-            if cand_f.exists():
+            if os.path.exists(_win_long_fs_path(cand_f)):
                 path = cand_f
                 matched_item = True
-            elif cand_f.suffix.lower() == ".torrent" and cand_f.with_suffix("").exists():
+            elif cand_f.suffix.lower() == ".torrent" and os.path.exists(_win_long_fs_path(cand_f.with_suffix(""))):
                 path = cand_f.with_suffix("")
                 matched_item = True
-        if path.is_file():
+        if os.path.isfile(_win_long_fs_path(path)):
             if reveal_in_file_manager(path):
                 return {"ok": True}
             if open_path(path.parent):
                 return {"ok": True}
             raise RuntimeError("No file manager found to reveal this file")
         is_item_dir = False
-        if path.is_dir():
+        if os.path.isdir(_win_long_fs_path(path)):
             if matched_item:
                 is_item_dir = True
             elif item_dict is not None:
@@ -836,9 +845,10 @@ class Bridge(BridgeProxyMixin, BridgeGrabberMixin, BridgeCaptureMixin):
             if open_path(path.parent) or open_path(path):
                 return {"ok": True}
             raise RuntimeError("No file manager found to reveal this folder")
-        target = path if path.is_dir() else path.parent
-        if not target.exists():
-            target.mkdir(parents=True, exist_ok=True)
+        target = path if os.path.isdir(_win_long_fs_path(path)) else path.parent
+        target_fs = _win_long_fs_path(target)
+        if not os.path.exists(target_fs):
+            os.makedirs(target_fs, exist_ok=True)
         if not open_path(target):
             raise RuntimeError("No file manager found to open this folder")
         return {"ok": True}

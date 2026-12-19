@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ctypes
+import ntpath
 import os
 import shlex
 import subprocess
@@ -589,18 +590,62 @@ def detect_js_runtimes(force_refresh: bool = False) -> dict[str, dict[str, str]]
     return runtimes
 
 
-def _normalize_win_shell_path(resolved: Path) -> str:
-    """Strip `\\\\?\\` extended-length prefix for <260-char paths so `explorer.exe /select,` highlights properly."""
-    raw = str(resolved)
+def _strip_win_extended_prefix(raw: str) -> str:
+    """Strip Windows `\\\\?\\` / `\\\\?\\UNC\\` extended-length prefixes (Shell APIs reject them)."""
     if raw.startswith("\\\\?\\UNC\\"):
-        cand = "\\\\" + raw[len("\\\\?\\UNC\\") :]
-        if len(cand) < 260:
-            return cand
-    elif raw.startswith("\\\\?\\") and len(raw) >= 6 and raw[5] == ":":
-        cand = raw[4:]
-        if len(cand) < 260:
-            return cand
+        return "\\\\" + raw[len("\\\\?\\UNC\\") :]
+    if raw.startswith("\\\\?\\") and len(raw) >= 6 and raw[5] == ":":
+        return raw[4:]
     return raw
+
+
+def _win_short_path_name(win_path: str) -> str:
+    """Best-effort Win32 `GetShortPathNameW` lookup returning a stripped 8.3 path (or empty string)."""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None or not hasattr(windll, "kernel32"):
+        return ""
+    get_short = getattr(windll.kernel32, "GetShortPathNameW", None)
+    if not callable(get_short):
+        return ""
+    try:
+        _bind_win32(get_short, [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32], ctypes.c_uint32)
+        needed = int(get_short(win_path, None, 0) or 0)
+        if needed <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(needed + 1)
+        written = int(get_short(win_path, buf, len(buf)) or 0)
+        if 0 < written < len(buf):
+            return _strip_win_extended_prefix(buf.value)
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+def _win_nearest_shell_ancestor(win_path: str) -> str:
+    """Walk upward from `win_path` until a `<260`-char ancestor directory path is found."""
+    cur = _strip_win_extended_prefix(win_path)
+    while len(cur) >= 260:
+        parent = ntpath.dirname(cur)
+        if not parent or parent == cur:
+            return ""
+        cur = parent
+    return cur
+
+
+def _normalize_win_shell_path(resolved: Path | str) -> str:
+    """Strip `\\\\?\\` extended-length prefixes for Windows Shell APIs and try 8.3 short paths for >=260 chars."""
+    raw = str(resolved)
+    stripped = _strip_win_extended_prefix(raw)
+    if len(stripped) >= 260 and _on_windows():
+        lookup_arg = raw if raw.startswith("\\\\?\\") else _win_long_fs_path(Path(stripped))
+        short_cand = _win_short_path_name(str(lookup_arg))
+        if short_cand and len(short_cand) < 260:
+            return short_cand
+        if str(lookup_arg) != stripped:
+            short_plain = _win_short_path_name(stripped)
+            if short_plain and len(short_plain) < 260:
+                return short_plain
+    return stripped
 
 
 def _reap_proc_async(proc: subprocess.Popen[Any]) -> None:
@@ -615,7 +660,10 @@ def _reap_proc_async(proc: subprocess.Popen[Any]) -> None:
 
 
 def _win_reveal_via_shell32(win_target: str) -> bool:
-    """Highlight `win_target` via Win32 `SHOpenFolderAndSelectItems` (safe with commas and >260-char paths)."""
+    """Highlight `win_target` via Win32 `SHOpenFolderAndSelectItems` (safe with commas; rejects `\\\\?\\` and >=260)."""
+    clean_target = _strip_win_extended_prefix(win_target)
+    if len(clean_target) >= 260:
+        return False
     windll = getattr(ctypes, "windll", None)
     if windll is None or not hasattr(windll, "shell32"):
         return False
@@ -640,7 +688,7 @@ def _win_reveal_via_shell32(win_target: str) -> bool:
             ctypes.c_int32,
         )
         _bind_win32(il_free, [ctypes.c_void_p], None)
-        pidl = il_create(win_target)
+        pidl = il_create(clean_target)
         if not pidl:
             return False
         try:
@@ -681,6 +729,11 @@ def open_path(path: str | Path) -> bool:
     resolved = _resolve_existing_path(target, exists_path)
     if _on_windows():
         win_target = _normalize_win_shell_path(resolved)
+        if len(win_target) >= 260:
+            ancestor = _win_nearest_shell_ancestor(win_target)
+            if not ancestor:
+                return False
+            win_target = ancestor
         startfile = getattr(os, "startfile", None)
         if callable(startfile):
             try:
@@ -788,8 +841,11 @@ def reveal_in_file_manager(path: str | Path, *, select_dir: bool = False) -> boo
     resolved = _resolve_existing_path(target, exists_path)
     if on_win:
         win_target = _normalize_win_shell_path(resolved)
-        # explorer.exe parses commas as argument separators and fails on >=260-char paths; use Shell32 PIDL API.
-        if ("," in win_target or len(win_target) >= 260) and _win_reveal_via_shell32(win_target):
+        if len(win_target) >= 260:
+            ancestor = _win_nearest_shell_ancestor(win_target)
+            return open_path(ancestor) if ancestor else False
+        # explorer.exe parses commas as argument separators; use Shell32 PIDL API for comma paths.
+        if "," in win_target and _win_reveal_via_shell32(win_target):
             return True
         try:
             subprocess.Popen(

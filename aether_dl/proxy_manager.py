@@ -318,6 +318,33 @@ def _is_mullvad_tunnel_active(target_ip: str = "10.64.0.1") -> bool:
 
     if sys.platform == "win32" or os.name == "nt":
         try:
+            import ctypes
+
+            windll = getattr(ctypes, "windll", None)
+            iphlpapi = getattr(windll, "iphlpapi", None) if windll is not None else None
+            get_best_if = getattr(iphlpapi, "GetBestInterface", None)
+            if callable(get_best_if):
+                get_best_if.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+                get_best_if.restype = ctypes.c_uint32
+                dest_addr = struct.unpack("=I", socket.inet_aton("10.64.0.1"))[0]
+                if_idx = ctypes.c_uint32(0)
+                if int(get_best_if(dest_addr, ctypes.byref(if_idx))) == 0 and int(if_idx.value) > 0:
+                    idx_to_luid = getattr(iphlpapi, "ConvertInterfaceIndexToLuid", None)
+                    luid_to_alias = getattr(iphlpapi, "ConvertInterfaceLuidToAlias", None)
+                    if callable(idx_to_luid) and callable(luid_to_alias):
+                        luid = ctypes.c_uint64(0)
+                        idx_to_luid.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64)]
+                        idx_to_luid.restype = ctypes.c_uint32
+                        luid_to_alias.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_wchar_p, ctypes.c_size_t]
+                        luid_to_alias.restype = ctypes.c_uint32
+                        if int(idx_to_luid(if_idx.value, ctypes.byref(luid))) == 0:
+                            alias_buf = ctypes.create_unicode_buffer(257)
+                            if int(luid_to_alias(ctypes.byref(luid), alias_buf, len(alias_buf))) == 0:
+                                low_alias = str(alias_buf.value or "").strip().lower()
+                                return low_alias.startswith(("mullvad", "wg"))
+        except Exception:
+            pass
+        try:
             import psutil  # type: ignore[import-not-found]
 
             stats = psutil.net_if_stats()
@@ -325,7 +352,7 @@ def _is_mullvad_tunnel_active(target_ip: str = "10.64.0.1") -> bool:
                 if not getattr(st, "isup", False):
                     continue
                 low_if = str(if_name or "").strip().lower()
-                if "mullvad" in low_if or "wireguard" in low_if or low_if.startswith("wg"):
+                if low_if.startswith("mullvad"):
                     return True
         except Exception:
             pass
@@ -1311,7 +1338,8 @@ def _acquire_socks_http_relay(
 ) -> LocalSocksHttpRelay:
     reg = _GLOBAL_RELAYS if registry is None else registry
     lk = _GLOBAL_RELAY_LOCK if lock is None else lock
-    key = (socks_host, int(socks_port), username, password, bool(remote_dns))
+    socks_host_norm = str(socks_host or "").strip().lower()
+    key = (socks_host_norm, int(socks_port), username, password, bool(remote_dns))
     to_close: list[LocalSocksHttpRelay] = []
     now_mono = time.monotonic()
     with lk:
@@ -1330,7 +1358,7 @@ def _acquire_socks_http_relay(
             relay = existing
         else:
             relay = LocalSocksHttpRelay(
-                socks_host,
+                socks_host_norm,
                 int(socks_port),
                 username=username,
                 password=password,
@@ -2691,23 +2719,52 @@ class ProxyManager:
 
     def _close_relays_for_host_port(self, host: str, port: int, *, force_close_all: bool = False) -> None:
         to_close: list[LocalSocksHttpRelay] = []
-        h_low = host.lower()
+        h_low = host.strip().lower()
         p_int = int(port)
         active_creds: set[tuple[str, str]] = set()
-        has_active_rotating = False
+        rotating_matchers: list[re.Pattern[str]] = []
         if not force_close_all:
+            def _compile_rotating_matcher(raw_u: str, raw_p: str, tor_iso: bool) -> re.Pattern[str] | None:
+                has_tpl = any(t in raw_u or t in raw_p for t in ("{session}", "{rand}"))
+                if has_tpl:
+                    seen_tok = False
+                    def _tpl_to_rx(text: str) -> str:
+                        nonlocal seen_tok
+                        parts = re.split(r"(\{session\}|\{rand\})", text)
+                        out: list[str] = []
+                        for part in parts:
+                            if part in ("{session}", "{rand}"):
+                                if not seen_tok:
+                                    out.append(r"(?P<tok>[A-Za-z0-9._-]+)")
+                                    seen_tok = True
+                                else:
+                                    out.append(r"(?P=tok)")
+                            else:
+                                out.append(re.escape(part))
+                        return "".join(out)
+                    u_rx = _tpl_to_rx(raw_u)
+                    p_rx = _tpl_to_rx(raw_p)
+                    return re.compile(f"^{u_rx}\x00{p_rx}$")
+                if tor_iso:
+                    prefix = f"{re.escape(raw_u)}-" if raw_u else r"aether-"
+                    u_rx = f"{prefix}(?P<tok>[A-Za-z0-9._-]+)"
+                    p_rx = re.escape(raw_p) if raw_p else r"(?P=tok)"
+                    return re.compile(f"^{u_rx}\x00{p_rx}$")
+                return None
+
             try:
                 with self._lock:
                     for p in self.db.list_proxies():
                         if not p.get("enabled", True):
                             continue
-                        if str(p.get("host") or "").lower() != h_low or int(p.get("port") or 0) != p_int:
+                        if str(p.get("host") or "").strip().lower() != h_low or int(p.get("port") or 0) != p_int:
                             continue
                         u_str = str(p.get("username") or "")
                         pw_str = str(p.get("password") or "")
                         active_creds.add((u_str, pw_str))
-                        if "{" in u_str or "{" in pw_str or bool(p.get("tor_isolate")):
-                            has_active_rotating = True
+                        rx = _compile_rotating_matcher(u_str, pw_str, bool(p.get("tor_isolate")))
+                        if rx is not None:
+                            rotating_matchers.append(rx)
             except Exception:
                 pass
 
@@ -2716,8 +2773,10 @@ class ProxyManager:
                 return False
             if (k[2], k[3]) in active_creds:
                 return True
-            if has_active_rotating:
-                return True
+            if rotating_matchers:
+                pair = f"{k[2]}\x00{k[3]}"
+                if any(rx.match(pair) for rx in rotating_matchers):
+                    return True
             return False
 
         with self._relay_lock:

@@ -42,7 +42,7 @@ if (-not $SkipPip) {
     $PrevEapDeno = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        & $PythonExe -m pip install deno 2>&1 | Out-Host
+        & $PythonExe -m pip install --only-binary=:all: deno 2>&1 | Out-Host
         $DenoExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $PrevEapDeno

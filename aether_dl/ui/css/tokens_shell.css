@@ -470,6 +470,7 @@ html[data-theme="light"] .settings-card::before {
   font-weight: 800;
   letter-spacing: -0.01em;
   background: linear-gradient(135deg, var(--text-primary), var(--accent-cyan));
+  background-clip: text;
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
 }
@@ -786,7 +787,7 @@ html.is-fullscreen #btn-win-close::after {
   );
   box-shadow: 0 0 calc(14px * var(--glow-strength)) color-mix(in srgb, var(--accent-cyan) 22%, transparent);
   flex: 0 1 auto;
-  min-width: 92px;
+  min-width: min-content;
   max-width: clamp(150px, 22vw, 360px);
   white-space: nowrap;
 }
@@ -867,6 +868,7 @@ html[data-theme="light"] .cap-pill-countdown {
 }
 
 .cap-pill-label {
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -876,6 +878,7 @@ html[data-theme="light"] .cap-pill-countdown {
 
 .cap-pill-btn {
   flex-shrink: 0;
+  white-space: nowrap;
   border: 1px solid var(--control-border);
   background: var(--glass-pill-bg);
   color: var(--text-primary);

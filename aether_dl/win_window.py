@@ -37,8 +37,9 @@ from .bridge import Bridge
 from .capture.js_loader import WEBKIT_SHIM_JS
 from .database import Database
 from .downloader import DownloadManager
-from .fs_io import _bind_win32
+from .fs_io import _bind_win32, _win_long_fs_path
 from .link_analyzer import extract_urls
+from .net_utils import callable_accepts_kwarg
 from .platform_utils import CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, data_home
 from .web_capture import CaptureSessionManager
 from .window_common import (
@@ -320,25 +321,35 @@ def apply_win11_dwm_attributes(hwnd: int, *, dark_mode: bool = True, rounded: bo
     return applied
 
 
-def _decode_utf16le_from_ptr(ptr_addr: int, *, max_bytes: int = 0) -> str:
+_DEFAULT_CLIPBOARD_MAX_BYTES = 1_048_576
+
+
+def _decode_utf16le_from_ptr(
+    ptr_addr: int,
+    *,
+    max_bytes: int = 0,
+    cap_bytes: int = _DEFAULT_CLIPBOARD_MAX_BYTES,
+) -> str:
     """Decode null-terminated UTF-16LE (`CF_UNICODETEXT`) from a 64-bit memory address safely."""
     if ctypes.wstring_at is not _ORIG_WSTRING_AT:
         return ctypes.wstring_at(ptr_addr)
+    eff_cap = max(2, int(cap_bytes) if int(cap_bytes or 0) > 0 else _DEFAULT_CLIPBOARD_MAX_BYTES)
     if max_bytes > 0:
-        nbytes = min(int(max_bytes), 1_048_576) & ~1
+        nbytes = min(int(max_bytes), eff_cap) & ~1
         if nbytes <= 0:
             return ""
         return ctypes.string_at(ptr_addr, nbytes).decode("utf-16-le", errors="replace").split("\x00", 1)[0]
     if sys.platform == "win32":
         return _ORIG_WSTRING_AT(ptr_addr)
     u16_ptr = ctypes.cast(ctypes.c_void_p(ptr_addr), ctypes.POINTER(ctypes.c_uint16))
+    max_units = max(1, eff_cap // 2)
     n = 0
-    while n < 524_288 and u16_ptr[n] != 0:
+    while n < max_units and u16_ptr[n] != 0:
         n += 1
     return ctypes.string_at(ptr_addr, n * 2).decode("utf-16-le", errors="replace")
 
 
-def win32_read_clipboard_unicode() -> str | None:
+def win32_read_clipboard_unicode(*, max_bytes: int = _DEFAULT_CLIPBOARD_MAX_BYTES) -> str | None:
     """Read `CF_UNICODETEXT` directly via 64-bit-safe Win32 `user32`/`kernel32` APIs."""
     windll = getattr(ctypes, "windll", None)
     if windll is None or not hasattr(windll, "user32") or not hasattr(windll, "kernel32"):
@@ -377,17 +388,17 @@ def win32_read_clipboard_unicode() -> str | None:
         handle_addr = _ptr_val(get_data(CF_UNICODETEXT))
         if not handle_addr:
             return None
-        max_bytes = 0
+        global_size = 0
         if callable(gsize_fn):
             try:
-                max_bytes = int(gsize_fn(ctypes.c_void_p(handle_addr)) or 0)
+                global_size = int(gsize_fn(ctypes.c_void_p(handle_addr)) or 0)
             except Exception:  # noqa: BLE001
-                max_bytes = 0
+                global_size = 0
         ptr_addr = _ptr_val(glock(ctypes.c_void_p(handle_addr)))
         if not ptr_addr:
             return None
         try:
-            return _decode_utf16le_from_ptr(ptr_addr, max_bytes=max_bytes)
+            return _decode_utf16le_from_ptr(ptr_addr, max_bytes=global_size, cap_bytes=max_bytes)
         finally:
             gunlock(ctypes.c_void_p(handle_addr))
     except Exception:  # noqa: BLE001
@@ -536,20 +547,25 @@ def _normalize_pywebview_file_types(file_types: list[str] | tuple[str, ...] | No
 def encode_picked_file_for_bridge(path: str | Path) -> tuple[str, str]:
     """Read `.torrent` as `__TORRENT_B64__:<b64>` or text list for `Bridge._handle_imported_file`."""
     p = Path(path)
-    if not p.is_file():
+    fs_p = _win_long_fs_path(p)
+    if not (fs_p.is_file() if isinstance(fs_p, Path) else os.path.isfile(fs_p)):
         raise FileNotFoundError(f"Selected file could not be read: {p}")
-    size = p.stat().st_size
+    size = (fs_p.stat() if isinstance(fs_p, Path) else os.stat(fs_p)).st_size
     ext_low = p.suffix.lower()
     if ext_low == ".torrent":
         if size > MAX_TORRENT_IMPORT_BYTES:
             raise ValueError("Torrent file exceeds 32 MiB limit.")
-        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        with (fs_p.open("rb") if isinstance(fs_p, Path) else open(fs_p, "rb")) as fh:
+            raw_t = fh.read()
+        b64 = base64.b64encode(raw_t).decode("ascii")
         return f"__TORRENT_B64__:{b64}", p.name
     if ext_low in _NON_LINK_BINARY_EXTS:
         raise ValueError(f"Unsupported binary file type: {ext_low}")
     if size > MAX_TEXT_IMPORT_BYTES:
         raise ValueError("Link file exceeds 16 MiB limit.")
-    decoded = decode_imported_link_bytes(p.read_bytes())
+    with (fs_p.open("rb") if isinstance(fs_p, Path) else open(fs_p, "rb")) as fh:
+        raw_txt = fh.read()
+    decoded = decode_imported_link_bytes(raw_txt)
     if decoded is None:
         raise ValueError("Selected file appears to be binary rather than a text link list.")
     return decoded, p.name
@@ -595,45 +611,65 @@ def process_cli_arguments(window: Any, args: list[str]) -> None:
         return
     collected: list[str] = []
     got_torrent = False
+    seen_double_dash = False
     for raw_item in args:
-        raw_arg = str(raw_item or "").strip()
-        if not raw_arg or raw_arg.startswith("-"):
+        raw_arg = str(raw_item or "")
+        stripped = raw_arg.strip()
+        if not stripped:
             continue
-        low = raw_arg.lower()
+        if not seen_double_dash:
+            if stripped == "--":
+                seen_double_dash = True
+                continue
+            if stripped.startswith("-"):
+                continue
+        low = stripped.lower()
         if low.startswith(_CLI_URL_PREFIXES):
-            collected.append(raw_arg)
+            collected.append(stripped)
             continue
         is_file_uri = low.startswith("file://")
         if is_file_uri:
             try:
-                cand_p = _resolve_file_uri_to_path(raw_arg)
+                cand_p = _resolve_file_uri_to_path(stripped)
             except Exception:  # noqa: BLE001
                 continue
         else:
             cand_p = Path(raw_arg)
 
+        fs_p = _win_long_fs_path(cand_p)
         is_existing_file = False
         is_existing_entry = False
         try:
-            is_existing_file = cand_p.is_file()
-            is_existing_entry = is_existing_file or cand_p.exists()
+            is_existing_file = fs_p.is_file() if isinstance(fs_p, Path) else os.path.isfile(fs_p)
+            is_existing_entry = is_existing_file or (fs_p.exists() if isinstance(fs_p, Path) else os.path.exists(fs_p))
         except OSError:
             is_existing_file = False
             is_existing_entry = False
 
         if is_existing_file:
             try:
-                size = cand_p.stat().st_size
+                size = (fs_p.stat() if isinstance(fs_p, Path) else os.stat(fs_p)).st_size
                 ext_low = cand_p.suffix.lower()
                 if ext_low == ".torrent":
                     if size <= MAX_TORRENT_IMPORT_BYTES:
-                        if window.bridge.grab_torrent_bytes(cand_p.read_bytes(), str(cand_p)) > 0:
+                        if isinstance(fs_p, Path):
+                            raw_t = fs_p.read_bytes()
+                        else:
+                            with open(fs_p, "rb") as fh:
+                                raw_t = fh.read(MAX_TORRENT_IMPORT_BYTES + 1)
+                        if len(raw_t) <= MAX_TORRENT_IMPORT_BYTES and window.bridge.grab_torrent_bytes(raw_t, str(cand_p)) > 0:
                             got_torrent = True
                     continue
                 if ext_low not in _NON_LINK_BINARY_EXTS and size <= MAX_TEXT_IMPORT_BYTES:
-                    decoded = decode_imported_link_bytes(cand_p.read_bytes())
-                    if decoded is not None:
-                        collected.append(decoded)
+                    if isinstance(fs_p, Path):
+                        raw_txt = fs_p.read_bytes()
+                    else:
+                        with open(fs_p, "rb") as fh:
+                            raw_txt = fh.read(MAX_TEXT_IMPORT_BYTES + 1)
+                    if len(raw_txt) <= MAX_TEXT_IMPORT_BYTES:
+                        decoded = decode_imported_link_bytes(raw_txt)
+                        if decoded is not None:
+                            collected.append(decoded)
             except OSError:
                 pass
             continue
@@ -883,9 +919,9 @@ class _LocalHostBridgeServer:
         return self.port
 
     def _write_instance_file(self) -> None:
+        tmp = self._instance_path.parent / f".instance.{uuid.uuid4().hex[:8]}.tmp"
         try:
             self._instance_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._instance_path.parent / f".instance.{uuid.uuid4().hex[:8]}.tmp"
             payload = json.dumps(
                 {"pid": os.getpid(), "port": self.port, "token": self.ipc_token},
                 indent=2,
@@ -893,7 +929,10 @@ class _LocalHostBridgeServer:
             tmp.write_text(payload, encoding="utf-8")
             os.replace(tmp, self._instance_path)
         except OSError:
-            pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def stop(self) -> None:
         httpd = self._httpd
@@ -937,13 +976,24 @@ def try_handoff_to_running_instance(
 
     raw_args = list((argv or [])[1:])
     args: list[str] = []
+    seen_double_dash = False
     for raw_arg in raw_args:
         s = str(raw_arg or "")
         st = s.strip()
-        if st and not st.startswith("-") and "://" not in st and not st.lower().startswith(("magnet:", "mega:")):
+        if not seen_double_dash and st == "--":
+            seen_double_dash = True
+            args.append(s)
+            continue
+        if (
+            st
+            and (seen_double_dash or not st.startswith("-"))
+            and "://" not in st
+            and not st.lower().startswith(("magnet:", "mega:"))
+        ):
             try:
-                cand = Path(st)
-                if not cand.is_absolute() and cand.exists():
+                cand = Path(s if seen_double_dash else st)
+                cand_fs = _win_long_fs_path(cand)
+                if not cand.is_absolute() and os.path.exists(cand_fs):
                     s = str(cand.resolve())
             except OSError:
                 pass
@@ -1420,8 +1470,13 @@ class WinAetherWindow:
         return False
 
     # ---------------- Clipboard Read / Write & Zero-Overhead Sequence Monitor ----------------
-    def _read_clipboard_sync(self) -> str | None:
-        win_txt = win32_read_clipboard_unicode()
+    def _read_clipboard_sync(self, *, max_bytes: int = _DEFAULT_CLIPBOARD_MAX_BYTES) -> str | None:
+        if max_bytes != _DEFAULT_CLIPBOARD_MAX_BYTES and callable_accepts_kwarg(
+            win32_read_clipboard_unicode, "max_bytes"
+        ):
+            win_txt = win32_read_clipboard_unicode(max_bytes=max_bytes)
+        else:
+            win_txt = win32_read_clipboard_unicode()
         if win_txt is not None:
             return win_txt
         windll = getattr(ctypes, "windll", None)
@@ -1445,7 +1500,7 @@ class WinAetherWindow:
     def read_clipboard_text(self, callback: Callable[[str | None], None]) -> None:
         def _worker() -> None:
             try:
-                txt = self._read_clipboard_sync()
+                txt = self._read_clipboard_sync(max_bytes=MAX_TEXT_IMPORT_BYTES)
             except Exception:  # noqa: BLE001
                 txt = None
             callback(txt)
@@ -1606,7 +1661,9 @@ class WinAetherWindow:
                 return
             chosen_p = Path(chosen)
             try:
-                if chosen_p.suffix.lower() == ".torrent" and chosen_p.stat().st_size > 1024 * 1024:
+                chosen_fs = _win_long_fs_path(chosen_p)
+                chosen_sz = (chosen_fs.stat() if isinstance(chosen_fs, Path) else os.stat(chosen_fs)).st_size
+                if chosen_p.suffix.lower() == ".torrent" and chosen_sz > 1024 * 1024:
                     # Stream large (>1 MiB) torrents via __FILE_PATH__ marker to avoid base64-buffering up to 32 MiB.
                     _deliver(f"__FILE_PATH__:{chosen}", chosen_p.name)
                     return
@@ -1700,16 +1757,22 @@ class WinAetherWindow:
             return
         clean_title = str(title or APP_NAME)[:200]
         clean_body = str(body or "")[:400]
-        self._ensure_notif_worker()
-        while True:
-            try:
-                self._notif_queue.put_nowait((clean_title, clean_body))
-                break
-            except queue.Full:
+        with self._notif_lock:
+            if self._resources_shut_down:
+                return
+            if self._notif_thread is None or not self._notif_thread.is_alive():
+                t = threading.Thread(target=self._notif_worker_loop, name="aether-win-toast", daemon=True)
+                self._notif_thread = t
+                t.start()
+            while True:
                 try:
-                    self._notif_queue.get_nowait()
-                except queue.Empty:
-                    pass
+                    self._notif_queue.put_nowait((clean_title, clean_body))
+                    break
+                except queue.Full:
+                    try:
+                        self._notif_queue.get_nowait()
+                    except queue.Empty:
+                        pass
 
     # ---------------- Capture Browser Integration (Edge / Chrome / Brave CDP) ----------------
     def open_capture_window(
@@ -1744,20 +1807,22 @@ class WinAetherWindow:
     # ---------------- Lifecycle, Shutdown & Clean Windows Restart ----------------
     def _shutdown_resources(self) -> None:
         """Idempotently release loopback IPC, clipboard thread, capture browser, download engines & SQLite DB."""
-        if self._resources_shut_down:
-            return
-        self._resources_shut_down = True
-        self._stop_event.set()
-        self._clip_enabled_ev.set()
-        self._ui_queue.put(None)
-        try:
-            self._notif_queue.put_nowait(None)
-        except queue.Full:
-            try:
-                self._notif_queue.get_nowait()
-                self._notif_queue.put_nowait(None)
-            except Exception:  # noqa: BLE001
-                pass
+        with self._notif_lock:
+            if self._resources_shut_down:
+                return
+            self._resources_shut_down = True
+            self._stop_event.set()
+            self._clip_enabled_ev.set()
+            self._ui_queue.put(None)
+            while True:
+                try:
+                    self._notif_queue.put_nowait(None)
+                    break
+                except queue.Full:
+                    try:
+                        self._notif_queue.get_nowait()
+                    except queue.Empty:
+                        pass
 
         if self._loopback is not None:
             try:

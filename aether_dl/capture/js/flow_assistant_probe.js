@@ -229,10 +229,14 @@
       const total = parseInt(minM[1], 10) * 60 + (secAfter ? parseInt(secAfter[1], 10) : 0);
       return (total > 0 && total <= 600) ? total : 0;
     }
-    const re = requireUnit
-      ? /\b(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)\b/i
-      : /\b(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)?\b/i;
-    const m = t.match(re);
+    const unitRe = /\b(\d{1,3})\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos)\b/i;
+    const um = t.match(unitRe);
+    if (um) {
+      const un = parseInt(um[1], 10);
+      if (un > 0 && un <= 600) return un;
+    }
+    if (requireUnit) return 0;
+    const m = t.match(/\b(\d{1,3})\b/);
     if (m) {
       const n = parseInt(m[1], 10);
       if (n > 0 && n <= 600) return n;
@@ -294,8 +298,12 @@
         // Live visible text wins over static data-* attributes (hosts often keep the initial duration there).
         const txt = String(node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
         if (/\d/.test(txt)) {
-          try { if (node.setAttribute) node.setAttribute('data-aether-saw-live-timer', '1'); } catch (_) {}
           if (txt.length > 90) continue;
+          const hasTimeUnit = /\b\d{1,3}\s*(?:s|sec|secs|seconds?|sekunden|secondes|segundos|mins?|minutes?)\b|\b\d{1,2}:\d{2}\b/i.test(txt);
+          const isSizeLike = !hasTimeUnit && /\b(?:[kmgtp]i?b|bytes?)\b|%/i.test(txt);
+          if (!isSizeLike) {
+            try { if (node.setAttribute) node.setAttribute('data-aether-saw-live-timer', '1'); } catch (_) {}
+          }
           if (COUNTDOWN_FINISHED_RE.test(txt)) continue;
           if (mode === 'ring') {
             if (txt.length > 8 || !isRingTimerNode(node, txt)) continue;
@@ -525,13 +533,12 @@
         const windowSlice = bodyTextRaw.slice(idx, idx + 220);
         waitSecs = parseDurationSeconds(windowSlice);
       }
-      if (
-        waitSecs > 0 &&
-        waitSecs <= 120 &&
-        (hasXfsOp2 || readCountdownSeconds() > 0) &&
-        !/delay\s+between|hourly|daily|limit|quota|between\s+(?:each\s+|free\s+)?downloads?|(?:till|until)\s+(?:the\s+)?next\s+download/i.test(snippet)
-      ) {
-        continue;
+      const isQuotaWording = /delay\s+between|hourly|daily|limit|quota|between\s+(?:each\s+|free\s+)?downloads?|(?:till|until)\s+(?:the\s+)?next\s+download/i.test(snippet);
+      if (waitSecs > 0 && waitSecs <= 120 && !isQuotaWording) {
+        if (hasXfsOp2 || readCountdownSeconds() > 0) continue;
+        if (/you\s+must\s+wait\b/i.test(snippet) && /seconds?|secs?/i.test(snippet)) {
+          return JSON.stringify({ state: 'countdown', seconds: waitSecs, host_key: hostKey, url: locHref });
+        }
       }
       if (waitSecs <= 0) {
         waitSecs = /daily/i.test(snippet) ? 21600 : (/hourly/i.test(snippet) ? 3600 : 1800);
@@ -750,16 +757,16 @@
     const popupBlockedAt = Number(window.__aetherPopupBlockedAt || 0) || 0;
     const navPendingAt = Number(window.__aetherNavPendingAt || 0) || 0;
     const navStillFresh = navPendingAt >= clickedAt && (now - navPendingAt) < NAV_PENDING_TTL_MS;
-    if (popupBlockedAt >= (clickedAt - 200) && (now - clickedAt) >= POPUP_RETRY_COOLDOWN_MS && (popupBlockedAt + 250) >= navPendingAt) {
-      // A popunder/ad popup intercepted the prior click and was blocked/closed -> retry immediately
-      return false;
-    }
     if (navStillFresh) return true;
     // Never blindly re-submit a POST/verified-gate form on slow server TTFB (could burn Turnstile/CSRF tokens)
     const ownerForm = el.closest ? el.closest('form') : null;
     if (ownerForm) {
       const fMethod = String(ownerForm.getAttribute('method') || '').toUpperCase();
       if (fMethod === 'POST' || sawVerifiedGate) return true;
+    }
+    if (popupBlockedAt >= (clickedAt - 200) && (now - clickedAt) >= POPUP_RETRY_COOLDOWN_MS && (popupBlockedAt + 250) >= navPendingAt) {
+      // A popunder/ad popup intercepted the prior click and was blocked/closed -> retry immediately
+      return false;
     }
     if ((now - clickedAt) >= NOOP_RETRY_COOLDOWN_MS) {
       // Page stayed completely unchanged after click (silent popunder preventDefault) -> bounded retry
@@ -862,10 +869,10 @@
       try {
         const topFrame = getTopFrameElement(docEntry);
         if (topFrame && typeof topFrame.scrollIntoView === 'function') {
-          topFrame.scrollIntoView({ block: 'center', inline: 'center' });
+          topFrame.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
         }
         if (typeof el.scrollIntoView === 'function') {
-          el.scrollIntoView({ block: 'center', inline: 'center' });
+          el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
         }
         const rect = el.getBoundingClientRect();
         const ownerWin = ownerDoc.defaultView || window;
@@ -986,7 +993,14 @@
       'xfs_final_link',
       (el) => {
         const href = (el.getAttribute('href') || '').trim();
-        return !!href && !href.startsWith('#') && !/^javascript:/i.test(href);
+        if (!href || href.startsWith('#') || /^javascript:/i.test(href)) return false;
+        const idLow = String(el.id || (el.getAttribute && el.getAttribute('id')) || '').toLowerCase();
+        if (idLow !== 'dl_link' && !/\/cgi-bin\/dl\.cgi/i.test(href)) {
+          try {
+            if (el.closest && el.closest('nav, header, footer, aside, [role="navigation"]')) return false;
+          } catch (_) {}
+        }
+        return true;
       }
     );
     if (xfsFinal) return xfsFinal;

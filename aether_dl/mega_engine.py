@@ -1207,7 +1207,8 @@ def stream_mega_file(
     if not parsed:
         raise RuntimeError("Invalid MEGA URL")
     raw_key = mega_b64decode(parsed["key"])
-    initial_part_bytes = part_path.stat().st_size if part_path.exists() else 0
+    _part_long = _win_long_fs_path(part_path)
+    initial_part_bytes = os.stat(_part_long).st_size if os.path.exists(_part_long) else 0
 
     folder_id = ""
     file_id = parsed["id"]
@@ -1243,7 +1244,8 @@ def stream_mega_file(
     part_path.parent.mkdir(parents=True, exist_ok=True)
     # Try parallel AES-CTR Range streaming for multi-MiB transfers (up to 6 sockets like MEGAsync)
     eff_parallel = max(1, min(int(max_chunks or 1), 6))
-    existing_init = part_path.stat().st_size if part_path.exists() else 0
+    _init_part_long = _win_long_fs_path(part_path)
+    existing_init = os.stat(_init_part_long).st_size if os.path.exists(_init_part_long) else 0
     if existing_init > total_size > 0:
         existing_init = 0
     if existing_init == total_size and total_size > 0:
@@ -1291,7 +1293,8 @@ def stream_mega_file(
                     dl_url = meta["dl_url"]
                     if meta["size"] > 0:
                         total_size = int(meta["size"])
-                    existing_init = part_path.stat().st_size if part_path.exists() else 0
+                    _q_part_long = _win_long_fs_path(part_path)
+                    existing_init = os.stat(_q_part_long).st_size if os.path.exists(_q_part_long) else 0
                     if existing_init > total_size > 0:
                         existing_init = 0
                     continue
@@ -1299,7 +1302,8 @@ def stream_mega_file(
             except MegaPermanentError:
                 raise
             except Exception as exc:
-                cur_part_bytes = part_path.stat().st_size if part_path.exists() else 0
+                _cur_part_long = _win_long_fs_path(part_path)
+                cur_part_bytes = os.stat(_cur_part_long).st_size if os.path.exists(_cur_part_long) else 0
                 if (
                     getattr(exc, "no_retry", False)
                     or should_stop()
@@ -1339,7 +1343,8 @@ def stream_mega_file(
                 # When a stale pre-resolved gfs ticket from a prior IP/proxy returned HTTP 403,
                 # retry parallel transfer once with the freshly minted dl_url instead of dropping to 1 socket!
                 if was_preresolved and _par_try == 0 and refreshed_ok and not should_stop():
-                    existing_init = part_path.stat().st_size if part_path.exists() else 0
+                    _ref_part_long = _win_long_fs_path(part_path)
+                    existing_init = os.stat(_ref_part_long).st_size if os.path.exists(_ref_part_long) else 0
                     if existing_init > total_size > 0:
                         existing_init = 0
                     if (total_size - existing_init) >= MEGA_MULTI_CHUNK_THRESHOLD:
@@ -1371,7 +1376,8 @@ def stream_mega_file(
         for attempt in range(3):
             if should_stop():
                 break
-            existing = part_path.stat().st_size if part_path.exists() else 0
+            _att_part_long = _win_long_fs_path(part_path)
+            existing = os.stat(_att_part_long).st_size if os.path.exists(_att_part_long) else 0
             if existing > total_size > 0 or force_full_restart:
                 existing = 0
 
@@ -1413,7 +1419,7 @@ def stream_mega_file(
                         m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE) if cr else None
                         cr_start = int(m_cr.group(1)) if m_cr else None
                         if existing > 0:
-                            append = (not cr) or cr_start == existing
+                            append = bool(cr) and cr_start == existing
                             range_ok = append
                         else:
                             range_ok = (not cr) or cr_start == 0
@@ -1577,7 +1583,8 @@ def stream_mega_file(
                 if should_stop():
                     return filename, total_size
                 san_exc = _sanitize_mega_exc(exc, proxy_url)
-                cur_part_bytes = part_path.stat().st_size if part_path.exists() else 0
+                _cur_part_long = _win_long_fs_path(part_path)
+                cur_part_bytes = os.stat(_cur_part_long).st_size if os.path.exists(_cur_part_long) else 0
                 if getattr(san_exc, "no_retry", False) or (
                     (proxy_url or local_address)
                     and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError))

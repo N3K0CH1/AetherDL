@@ -113,9 +113,13 @@
     const vh = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 0;
     if (vw <= 0 || vh <= 0) return;
     const nodes = document.querySelectorAll('a, div');
-    const limit = Math.min(nodes.length, 300);
-    for (let i = 0; i < limit; i++) {
-      const el = nodes[i];
+    const indices = [];
+    const headLimit = Math.min(nodes.length, 300);
+    for (let i = 0; i < headLimit; i++) indices.push(i);
+    const tailStart = Math.max(headLimit, nodes.length - 150);
+    for (let i = tailStart; i < nodes.length; i++) indices.push(i);
+    for (let k = 0; k < indices.length; k++) {
+      const el = nodes[indices[k]];
       if (!el || el.getAttribute('data-aether-overlay-neutralized') === '1') continue;
       if (isProtectedOverlay(el)) continue;
       let st;

@@ -2,6 +2,51 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.12] — 2026-12-19
+
+### Cross-Platform (Linux + Windows) Bug-Fix & Reliability Release
+
+#### Engine, Networking, Disk I/O, Archives & BitTorrent
+- **Thread-Safe `curl_cffi` Abort & Redirect Scheme Hardening (`aether_dl/net_utils.py`, `aether_dl/engine/http_single.py`, `aether_dl/engine/http_multichunk.py`):**
+  - Replaced cross-thread `self._raw.close()` in `_CurlCffiStreamResponse._abort_from_watchdog()` with a cooperative `_state_lock`-guarded abort checked on every `iter_bytes()` chunk, added a cooperative `cancel()` flag on `CurlCffiHttpClient` (never closing an active libcurl session while `_in_flight > 0`), and validated initial URL and every redirect hop scheme is `http`/`https` (with `PROTOCOLS_STR`/`REDIR_PROTOCOLS_STR="http,https"` and `LOW_SPEED_LIMIT=1`/`LOW_SPEED_TIME=30`).
+  - Validated `Content-Range` total size against known file size in `_cffi_range_verdict` and required `bool(cr) and cr_start == existing` on MEGA single-stream HTTP `206` resumes; stopped swallowing `OSError` when unlinking stale `.part` files on HTTP `200 OK` restarts.
+  - Dropped directly to single-stream (`preserve_range=False`) on repeated `if_range_mismatch` with unchanged total size, passed `prefer_cffi_first=(mc_force_cffi or quality_label == "Captured")`, prevented local DB/preallocate failures after `206` is proven from poisoning `_record_runtime_host_cap()`, required untouched upper chunks on upgraded resume reuse, and called `probe_client_ref[0].cancel()` when `conn0` finishes early.
+  - Fixed WinSock error formatting in `_connect_happy_eyeballs` on Windows using `OSError(None, msg, None, code)` with `ctypes.FormatError` fallback.
+- **Chunk Coordinator, Rate Limiter, Adapters, Reconnect & Manager (`aether_dl/engine/*`):**
+  - Added `stall_exempt_fn` and `_min_stall_s` in `ChunkPoolCoordinator`, skipped queued/unclaimed chunks in Priority 1 stall checks, and cleared `chunk_last_byte_ts` in `yield_chunk_to_peer_locked()`.
+  - Made `TokenBucketLimiter.consume()` refund only tail reservations so cancelling an earlier worker never rewinds into a sibling's slot.
+  - Validated both JSON and plain-text `_probe_direct_ip()` responses via `ipaddress.ip_address(...)` to reject captive-portal HTML `200 OK` bodies.
+  - Cleaned up sockets/files on FTPS `connect()` errors and issued best-effort `conn.unwrap()` on FTPS data sockets; added `save_dir.mkdir(parents=True, exist_ok=True)` and `_win_long_fs_path` to `_download_data_uri`; deduplicated resolved paths in `_download_torrent` disk-space checks; made `yt-dlp` byte progress monotonic; failed cleanly in `finish_webkit_download()` when output files are missing; woke the scheduler in `clear_host_cooldown()`; and normalized case via `os.path.normcase()` in `_discard_cancelled_output()`.
+- **Windows Long Paths, Overlapped I/O, Archives, SQLite & Torrents (`aether_dl/fs_io.py`, `aether_dl/archives.py`, `aether_dl/database.py`, `aether_dl/torrents/*`):**
+  - Added `"aether_dl.bridge": "aether_dl.bridge_pkg"` to `_FACADE_TO_PACKAGE` and serialized synchronous Windows `WriteFile`/`ReadFile` + `GetOverlappedResult` fallbacks with a lock; wrapped `part_path` checks with `_win_long_fs_path` in HTTP and MEGA engines and passed `_win_long_fs_path(archive_path)` to `py7zr.SevenZipFile`.
+  - Moved reassembled inner `.rar`/`.zip` volumes into a sibling temp file with `_reset_dest_for_attempt()` before retries, cleaned up external extractor processes on `BaseException`, and handled AES-encrypted `.zip.001` `NotImplementedError` explicitly.
+  - Pre-created SQLite database files with `0o600` on POSIX before `sqlite3.connect()` and guarded `PRAGMA mmap_size=67108864` against `OperationalError`.
+  - Switched `torrents/common.py` `_atomic_write_bytes()` to `fs_io._safe_replace()`, replaced `ThreadPoolExecutor` DNS lookup in `bencode.py` with daemon threads, moved `aria2.py` DHT bootstrap off-lock with basename metadata check and `_safe_unlink()`, and properly quoted paths in `rtorrent.py`.
+
+#### Capture, CDP, WebKitGTK, Flow Assistant & Cookies
+- **Snap/Flatpak Capture Roots, Guard Deduplication & Multi-Monitor Offscreen Placement (`aether_dl/capture/chromium_manager.py`, `session_manager.py`, `webkit_manager.py`, `cookies.py`):**
+  - Added `_resolve_capture_root()` for Snap Chromium/Chrome installs (`~/snap/<name>/common/aether-dl/chromium-capture`, falling back to `~/AetherDL-capture`) and tracked it in `clear_session_data()`; tracked Flatpak liveness in-process instead of calling host `os.kill()` on sandbox `SingletonLock` PIDs.
+  - Deduplicated `CHROMIUM_NEW_DOC_GUARD_JS` registration per `session_id` (clearing on target destruction and teardown), removed dead 3xx `ws.send()` fallback, fixed `B006` mutable default in `_bg_save()`, computed Windows multi-monitor offscreen coordinates via `GetSystemMetrics(76/77)`, and reset phase to `loading` / re-armed Flow Assistant when `should_keep_browser_stream()` returns `True`.
+  - Stopped `clear_session_data()` from creating a new session when none exists, cleared `_active_webkit_session`, wrapped `wdm.clear()` in `try/except`, checked `_promoting_headless` in `reveal_active_browser()`, guarded WebKitGTK `_sync_unwrap_mode_js()` with `_synced_unwrap_flag`, and included `USERPROFILE` and stripped `XDG_CACHE_HOME` in `cookies.py`.
+- **Flow Assistant & CDP Policy Accuracy (`aether_dl/capture/policy.py`, `aether_dl/capture/js/*`):**
+  - Excluded `*+json`, `*+xml`, `application/x-protobuf`, `application/ocsp-response`, and font MIMEs from `classify_cdp_response_download()`, and required explicit `Content-Disposition: attachment` for `application/pdf`.
+  - Detected Edge/Opera/Brave/Chrome brands and `arm64`/`x86` architecture in `build_headless_ua_override()`, queried `kernel32.GetUserDefaultLocaleName` on Windows in `default_accept_language()`, and tightened the ad-host regex in both `policy.py` and `domain_gate_prelude.js` to avoid false positives on plain-word `.shop`/`.click`/`.top`/`.buzz` domains.
+  - Prevented popunder retries from double-POSTing or burning single-use tokens in `flow_assistant_probe.js`, switched `scrollIntoView` to `behavior: 'instant'`, treated short `"you must wait <= 120 seconds"` messages without quota wording as countdowns, skipped nav/header/footer `/d/` links in XFS fast-path, fixed unit-bearing duration extraction and size-string false live-timer stamping, sampled tail DOM nodes in `anti_overlay_guard.js`, added `_hpDeepQuery` shadow/iframe traversal in `hidden_probe.js`, and capped the `webview2_shim.js` poll timer while hiding resize zones on `html.is-tiled`.
+
+#### Bridge, Desktop Shells, Proxies, Resolvers, Updater & Packaging
+- **Windows Shell APIs, CLI, Clipboard, Toasts & Settings Snapshots (`aether_dl/platform_utils.py`, `win_window.py`, `app_window.py`, `bridge.py`, `bridge_pkg/*`):**
+  - Stripped `\\?\` / converted `\\?\UNC\` and tried 8.3 short paths (or nearest `< 260`-char ancestor) before invoking Windows Shell APIs in `platform_utils.py`; wrapped `bridge.py`, `grabber_mixin.py`, and `win_window.py` filesystem checks with `_win_long_fs_path`.
+  - Added `--` delimiter handling in `win_window.py` CLI parsing, raised explicit Paste clipboard reads to 16 MiB while keeping background watch at 1 MiB, serialized toast queue enqueue/shutdown under `_notif_lock`, cleaned up orphan `.instance.*.tmp` files, and added oversized `.torrent` warning toasts in `app_window.py`.
+  - Snapshotted proxy/debrid settings under `_settings_lock` in `grab_links_from_text()`.
+- **Proxies, Resolvers, Updater & Scripts (`aether_dl/proxy_manager.py`, `resolvers/dispatch.py`, `updater.py`, `run.bat`, `scripts/*`):**
+  - Queried `iphlpapi.GetBestInterface` for `10.64.0.1` on Windows Mullvad detection, compiled per-template/Tor-isolation relay matchers in `_close_relays_for_host_port()`, normalized SOCKS host keys to lowercase, and enforced exact host/subdomain boundaries for `pcloud.link`/`pcloud.com`.
+  - Passed `proxy_url or pip_proxy_url` on post-update `check_package_updates()`, stopped falling back to `/pypi/<pkg>/json` for binary-only optional packages, and honored `Py_GIL_DISABLED` (`t` ABI) plus `manylinux`/`musllinux` `(major, minor)` version floors in `_wheel_matches_platform()`.
+  - Updated `run.bat` with a case-sensitive `:scan_args` loop stopping at `--`, added `HKCU` `AppUserModelId` uninstall cleanup in `scripts/installer.iss`, and added `--only-binary=:all:` for `deno` in `scripts/build-windows.ps1`.
+
+#### Frontend UI, CSS & Accessibility
+- **Responsive Menubar, Focus Safety, Rollback & Motion Polish (`aether_dl/ui/*`):**
+  - Prevented `.capture-assistant-pill` and window controls from clipping at 860–1060 px widths, fixed menubar focus restoration, prevented double-submit on bulk Proxy Add, re-computed visible items on `Set Package Folder…`, reverted LinkGrabber `<select>` values on rejected updates, moved copy-text success toasts into `.then()` with `.catch()` errors, tracked download-level quota expirations, seeded initial card `data-prev-*` attributes, constrained flipped custom-select portal `maxHeight`, guarded delayed modal `focus()` timers, removed redundant top-speed pill re-renders, added missing `-webkit-appearance: none` / `background-clip: text`, expanded `@media (prefers-reduced-motion: reduce)`, and added ARIA labels while preserving 100% 12-language i18n parity.
+
 ## [1.8.11] — 2026-12-14
 
 ### Live-Verified Fileq Native Multi-Chunk Fix, Engine Speed Overhaul, Security Hardening & Flagship Liquid Glass UI Rework

@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..fs_io import _safe_unlink
 from .bencode import (
     _enrich_magnet_trackers,
     _is_raw_torrent_private,
@@ -91,12 +92,23 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
         sequential: bool = False,
     ) -> None:
         already_running = False
+        need_dht_bootstrap: Path | None = None
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("aria2c RPC daemon is shutting down")
+            if self._proc is not None and self._proc.poll() is None:
+                already_running = True
+            elif enable_dht:
+                need_dht_bootstrap = _dht_file_path()
+        if need_dht_bootstrap is not None:
+            _ensure_aria2_dht_bootstrapped(need_dht_bootstrap)
         with self._lock:
             if self._closed:
                 raise RuntimeError("aria2c RPC daemon is shutting down")
             if self._proc is not None and self._proc.poll() is None:
                 already_running = True
             else:
+                already_running = False
                 aria2_bin = _find_binary("aria2c")
                 if not aria2_bin:
                     raise RuntimeError(
@@ -159,8 +171,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                 if sys.platform == "win32":
                     cmd.append("--socket-recv-buffer-size=2M")
                 if enable_dht:
-                    dht_path = _dht_file_path()
-                    _ensure_aria2_dht_bootstrapped(dht_path)
+                    dht_path = need_dht_bootstrap or _dht_file_path()
                     cmd.append(f"--dht-entry-point={DEFAULT_DHT_ENTRY_POINT}")
                     cmd.append(f"--dht-file-path={_normalize_daemon_save_dir(dht_path)}")
                     cmd.append("--dht-message-timeout=2")
@@ -303,7 +314,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                         self._private_gids.add(cs)
         files = st.get("files") or []
         first_path = str(files[0].get("path") or "") if files else ""
-        if first_path.startswith("[METADATA]"):
+        if Path(first_path).name.startswith("[METADATA]"):
             st["totalLength"] = "0"
             st["completedLength"] = "0"
             st["bittorrent"] = {}
@@ -396,7 +407,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
             except (OSError, ValueError):
                 pass
             try:
-                mf.unlink(missing_ok=True)
+                _safe_unlink(mf)
             except OSError:
                 pass
         if delete_files:
@@ -404,9 +415,9 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
             roots = [d.resolve() for d in save_dirs if d.exists()]
             for p in paths_to_clean:
                 try:
-                    _safe_host_path(f"{p}.aria2").unlink(missing_ok=True)
+                    _safe_unlink(_safe_host_path(f"{p}.aria2"))
                     if p.is_file():
-                        p.unlink(missing_ok=True)
+                        _safe_unlink(p)
                     candidate_dirs.add(p.parent)
                 except OSError:
                     pass
@@ -418,7 +429,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                         cur_res = cur.resolve()
                         if not any(cur_res != r and cur_res.is_relative_to(r) for r in roots):
                             break
-                        _safe_host_path(f"{cur}.aria2").unlink(missing_ok=True)
+                        _safe_unlink(_safe_host_path(f"{cur}.aria2"))
                         cur.rmdir()
                         cur = cur.parent
                     except OSError:

@@ -798,6 +798,20 @@ class AetherApplication(_GtkApplicationBase):
                                     if size <= MAX_TORRENT_IMPORT_BYTES:
                                         if window.bridge.grab_torrent_bytes(p.read_bytes(), str(p)) > 0:
                                             got_torrent = True
+                                    else:
+                                        warn_toast = {
+                                            "type": "warning",
+                                            "title": "Torrent Skipped",
+                                            "message": f"{p.name} exceeds 32 MB limit and was skipped.",
+                                        }
+                                        emit_warn = False
+                                        with window._view_lock:
+                                            if not window._ui_initialized:
+                                                window._pending_toasts.append(warn_toast)
+                                            else:
+                                                emit_warn = True
+                                        if emit_warn:
+                                            window.bridge.emit_event("toast", warn_toast)
                                     continue
                                 if ext_low not in UNSUPPORTED_IMPORT_BINARY_EXTS and size <= MAX_TEXT_IMPORT_BYTES:
                                     decoded = decode_imported_link_bytes(p.read_bytes())

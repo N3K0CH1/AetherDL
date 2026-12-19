@@ -137,13 +137,23 @@ class _HttpMultiChunkMixin:
             saved_chunks = [dict(c) for c in item.chunks] if item.chunks else []
             if_range_val = item.etag or item.last_modified
 
-        part_size = part_path.stat().st_size if part_path.exists() else -1
+        _mc_part_long = _win_long_fs_path(part_path)
+        part_size = os.stat(_mc_part_long).st_size if os.path.exists(_mc_part_long) else -1
         # When upgrading a resumed single-stream file to multi-chunk, part_size may be < total_bytes
         reuse_chunks = self._chunks_valid_for_file(saved_chunks, total_bytes, part_size)
         if not reuse_chunks and saved_chunks and 0 < part_size < total_bytes:
             # Allow upgraded contiguous-prefix saved_chunks created by _download_http
             first_ch = next((c for c in saved_chunks if int(c.get("start", -1)) == 0), saved_chunks[0])
-            if self._chunks_valid_for_file(saved_chunks, total_bytes, total_bytes) and first_ch.get("current", 0) == part_size:
+            upper_untouched = all(
+                c.get("current", 0) == c.get("start", 0)
+                for c in saved_chunks
+                if int(c.get("start", 0)) > 0
+            )
+            if (
+                self._chunks_valid_for_file(saved_chunks, total_bytes, total_bytes)
+                and first_ch.get("current", 0) == part_size
+                and upper_untouched
+            ):
                 reuse_chunks = True
         if reuse_chunks:
             chunks = saved_chunks
@@ -378,6 +388,8 @@ class _HttpMultiChunkMixin:
                                                 f"Host quota / rate limit reached (HTTP {resp.status_code})",
                                                 exact=exact_hdr,
                                             )
+                                        # Include 410 in multi-chunk downshift so _execute_multi_chunk_with_stepdown can
+                                        # refresh expired temporary URLs once before raising _PermanentHttpError (single-chunk raises at L443).
                                         if resp.status_code in (503, 429, 403, 502, 410) and num_chunks > 1:
                                             with chunk_lock:
                                                 was_self_healthy = worker_id in ever_healthy
@@ -1012,7 +1024,8 @@ class _HttpMultiChunkMixin:
                                 except RuntimeError:
                                     with self._lock:
                                         part_path = self._active_part_paths.get(download_id) or part_path
-                                    if part_path.exists() and part_path.stat().st_size > 0:
+                                    _sf_part_long = _win_long_fs_path(part_path)
+                                    if os.path.exists(_sf_part_long) and os.stat(_sf_part_long).st_size > 0:
                                         return ("single_stream", url, extra_headers, part_path, True)
                                     raise
                                 if cffi_ok:
@@ -1047,7 +1060,8 @@ class _HttpMultiChunkMixin:
                                 except RuntimeError:
                                     with self._lock:
                                         part_path = self._active_part_paths.get(download_id) or part_path
-                                    if part_path.exists() and part_path.stat().st_size > 0:
+                                    _sf_part_long = _win_long_fs_path(part_path)
+                                    if os.path.exists(_sf_part_long) and os.stat(_sf_part_long).st_size > 0:
                                         return ("single_stream", url, extra_headers, part_path, True)
                                     raise
                                 if cffi_ok:
@@ -1569,6 +1583,7 @@ class _HttpMultiChunkMixin:
                                 hdrs_p["Range"] = f"bytes={last_start}-{total_bytes - 1}"
                                 assigned_tail_id: int | None = None
                                 reused_warm_cli = False
+                                proven_206 = False
                                 try:
                                     with _open_sf_client(
                                         stream_url,
@@ -1602,6 +1617,7 @@ class _HttpMultiChunkMixin:
                                                 self._record_runtime_host_cap(cap_keys, 1)
                                                 probe_settled_ev.set()
                                                 return
+                                            proven_206 = True
 
                                             # 206 proven! Persist tentative chunks (using strictly flushed written_pos0) BEFORE preallocating
                                             # OUTSIDE state_lock so FAT32/exFAT/FUSE zero-fill never stalls Connection 0 or risks zero holes.
@@ -1816,8 +1832,14 @@ class _HttpMultiChunkMixin:
                                 except Exception as p_exc:
                                     if not multi_active[0]:
                                         probe_rejected[0] = True
-                                        # Do not poison host cap to 1 on user pause/cancel, conn0 completion, or transient timeout
-                                        if not worker_stop() and not conn0_done.is_set() and not isinstance(p_exc, httpx.TimeoutException):
+                                        # Do not poison host cap to 1 after 206 is already proven (e.g. local DB/preallocate failure),
+                                        # or on user pause/cancel, conn0 completion, or transient timeout.
+                                        if (
+                                            not proven_206
+                                            and not worker_stop()
+                                            and not conn0_done.is_set()
+                                            and not isinstance(p_exc, httpx.TimeoutException)
+                                        ):
                                             self._record_runtime_host_cap(cap_keys, 1)
                                         probe_settled_ev.set()
                                     elif assigned_tail_id is not None:
@@ -2018,8 +2040,15 @@ class _HttpMultiChunkMixin:
                                         mc_was_active = multi_active[0]
                                     # If conn0 finished the whole file while probe is still hung/tarpitted, abort the probe client immediately
                                     if not mc_was_active and probe_client_ref[0] is not None:
+                                        p_cli = probe_client_ref[0]
+                                        cancel_fn = getattr(p_cli, "cancel", None)
+                                        if callable(cancel_fn):
+                                            try:
+                                                cancel_fn()
+                                            except Exception:
+                                                pass
                                         try:
-                                            probe_client_ref[0].close()
+                                            p_cli.close()
                                         except Exception:
                                             pass
 

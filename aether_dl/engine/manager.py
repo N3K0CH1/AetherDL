@@ -935,6 +935,8 @@ class DownloadManager(
             to_persist = resumed + updated_paused
             if to_persist:
                 self.db.upsert_downloads_batch(to_persist, allow_resurrect=True)
+        if resumed:
+            self._scheduler_wake.set()
         self._emit_update(force=True)
         return len(resumed)
 
@@ -2505,10 +2507,11 @@ class DownloadManager(
             del_req = download_id in self._delete_on_cancel
             still_exists = download_id in self._items
             if final_path is not None:
-                fp_low = final_path.name.lower()
-                fp_dir = str(final_path.parent)
+                fp_low = os.path.normcase(final_path.name)
+                fp_dir = os.path.normcase(str(final_path.parent))
                 owned_by_other = any(
-                    (it.filename or "").lower() == fp_low and str(Path(it.save_dir)) == fp_dir
+                    os.path.normcase(it.filename or "") == fp_low
+                    and os.path.normcase(str(Path(it.save_dir))) == fp_dir
                     for it in self._items.values()
                 )
             else:

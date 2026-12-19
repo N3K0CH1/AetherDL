@@ -415,6 +415,7 @@
     // Live 1s countdown ticker for host quota reset pills (idle-safe: zero DOM queries when idle)
     let prevActiveQuotaCount = 0;
     let prevActiveRouteCdCount = 0;
+    let prevActiveDlQuotaCount = 0;
     let hadActiveTimers = false;
     setInterval(() => {
       const nowSec = Date.now() / 1000;
@@ -428,10 +429,10 @@
           });
         }
       });
-      const liveDownloadQuotas = (state.downloads || []).some(
+      const liveDownloadQuotaCount = (state.downloads || []).filter(
         (d) => d && d.status === "paused" && Number(d.quota_reset_at || 0) > nowSec
-      );
-      const hasActiveTimers = liveCooldowns > 0 || liveRouteCds > 0 || liveDownloadQuotas;
+      ).length;
+      const hasActiveTimers = liveCooldowns > 0 || liveRouteCds > 0 || liveDownloadQuotaCount > 0;
       if (!hasActiveTimers && !hadActiveTimers) {
         return;
       }
@@ -440,9 +441,11 @@
       const directRouteEls = $$("[data-route-direct-reset]");
       let anyFinished =
         (prevActiveQuotaCount > 0 && liveCooldowns < prevActiveQuotaCount) ||
-        (prevActiveRouteCdCount > 0 && liveRouteCds < prevActiveRouteCdCount);
+        (prevActiveRouteCdCount > 0 && liveRouteCds < prevActiveRouteCdCount) ||
+        (prevActiveDlQuotaCount > 0 && liveDownloadQuotaCount < prevActiveDlQuotaCount);
       prevActiveQuotaCount = liveCooldowns;
       prevActiveRouteCdCount = liveRouteCds;
+      prevActiveDlQuotaCount = liveDownloadQuotaCount;
       if (countdownEls.length) {
         countdownEls.forEach((el) => {
           const resetAt = Number(el.dataset.quotaReset || 0);

@@ -192,6 +192,7 @@
 
       portal.style.left = "0px";
       portal.style.top = "0px";
+      portal.style.maxHeight = "";
       portal.scrollTop = 0;
       portal.classList.remove("hidden");
       const shellRect = $("#window-shell").getBoundingClientRect();
@@ -202,10 +203,16 @@
       const actualW = Math.max(pWidth, portal.offsetWidth || pWidth);
       let left = rect.left - shellRect.left;
       if (left + actualW > shellRect.width - 12) left = shellRect.width - actualW - 12;
-      let top = rect.bottom - shellRect.top + 6;
+      const spaceBelow = Math.max(0, shellRect.height - rect.bottom - 18);
+      const spaceAbove = Math.max(0, rect.top - shellRect.top - 18);
       const pHeight = portal.offsetHeight || 220;
-      if (top + pHeight > shellRect.height - 12) {
-        top = Math.max(12, rect.top - shellRect.top - pHeight - 6);
+      let top = rect.bottom - shellRect.top + 6;
+      if (pHeight > spaceBelow && spaceAbove > spaceBelow) {
+        const maxH = Math.max(80, spaceAbove);
+        portal.style.maxHeight = `${maxH}px`;
+        top = Math.max(12, rect.top - shellRect.top - Math.min(pHeight, maxH) - 6);
+      } else {
+        portal.style.maxHeight = `${Math.max(80, spaceBelow)}px`;
       }
       portal.style.left = `${Math.max(12, left)}px`;
       portal.style.top = `${top}px`;
@@ -757,7 +764,7 @@
         (pw, idx) => `
           <span class="archive-pw-chip">
             <span class="archive-pw-text" title="${state.showArchivePasswords ? esc(pw) : "Click Show to reveal saved passwords"}">${state.showArchivePasswords ? esc(pw) : "••••••"}</span>
-            <button type="button" class="archive-pw-rm" data-rm-pw-idx="${idx}" title="Remove password">×</button>
+            <button type="button" class="archive-pw-rm" data-rm-pw-idx="${idx}" title="Remove password" aria-label="Remove password">×</button>
           </span>`
       )
       .join("");

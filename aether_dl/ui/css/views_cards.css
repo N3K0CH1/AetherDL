@@ -1119,6 +1119,7 @@ html[data-glow="none"] .empty-state::before {
 .switch-sub { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
 
 .glass-switch {
+  -webkit-appearance: none;
   appearance: none;
   width: 44px;
   height: 24px;

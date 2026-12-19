@@ -10,6 +10,7 @@ import ipaddress
 import json
 import locale
 import os
+import platform
 import re
 import shutil
 import sys
@@ -306,7 +307,10 @@ def is_known_ad_url(url: str) -> bool:
         return False
     if any(host == dom or host.endswith(f".{dom}") for dom in _KNOWN_AD_DOMAIN_SUFFIXES):
         return True
-    if re.search(r"(?:^|\.)[a-z0-9]{7,}\.(?:shop|click|top|buzz)$", host):
+    if re.search(
+        r"(?:^|\.)(?=[a-z0-9]*[a-z])(?=[a-z0-9]*\d)(?:(?=[a-z0-9]{12,}\.)|(?=(?:[a-z0-9]*\d){2}))[a-z0-9]{8,}\.(?:shop|click|top|buzz)$",
+        host,
+    ):
         return True
     if re.search(r"(?:^|[.-])(?:popunder|pop-?ads?|adserver|adtrack|adclick|clicktrack)(?:[.-]|$)", host):
         return True
@@ -528,6 +532,16 @@ def format_accept_language(raw: str) -> str:
 def default_accept_language() -> str:
     """Derive a realistic default `Accept-Language` header from the OS locale (fallback `en-US,en;q=0.9`)."""
     candidates: list[str] = []
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            buf = ctypes.create_unicode_buffer(85)
+            n = ctypes.windll.kernel32.GetUserDefaultLocaleName(buf, len(buf))
+            if n > 0 and buf.value:
+                candidates.append(str(buf.value))
+        except Exception:
+            pass
     try:
         loc_code = locale.getlocale()[0]
         if loc_code:
@@ -566,22 +580,33 @@ def build_headless_ua_override(raw_ua: str) -> tuple[str, dict[str, Any]]:
     m_ver = re.search(r"Chrome/(\d+)\.(\d+\.\d+\.\d+)", clean_ua)
     maj_v = m_ver.group(1) if m_ver else "131"
     full_v = f"{maj_v}.{m_ver.group(2)}" if m_ver else "131.0.0.0"
+    m_edg = re.search(r"Edg/(\d+)\.(\d+\.\d+\.\d+)", clean_ua)
+    m_opr = re.search(r"OPR/(\d+)\.(\d+\.\d+\.\d+)", clean_ua)
+    if m_edg:
+        primary_brand, b_maj, b_full = "Microsoft Edge", m_edg.group(1), f"{m_edg.group(1)}.{m_edg.group(2)}"
+    elif m_opr:
+        primary_brand, b_maj, b_full = "Opera", m_opr.group(1), f"{m_opr.group(1)}.{m_opr.group(2)}"
+    elif "Brave" in clean_ua:
+        primary_brand, b_maj, b_full = "Brave", maj_v, full_v
+    else:
+        primary_brand, b_maj, b_full = "Google Chrome", maj_v, full_v
     plat = "Windows" if sys.platform == "win32" else ("macOS" if sys.platform == "darwin" else "Linux")
+    arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86"
     ua_meta = {
         "brands": [
-            {"brand": "Google Chrome", "version": maj_v},
+            {"brand": primary_brand, "version": b_maj},
             {"brand": "Chromium", "version": maj_v},
             {"brand": "Not_A Brand", "version": "24"},
         ],
         "fullVersionList": [
-            {"brand": "Google Chrome", "version": full_v},
+            {"brand": primary_brand, "version": b_full},
             {"brand": "Chromium", "version": full_v},
             {"brand": "Not_A Brand", "version": "24.0.0.0"},
         ],
         "fullVersion": full_v,
         "platform": plat,
         "platformVersion": "6.0.0" if plat == "Linux" else "10.0.0",
-        "architecture": "x86",
+        "architecture": arch,
         "model": "",
         "mobile": False,
         "bitness": "64",
@@ -1222,17 +1247,24 @@ def classify_cdp_response_download(
         "text/xml",
         "image/svg+xml",
         "application/wasm",
+        "application/x-protobuf",
+        "application/ocsp-response",
     }
+    is_non_dl_mime = (
+        ctype in non_download_mimes
+        or ctype.endswith(("+json", "+xml"))
+        or ctype.startswith(("application/font-", "application/x-font-", "font/"))
+    )
     is_attachment = "attachment" in cdisp_low
     is_html = ctype in ("text/html", "application/xhtml+xml")
     is_binary_mime = (
         ctype.startswith(("application/", "video/", "audio/", "binary/"))
-        and ctype not in non_download_mimes
+        and not is_non_dl_mime
         and ctype != "application/pdf"
     )
     is_dl = bool(
         (is_attachment and not is_html)
-        or (cd_name and ctype not in non_download_mimes)
+        or (cd_name and not is_non_dl_mime and ctype != "application/pdf")
         or (is_binary_mime and (clen == 0 or clen >= 16384))
     )
     out["is_download"] = is_dl

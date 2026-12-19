@@ -39,6 +39,7 @@ _FACADE_TO_PACKAGE: dict[str, str] = {
     "aether_dl.torrent_engine": "aether_dl.torrents",
     "aether_dl.host_resolvers": "aether_dl.resolvers",
     "aether_dl.web_capture": "aether_dl.capture",
+    "aether_dl.bridge": "aether_dl.bridge_pkg",
 }
 
 
@@ -626,6 +627,7 @@ def _pwrite_all(
                                 write_file.argtypes = list(_WIN_IO_ARGTYPES)
                                 write_file.restype = ctypes.c_int
                     use_fallback = False
+                    eff_win_lock = fallback_lock if fallback_lock is not None else _FALLBACK_IO_LOCK
                     while written < total:
                         cur_off = offset + written
                         step = min(total - written, 0x40000000)
@@ -640,34 +642,36 @@ def _pwrite_all(
                         ov.OffsetHigh = (cur_off >> 32) & 0xFFFFFFFF
                         n_written = ctypes.c_uint32(0)
                         ptr_fn = ctypes.byref if use_ct_err else ctypes.pointer
-                        ok = write_file(
-                            handle_val,
-                            chunk_arg,
-                            step,
-                            ptr_fn(n_written),
-                            ptr_fn(ov),
-                        )
-                        if not ok:
-                            win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
-                            if win_err == 997:  # ERROR_IO_PENDING
-                                get_ov = getattr(kernel32, "GetOverlappedResult", None)
-                                if callable(get_ov):
-                                    if not use_ct_err and isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
-                                        with _WIN_IO_LOCK:
-                                            if tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
-                                                get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
-                                                get_ov.restype = ctypes.c_int
-                                    ok = get_ov(handle_val, ptr_fn(ov), ptr_fn(n_written), 1)
-                                    if not ok:
-                                        win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
+                        # Serialize synchronous handles (hEvent is None) so concurrent threads never race on the handle event.
+                        with eff_win_lock:
+                            ok = write_file(
+                                handle_val,
+                                chunk_arg,
+                                step,
+                                ptr_fn(n_written),
+                                ptr_fn(ov),
+                            )
                             if not ok:
-                                if written == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
-                                    use_fallback = True
-                                    break
-                                _raise_win32_io_error(
-                                    win_err,
-                                    f"Win32 WriteFile failed at offset {cur_off} (WinError {win_err})",
-                                )
+                                win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
+                                if win_err == 997:  # ERROR_IO_PENDING
+                                    get_ov = getattr(kernel32, "GetOverlappedResult", None)
+                                    if callable(get_ov):
+                                        if not use_ct_err and isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                            with _WIN_IO_LOCK:
+                                                if tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                                    get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
+                                                    get_ov.restype = ctypes.c_int
+                                        ok = get_ov(handle_val, ptr_fn(ov), ptr_fn(n_written), 1)
+                                        if not ok:
+                                            win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
+                        if not ok:
+                            if written == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
+                                use_fallback = True
+                                break
+                            _raise_win32_io_error(
+                                win_err,
+                                f"Win32 WriteFile failed at offset {cur_off} (WinError {win_err})",
+                            )
                         step_n = int(n_written.value)
                         if step_n <= 0:
                             raise OSError("Short Win32 WriteFile returned 0 bytes")
@@ -738,6 +742,7 @@ def _pread_bytes(
                             read_file.argtypes = list(_WIN_IO_ARGTYPES)
                             read_file.restype = ctypes.c_int
                 use_fallback = False
+                eff_win_lock = fallback_lock if fallback_lock is not None else _FALLBACK_IO_LOCK
                 out = bytearray()
                 while len(out) < size:
                     cur_off = offset + len(out)
@@ -747,30 +752,32 @@ def _pread_bytes(
                     ov.Offset = cur_off & 0xFFFFFFFF
                     ov.OffsetHigh = (cur_off >> 32) & 0xFFFFFFFF
                     n_read = ctypes.c_uint32(0)
-                    ok = read_file(handle_val, raw_buf, step, ctypes.pointer(n_read), ctypes.pointer(ov))
-                    if not ok:
-                        win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
-                        if win_err == 997:  # ERROR_IO_PENDING
-                            get_ov = getattr(kernel32, "GetOverlappedResult", None)
-                            if callable(get_ov):
-                                if not use_ct_err and isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
-                                    with _WIN_IO_LOCK:
-                                        if tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
-                                            get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
-                                            get_ov.restype = ctypes.c_int
-                                ok = get_ov(handle_val, ctypes.pointer(ov), ctypes.pointer(n_read), 1)
-                                if not ok:
-                                    win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
+                    # Serialize synchronous handles (hEvent is None) so concurrent threads never race on the handle event.
+                    with eff_win_lock:
+                        ok = read_file(handle_val, raw_buf, step, ctypes.pointer(n_read), ctypes.pointer(ov))
                         if not ok:
-                            if win_err == 38:  # ERROR_HANDLE_EOF
-                                break
-                            if len(out) == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
-                                use_fallback = True
-                                break
-                            _raise_win32_io_error(
-                                win_err,
-                                f"Win32 ReadFile failed at offset {cur_off} (WinError {win_err})",
-                            )
+                            win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
+                            if win_err == 997:  # ERROR_IO_PENDING
+                                get_ov = getattr(kernel32, "GetOverlappedResult", None)
+                                if callable(get_ov):
+                                    if not use_ct_err and isinstance(get_ov, _CFUNC_PTR_TYPE) and tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                        with _WIN_IO_LOCK:
+                                            if tuple(getattr(get_ov, "argtypes", ()) or ()) != _WIN_GET_OV_ARGTYPES:
+                                                get_ov.argtypes = list(_WIN_GET_OV_ARGTYPES)
+                                                get_ov.restype = ctypes.c_int
+                                    ok = get_ov(handle_val, ctypes.pointer(ov), ctypes.pointer(n_read), 1)
+                                    if not ok:
+                                        win_err = _win32_last_error(kernel32, use_ctypes_last_error=use_ct_err)
+                    if not ok:
+                        if win_err == 38:  # ERROR_HANDLE_EOF
+                            break
+                        if len(out) == 0 and win_err == 6:  # ERROR_INVALID_HANDLE -> mocked/non-OS fd fallback
+                            use_fallback = True
+                            break
+                        _raise_win32_io_error(
+                            win_err,
+                            f"Win32 ReadFile failed at offset {cur_off} (WinError {win_err})",
+                        )
                     step_n = int(n_read.value)
                     if step_n <= 0:
                         break

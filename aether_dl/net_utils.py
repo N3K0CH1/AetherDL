@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import ctypes
 import errno
 import http.cookiejar
 import inspect
@@ -845,6 +846,13 @@ try:
                             sel.register(cand, selectors.EVENT_WRITE, info_tuple)
                             pending[cand] = info_tuple
                             return None
+                        if sys.platform == "win32":
+                            err_msg = (
+                                ctypes.FormatError(err_code)
+                                if hasattr(ctypes, "FormatError")
+                                else os.strerror(err_code)
+                            )
+                            raise OSError(None, err_msg, None, err_code)
                         raise OSError(err_code, os.strerror(err_code))
                     except OSError as exc:
                         last_err = exc
@@ -889,7 +897,15 @@ try:
                             cand_sock.settimeout(timeout)  # type: ignore[union-attr]
                             winner = (cand_sock, info_tuple)  # type: ignore[assignment]
                             break
-                        last_err = OSError(so_err, os.strerror(so_err))
+                        if sys.platform == "win32":
+                            so_msg = (
+                                ctypes.FormatError(so_err)
+                                if hasattr(ctypes, "FormatError")
+                                else os.strerror(so_err)
+                            )
+                            last_err = OSError(None, so_msg, None, so_err)
+                        else:
+                            last_err = OSError(so_err, os.strerror(so_err))
                         try:
                             cand_sock.close()  # type: ignore[union-attr]
                         except OSError:
@@ -1435,21 +1451,23 @@ class _CurlCffiStreamResponse:
         self.headers: httpx.Headers = httpx.Headers(items)
         self._ctrl = _CurlCffiStreamControl()
         self.extensions: dict[str, Any] = {"network_stream": self._ctrl}
+        self._state_lock = threading.Lock()
         self._closed: bool = False
         self._aborted_reason: str = ""
         self._last_chunk_ts: float = time.monotonic()
         self._in_read: bool = False
 
+    def _get_aborted_reason(self) -> str:
+        with self._state_lock:
+            return self._aborted_reason
+
     def _abort_from_watchdog(self, reason: str) -> None:
-        if self._closed or self._aborted_reason:
-            return
-        self._aborted_reason = reason
-        close_fn = getattr(self._raw, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:
-                pass
+        # Cooperative abort only: never call self._raw.close() from the watchdog thread
+        # while the worker thread may be executing inside libcurl's next(raw_it).
+        with self._state_lock:
+            if self._closed or self._aborted_reason:
+                return
+            self._aborted_reason = reason
 
     def iter_bytes(self, chunk_size: int | None = None):
         ctrl = self._ctrl
@@ -1460,8 +1478,9 @@ class _CurlCffiStreamResponse:
         try:
             raw_it = iter(self._raw.iter_content())
             while True:
-                if self._aborted_reason:
-                    raise httpx.ReadTimeout(self._aborted_reason)
+                aborted = self._get_aborted_reason()
+                if aborted:
+                    raise httpx.ReadTimeout(aborted)
                 if ctrl._stop_check is not None and ctrl._stop_check():
                     raise httpx.ReadTimeout("Transfer stopped")
                 self._last_chunk_ts = time.monotonic()
@@ -1473,19 +1492,22 @@ class _CurlCffiStreamResponse:
                     break
                 finally:
                     self._in_read = False
-                if self._aborted_reason:
-                    raise httpx.ReadTimeout(self._aborted_reason)
+                aborted = self._get_aborted_reason()
+                if aborted:
+                    raise httpx.ReadTimeout(aborted)
                 if ctrl._stop_check is not None and ctrl._stop_check():
                     raise httpx.ReadTimeout("Transfer stopped")
                 if chunk:
                     yield chunk
-            if self._aborted_reason:
-                raise httpx.ReadTimeout(self._aborted_reason)
+            aborted = self._get_aborted_reason()
+            if aborted:
+                raise httpx.ReadTimeout(aborted)
         except httpx.HTTPError:
             raise
         except Exception as exc:
-            if self._aborted_reason:
-                raise httpx.ReadTimeout(self._aborted_reason) from None
+            aborted = self._get_aborted_reason()
+            if aborted:
+                raise httpx.ReadTimeout(aborted) from None
             raise _map_cffi_exception(exc) from exc
         finally:
             self._in_read = False
@@ -1502,9 +1524,10 @@ class _CurlCffiStreamResponse:
             return b""
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
         _unregister_cffi_stream_watchdog(self)
         close_fn = getattr(self._raw, "close", None)
         if callable(close_fn):
@@ -1723,7 +1746,13 @@ class CurlCffiHttpClient:
         self._owns_curl_share: bool = False
         self._cookies_synced_sig: Any = None
         self._in_flight: int = 0
+        self._cancelled: bool = False
         self._closed: bool = False
+
+    def cancel(self) -> None:
+        """Cooperatively signal in-flight requests to abort between redirect hops without closing active libcurl handles."""
+        with self._lock:
+            self._cancelled = True
 
     def _merge_cookies(self, cookies: Any) -> None:
         try:
@@ -1761,6 +1790,10 @@ class CurlCffiHttpClient:
                 ("TCP_KEEPALIVE", 1),
                 ("TCP_KEEPIDLE", 15),
                 ("TCP_KEEPINTVL", 5),
+                ("LOW_SPEED_LIMIT", 1),
+                ("LOW_SPEED_TIME", 30),
+                ("PROTOCOLS_STR", "http,https"),
+                ("REDIR_PROTOCOLS_STR", "http,https"),
             ):
                 opt_k = getattr(curl_opt_cls, opt_name, None)
                 if opt_k is not None:
@@ -2025,6 +2058,8 @@ class CurlCffiHttpClient:
         with self._lock:
             if self._closed:
                 raise httpx.ConnectError("CurlCffiHttpClient is closed")
+            if self._cancelled:
+                raise httpx.ReadTimeout("Transfer stopped")
             self._in_flight += 1
         returned_stream = False
         try:
@@ -2042,11 +2077,19 @@ class CurlCffiHttpClient:
             cur_hdrs.update(suppressed_hdrs)
             max_hops = 11 if self._follow_redirects else 1
 
+            if remote_origin and urlparse(url).scheme.lower() not in ("http", "https"):
+                raise httpx.UnsupportedProtocol(f"Unsupported URL scheme: {urlparse(url).scheme!r}")
             for _hop in range(max_hops):
+                with self._lock:
+                    if self._cancelled:
+                        raise httpx.ReadTimeout("Transfer stopped")
+                if urlparse(cur_u).scheme.lower() not in ("http", "https"):
+                    raise httpx.UnsupportedProtocol(f"Unsupported URL scheme: {urlparse(cur_u).scheme!r}")
                 if remote_origin and is_loopback_url(cur_u):
                     raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address")
                 extra_ck = self._sync_session_cookies(sess, cur_u)
                 conn_s, read_s = self._timeout_parts()
+                read_s = min(read_s, 30.0)
                 # curl_cffi natively maps tuple timeout=(conn, read) + stream=True to CONNECTTIMEOUT_MS +
                 # LOW_SPEED_LIMIT=1 + LOW_SPEED_TIME (no hard wall-clock TIMEOUT_MS cutoff!).
                 kw: dict[str, Any] = {
@@ -2122,6 +2165,10 @@ class CurlCffiHttpClient:
                         raw.close()
                     except Exception:
                         pass
+                    if urlparse(next_u).scheme.lower() not in ("http", "https"):
+                        raise httpx.UnsupportedProtocol(
+                            f"Blocked redirect to unsupported URL scheme: {urlparse(next_u).scheme!r}"
+                        )
                     if remote_origin and is_loopback_url(next_u):
                         raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address")
                     # Drop sensitive Authorization on any origin change and update Sec-Fetch-Site coherently

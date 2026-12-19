@@ -336,7 +336,7 @@ def _resolve_file_host_inner(
                 res = _call_resolve_generic_direct(direct, "OneDrive", cookies=cookies, orig_url=url, **p_kw) or None
         elif host in ("disk.yandex.com", "disk.yandex.ru", "yadi.sk"):
             res = _disp("_resolve_yandex_disk", _orig_resolve_yandex_disk, _cs)(url, **p_kw)
-        elif "pcloud.link" in host or host == "pcloud.com" or host.endswith(".pcloud.com"):
+        elif host in ("pcloud.link", "pcloud.com") or host.endswith((".pcloud.link", ".pcloud.com")):
             res = _disp("_resolve_pcloud", _orig_resolve_pcloud, _cs)(url, **p_kw)
         elif host in ("swisstransfer.com", "www.swisstransfer.com"):
             res = _disp("_resolve_swisstransfer", _orig_resolve_swisstransfer, _cs)(url, **p_kw)

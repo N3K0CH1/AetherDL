@@ -137,8 +137,13 @@ def _wheel_matches_platform(filename: str) -> bool:
             for pt in py_tags
         )
     else:
+        is_gil_disabled = sysconfig.get_config_var("Py_GIL_DISABLED") == 1
         abi_ok = any(
-            a == cur_cp or (a.startswith(cur_cp) and a[len(cur_cp) :] in ("", "m"))
+            (
+                a == f"{cur_cp}t"
+                if is_gil_disabled
+                else (a == cur_cp or (a.startswith(cur_cp) and a[len(cur_cp) :] in ("", "m")))
+            )
             for a in abi_tags
         ) and any(_py_tag_matches(pt, allow_older_cp=False, allow_older_py=False) for pt in py_tags)
     if not abi_ok:
@@ -184,7 +189,12 @@ def _wheel_matches_platform(filename: str) -> bool:
                 return True
         return False
 
-    libc_name = (platform.libc_ver()[0] or "").strip().lower()
+    libc_name_raw, libc_ver_raw = platform.libc_ver()
+    libc_name = (libc_name_raw or "").strip().lower()
+    cur_libc_ver: tuple[int, int] | None = None
+    m_cur_lv = re.match(r"^(\d+)\.(\d+)", (libc_ver_raw or "").strip())
+    if m_cur_lv:
+        cur_libc_ver = (int(m_cur_lv.group(1)), int(m_cur_lv.group(2)))
     if "musl" in libc_name:
         is_musl = True
     elif libc_name == "glibc":
@@ -202,6 +212,11 @@ def _wheel_matches_platform(filename: str) -> bool:
             continue
         if (not is_musl) and "musllinux" in pt:
             continue
+        m_lx = re.match(r"^(manylinux|musllinux)_(\d+)_(\d+)_", pt)
+        if m_lx and cur_libc_ver is not None:
+            req_ver = (int(m_lx.group(2)), int(m_lx.group(3)))
+            if req_ver > cur_libc_ver:
+                continue
         if is_arm64 and is_64bit:
             if "aarch64" in pt:
                 return True
@@ -593,6 +608,8 @@ def fetch_latest_pypi_version(
                     return picked
         except Exception:
             pass
+        if pkg_name in BINARY_ONLY_OPTIONAL_PACKAGES:
+            return ""
         resp = cli.get(legacy_url)
         resp.raise_for_status()
         return _select_compatible_pypi_version(resp.json())
@@ -864,7 +881,7 @@ def update_packages(
                 "error": "; ".join(optional_warnings),
             }
 
-        check_res = check_package_updates(proxy_url=proxy_url)
+        check_res = check_package_updates(proxy_url=proxy_url or pip_proxy_url)
         after_vers = {p["name"]: p.get("current_version") for p in check_res.get("packages") or []}
         actually_changed = any(after_vers.get(n) != before_vers.get(n) for n in succeeded_names)
         return {

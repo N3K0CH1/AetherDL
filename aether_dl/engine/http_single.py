@@ -567,6 +567,8 @@ class _HttpSingleAndProbeMixin:
             cffi_retried_mc = False
             mc_force_cffi = False
             if_range_restarts = 0
+            last_if_range_total = -1
+            same_total_if_range_count = 0
             fallback_single = False
             single_preserve_range = mc_supports_range
             while cur_chunks > 1:
@@ -607,32 +609,39 @@ class _HttpSingleAndProbeMixin:
                     if_range_mismatch = bool(getattr(ds_exc, "if_range_mismatch", False))
                     single_preserve_range = preserve_range
 
-                    # Remote file changed since pause (If-Range returned 200 OK): unlink stale part BEFORE clearing DB
-                    if if_range_mismatch and if_range_restarts < 2:
-                        if_range_restarts += 1
+                    # Remote file changed since pause (If-Range returned 200 OK or mismatched Content-Range total):
+                    # unlink stale part BEFORE clearing DB; if the same total repeats >= 2 times, drop directly to
+                    # single-stream with preserve_range=False instead of stepping down N -> N/2 -> ... -> 1.
+                    if if_range_mismatch:
                         new_total = int(getattr(ds_exc, "new_total_bytes", 0) or 0)
                         new_etag = str(getattr(ds_exc, "new_etag", "") or "")
                         new_lm = str(getattr(ds_exc, "new_last_modified", "") or "")
+                        if new_total == last_if_range_total:
+                            same_total_if_range_count += 1
+                        else:
+                            last_if_range_total = new_total
+                            same_total_if_range_count = 1
                         _safe_unlink(mc_part)  # propagate OSError: never clear chunks over a stale preallocated part
-                        part_removed = not mc_part.exists()
+                        part_removed = not os.path.exists(_win_long_fs_path(mc_part))
+                        if_range_restarts += 1
+                        same_total_exhausted = same_total_if_range_count >= 2 or if_range_restarts >= 2
                         with self._lock:
                             it = self._items.get(download_id)
                             if it:
                                 it.chunks = []
                                 it.downloaded_bytes = 0
-                                it.etag = new_etag
-                                it.last_modified = new_lm
-                                if new_total > 0:
-                                    it.total_bytes = new_total
-                                else:
-                                    it.total_bytes = 0
+                                it.etag = "" if same_total_exhausted else new_etag
+                                it.last_modified = "" if same_total_exhausted else new_lm
+                                it.total_bytes = new_total if new_total > 0 else 0
+                                if same_total_exhausted:
+                                    it.supports_range = False
                                 self.db.upsert_download(it)
-                        if new_total >= CHUNK_THRESHOLD_BYTES and part_removed:
+                        if not same_total_exhausted and new_total >= CHUNK_THRESHOLD_BYTES and part_removed:
                             mc_total = new_total
                             _ensure_disk_space(save_dir, mc_total)
                             continue
                         fallback_single = True
-                        single_preserve_range = (new_total > 0) and part_removed
+                        single_preserve_range = False if same_total_exhausted else ((new_total > 0) and part_removed)
                         break
 
                     # For Captured URLs, try Chrome-TLS first on 403/503; for non-Captured URLs, refresh expired links first
@@ -773,6 +782,7 @@ class _HttpSingleAndProbeMixin:
                     cookies=cookie_jar,
                     expect_file=expect_file,
                     refresh_url_cb=_refresh_expired_host_url,
+                    prefer_cffi_first=(mc_force_cffi or quality_label == "Captured"),
                     proxy_url=proxy_url,
                     local_address=local_address,
                 )
@@ -1224,6 +1234,8 @@ class _HttpSingleAndProbeMixin:
                 ("TCP_KEEPALIVE", 1),
                 ("TCP_KEEPIDLE", 15),
                 ("TCP_KEEPINTVL", 5),
+                ("PROTOCOLS_STR", "http,https"),
+                ("REDIR_PROTOCOLS_STR", "http,https"),
             ):
                 opt_k = getattr(curl_opt_cls, opt_name, None)
                 if opt_k is not None:
@@ -1430,6 +1442,8 @@ class _HttpSingleAndProbeMixin:
                         if remote_origin and sc in (301, 302, 303, 307, 308) and loc:
                             next_u = urljoin(cur_u, str(loc).strip())
                             _close_quiet(r)
+                            if urlparse(next_u).scheme.lower() not in ("http", "https"):
+                                raise _PermanentHttpError("Blocked redirect to unsupported URL scheme")
                             if is_loopback_url(next_u):
                                 raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback address")
                             if _url_origin_tuple(next_u) != _url_origin_tuple(cur_u):
@@ -1441,21 +1455,27 @@ class _HttpSingleAndProbeMixin:
                         return r
                     return None
 
-                def _cffi_range_verdict(r: Any, cur_existing: int) -> tuple[bool, bool]:
-                    """Return `(acceptable, append_mode)`; a 206 whose Content-Range does not start at the resume offset is rejected."""
+                def _cffi_range_verdict(r: Any, cur_existing: int, known_total: int = 0) -> tuple[bool, bool]:
+                    """Return `(acceptable, append_mode)`; reject a 206 whose Content-Range mismatches offset or total."""
                     if getattr(r, "status_code", 0) != 206:
                         return True, False
                     cr_hdr = r.headers.get("content-range") or ""
-                    m_cr0 = re.match(r"bytes\s+(\d+)-", cr_hdr, re.IGNORECASE)
+                    m_cr0 = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr_hdr, re.IGNORECASE)
                     cr_start = int(m_cr0.group(1)) if m_cr0 else None
+                    cr_tot = int(m_cr0.group(2)) if (m_cr0 and m_cr0.group(2) and m_cr0.group(2).isdigit()) else 0
+                    if cr_tot > 0 and known_total > 0 and cr_tot != known_total:
+                        return False, False
                     if cur_existing > 0:
                         return (cr_start == cur_existing), (cr_start == cur_existing)
                     return (cr_start in (None, 0)), False
 
+                with self._lock:
+                    _it_kt = self._items.get(download_id)
+                    cffi_known_total = int(_it_kt.total_bytes) if _it_kt else 0
                 resp = _cffi_get()
                 if resp is None:
                     return False, part_path
-                range_ok, append_mode = _cffi_range_verdict(resp, existing)
+                range_ok, append_mode = _cffi_range_verdict(resp, existing, cffi_known_total)
                 if not range_ok:
                     # Mismatched/missing 206 Content-Range on resume: never write a shifted slice at offset 0 —
                     # reset and retry once without Range.
@@ -1468,7 +1488,7 @@ class _HttpSingleAndProbeMixin:
                     resp = _cffi_get()
                     if resp is None:
                         return False, part_path
-                    range_ok, append_mode = _cffi_range_verdict(resp, 0)
+                    range_ok, append_mode = _cffi_range_verdict(resp, 0, cffi_known_total)
                     if not range_ok:
                         _close_quiet(resp)
                         return False, part_path
@@ -1504,12 +1524,9 @@ class _HttpSingleAndProbeMixin:
                     clen_raw = resp.headers.get("content-length") or ""
                     stream_len = int(clen_raw) if str(clen_raw).isdigit() else 0
                     # Unlink stale .aetherpart BEFORE updating validators/DB/Content-Disposition/disk check on 200 OK restart
-                    had_stale_part = (not append_mode) and part_path.exists()
+                    had_stale_part = (not append_mode) and os.path.exists(_win_long_fs_path(part_path))
                     if had_stale_part:
-                        try:
-                            _safe_unlink(part_path)
-                        except OSError:
-                            pass
+                        _safe_unlink(part_path)  # propagate OSError so DB validators are never reset over a stale file
                     resp_etag = (resp.headers.get("etag") or "").strip()
                     resp_lm = (resp.headers.get("last-modified") or "").strip()
                     ar_ok = "bytes" in (resp.headers.get("accept-ranges") or "").lower() or resp.status_code == 206
@@ -1592,7 +1609,7 @@ class _HttpSingleAndProbeMixin:
             if locals().get("stream_started"):
                 if should_stop():
                     return True, part_path
-                if isinstance(exc, RuntimeError):
+                if isinstance(exc, (RuntimeError, OSError)):
                     raise
                 raise RuntimeError(f"curl_cffi stream interrupted: {exc}") from exc
             return False, part_path
@@ -1631,10 +1648,11 @@ class _HttpSingleAndProbeMixin:
         # (e.g. stale/zero-filled preallocated part after a failed downgrade): never let persisted
         # `it.supports_range` re-enable a Range resume on that stale file until a fresh response restarts it.
         # When no part file existed on entry, bytes written during this run (e.g. curl_cffi fallback) are fresh.
-        caller_no_range = (not supports_range) and part_path.exists()
+        caller_no_range = (not supports_range) and os.path.exists(_win_long_fs_path(part_path))
         range_resets = 0
         cd_applied = [False]
-        initial_existing = part_path.stat().st_size if (part_path.exists() and supports_range) else 0
+        _part_long = _win_long_fs_path(part_path)
+        initial_existing = os.stat(_part_long).st_size if (os.path.exists(_part_long) and supports_range) else 0
         fallback_host = host_key or (urlparse(url).hostname or "").lower() or "http"
         _init_h, eff_cookies = merge_cookie_header_into_jar(
             self._http_headers(url, extra_headers), cookies, url
@@ -1687,10 +1705,11 @@ class _HttpSingleAndProbeMixin:
                     has_chunks_meta = bool(it_meta and it_meta.chunks)
                     if it_meta and it_meta.supports_range and not caller_no_range:
                         supports_range = True
+                _cur_part_long = _win_long_fs_path(part_path)
                 existing = (
                     0
                     if (force_no_range or caller_no_range)
-                    else (part_path.stat().st_size if (part_path.exists() and supports_range and not has_chunks_meta) else 0)
+                    else (os.stat(_cur_part_long).st_size if (os.path.exists(_cur_part_long) and supports_range and not has_chunks_meta) else 0)
                 )
                 if known_total > 0 and existing == known_total and not has_chunks_meta:
                     break
@@ -1912,13 +1931,12 @@ class _HttpSingleAndProbeMixin:
 
                         # CRITICAL: When restarting from byte 0 (200 OK / If-Range mismatch), unlink stale .aetherpart
                         # BEFORE updating ETag/Last-Modified/total_bytes/DB, BEFORE Content-Disposition rename, and BEFORE _ensure_disk_space!
-                        had_stale_part = (not append_mode) and part_path.exists()
+                        _restart_part_long = _win_long_fs_path(part_path)
+                        had_stale_part = (not append_mode) and os.path.exists(_restart_part_long)
                         stale_part_removed = True
                         if had_stale_part:
-                            try:
-                                _safe_unlink(part_path)
-                            except OSError:
-                                stale_part_removed = False
+                            _safe_unlink(part_path)  # propagate OSError so DB validators are never reset over a stale file
+                            stale_part_removed = not os.path.exists(_restart_part_long)
                         if stale_part_removed:
                             # A fresh full response now (re)writes the part from byte 0: later retries may resume it
                             caller_no_range = False
@@ -2029,5 +2047,6 @@ class _HttpSingleAndProbeMixin:
         with self._lock:
             it = self._items.get(download_id)
             if it:
-                it.downloaded_bytes = part_path.stat().st_size if part_path.exists() else 0
+                _end_part_long = _win_long_fs_path(part_path)
+                it.downloaded_bytes = os.stat(_end_part_long).st_size if os.path.exists(_end_part_long) else 0
                 self.db.upsert_download(it)

@@ -16,13 +16,28 @@ set "PYTHONPATH=%SCRIPT_DIR%;%PYTHONPATH%"
 
 :check_args
 set "USE_CONSOLE=0"
-setlocal EnableDelayedExpansion
-set "ARG1=%~1"
-if /i "!ARG1!"=="--version" set "USE_CONSOLE=1"
-if /i "!ARG1!"=="-V" set "USE_CONSOLE=1"
-if /i "!ARG1!"=="--help" set "USE_CONSOLE=1"
-if /i "!ARG1!"=="-h" set "USE_CONSOLE=1"
-endlocal & set "USE_CONSOLE=%USE_CONSOLE%"
+:scan_args
+if "%~1"=="" goto :after_check_args
+if "%~1"=="--" goto :after_check_args
+if "%~1"=="--version" (
+    set "USE_CONSOLE=1"
+    goto :after_check_args
+)
+if "%~1"=="-V" (
+    set "USE_CONSOLE=1"
+    goto :after_check_args
+)
+if "%~1"=="--help" (
+    set "USE_CONSOLE=1"
+    goto :after_check_args
+)
+if "%~1"=="-h" (
+    set "USE_CONSOLE=1"
+    goto :after_check_args
+)
+shift
+goto :scan_args
+:after_check_args
 
 if exist "%SCRIPT_DIR%\.venv\Scripts\python.exe" goto :run_venv
 

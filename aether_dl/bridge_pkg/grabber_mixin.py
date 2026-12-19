@@ -7,15 +7,18 @@
 from __future__ import annotations
 
 import base64
+import os
 import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 
 from ..cookies import prepare as prepare_cookies
-from ..debrid import is_debrid_only_host
+from ..debrid import is_debrid_cdn_url, is_debrid_only_host
+from ..fs_io import _win_long_fs_path
 from ..link_analyzer import (
     analyze_url,
     classify_host_speed,
@@ -39,6 +42,7 @@ from ..window_common import (
 from . import QUALITY_LABELS, _br_attr, _rpc_action, _validate_bounded_link_text
 
 _ORIG_PREPARE_COOKIES = prepare_cookies
+_ORIG_IS_DEBRID_CDN_URL = is_debrid_cdn_url
 _ORIG_IS_DEBRID_ONLY_HOST = is_debrid_only_host
 _ORIG_ANALYZE_URL = analyze_url
 _ORIG_CLASSIFY_HOST_SPEED = classify_host_speed
@@ -77,17 +81,18 @@ class BridgeGrabberMixin:
             return
         if content.startswith("__FILE_PATH__:"):
             p = Path(content[len("__FILE_PATH__:") :])
+            fs_p = _win_long_fs_path(p)
             try:
-                if not p.is_file():
+                if not os.path.isfile(fs_p):
                     self._reply(req_id, False, error="Selected file could not be read.")
                     return
-                size = p.stat().st_size
+                size = os.stat(fs_p).st_size
                 ext_low = p.suffix.lower()
                 if ext_low == ".torrent":
                     if size > MAX_TORRENT_IMPORT_BYTES:
                         self._reply(req_id, False, error="Torrent file exceeds 32 MB limit.")
                         return
-                    with p.open("rb") as fh:
+                    with open(fs_p, "rb") as fh:
                         raw_t = fh.read(MAX_TORRENT_IMPORT_BYTES + 1)
                     if len(raw_t) > MAX_TORRENT_IMPORT_BYTES:
                         self._reply(req_id, False, error="Torrent file exceeds 32 MB limit.")
@@ -104,7 +109,7 @@ class BridgeGrabberMixin:
                     if size > MAX_TEXT_IMPORT_BYTES:
                         self._reply(req_id, False, error="Link file exceeds 16 MB limit.")
                         return
-                    with p.open("rb") as fh:
+                    with open(fs_p, "rb") as fh:
                         raw_txt = fh.read(MAX_TEXT_IMPORT_BYTES + 1)
                     if len(raw_txt) > MAX_TEXT_IMPORT_BYTES:
                         self._reply(req_id, False, error="Link file exceeds 16 MB limit.")
@@ -479,14 +484,23 @@ class BridgeGrabberMixin:
                 )
             return 0
 
-        deep_scan = self.settings.deep_page_scan
-        def_quality = self.settings.default_quality
-        auto_direct = self.settings.auto_start_direct
-        cookies_browser = self.settings.cookies_browser
-        cookies_file = self.settings.cookies_file
-        debrid_provider = self.settings.debrid_provider
-        debrid_api_key = self.settings.debrid_api_key
-        target_save_dir = default_save_dir or self.settings.download_dir
+        with self._settings_lock:
+            deep_scan = self.settings.deep_page_scan
+            def_quality = self.settings.default_quality
+            auto_direct = self.settings.auto_start_direct
+            cookies_browser = self.settings.cookies_browser
+            cookies_file = self.settings.cookies_file
+            debrid_provider = self.settings.debrid_provider
+            debrid_api_key = self.settings.debrid_api_key
+            target_save_dir = default_save_dir or self.settings.download_dir
+            snap_proxy_mode = str(getattr(self.settings, "proxy_mode", "off") or "off")
+            snap_bypass_debrid = bool(getattr(self.settings, "proxy_bypass_debrid", True))
+            snap_dual_stack_failover = bool(getattr(self.settings, "dual_stack_failover", True))
+            snap_proxy_hosts_filter = str(getattr(self.settings, "proxy_hosts_filter", "") or "")
+            snap_has_debrid = bool(
+                str(debrid_provider or "none").strip().lower() != "none"
+                and str(debrid_api_key or "").strip()
+            )
         cookie_check_lock = threading.Lock()
         cookie_checked = [False]
 
@@ -514,6 +528,7 @@ class BridgeGrabberMixin:
         unwrap_fn = _br_attr("unwrap_static_redirects", unwrap_static_redirects, _ORIG_UNWRAP_STATIC)
         hk_fn = _br_attr("host_key_from_url", host_key_from_url, _ORIG_HOST_KEY_FROM_URL)
         debrid_only_fn = _br_attr("is_debrid_only_host", is_debrid_only_host, _ORIG_IS_DEBRID_ONLY_HOST)
+        debrid_cdn_fn = _br_attr("is_debrid_cdn_url", is_debrid_cdn_url, _ORIG_IS_DEBRID_CDN_URL)
         classify_fn = _br_attr("classify_host_speed", classify_host_speed, _ORIG_CLASSIFY_HOST_SPEED)
 
         def analyze_one(target_url: str) -> None:
@@ -522,15 +537,19 @@ class BridgeGrabberMixin:
             staged_error_without_capture = False
             selected_route = RouteSpec.direct()
             no_healthy_proxy_exc: NoHealthyProxyError | None = None
-            bypass_debrid = bool(getattr(self.settings, "proxy_bypass_debrid", True))
+            bypass_debrid = snap_bypass_debrid
             try:
                 route_url = unwrap_fn(target_url)
                 is_ftp_scheme = route_url.lower().startswith(("ftp://", "ftps://"))
                 is_non_proxy_scheme = route_url.lower().startswith(("magnet:", "ftp://", "ftps://", "data:"))
                 target_hk = "" if is_non_proxy_scheme else hk_fn(route_url)
-                cur_pmode = str(getattr(self.settings, "proxy_mode", "off") or "off")
+                cur_pmode = snap_proxy_mode
+                policy_settings_snap = SimpleNamespace(
+                    proxy_mode=cur_pmode,
+                    proxy_hosts_filter=snap_proxy_hosts_filter,
+                )
                 if is_ftp_scheme and cur_pmode == "always_proxy" and self._proxy_mgr.is_always_proxy_required(
-                    self.settings, url=route_url
+                    policy_settings_snap, url=route_url
                 ):
                     raise NoHealthyProxyError(
                         "Always-Proxy mode blocks direct FTP/FTPS connections to prevent real-IP leaks. "
@@ -539,15 +558,14 @@ class BridgeGrabberMixin:
                 use_ds_off = (
                     not is_non_proxy_scheme
                     and cur_pmode == "off"
-                    and bool(getattr(self.settings, "dual_stack_failover", True))
+                    and snap_dual_stack_failover
                     and bool(target_hk)
                     and self.downloader.quotas.get_active_cooldown(target_hk, "direct") > time.time()
                 )
                 if (not is_non_proxy_scheme) and (cur_pmode != "off" or use_ds_off):
                     is_debrid_cand = bool(
-                        debrid_provider != "none"
-                        and debrid_api_key.strip()
-                        and (debrid_only_fn(route_url) or self._is_debrid_cdn_url(route_url))
+                        snap_has_debrid
+                        and (debrid_only_fn(route_url) or debrid_cdn_fn(route_url))
                     )
                     try:
                         selected_route = self._proxy_mgr.select_route(
@@ -557,7 +575,7 @@ class BridgeGrabberMixin:
                             is_debrid=is_debrid_cand,
                         )
                     except NoHealthyProxyError as nhp_exc:
-                        if debrid_provider != "none" and debrid_api_key.strip() and bypass_debrid:
+                        if snap_has_debrid and bypass_debrid:
                             no_healthy_proxy_exc = nhp_exc
                             selected_route = RouteSpec.direct()
                         else:
@@ -596,7 +614,7 @@ class BridgeGrabberMixin:
                 if getattr(selected_route, "local_address", "") and callable_accepts_kwarg(analyze_fn, "local_address"):
                     route_extra_kw["local_address"] = selected_route.local_address
                 always_proxy_active = cur_pmode == "always_proxy" and self._proxy_mgr.is_always_proxy_required(
-                    self.settings, url=route_url
+                    policy_settings_snap, url=route_url
                 )
                 policy_kw: dict[str, Any] = {}
                 if callable_accepts_kwarg(analyze_fn, "proxy_bypass_debrid"):
@@ -616,11 +634,11 @@ class BridgeGrabberMixin:
                     and not selected_route.proxy_url
                     and callable_accepts_kwarg(analyze_fn, "proxy_required_check")
                 ):
-                    pm_ref, s_ref = self._proxy_mgr, self.settings
-                    has_deb = self._debrid_provider_configured()
+                    pm_ref, s_ref = self._proxy_mgr, policy_settings_snap
+                    has_deb = snap_has_debrid
                     policy_kw["proxy_required_check"] = lambda u: (
                         pm_ref.is_always_proxy_required(s_ref, url=u)
-                        and not (bypass_debrid and has_deb and (debrid_only_fn(u) or self._is_debrid_cdn_url(u)))
+                        and not (bypass_debrid and has_deb and (debrid_only_fn(u) or debrid_cdn_fn(u)))
                     )
                 eff_analyze_url = route_url if no_healthy_proxy_exc is not None else target_url
                 found = analyze_fn(eff_analyze_url, **analyze_kwargs, **route_extra_kw, **policy_kw)

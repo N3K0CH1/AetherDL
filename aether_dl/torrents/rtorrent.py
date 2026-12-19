@@ -225,11 +225,15 @@ class RtorrentSessionManager:
                         f"network.max_open_sockets.set = {max_open_sockets}\n"
                         f"network.max_open_files.set = {max_open_files}\n"
                     )
+                def _rc_quote(val: Any) -> str:
+                    s = str(val).replace("\\", "\\\\").replace('"', '\\"')
+                    return f'"{s}"'
+
                 rc_text = (
-                    f"network.scgi.open_local = {self._sock_path}\n"
+                    f"network.scgi.open_local = {_rc_quote(self._sock_path)}\n"
                     "network.xmlrpc.size_limit.set = 16M\n"
-                    f"session.path.set = {sess_dir}\n"
-                    f"directory.default.set = {dl_dir}\n"
+                    f"session.path.set = {_rc_quote(sess_dir)}\n"
+                    f"directory.default.set = {_rc_quote(dl_dir)}\n"
                     f"network.port_range.set = {lport}-{min(65535, lport + 10)}\n"
                     "network.port_random.set = no\n"
                     f"{fd_limit_rc}"

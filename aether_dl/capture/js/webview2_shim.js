@@ -123,8 +123,10 @@
   window.window_begin_resize = window_begin_resize;
 
   window.addEventListener("pywebviewready", _flushQueue);
+  var _pollTries = 0;
   var _pollTimer = setInterval(function () {
-    if (_flushQueue()) clearInterval(_pollTimer);
+    _pollTries += 1;
+    if (_flushQueue() || _pollTries >= 400) clearInterval(_pollTimer);
   }, 15);
 
   // Suppress native browser context menu outside editable inputs & text selections (matches Linux GTK)
@@ -155,7 +157,7 @@
     ".aether-win-resize-zone[data-resize-edge='ne']{top:0;right:0;width:10px;height:10px;cursor:nesw-resize;}",
     ".aether-win-resize-zone[data-resize-edge='sw']{bottom:0;left:0;width:10px;height:10px;cursor:nesw-resize;}",
     ".aether-win-resize-zone[data-resize-edge='se']{bottom:0;right:0;width:10px;height:10px;cursor:nwse-resize;}",
-    "html.is-maximized .aether-win-resize-zone,html.is-fullscreen .aether-win-resize-zone,html[data-maximized='true'] .aether-win-resize-zone{display:none!important;pointer-events:none!important;}"
+    "html.is-maximized .aether-win-resize-zone,html.is-fullscreen .aether-win-resize-zone,html.is-tiled .aether-win-resize-zone,html[data-maximized='true'] .aether-win-resize-zone{display:none!important;pointer-events:none!important;}"
   ].join("\n");
 
   function _syncControlsClearance(zonesByEdge) {

@@ -7,13 +7,13 @@
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import re
 import shutil
 import socket
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -193,22 +193,35 @@ def _bootstrap_dht_nodes(timeout: float = 1.8) -> tuple[bytes, list[tuple[bytes,
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(0.35)
-        # Resolve bootstrap routers concurrently with a tight cap so offline DNS never blocks startup
+        # Resolve bootstrap routers concurrently on daemon threads with a tight cap so offline DNS never blocks startup or interpreter exit
         resolved_targets: list[tuple[str, int]] = []
-        dns_pool = ThreadPoolExecutor(max_workers=len(DHT_BOOTSTRAP_ROUTERS))
-        try:
-            dns_futs = [(dns_pool.submit(socket.gethostbyname, host), port) for host, port in DHT_BOOTSTRAP_ROUTERS]
-            dns_deadline = time.monotonic() + min(1.0, max(0.3, float(timeout) * 0.6))
-            for fut, port in dns_futs:
-                rem = max(0.01, dns_deadline - time.monotonic())
-                try:
-                    ip = fut.result(timeout=rem)
-                    if ip:
-                        resolved_targets.append((ip, port))
-                except Exception:
-                    continue
-        finally:
-            dns_pool.shutdown(wait=False, cancel_futures=True)
+        dns_lock = threading.Lock()
+        dns_threads: list[threading.Thread] = []
+        dns_deadline = time.monotonic() + min(1.0, max(0.3, float(timeout) * 0.6))
+
+        def _resolve_router(r_host: str, r_port: int) -> None:
+            try:
+                ip = socket.gethostbyname(r_host)
+                if ip:
+                    with dns_lock:
+                        resolved_targets.append((ip, r_port))
+            except Exception:
+                pass
+
+        for host, port in DHT_BOOTSTRAP_ROUTERS:
+            t_dns = threading.Thread(
+                target=_resolve_router,
+                args=(host, port),
+                name="aether-dht-dns",
+                daemon=True,
+            )
+            dns_threads.append(t_dns)
+            t_dns.start()
+        for t_dns in dns_threads:
+            rem = max(0.0, dns_deadline - time.monotonic())
+            if rem <= 0.0:
+                break
+            t_dns.join(timeout=rem)
 
         for ip, port in resolved_targets:
             try:

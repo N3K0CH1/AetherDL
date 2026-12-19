@@ -27,10 +27,10 @@ import httpx
 from ..fs_io import (
     _WIN_CREATE_NEW_PROCESS_GROUP,
     _WIN_CREATE_NO_WINDOW,
-    _WIN_LOCK_RETRY_DELAYS,
     _kill_process_tree,
     _resolve_facade_attr,
     _safe_host_path,
+    _safe_replace,
     _safe_rmtree,
 )
 from ..platform_utils import data_home as _platform_data_home
@@ -206,14 +206,7 @@ def _atomic_write_bytes(dest: Path, data: bytes, *, mode: int | None = None) -> 
                 os.chmod(tmp, mode)
             except OSError:
                 pass
-        for delay in (*_WIN_LOCK_RETRY_DELAYS, None):
-            try:
-                os.replace(tmp, dest)
-                break
-            except PermissionError:
-                if delay is None:
-                    raise
-                time.sleep(delay)
+        _safe_replace(tmp, dest)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)

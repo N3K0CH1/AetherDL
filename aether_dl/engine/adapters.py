@@ -96,8 +96,20 @@ if hasattr(ftplib, "FTP_TLS"):
                 raw_sock.close()
                 raise
             self.af = self.sock.family
-            self.file = self.sock.makefile("r", encoding=self.encoding)
-            self.welcome = self.getresp()
+            try:
+                self.file = self.sock.makefile("r", encoding=self.encoding)
+                self.welcome = self.getresp()
+            except Exception:
+                try:
+                    if getattr(self, "file", None) is not None:
+                        self.file.close()
+                except Exception:
+                    pass
+                try:
+                    self.sock.close()
+                except Exception:
+                    pass
+                raise
             return self.welcome
 
         def ntransfercmd(self, cmd: str, rest: Any = None) -> tuple[Any, Any]:
@@ -147,7 +159,9 @@ class _ProtocolAdaptersMixin:
         _ensure_disk_space(save_dir, len(raw))
         if cancel_ev.is_set():
             raise _DownloadCancelled()
-        target_path.write_bytes(raw)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        with open(_win_long_fs_path(target_path), "wb") as dfp:
+            dfp.write(raw)
         with self._lock:
             it = self._items.get(download_id)
             if it is None or cancel_ev.is_set():
@@ -701,6 +715,7 @@ class _ProtocolAdaptersMixin:
                 try:
                     # Account for disk blocks already preallocated by the torrent daemon (resolving relative paths & dirs)
                     alloc_on_disk = 0
+                    seen_tf_paths: set[str] = set()
                     for tf in st.get("files") or []:
                         tf_path = str((tf or {}).get("path") or "").strip()
                         if not tf_path:
@@ -712,11 +727,23 @@ class _ProtocolAdaptersMixin:
                             try:
                                 for sub_f in p_tf.rglob("*"):
                                     if sub_f.is_file():
-                                        alloc_on_disk += _allocated_disk_bytes(sub_f)
+                                        try:
+                                            sub_key = str(sub_f.resolve())
+                                        except OSError:
+                                            sub_key = str(sub_f)
+                                        if sub_key not in seen_tf_paths:
+                                            seen_tf_paths.add(sub_key)
+                                            alloc_on_disk += _allocated_disk_bytes(sub_f)
                             except OSError:
                                 pass
                         else:
-                            alloc_on_disk += _allocated_disk_bytes(p_tf)
+                            try:
+                                tf_key = str(p_tf.resolve())
+                            except OSError:
+                                tf_key = str(p_tf)
+                            if tf_key not in seen_tf_paths:
+                                seen_tf_paths.add(tf_key)
+                                alloc_on_disk += _allocated_disk_bytes(p_tf)
                     _ensure_disk_space(save_dir, total, already_allocated=max(done, alloc_on_disk))
                     checked_disk_total = total
                 except Exception:
@@ -977,7 +1004,6 @@ class _ProtocolAdaptersMixin:
                         conn = ftp.transfercmd(f"RETR {remote_path}")
                     else:
                         raise
-                preallocated = False
                 written = existing
                 meter = SpeedMeter()
                 last_persist = time.monotonic()
@@ -1129,6 +1155,12 @@ class _ProtocolAdaptersMixin:
                     finally:
                         ftp_recv_mv.release()
                 finally:
+                    unwrap_fn = getattr(conn, "unwrap", None)
+                    if callable(unwrap_fn):
+                        try:
+                            conn = unwrap_fn() or conn
+                        except Exception:
+                            pass
                     try:
                         conn.close()
                     except Exception:
@@ -1149,9 +1181,6 @@ class _ProtocolAdaptersMixin:
             if not ftp_ok or should_stop():
                 if part_path.exists():
                     try:
-                        if preallocated and part_path.stat().st_size > written:
-                            with open(_win_long_fs_path(part_path), "r+b") as tfp:
-                                tfp.truncate(written)
                         if part_path.stat().st_size == 0:
                             _safe_unlink(part_path)
                     except OSError:
@@ -1338,7 +1367,7 @@ class _ProtocolAdaptersMixin:
                     # never charged to the global limiter in one burst (stalling every concurrent download).
                     prev_done = stream_done_by_file.get(fn_key, downloaded)
                     delta = max(0, downloaded - prev_done)
-                    stream_done_by_file[fn_key] = downloaded
+                    stream_done_by_file[fn_key] = max(prev_done, downloaded)
                     if total > 0:
                         stream_total_by_file[fn_key] = total
                     agg_done = sum(stream_done_by_file.values())

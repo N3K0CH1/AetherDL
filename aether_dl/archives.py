@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import uuid
 import zipfile
@@ -28,6 +29,7 @@ from .fs_io import (
     _open_with_win_lock_retry,
     _popen_session_kwargs,
     _resolve_facade_attr,
+    _safe_replace,
     _safe_rmtree,
     _safe_unlink,
     _win_long_fs_path,
@@ -413,7 +415,7 @@ def detect_archive_file_encryption(archive_path: Path) -> bool | None:
                         py7zr_mod = _dl_attr("py7zr", py7zr, _ORIG_PY7ZR)
                         if py7zr_mod is not None:
                             try:
-                                with py7zr_mod.SevenZipFile(archive_path, mode="r") as sz_probe:
+                                with py7zr_mod.SevenZipFile(_win_long_fs_path(archive_path), mode="r") as sz_probe:
                                     if hasattr(sz_probe, "needs_password"):
                                         return bool(sz_probe.needs_password())
                             except Exception as sz_exc:
@@ -800,12 +802,16 @@ def _run_extractor_cmd(
             snippet = err_txt[-400:] if len(err_txt) > 400 else err_txt
             detail = f": {snippet}" if snippet else ""
             raise RuntimeError(f"{tool_name} failed (exit {proc.returncode}){detail}")
-    except _DownloadCancelled:
-        raise
-    except subprocess.TimeoutExpired:
-        _kill_process_tree(proc)
+    except BaseException:
+        if proc.poll() is None:
+            _kill_process_tree(proc)
         raise
     finally:
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
         if unregister_proc:
             unregister_proc(proc)
 
@@ -1387,51 +1393,57 @@ def _extract_archive_into(
                                         if p.is_file() and p.name.lower().endswith(".rar")
                                     ]
                                     if len(inner_rars) == 1 and len(list(dest_dir.iterdir())) == 1:
-                                        reassembled_rar = inner_rars[0]
-                                        inner_enc = detect_enc_fn(reassembled_rar) is True
-                                        if inner_enc and not clean_pwds:
-                                            _cleanup_failed_dest()
-                                            raise _ArchivePasswordError(
-                                                "Archive is password-protected (add passwords in Settings → Archive Passwords)"
-                                            )
-                                        inner_cands = (clean_pwds + [""]) if inner_enc else candidates
-                                        inner_ok = False
-                                        inner_last: Exception | None = None
-                                        for ipw in inner_cands:
-                                            for itool in ("unrar", "7z", "bsdtar"):
-                                                if itool == "unrar" and not (unrar and ipw != "-"):
-                                                    continue
-                                                if itool == "7z" and not sevenz:
-                                                    continue
-                                                if itool == "bsdtar" and not (bsdtar_bin and not inner_enc and not ipw):
-                                                    continue
-                                                _abort_if_cancelled()
-                                                try:
-                                                    if itool == "unrar":
-                                                        _run_unrar_file(reassembled_rar, ipw)
-                                                    elif itool == "7z":
-                                                        _run_7z(ipw, reassembled_rar)
-                                                    else:
-                                                        _run_bsdtar("", reassembled_rar)
-                                                    inner_ok = True
-                                                    break
-                                                except Exception as iexc:
-                                                    _abort_if_cancelled()
-                                                    inner_last = iexc
-                                                    if _is_non_password_fatal(iexc):
-                                                        _cleanup_failed_dest()
-                                                        raise
-                                            if inner_ok:
-                                                break
-                                        if not inner_ok:
-                                            is_encrypted = is_encrypted or bool(inner_enc)
-                                            last_exc = inner_last
-                                            _cleanup_failed_dest()
-                                            raise _password_failure_error()
+                                        reassembled_rar = dest_dir.parent / (
+                                            f".aether-unwrap-{os.getpid()}-{threading.get_ident()}-{inner_rars[0].name}"
+                                        )
+                                        _safe_replace(inner_rars[0], reassembled_rar)
                                         try:
-                                            _safe_unlink(reassembled_rar)
-                                        except OSError:
-                                            pass
+                                            inner_enc = detect_enc_fn(reassembled_rar) is True
+                                            if inner_enc and not clean_pwds:
+                                                _cleanup_failed_dest()
+                                                raise _ArchivePasswordError(
+                                                    "Archive is password-protected (add passwords in Settings → Archive Passwords)"
+                                                )
+                                            inner_cands = (clean_pwds + [""]) if inner_enc else candidates
+                                            inner_ok = False
+                                            inner_last: Exception | None = None
+                                            for ipw in inner_cands:
+                                                for itool in ("unrar", "7z", "bsdtar"):
+                                                    if itool == "unrar" and not (unrar and ipw != "-"):
+                                                        continue
+                                                    if itool == "7z" and not sevenz:
+                                                        continue
+                                                    if itool == "bsdtar" and not (bsdtar_bin and not inner_enc and not ipw):
+                                                        continue
+                                                    _abort_if_cancelled()
+                                                    _reset_dest_for_attempt()
+                                                    try:
+                                                        if itool == "unrar":
+                                                            _run_unrar_file(reassembled_rar, ipw)
+                                                        elif itool == "7z":
+                                                            _run_7z(ipw, reassembled_rar)
+                                                        else:
+                                                            _run_bsdtar("", reassembled_rar)
+                                                        inner_ok = True
+                                                        break
+                                                    except Exception as iexc:
+                                                        _abort_if_cancelled()
+                                                        inner_last = iexc
+                                                        if _is_non_password_fatal(iexc):
+                                                            _cleanup_failed_dest()
+                                                            raise
+                                                if inner_ok:
+                                                    break
+                                            if not inner_ok:
+                                                is_encrypted = is_encrypted or bool(inner_enc)
+                                                last_exc = inner_last
+                                                _cleanup_failed_dest()
+                                                raise _password_failure_error()
+                                        finally:
+                                            try:
+                                                _safe_unlink(reassembled_rar)
+                                            except OSError:
+                                                pass
                             elif tool == "bsdtar":
                                 _run_bsdtar("", _ensure_joined_rar_src())
                             else:
@@ -1526,50 +1538,57 @@ def _extract_archive_into(
                                 if p.is_file() and p.name.lower().endswith(".zip")
                             ]
                             if len(inner_zips) == 1 and len(list(dest_dir.iterdir())) == 1:
-                                reassembled_zip = inner_zips[0]
-                                inner_enc_z = detect_enc_fn(reassembled_zip) is True
-                                if inner_enc_z and not clean_pwds:
-                                    _cleanup_failed_dest()
-                                    raise _ArchivePasswordError(
-                                        "Archive is password-protected (add passwords in Settings → Archive Passwords)"
-                                    )
-                                inner_cands_z = (clean_pwds + [""]) if inner_enc_z else candidates
-                                inner_ok_z = False
-                                inner_last_z: Exception | None = None
-                                for ipw in inner_cands_z:
-                                    _abort_if_cancelled()
-                                    try:
-                                        _run_7z(ipw, reassembled_zip)
-                                        inner_ok_z = True
-                                        break
-                                    except Exception as iz_exc:
-                                        _abort_if_cancelled()
-                                        inner_last_z = iz_exc
-                                        if _is_non_password_fatal(iz_exc):
-                                            _cleanup_failed_dest()
-                                            raise
-                                    try:
-                                        extract_zip_fn(reassembled_zip, dest_dir, password=ipw, cancel_check=cancel_check)
-                                        inner_ok_z = True
-                                        break
-                                    except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
-                                        _cleanup_failed_dest()
-                                        raise
-                                    except Exception as iz_exc2:
-                                        _abort_if_cancelled()
-                                        inner_last_z = iz_exc2
-                                        if _is_non_password_fatal(iz_exc2):
-                                            _cleanup_failed_dest()
-                                            raise
-                                if not inner_ok_z:
-                                    is_encrypted = is_encrypted or bool(inner_enc_z)
-                                    last_exc = inner_last_z
-                                    _cleanup_failed_dest()
-                                    raise _password_failure_error()
+                                reassembled_zip = dest_dir.parent / (
+                                    f".aether-unwrap-{os.getpid()}-{threading.get_ident()}-{inner_zips[0].name}"
+                                )
+                                _safe_replace(inner_zips[0], reassembled_zip)
                                 try:
-                                    _safe_unlink(reassembled_zip)
-                                except OSError:
-                                    pass
+                                    inner_enc_z = detect_enc_fn(reassembled_zip) is True
+                                    if inner_enc_z and not clean_pwds:
+                                        _cleanup_failed_dest()
+                                        raise _ArchivePasswordError(
+                                            "Archive is password-protected (add passwords in Settings → Archive Passwords)"
+                                        )
+                                    inner_cands_z = (clean_pwds + [""]) if inner_enc_z else candidates
+                                    inner_ok_z = False
+                                    inner_last_z: Exception | None = None
+                                    for ipw in inner_cands_z:
+                                        _abort_if_cancelled()
+                                        _reset_dest_for_attempt()
+                                        try:
+                                            _run_7z(ipw, reassembled_zip)
+                                            inner_ok_z = True
+                                            break
+                                        except Exception as iz_exc:
+                                            _abort_if_cancelled()
+                                            inner_last_z = iz_exc
+                                            if _is_non_password_fatal(iz_exc):
+                                                _cleanup_failed_dest()
+                                                raise
+                                        _reset_dest_for_attempt()
+                                        try:
+                                            extract_zip_fn(reassembled_zip, dest_dir, password=ipw, cancel_check=cancel_check)
+                                            inner_ok_z = True
+                                            break
+                                        except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
+                                            _cleanup_failed_dest()
+                                            raise
+                                        except Exception as iz_exc2:
+                                            _abort_if_cancelled()
+                                            inner_last_z = iz_exc2
+                                            if _is_non_password_fatal(iz_exc2):
+                                                _cleanup_failed_dest()
+                                                raise
+                                    if not inner_ok_z:
+                                        is_encrypted = is_encrypted or bool(inner_enc_z)
+                                        last_exc = inner_last_z
+                                        _cleanup_failed_dest()
+                                        raise _password_failure_error()
+                                finally:
+                                    try:
+                                        _safe_unlink(reassembled_zip)
+                                    except OSError:
+                                        pass
                         if is_split_tar_num:
                             inner_files = [p for p in dest_dir.iterdir() if p.is_file()]
                             if len(inner_files) == 1 and inner_files[0].name.lower().endswith(
@@ -1638,6 +1657,7 @@ def _extract_archive_into(
                             candidates = clean_pwds + [""]
                         joined_low = base_inner.lower()
                         if joined_low.endswith(".zip"):
+                            split_unsupported_aes = False
                             for pw in candidates:
                                 _abort_if_cancelled()
                                 _reset_dest_for_attempt()
@@ -1646,6 +1666,24 @@ def _extract_archive_into(
                                     break
                                 except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
                                     raise
+                                except NotImplementedError as z_ni:
+                                    last_exc = z_ni
+                                    if is_encrypted or "encrypt" in str(z_ni).lower():
+                                        split_unsupported_aes = True
+                                    if bsdtar_bin and (pw or not is_encrypted):
+                                        _reset_dest_for_attempt()
+                                        try:
+                                            _invoke_run_cmd(
+                                                [bsdtar_bin, "--passphrase", pw, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)]
+                                                if pw
+                                                else [bsdtar_bin, "-xf", _norm_cli_path(joined_tmp), "-C", _norm_cli_path(dest_dir)]
+                                            )
+                                            break
+                                        except Exception as b_exc:
+                                            _abort_if_cancelled()
+                                            last_exc = b_exc
+                                            if _is_non_password_fatal(b_exc):
+                                                raise
                                 except Exception as z_exc:
                                     _abort_if_cancelled()
                                     last_exc = z_exc
@@ -1666,6 +1704,10 @@ def _extract_archive_into(
                                             if _is_non_password_fatal(b_exc):
                                                 raise
                             else:
+                                if split_unsupported_aes and not bsdtar_bin:
+                                    raise _ArchivePasswordError(
+                                        "Archive uses AES encryption; install 7z (p7zip) or bsdtar (libarchive) to extract it"
+                                    )
                                 raise _password_failure_error()
                         elif joined_low.endswith(
                             (".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst", ".tar")

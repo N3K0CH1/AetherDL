@@ -38,6 +38,12 @@ class Database:
         self._deleted_download_ids: dict[str, None] = {}
         self._last_quota_prune: float = 0.0
         self._last_cooldown_prune: float = 0.0
+        if os.name != "nt":
+            try:
+                _pre_fd = os.open(str(self.db_path), os.O_CREAT | os.O_RDWR, 0o600)
+                os.close(_pre_fd)
+            except OSError:
+                pass
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
@@ -61,7 +67,10 @@ class Database:
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.execute("PRAGMA cache_size=-8000;")
-            self._conn.execute("PRAGMA mmap_size=67108864;")
+            try:
+                self._conn.execute("PRAGMA mmap_size=67108864;")
+            except sqlite3.OperationalError:
+                pass
             # Restrict WAL/SHM sidecar permissions too (they hold proxy passwords, debrid keys & cookies)
             for suffix in ("", "-wal", "-shm"):
                 p_sec = Path(f"{self.db_path}{suffix}")

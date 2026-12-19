@@ -80,7 +80,6 @@ class TokenBucketLimiter:
         self._lock = threading.Lock()
         self._rate_bps = max(0, kbps) * 1024
         self._burst = self._calc_burst(self._rate_bps)
-        self._tokens = self._burst
         self._last = time.monotonic()
         self._next_free_mono = self._last
         self._generation = 0
@@ -95,7 +94,6 @@ class TokenBucketLimiter:
         with self._lock:
             self._rate_bps = max(0, int(kbps)) * 1024
             self._burst = self._calc_burst(self._rate_bps)
-            self._tokens = self._burst
             now = time.monotonic()
             self._last = now
             self._next_free_mono = now
@@ -139,11 +137,11 @@ class TokenBucketLimiter:
             if rem <= 0.0:
                 return
             if stop_check():
-                # Refund unused future reservation so pausing/cancelling one worker never stalls sibling downloads!
+                # Refund unused future reservation only if ours is still at the tail so we never rewind into a sibling's slot
                 refund = min(rem, my_dur)
                 if refund > 0.0:
                     with self._lock:
-                        if self._generation == gen:
+                        if self._generation == gen and abs(self._next_free_mono - target_mono) < 1e-6:
                             self._next_free_mono = max(now_w, self._next_free_mono - refund)
                 return
             if self._rate_bps <= 0 or self._generation != gen:

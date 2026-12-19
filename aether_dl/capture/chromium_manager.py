@@ -143,6 +143,8 @@ class ChromiumCaptureManager:
         self._in_human_gate = False
         self._promote_open_seq = -1
         self._unwrap_flag_script_ids: dict[str, str] = {}
+        self._guard_script_ids: dict[str, str] = {}
+        self._active_capture_root: Path | None = None
         self._cooldown_notified_seq = -1
         self._countdown_last_val: int | None = None
         self._countdown_initial_secs: int = 0
@@ -180,12 +182,7 @@ class ChromiumCaptureManager:
 
     def is_running(self) -> bool:
         with self._lock:
-            return (
-                self._proc is not None
-                and self._proc.poll() is None
-                and self._ws is not None
-                and not self._ws._closed
-            )
+            return self._proc is not None and self._proc.poll() is None and self._ws is not None and not self._ws._closed
 
     def has_active_stream(self) -> bool:
         with self._lock:
@@ -289,6 +286,51 @@ class ChromiumCaptureManager:
         except Exception:
             pass
 
+    @staticmethod
+    def _offscreen_xy() -> tuple[int, int]:
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                u32 = ctypes.windll.user32
+                return int(u32.GetSystemMetrics(76)) - 1800, int(u32.GetSystemMetrics(77)) - 1800
+            except Exception:
+                pass
+        return -2400, -2400
+
+    @staticmethod
+    def _resolve_capture_root(browser_spec: dict[str, Any] | None = None) -> Path:
+        base = _chromium_capture_root()
+        spec = browser_spec or {}
+        cmd = list(spec.get("command") or [])
+        raw = str(spec.get("path") or (cmd[0] if cmd else "") or "")
+        if raw and sys.platform.startswith("linux"):
+            cands = [raw]
+            try:
+                cands.append(os.path.realpath(raw))
+            except OSError:
+                pass
+            snap_name = ""
+            for c in cands:
+                m = re.match(r"^/snap/([^/]+)/", c)
+                if m and m.group(1) != "bin":
+                    snap_name = m.group(1)
+                    break
+                if c.startswith("/snap/bin/"):
+                    snap_name = Path(c).name.split(".", 1)[0]
+                    break
+            if snap_name:
+                snap_root = Path.home() / "snap" / snap_name / "common" / "aether-dl" / "chromium-capture"
+                try:
+                    snap_root.mkdir(parents=True, exist_ok=True)
+                    if os.access(snap_root, os.W_OK):
+                        return snap_root
+                except OSError:
+                    pass
+                fallback = Path.home() / "AetherDL-capture"
+                fallback.mkdir(parents=True, exist_ok=True)
+                return fallback
+        return base
+
     def _build_chromium_launch_args(
         self,
         launch_profile: Path,
@@ -308,7 +350,8 @@ class ChromiumCaptureManager:
         if headless:
             mode_args = ["--headless=new", "about:blank"]
         else:
-            pos_args = ["--window-position=-2400,-2400"] if hidden else []
+            ox, oy = self._offscreen_xy()
+            pos_args = [f"--window-position={ox},{oy}"] if hidden else []
             mode_args = [*pos_args, "--app=about:blank"]
         return [
             f"--user-data-dir={launch_profile}",
@@ -359,6 +402,7 @@ class ChromiumCaptureManager:
             self._headless_mode = False
             self._in_human_gate = False
             self._unwrap_flag_script_ids.clear()
+            self._guard_script_ids.clear()
             promoting = bool(self._promoting_headless)
             if not promoting:
                 self._suppress_human_gate_toast_url = ""
@@ -524,7 +568,9 @@ class ChromiumCaptureManager:
                 self._export_cookies()
                 self._terminate_proc()
 
-            root = _chromium_capture_root()
+            root = self._resolve_capture_root(browser_spec)
+            with self._lock:
+                self._active_capture_root = root
             bid = re.sub(r"[^a-z0-9_-]+", "", str(browser_spec.get("id") or "").lower())
             prof_sub = f"profile-{bid}" if (bid and bid != "chrome") else "profile"
             profile_dir = root / prof_sub
@@ -633,7 +679,11 @@ class ChromiumCaptureManager:
 
             # Remove stale Chromium profile singleton locks left by prior crashes.
             # Evaluate liveness ONCE from SingletonLock / Win32 lockfile before touching socket/cookie files.
-            profile_is_live = self._is_chromium_profile_live(profile_dir)
+            if browser_spec.get("kind") == "flatpak":
+                with self._lock:
+                    profile_is_live = bool(self._proc is not None and self._proc.poll() is None)
+            else:
+                profile_is_live = self._is_chromium_profile_live(profile_dir)
             if not profile_is_live:
                 self._normalize_profile_exit_state(profile_dir)
                 for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"):
@@ -860,24 +910,14 @@ class ChromiumCaptureManager:
             except Exception:
                 pass
         try:
-            ws.call(
-                "Network.enable",
-                {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0},
-                timeout=2.5,
-                session_id=session_id,
-            )
+            ws.call("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0}, timeout=2.5, session_id=session_id)
         except Exception:
             try:
                 ws.call("Network.enable", {}, timeout=2.5, session_id=session_id)
             except Exception:
                 pass
         try:
-            ws.call(
-                "Network.setBlockedURLs",
-                {"urls": list(CDP_BLOCKED_AD_URL_PATTERNS)},
-                timeout=2.5,
-                session_id=session_id,
-            )
+            ws.call("Network.setBlockedURLs", {"urls": list(CDP_BLOCKED_AD_URL_PATTERNS)}, timeout=2.5, session_id=session_id)
         except Exception:
             pass
         try:
@@ -885,31 +925,22 @@ class ChromiumCaptureManager:
         except Exception:
             pass
         self._apply_unwrap_flag(ws, session_id)
+        with self._lock:
+            has_guard = session_id in self._guard_script_ids
+        if not has_guard:
+            try:
+                g_res = ws.call("Page.addScriptToEvaluateOnNewDocument", {"source": CHROMIUM_NEW_DOC_GUARD_JS}, timeout=2.5, session_id=session_id)
+                g_id = str((g_res or {}).get("identifier") or "1") if isinstance(g_res, dict) else "1"
+                with self._lock:
+                    self._guard_script_ids[session_id] = g_id
+            except Exception:
+                pass
+            try:
+                ws.call("Runtime.evaluate", {"expression": CHROMIUM_NEW_DOC_GUARD_JS, "returnByValue": False}, timeout=2.0, session_id=session_id)
+            except Exception:
+                pass
         try:
-            ws.call(
-                "Page.addScriptToEvaluateOnNewDocument",
-                {"source": CHROMIUM_NEW_DOC_GUARD_JS},
-                timeout=2.5,
-                session_id=session_id,
-            )
-        except Exception:
-            pass
-        try:
-            ws.call(
-                "Runtime.evaluate",
-                {"expression": CHROMIUM_NEW_DOC_GUARD_JS, "returnByValue": False},
-                timeout=2.0,
-                session_id=session_id,
-            )
-        except Exception:
-            pass
-        try:
-            ws.call(
-                "Emulation.setFocusEmulationEnabled",
-                {"enabled": True},
-                timeout=1.5,
-                session_id=session_id,
-            )
+            ws.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=1.5, session_id=session_id)
         except Exception:
             pass
         if not self._accept_language:
@@ -956,12 +987,7 @@ class ChromiumCaptureManager:
         src = f"window.__aetherUnwrapMode = {'true' if flag else 'false'};"
         if prev_ident:
             try:
-                ws.call(
-                    "Page.removeScriptToEvaluateOnNewDocument",
-                    {"identifier": prev_ident},
-                    timeout=1.5,
-                    session_id=session_id,
-                )
+                ws.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": prev_ident}, timeout=1.5, session_id=session_id)
             except Exception:
                 pass
         try:
@@ -1096,12 +1122,7 @@ class ChromiumCaptureManager:
             eval_succeeded = False
             if sid:
                 try:
-                    res = ws.call(
-                        "Runtime.evaluate",
-                        {"expression": probe_expr, "returnByValue": True},
-                        timeout=2.0,
-                        session_id=sid,
-                    )
+                    res = ws.call("Runtime.evaluate", {"expression": probe_expr, "returnByValue": True}, timeout=2.0, session_id=sid)
                     eval_succeeded = True
                     cand = ((res or {}).get("result") or {}).get("value") if isinstance(res, dict) else None
                     if isinstance(cand, str) and cand:
@@ -1127,12 +1148,7 @@ class ChromiumCaptureManager:
                     if not sub_sid or sub_sid == sid:
                         continue
                     try:
-                        sub_res = ws.call(
-                            "Runtime.evaluate",
-                            {"expression": probe_expr, "returnByValue": True},
-                            timeout=2.0,
-                            session_id=sub_sid,
-                        )
+                        sub_res = ws.call("Runtime.evaluate", {"expression": probe_expr, "returnByValue": True}, timeout=2.0, session_id=sub_sid)
                         eval_succeeded = True
                         sub_val = ((sub_res or {}).get("result") or {}).get("value") if isinstance(sub_res, dict) else None
                         if isinstance(sub_val, str) and sub_val:
@@ -1409,29 +1425,13 @@ class ChromiumCaptureManager:
                     self._countdown_same_ticks = 1
                 # Poll promptly right as a 1-second timer finishes; otherwise keep >=1.05s so 1Hz timers always tick
                 self._next_poll_interval = 0.65 if (secs <= 1 and self._countdown_same_ticks == 1) else 1.05
-                if (
-                    self._countdown_same_ticks >= 3
-                    and self._countdown_stall_revealed_seq != expected_seq
-                ):
+                if self._countdown_same_ticks >= 3 and self._countdown_stall_revealed_seq != expected_seq:
                     should_check_stall = True
-            self._emit_assistant_status(
-                active=True,
-                phase="countdown",
-                url=page_url,
-                seconds=secs,
-                initial_seconds=init_secs,
-            )
+            self._emit_assistant_status(active=True, phase="countdown", url=page_url, seconds=secs, initial_seconds=init_secs)
             if should_check_stall and ws is not None and self._is_window_hidden_or_minimized(ws, tid):
                 with self._lock:
                     self._countdown_stall_revealed_seq = expected_seq
-                self._emit_assistant_status(
-                    active=True,
-                    phase="countdown",
-                    hidden=False,
-                    url=page_url,
-                    seconds=secs,
-                    initial_seconds=init_secs,
-                )
+                self._emit_assistant_status(active=True, phase="countdown", hidden=False, url=page_url, seconds=secs, initial_seconds=init_secs)
                 self._restore_and_focus_window(ws, tid, sid, initial_phase="countdown")
             return
 
@@ -1483,11 +1483,8 @@ class ChromiumCaptureManager:
             wid = win_info.get("windowId") if isinstance(win_info, dict) else None
             if wid is not None:
                 ws.call("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}}, timeout=1.5)
-                ws.call(
-                    "Browser.setWindowBounds",
-                    {"windowId": wid, "bounds": {"left": -2400, "top": -2400, "width": 1040, "height": 760}},
-                    timeout=1.5,
-                )
+                ox, oy = self._offscreen_xy()
+                ws.call("Browser.setWindowBounds", {"windowId": wid, "bounds": {"left": ox, "top": oy, "width": 1040, "height": 760}}, timeout=1.5)
                 with self._lock:
                     self._window_hidden = True
                     self._window_minimized = False
@@ -1611,14 +1608,7 @@ class ChromiumCaptureManager:
         except Exception:
             pass
 
-    def _restore_and_focus_window(
-        self,
-        ws: Any,
-        target_id: str,
-        session_id: str,
-        *,
-        initial_phase: str = "human_gate",
-    ) -> bool:
+    def _restore_and_focus_window(self, ws: Any, target_id: str, session_id: str, *, initial_phase: str = "human_gate") -> bool:
         if self._headless_mode:
             if not self.has_active_stream():
                 return self._promote_headless_to_visible(initial_phase=initial_phase)
@@ -1974,12 +1964,7 @@ class ChromiumCaptureManager:
                     auth_resp = {"response": "CancelAuth"}
             fetch_sid = str(params.get("_sessionId") or "") or None
             if ws is not None and not ws._closed:
-                self._cdp_fetch_send(
-                    ws,
-                    "Fetch.continueWithAuth",
-                    {"requestId": req_id, "authChallengeResponse": auth_resp},
-                    fetch_sid,
-                )
+                self._cdp_fetch_send(ws, "Fetch.continueWithAuth", {"requestId": req_id, "authChallengeResponse": auth_resp}, fetch_sid)
             return
 
         if method == "Fetch.requestPaused":
@@ -2048,20 +2033,10 @@ class ChromiumCaptureManager:
                 if has_resp_err:
                     intercept = False
                 elif is_response_stage:
-                    resp_meta = classify_cdp_response_download(
-                        url,
-                        resp_status,
-                        params.get("responseHeaders") or [],
-                        method=http_method,
-                    )
+                    resp_meta = classify_cdp_response_download(url, resp_status, params.get("responseHeaders") or [], method=http_method)
                     # Allow Response-stage interception even in hidden iframes / racing new tabs when the server
                     # explicitly returned an attachment or verified non-ad binary file.
-                    intercept = (
-                        not unwrap
-                        and not bypassed
-                        and not claimed
-                        and bool(resp_meta.get("is_download"))
-                    )
+                    intercept = not unwrap and not bypassed and not claimed and bool(resp_meta.get("is_download"))
                     if not intercept and frame_id and frame_id in self._grace_popup_targets and resp_status not in (301, 302, 303, 307, 308):
                         for h_ent in (params.get("responseHeaders") or []):
                             if isinstance(h_ent, dict) and str(h_ent.get("name") or "").lower() == "content-type":
@@ -2096,12 +2071,7 @@ class ChromiumCaptureManager:
                 if intercept:
                     self._preintercept_claimed = True
                     self._flow_stop_event.set()
-                    pre_snap = (
-                        dict(self._context or {}),
-                        self._current_url,
-                        self._user_agent,
-                        self._session_seq,
-                    )
+                    pre_snap = (dict(self._context or {}), self._current_url, self._user_agent, self._session_seq)
             if ws is None or ws._closed:
                 return
             if intercept:
@@ -2121,16 +2091,8 @@ class ChromiumCaptureManager:
                 ).start()
             else:
                 if is_response_stage and not has_resp_err:
-                    is_3xx = resp_status in (301, 302, 303, 307, 308)
-                    cont_method = "Fetch.continueRequest" if is_3xx else "Fetch.continueResponse"
-                    try:
-                        if fetch_sid:
-                            ws.send(cont_method, {"requestId": req_id}, session_id=fetch_sid)
-                        else:
-                            ws.send(cont_method, {"requestId": req_id})
-                    except Exception:
-                        if is_3xx:
-                            self._cdp_fetch_send(ws, "Fetch.continueResponse", {"requestId": req_id}, fetch_sid)
+                    cont_method = "Fetch.continueRequest" if resp_status in (301, 302, 303, 307, 308) else "Fetch.continueResponse"
+                    self._cdp_fetch_send(ws, cont_method, {"requestId": req_id}, fetch_sid)
                 else:
                     self._cdp_fetch_send(ws, "Fetch.continueRequest", {"requestId": req_id}, fetch_sid)
                 if reap_grace_tid:
@@ -2143,9 +2105,15 @@ class ChromiumCaptureManager:
             with self._lock:
                 self._allowed_page_targets.discard(tid)
                 self._configured_targets.discard(tid)
-                self._allowed_target_sessions.pop(tid, None)
+                old_sid = self._allowed_target_sessions.pop(tid, "")
                 self._grace_popup_targets.pop(tid, None)
                 is_primary = bool(tid and tid == self._primary_target_id)
+                if old_sid:
+                    self._unwrap_flag_script_ids.pop(old_sid, None)
+                    self._guard_script_ids.pop(old_sid, None)
+                if is_primary and self._primary_session_id:
+                    self._unwrap_flag_script_ids.pop(self._primary_session_id, None)
+                    self._guard_script_ids.pop(self._primary_session_id, None)
                 cur_seq = self._session_seq
                 if is_primary:
                     # If Step 1 closed itself (or the user closed it) while a legitimate Step-2 / unwrap
@@ -2335,19 +2303,9 @@ class ChromiumCaptureManager:
                     self.bridge.downloader.fail_webkit_download(dl_item.id, "Browser download cancelled")
                 if should_close_empty:
                     close_seq = int(st.get("session_seq") or 0) or None
-                    threading.Thread(
-                        target=self.close_window,
-                        kwargs={"force": False, "expected_session_seq": close_seq},
-                        daemon=True,
-                    ).start()
+                    threading.Thread(target=self.close_window, kwargs={"force": False, "expected_session_seq": close_seq}, daemon=True).start()
 
-    def _handle_unwrap(
-        self,
-        grabbed_id: str,
-        final_url: str,
-        *,
-        expected_session_seq: int | None = None,
-    ) -> None:
+    def _handle_unwrap(self, grabbed_id: str, final_url: str, *, expected_session_seq: int | None = None) -> None:
         if expected_session_seq is None:
             with self._lock:
                 cur_seq = self._session_seq
@@ -2399,9 +2357,11 @@ class ChromiumCaptureManager:
                 except Exception:
                     pass
             else:
-                def _bg_save(ck: list[dict[str, Any]] = list(exported)) -> None:
+                _exp_snap = list(exported)
+
+                def _bg_save(ck: list[dict[str, Any]] | None = None) -> None:
                     try:
-                        save_capture_cookies(ck)
+                        save_capture_cookies(_exp_snap if ck is None else ck)
                     except Exception:
                         pass
                 threading.Thread(target=_bg_save, name="aether-cookie-save", daemon=True).start()
@@ -2428,14 +2388,7 @@ class ChromiumCaptureManager:
         except Exception:
             pass
 
-    def _build_capture_headers(
-        self,
-        req_headers: dict[str, Any],
-        *,
-        ua: str,
-        referer: str,
-        cookie_hdr: str,
-    ) -> dict[str, str]:
+    def _build_capture_headers(self, req_headers: dict[str, Any], *, ua: str, referer: str, cookie_hdr: str) -> dict[str, str]:
         with self._lock:
             cached_lang = self._accept_language
             if not cached_lang:
@@ -2516,10 +2469,17 @@ class ChromiumCaptureManager:
             if is_response_stage and should_keep_browser_stream(orig_url, final_url, premium_multi_chunk=prem_mc):
                 with self._lock:
                     ws_res = self._ws
+                    new_stop: threading.Event | None = None
                     if self._session_seq == cur_seq:
                         self._preintercept_claimed = False
+                        if not self.has_active_stream():
+                            new_stop = self._flow_stop_event = threading.Event()
+                            self._next_poll_interval = 1.5
                 if ws_res is not None and not getattr(ws_res, "_closed", True) and request_id:
                     self._cdp_fetch_send(ws_res, "Fetch.continueResponse", {"requestId": request_id}, fetch_session_id)
+                if new_stop is not None:
+                    self._emit_assistant_status(active=True, phase="loading", url=cur_page_url or final_url)
+                    self._start_flow_assistant(cur_seq, new_stop)
                 request_resolved = True
                 return
 
@@ -2539,11 +2499,7 @@ class ChromiumCaptureManager:
             dl_item = _build_dl_item()
             dl_mgr = getattr(self.bridge, "downloader", None)
             reg_verdict = getattr(dl_mgr, "register_preintercept_verdict", None)
-            can_verify_live = bool(
-                request_id
-                and callable(reg_verdict)
-                and not hasattr(reg_verdict, "_mock_name")
-            )
+            can_verify_live = bool(request_id and callable(reg_verdict) and not hasattr(reg_verdict, "_mock_name"))
             if can_verify_live:
                 verdict_ev = threading.Event()
                 verdict_box: list[tuple[bool, str]] = []
@@ -2872,11 +2828,7 @@ class ChromiumCaptureManager:
                             cand.unlink()
                         except OSError:
                             pass
-            self._notify_capture_completed(
-                cap_state["grabbed_id"],
-                cap_state["replace_download_id"],
-                cap_state.get("orig_url", ""),
-            )
+            self._notify_capture_completed(cap_state["grabbed_id"], cap_state["replace_download_id"], cap_state.get("orig_url", ""))
             cap_seq_ok = int(cap_state.get("session_seq") or 0)
             with self._lock:
                 same_ok_seq = not cap_seq_ok or self._session_seq == cap_seq_ok
@@ -2938,14 +2890,7 @@ class ChromiumCaptureManager:
                     name="aether-cdp-close-earlyfail",
                     daemon=True,
                 ).start()
-            self.bridge.emit_event(
-                "toast",
-                {
-                    "type": "error",
-                    "title": "Capture Download Failed",
-                    "message": early_fail,
-                },
-            )
+            self.bridge.emit_event("toast", {"type": "error", "title": "Capture Download Failed", "message": early_fail})
             return
         dl_item = _make_capture_download_item(
             cap_state,
@@ -3069,18 +3014,23 @@ class ChromiumCaptureManager:
 
     def clear_session_data(self) -> None:
         self.close_window(force=True)
-        root = _chromium_capture_root()
-        for ep in root.glob("profile-*"):
-            if ep.is_dir() or ep.is_symlink():
-                _safe_rmtree(ep)
-        for sub in ("profile", "staging"):
-            target = root / sub
-            if target.exists():
-                _safe_rmtree(target)
-            target.mkdir(parents=True, exist_ok=True)
-            if os.name != "nt" and sys.platform != "win32":
-                try:
-                    target.chmod(0o700)
-                except OSError:
-                    pass
+        roots = [_chromium_capture_root()]
+        with self._lock:
+            act_root = self._active_capture_root
+        if act_root is not None and act_root not in roots:
+            roots.append(act_root)
+        for root in roots:
+            for ep in root.glob("profile-*"):
+                if ep.is_dir() or ep.is_symlink():
+                    _safe_rmtree(ep)
+            for sub in ("profile", "staging"):
+                target = root / sub
+                if target.exists():
+                    _safe_rmtree(target)
+                target.mkdir(parents=True, exist_ok=True)
+                if os.name != "nt" and sys.platform != "win32":
+                    try:
+                        target.chmod(0o700)
+                    except OSError:
+                        pass
 

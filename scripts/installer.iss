@@ -5,7 +5,7 @@
 ; Inno Setup 6 installer script for AetherDL (Windows 10 / 11 x64).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.8.11"
+  #define MyAppVersion "1.8.12"
 #endif
 
 #define MyAppName "AetherDL"
@@ -86,6 +86,9 @@ Root: HKA; Subkey: "Software\Classes\AetherDL.Torrent\DefaultIcon"; ValueType: s
 Root: HKA; Subkey: "Software\Classes\AetherDL.Torrent\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: torrentassoc
 Root: HKA; Subkey: "Software\Classes\.torrent"; ValueType: string; ValueName: ""; ValueData: "AetherDL.Torrent"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: torrentassoc
 Root: HKA; Subkey: "Software\Classes\.torrent\OpenWithProgids"; ValueType: string; ValueName: "AetherDL.Torrent"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: torrentassoc
+
+; Remove runtime-registered Windows toast notification AppUserModelId key on uninstall
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#MyAppUserModelId}"; Flags: dontcreatekey uninsdeletekey
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

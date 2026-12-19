@@ -37,7 +37,7 @@ from .policy import (
 
 def _session_dirs() -> tuple[str, str]:
     data_dir = data_home() / "aether-dl" / "web-session"
-    cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "aether-dl" / "web-session"
+    cache_base = Path((os.environ.get("XDG_CACHE_HOME") or "").strip() or (Path.home() / ".cache")) / "aether-dl" / "web-session"
     data_dir.mkdir(parents=True, exist_ok=True)
     cache_base.mkdir(parents=True, exist_ok=True)
     for d in (data_dir, cache_base):
@@ -244,6 +244,7 @@ class AetherCaptureWindow:
             and (is_file_host(uri) or is_media_host(uri) or is_direct_extension(uri) or uri.lower().startswith("magnet:"))
         ):
             self._unwrap_mode = False
+            self._sync_unwrap_mode_js()
             if self._on_unwrapped_url is not None:
                 try:
                     self._on_unwrapped_url(uri)
@@ -400,14 +401,15 @@ class AetherCaptureWindow:
             self._sync_unwrap_mode_js()
             self.webview.load_uri(clean)
 
-    def _sync_unwrap_mode_js(self) -> None:
+    def _sync_unwrap_mode_js(self, *, force_script: bool = False) -> None:
         """Expose `window.__aetherUnwrapMode` at document START (before anti_overlay_guard) and on the live page."""
         WebKit = _get_webkit()
         flag = "true" if self._unwrap_mode else "false"
         src = f"window.__aetherUnwrapMode = {flag};"
         try:
             ucm = getattr(self, "_ucm", None)
-            if ucm is not None and WebKit is not None:
+            prev_flag = getattr(self, "_synced_unwrap_flag", None)
+            if ucm is not None and WebKit is not None and (force_script or prev_flag is not bool(self._unwrap_mode)):
                 prev_script = getattr(self, "_unwrap_script", None)
                 guard_script = getattr(self, "_overlay_guard_script", None)
                 can_remove = hasattr(ucm, "remove_script")
@@ -432,6 +434,7 @@ class AetherCaptureWindow:
                 )
                 ucm.add_script(new_script)
                 self._unwrap_script = new_script
+                self._synced_unwrap_flag = bool(self._unwrap_mode)
                 if removed_guard and guard_script is not None:
                     ucm.add_script(guard_script)
         except Exception:

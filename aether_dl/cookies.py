@@ -196,7 +196,7 @@ def _cache_dir() -> Path:
         root = Path(local_raw) if local_raw else (Path.home() / "AppData" / "Local")
         base = root / "aether-dl" / "cache"
     else:
-        base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "aether-dl"
+        base = Path((os.environ.get("XDG_CACHE_HOME") or "").strip() or (Path.home() / ".cache")) / "aether-dl"
     base.mkdir(parents=True, exist_ok=True)
     try:
         base.chmod(0o700)
@@ -313,6 +313,7 @@ def _detect_profiles_with_mtime(key: str, *, force: bool = False) -> list[tuple[
         os.environ.get("XDG_CONFIG_HOME", ""),
         os.environ.get("APPDATA", ""),
         os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("USERPROFILE", ""),
     )
     now = time.monotonic()
     if not force and entry[2] is _DEFAULT_ROOT_REFS.get(key):

@@ -101,11 +101,24 @@
 
     const chunkStrip = buildChunkStripHtml(d);
     const routeChip = routeChipHtml(d);
+    const showLock = needsArchivePassword(d);
+    const lockChipHtml = showLock
+      ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">${esc(t("dl.card.password_chip", "🔒 Password"))}</button>`
+      : "";
 
     const inspectedCls = state.inspectedId === d.id ? " inspected" : "";
     const isConfirmingRm = state.removeConfirmId === d.id && (d.status === "downloading" || d.status === "extracting");
     const qualityMeta = d.quality_label && d.quality_label !== "Direct" ? `<span>•</span><span>${esc(d.quality_label)}</span>` : "";
     const bitrateMeta = d.bitrate_kbps > 0 ? `<span>•</span><span class="dl-meta-mono">${esc(formatBitrate(d.bitrate_kbps))}</span>` : "";
+    const metaHtml = `
+        ${d.status === "downloading" ? `<span class="dl-meta-mono dl-speed-active">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span class="dl-meta-mono dl-eta-active">${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(d.eta_seconds) }))}</span><span>•</span>` : ""}
+        <span class="dl-meta-mono">${esc(sizeStr)}</span>
+        <span>•</span>
+        <span>${esc(d.package_name)}</span>
+        ${chunkCountBadge}
+        ${qualityMeta}
+        ${bitrateMeta}
+        ${torrentMetaHtml}`;
     const hasExtracted = d.status === "completed" && !!(d.extracted_dir && String(d.extracted_dir).trim());
     const openExtLbl = t("dl.card.open_extracted", "Open Extracted Folder");
     const inspectLbl = t("ctx.inspect_chunks", "Inspect Details");
@@ -123,21 +136,12 @@
             <div class="dl-title-row">
               <span class="dl-filename" title="${esc(d.filename)}">${esc(d.filename)}</span>
               <span data-role="live-chip-wrap">${d.is_live ? `<span class="chip status-live">● LIVE</span>` : ""}</span>
-              <span data-role="lock-chip-wrap">${needsArchivePassword(d) ? `<button type="button" class="chip status-locked clickable" data-dl-act="archive-password" data-id="${esc(d.id)}" title="Password-protected archive — click to enter password">${esc(t("dl.card.password_chip", "🔒 Password"))}</button>` : ""}</span>
-              <span data-role="route-chip-wrap">${routeChip}</span>
+              <span data-role="lock-chip-wrap" data-prev-lock="${showLock ? "1" : "0"}">${lockChipHtml}</span>
+              <span data-role="route-chip-wrap" data-prev-route="${esc(routeChip)}">${routeChip}</span>
               <span class="chip status-${esc(d.status)}" data-role="status-chip">${esc(statusLabel)}</span>
               <span data-role="quota-chip-wrap">${quotaChipHtml}</span>
             </div>
-            <div class="dl-meta-row" data-role="meta-row">
-              ${d.status === "downloading" ? `<span class="dl-meta-mono dl-speed-active">${esc(formatSpeed(d.speed_bps))}</span><span>•</span><span class="dl-meta-mono dl-eta-active">${esc(t("dl.card.eta", "ETA {time}", { time: formatEta(d.eta_seconds) }))}</span><span>•</span>` : ""}
-              <span class="dl-meta-mono">${esc(sizeStr)}</span>
-              <span>•</span>
-              <span>${esc(d.package_name)}</span>
-              ${chunkCountBadge}
-              ${qualityMeta}
-              ${bitrateMeta}
-              ${torrentMetaHtml}
-            </div>
+            <div class="dl-meta-row" data-role="meta-row" data-prev-meta="${esc(metaHtml)}">${metaHtml}</div>
             <div class="dl-error-line" data-role="error-line" title="${esc(redactProxyDisplay(d.error || ""))}">${d.error ? esc(redactProxyDisplay(d.error)) : ""}</div>
           </div>
           <div class="dl-actions">
@@ -518,11 +522,11 @@
 
     return `
       <div class="grab-card glass-card" data-grab-id="${esc(g.id)}" data-category="${esc(g.category)}">
-        <input type="checkbox" class="grab-checkbox" data-grab-sel="${esc(g.id)}" ${g.selected ? "checked" : ""} />
+        <input type="checkbox" class="grab-checkbox" data-grab-sel="${esc(g.id)}" aria-label="Select ${esc(g.filename || g.url || "item")}" ${g.selected ? "checked" : ""} />
         <div class="cat-thumb">${thumbHtml}</div>
         <div class="grab-fields">
           <div class="grab-title-wrap">
-            <input type="text" class="grab-name-input" data-grab-name="${esc(g.id)}" value="${esc(g.filename)}" />
+            <input type="text" class="grab-name-input" data-grab-name="${esc(g.id)}" aria-label="Filename for ${esc(g.filename || g.url || "item")}" value="${esc(g.filename)}" />
             ${routeChipHtml(g)}
             ${speedBadge}
             ${sizeBadge}
@@ -670,7 +674,7 @@
           <section class="pkg-group grabber-pkg glass-surface ${collapsed ? "collapsed" : ""}" data-pkg="${esc(pkgName)}">
             <div class="pkg-header" data-pkg-toggle="${esc(pkgName)}" tabindex="0" role="button" aria-expanded="${collapsed ? "false" : "true"}">
               <svg class="pkg-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6" stroke-linecap="round"/></svg>
-              <input type="checkbox" class="grab-checkbox" data-pkg-check="${esc(pkgName)}" ${allChecked ? "checked" : ""} ${readyItems.length === 0 ? "disabled" : ""} />
+              <input type="checkbox" class="grab-checkbox" data-pkg-check="${esc(pkgName)}" aria-label="Select all in ${esc(pkgName)}" ${allChecked ? "checked" : ""} ${readyItems.length === 0 ? "disabled" : ""} />
               <span class="pkg-title" title="${esc(pkgName)}">${esc(pkgName)}</span>
               <span class="chip" data-pkg-chip="${esc(pkgName)}">${esc(pkgChipText)}</span>
               ${readyItems.length > 0 ? `<button class="icon-btn" data-pkg-start="${esc(pkgName)}" title="${pkgStartTip}" aria-label="${pkgStartTip}" type="button"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>` : ""}
@@ -693,9 +697,11 @@
         const collapsed = state.collapsedPackages.has(pkgName) ? "1" : "0";
         return `${pkgName}#${collapsed}:` + items.map((g) => [
           g.id, g.status, g.filename, g.selected_format, g.selected_container, g.selected_codec,
-          g.live_from_start ? 1 : 0, g.size_bytes, g.save_dir, g.error, g.route_id, g.route_label,
+          g.live_from_start ? 1 : 0, g.size_bytes, g.size_estimated ? 1 : 0, g.save_dir, g.error, g.route_id, g.route_label,
           g.speed_tier, g.bitrate_kbps, g.fps, g.duration, g.thumbnail,
-          (g.formats || []).length, (g.available_containers || []).length, (g.available_codecs || []).length,
+          (g.formats || []).map((f) => `${f.id}:${f.label || ""}:${f.available === false ? 0 : 1}`).join(","),
+          (g.available_containers || []).map((c) => `${c.id}:${c.label || ""}`).join(","),
+          (g.available_codecs || []).map((c) => `${c.id}:${c.label || ""}`).join(","),
         ].join("\x1f")).join("\x1e");
       }).join("\x1d");
 

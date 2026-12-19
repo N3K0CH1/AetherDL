@@ -1061,13 +1061,13 @@ class TestV172LiveMockCdpBackgroundAndStuckReveal(unittest.TestCase):
                 self.assertEqual([c["params"]["type"] for c in mouse_calls], ["mouseMoved", "mousePressed", "mouseReleased"])
                 self.assertEqual(mouse_calls[1]["params"]["x"], 310)
                 self.assertEqual(mouse_calls[1]["params"]["y"], 420)
-                self.assertEqual(cdp_srv.window_bounds["left"], -2400)
+                self.assertEqual(cdp_srv.window_bounds["left"], pos_x)
 
                 # 2. Ticking countdowns -> stays hidden offscreen!
                 for cd_obj in list(cdp_srv.probe_responses_by_session["sid-tid-app-main"]):
                     mgr._handle_flow_probe_result(json.dumps(cd_obj), seq, session_id="sid-tid-app-main")
                 self.assertTrue(mgr._window_hidden)
-                self.assertEqual(cdp_srv.window_bounds["left"], -2400)
+                self.assertEqual(cdp_srv.window_bounds["left"], pos_x)
 
                 # 3. 6 idle ticks -> still hidden; 7th stuck tick -> reveals window onto screen (left=140, top=90)!
                 for _ in range(6):

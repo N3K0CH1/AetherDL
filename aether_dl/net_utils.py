@@ -223,6 +223,46 @@ def origin_referer(url: str) -> str:
     return ""
 
 
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def _is_internal_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if an IP address is loopback, RFC1918, link-local, ULA, CGNAT, unspecified, or non-global."""
+    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        return _is_internal_ip(mapped)
+    return False
+
+
+def is_internal_url(url: str) -> bool:
+    """Return True if url targets localhost, loopback, RFC1918, link-local (169.254/16, fe80::/10), ULA, or CGNAT."""
+    if not url:
+        return False
+    try:
+        parsed = urlparse(str(url).strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return _is_internal_ip(ipaddress.ip_address(host.strip("[]")))
+    except ValueError:
+        if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}", host):
+            try:
+                packed = socket.inet_aton(host)
+                return _is_internal_ip(ipaddress.IPv4Address(packed))
+            except OSError:
+                pass
+    return False
+
+
 def is_loopback_url(url: str) -> bool:
     """Return True if url targets localhost, 127.0.0.0/8, or ::1."""
     if not url:
@@ -1126,14 +1166,14 @@ class LoopbackRedirectBlocked(httpx.RequestError):
 
 
 def _attach_remote_loopback_guard(kwargs: dict[str, Any], target_url: str) -> None:
-    """Install a pre-request hook blocking remote -> loopback hops whenever `target_url` is non-loopback."""
-    if not target_url or is_loopback_url(target_url):
+    """Install a pre-request hook blocking remote -> internal/loopback hops whenever `target_url` is public."""
+    if not target_url or is_internal_url(target_url):
         return
 
     def _guard_loopback(request: httpx.Request) -> None:
-        if is_loopback_url(str(request.url)):
+        if is_internal_url(str(request.url)):
             raise LoopbackRedirectBlocked(
-                "Blocked redirect from a remote URL to a loopback address",
+                "Blocked redirect from a remote URL to a loopback or internal network address",
                 request=request,
             )
 
@@ -2071,7 +2111,7 @@ class CurlCffiHttpClient:
             if merged_jar is not None and merged_jar is not self.cookies:
                 self._merge_cookies(merged_jar)
             cur_u = url
-            remote_origin = not is_loopback_url(url)
+            remote_origin = not is_internal_url(url)
             cur_method = method.upper()
             cur_hdrs: dict[str, Any] = dict(req_hdrs)
             cur_hdrs.update(suppressed_hdrs)
@@ -2085,8 +2125,8 @@ class CurlCffiHttpClient:
                         raise httpx.ReadTimeout("Transfer stopped")
                 if urlparse(cur_u).scheme.lower() not in ("http", "https"):
                     raise httpx.UnsupportedProtocol(f"Unsupported URL scheme: {urlparse(cur_u).scheme!r}")
-                if remote_origin and is_loopback_url(cur_u):
-                    raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address")
+                if remote_origin and is_internal_url(cur_u):
+                    raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback or internal network address")
                 extra_ck = self._sync_session_cookies(sess, cur_u)
                 conn_s, read_s = self._timeout_parts()
                 read_s = min(read_s, 30.0)
@@ -2135,12 +2175,12 @@ class CurlCffiHttpClient:
                     raise _map_cffi_exception(exc) from exc
 
                 final_u = str(getattr(raw, "url", "") or cur_u)
-                if remote_origin and final_u and is_loopback_url(final_u):
+                if remote_origin and final_u and is_internal_url(final_u):
                     try:
                         raw.close()
                     except Exception:
                         pass
-                    raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address")
+                    raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback or internal network address")
 
                 # Sync any Set-Cookie learned by curl_cffi Session back into self.cookies
                 sess_cks = getattr(sess, "cookies", None)
@@ -2169,8 +2209,8 @@ class CurlCffiHttpClient:
                         raise httpx.UnsupportedProtocol(
                             f"Blocked redirect to unsupported URL scheme: {urlparse(next_u).scheme!r}"
                         )
-                    if remote_origin and is_loopback_url(next_u):
-                        raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address")
+                    if remote_origin and is_internal_url(next_u):
+                        raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback or internal network address")
                     # Drop sensitive Authorization on any origin change and update Sec-Fetch-Site coherently
                     if _url_origin_tuple(next_u) != _url_origin_tuple(cur_u):
                         cur_hdrs = {k: v for k, v in cur_hdrs.items() if k.lower() != "authorization"}

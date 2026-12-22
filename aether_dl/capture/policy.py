@@ -31,6 +31,7 @@ from ..net_utils import (
     callable_accepts_kwarg,
     filename_from_url,
     infer_category,
+    is_internal_url,
     parse_content_disposition,
     probe_http,
     sanitize_filename,
@@ -240,6 +241,102 @@ _PREINTERCEPT_BYPASS: dict[str, float] = {}
 _PREINTERCEPT_BYPASS_TTL = 300.0
 
 
+MAX_CAPTURE_COOLDOWN_SECONDS: int = 30 * 86400
+
+
+def is_blocked_internal_capture_target(url: str, *ref_urls: str) -> bool:
+    """Return True if a capture-derived download URL targets an internal/loopback/link-local host
+    from a non-internal (or absent) capture origin (blocks page-triggered SSRF into local/LAN/metadata)."""
+    clean = (url or "").strip()
+    if not clean or not is_internal_url(clean):
+        return False
+    # Allow only when the user explicitly opened an internal capture origin (e.g. local dev/LAN server).
+    for ref in ref_urls:
+        ref_clean = (ref or "").strip()
+        if ref_clean and is_internal_url(ref_clean):
+            return False
+    return True
+
+
+def _safe_int(val: Any, default: int = 0) -> int | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def sanitize_flow_probe_result(
+    raw_json: str,
+    *,
+    trusted_url: str = "",
+    orig_url: str = "",
+    viewport: tuple[int, int] = (1040, 760),
+) -> dict[str, Any] | None:
+    """Parse and defensively validate/clamp flow-assistant probe JSON from a browser page."""
+    try:
+        data = json.loads(raw_json) if raw_json else {}
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    state = str(data.get("state") or "")
+    reason = str(data.get("reason") or "")[:160]
+    step = str(data.get("step") or "")[:160]
+    raw_url = str(data.get("url") or "").strip()
+    eff_trusted = (trusted_url or orig_url or "").strip()
+    page_url = raw_url
+    if eff_trusted:
+        t_host = (urlparse(eff_trusted).hostname or "").lower()
+        r_parsed = urlparse(raw_url)
+        r_host = (r_parsed.hostname or "").lower()
+        if (
+            not raw_url
+            or (r_parsed.scheme or "").lower() not in ("http", "https")
+            or (t_host and r_host and not _same_host_family(_registrable_domain(r_host), _registrable_domain(t_host)))
+        ):
+            page_url = eff_trusted
+
+    out: dict[str, Any] = {
+        "state": state,
+        "reason": reason,
+        "step": step,
+        "url": page_url,
+        "message": str(data.get("message") or "")[:220],
+        "host_key": "",
+        "seconds": 0,
+        "wait_seconds": 1800,
+        "x": 0,
+        "y": 0,
+        "coords_valid": False,
+    }
+
+    if state == "cdp_click":
+        raw_x = _safe_int(data.get("x"), -1)
+        raw_y = _safe_int(data.get("y"), -1)
+        vw = max(1, int(viewport[0] or 1040))
+        vh = max(1, int(viewport[1] or 760))
+        if raw_x is not None and raw_y is not None and 0 <= raw_x < vw and 0 <= raw_y < vh:
+            out["x"] = raw_x
+            out["y"] = raw_y
+            out["coords_valid"] = True
+    elif state == "human_gate":
+        sec = _safe_int(data.get("seconds"), 0)
+        out["seconds"] = max(0, min(600, sec if sec is not None else 0))
+    elif state == "countdown":
+        sec = _safe_int(data.get("seconds"), 0)
+        out["seconds"] = max(0, min(3600, sec if sec is not None else 0))
+    elif state == "cooldown":
+        wait_s = _safe_int(data.get("wait_seconds"), 1800)
+        out["wait_seconds"] = max(1, min(MAX_CAPTURE_COOLDOWN_SECONDS, wait_s if wait_s is not None else 1800))
+        trusted_hk = (host_key_from_url(eff_trusted) or host_key_from_url(orig_url) or "").strip().lower()
+        raw_hk = str(data.get("host_key") or "").strip().lower()
+        out["host_key"] = trusted_hk or (raw_hk if re.fullmatch(r"[a-z0-9._-]{2,64}", raw_hk) else "")
+
+    return out
+
+
 def _registrable_domain(hostname: str) -> str:
     host = (hostname or "").strip().lower().rstrip(".")
     if not host:
@@ -392,9 +489,15 @@ def is_preintercept_download_url(
 
     cur_parsed = urlparse(current_url or "")
     cur_host = (cur_parsed.hostname or "").lower()
+    if is_blocked_internal_capture_target(clean, orig_url, current_url):
+        return False
     reg_target = _registrable_domain(host)
     same_site = any(
         ref_host and reg_target == _registrable_domain(ref_host)
+        for ref_host in (orig_host, cur_host)
+    )
+    same_family = same_site or any(
+        ref_host and _same_host_family(reg_target, _registrable_domain(ref_host))
         for ref_host in (orig_host, cur_host)
     )
 
@@ -404,7 +507,12 @@ def is_preintercept_download_url(
     if same_site and host != orig_host and is_server_sub and path_low != "/" and not non_file_api_tail:
         return True
     if (not orig_host or host != orig_host) and is_server_sub and not non_file_api_tail and (
-        "/dl/" in path_low or "/download" in path_low or "/d/" in path_low or "/get/" in path_low or "/cgi-bin/dl.cgi" in path_low or has_token_query
+        "/dl/" in path_low
+        or "/download" in path_low
+        or "/d/" in path_low
+        or "/get/" in path_low
+        or "/cgi-bin/dl.cgi" in path_low
+        or (has_token_query and same_family)
     ):
         return True
 
@@ -470,7 +578,7 @@ def is_preintercept_download_url(
 def is_safe_subframe_preintercept_url(url: str, primary_url: str, orig_url: str = "") -> bool:
     """Return True when a Request-stage subframe/new-tab pre-intercept URL is unmistakably a file download (never an ad)."""
     clean = (url or "").strip()
-    if not clean or is_known_ad_url(clean):
+    if not clean or is_known_ad_url(clean) or is_blocked_internal_capture_target(clean, primary_url, orig_url):
         return False
     parsed = urlparse(clean)
     host = (parsed.hostname or "").lower()
@@ -1187,6 +1295,7 @@ def classify_cdp_response_download(
     response_headers: Any,
     *,
     method: str = "GET",
+    orig_url: str = "",
 ) -> dict[str, Any]:
     """Inspect CDP `Fetch.requestPaused` Response-stage headers to detect real file downloads host-agnostically."""
     out: dict[str, Any] = {
@@ -1200,7 +1309,12 @@ def classify_cdp_response_download(
     if int(status_code or 0) not in (200, 206):
         return out
     clean = (url or "").strip()
-    if not clean or not clean.lower().startswith(("http://", "https://")) or is_known_ad_url(clean):
+    if (
+        not clean
+        or not clean.lower().startswith(("http://", "https://"))
+        or is_known_ad_url(clean)
+        or is_blocked_internal_capture_target(clean, orig_url)
+    ):
         return out
 
     hdrs: dict[str, str] = {}
@@ -1398,6 +1512,12 @@ _HOST_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"1drv.ms", "live.com", "sharepoint.com", "onedrive.com"}),
     frozenset({"dropbox.com", "dropboxusercontent.com"}),
     frozenset({"box.com", "boxcloud.com"}),
+    frozenset({
+        "bunkr.si", "bunkr.sk", "bunkr.cr", "bunkr.la", "bunkr.ph", "bunkr.black",
+        "bunkr.red", "bunkr.ru", "bunkr.ac", "bunkr.cat", "bunkr.fi", "bunkr.is",
+        "bunkr.pk", "bunkr.ps", "bunkr.ws", "bunkrr.su", "bunkr-albums.io",
+    }),
+    frozenset({"cyberdrop.me", "cyberdrop.cr", "cyberdrop.cc", "cyberdrop.to"}),
 )
 
 
@@ -1409,17 +1529,24 @@ _GENERIC_SLD_NAMES: frozenset[str] = frozenset({
 })
 
 
-_AD_SLD_FALLBACK_TLDS: frozenset[str] = frozenset({"shop", "click", "top", "buzz"})
+_AD_SLD_FALLBACK_TLDS: frozenset[str] = frozenset({
+    "shop", "click", "top", "buzz", "xyz", "icu", "cfd", "sbs", "cyou",
+    "pw", "rest", "fun", "monster", "bar", "quest", "autos", "bond",
+    "hair", "beauty", "skin", "makeup", "boats", "homes",
+})
 
 
 def _same_host_family(reg_a: str, reg_b: str) -> bool:
+    if not reg_a or not reg_b:
+        return False
     if reg_a == reg_b:
         return True
     for group in _HOST_ALIAS_GROUPS:
         if reg_a in group and reg_b in group:
             return True
-    if ("bunkr" in reg_a and "bunkr" in reg_b) or ("cyberdrop" in reg_a and "cyberdrop" in reg_b):
-        return True
+    # Domains with explicit alias groups must not cross-match unrelated TLDs (e.g. dropbox.com vs dropbox.xyz)
+    if any((reg_a in group) or (reg_b in group) for group in _HOST_ALIAS_GROUPS):
+        return False
     sld_a, tld_a = reg_a.split(".", 1) if "." in reg_a else ("", "")
     sld_b, tld_b = reg_b.split(".", 1) if "." in reg_b else ("", "")
     if (
@@ -1437,12 +1564,13 @@ def _same_host_family(reg_a: str, reg_b: str) -> bool:
 def is_allowed_capture_navigation(target_url: str, base_url: str) -> bool:
     """Allow same-site / host-alias redirects and human-verification/auth origins; block third-party ad popups."""
     clean = (target_url or "").strip()
-    if not clean or clean.startswith("about:"):
+    if not clean:
+        return True
+    low = clean.lower()
+    if low == "about:blank" or low.startswith("about:srcdoc"):
         return True
     parsed = urlparse(clean)
     scheme = (parsed.scheme or "").lower()
-    if scheme in ("blob", "data"):
-        return True
     if scheme not in ("http", "https"):
         return False
     host = (parsed.hostname or "").lower()
@@ -1454,7 +1582,7 @@ def is_allowed_capture_navigation(target_url: str, base_url: str) -> bool:
         return True
     base_host = (urlparse(base_url or "").hostname or "").lower()
     if not base_host:
-        return True
+        return False
     return _same_host_family(_registrable_domain(host), _registrable_domain(base_host))
 
 

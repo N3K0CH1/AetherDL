@@ -2,6 +2,35 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.13] — 2026-12-22
+
+### Capture Layer Security Hardening (External Audit Remediation)
+
+#### High — Internal-Network & Cross-Site Pre-Intercept SSRF Hardening
+- **Expanded SSRF Guards Across Capture & HTTP Redirects (`aether_dl/net_utils.py`, `aether_dl/engine/http_single.py`, `aether_dl/capture/policy.py`, `aether_dl/capture/chromium_manager.py`, `aether_dl/capture/session_manager.py`, `aether_dl/capture/webkit_manager.py`):**
+  - Added `is_internal_url()` covering loopback, RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, `fe80::/10`), ULA (`fc00::/7`), CGNAT (`100.64/10`), unspecified, IPv4-mapped IPv6, legacy `inet_aton` shorthands, and `*.localhost`; extended remote redirect guards in `net_utils.py` (`httpx` + `CurlCffiHttpClient`) and `http_single.py` from loopback-only to all internal/metadata targets.
+  - Added `is_blocked_internal_capture_target()` and enforced it across `is_preintercept_download_url()`, `is_safe_subframe_preintercept_url()`, `classify_cdp_response_download()`, CDP `Browser.downloadWillBegin`, WebKit `_on_decide_policy`, and WebKit `_on_decide_destination` so captured remote pages can never trigger native downloads against loopback, LAN, or cloud-metadata endpoints.
+  - Tightened the server-subdomain + token query branch in `is_preintercept_download_url()` to require `same_family` so arbitrary third-party `cdn1.attacker.com/f?token=...` URLs do not classify as downloads.
+
+#### Medium — CDP Client Trust, Cancellation, Isolated-World Probes, Navigation & Permissions
+- **CDP WebSocket Client Trust & Frame Limits (`aether_dl/capture/cdp_client.py`, `aether_dl/capture/chromium_manager.py`):**
+  - Enforced `ws://`-only scheme, loopback-only host + expected port pinning, RFC 6455 `Sec-WebSocket-Accept` SHA-1 verification, 64 KiB handshake header cap, and 32 MiB inbound frame / fragmented-message size cap in `_CdpWebSocket`.
+  - Unlinked stale `DevToolsActivePort` before launch and validated Chromium's `DevToolsActivePort` (port + debugger path) via `read_devtools_active_port()` and `validate_cdp_ws_url()` before connecting.
+- **Complete In-Flight Cancel Semantics (`aether_dl/capture/session_manager.py`, `aether_dl/capture/chromium_manager.py`):**
+  - `CaptureSessionManager.cancel_active_session()` now marks all active WebKit `_live_downloads` cancelled under `_lock`, bumps `_session_seq`, cancels each `wk_dl` on the UI thread, cleans up `.aetherpart` files, and clears `_live_downloads` so `_probe_and_route()` never enqueues post-cancel downloads; Chromium `_handle_preintercept_download()` also checks `_launch_cancel_gen` before enqueueing.
+- **Isolated-World Probe Execution & Bounded Coercion (`aether_dl/capture/cdp_client.py`, `aether_dl/capture/policy.py`, `aether_dl/capture/chromium_manager.py`, `aether_dl/capture/session_manager.py`, `aether_dl/capture/webkit_manager.py`, `aether_dl/bridge_pkg/capture_mixin.py`, `aether_dl/quotas.py`):**
+  - Added `cdp_eval_isolated()` (`Page.createIsolatedWorld`) for Chromium probes and `"aether_capture_probe"` named isolated world for WebKitGTK `evaluate_javascript()` so untrusted pages cannot hook `JSON.stringify` to forge probe output.
+  - Added `sanitize_flow_probe_result()` and guarded `_handle_flow_probe_result()` calls so malformed numeric fields never crash the flow-assistant thread, `cdp_click` coordinates are bounds-checked, `url` / `host_key` are pinned to trusted browser state, and page-derived `wait_seconds` is clamped (`<= 30 days`) across capture handlers, bridge cooldown handling, and `QuotaTracker.set_cooldown()`.
+- **Navigation & Subframe Policy (`aether_dl/capture/policy.py`, `aether_dl/capture/webkit_manager.py`):**
+  - Restricted `is_allowed_capture_navigation()` to disallow `data:`/`blob:` main-frame HTML navigations and return `False` when `base_host` is empty (keeping `about:blank` / `about:srcdoc` allowed).
+  - Required main-frame or same-host-family origin on WebKit's RESPONSE `Content-Disposition: attachment` download path so third-party subframes cannot trigger silent downloads.
+- **Snap & Fallback Profile Permissions + Staging Dir (`aether_dl/capture/chromium_manager.py`):**
+  - Applied `0o700` permissions on POSIX to `root`, `profile_dir`, and `staging_dir` and ensured `staging/` is created across default, Snap, and `~/AetherDL-capture` fallback roots.
+
+#### Low — Defense-in-Depth Hardening
+- Validated single-segment asset paths inside `js_loader.load_capture_asset()`; replaced `"bunkr"`/`"cyberdrop"` substring matching with explicit alias sets in both `policy.py` and `domain_gate_prelude.js` and stopped cross-TLD SLD fallback matching for curated alias groups (e.g., `dropbox.com` ≠ `dropbox.xyz`) and expanded attacker TLDs; locked `window.__aetherUnwrapMode` to one-way `true -> false` downgrade in `anti_overlay_guard.js`; added `source_window` identity check in `_on_unwrapped_url()`; and marshalled non-GLib timer callbacks through `_run_on_ui()`.
+- Added `tests/test_v1813_capture_security_audit.py` covering every audit finding with pure `unittest` tests.
+
 ## [1.8.12] — 2026-12-19
 
 ### Cross-Platform (Linux + Windows) Bug-Fix & Reliability Release

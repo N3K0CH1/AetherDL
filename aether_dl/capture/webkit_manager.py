@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from ..host_resolvers import is_file_host
 from ..link_analyzer import is_ad_shortener_host, is_media_host
@@ -30,7 +31,10 @@ from .js_loader import (
 )
 from .policy import (
     CONTENT_BLOCKER_RULES_JSON,
+    _registrable_domain,
+    _same_host_family,
     is_allowed_capture_navigation,
+    is_blocked_internal_capture_target,
     is_known_ad_url,
 )
 
@@ -268,7 +272,7 @@ class AetherCaptureWindow:
             self.webview.evaluate_javascript(
                 "try { window.__aetherPopupBlockedAt = Date.now(); } catch (_) {}",
                 -1,
-                None,
+                "aether_capture_probe",
                 None,
                 None,
                 None,
@@ -354,14 +358,31 @@ class AetherCaptureWindow:
                 if hdrs is not None and hasattr(hdrs, "get_one"):
                     cdisp = str(hdrs.get_one("Content-Disposition") or "").lower()
                 ok_status = status == 0 or (200 <= status < 400)
+                base = self._origin_url or self.current_uri()
                 if ok_status and ("attachment" in cdisp or (not decision.is_mime_type_supported() and uri)):
-                    if uri and is_known_ad_url(uri):
+                    if uri and (is_known_ad_url(uri) or is_blocked_internal_capture_target(uri, base, self._origin_url)):
                         decision.ignore()
                         self._note_blocked_ad()
                         return True
+                    is_main_res = bool(
+                        decision.is_main_frame_main_resource()
+                        if hasattr(decision, "is_main_frame_main_resource")
+                        else True
+                    )
+                    if not is_main_res and uri:
+                        r_host = (urlparse(uri).hostname or "").lower()
+                        b_host = (urlparse(base).hostname or "").lower()
+                        same_fam = bool(
+                            r_host
+                            and b_host
+                            and _same_host_family(_registrable_domain(r_host), _registrable_domain(b_host))
+                        )
+                        if not same_fam:
+                            decision.ignore()
+                            self._note_blocked_ad()
+                            return True
                     decision.download()
                     return True
-                base = self._origin_url or self.current_uri()
                 if (
                     decision.is_main_frame_main_resource()
                     and "html" in mime
@@ -466,7 +487,7 @@ class AetherCaptureWindow:
             on_result(raw)
 
         try:
-            self.webview.evaluate_javascript(HIDDEN_PROBE_JS, -1, None, None, None, _done)
+            self.webview.evaluate_javascript(HIDDEN_PROBE_JS, -1, "aether_capture_probe", None, None, _done)
         except Exception:
             on_result("")
 
@@ -482,7 +503,7 @@ class AetherCaptureWindow:
             on_result(raw)
 
         try:
-            self.webview.evaluate_javascript(FLOW_ASSISTANT_PROBE_JS, -1, None, None, None, _done)
+            self.webview.evaluate_javascript(FLOW_ASSISTANT_PROBE_JS, -1, "aether_capture_probe", None, None, _done)
         except Exception:
             on_result("")
 

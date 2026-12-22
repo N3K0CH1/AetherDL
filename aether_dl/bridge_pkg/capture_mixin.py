@@ -267,8 +267,13 @@ class BridgeCaptureMixin:
         route_id = str(snap.get("route_id") or "direct").strip() or "direct"
         skip_preintercept = bool(snap.get("skip_preintercept", False))
         unwrap_mode_snap = bool(snap.get("unwrap_mode", False))
-        eff_hk = (host_key or hk_fn(orig_url) or "").strip().lower()
-        wait_s = max(1, int(wait_seconds or 1800))
+        trusted_hk = (hk_fn(orig_url) or "").strip().lower()
+        cand_hk = str(host_key or "").strip().lower()
+        eff_hk = trusted_hk or cand_hk
+        try:
+            wait_s = max(1, min(30 * 86400, int(wait_seconds or 1800)))
+        except (TypeError, ValueError):
+            wait_s = 1800
         clean_msg = self._redact_bridge_error(str(message or "Host free download cooldown active"))[:220]
 
         rot_key = grabbed_id or replace_dl_id or orig_url or eff_hk

@@ -754,7 +754,8 @@
     const clickedAt = parseInt(el.getAttribute('data-aether-clicked-at') || '0', 10) || 0;
     if (clickedAt <= 0) return true;
     const now = Date.now();
-    const popupBlockedAt = Number(window.__aetherPopupBlockedAt || 0) || 0;
+    const domPopupAt = Number((document.documentElement && typeof document.documentElement.getAttribute === 'function' && document.documentElement.getAttribute('data-aether-popup-blocked-at')) || 0) || 0;
+    const popupBlockedAt = Math.max(Number(window.__aetherPopupBlockedAt || 0) || 0, domPopupAt);
     const navPendingAt = Number(window.__aetherNavPendingAt || 0) || 0;
     const navStillFresh = navPendingAt >= clickedAt && (now - navPendingAt) < NAV_PENDING_TTL_MS;
     if (navStillFresh) return true;

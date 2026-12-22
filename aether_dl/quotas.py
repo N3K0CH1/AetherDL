@@ -354,7 +354,11 @@ class QuotaTracker:
         exact: bool = True,
         route_id: str = "direct",
     ) -> float:
-        wait = max(5, int(wait_seconds))
+        try:
+            raw_wait = int(wait_seconds)
+        except (TypeError, ValueError):
+            raw_wait = 1800
+        wait = max(5, min(30 * 86400, raw_wait))
         reset_at = time.time() + wait
         rk = str(route_id or "direct").strip() or "direct"
         if host_key:

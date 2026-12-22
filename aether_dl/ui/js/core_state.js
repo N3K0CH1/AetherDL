@@ -45,7 +45,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.8.12",
+      version: "1.8.13",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",

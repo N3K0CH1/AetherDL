@@ -36,8 +36,14 @@ def _resolve_capture_js_dir() -> Path:
 @lru_cache(maxsize=16)
 def load_capture_asset(filename: str) -> str:
     """Read and cache a UTF-8 `.js` or `.css` asset from `aether_dl/capture/js/`."""
-    js_dir = _resolve_capture_js_dir()
-    raw = (js_dir / filename).read_text(encoding="utf-8")
+    clean_name = str(filename or "")
+    if not clean_name or "/" in clean_name or "\\" in clean_name or clean_name in (".", "..") or ".." in clean_name:
+        raise ValueError(f"Invalid capture asset filename: {filename!r}")
+    js_dir = _resolve_capture_js_dir().resolve()
+    target = (js_dir / clean_name).resolve()
+    if not target.is_relative_to(js_dir) or not target.is_file():
+        raise ValueError(f"Capture asset path outside asset directory: {filename!r}")
+    raw = target.read_text(encoding="utf-8")
     if _PRELUDE_TOKEN in raw:
         prelude = (js_dir / "domain_gate_prelude.js").read_text(encoding="utf-8")
         raw = raw.replace(_PRELUDE_TOKEN, prelude)

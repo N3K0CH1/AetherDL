@@ -8,6 +8,18 @@
   if (window.__aetherOverlayGuardInstalled) return;
   window.__aetherOverlayGuardInstalled = true;
 
+  // Lock __aetherUnwrapMode to one-way downgrade (true -> false) so untrusted page scripts
+  // cannot set window.__aetherUnwrapMode = true to weaken the JS window.open popup guard.
+  let _unwrapModeFlag = window.__aetherUnwrapMode === true;
+  try {
+    Object.defineProperty(window, '__aetherUnwrapMode', {
+      configurable: false,
+      enumerable: false,
+      get() { return _unwrapModeFlag; },
+      set(v) { if (!v) _unwrapModeFlag = false; }
+    });
+  } catch (_) {}
+
   /* __AETHER_CAP_PRELUDE__ */
 
   const hasHumanGate = () => {
@@ -27,8 +39,12 @@
 
   const markPopupBlocked = () => {
     try {
-      window.__aetherPopupBlockedAt = Date.now();
+      const now = Date.now();
+      window.__aetherPopupBlockedAt = now;
       window.__aetherPopupBlockedCount = (Number(window.__aetherPopupBlockedCount || 0) || 0) + 1;
+      if (document.documentElement && typeof document.documentElement.setAttribute === 'function') {
+        document.documentElement.setAttribute('data-aether-popup-blocked-at', String(now));
+      }
     } catch (_) {}
   };
 
@@ -46,7 +62,7 @@
           }
           // Ad-shortener unwrap sessions: the cross-domain popup IS the destination (mega.nz, 1fichier...),
           // so only ad networks are blocked; the native unwrap handlers decide what happens next.
-          if (window.__aetherUnwrapMode === true) {
+          if (_unwrapModeFlag) {
             return origOpen.call(window, url, target, features);
           }
           const p = (u.pathname || '').toLowerCase();

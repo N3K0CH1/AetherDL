@@ -507,6 +507,7 @@ class WebCaptureWindowsTests(unittest.TestCase):
             with (
                 patch.object(sys, "platform", "win32"),
                 patch.object(wc_mod, "data_home", return_value=Path(tmp)),
+                patch.object(wc_mod, "_free_local_port", return_value=9222),
                 patch.object(wc_mod.subprocess, "Popen", return_value=fake_proc) as mock_popen,
                 patch.object(wc_mod.httpx, "Client", return_value=fake_http_cli),
                 patch.object(wc_mod, "_CdpWebSocket", return_value=fake_ws),

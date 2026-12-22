@@ -33,6 +33,9 @@ from ..net_utils import USER_AGENT, callable_accepts_kwarg, filename_from_url, i
 from .cdp_client import (
     _CdpWebSocket as _OrigCdpWebSocket,
     _is_internal_browser_url,
+    cdp_eval_isolated,
+    read_devtools_active_port,
+    validate_cdp_ws_url,
 )
 from .hooks import (
     _chromium_capture_root,
@@ -62,10 +65,12 @@ from .policy import (
     classify_cdp_response_download,
     format_accept_language,
     is_allowed_capture_navigation,
+    is_blocked_internal_capture_target,
     is_known_ad_url,
     is_preintercept_bypassed,
     is_safe_subframe_preintercept_url,
     mark_preintercept_bypass,
+    sanitize_flow_probe_result,
 )
 
 if TYPE_CHECKING:
@@ -322,12 +327,20 @@ class ChromiumCaptureManager:
                 snap_root = Path.home() / "snap" / snap_name / "common" / "aether-dl" / "chromium-capture"
                 try:
                     snap_root.mkdir(parents=True, exist_ok=True)
+                    snap_root.chmod(0o700)
                     if os.access(snap_root, os.W_OK):
+                        (snap_root / "staging").mkdir(parents=True, exist_ok=True)
+                        (snap_root / "staging").chmod(0o700)
                         return snap_root
                 except OSError:
                     pass
                 fallback = Path.home() / "AetherDL-capture"
-                fallback.mkdir(parents=True, exist_ok=True)
+                for d in (fallback, fallback / "staging"):
+                    d.mkdir(parents=True, exist_ok=True)
+                    try:
+                        d.chmod(0o700)
+                    except OSError:
+                        pass
                 return fallback
         return base
 
@@ -574,8 +587,14 @@ class ChromiumCaptureManager:
             bid = re.sub(r"[^a-z0-9_-]+", "", str(browser_spec.get("id") or "").lower())
             prof_sub = f"profile-{bid}" if (bid and bid != "chrome") else "profile"
             profile_dir = root / prof_sub
-            profile_dir.mkdir(parents=True, exist_ok=True)
             staging_dir = root / "staging"
+            for d in (root, profile_dir, staging_dir):
+                d.mkdir(parents=True, exist_ok=True)
+                if os.name != "nt" and sys.platform != "win32":
+                    try:
+                        d.chmod(0o700)
+                    except OSError:
+                        pass
             self._prune_stale_staging(staging_dir)
             with self._lock:
                 self._flow_stop_event.set()
@@ -709,6 +728,10 @@ class ChromiumCaptureManager:
                         pass
                 launch_profile = ephemeral_dir
 
+            try:
+                (launch_profile / "DevToolsActivePort").unlink(missing_ok=True)
+            except OSError:
+                pass
             chrome_args = self._build_chromium_launch_args(
                 launch_profile,
                 cdp_port,
@@ -763,12 +786,19 @@ class ChromiumCaptureManager:
 
             try:
                 ver_info: dict[str, Any] | None = None
+                dt_expected_path = ""
                 deadline = time.monotonic() + 10.0
                 eff_httpx = _wc_hook("httpx", _ORIG_HTTPX, "aether_dl.capture.chromium_manager")
                 with eff_httpx.Client(trust_env=False, timeout=0.5) as cdp_http:
                     while time.monotonic() < deadline:
                         if proc.poll() is not None or self._shut_down or self._launch_cancel_gen != my_cancel_gen:
                             break
+                        dt_info = read_devtools_active_port(launch_profile)
+                        if dt_info is not None:
+                            dt_port, dt_path = dt_info
+                            if dt_port != cdp_port:
+                                raise RuntimeError(f"CDP port collision detected ({dt_port} != {cdp_port})")
+                            dt_expected_path = dt_path
                         try:
                             r = cdp_http.get(f"http://127.0.0.1:{cdp_port}/json/version")
                             if r.status_code == 200:
@@ -784,9 +814,20 @@ class ChromiumCaptureManager:
                 if not ver_info or not ver_info.get("webSocketDebuggerUrl"):
                     raise RuntimeError("Timed out connecting to Chromium DevTools Protocol")
 
+                if not dt_expected_path:
+                    dt_info = read_devtools_active_port(launch_profile)
+                    if dt_info is not None:
+                        if dt_info[0] != cdp_port:
+                            raise RuntimeError(f"CDP port collision detected ({dt_info[0]} != {cdp_port})")
+                        dt_expected_path = dt_info[1]
+                ws_url = validate_cdp_ws_url(
+                    str(ver_info["webSocketDebuggerUrl"]),
+                    expected_port=cdp_port,
+                    expected_path=dt_expected_path,
+                )
                 ws_holder: list[_CdpWebSocket | None] = [None]
                 ws = _make_cdp_websocket(
-                    str(ver_info["webSocketDebuggerUrl"]),
+                    ws_url,
                     on_event=self._on_cdp_event,
                     on_disconnect=lambda h=ws_holder: self._on_ws_disconnect(h[0]),
                     timeout=5.0,
@@ -1111,18 +1152,16 @@ class ChromiumCaptureManager:
             if not sid and not extra_sessions:
                 continue
 
-            probe_expr = (
-                "try { window.__aetherPopupBlockedAt = Math.max(Number(window.__aetherPopupBlockedAt || 0), Date.now()); } catch (_) {}\n"
-                + FLOW_ASSISTANT_PROBE_JS
-                if popup_since_click
-                else FLOW_ASSISTANT_PROBE_JS
-            )
+            probe_prefix = "window.__aetherCdpTrustedClick = true;\n"
+            if popup_since_click:
+                probe_prefix += "try { window.__aetherPopupBlockedAt = Math.max(Number(window.__aetherPopupBlockedAt || 0), Date.now()); } catch (_) {}\n"
+            probe_expr = probe_prefix + FLOW_ASSISTANT_PROBE_JS
             raw_val: str | None = None
             eval_sid = sid
             eval_succeeded = False
             if sid:
                 try:
-                    res = ws.call("Runtime.evaluate", {"expression": probe_expr, "returnByValue": True}, timeout=2.0, session_id=sid)
+                    res = cdp_eval_isolated(ws, sid, probe_expr, timeout=2.0)
                     eval_succeeded = True
                     cand = ((res or {}).get("result") or {}).get("value") if isinstance(res, dict) else None
                     if isinstance(cand, str) and cand:
@@ -1148,7 +1187,7 @@ class ChromiumCaptureManager:
                     if not sub_sid or sub_sid == sid:
                         continue
                     try:
-                        sub_res = ws.call("Runtime.evaluate", {"expression": probe_expr, "returnByValue": True}, timeout=2.0, session_id=sub_sid)
+                        sub_res = cdp_eval_isolated(ws, sub_sid, probe_expr, timeout=2.0)
                         eval_succeeded = True
                         sub_val = ((sub_res or {}).get("result") or {}).get("value") if isinstance(sub_res, dict) else None
                         if isinstance(sub_val, str) and sub_val:
@@ -1184,7 +1223,10 @@ class ChromiumCaptureManager:
                     if self._last_popup_blocked_ts == popup_ts_snap:
                         self._last_popup_blocked_ts = 0.0
             if isinstance(raw_val, str) and raw_val:
-                self._handle_flow_probe_result(raw_val, expected_seq, session_id=eval_sid)
+                try:
+                    self._handle_flow_probe_result(raw_val, expected_seq, session_id=eval_sid)
+                except Exception:
+                    pass
 
     def _build_cooldown_snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -1246,28 +1288,17 @@ class ChromiumCaptureManager:
             )
         except Exception:
             try:
-                ws.call(
-                    "Runtime.evaluate",
-                    {
-                        "expression": "(() => { const el = window.__aetherLastClickedEl; if (el && typeof el.click === 'function') { el.click(); return; } const n = document.querySelectorAll('[data-aether-clicked=\"1\"]'); if (n.length) n[n.length - 1].click(); })()",
-                        "returnByValue": False,
-                    },
+                cdp_eval_isolated(
+                    ws,
+                    session_id,
+                    "(() => { const el = window.__aetherLastClickedEl; if (el && typeof el.click === 'function') { el.click(); return; } const n = document.querySelectorAll('[data-aether-clicked=\"1\"]'); if (n.length) n[n.length - 1].click(); })()",
                     timeout=1.5,
-                    session_id=session_id,
+                    return_by_value=False,
                 )
             except Exception:
                 pass
 
     def _handle_flow_probe_result(self, raw_json: str, expected_seq: int, *, session_id: str = "") -> None:
-        try:
-            data = json.loads(raw_json) if raw_json else {}
-        except Exception:
-            return
-        if not isinstance(data, dict):
-            return
-        state = str(data.get("state") or "")
-        reason = str(data.get("reason") or "")
-        page_url = str(data.get("url") or "")
         with self._lock:
             if (
                 self._session_seq != expected_seq
@@ -1278,17 +1309,32 @@ class ChromiumCaptureManager:
             ws = self._ws
             tid = self._primary_target_id
             sid = session_id or self._primary_session_id
+            trusted_u = self._current_url or self._context.get("orig_url", "")
+            orig_u = self._context.get("orig_url", "")
+        data = sanitize_flow_probe_result(raw_json, trusted_url=trusted_u, orig_url=orig_u, viewport=(4096, 4096))
+        if data is None:
+            return
+        state = data["state"]
+        reason = data["reason"]
+        page_url = data["url"]
+        with self._lock:
+            if (
+                self._session_seq != expected_seq
+                or self._preintercept_claimed
+                or any(int(st.get("session_seq") or 0) == expected_seq for st in self._live_downloads.values())
+            ):
+                return
             if page_url and page_url != self._last_observed_url:
                 self._last_observed_url = page_url
                 self._stuck_ticks = 0
                 self._blank_ticks = 0
                 self._in_progress_ticks = 0
-            # Leaving human_gate (user solved the widget): every other state emits its own phase below and
-            # the now-visible window is never re-hidden; idle/already_clicked fall back to "loading".
             was_in_gate = bool(self._in_human_gate)
             self._in_human_gate = state == "human_gate"
 
         if state == "cdp_click":
+            if not data["coords_valid"]:
+                return
             with self._lock:
                 self._countdown_last_val = None
                 self._countdown_initial_secs = 0
@@ -1298,11 +1344,9 @@ class ChromiumCaptureManager:
                 self._flow_step_count += 1
                 self._last_click_ts = time.monotonic()
                 self._next_poll_interval = 0.65
-            self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=str(data.get("step") or ""))
+            self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=data["step"])
             if ws is not None and sid:
-                cx = int(data.get("x") or 0)
-                cy = int(data.get("y") or 0)
-                self._dispatch_cdp_trusted_click(ws, sid, cx, cy)
+                self._dispatch_cdp_trusted_click(ws, sid, int(data["x"]), int(data["y"]))
             return
 
         if state == "clicked":
@@ -1364,10 +1408,7 @@ class ChromiumCaptureManager:
                     need_restore = True
                 if need_restore and was_headless and need_toast:
                     self._suppress_human_gate_toast_url = page_url or self._current_url or self._context.get("orig_url", "")
-            try:
-                gate_secs = max(0, min(600, int(data.get("seconds") or 0)))
-            except (TypeError, ValueError):
-                gate_secs = 0
+            gate_secs = int(data["seconds"])
             self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url, seconds=gate_secs)
             restore_ok = True
             if need_restore and ws is not None:
@@ -1397,9 +1438,9 @@ class ChromiumCaptureManager:
                     fire_hook = True
             if fire_hook:
                 self._emit_assistant_status(active=True, phase="cooldown", url=page_url)
-                host_key = str(data.get("host_key") or "")
-                wait_seconds = max(1, int(data.get("wait_seconds") or 1800))
-                message = str(data.get("message") or "Host free download cooldown active")
+                host_key = data["host_key"]
+                wait_seconds = int(data["wait_seconds"])
+                message = data["message"] or "Host free download cooldown active"
                 snap = self._build_cooldown_snapshot()
                 cb = getattr(self.bridge, "on_capture_cooldown", None)
                 if callable(cb):
@@ -1410,7 +1451,7 @@ class ChromiumCaptureManager:
             return
 
         if state == "countdown":
-            secs = max(0, int(data.get("seconds") or 0))
+            secs = int(data["seconds"])
             should_check_stall = False
             with self._lock:
                 self._stuck_ticks = 0
@@ -2033,7 +2074,9 @@ class ChromiumCaptureManager:
                 if has_resp_err:
                     intercept = False
                 elif is_response_stage:
-                    resp_meta = classify_cdp_response_download(url, resp_status, params.get("responseHeaders") or [], method=http_method)
+                    resp_meta = classify_cdp_response_download(
+                        url, resp_status, params.get("responseHeaders") or [], method=http_method, orig_url=orig_url
+                    )
                     # Allow Response-stage interception even in hidden iframes / racing new tabs when the server
                     # explicitly returned an attachment or verified non-ad binary file.
                     intercept = not unwrap and not bypassed and not claimed and bool(resp_meta.get("is_download"))
@@ -2152,8 +2195,10 @@ class ChromiumCaptureManager:
             sugg = str(params.get("suggestedFilename") or "")
             if not guid or not dl_url:
                 return
-            if is_known_ad_url(dl_url):
-                # Drive-by ad download: cancel it in the browser and never register it as a capture.
+            with self._lock:
+                chk_orig = self._context.get("orig_url", "")
+            if is_known_ad_url(dl_url) or is_blocked_internal_capture_target(dl_url, chk_orig):
+                # Drive-by ad or internal-network SSRF download: cancel in browser and never register as capture.
                 with self._lock:
                     ws_ad = self._ws
                 if ws_ad is not None and not getattr(ws_ad, "_closed", True):
@@ -2418,6 +2463,8 @@ class ChromiumCaptureManager:
         response_meta: dict[str, Any] | None = None,
         fetch_session_id: str | None = None,
     ) -> None:
+        with self._lock:
+            init_cancel_gen = self._launch_cancel_gen
         if session_snapshot is not None:
             ctx, cur_page_url, ua, cur_seq = session_snapshot
         else:
@@ -2497,6 +2544,9 @@ class ChromiumCaptureManager:
                 )
 
             dl_item = _build_dl_item()
+            with self._lock:
+                if self._shut_down or self._launch_cancel_gen != init_cancel_gen:
+                    return
             dl_mgr = getattr(self.bridge, "downloader", None)
             reg_verdict = getattr(dl_mgr, "register_preintercept_verdict", None)
             can_verify_live = bool(request_id and callable(reg_verdict) and not hasattr(reg_verdict, "_mock_name"))

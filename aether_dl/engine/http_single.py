@@ -40,6 +40,7 @@ from ..net_utils import (
     callable_accepts_kwarg,
     has_curl_cffi,
     infer_category,
+    is_internal_url,
     is_loopback_url,
     make_cffi_http_client,
     merge_cookie_header_into_jar,
@@ -1411,7 +1412,7 @@ class _HttpSingleAndProbeMixin:
                     """Issue curl_cffi GET, validating every redirect hop BEFORE connecting to block remote -> loopback SSRF."""
                     cur_u = url
                     cur_hdrs = dict(get_kwargs.get("headers") or {})
-                    remote_origin = not is_loopback_url(url)
+                    remote_origin = not is_internal_url(url)
                     for _hop in range(11):
                         hop_kw = dict(get_kwargs)
                         hop_kw["headers"] = cur_hdrs
@@ -1430,9 +1431,9 @@ class _HttpSingleAndProbeMixin:
                         if r is None:
                             return None
                         final_u = str(getattr(r, "url", "") or "")
-                        if remote_origin and final_u and is_loopback_url(final_u):
+                        if remote_origin and final_u and is_internal_url(final_u):
                             _close_quiet(r)
-                            raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback address")
+                            raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback or internal network address")
                         sc = int(getattr(r, "status_code", 0) or 0)
                         raw_rh = getattr(r, "headers", None) or {}
                         try:
@@ -1444,8 +1445,8 @@ class _HttpSingleAndProbeMixin:
                             _close_quiet(r)
                             if urlparse(next_u).scheme.lower() not in ("http", "https"):
                                 raise _PermanentHttpError("Blocked redirect to unsupported URL scheme")
-                            if is_loopback_url(next_u):
-                                raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback address")
+                            if is_internal_url(next_u):
+                                raise _PermanentHttpError("Blocked redirect from a remote URL to a loopback or internal network address")
                             if _url_origin_tuple(next_u) != _url_origin_tuple(cur_u):
                                 cur_hdrs = {
                                     k: v for k, v in cur_hdrs.items() if k.lower() not in ("authorization", "cookie")

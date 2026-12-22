@@ -36,7 +36,13 @@
     ['buzzheavier.com', 'bzzhr.co'],
     ['1drv.ms', 'live.com', 'sharepoint.com', 'onedrive.com'],
     ['dropbox.com', 'dropboxusercontent.com'],
-    ['box.com', 'boxcloud.com']
+    ['box.com', 'boxcloud.com'],
+    [
+      'bunkr.si', 'bunkr.sk', 'bunkr.cr', 'bunkr.la', 'bunkr.ph', 'bunkr.black',
+      'bunkr.red', 'bunkr.ru', 'bunkr.ac', 'bunkr.cat', 'bunkr.fi', 'bunkr.is',
+      'bunkr.pk', 'bunkr.ps', 'bunkr.ws', 'bunkrr.su', 'bunkr-albums.io'
+    ],
+    ['cyberdrop.me', 'cyberdrop.cr', 'cyberdrop.cc', 'cyberdrop.to']
   ];
   const GATE_BASE_SELECTORS = [
     'iframe[src*="challenges.cloudflare.com"]',
@@ -256,16 +262,20 @@
     'example', 'localhost', 'test', 'app', 'web', 'content', 'static'
   ]);
 
-  const AD_SLD_FALLBACK_TLDS = new Set(['shop', 'click', 'top', 'buzz']);
+  const AD_SLD_FALLBACK_TLDS = new Set([
+    'shop', 'click', 'top', 'buzz', 'xyz', 'icu', 'cfd', 'sbs', 'cyou',
+    'pw', 'rest', 'fun', 'monster', 'bar', 'quest', 'autos', 'bond',
+    'hair', 'beauty', 'skin', 'makeup', 'boats', 'homes'
+  ]);
 
   const sameFamily = (a, b) => {
     const ra = regDomain(a);
     const rb = regDomain(b);
-    if (!ra || !rb || ra === rb) return true;
+    if (!ra || !rb) return false;
+    if (ra === rb) return true;
     if (ALIAS_GROUPS.some((g) => g.includes(ra) && g.includes(rb))) return true;
-    if ((ra.includes('bunkr') && rb.includes('bunkr')) || (ra.includes('cyberdrop') && rb.includes('cyberdrop'))) {
-      return true;
-    }
+    // Domains with curated alias groups must not cross-match unrelated TLDs (e.g. dropbox.com vs dropbox.xyz)
+    if (ALIAS_GROUPS.some((g) => g.includes(ra) || g.includes(rb))) return false;
     const dotA = ra.indexOf('.');
     const dotB = rb.indexOf('.');
     const sldA = dotA > 0 ? ra.slice(0, dotA) : '';

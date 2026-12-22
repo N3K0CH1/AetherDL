@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -30,18 +31,31 @@ def _wc_attr(attr_name: str, local_val: Any, orig_val: Any, source_module: Any =
 class _CdpWebSocket:
     """Minimal stdlib RFC 6455 WebSocket client for Chrome DevTools Protocol."""
 
+    _MAX_HANDSHAKE_BYTES = 65536
+    _DEFAULT_MAX_FRAME_BYTES = 32 * 1024 * 1024
+
     def __init__(
         self,
         ws_url: str,
         on_event: Any = None,
         on_disconnect: Any = None,
         timeout: float = 5.0,
+        *,
+        expected_port: int | None = None,
+        max_frame_bytes: int = _DEFAULT_MAX_FRAME_BYTES,
     ) -> None:
         parsed = urlparse(ws_url)
+        if (parsed.scheme or "").lower() != "ws":
+            raise ValueError(f"Refusing non-ws CDP WebSocket URL: {ws_url}")
         if not parsed.hostname or not parsed.port:
             raise ValueError(f"Invalid CDP WebSocket URL: {ws_url}")
         raw_host = parsed.hostname.strip("[]")
+        if raw_host.lower() not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError(f"Refusing non-loopback CDP WebSocket host: {raw_host}")
+        if expected_port is not None and int(parsed.port) != int(expected_port):
+            raise ValueError(f"CDP WebSocket port mismatch: {parsed.port} != {expected_port}")
         connect_host = "127.0.0.1" if raw_host.lower() in ("localhost", "::1") else raw_host
+        self._max_frame_bytes = max(65536, int(max_frame_bytes or self._DEFAULT_MAX_FRAME_BYTES))
         self._sock = socket.create_connection((connect_host, parsed.port), timeout=timeout)
         try:
             self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -52,6 +66,9 @@ class _CdpWebSocket:
         if parsed.query:
             path = f"{path}?{parsed.query}"
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
         handshake = (
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {connect_host}:{parsed.port}\r\n"
@@ -68,10 +85,22 @@ class _CdpWebSocket:
                 if not chunk:
                     raise ConnectionError("CDP WebSocket handshake closed early")
                 buf += chunk
+                if len(buf) > self._MAX_HANDSHAKE_BYTES:
+                    raise ConnectionError("CDP WebSocket handshake response headers too large")
             hdr, rest = buf.split(b"\r\n\r\n", 1)
-            status_line = hdr.split(b"\r\n", 1)[0]
+            hdr_lines = hdr.split(b"\r\n")
+            status_line = hdr_lines[0]
             if b" 101 " not in status_line:
                 raise ConnectionError(f"Unexpected CDP handshake response: {status_line.decode('utf-8', 'ignore')}")
+            accept_val = ""
+            for raw_ln in hdr_lines[1:]:
+                if b":" in raw_ln:
+                    k_b, v_b = raw_ln.split(b":", 1)
+                    if k_b.strip().lower() == b"sec-websocket-accept":
+                        accept_val = v_b.strip().decode("ascii", "ignore")
+                        break
+            if accept_val != expected_accept:
+                raise ConnectionError("Invalid CDP WebSocket Sec-WebSocket-Accept header")
         except Exception:
             try:
                 self._sock.close()
@@ -161,6 +190,7 @@ class _CdpWebSocket:
 
     def _read_loop(self) -> None:
         fragments: list[bytes] = []
+        frag_bytes = 0
         try:
             while not self._closed:
                 b1, b2 = self._read_exact(2)
@@ -172,6 +202,8 @@ class _CdpWebSocket:
                     plen = struct.unpack("!H", self._read_exact(2))[0]
                 elif plen == 127:
                     plen = struct.unpack("!Q", self._read_exact(8))[0]
+                if plen > self._max_frame_bytes or (frag_bytes + plen) > self._max_frame_bytes:
+                    raise ValueError(f"CDP WebSocket frame exceeds max size ({plen} bytes)")
                 mkey = self._read_exact(4) if masked else b""
                 payload = self._read_exact(plen)
                 if masked:
@@ -188,10 +220,12 @@ class _CdpWebSocket:
                     continue
                 if op in (0x1, 0x0):
                     fragments.append(payload)
+                    frag_bytes += len(payload)
                     if not fin:
                         continue
                     raw_text = b"".join(fragments).decode("utf-8", errors="replace")
                     fragments.clear()
+                    frag_bytes = 0
                     try:
                         data = json.loads(raw_text)
                     except Exception:
@@ -271,6 +305,77 @@ def _free_local_port() -> int:
         return int(s.getsockname()[1])
 
 
+def read_devtools_active_port(profile_dir: Path) -> tuple[int, str] | None:
+    """Read Chromium's `DevToolsActivePort` inside the `0700` profile directory if present."""
+    try:
+        raw = (profile_dir / "DevToolsActivePort").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    try:
+        port = int(lines[0])
+    except ValueError:
+        return None
+    if port <= 0 or port > 65535:
+        return None
+    ws_path = lines[1] if len(lines) >= 2 and lines[1].startswith("/") else ""
+    return (port, ws_path)
+
+
+def validate_cdp_ws_url(
+    ws_url: str,
+    *,
+    expected_port: int | None = None,
+    expected_path: str = "",
+) -> str:
+    """Verify a CDP debugger URL uses `ws://` on loopback and matches the expected port/path."""
+    clean = str(ws_url or "").strip()
+    parsed = urlparse(clean)
+    if (parsed.scheme or "").lower() != "ws":
+        raise ValueError(f"Refusing non-ws CDP WebSocket URL: {clean}")
+    raw_host = (parsed.hostname or "").strip("[]").lower()
+    if raw_host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(f"Refusing non-loopback CDP WebSocket host: {raw_host}")
+    if not parsed.port:
+        raise ValueError(f"Missing CDP WebSocket port: {clean}")
+    if expected_port is not None and int(parsed.port) != int(expected_port):
+        raise ValueError(f"CDP WebSocket port mismatch: {parsed.port} != {expected_port}")
+    if expected_path and (parsed.path or "") != expected_path:
+        raise ValueError(f"CDP WebSocket path mismatch: {parsed.path!r} != {expected_path!r}")
+    return clean
+
+
+def cdp_eval_isolated(
+    ws: Any,
+    session_id: str,
+    expression: str,
+    *,
+    world_name: str = "aether_capture_probe",
+    timeout: float = 2.0,
+    return_by_value: bool = True,
+) -> dict[str, Any]:
+    """Evaluate JS in a CDP isolated world (preventing page `JSON.stringify`/prototype tampering)."""
+    eval_params: dict[str, Any] = {"expression": expression, "returnByValue": return_by_value}
+    try:
+        ft = ws.call("Page.getFrameTree", {}, timeout=min(timeout, 1.5), session_id=session_id)
+        frame_id = str((((ft or {}).get("frameTree") or {}).get("frame") or {}).get("id") or "")
+        if frame_id:
+            iw = ws.call(
+                "Page.createIsolatedWorld",
+                {"frameId": frame_id, "worldName": world_name, "grantUniveralAccess": False},
+                timeout=min(timeout, 1.5),
+                session_id=session_id,
+            )
+            ctx_id = (iw or {}).get("executionContextId") if isinstance(iw, dict) else None
+            if isinstance(ctx_id, int) and ctx_id > 0:
+                eval_params["contextId"] = ctx_id
+    except Exception:
+        pass
+    return ws.call("Runtime.evaluate", eval_params, timeout=timeout, session_id=session_id)
+
+
 def _terminate_process_tree(proc: Any, *, term_timeout: float = 2.0, kill_timeout: float = 1.0) -> None:
     """Terminate a capture browser launcher and every process in its process tree / session group."""
     _kill_process_tree(proc, term_timeout=term_timeout, kill_timeout=kill_timeout)
@@ -300,4 +405,7 @@ __all__ = [
     "_is_internal_browser_url",
     "_signal_process_group",
     "_terminate_process_tree",
+    "cdp_eval_isolated",
+    "read_devtools_active_port",
+    "validate_cdp_ws_url",
 ]

@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import sys
 import threading
@@ -15,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlparse
 import uuid
 
+from ..fs_io import _safe_unlink
 from ..link_analyzer import is_ad_shortener_host
 from ..models import DownloadItem, _sanitize_route_label
 from ..net_utils import USER_AGENT, callable_accepts_kwarg, filename_from_url, sanitize_filename
@@ -40,7 +40,9 @@ from .policy import (
     _same_host_family,
     _webkit_proxy_uri_from_route,
     classify_hidden_probe_action,
+    is_blocked_internal_capture_target,
     is_known_ad_url,
+    sanitize_flow_probe_result,
 )
 from .webkit_manager import AetherCaptureWindow, _session_dirs
 
@@ -134,16 +136,22 @@ class CaptureSessionManager:
         def _tick() -> None:
             if cancelled[0] or self._shut_down:
                 return
-            keep_going = False
-            try:
-                keep_going = bool(fn())
-            except Exception:
+
+            def _invoke() -> None:
+                if cancelled[0] or self._shut_down:
+                    return
                 keep_going = False
-            if repeat and keep_going and not cancelled[0] and not self._shut_down:
-                nxt = threading.Timer(max(0.01, delay_ms / 1000.0), _tick)
-                nxt.daemon = True
-                holder[0] = nxt
-                nxt.start()
+                try:
+                    keep_going = bool(fn())
+                except Exception:
+                    keep_going = False
+                if repeat and keep_going and not cancelled[0] and not self._shut_down:
+                    nxt = threading.Timer(max(0.01, delay_ms / 1000.0), _tick)
+                    nxt.daemon = True
+                    holder[0] = nxt
+                    nxt.start()
+
+            self._run_on_ui(_invoke)
 
         t = threading.Timer(max(0.01, delay_ms / 1000.0), _tick)
         t.daemon = True
@@ -316,9 +324,34 @@ class CaptureSessionManager:
 
     def cancel_active_session(self) -> bool:
         """Abort the active background capture session cleanly without blocking the UI thread."""
+        cancelled_dls: list[tuple[Any, Path | None, Any]] = []
         with self._lock:
             self._cancel_gen += 1
-        was_open = self.is_window_open()
+            self._session_seq += 1
+            for st in list(self._live_downloads.values()):
+                st["cancelled"] = True
+                cancelled_dls.append((st.get("wk_dl"), st.get("part_path"), st.get("dl_item")))
+            self._live_downloads.clear()
+        was_open = self.is_window_open() or bool(cancelled_dls)
+        if cancelled_dls:
+            def _cancel_wk_dls(items: list[tuple[Any, Path | None, Any]] = cancelled_dls) -> None:
+                for wk_dl, part_p, dl_item in items:
+                    if wk_dl is not None:
+                        try:
+                            wk_dl.cancel()
+                        except Exception:
+                            pass
+                    if dl_item is not None and hasattr(self.bridge, "downloader"):
+                        try:
+                            self.bridge.downloader.fail_webkit_download(dl_item.id, "Capture cancelled")
+                        except Exception:
+                            pass
+                    if part_p is not None:
+                        try:
+                            _safe_unlink(part_p)
+                        except OSError:
+                            pass
+            self._run_on_ui(_cancel_wk_dls)
         self._close_webkit_window()
         cancel_fn = getattr(self._chromium, "cancel_launch", None)
         if callable(cancel_fn):
@@ -392,15 +425,6 @@ class CaptureSessionManager:
             self._stuck_ticks = 0
 
     def _handle_webkit_flow_probe_result(self, raw_json: str, expected_seq: int) -> None:
-        try:
-            data = json.loads(raw_json) if raw_json else {}
-        except Exception:
-            return
-        if not isinstance(data, dict):
-            return
-        state = str(data.get("state") or "")
-        reason = str(data.get("reason") or "")
-        page_url = str(data.get("url") or "")
         with self._lock:
             if (
                 self._session_seq != expected_seq
@@ -411,6 +435,29 @@ class CaptureSessionManager:
             ):
                 return
             win = self._window
+            orig_u = self._context.get("orig_url", "")
+        if win is None:
+            return
+        trusted_uri = ""
+        try:
+            trusted_uri = str(win.current_uri() or "")
+        except Exception:
+            trusted_uri = ""
+        data = sanitize_flow_probe_result(raw_json, trusted_url=trusted_uri, orig_url=orig_u)
+        if data is None:
+            return
+        state = data["state"]
+        reason = data["reason"]
+        page_url = data["url"]
+        with self._lock:
+            if (
+                self._session_seq != expected_seq
+                or any(
+                    int(st.get("session_seq") or 0) == expected_seq and st.get("verified", True)
+                    for st in self._live_downloads.values()
+                )
+            ):
+                return
             if page_url and page_url != self._last_observed_url:
                 self._last_observed_url = page_url
                 self._stuck_ticks = 0
@@ -418,8 +465,6 @@ class CaptureSessionManager:
                 self._in_progress_ticks = 0
             was_in_gate = bool(self._in_human_gate)
             self._in_human_gate = state == "human_gate"
-        if win is None:
-            return
 
         if state in ("clicked", "cdp_click"):
             with self._lock:
@@ -468,10 +513,7 @@ class CaptureSessionManager:
                     self._human_gate_notified_seq = expected_seq
                     need_toast = True
             win.set_banner_text(HUMAN_GATE_BANNER_TEXT)
-            try:
-                gate_secs = max(0, min(600, int(data.get("seconds") or 0)))
-            except (TypeError, ValueError):
-                gate_secs = 0
+            gate_secs = int(data["seconds"])
             self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url, seconds=gate_secs)
             if self._hidden_mode:
                 self._reveal_hidden_window(emit_status=False)
@@ -502,9 +544,9 @@ class CaptureSessionManager:
             if fire_hook:
                 self._cancel_flow_timer()
                 self._emit_assistant_status(active=True, phase="cooldown", url=page_url)
-                host_key = str(data.get("host_key") or "")
-                wait_seconds = max(1, int(data.get("wait_seconds") or 1800))
-                message = str(data.get("message") or "Host free download cooldown active")
+                host_key = data["host_key"]
+                wait_seconds = int(data["wait_seconds"])
+                message = data["message"] or "Host free download cooldown active"
                 win.set_banner_text(
                     f"Host cooldown detected ({message}) — AetherDL is recording cooldown & checking alternate routes…"
                 )
@@ -518,7 +560,7 @@ class CaptureSessionManager:
             return
 
         if state == "countdown":
-            secs = max(0, int(data.get("seconds") or 0))
+            secs = int(data["seconds"])
             if secs > 0:
                 win.set_banner_text(
                     f"Host timer active ({secs}s remaining) — AetherDL will advance automatically…"
@@ -645,7 +687,7 @@ class CaptureSessionManager:
                 session,
                 on_close=lambda h=win_holder: self._on_window_closed(h[0]),
                 on_load_finished=self._on_capture_load_finished,
-                on_unwrapped_url=self._on_unwrapped_url,
+                on_unwrapped_url=lambda u, h=win_holder: self._on_unwrapped_url(u, source_window=h[0]),
                 on_manual_navigate=self._on_manual_navigate,
                 on_popup_blocked=self._on_webkit_popup_blocked,
             )
@@ -925,7 +967,9 @@ class CaptureSessionManager:
             self._context["replace_download_id"] = ""
         self._start_webkit_flow_assistant(cur_seq, unwrap_mode=is_unwrap)
 
-    def _on_unwrapped_url(self, final_url: str) -> None:
+    def _on_unwrapped_url(self, final_url: str, source_window: Any = None) -> None:
+        if source_window is not None and self._window is not source_window:
+            return
         self._cancel_flow_timer()
         with self._lock:
             grabbed_id = self._context.get("grabbed_id", "")
@@ -1277,7 +1321,7 @@ class CaptureSessionManager:
         resp = wk_dl.get_response()
         req = wk_dl.get_request()
         final_url = (resp.get_uri() if resp else None) or (req.get_uri() if req else None) or cap_state["orig_url"]
-        if is_known_ad_url(final_url):
+        if is_known_ad_url(final_url) or is_blocked_internal_capture_target(final_url, cap_state["orig_url"]):
             cap_state["cancelled"] = True
             with self._lock:
                 self._live_downloads.pop(cap_state["id"], None)
@@ -1366,6 +1410,9 @@ class CaptureSessionManager:
         user_agent: str = USER_AGENT,
         exported_cookies: list[dict[str, Any]] | None = None,
     ) -> None:
+        with self._lock:
+            if cap_state["cancelled"] or self._shut_down:
+                return
         final_url = cap_state["final_url"]
         if exported_cookies:
             try:

@@ -433,12 +433,13 @@
         (d) => d && d.status === "paused" && Number(d.quota_reset_at || 0) > nowSec
       ).length;
       const hasActiveTimers = liveCooldowns > 0 || liveRouteCds > 0 || liveDownloadQuotaCount > 0;
-      if (!hasActiveTimers && !hadActiveTimers) {
+      if (!hasActiveTimers && !hadActiveTimers && !state.hasRenderedQuotaTimer) {
         return;
       }
       hadActiveTimers = hasActiveTimers;
       const countdownEls = $$("[data-quota-reset]");
       const directRouteEls = $$("[data-route-direct-reset]");
+      let hasDomRemaining = false;
       let anyFinished =
         (prevActiveQuotaCount > 0 && liveCooldowns < prevActiveQuotaCount) ||
         (prevActiveRouteCdCount > 0 && liveRouteCds < prevActiveRouteCdCount) ||
@@ -450,6 +451,7 @@
         countdownEls.forEach((el) => {
           const resetAt = Number(el.dataset.quotaReset || 0);
           const rem = Math.max(0, Math.ceil(resetAt - nowSec));
+          if (rem > 0) hasDomRemaining = true;
           const nextText = rem > 0
             ? t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) })
             : t("quotas.ready", "Ready");
@@ -464,6 +466,7 @@
           const resetAt = Number(el.dataset.routeDirectReset || 0);
           const fam = String(el.dataset.routeDirectFam || "");
           const rem = Math.max(0, Math.ceil(resetAt - nowSec));
+          if (rem > 0) hasDomRemaining = true;
           const nextText = rem > 0
             ? (fam
               ? t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(rem) }).replace(/(\s*[:：])/, `${fam}$1`)
@@ -477,6 +480,9 @@
             }
           }
         });
+      }
+      if (!hasActiveTimers && !hasDomRemaining) {
+        state.hasRenderedQuotaTimer = false;
       }
       if (anyFinished) {
         updateBadges();
@@ -703,6 +709,10 @@
         }
         if (targetSearch && !targetSearch.classList.contains("hidden")) {
           e.preventDefault();
+          closeAllMenus();
+          closeSelectPortal();
+          closeContextMenu();
+          closeTelemetryPopover();
           targetSearch.focus();
           if (typeof targetSearch.select === "function") targetSearch.select();
           return true;

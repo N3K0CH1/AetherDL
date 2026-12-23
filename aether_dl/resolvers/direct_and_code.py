@@ -25,12 +25,14 @@ from ..net_utils import (
     sanitize_filename,
 )
 from .common import (
+    LoopbackRedirectBlocked,
     _browser_headers,
     _call_make_resolver_client as _make_resolver_client,
     _call_probe_http,
     _clone_cookies,
     _fetch_html_or_direct,
     _hr_attr,
+    _is_remote_to_loopback,
     _make_direct_item,
     _make_error_item,
     _maybe_reraise_transport_error,
@@ -71,6 +73,15 @@ def _resolve_github(url: str, *, proxy_url: str | None = None) -> list[GrabbedIt
                         content_type=info["content_type"],
                     )
                 ]
+        except LoopbackRedirectBlocked:
+            return [
+                _make_error_item(
+                    url,
+                    f"{owner}/{repo}",
+                    "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                    can_open_browser=False,
+                )
+            ]
         except Exception as exc:
             _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, f"{owner}/{repo}", "GitHub returned a webpage or error instead of raw file.", can_open_browser=True)]
@@ -115,6 +126,15 @@ def _resolve_github(url: str, *, proxy_url: str | None = None) -> list[GrabbedIt
                             for a in assets
                             if a.get("browser_download_url")
                         ]
+        except LoopbackRedirectBlocked:
+            return [
+                _make_error_item(
+                    url,
+                    f"{owner}/{repo}",
+                    "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                    can_open_browser=False,
+                )
+            ]
         except Exception as exc:
             _maybe_reraise_transport_error(exc)
     return []
@@ -141,6 +161,15 @@ def _resolve_sourceforge(url: str, *, proxy_url: str | None = None) -> list[Grab
                     extra_headers={"User-Agent": "curl/8.5.0"},
                 )
             ]
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "SourceForge",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
     return []
@@ -203,6 +232,15 @@ def _resolve_archive_org(url: str, *, proxy_url: str | None = None) -> list[Grab
                     items = parse_archive_org_metadata(identifier, payload, url)
                     if items:
                         return items
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "Archive.org",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "Archive.org", f"Archive.org metadata error: {_redact_proxy_error(str(exc), proxy_url)}")]
@@ -255,6 +293,15 @@ def _resolve_filebin(url: str, *, proxy_url: str | None = None) -> list[GrabbedI
                 items = parse_filebin_response(payload, bin_id) if isinstance(payload, dict) else []
                 if items:
                     return items
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "Filebin",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
     return []
@@ -276,13 +323,23 @@ def _resolve_gitlab_codeberg(
     elif "/blob/" in parsed.path:
         direct = url.replace("/blob/", "/raw/", 1)
     if direct:
-        res = _resolve_generic_direct(
-            direct,
-            host_label,
-            cookies=cookies,
-            orig_url=url,
-            **({"proxy_url": proxy_url} if proxy_url else {}),
-        )
+        try:
+            res = _resolve_generic_direct(
+                direct,
+                host_label,
+                cookies=cookies,
+                orig_url=url,
+                **({"proxy_url": proxy_url} if proxy_url else {}),
+            )
+        except LoopbackRedirectBlocked:
+            return [
+                _make_error_item(
+                    url,
+                    host_label,
+                    "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                    can_open_browser=False,
+                )
+            ]
         if res:
             return res
         return [_make_error_item(url, host_label, f"{host_label} returned a webpage or error instead of raw file.", can_open_browser=True)]
@@ -350,11 +407,15 @@ def _resolve_bunkr_cyberdrop(
             # Album page: resolve /f/ item pages instead of staging raw HTML viewer pages
             item_pages: list[str] = []
             seen_pages: set[str] = set()
+            blocked_internal_sub = False
             for el in soup.select("a[href*='/f/']"):
                 ref = str(el.get("href") or "").strip()
                 if not ref or ref.startswith("#"):
                     continue
                 abs_u = urljoin(eff_url, ref)
+                if _is_remote_to_loopback(url, abs_u):
+                    blocked_internal_sub = True
+                    continue
                 if abs_u not in seen_pages and abs_u.startswith(("http://", "https://")):
                     seen_pages.add(abs_u)
                     item_pages.append(abs_u)
@@ -367,7 +428,9 @@ def _resolve_bunkr_cyberdrop(
                 )[:64]
                 resolved_items: list[GrabbedItem] = []
 
-                def _resolve_page(page_u: str) -> GrabbedItem | None:
+                def _resolve_page(page_u: str) -> tuple[GrabbedItem | None, bool]:
+                    if _is_remote_to_loopback(url, page_u):
+                        return None, True
                     try:
                         local_cookies = _clone_cookies(cookies)
                         with _make_resolver_client(
@@ -380,33 +443,51 @@ def _resolve_bunkr_cyberdrop(
                         ) as sub_cli:
                             d_it, st, sub_eff, sub_html = _fetch_html_or_direct(sub_cli, page_u, album_pkg)
                             if d_it is not None:
-                                return d_it
+                                return d_it, False
                             if st >= 400 or not sub_html:
-                                return None
+                                return None, False
                             sub_links = _extract_bunkr_direct_media(BeautifulSoup(sub_html, "lxml"), sub_eff)
                             if sub_links:
                                 dl = sub_links[0]
-                                return _make_direct_item(
-                                    url=page_u,
-                                    resolved_url=dl,
-                                    filename=filename_from_url(dl),
-                                    package_name=album_pkg,
-                                    supports_range=True,
-                                    extra_headers={"Referer": sub_eff},
+                                if _is_remote_to_loopback(url, dl):
+                                    return None, True
+                                return (
+                                    _make_direct_item(
+                                        url=page_u,
+                                        resolved_url=dl,
+                                        filename=filename_from_url(dl),
+                                        package_name=album_pkg,
+                                        supports_range=True,
+                                        extra_headers={"Referer": sub_eff},
+                                    ),
+                                    False,
                                 )
+                    except LoopbackRedirectBlocked:
+                        return None, True
                     except Exception as exc:
                         _maybe_reraise_transport_error(exc)
-                    return None
+                    return None, False
 
                 batch = item_pages[:20]
                 with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
                     futs_b = [pool.submit(contextvars.copy_context().run, _resolve_page, pg) for pg in batch]
                     for f_b in futs_b:
-                        it = f_b.result()
+                        it, was_blocked = f_b.result()
+                        if was_blocked:
+                            blocked_internal_sub = True
                         if it is not None:
                             resolved_items.append(it)
                 if resolved_items:
                     return resolved_items
+                if blocked_internal_sub:
+                    return [
+                        _make_error_item(
+                            url,
+                            host_label,
+                            "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                            can_open_browser=False,
+                        )
+                    ]
                 return [
                     _make_error_item(
                         url,
@@ -415,6 +496,24 @@ def _resolve_bunkr_cyberdrop(
                         can_open_browser=True,
                     )
                 ]
+            if blocked_internal_sub:
+                return [
+                    _make_error_item(
+                        url,
+                        host_label,
+                        "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                        can_open_browser=False,
+                    )
+                ]
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                host_label,
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
     return []
@@ -481,6 +580,15 @@ def _resolve_modrinth(url: str, *, proxy_url: str | None = None) -> list[Grabbed
                 items = parse_modrinth_versions(vers, slug, url) if isinstance(vers, list) else []
                 if items:
                     return items
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "Modrinth",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "Modrinth", f"Modrinth error: {_redact_proxy_error(str(exc), proxy_url)}")]

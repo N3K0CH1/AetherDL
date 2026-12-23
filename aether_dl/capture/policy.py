@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import locale
+import math
 import os
 import platform
 import re
@@ -21,7 +22,7 @@ from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 from ..debrid import DEBRID_CDN_DOMAINS, is_debrid_only_host
-from ..fs_io import _resolve_facade_attr, _safe_which
+from ..fs_io import _resolve_facade_attr
 from ..host_resolvers import is_file_host
 from ..link_analyzer import is_ad_shortener_host
 from ..models import DownloadItem, _sanitize_route_label
@@ -261,9 +262,11 @@ def is_blocked_internal_capture_target(url: str, *ref_urls: str) -> bool:
 def _safe_int(val: Any, default: int = 0) -> int | None:
     if val is None or isinstance(val, bool):
         return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -286,17 +289,27 @@ def sanitize_flow_probe_result(
     step = str(data.get("step") or "")[:160]
     raw_url = str(data.get("url") or "").strip()
     eff_trusted = (trusted_url or orig_url or "").strip()
-    page_url = raw_url
-    if eff_trusted:
-        t_host = (urlparse(eff_trusted).hostname or "").lower()
+    try:
         r_parsed = urlparse(raw_url)
+        r_scheme = (r_parsed.scheme or "").lower()
         r_host = (r_parsed.hostname or "").lower()
-        if (
-            not raw_url
-            or (r_parsed.scheme or "").lower() not in ("http", "https")
-            or (t_host and r_host and not _same_host_family(_registrable_domain(r_host), _registrable_domain(t_host)))
+    except ValueError:
+        r_scheme = ""
+        r_host = ""
+    valid_raw_url = bool(raw_url and r_scheme in ("http", "https") and r_host)
+    if eff_trusted:
+        try:
+            t_host = (urlparse(eff_trusted).hostname or "").lower()
+        except ValueError:
+            t_host = ""
+        if not valid_raw_url or (
+            t_host and not _same_host_family(_registrable_domain(r_host), _registrable_domain(t_host))
         ):
             page_url = eff_trusted
+        else:
+            page_url = raw_url
+    else:
+        page_url = raw_url if valid_raw_url else ""
 
     out: dict[str, Any] = {
         "state": state,
@@ -330,7 +343,7 @@ def sanitize_flow_probe_result(
     elif state == "cooldown":
         wait_s = _safe_int(data.get("wait_seconds"), 1800)
         out["wait_seconds"] = max(1, min(MAX_CAPTURE_COOLDOWN_SECONDS, wait_s if wait_s is not None else 1800))
-        trusted_hk = (host_key_from_url(eff_trusted) or host_key_from_url(orig_url) or "").strip().lower()
+        trusted_hk = (host_key_from_url(orig_url) or host_key_from_url(eff_trusted) or "").strip().lower()
         raw_hk = str(data.get("host_key") or "").strip().lower()
         out["host_key"] = trusted_hk or (raw_hk if re.fullmatch(r"[a-z0-9._-]{2,64}", raw_hk) else "")
 
@@ -430,7 +443,7 @@ def is_preintercept_download_url(
     clean = (url or "").strip()
     if not clean or not clean.lower().startswith(("http://", "https://")):
         return False
-    if is_known_ad_url(clean):
+    if is_known_ad_url(clean) or is_blocked_internal_capture_target(clean, orig_url):
         return False
     parsed = urlparse(clean)
     host = (parsed.hostname or "").lower()
@@ -489,7 +502,7 @@ def is_preintercept_download_url(
 
     cur_parsed = urlparse(current_url or "")
     cur_host = (cur_parsed.hostname or "").lower()
-    if is_blocked_internal_capture_target(clean, orig_url, current_url):
+    if is_blocked_internal_capture_target(clean, orig_url):
         return False
     reg_target = _registrable_domain(host)
     same_site = any(
@@ -575,31 +588,40 @@ def is_preintercept_download_url(
     return False
 
 
-def is_safe_subframe_preintercept_url(url: str, primary_url: str, orig_url: str = "") -> bool:
-    """Return True when a Request-stage subframe/new-tab pre-intercept URL is unmistakably a file download (never an ad)."""
+def is_allowed_subframe_download(url: str, base_url: str, orig_url: str = "") -> bool:
+    """Allow a non-main-frame download iff not an ad/internal SSRF target AND matches host family, known CDN, or file host."""
     clean = (url or "").strip()
-    if not clean or is_known_ad_url(clean) or is_blocked_internal_capture_target(clean, primary_url, orig_url):
+    if not clean or not clean.lower().startswith(("http://", "https://")):
         return False
-    parsed = urlparse(clean)
-    host = (parsed.hostname or "").lower()
+    if is_known_ad_url(clean) or is_blocked_internal_capture_target(clean, orig_url):
+        return False
+    try:
+        host = (urlparse(clean).hostname or "").lower()
+    except ValueError:
+        return False
     if not host:
         return False
-    path_low = (parsed.path or "/").lower()
-    if (
-        path_low.endswith(_PREINTERCEPT_BIN_EXTS)
-        or bool(re.search(r"\.(?:\d{3}|r\d{2})$", path_low))
-        or "/d/" in path_low
-        or "/dl/" in path_low
-        or "/cgi-bin/dl.cgi" in path_low
-        or "/download" in path_low
-    ):
+    if any(host == dom or host.endswith(f".{dom}") for dom in _PREINTERCEPT_CDN_HOSTS):
+        return True
+    if is_file_host(clean):
         return True
     reg_target = _registrable_domain(host)
-    for ref in (primary_url, orig_url):
-        ref_host = (urlparse(ref or "").hostname or "").lower()
-        if ref_host and reg_target and reg_target == _registrable_domain(ref_host):
+    for ref in (orig_url, base_url):
+        ref_clean = (ref or "").strip()
+        if not ref_clean:
+            continue
+        try:
+            ref_host = (urlparse(ref_clean).hostname or "").lower()
+        except ValueError:
+            ref_host = ""
+        if ref_host and reg_target and _same_host_family(reg_target, _registrable_domain(ref_host)):
             return True
     return False
+
+
+def is_safe_subframe_preintercept_url(url: str, primary_url: str, orig_url: str = "") -> bool:
+    """Return True when a Request-stage subframe/new-tab pre-intercept URL is a safe host/CDN download (never an ad or unrelated 3rd-party iframe)."""
+    return is_allowed_subframe_download(url, primary_url, orig_url)
 
 
 def format_accept_language(raw: str) -> str:
@@ -861,6 +883,36 @@ def _windows_install_roots() -> tuple[str, ...]:
     return tuple(out)
 
 
+def _find_exe_on_windows_path(exe_names: tuple[str, ...], *, exclude_subpath: str = "") -> str | None:
+    """Search explicit non-empty, non-`.` absolute PATH entries for `.exe` binaries only (never PATHEXT or CWD)."""
+    raw_path = os.environ.get("PATH") or ""
+    if not raw_path:
+        return None
+    norm_names = tuple(
+        n if n.lower().endswith(".exe") else f"{n}.exe"
+        for n in exe_names
+        if n and "/" not in n and "\\" not in n
+    )
+    if not norm_names:
+        return None
+    sep = ";" if (";" in raw_path or os.name == "nt") else os.pathsep
+    for entry in raw_path.split(sep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or cleaned in (".", "./", ".\\"):
+            continue
+        dir_p = Path(cleaned)
+        if not dir_p.is_absolute() and not re.match(r"^[a-zA-Z]:[\\/]", cleaned):
+            continue
+        for ename in norm_names:
+            cand = dir_p / ename
+            if cand.is_file():
+                low_s = str(cand).lower()
+                if exclude_subpath and (f"\\{exclude_subpath}\\" in low_s or f"/{exclude_subpath}/" in low_s):
+                    continue
+                return str(cand)
+    return None
+
+
 def _find_windows_browser_binary(names: tuple[str, ...]) -> str | None:
     pf = (os.environ.get("ProgramFiles") or r"C:\Program Files").strip()
     pf86 = (os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)").strip()
@@ -870,54 +922,34 @@ def _find_windows_browser_binary(names: tuple[str, ...]) -> str | None:
     vivaldi_roots = tuple(dict.fromkeys(r for r in (local_app, pf, pf86) if r))
 
     low_names = {n.lower() for n in names}
-    which_names: tuple[str, ...]
-    cand_paths: list[Path] = []
 
     if "google-chrome" in low_names or "google-chrome-stable" in low_names:
-        which_names = ("chrome.exe", "chrome", "google-chrome")
         for r in roots:
-            cand_paths.append(Path(r) / "Google" / "Chrome" / "Application" / "chrome.exe")
-        for wn in which_names:
-            hit = _safe_which(wn)
-            if hit and "\\chromium\\" not in hit.lower() and "/chromium/" not in hit.lower() and Path(hit).is_file():
-                return hit
-        for cp in cand_paths:
+            cp = Path(r) / "Google" / "Chrome" / "Application" / "chrome.exe"
             if cp.is_file():
                 return str(cp)
-        return None
+        return _find_exe_on_windows_path(("chrome.exe",), exclude_subpath="chromium")
 
     if "chromium" in low_names or "chromium-browser" in low_names:
-        for wn in ("chromium.exe", "chromium"):
-            hit = _safe_which(wn)
-            if hit and Path(hit).is_file():
-                return hit
         for r in roots:
             cp = Path(r) / "Chromium" / "Application" / "chrome.exe"
             if cp.is_file():
                 return str(cp)
-        return None
+        return _find_exe_on_windows_path(("chromium.exe",))
 
     if "brave" in low_names or "brave-browser" in low_names:
-        for wn in ("brave.exe", "brave"):
-            hit = _safe_which(wn)
-            if hit and Path(hit).is_file():
-                return hit
         for r in roots:
             cp = Path(r) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"
             if cp.is_file():
                 return str(cp)
-        return None
+        return _find_exe_on_windows_path(("brave.exe",))
 
     if "vivaldi" in low_names or "vivaldi-stable" in low_names:
-        for wn in ("vivaldi.exe", "vivaldi"):
-            hit = _safe_which(wn)
-            if hit and Path(hit).is_file():
-                return hit
         for r in vivaldi_roots:
             cp = Path(r) / "Vivaldi" / "Application" / "vivaldi.exe"
             if cp.is_file():
                 return str(cp)
-        return None
+        return _find_exe_on_windows_path(("vivaldi.exe",))
 
     if (
         "microsoft-edge" in low_names
@@ -925,21 +957,13 @@ def _find_windows_browser_binary(names: tuple[str, ...]) -> str | None:
         or "msedge" in low_names
         or "msedge.exe" in low_names
     ):
-        for wn in ("msedge.exe", "msedge"):
-            hit = _safe_which(wn)
-            if hit and Path(hit).is_file():
-                return hit
         for r in edge_roots:
             cp = Path(r) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
             if cp.is_file():
                 return str(cp)
-        return None
+        return _find_exe_on_windows_path(("msedge.exe",))
 
     if "opera" in low_names:
-        for wn in ("opera.exe", "opera"):
-            hit = _safe_which(wn)
-            if hit and Path(hit).is_file():
-                return hit
         # Prefer direct `opera.exe` (including versioned `<OperaDir>/<version>/opera.exe`) over `launcher.exe`,
         # because `launcher.exe` spawns a detached child and immediately exits (breaking PID/exit tracking).
         opera_dirs: list[Path] = []
@@ -968,14 +992,9 @@ def _find_windows_browser_binary(names: tuple[str, ...]) -> str | None:
             launcher_exe = odir / "launcher.exe"
             if launcher_exe.is_file():
                 return str(launcher_exe)
-        return None
+        return _find_exe_on_windows_path(("opera.exe",))
 
-    for name in names:
-        for cand_name in (name, f"{name}.exe") if not name.lower().endswith(".exe") else (name,):
-            hit = _safe_which(cand_name)
-            if hit and Path(hit).is_file():
-                return hit
-    return None
+    return _find_exe_on_windows_path(tuple(n if n.lower().endswith(".exe") else f"{n}.exe" for n in names))
 
 
 def _find_browser_binary(names: tuple[str, ...]) -> str | None:
@@ -1394,7 +1413,11 @@ def _cookie_jar_from_exported(exported_cookies: list[dict[str, Any]] | None) -> 
         return None
     import http.cookiejar
 
-    jar = http.cookiejar.CookieJar()
+    jar = http.cookiejar.CookieJar(
+        policy=http.cookiejar.DefaultCookiePolicy(
+            strict_ns_domain=http.cookiejar.DefaultCookiePolicy.DomainStrictNonDomain
+        )
+    )
     now = time.time()
     for c in exported_cookies:
         name = str(c.get("name") or "")
@@ -1576,7 +1599,7 @@ def is_allowed_capture_navigation(target_url: str, base_url: str) -> bool:
     host = (parsed.hostname or "").lower()
     if not host:
         return False
-    if is_known_ad_url(clean):
+    if is_known_ad_url(clean) or is_blocked_internal_capture_target(clean, base_url):
         return False
     if any(host == dom or host.endswith(f".{dom}") for dom in _ALLOWED_AUTH_CHALLENGE_SUFFIXES):
         return True

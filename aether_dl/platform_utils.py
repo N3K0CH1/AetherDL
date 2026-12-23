@@ -718,6 +718,20 @@ def _resolve_existing_path(target: Path, exists_path: str | Path) -> Path:
             return cand
 
 
+def _win_system_exe(*rel_parts: str, fallback: str) -> str:
+    """Resolve a built-in Windows executable under %SystemRoot%/%WINDIR% to prevent CWD binary planting."""
+    sys_root = (os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "").strip()
+    if not sys_root:
+        return fallback
+    cand = os.path.join(sys_root, *rel_parts)
+    if os.path.isfile(cand):
+        return cand
+    if os.name != "nt" and not os.path.exists(sys_root):
+        sep = "\\" if "\\" in sys_root else os.sep
+        return sep.join([sys_root.rstrip("\\/"), *rel_parts])
+    return fallback
+
+
 def open_path(path: str | Path) -> bool:
     """Open an existing file or folder with the user's default handler on Windows or Linux."""
     if not str(path).strip():
@@ -743,7 +757,7 @@ def open_path(path: str | Path) -> bool:
                 pass
         try:
             subprocess.Popen(
-                ["explorer.exe", win_target],
+                [_win_system_exe("explorer.exe", fallback="explorer.exe"), win_target],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -849,7 +863,7 @@ def reveal_in_file_manager(path: str | Path, *, select_dir: bool = False) -> boo
             return True
         try:
             subprocess.Popen(
-                ["explorer.exe", "/select,", win_target],
+                [_win_system_exe("explorer.exe", fallback="explorer.exe"), "/select,", win_target],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

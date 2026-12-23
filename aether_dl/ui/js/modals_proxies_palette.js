@@ -8,7 +8,7 @@
 (() => {
   "use strict";
   const UI = (window.AetherUI = window.AetherUI || {});
-  const { callBackend, state, $, $$, cssEsc, esc, t, renderCaptureAssistantPill, redactProxyDisplay, formatBytes, formatEta, formatCountdown, dismissToastByKey, showToast, closeSelectPortal, getActiveSelectTrigger, closeContextMenu, closeTelemetryPopover, applyVisualSettings, syncPlatformDataset, syncTorrentEngineUi, syncSettingsForm, updateSetting, renderThroughput, getProxySummary, renderTelemetry, rebalanceSettingsMasonry, setSettingsGroup, switchView, updateBadges, renderDownloads, renderGrabber, renderHistory, renderInspector } = UI;
+  const { callBackend, state, $, $$, cssEsc, esc, t, renderCaptureAssistantPill, redactProxyDisplay, formatBytes, formatEta, formatCountdown, dismissToastByKey, showToast, closeSelectPortal, getActiveSelectTrigger, closeContextMenu, closeTelemetryPopover, applyVisualSettings, syncPlatformDataset, syncTorrentEngineUi, syncCaptureBrowserUi, syncSettingsForm, mergeIncomingSettings, updateSetting, renderThroughput, getProxySummary, renderTelemetry, rebalanceSettingsMasonry, setSettingsGroup, switchView, updateBadges, renderDownloads, renderGrabber, renderHistory, renderInspector } = UI;
   const runCommand = (...args) => UI.runCommand(...args);
   const applyWindowState = (...args) => UI.applyWindowState(...args);
   const closeAllMenus = (...args) => UI.closeAllMenus(...args);
@@ -184,8 +184,7 @@
       })
         .then((res) => {
           if (res && res.settings) {
-            Object.assign(state.settings, res.settings);
-            applyVisualSettings();
+            mergeIncomingSettings(res.settings);
           }
           const extractingNow = !!(res && res.extracting);
           showToast(
@@ -326,6 +325,7 @@
     } else {
       readyProxies = Math.max(0, ps.healthy_proxies - cooledStaticIds.size);
     }
+    if (directRem > 0) state.hasRenderedQuotaTimer = true;
     const directPill = directRem > 0
       ? `<span class="chip status-quota-wait" data-route-direct-reset="${esc(directResetAt)}" data-route-direct-fam="${esc(directFamSuffix)}">${esc(directFamSuffix ? t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(directRem) }).replace(/(\s*[:：])/, `${directFamSuffix}$1`) : t("quotas.direct_cooling", "Direct: {time}", { time: formatEta(directRem) }))}</span>`
       : `<span class="chip status-completed">${esc(t("quotas.direct_ready", "Direct: Ready"))}</span>`;
@@ -419,6 +419,7 @@
         if (badgeSlot) {
           const existingCd = badgeSlot.querySelector("span[data-quota-reset]");
           if (rem > 0) {
+            state.hasRenderedQuotaTimer = true;
             const ra = hostCooldownResetAt(h, nowSec);
             const cdText = t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) });
             if (existingCd) {
@@ -477,6 +478,7 @@
       const usedLabel = limitBytes > 0
         ? `${formatBytes(h.used_bytes)} / ~${formatBytes(limitBytes)} (${winHours}h)`
         : t("quotas.transferred_win", "{size} transferred ({hours}h window)", { size: formatBytes(h.used_bytes), hours: winHours });
+      if (rem > 0) state.hasRenderedQuotaTimer = true;
       const statusBadge = rem > 0
         ? `<span class="chip status-quota-wait" data-quota-reset="${esc(hostCooldownResetAt(h, nowSec))}">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(rem) }))}</span>`
         : `<span class="chip status-completed">${esc(t("quotas.ready", "Ready"))}</span>`;
@@ -633,6 +635,24 @@
     }
 
     if (!listEl) return;
+    const ae = document.activeElement;
+    let restoreAttr = null;
+    let restoreId = null;
+    if (ae && typeof listEl.contains === "function" && listEl.contains(ae)) {
+      const togId = (ae.dataset && ae.dataset.proxyToggle) || (typeof ae.getAttribute === "function" && ae.getAttribute("data-proxy-toggle"));
+      const testId = (ae.dataset && ae.dataset.proxyTest) || (typeof ae.getAttribute === "function" && ae.getAttribute("data-proxy-test"));
+      const rmId = (ae.dataset && ae.dataset.proxyRm) || (typeof ae.getAttribute === "function" && ae.getAttribute("data-proxy-rm"));
+      if (togId) {
+        restoreAttr = "data-proxy-toggle";
+        restoreId = togId;
+      } else if (testId) {
+        restoreAttr = "data-proxy-test";
+        restoreId = testId;
+      } else if (rmId) {
+        restoreAttr = "data-proxy-rm";
+        restoreId = rmId;
+      }
+    }
     if (!proxies.length) {
       listEl.innerHTML = `<div class="proxy-empty">${esc(t("proxy.empty", "No proxies configured yet — paste endpoints above or click a 1-click preset."))}</div>`;
       return;
@@ -712,6 +732,15 @@
           </div>`;
       })
       .join("");
+    if (restoreAttr && restoreId) {
+      let focusTarget = listEl.querySelector(`[${restoreAttr}="${cssEsc(restoreId)}"]`);
+      if (focusTarget && focusTarget.disabled && restoreAttr === "data-proxy-test") {
+        focusTarget = listEl.querySelector(`[data-proxy-toggle="${cssEsc(restoreId)}"]`);
+      }
+      if (focusTarget && !focusTarget.disabled && typeof focusTarget.focus === "function") {
+        try { focusTarget.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }
   }
 
   let proxyAddInFlight = false;
@@ -1388,6 +1417,10 @@
         state.torrentEngines = res.torrent_engines;
         syncTorrentEngineUi();
       }
+      if (res.capture_browsers) {
+        state.captureBrowsers = res.capture_browsers;
+        syncCaptureBrowserUi();
+      }
       // If the user opened another modal or Command Palette while get_engines probed binaries, never hijack it.
       if (modalSessionSeq !== enginesSeq || state.cmdPaletteOpen) return;
       const plat = syncPlatformDataset();
@@ -1668,11 +1701,12 @@
       renderGrabber(false);
     } else if (name === "settings_updated") {
       const cleanPayload = { ...(payload || {}) };
-      if (typeof cleanPayload.disk_free_bytes === "number") state.diskFreeBytes = cleanPayload.disk_free_bytes;
+      const hasDiskFree = typeof cleanPayload.disk_free_bytes === "number";
+      if (hasDiskFree) state.diskFreeBytes = cleanPayload.disk_free_bytes;
       delete cleanPayload.disk_free_bytes;
       delete cleanPayload.disk_total_bytes;
-      Object.assign(state.settings, cleanPayload);
-      applyVisualSettings();
+      const merged = mergeIncomingSettings(cleanPayload);
+      if (!merged && hasDiskFree) renderTelemetry();
     } else if (name === "proxies_updated") {
       applyProxyPayload(payload || {});
     } else if (name === "updates_checked") {

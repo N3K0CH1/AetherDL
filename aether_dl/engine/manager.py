@@ -27,6 +27,10 @@ from ..fs_io import (
     _DownloadCancelled,
     _DownloadPaused,
     _InsufficientDiskSpaceError,
+    _fs_exists,
+    _fs_is_dir,
+    _fs_is_file,
+    _fs_stat,
     _safe_rmtree,
     _safe_unlink,
     _signal_process_group,
@@ -827,9 +831,9 @@ class DownloadManager(
                 raise ValueError("SHA-256 can only be computed for completed downloads")
             file_path = Path(item.save_dir) / item.filename
 
-        if not file_path.exists():
+        if not _fs_exists(file_path):
             raise FileNotFoundError(f"File not found on disk: {file_path}")
-        if file_path.is_dir():
+        if _fs_is_dir(file_path):
             raise ValueError("SHA-256 verification is only supported for single files, not multi-file folders")
 
         digest = compute_file_sha256(file_path)
@@ -945,7 +949,7 @@ class DownloadManager(
         """Reset stale non-chunked `downloaded_bytes` when a failed item has no `.aetherpart` on disk."""
         if item.engine in ("http", "mega", "ftp") and not item.chunks:
             part_cand = Path(item.save_dir) / f"{item.filename}.aetherpart"
-            if not (part_cand.exists() and part_cand.stat().st_size > 0):
+            if not (_fs_exists(part_cand) and _fs_stat(part_cand).st_size > 0):
                 item.downloaded_bytes = 0
 
     def resume(self, download_id: str) -> None:
@@ -1111,7 +1115,7 @@ class DownloadManager(
                 rpc.remove(torrent_gid, delete_files=delete_file)
             except TypeError:
                 rpc.remove(torrent_gid)
-        if part_path and part_path.exists() and not (os.name == "nt" and has_live_worker):
+        if part_path and _fs_exists(part_path) and not (os.name == "nt" and has_live_worker):
             try:
                 _safe_unlink(part_path)
             except OSError:
@@ -1120,18 +1124,18 @@ class DownloadManager(
             yd_dir, yd_stem = ytdlp_stem_info
             try:
                 for p in yd_dir.iterdir():
-                    if p.is_file() and p.name.startswith(f"{yd_stem}.") and (
+                    if _fs_is_file(p) and p.name.startswith(f"{yd_stem}.") and (
                         p.name.endswith((".part", ".ytdl")) or ".f" in p.name[len(yd_stem):]
                     ):
                         _safe_unlink(p)
             except OSError:
                 pass
-        if delete_file and target_path and target_path.exists():
+        if delete_file and target_path and _fs_exists(target_path):
             try:
                 root_res = save_root.resolve()
                 tgt_res = target_path.resolve()
                 if tgt_res != root_res and tgt_res.is_relative_to(root_res):
-                    if target_path.is_dir():
+                    if _fs_is_dir(target_path):
                         _safe_rmtree(target_path)
                     else:
                         _safe_unlink(target_path)
@@ -1387,7 +1391,7 @@ class DownloadManager(
                         it_rc.downloaded_bytes = 0
                         it_rc.chunks = []
                     self.db.upsert_download(it_rc)
-            if stale_part_r is not None and stale_part_r.exists():
+            if stale_part_r is not None and _fs_exists(stale_part_r):
                 try:
                     _safe_unlink(stale_part_r)
                 except OSError:
@@ -2003,7 +2007,7 @@ class DownloadManager(
                                             it_rot.downloaded_bytes = 0
                                             it_rot.chunks = []
                                         self.db.upsert_download(it_rot)
-                                if stale_part is not None and stale_part.exists():
+                                if stale_part is not None and _fs_exists(stale_part):
                                     try:
                                         _safe_unlink(stale_part)
                                     except OSError:
@@ -2150,7 +2154,7 @@ class DownloadManager(
             promoted_output = bool(
                 final_path is not None
                 and not str(final_path).endswith(".aetherpart")
-                and final_path.exists()
+                and _fs_exists(final_path)
             )
             if (pause_ev.is_set() or self._stop_manager.is_set()) and not torrent_completed and not promoted_output:
                 raise _DownloadPaused()
@@ -2173,7 +2177,7 @@ class DownloadManager(
                     if do_extract
                     else set()
                 )
-                if do_extract and final_path and final_path.is_file() and _is_extractable_archive_name(final_path.name):
+                if do_extract and final_path and _fs_is_file(final_path) and _is_extractable_archive_name(final_path.name):
                     split_info = self._split_set_key_for_name(final_path.name, final_path.parent, sibling_names_dir)
                     if split_info is None:
                         set_k = str(final_path.resolve())
@@ -2188,7 +2192,7 @@ class DownloadManager(
                             self._extracting_sets.add(set_k)
                             extract_set_key = set_k
                             extract_targets = [cand_v1]
-                elif do_extract and final_path and final_path.is_dir():
+                elif do_extract and final_path and _fs_is_dir(final_path):
                     dir_targets = self._find_top_level_archives_in_dir(final_path)
                     if dir_targets:
                         set_k = f"dir::{final_path.resolve()}"
@@ -2200,7 +2204,7 @@ class DownloadManager(
                     item
                     and not item.password_protected
                     and final_path
-                    and final_path.is_file()
+                    and _fs_is_file(final_path)
                     and _is_extractable_archive_name(final_path.name)
                 ):
                     check_enc_path = final_path
@@ -2309,12 +2313,12 @@ class DownloadManager(
                         )
                     elif extract_warning:
                         item.error = extract_warning
-                    if final_path and final_path.is_file():
-                        actual_size = final_path.stat().st_size
+                    if final_path and _fs_is_file(final_path):
+                        actual_size = _fs_stat(final_path).st_size
                         item.total_bytes = actual_size
                         item.downloaded_bytes = actual_size
                         item.filename = final_path.name
-                    elif final_path and final_path.exists():
+                    elif final_path and _fs_exists(final_path):
                         item.filename = final_path.name
                         if item.total_bytes > 0:
                             item.downloaded_bytes = item.total_bytes
@@ -2417,7 +2421,7 @@ class DownloadManager(
                     self.db.delete_download(download_id)
                 except Exception:
                     pass
-                if stale_part is not None and stale_part.exists():
+                if stale_part is not None and _fs_exists(stale_part):
                     try:
                         _safe_unlink(stale_part)
                     except OSError:
@@ -2486,7 +2490,7 @@ class DownloadManager(
     def _unlink_cancelled_leftovers(parts: list[Path], yd_stems: list[tuple[Path, str]]) -> None:
         """Best-effort removal of `.aetherpart` files and yt-dlp `.part`/`.ytdl`/format fragments of a removed item."""
         for tracked_part in parts:
-            if tracked_part.exists():
+            if _fs_exists(tracked_part):
                 try:
                     _safe_unlink(tracked_part)
                 except OSError:
@@ -2494,7 +2498,7 @@ class DownloadManager(
         for yd_dir, yd_stem in yd_stems:
             try:
                 for p in yd_dir.iterdir():
-                    if p.is_file() and p.name.startswith(f"{yd_stem}.") and (
+                    if _fs_is_file(p) and p.name.startswith(f"{yd_stem}.") and (
                         p.name.endswith((".part", ".ytdl")) or ".f" in p.name[len(yd_stem) :]
                     ):
                         _safe_unlink(p)
@@ -2519,13 +2523,13 @@ class DownloadManager(
         if not del_req or still_exists or owned_by_other or final_path is None:
             return
         try:
-            if not final_path.exists() or final_path.name in ("", ".", ".."):
+            if not _fs_exists(final_path) or final_path.name in ("", ".", ".."):
                 return
             root_res = Path(save_dir).resolve() if save_dir else final_path.parent.resolve()
             tgt_res = final_path.resolve()
             if tgt_res == root_res or not tgt_res.is_relative_to(root_res):
                 return
-            if final_path.is_dir():
+            if _fs_is_dir(final_path):
                 _safe_rmtree(final_path)
             else:
                 _safe_unlink(final_path)

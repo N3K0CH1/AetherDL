@@ -22,6 +22,9 @@ from ..fs_io import (
     _DownloadPaused,
     _InsufficientDiskSpaceError,
     _allocated_disk_bytes,
+    _fs_exists,
+    _fs_mkdir,
+    _fs_stat,
     _is_disk_full_error,
     _safe_replace,
     _safe_unlink,
@@ -33,6 +36,7 @@ from ..link_analyzer import normalize_share_url
 from ..mega_engine import parse_retry_after_header
 from ..net_utils import (
     USER_AGENT,
+    _cookie_eff_request_host,
     _derive_chrome_client_hints,
     _infer_cffi_impersonate,
     _url_origin_tuple,
@@ -192,10 +196,10 @@ class _HttpSingleAndProbeMixin:
             url = normalize_share_url(raw_resolved or orig_url)
             extra_headers = dict(item.extra_headers or {})
             save_dir = Path(item.save_dir)
-            save_dir.mkdir(parents=True, exist_ok=True)
+            _fs_mkdir(save_dir, parents=True, exist_ok=True)
             reserved = self._reserved_filenames(save_dir, download_id)
             part_candidate = save_dir / f"{item.filename}.aetherpart"
-            part_exists = part_candidate.exists()
+            part_exists = _fs_exists(part_candidate)
             resuming = part_exists and (bool(item.chunks) or item.downloaded_bytes > 0) and (
                 item.filename.lower() not in reserved
             )
@@ -204,7 +208,7 @@ class _HttpSingleAndProbeMixin:
             else:
                 if item.filename.lower() not in reserved and part_exists:
                     try:
-                        if part_candidate.stat().st_size == 0:
+                        if _fs_stat(part_candidate).st_size == 0:
                             _safe_unlink(part_candidate)
                     except OSError:
                         pass
@@ -242,6 +246,7 @@ class _HttpSingleAndProbeMixin:
         skip_re_resolve = (is_debrid or quality_label == "Captured") and not is_unresolved
         needs_re_resolve = is_file_host(orig_url) or (is_debrid and is_unresolved)
         if not skip_re_resolve and needs_re_resolve and is_unresolved:
+            size_mismatch = False
             try:
                 resolved_list: list[Any] = []
                 if is_file_host(orig_url):
@@ -303,11 +308,8 @@ class _HttpSingleAndProbeMixin:
                                 size_mismatch = True
                         if size_mismatch:
                             for stale_p in {part_path, self._active_part_paths.get(download_id)}:
-                                if stale_p is not None and stale_p.exists():
-                                    try:
-                                        _safe_unlink(stale_p)
-                                    except OSError:
-                                        pass
+                                if stale_p is not None and _fs_exists(stale_p):
+                                    _safe_unlink(stale_p)  # propagate OSError: never clear chunks/validators over stale file
                             resuming = False
                         with self._lock:
                             it = self._items.get(download_id)
@@ -361,6 +363,9 @@ class _HttpSingleAndProbeMixin:
                     raise
             except RuntimeError:
                 raise
+            except OSError:
+                if size_mismatch:
+                    raise
             except Exception:
                 pass
 
@@ -374,7 +379,7 @@ class _HttpSingleAndProbeMixin:
             part_path = Path(f"{target_path}.aetherpart")
             total_bytes = item.total_bytes
             supports_range = item.supports_range
-            has_saved_chunks = bool(item.chunks) and part_path.exists()
+            has_saved_chunks = bool(item.chunks) and _fs_exists(part_path)
             quality_label = item.quality_label
             is_debrid = quality_label == "Debrid Direct"
             host_key = "" if is_debrid else (item.host_key or host_key_from_url(orig_url) or host_key_from_url(url))
@@ -383,7 +388,7 @@ class _HttpSingleAndProbeMixin:
                 self.db.upsert_download(item)
 
         if total_bytes > 0:
-            existing_alloc = _allocated_disk_bytes(part_path) if part_path.exists() else 0
+            existing_alloc = _allocated_disk_bytes(part_path) if _fs_exists(part_path) else 0
             _ensure_disk_space(save_dir, total_bytes, already_allocated=existing_alloc)
 
         eff_chunks = self._effective_chunks_for_item(
@@ -415,9 +420,9 @@ class _HttpSingleAndProbeMixin:
             and eff_chunks > 1
             and not is_strict_host
             and total_bytes >= CHUNK_THRESHOLD_BYTES
-            and part_path.exists()
+            and _fs_exists(part_path)
         ):
-            existing_single = part_path.stat().st_size
+            existing_single = _fs_stat(part_path).st_size
             rem_single = total_bytes - existing_single
             if 0 < existing_single < total_bytes and rem_single >= CHUNK_THRESHOLD_BYTES:
                 step_r = rem_single // eff_chunks
@@ -446,7 +451,7 @@ class _HttpSingleAndProbeMixin:
             with self._lock:
                 it_tr = self._items.get(download_id)
                 saved_chunks = list(it_tr.chunks) if (it_tr and it_tr.chunks) else []
-            if saved_chunks and part_path.exists():
+            if saved_chunks and _fs_exists(part_path):
                 for ch in sorted(saved_chunks, key=lambda c: c.get("start", 0)):
                     if ch.get("start", 0) != keep_prefix:
                         break
@@ -455,12 +460,12 @@ class _HttpSingleAndProbeMixin:
                     if cur <= int(ch.get("end", -1)):
                         break
                 try:
-                    keep_prefix = min(keep_prefix, part_path.stat().st_size)
+                    keep_prefix = min(keep_prefix, _fs_stat(part_path).st_size)
                 except OSError:
                     keep_prefix = 0
             # A failed truncate+unlink (e.g. AV/indexer lock) must propagate: clearing chunks over a still-preallocated
             # zero-filled .aetherpart would let the single-stream path promote it as "completed".
-            if keep_prefix > 0 and part_path.exists():
+            if keep_prefix > 0 and _fs_exists(part_path):
                 try:
                     os.truncate(_win_long_fs_path(part_path), keep_prefix)
                 except OSError:
@@ -476,7 +481,7 @@ class _HttpSingleAndProbeMixin:
                     it_tr.downloaded_bytes = keep_prefix
                     self.db.upsert_download(it_tr)
             has_saved_chunks = False
-            resuming = keep_prefix > 0 and part_path.exists()
+            resuming = keep_prefix > 0 and _fs_exists(part_path)
 
         use_stream_first = (
             not use_multi_chunk
@@ -683,9 +688,9 @@ class _HttpSingleAndProbeMixin:
                     has_non_prefix_progress = False
                     with self._lock:
                         it = self._items.get(download_id)
-                        if it and preserve_range and it.chunks and mc_part.exists():
+                        if it and preserve_range and it.chunks and _fs_exists(mc_part):
                             try:
-                                part_sz_now = mc_part.stat().st_size
+                                part_sz_now = _fs_stat(mc_part).st_size
                             except OSError:
                                 part_sz_now = -1
                             existing_chunks_valid = self._chunks_valid_for_file(it.chunks, mc_total, part_sz_now)
@@ -747,9 +752,9 @@ class _HttpSingleAndProbeMixin:
                             raise _DownloadPaused()
                         continue
 
-                    if keep_prefix > 0 and mc_part.exists():
+                    if keep_prefix > 0 and _fs_exists(mc_part):
                         try:
-                            keep_prefix = min(keep_prefix, mc_part.stat().st_size)
+                            keep_prefix = min(keep_prefix, _fs_stat(mc_part).st_size)
                             if keep_prefix > 0:
                                 os.truncate(_win_long_fs_path(mc_part), keep_prefix)
                         except OSError:
@@ -870,9 +875,9 @@ class _HttpSingleAndProbeMixin:
                             cand_parts.append(lat_p)
                 if not has_mc:
                     for cp in cand_parts:
-                        if cp.exists():
+                        if _fs_exists(cp):
                             try:
-                                if cp.stat().st_size == 0:
+                                if _fs_stat(cp).st_size == 0:
                                     _safe_unlink(cp)
                             except OSError:
                                 pass
@@ -888,8 +893,8 @@ class _HttpSingleAndProbeMixin:
                 raise _DownloadCancelled()
             target_path = Path(latest.save_dir) / latest.filename
         renamed_part = Path(f"{target_path}.aetherpart")
-        src_part = renamed_part if renamed_part.exists() else part_path
-        if target_path.exists() and src_part.resolve() != target_path.resolve():
+        src_part = renamed_part if _fs_exists(renamed_part) else part_path
+        if _fs_exists(target_path) and src_part.resolve() != target_path.resolve():
             with self._lock:
                 if cancel_ev.is_set() or download_id not in self._items:
                     raise _DownloadCancelled()
@@ -1276,9 +1281,9 @@ class _HttpSingleAndProbeMixin:
                 sess_kw["curl_options"] = cffi_curl_opts
             if cffi_share is not None:
                 sess_kw["curl_share"] = cffi_share
-            try:
-                sess_ctx = curl_requests.Session(**sess_kw)
-            except TypeError:
+
+            def _drop_cffi_share() -> None:
+                nonlocal cffi_share
                 sess_kw.pop("curl_share", None)
                 if cffi_share is not None:
                     try:
@@ -1286,10 +1291,37 @@ class _HttpSingleAndProbeMixin:
                     except Exception:
                         pass
                     cffi_share = None
+
+            sess_ctx: Any = None
+            while True:
                 try:
                     sess_ctx = curl_requests.Session(**sess_kw)
-                except TypeError:
-                    sess_ctx = curl_requests.Session(impersonate=eff_imp)
+                    break
+                except TypeError as sess_te:
+                    msg_te = str(sess_te)
+                    popped = False
+                    for opt_k in ("curl_share", "curl_options", "trust_env"):
+                        if opt_k in sess_kw and opt_k in msg_te:
+                            if opt_k == "curl_share":
+                                _drop_cffi_share()
+                            else:
+                                sess_kw.pop(opt_k, None)
+                            popped = True
+                            break
+                    if not popped:
+                        for opt_k in ("curl_share", "curl_options"):
+                            if opt_k in sess_kw:
+                                if opt_k == "curl_share":
+                                    _drop_cffi_share()
+                                else:
+                                    sess_kw.pop(opt_k, None)
+                                popped = True
+                                break
+                    if not popped:
+                        if "trust_env" in sess_kw:
+                            sess_kw.pop("trust_env", None)
+                            continue
+                        raise
             with sess_ctx as sess:
                 req_headers_clean, merged_cffi_jar = merge_cookie_header_into_jar(req_headers, cookies, url)
                 eff_jar_src = merged_cffi_jar if merged_cffi_jar is not None else cookies
@@ -1305,18 +1337,17 @@ class _HttpSingleAndProbeMixin:
                     set_fn = getattr(getattr(sess, "cookies", None), "set", None)
                     loaded_via_jar = False
                     if callable(set_fn):
-                        req_is_https = urlparse(url).scheme.lower() == "https"
                         try:
                             for ck in jar:
                                 exp = getattr(ck, "expires", None)
                                 if exp is not None and exp < now_ts:
                                     continue
                                 is_sec = bool(getattr(ck, "secure", False))
-                                if is_sec and not req_is_https:
-                                    continue
                                 dom_val = getattr(ck, "domain", "") or ""
                                 path_val = getattr(ck, "path", "/") or "/"
                                 try:
+                                    # Load Secure cookies into libcurl's jar with secure=True regardless of hop-0 scheme
+                                    # so libcurl enforces Secure on HTTP hops and still sends them after http->https redirects.
                                     set_fn(ck.name, ck.value or "", domain=dom_val, path=path_val, secure=is_sec)
                                 except TypeError:
                                     if is_sec:
@@ -1335,7 +1366,8 @@ class _HttpSingleAndProbeMixin:
                         def _match_jar_for(target_u: str) -> dict[str, str] | None:
                             try:
                                 pt = urlparse(target_u)
-                                th = (pt.hostname or "").lower()
+                                raw_th = (pt.hostname or "").lower()
+                                th = _cookie_eff_request_host(raw_th)
                                 tp = pt.path or "/"
                                 t_https = pt.scheme.lower() == "https"
                                 m_ck: dict[str, str] = {}
@@ -1354,7 +1386,7 @@ class _HttpSingleAndProbeMixin:
                                         if th != cdom and not th.endswith("." + cdom):
                                             continue
                                     else:
-                                        if th != cdom:
+                                        if th != cdom and (not raw_th or raw_th != cdom):
                                             continue
                                     cpath = getattr(ck, "path", "/") or "/"
                                     if cpath != "/" and not (tp == cpath or tp.startswith(cpath.rstrip("/") + "/")):
@@ -1393,19 +1425,26 @@ class _HttpSingleAndProbeMixin:
                         except Exception:
                             pass
 
-                def _cffi_call_once(target_u: str, kw: dict[str, Any]) -> Any:
+                def _cffi_call_once(target_u: str, kw: dict[str, Any], *, remote_origin: bool = False) -> Any:
                     try:
                         return sess.get(target_u, **kw)
                     except TypeError as cffi_te:
                         msg = str(cffi_te)
                         kw_fb = dict(kw)
                         changed = False
-                        for opt_kw in ("allow_redirects", "stream_buffer_chunks", "accept_encoding"):
+                        # Never drop allow_redirects=False when remote_origin is True (enforces hop-by-hop SSRF checks)
+                        poppable = (
+                            ("stream_buffer_chunks", "accept_encoding")
+                            if remote_origin
+                            else ("allow_redirects", "stream_buffer_chunks", "accept_encoding")
+                        )
+                        for opt_kw in poppable:
                             if opt_kw in kw_fb and opt_kw in msg:
                                 kw_fb.pop(opt_kw, None)
                                 changed = True
+                                break
                         if changed:
-                            return _cffi_call_once(target_u, kw_fb)
+                            return _cffi_call_once(target_u, kw_fb, remote_origin=remote_origin)
                         return None
 
                 def _cffi_get() -> Any:
@@ -1427,7 +1466,7 @@ class _HttpSingleAndProbeMixin:
                                 hop_kw.pop("cookies", None)
                         if remote_origin:
                             hop_kw["allow_redirects"] = False
-                        r = _cffi_call_once(cur_u, hop_kw)
+                        r = _cffi_call_once(cur_u, hop_kw, remote_origin=remote_origin)
                         if r is None:
                             return None
                         final_u = str(getattr(r, "url", "") or "")
@@ -1640,7 +1679,7 @@ class _HttpSingleAndProbeMixin:
         proxy_url: str | None = None,
         local_address: str | None = None,
     ) -> None:
-        part_path.parent.mkdir(parents=True, exist_ok=True)
+        _fs_mkdir(part_path.parent, parents=True, exist_ok=True)
         attempt = 0
         burst_429_retries = 0
         url_refreshed = False
@@ -1945,16 +1984,19 @@ class _HttpSingleAndProbeMixin:
                         resp_etag = (resp.headers.get("etag") or "").strip()
                         resp_lm = (resp.headers.get("last-modified") or "").strip()
                         resp_accepts_bytes = "bytes" in (resp.headers.get("accept-ranges") or "").lower() or resp.status_code == 206
+                        was_force_no_range = force_no_range
+                        if stale_part_removed and not append_mode:
+                            force_no_range = False
                         if resp_accepts_bytes:
                             supports_range = True
-                        elif force_no_range:
+                        elif was_force_no_range:
                             supports_range = False
                         with self._lock:
                             it_r = self._items.get(download_id)
                             if it_r:
                                 if resp_accepts_bytes and not it_r.supports_range:
                                     it_r.supports_range = True
-                                elif force_no_range and not resp_accepts_bytes:
+                                elif was_force_no_range and not resp_accepts_bytes:
                                     it_r.supports_range = False
                                 if not append_mode and (existing > 0 or had_stale_part):
                                     it_r.downloaded_bytes = 0
@@ -2024,7 +2066,7 @@ class _HttpSingleAndProbeMixin:
                     self._sleep_interruptible(float(attempt), should_stop)
                 except _HtmlResponseError:
                     try:
-                        if part_path.exists() and part_path.stat().st_size == 0:
+                        if _fs_exists(part_path) and _fs_stat(part_path).st_size == 0:
                             _safe_unlink(part_path)
                     except OSError:
                         pass

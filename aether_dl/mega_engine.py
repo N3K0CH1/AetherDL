@@ -27,6 +27,9 @@ from .fs_io import (
     _O_BINARY,
     _WIN_IO_ARGTYPES,
     _WinOverlapped,
+    _fs_exists,
+    _fs_mkdir,
+    _fs_stat,
     _is_disk_full_error,
     _pwrite_all,
     _win_long_fs_path,
@@ -792,7 +795,7 @@ def _stream_mega_parallel(
     fd: int | None = None
     open_flags = os.O_CREAT | os.O_RDWR | (os.O_TRUNC if base_offset == 0 else 0) | _O_BINARY
     try:
-        part_path.parent.mkdir(parents=True, exist_ok=True)
+        _fs_mkdir(part_path.parent, parents=True, exist_ok=True)
         fd = os.open(os.fspath(_win_long_fs_path(part_path)), open_flags, 0o644)
         if preallocate_fn is not None:
             preallocate_fn(fd, total_size)
@@ -1033,7 +1036,7 @@ def _stream_mega_parallel(
                                         raise RuntimeError(f"MEGA stream returned HTTP {resp.status_code}")
                                     cr = resp.headers.get("content-range") or ""
                                     m_cr = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
-                                    if m_cr and int(m_cr.group(1)) != pos:
+                                    if m_cr is None or int(m_cr.group(1)) != pos:
                                         downshift_ev.set()
                                         return
                                     use_raw_m = (
@@ -1241,7 +1244,7 @@ def stream_mega_file(
         iv_nonce = meta["iv_nonce"]
         filename = meta["filename"]
 
-    part_path.parent.mkdir(parents=True, exist_ok=True)
+    _fs_mkdir(part_path.parent, parents=True, exist_ok=True)
     # Try parallel AES-CTR Range streaming for multi-MiB transfers (up to 6 sockets like MEGAsync)
     eff_parallel = max(1, min(int(max_chunks or 1), 6))
     _init_part_long = _win_long_fs_path(part_path)
@@ -1434,8 +1437,9 @@ def stream_mega_file(
                     offset = existing if append else 0
                     mode = "ab" if append else "wb"
                     if offset == 0:
+                        force_full_restart = False
                         try:
-                            pre_restart_sz = part_path.stat().st_size if part_path.exists() else 0
+                            pre_restart_sz = _fs_stat(part_path).st_size if _fs_exists(part_path) else 0
                         except OSError:
                             pre_restart_sz = 0
                         if pre_restart_sz > 0:

@@ -249,7 +249,7 @@ class BridgeProxyMixin:
                 socks_port=port,
                 username=route.username or "",
                 password=route.password or "",
-                remote_dns=(scheme != "socks5"),
+                remote_dns=True,
                 registry=getattr(pm, "_relays", None),
                 lock=getattr(pm, "_relay_lock", None),
             )

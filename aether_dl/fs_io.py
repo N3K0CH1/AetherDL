@@ -271,7 +271,7 @@ def _open_with_win_lock_retry(opener: Callable[[], Any]) -> Any:
             time.sleep(delay)
 
 
-def _win_long_fs_path(path_obj: Path, *, force: bool = False) -> str | Path:
+def _win_long_fs_path(path_obj: Path | str, *, force: bool = False) -> str | Path:
     """Enable `\\\\?\\` extended-length Win32 filesystem access when paths approach MAX_PATH."""
     if os.name != "nt" or "nt" not in sys.builtin_module_names:
         return path_obj
@@ -281,6 +281,56 @@ def _win_long_fs_path(path_obj: Path, *, force: bool = False) -> str | Path:
     if raw.startswith("\\\\"):
         return "\\\\?\\UNC\\" + raw[2:]
     return "\\\\?\\" + raw
+
+
+def _fs_exists(path: Path | str) -> bool:
+    """Long-path-safe `exists()` wrapper supporting Windows >= 260-char paths via `\\\\?\\`."""
+    try:
+        return os.path.exists(_win_long_fs_path(path))
+    except OSError:
+        return False
+
+
+def _fs_is_file(path: Path | str) -> bool:
+    """Long-path-safe `is_file()` wrapper supporting Windows >= 260-char paths via `\\\\?\\`."""
+    try:
+        return os.path.isfile(_win_long_fs_path(path))
+    except OSError:
+        return False
+
+
+def _fs_is_dir(path: Path | str) -> bool:
+    """Long-path-safe `is_dir()` wrapper supporting Windows >= 260-char paths via `\\\\?\\`."""
+    try:
+        return os.path.isdir(_win_long_fs_path(path))
+    except OSError:
+        return False
+
+
+def _fs_is_symlink(path: Path | str) -> bool:
+    """Long-path-safe `is_symlink()` wrapper supporting Windows >= 260-char paths via `\\\\?\\`."""
+    try:
+        return os.path.islink(_win_long_fs_path(path))
+    except OSError:
+        return False
+
+
+def _fs_stat(path: Path | str) -> os.stat_result:
+    """Long-path-safe `os.stat()` wrapper supporting Windows >= 260-char paths via `\\\\?\\`."""
+    return os.stat(_win_long_fs_path(path))
+
+
+def _fs_mkdir(path: Path | str, *, parents: bool = True, exist_ok: bool = True) -> None:
+    """Long-path-safe directory creation supporting Windows >= 260-char paths via `\\\\?\\`."""
+    target = _win_long_fs_path(path)
+    if parents:
+        os.makedirs(target, exist_ok=exist_ok)
+    else:
+        try:
+            os.mkdir(target)
+        except FileExistsError:
+            if not exist_ok or not os.path.isdir(target):
+                raise
 
 
 def _norm_cli_path(path_obj: Path | str) -> str:
@@ -341,6 +391,9 @@ def _safe_rmtree(path: Path | str, *, retries: int = 6, delay: float = 0.04) -> 
     long_target = _win_long_fs_path(target)
     if long_target is not target:
         target = Path(long_target)
+    if target.is_symlink():
+        _safe_unlink(target)
+        return
 
     def _clear_readonly(func: Callable[..., Any], failed_path: str, _exc: Any) -> None:
         try:
@@ -348,13 +401,14 @@ def _safe_rmtree(path: Path | str, *, retries: int = 6, delay: float = 0.04) -> 
             # and descending/removing a read-only dir requires +rwx (0o700, not 0o600).
             if func in (os.unlink, os.remove, os.rmdir):
                 parent = os.path.dirname(failed_path)
-                if parent:
+                if parent and not os.path.islink(parent):
                     try:
                         os.chmod(parent, stat.S_IRWXU)
                     except OSError:
                         pass
-            mode = stat.S_IRWXU if os.path.isdir(failed_path) else (stat.S_IWUSR | stat.S_IRUSR)
-            os.chmod(failed_path, mode)
+            if not os.path.islink(failed_path):
+                mode = stat.S_IRWXU if os.path.isdir(failed_path) else (stat.S_IWUSR | stat.S_IRUSR)
+                os.chmod(failed_path, mode)
             func(failed_path)
         except OSError:
             pass
@@ -449,7 +503,13 @@ def _mark_windows_sparse(fd: int) -> None:
         pass
 
 
-def _fast_preallocate(fd: int, total_bytes: int, *, keep_size: bool = False) -> None:
+def _fast_preallocate(
+    fd: int,
+    total_bytes: int,
+    *,
+    keep_size: bool = False,
+    io_lock: threading.Lock | None = None,
+) -> None:
     """Reserve extents instantly (Linux fallocate, Windows NTFS FSCTL_SET_SPARSE + ftruncate, macOS F_PREALLOCATE).
 
     When `keep_size=True`, allocates contiguous physical blocks on Linux via `FALLOC_FL_KEEP_SIZE` (mode=1)
@@ -503,8 +563,27 @@ def _fast_preallocate(fd: int, total_bytes: int, *, keep_size: bool = False) -> 
             pass
     if keep_size:
         return
-    if sys.platform == "win32" and cur_size < total_bytes:
-        _mark_windows_sparse(fd)
+    if sys.platform == "win32" or os.name == "nt":
+        if io_lock is not None:
+            with io_lock:
+                try:
+                    cur_size = os.fstat(fd).st_size
+                except OSError:
+                    cur_size = 0
+                if cur_size < total_bytes:
+                    _mark_windows_sparse(fd)
+                if cur_size != total_bytes:
+                    try:
+                        os.ftruncate(fd, total_bytes)
+                    except OSError as exc:
+                        if _is_disk_full_error(exc):
+                            raise _InsufficientDiskSpaceError(
+                                f"Not enough disk space to allocate {total_bytes / (1024 * 1024):.1f} MB"
+                            ) from exc
+                        raise
+            return
+        if cur_size < total_bytes:
+            _mark_windows_sparse(fd)
     if cur_size != total_bytes:
         try:
             os.ftruncate(fd, total_bytes)
@@ -519,7 +598,7 @@ def _fast_preallocate(fd: int, total_bytes: int, *, keep_size: bool = False) -> 
 def _allocated_disk_bytes(path: Path) -> int:
     """Return real on-disk allocated bytes (avoiding sparse-file st_size over-reporting)."""
     try:
-        st = path.stat()
+        st = _fs_stat(path)
     except OSError:
         return 0
     st_blocks = getattr(st, "st_blocks", 0)
@@ -564,10 +643,10 @@ def _ensure_disk_space(target_dir: Path, needed_bytes: int, already_allocated: i
     if extra_needed <= 0:
         return
     try:
-        probe_dir = target_dir if target_dir.exists() else target_dir.parent
-        while not probe_dir.exists() and probe_dir != probe_dir.parent:
+        probe_dir = target_dir if _fs_exists(target_dir) else target_dir.parent
+        while not _fs_exists(probe_dir) and probe_dir != probe_dir.parent:
             probe_dir = probe_dir.parent
-        free_bytes = shutil.disk_usage(probe_dir).free
+        free_bytes = shutil.disk_usage(_win_long_fs_path(probe_dir)).free
     except OSError:
         return
     if free_bytes < extra_needed + DISK_HEADROOM_BYTES:
@@ -813,7 +892,7 @@ def _unique_target_path(
     reserved: set[str] | None = None,
 ) -> Path:
     """Return a non-colliding file path in `save_dir` guaranteed to leave headroom for `.aetherpart` (<= 255 UTF-8 bytes)."""
-    save_dir.mkdir(parents=True, exist_ok=True)
+    _fs_mkdir(save_dir, parents=True, exist_ok=True)
     safe_name = sanitize_filename(filename, "download", unquote_name=False)
     max_name_bytes = 255 - len(".aetherpart")
     res_low = reserved or set()
@@ -838,8 +917,8 @@ def _unique_target_path(
     def _is_free(path: Path) -> bool:
         return (
             path.name.lower() not in res_low
-            and not path.exists()
-            and not Path(f"{path}.aetherpart").exists()
+            and not _fs_exists(path)
+            and not _fs_exists(Path(f"{path}.aetherpart"))
         )
 
     candidate = save_dir / safe_name

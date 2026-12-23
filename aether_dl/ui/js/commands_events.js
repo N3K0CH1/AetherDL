@@ -8,7 +8,7 @@
 (() => {
   "use strict";
   const UI = (window.AetherUI = window.AetherUI || {});
-  const { callBackend, state, $, $$, t, canVerifyInApp, joinSavePath, downloadFolderTarget, showToast, closeSelectPortal, closeContextMenu, showContextMenu, closeTelemetryPopover, openTelemetryPopover, updateSetting, pendingGrabNamePromises, isTargetInsideSelection, layoutSettingsMasonry, setSettingsGroup, syncActiveCategoryChips, clearCategoryFilter, resetRemoveConfirm, switchView, handleClearCompletedClick, handleGrabberClearClick, getVisibleGrabbedItems, renderQueueSummary, updateBadges, getActiveSelectTrigger, renderDownloads, renderGrabber, renderHistory, inspectDownload, renderInspector, openArchivePasswordModal, testAllProxies, renderCommandPalette, openCommandPalette, closeCommandPalette, executeCommandPaletteSelection, openQuotasModal, openCapturePromptModal, openBatchGeneratorModal, openAboutModal, openShortcutsModal, openEnginesModal, openUpdaterModal } = UI;
+  const { callBackend, state, $, $$, t, normalizeCategory, canVerifyInApp, joinSavePath, downloadFolderTarget, showToast, closeSelectPortal, closeContextMenu, showContextMenu, closeTelemetryPopover, openTelemetryPopover, updateSetting, pendingGrabNamePromises, isTargetInsideSelection, layoutSettingsMasonry, setSettingsGroup, syncActiveCategoryChips, clearCategoryFilter, resetRemoveConfirm, switchView, handleClearCompletedClick, handleGrabberClearClick, getVisibleGrabbedItems, renderQueueSummary, updateBadges, getActiveSelectTrigger, renderDownloads, renderGrabber, renderHistory, inspectDownload, renderInspector, openArchivePasswordModal, testAllProxies, renderCommandPalette, openCommandPalette, closeCommandPalette, executeCommandPaletteSelection, openQuotasModal, openCapturePromptModal, openBatchGeneratorModal, openAboutModal, openShortcutsModal, openEnginesModal, openUpdaterModal } = UI;
 
   // ---------------- Commands & Event Listeners ----------------
   function syncOmnibarEmptyState() {
@@ -233,6 +233,34 @@
     });
   }
 
+  let pendingCardInspectTimer = null;
+
+  function cancelPendingCardInspect() {
+    if (pendingCardInspectTimer) {
+      clearTimeout(pendingCardInspectTimer);
+      pendingCardInspectTimer = null;
+    }
+  }
+
+  function alignMenuDropdown(menuRoot) {
+    const dd = menuRoot ? menuRoot.querySelector(".menu-dropdown") : null;
+    if (!dd || !dd.style) return dd;
+    dd.style.left = "";
+    dd.style.right = "";
+    const shell = $("#window-shell");
+    if (shell && typeof dd.getBoundingClientRect === "function" && typeof shell.getBoundingClientRect === "function") {
+      const ddRect = dd.getBoundingClientRect();
+      const shellRect = shell.getBoundingClientRect();
+      const ddRight = Number.isFinite(ddRect.right) ? ddRect.right : (ddRect.left || 0) + (ddRect.width || 0);
+      const shellRight = Number.isFinite(shellRect.right) ? shellRect.right : (shellRect.left || 0) + (shellRect.width || 0);
+      if (shellRight > 0 && ddRight > shellRight - 12) {
+        dd.style.left = "auto";
+        dd.style.right = "0";
+      }
+    }
+    return dd;
+  }
+
   function wireNavigationAndLists() {
     // Menu bar triggers & dropdowns (including hover-switch & arrow-key navigation)
     const menuRoots = Array.from($$(".menu-root"));
@@ -242,8 +270,8 @@
         closeAllMenus();
         root.classList.add("open");
         if (btn) btn.setAttribute("aria-expanded", "true");
+        const dd = alignMenuDropdown(root);
         if (focusFirst) {
-          const dd = root.querySelector(".menu-dropdown");
           const firstItem = dd ? dd.querySelector(".menu-action:not(:disabled), .menu-pill:not(:disabled)") : null;
           if (firstItem && typeof firstItem.focus === "function") {
             try { firstItem.focus({ preventScroll: true }); } catch (_) {}
@@ -317,6 +345,7 @@
           if (nextRoot) {
             closeAllMenus();
             nextRoot.classList.add("open");
+            alignMenuDropdown(nextRoot);
             const nb = nextRoot.querySelector(".menu-trigger");
             if (nb) {
               nb.setAttribute("aria-expanded", "true");
@@ -474,9 +503,10 @@
         state.renderedHistorySig = "";
         if (state.activeView === "history") {
           renderHistory();
+          renderDownloads();
         } else {
           if (state.filterCategory !== "all" && state.filterStatus !== "all") {
-            const catItems = state.downloads.filter((d) => d.category === state.filterCategory);
+            const catItems = state.downloads.filter((d) => normalizeCategory(d.category) === state.filterCategory);
             const matchesCurrentStatus = catItems.some((d) => {
               if (state.filterStatus === "active") return ["downloading", "extracting", "seeding"].includes(d.status);
               return d.status === state.filterStatus;
@@ -492,6 +522,7 @@
           }
           switchView("downloads");
           renderDownloads();
+          renderHistory();
         }
       });
     });
@@ -921,6 +952,7 @@
       }
       const actBtn = e.target.closest("[data-dl-act]");
       if (actBtn) {
+        cancelPendingCardInspect();
         e.stopPropagation();
         const id = actBtn.dataset.id;
         const act = actBtn.dataset.dlAct;
@@ -994,7 +1026,28 @@
         ) {
           return;
         }
-        inspectDownload(card.dataset.id, true);
+        const cardId = card.dataset.id;
+        const item = state.downloads.find((d) => d.id === cardId);
+        const isCompleted = !!(item && item.status === "completed");
+        if (isCompleted) {
+          if (e.detail > 1) {
+            cancelPendingCardInspect();
+            return;
+          }
+          if (e.detail === 1) {
+            const originView = state.activeView;
+            cancelPendingCardInspect();
+            pendingCardInspectTimer = setTimeout(() => {
+              pendingCardInspectTimer = null;
+              if (state.activeView === originView && state.downloads.some((d) => d.id === cardId)) {
+                inspectDownload(cardId, true);
+              }
+            }, 220);
+            return;
+          }
+        }
+        cancelPendingCardInspect();
+        inspectDownload(cardId, true);
       }
     });
     dlList.addEventListener("keydown", (e) => {
@@ -1008,10 +1061,12 @@
         e.target.classList.contains("dl-card")
       ) {
         e.preventDefault();
+        cancelPendingCardInspect();
         inspectDownload(e.target.dataset.id, true);
       }
     });
     dlList.addEventListener("dblclick", (e) => {
+      cancelPendingCardInspect();
       if (e.target.closest("[data-dl-act], button, input, select, a")) return;
       const card = e.target.closest(".dl-card[data-id]");
       if (!card) return;
@@ -1031,10 +1086,17 @@
         ((targetEl.tagName === "TEXTAREA") ||
           (targetEl.tagName === "INPUT" && !["checkbox", "radio", "range", "button", "submit", "color"].includes((targetEl.type || "").toLowerCase())));
       if (isTextInput || isTargetInsideSelection(e)) {
+        closeAllMenus();
+        closeSelectPortal();
         closeContextMenu();
+        closeTelemetryPopover();
         return;
       }
       e.preventDefault();
+      closeAllMenus();
+      closeSelectPortal();
+      closeContextMenu();
+      closeTelemetryPopover();
       const card = e.target.closest(".dl-card[data-id]");
       if (card) {
         const item = state.downloads.find((d) => d.id === card.dataset.id);
@@ -1306,6 +1368,7 @@
 
     // Delegated History actions
     $("#history-list").addEventListener("dblclick", (e) => {
+      cancelPendingCardInspect();
       if (e.target.closest("[data-dl-act], button, input, select, a")) return;
       const card = e.target.closest("[data-history-card][data-id]");
       if (!card) return;
@@ -1337,6 +1400,7 @@
       }
       const actBtn = e.target.closest("[data-dl-act]");
       if (actBtn) {
+        cancelPendingCardInspect();
         e.stopPropagation();
         const id = actBtn.dataset.id;
         const act = actBtn.dataset.dlAct;
@@ -1378,7 +1442,24 @@
         ) {
           return;
         }
-        inspectDownload(card.dataset.id, true);
+        if (e.detail > 1) {
+          cancelPendingCardInspect();
+          return;
+        }
+        const cardId = card.dataset.id;
+        if (e.detail === 1) {
+          const originView = state.activeView;
+          cancelPendingCardInspect();
+          pendingCardInspectTimer = setTimeout(() => {
+            pendingCardInspectTimer = null;
+            if (state.activeView === originView && state.downloads.some((d) => d.id === cardId)) {
+              inspectDownload(cardId, true);
+            }
+          }, 220);
+          return;
+        }
+        cancelPendingCardInspect();
+        inspectDownload(cardId, true);
       }
     });
 
@@ -1394,6 +1475,7 @@
         e.target.hasAttribute("data-history-card")
       ) {
         e.preventDefault();
+        cancelPendingCardInspect();
         inspectDownload(e.target.dataset.id, true);
       }
     });
@@ -1620,7 +1702,8 @@
         else state.collapsedPackages.add(pkgName);
         const grp = pkgToggle.closest(".pkg-group");
         if (grp) {
-          const isNowCollapsed = grp.classList.toggle("collapsed");
+          const isNowCollapsed = state.collapsedPackages.has(pkgName);
+          grp.classList.toggle("collapsed", isNowCollapsed);
           pkgToggle.setAttribute("aria-expanded", isNowCollapsed ? "false" : "true");
         }
         return;

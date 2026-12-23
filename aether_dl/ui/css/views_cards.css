@@ -426,6 +426,7 @@ html[data-glow="none"] .dl-card.status-extracting::after {
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-word;
+  -webkit-user-select: text;
   user-select: text;
   cursor: text;
 }
@@ -797,13 +798,14 @@ html[data-theme="light"] .pkg-header:hover {
 .grab-title-wrap {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   min-width: 0;
 }
 
 .grab-name-input {
   flex: 1;
-  min-width: 0;
+  min-width: 140px;
   background: transparent;
   border: 1px solid transparent;
   border-bottom: 1px dashed transparent;
@@ -814,6 +816,7 @@ html[data-theme="light"] .pkg-header:hover {
   font-family: inherit;
   font-size: 14px;
   font-weight: 600;
+  -webkit-user-select: text;
   user-select: text;
   transition: background 0.16s ease, border-color 0.16s ease;
 }
@@ -855,8 +858,8 @@ html[data-theme="light"] .pkg-header:hover {
   min-width: 72px;
   background-position: right 7px center;
   background-size: 12px 12px;
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  line-height: 26px;
 }
 
 .grab-controls .icon-btn {
@@ -1552,6 +1555,7 @@ html[data-theme="light"] .glass-range::-moz-range-thumb {
   font-size: 12.5px;
   overflow-wrap: anywhere;
   word-break: normal;
+  -webkit-user-select: text;
   user-select: text;
 }
 
@@ -1582,6 +1586,7 @@ html[data-theme="light"] .glass-range::-moz-range-thumb {
   background: var(--glass-input-bg);
   border: 1px solid var(--glass-border);
   word-break: break-all;
+  -webkit-user-select: text;
   user-select: text;
 }
 

@@ -8,7 +8,7 @@
 (() => {
   "use strict";
   const UI = (window.AetherUI = window.AetherUI || {});
-  const { callBackend, state, $, $$, cssEsc, esc, t, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatSpeed, formatBitrate, formatEta, formatCountdown, formatDate, renderThumb, categoryIcon, canVerifyInApp, joinSavePath, sameSaveDir, downloadFolderTarget, primaryActionButtonHtml, showToast, closeSelectPortal, getActiveSelectTrigger, engineLabel, enhanceSelect, needsArchivePassword, switchView, renderQueueSummary } = UI;
+  const { callBackend, state, $, $$, cssEsc, esc, t, normalizeCategory, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatSpeed, formatBitrate, formatEta, formatCountdown, formatDate, renderThumb, categoryIcon, canVerifyInApp, joinSavePath, sameSaveDir, downloadFolderTarget, primaryActionButtonHtml, showToast, closeSelectPortal, getActiveSelectTrigger, engineLabel, enhanceSelect, needsArchivePassword, switchView, renderQueueSummary } = UI;
   const openArchivePasswordModal = (...args) => UI.openArchivePasswordModal(...args);
 
   // ---------------- Render Downloads (Flicker-Free In-Place Patching) ----------------
@@ -89,6 +89,7 @@
     const thumbHtml = renderThumb(d);
     const nowSec = Date.now() / 1000;
     const quotaRem = d.status === "paused" && d.quota_reset_at > nowSec ? Math.ceil(d.quota_reset_at - nowSec) : 0;
+    if (quotaRem > 0) state.hasRenderedQuotaTimer = true;
     const quotaChipHtml = quotaRem > 0
       ? `<button type="button" class="chip status-quota-wait clickable" data-dl-act="open-quotas" data-id="${esc(d.id)}" data-quota-reset="${esc(d.quota_reset_at)}" title="Click to view Host Quotas">${esc(t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(quotaRem) }))}</button>`
       : "";
@@ -249,6 +250,7 @@
       const quotaRem = d.status === "paused" && d.quota_reset_at > nowSec ? Math.ceil(d.quota_reset_at - nowSec) : 0;
       const existingQBtn = qWrap.querySelector("button[data-quota-reset]");
       if (quotaRem > 0) {
+        state.hasRenderedQuotaTimer = true;
         const qText = t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(quotaRem) });
         if (existingQBtn) {
           existingQBtn.dataset.quotaReset = String(d.quota_reset_at);
@@ -372,7 +374,7 @@
     const q = state.searchDownloads.trim().toLowerCase();
     const queueRanks = getQueuedRankMap();
     const list = state.downloads.filter((d) => {
-      if (state.filterCategory !== "all" && d.category !== state.filterCategory) return false;
+      if (state.filterCategory !== "all" && normalizeCategory(d.category) !== state.filterCategory) return false;
       if (state.filterStatus === "active" && !["downloading", "extracting", "seeding"].includes(d.status)) return false;
       if (state.filterStatus === "queued" && d.status !== "queued") return false;
       if (state.filterStatus === "paused" && d.status !== "paused") return false;
@@ -692,11 +694,11 @@
       }
     }
 
-    const structSig = `${state.lastAppliedEffLang}|${gq}|${state.grabbed.length > 1 ? "M" : "S"}|` +
+    const structSig = `${state.lastAppliedEffLang}|${gq}|${state.grabbed.length > 1 ? "M" : "S"}|${state.settings.download_dir || ""}|` +
       Array.from(groups.entries()).map(([pkgName, items]) => {
-        const collapsed = state.collapsedPackages.has(pkgName) ? "1" : "0";
-        return `${pkgName}#${collapsed}:` + items.map((g) => [
-          g.id, g.status, g.filename, g.selected_format, g.selected_container, g.selected_codec,
+        return `${pkgName}:` + items.map((g) => [
+          g.id, g.status, g.filename, g.url, g.category, g.engine, g.can_open_browser ? 1 : 0,
+          g.is_live ? 1 : 0, g.was_live ? 1 : 0, g.selected_format, g.selected_container, g.selected_codec,
           g.live_from_start ? 1 : 0, g.size_bytes, g.size_estimated ? 1 : 0, g.save_dir, g.error, g.route_id, g.route_label,
           g.speed_tier, g.bitrate_kbps, g.fps, g.duration, g.thumbnail,
           (g.formats || []).map((f) => `${f.id}:${f.label || ""}:${f.available === false ? 0 : 1}`).join(","),
@@ -719,7 +721,7 @@
       return;
     }
     if (!force && container.dataset && container.dataset.structSig === structSig && container.children && container.children.length > 0) {
-      // Only selection checkboxes / package selection summary changed: patch in place to preserve focus & scroll!
+      // Only selection checkboxes / package selection summary / collapse state changed: patch in place to preserve focus & scroll!
       const byId = new Map(visibleGrabbed.map((g) => [g.id, g]));
       container.querySelectorAll("[data-grab-sel]").forEach((chk) => {
         const g = byId.get(chk.dataset.grabSel);
@@ -727,6 +729,13 @@
       });
       for (const [pkgName, items] of groups.entries()) {
         if (items.length <= 1) continue;
+        const isCollapsed = state.collapsedPackages.has(pkgName);
+        const pkgGrp = container.querySelector(`.pkg-group[data-pkg="${cssEsc(pkgName)}"]`);
+        if (pkgGrp) {
+          pkgGrp.classList.toggle("collapsed", isCollapsed);
+          const pkgHdr = pkgGrp.querySelector("[data-pkg-toggle]");
+          if (pkgHdr) pkgHdr.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+        }
         const readyItems = items.filter((i) => i.status !== "error");
         const selectedInPkg = readyItems.filter((i) => i.selected).length;
         const allChecked = readyItems.length > 0 && selectedInPkg === readyItems.length;
@@ -767,7 +776,7 @@
     const q = state.searchHistory.trim().toLowerCase();
     const allCompleted = state.downloads.filter((d) => d.status === "completed");
     const completed = allCompleted.filter((d) => {
-      if (state.filterCategory !== "all" && d.category !== state.filterCategory) return false;
+      if (state.filterCategory !== "all" && normalizeCategory(d.category) !== state.filterCategory) return false;
       if (q && !String(d.filename || "").toLowerCase().includes(q) && !String(d.package_name || "").toLowerCase().includes(q)) return false;
       return true;
     });
@@ -1055,6 +1064,7 @@
         engineMetaEl.textContent = `${engineLabel(item)}${qualSuffix}`;
       }
       if (quotaChipEl && hasQuotaInsp) {
+        state.hasRenderedQuotaTimer = true;
         quotaChipEl.dataset.quotaReset = String(item.quota_reset_at);
         const qText = t("dl.card.resets_in", "Resets in {time}", { time: formatCountdown(quotaRemInsp) });
         if (quotaChipEl.textContent !== qText) quotaChipEl.textContent = qText;
@@ -1166,6 +1176,7 @@
            <div class="insp-value" id="insp-error-val" style="color:var(--accent-rose)">${esc(redactProxyDisplay(item.error || ""))}</div>
          </div>`;
 
+    if (hasQuotaInsp) state.hasRenderedQuotaTimer = true;
     const quotaBlock = hasQuotaInsp
       ? `<div class="insp-block" id="insp-quota-block">
            <div class="insp-block-head">

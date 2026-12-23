@@ -222,7 +222,8 @@ class TestWindowsPlatformUtilsAndCookies(unittest.TestCase):
                 self.assertTrue(pu_mod.reveal_in_file_manager(target_file))
                 popen_mock.assert_called_once()
                 cmd_args = popen_mock.call_args[0][0]
-                self.assertEqual(cmd_args, ["explorer.exe", "/select,", str(target_file.resolve())])
+                self.assertEqual(cmd_args[1:], ["/select,", str(target_file.resolve())])
+                self.assertTrue(cmd_args[0].lower().endswith("explorer.exe"), cmd_args[0])
                 self.assertEqual(
                     popen_mock.call_args[1].get("creationflags"),
                     pu_mod.CREATE_NO_WINDOW,
@@ -468,7 +469,7 @@ class TestWinAetherWindowAndSingleInstanceIPC(unittest.TestCase):
                             time.sleep(0.02)
                         self.assertTrue(toast_run.called)
                         ps_args = toast_run.call_args[0][0]
-                        self.assertEqual(ps_args[0], "powershell.exe")
+                        self.assertTrue(ps_args[0].lower().endswith("powershell.exe"), ps_args[0])
                         self.assertNotIn("calc.exe", " ".join(ps_args))
                         ps_env = toast_run.call_args[1]["env"]
                         self.assertEqual(ps_env["AETHER_NOTIF_TITLE"], "Complete $(calc.exe)")

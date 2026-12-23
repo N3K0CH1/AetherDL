@@ -89,23 +89,24 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed (exit code $LASTEXITCODE)" }
           if (Test-Path -LiteralPath "requirements-windows.txt") {
             python -m pip install -r requirements-windows.txt
           } else {
             python -m pip install -r requirements.txt
           }
+          if ($LASTEXITCODE -ne 0) { throw "pip install failed (exit code $LASTEXITCODE)" }
 
       - name: Check Python bytecode
         shell: pwsh
         run: |
           python -W error -m compileall -q aether_dl tests
+          if ($LASTEXITCODE -ne 0) { throw "compileall failed (exit code $LASTEXITCODE)" }
 
       - name: Verify frontend JS syntax (Node.js)
         shell: pwsh
         run: |
-          node --check aether_dl/ui/i18n.js
-          node --check aether_dl/ui/app.js
-          $JsFiles = @(Get-ChildItem -Path "aether_dl/ui", "aether_dl/capture/js" -Filter "*.js" -Recurse | Where-Object { $_.Name -notin @("i18n.js", "app.js") } | Select-Object -ExpandProperty FullName)
+          $JsFiles = @("aether_dl/ui/i18n.js", "aether_dl/ui/app.js") + @(Get-ChildItem -Path "aether_dl/ui", "aether_dl/capture/js" -Filter "*.js" -Recurse | Where-Object { $_.Name -notin @("i18n.js", "app.js") } | Select-Object -ExpandProperty FullName)
           foreach ($JsPath in $JsFiles) {
             node --check $JsPath
             if ($LASTEXITCODE -ne 0) { throw "node --check failed for $JsPath" }

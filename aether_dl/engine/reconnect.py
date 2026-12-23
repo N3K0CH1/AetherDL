@@ -336,7 +336,7 @@ class _ReconnectMixin:
                             timed_out = True
                             break
             finally:
-                if cancelled or timed_out:
+                if cancelled or timed_out or proc.poll() is None:
                     self._kill_process_tree(proc)
                 if self._reconnect_proc is proc:
                     self._reconnect_proc = None

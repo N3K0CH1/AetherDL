@@ -564,6 +564,7 @@
       if (scheme !== 'http:' && scheme !== 'https:') return false;
       const th = (u.hostname || '').toLowerCase();
       if (!th || isAdHost(th)) return false;
+      if (isInternalHost(th) && !isInternalHost(locHost)) return false;
       const pLow = (u.pathname || '/').toLowerCase();
       if (DISALLOWED_PATH_RE.test(pLow)) return false;
       if (sameFamily(th, locHost)) return true;

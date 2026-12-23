@@ -156,13 +156,19 @@ def _is_loopback_host(host: str) -> bool:
         return True
     try:
         ip = ipaddress.ip_address(h)
-        if ip.is_loopback:
+        if ip.is_loopback or ip.is_unspecified:
             return True
         mapped = getattr(ip, "ipv4_mapped", None)
-        if mapped is not None and mapped.is_loopback:
+        if mapped is not None and (mapped.is_loopback or mapped.is_unspecified):
             return True
     except ValueError:
-        pass
+        if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}", h):
+            try:
+                packed = socket.inet_aton(h)
+                if packed[0] == 127 or packed == b"\x00\x00\x00\x00":
+                    return True
+            except OSError:
+                pass
     return False
 
 
@@ -1430,7 +1436,7 @@ def ensure_chromium_proxy_endpoint(
             "socks_port": port,
             "username": username,
             "password": password,
-            "remote_dns": (scheme != "socks5"),
+            "remote_dns": True,
         }
         if registry is not None:
             relay_kwargs["registry"] = registry

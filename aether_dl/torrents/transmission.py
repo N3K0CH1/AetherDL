@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import base64
+import json
+import os
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -43,6 +46,8 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
         self._port = 0
         self._rpc_url = ""
         self._session_id = ""
+        self._rpc_user = ""
+        self._rpc_pass = ""
         self._tmp_dir: str = ""
         self._meta_times: dict[str, tuple[Any, ...]] = {}
         self._enable_dht = True
@@ -83,9 +88,42 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                 self._port = _free_port()
                 self._rpc_url = f"http://127.0.0.1:{self._port}/transmission/rpc"
                 self._session_id = ""
+                self._rpc_user = f"aether-{secrets.token_hex(6)}"
+                self._rpc_pass = secrets.token_urlsafe(24)
                 if self._tmp_dir:
                     _safe_rmtree(self._tmp_dir)
                 self._tmp_dir = tempfile.mkdtemp(prefix="aether-tr-")
+                tr_settings_path = _safe_host_path(self._tmp_dir) / "settings.json"
+                tr_settings_data = (
+                    json.dumps(
+                        {
+                            "rpc-enabled": True,
+                            "rpc-bind-address": "127.0.0.1",
+                            "rpc-port": self._port,
+                            "rpc-authentication-required": True,
+                            "rpc-username": self._rpc_user,
+                            "rpc-password": self._rpc_pass,
+                            "rpc-whitelist-enabled": True,
+                            "rpc-whitelist": "127.0.0.1",
+                            "rpc-host-whitelist-enabled": True,
+                            "rpc-host-whitelist": "127.0.0.1,localhost",
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                if os.name != "nt":
+                    s_fd = os.open(os.fspath(tr_settings_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        os.write(s_fd, tr_settings_data)
+                    finally:
+                        os.close(s_fd)
+                    try:
+                        os.chmod(tr_settings_path, 0o600)
+                    except OSError:
+                        pass
+                else:
+                    tr_settings_path.write_bytes(tr_settings_data)
                 if enable_dht:
                     dht_cache = _tr_dht_cache_path()
                     if dht_cache.exists() and dht_cache.stat().st_size > 0:
@@ -102,7 +140,6 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
                     str(self._port),
                     "--config-dir",
                     _normalize_daemon_save_dir(self._tmp_dir),
-                    "--no-auth",
                     "--allowed",
                     "127.0.0.1",
                     "--peerport",
@@ -179,7 +216,14 @@ class TransmissionRpcManager(_PooledHttpRpcMixin):
             for _ in range(3):
                 with self._lock:
                     sid = self._session_id
-                headers = {"X-Transmission-Session-Id": sid} if sid else {}
+                    rpc_user = self._rpc_user
+                    rpc_pass = self._rpc_pass
+                headers: dict[str, str] = {}
+                if sid:
+                    headers["X-Transmission-Session-Id"] = sid
+                if rpc_user or rpc_pass:
+                    auth_tok = base64.b64encode(f"{rpc_user}:{rpc_pass}".encode("utf-8")).decode("ascii")
+                    headers["Authorization"] = f"Basic {auth_tok}"
                 resp = client.post(self._rpc_url, json=payload, headers=headers)
                 if resp.status_code == 409:
                     with self._lock:

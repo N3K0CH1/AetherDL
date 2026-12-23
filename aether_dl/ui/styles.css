@@ -216,8 +216,8 @@ html[data-glow="none"] .dl-card[data-status="downloading"] .progress-fill::befor
 #view-downloads .toolbar-right .custom-select-trigger.compact {
   height: 32px;
   padding: 0 26px 0 10px;
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  line-height: 30px;
 }
 
 #view-downloads .toolbar-right .glass-btn {
@@ -318,6 +318,7 @@ html[data-theme="light"] .engines-platform-title {
   background: rgba(8, 13, 28, 0.92);
   border: 1px solid rgba(56, 189, 248, 0.34);
   color: #bae6fd;
+  -webkit-user-select: text;
   user-select: text;
 }
 
@@ -332,6 +333,7 @@ html[data-theme="light"] .engines-cli-code {
   font-family: var(--font-mono);
   font-size: 11px;
   color: #bae6fd;
+  -webkit-user-select: text;
   user-select: text;
 }
 
@@ -625,42 +627,6 @@ html[data-theme="light"] .menu-pill.active {
   }
 }
 
-@media (max-width: 980px) {
-  .menu-brand {
-    padding-right: 4px;
-    margin-right: 1px;
-  }
-  .capture-assistant-pill .cap-pill-label {
-    display: none;
-  }
-  .capture-assistant-pill:not(.hidden) ~ #top-speed-pill {
-    padding: 4px 7px;
-    font-size: 11px;
-  }
-  .omnibar-paste-btn > span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-  }
-  .omnibar-paste-btn {
-    position: relative;
-    padding-left: 9px;
-    padding-right: 9px;
-  }
-}
-
-@media (max-width: 860px) {
-  .menu-brand {
-    display: none;
-  }
-  .capture-assistant-pill .cap-pill-countdown {
-    display: none;
-  }
-}
-
 /* Menubar: keep the frameless window controls on-screen at 960-1120px (verbose locales,
    active capture pill). Brand text and menu padding compact early; while the capture
    pill is visible the speed pill drops its "Idle / N active" text (tooltip keeps it). */
@@ -773,6 +739,42 @@ html[data-theme="light"] .menu-pill.active {
   .cmd-trigger-kbd {
     padding: 1px 4px;
     font-size: 9.5px;
+  }
+}
+
+@media (max-width: 980px) {
+  .menu-brand {
+    padding-right: 4px;
+    margin-right: 1px;
+  }
+  .capture-assistant-pill .cap-pill-label {
+    display: none;
+  }
+  .capture-assistant-pill:not(.hidden) ~ #top-speed-pill {
+    padding: 4px 7px;
+    font-size: 11px;
+  }
+  .omnibar-paste-btn > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .omnibar-paste-btn {
+    position: relative;
+    padding-left: 9px;
+    padding-right: 9px;
+  }
+}
+
+@media (max-width: 860px) {
+  .menu-brand {
+    display: none;
+  }
+  .capture-assistant-pill .cap-pill-countdown {
+    display: none;
   }
 }
 

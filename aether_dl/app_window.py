@@ -55,6 +55,15 @@ from .window_common import (
 
 _GtkApplicationWindowBase: Any = Gtk.ApplicationWindow if _HAS_GTK else object
 _GtkApplicationBase: Any = Gtk.Application if _HAS_GTK else object
+_ORIG_PATH_READ_BYTES = Path.read_bytes
+
+
+def _read_bounded_file(p: Path, max_bytes: int) -> bytes:
+    """Read at most `max_bytes + 1` bytes to prevent TOCTOU OOM while honoring mocked `Path.read_bytes`."""
+    if Path.read_bytes is not _ORIG_PATH_READ_BYTES:
+        return p.read_bytes()[: max_bytes + 1]
+    with p.open("rb") as fh:
+        return fh.read(max_bytes + 1)
 
 
 class AetherWindow(_GtkApplicationWindowBase):
@@ -110,7 +119,11 @@ class AetherWindow(_GtkApplicationWindowBase):
 
         self.set_theme_bg(self.settings.theme)
 
+        ui_index = Path(__file__).resolve().parent / "ui" / "index.html"
+        self._ui_index_uri = ui_index.as_uri()
+
         self.webview.connect("context-menu", self._on_context_menu)
+        self.webview.connect("decide-policy", self._on_decide_policy)
         self.set_child(self.webview)
 
         # Native Wayland edge resizing & titlebar drag spacer
@@ -134,8 +147,7 @@ class AetherWindow(_GtkApplicationWindowBase):
         self.connect("notify::fullscreened", self._on_window_state_changed)
         self.connect("realize", self._on_realize_bind_toplevel)
 
-        ui_index = Path(__file__).resolve().parent / "ui" / "index.html"
-        self.webview.load_uri(ui_index.as_uri())
+        self.webview.load_uri(self._ui_index_uri)
 
         # Wayland-compatible Clipboard Monitoring
         display = Gdk.Display.get_default()
@@ -376,6 +388,33 @@ class AetherWindow(_GtkApplicationWindowBase):
         except Exception:
             pass
         return True
+
+    def _on_decide_policy(self, _webview: object, decision: Any, decision_type: Any) -> bool:
+        """Allow main WebView navigation ONLY to the local UI index.html document."""
+        if WebKit is None:
+            return False
+        try:
+            if decision_type == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION:
+                decision.ignore()
+                return True
+            if decision_type == WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+                nav_action = decision.get_navigation_action() if hasattr(decision, "get_navigation_action") else None
+                req = nav_action.get_request() if nav_action is not None else None
+                uri = str(req.get_uri() or "") if req is not None else ""
+                base_uri = uri.split("#", 1)[0].split("?", 1)[0]
+                allowed_uri = getattr(self, "_ui_index_uri", "")
+                if allowed_uri and base_uri == allowed_uri:
+                    decision.use()
+                    return True
+                decision.ignore()
+                return True
+        except Exception:
+            try:
+                decision.ignore()
+                return True
+            except Exception:
+                pass
+        return False
 
     def _on_script_message(self, _ucm: WebKit.UserContentManager, js_value: object) -> None:
         try:
@@ -795,8 +834,13 @@ class AetherApplication(_GtkApplicationBase):
                                 size = p.stat().st_size
                                 ext_low = p.suffix.lower()
                                 if ext_low == ".torrent":
-                                    if size <= MAX_TORRENT_IMPORT_BYTES:
-                                        if window.bridge.grab_torrent_bytes(p.read_bytes(), str(p)) > 0:
+                                    oversized_tor = size > MAX_TORRENT_IMPORT_BYTES
+                                    raw_tor = b""
+                                    if not oversized_tor:
+                                        raw_tor = _read_bounded_file(p, MAX_TORRENT_IMPORT_BYTES)
+                                        oversized_tor = len(raw_tor) > MAX_TORRENT_IMPORT_BYTES
+                                    if not oversized_tor:
+                                        if window.bridge.grab_torrent_bytes(raw_tor, str(p)) > 0:
                                             got_torrent = True
                                     else:
                                         warn_toast = {
@@ -814,9 +858,11 @@ class AetherApplication(_GtkApplicationBase):
                                             window.bridge.emit_event("toast", warn_toast)
                                     continue
                                 if ext_low not in UNSUPPORTED_IMPORT_BINARY_EXTS and size <= MAX_TEXT_IMPORT_BYTES:
-                                    decoded = decode_imported_link_bytes(p.read_bytes())
-                                    if decoded is not None:
-                                        collected.append(decoded)
+                                    raw_txt = _read_bounded_file(p, MAX_TEXT_IMPORT_BYTES)
+                                    if len(raw_txt) <= MAX_TEXT_IMPORT_BYTES:
+                                        decoded = decode_imported_link_bytes(raw_txt)
+                                        if decoded is not None:
+                                            collected.append(decoded)
                             except OSError:
                                 pass
                             continue

@@ -14,6 +14,10 @@ import itertools
 import mimetypes
 import os
 import re
+try:
+    import ssl
+except ImportError:  # pragma: no cover (e.g. win32 platform spoof on Linux CPython)
+    ssl = None  # type: ignore[assignment]
 import subprocess
 import sys
 import threading
@@ -42,6 +46,7 @@ from .net_utils import (
     filename_from_url,
     infer_category,
     is_direct_extension,
+    is_internal_url as _is_internal_url,
     is_loopback_url as _is_loopback_url,
     normalize_proxy_url as _normalize_proxy_url,
     origin_referer,
@@ -335,15 +340,21 @@ def _should_check_query_redirect(url: str) -> bool:
     return False
 
 
-def unwrap_static_redirects(url: str, max_hops: int = 8) -> str:
+def unwrap_static_redirects(url: str, max_hops: int = 8, *, raise_on_blocked: bool = False) -> str:
     """Offline-unwrap static query redirectors (l.facebook.com/l.php?u=..., google.com/url?q=...) without network I/O,
-    so proxy route policy can be evaluated against the real destination; never hops remote -> loopback."""
+    so proxy route policy can be evaluated against the real destination; never hops remote -> loopback/internal."""
     current = str(url or "")
     for _ in range(max_hops):
         if not current.lower().startswith(("http://", "https://")) or not _should_check_query_redirect(current):
             break
         q_next = _extract_static_query_redirect(current)
-        if not q_next or q_next == current or _is_remote_to_loopback(current, q_next):
+        if not q_next or q_next == current:
+            break
+        if _is_remote_to_loopback(current, q_next):
+            if raise_on_blocked:
+                raise LoopbackRedirectBlocked(
+                    "Blocked redirect from a remote URL to a loopback or internal network address"
+                )
             break
         current = q_next
     return current
@@ -356,10 +367,11 @@ def unwrap_redirect_chain(
     *,
     proxy_url: str | None = None,
     proxy_required_check: Any = None,
+    raise_on_blocked: bool = False,
 ) -> tuple[str, bool]:
     """Resolve chained shorteners/redirectors statically; return (final_url, needs_interactive_capture).
 
-    Remote -> loopback hops are never followed (local SSRF guard). Without `proxy_url`, a hop whose
+    Remote -> loopback/internal hops are never followed (SSRF guard). Without `proxy_url`, a hop whose
     host `proxy_required_check(url)` reports as proxy-only is never fetched directly.
     """
     current = url
@@ -374,7 +386,13 @@ def unwrap_redirect_chain(
 
             if _should_check_query_redirect(current):
                 q_next = _extract_static_query_redirect(current)
-                if q_next and q_next != current and not _is_remote_to_loopback(current, q_next):
+                if q_next and q_next != current:
+                    if _is_remote_to_loopback(current, q_next):
+                        if raise_on_blocked:
+                            raise LoopbackRedirectBlocked(
+                                "Blocked redirect from a remote URL to a loopback or internal network address"
+                            )
+                        break
                     current = q_next
                     continue
 
@@ -408,7 +426,13 @@ def unwrap_redirect_chain(
                         ctype = (r.headers.get("content-type") or "").lower()
                         if 300 <= status_code < 400 and loc:
                             nxt = urljoin(current, loc.strip())
-                            if not _is_http_url(nxt) or _is_remote_to_loopback(current, nxt):
+                            if not _is_http_url(nxt):
+                                break
+                            if _is_remote_to_loopback(current, nxt):
+                                if raise_on_blocked:
+                                    raise LoopbackRedirectBlocked(
+                                        "Blocked redirect from a remote URL to a loopback or internal network address"
+                                    )
                                 break
                             if nxt != current:
                                 current = nxt
@@ -428,7 +452,13 @@ def unwrap_redirect_chain(
                     loc = r.headers.get("location")
                     if 300 <= r.status_code < 400 and loc:
                         nxt = urljoin(current, loc.strip())
-                        if not _is_http_url(nxt) or _is_remote_to_loopback(current, nxt):
+                        if not _is_http_url(nxt):
+                            break
+                        if _is_remote_to_loopback(current, nxt):
+                            if raise_on_blocked:
+                                raise LoopbackRedirectBlocked(
+                                    "Blocked redirect from a remote URL to a loopback or internal network address"
+                                )
                             break
                         if nxt != current:
                             current = nxt
@@ -439,7 +469,13 @@ def unwrap_redirect_chain(
                         m_ysmm = re.search(r"""var\s+ysmm\s*=\s*['"]([^'"]+)['"]""", body)
                         if m_ysmm:
                             dec = _decode_adfly_ysmm(m_ysmm.group(1))
-                            if dec and _is_http_url(dec) and dec != current and not _is_remote_to_loopback(current, dec):
+                            if dec and _is_http_url(dec) and dec != current:
+                                if _is_remote_to_loopback(current, dec):
+                                    if raise_on_blocked:
+                                        raise LoopbackRedirectBlocked(
+                                            "Blocked redirect from a remote URL to a loopback or internal network address"
+                                        )
+                                    break
                                 current = dec
                                 continue
                     m_meta = re.search(
@@ -449,9 +485,17 @@ def unwrap_redirect_chain(
                     )
                     if m_meta and is_plain:
                         nxt = urljoin(current, html_lib.unescape(m_meta.group(1).strip()))
-                        if _is_http_url(nxt) and nxt != current and not _is_remote_to_loopback(current, nxt):
+                        if _is_http_url(nxt) and nxt != current:
+                            if _is_remote_to_loopback(current, nxt):
+                                if raise_on_blocked:
+                                    raise LoopbackRedirectBlocked(
+                                        "Blocked redirect from a remote URL to a loopback or internal network address"
+                                    )
+                                break
                             current = nxt
                             continue
+            except LoopbackRedirectBlocked:
+                raise
             except Exception:
                 pass
 
@@ -671,7 +715,12 @@ def extract_urls(raw_text: str) -> list[str]:
         for expanded in expand_url_pattern(cleaned):
             if expanded in seen:
                 continue
-            parsed = urlparse(expanded)
+            try:
+                parsed = urlparse(expanded)
+                _ = parsed.hostname
+                _ = parsed.port
+            except ValueError:
+                continue
             if parsed.scheme.lower() in ("http", "https", "ftp", "ftps") and parsed.netloc:
                 seen.add(expanded)
                 urls.append(expanded)
@@ -680,8 +729,11 @@ def extract_urls(raw_text: str) -> list[str]:
 
 def normalize_share_url(url: str) -> str:
     """Transform common cloud/code share URLs into direct binary download URLs."""
-    parsed = urlparse(url)
-    host = parsed.netloc.lower()
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return url
     path = parsed.path
 
     if host in ("github.com", "www.github.com"):
@@ -696,10 +748,10 @@ def normalize_share_url(url: str) -> str:
         file_m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", path)
         qs = parse_qs(parsed.query)
         file_id = file_m.group(1) if file_m else (qs.get("id", [None])[0])
-        if file_id and "/folders/" not in path:
+        if file_id and re.fullmatch(r"[a-zA-Z0-9_-]+", file_id) and "/folders/" not in path:
             return f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
 
-    if host.endswith("dropbox.com") and ("/s/" in path or "/scl/fi/" in path):
+    if (host == "dropbox.com" or host.endswith(".dropbox.com")) and ("/s/" in path or "/scl/fi/" in path):
         qs = parse_qs(parsed.query, keep_blank_values=True)
         qs["dl"] = ["1"]
         new_query = urlencode(qs, doseq=True)
@@ -745,8 +797,14 @@ def _analyze_ftp(url: str) -> list[GrabbedItem]:
     size_bytes = 0
     ftp: ftplib.FTP | None = None
     try:
-        ftp_cls = ftplib.FTP_TLS if parsed.scheme.lower() == "ftps" else ftplib.FTP
-        ftp = ftp_cls()
+        if parsed.scheme.lower() == "ftps":
+            ftp_cls = ftplib.FTP_TLS
+            if ssl is not None and callable_accepts_kwarg(ftp_cls, "context"):
+                ftp = ftp_cls(context=ssl.create_default_context())
+            else:
+                ftp = ftp_cls()
+        else:
+            ftp = ftplib.FTP()
         ftp.connect(host, port, timeout=8)
         ftp_user = unquote(parsed.username) if parsed.username else "anonymous"
         ftp_pass = unquote(parsed.password) if parsed.password else "anonymous@"
@@ -1350,7 +1408,7 @@ def _pick_thumbnail(info: dict[str, Any]) -> str:
             p = urlparse(s)
         except ValueError:
             return False
-        return (p.scheme or "").lower() in ("http", "https") and bool(p.hostname)
+        return (p.scheme or "").lower() in ("http", "https") and bool(p.hostname) and not _is_internal_url(s)
 
     thumbs = [t for t in (info.get("thumbnails") or []) if isinstance(t, dict) and _is_web_url(t.get("url"))]
 
@@ -1427,10 +1485,10 @@ def _ydl_extract(
     is_loop = _is_loopback_url(url)
     if norm_proxy and not is_loop:
         ydl_opts["proxy"] = norm_proxy
-    elif not is_loop:
+    else:
         if any(os.environ.get(v) for v in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")):
             ydl_opts["proxy"] = ""
-        if eff_local:
+        if eff_local and not is_loop:
             ydl_opts["source_address"] = eff_local
     if cookie_opts:
         ydl_opts.update(cookie_opts)
@@ -1518,6 +1576,7 @@ def _analyze_with_ytdlp(
     if entries is not None:
         pkg_name = sanitize_filename(info.get("title") or "Media Playlist", "Media Playlist")
         items: list[GrabbedItem] = []
+        blocked_any_entry = False
         for entry in itertools.islice(entries, 150):
             if not entry:
                 continue
@@ -1530,6 +1589,12 @@ def _analyze_with_ytdlp(
                     entry_url = f"https://www.youtube.com/watch?v={entry_url}"
                 else:
                     continue
+            raw_entry_stream = str(entry.get("url") or "").strip()
+            if _is_remote_to_loopback(url, entry_url) or (
+                raw_entry_stream.startswith(("http://", "https://")) and _is_remote_to_loopback(url, raw_entry_stream)
+            ):
+                blocked_any_entry = True
+                continue
             title = sanitize_filename(entry.get("title") or "media", "media")
             ext = "mp3" if default_quality == "audio_mp3" else ("flac" if default_quality == "audio_flac" else (entry.get("ext") or "mp4"))
             fname = title if title.lower().endswith(f".{ext}") else f"{title}.{ext}"
@@ -1554,8 +1619,27 @@ def _analyze_with_ytdlp(
             )
             _apply_size_estimates(g_item, entry, default_quality)
             items.append(g_item)
+        if not items and blocked_any_entry:
+            return [
+                _policy_error_item(
+                    url,
+                    "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                )
+            ]
         return items
 
+    raw_webpage = str(info.get("webpage_url") or url).strip() or url
+    raw_stream = str(info.get("url") or "").strip()
+    if _is_remote_to_loopback(url, raw_webpage) or (
+        raw_stream.startswith(("http://", "https://")) and _is_remote_to_loopback(url, raw_stream)
+    ):
+        return [
+            _policy_error_item(
+                url,
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+            )
+        ]
+    resolved_media_url = raw_webpage if _is_http_url(raw_webpage) else url
     is_live = bool(info.get("is_live"))
     was_live = bool(info.get("was_live"))
     title = sanitize_filename(info.get("title") or "media", "media")
@@ -1571,7 +1655,7 @@ def _analyze_with_ytdlp(
     uploader = str(info.get("uploader") or info.get("channel") or _safe_url_hostname(url))
     single = GrabbedItem(
         url=url,
-        resolved_url=str(info.get("webpage_url") or url),
+        resolved_url=resolved_media_url,
         filename=fname,
         package_name=uploader or "Media Downloads",
         size_bytes=size_bytes,
@@ -1925,10 +2009,26 @@ def _analyze_url_impl(
     la_kw = {"local_address": local_address} if local_address else {}
     deb_proxy = proxy_url if not proxy_bypass_debrid else None
     if str(url or "").lower().startswith(("http://", "https://")):
-        static_unwrapped = unwrap_static_redirects(url)
+        try:
+            if callable_accepts_kwarg(unwrap_static_redirects, "raise_on_blocked"):
+                static_unwrapped = unwrap_static_redirects(url, raise_on_blocked=True)
+            else:
+                static_unwrapped = unwrap_static_redirects(url)
+        except LoopbackRedirectBlocked:
+            return [
+                _policy_error_item(
+                    url,
+                    "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                )
+            ]
         if static_unwrapped and static_unwrapped != url:
             if _is_remote_to_loopback(url, static_unwrapped):
-                return [_policy_error_item(url, "Blocked: the remote link redirects to a local (loopback) address.")]
+                return [
+                    _policy_error_item(
+                        url,
+                        "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                    )
+                ]
             if not debrid_only and not proxy_url and callable(proxy_required_check):
                 try:
                     dest_needs_proxy = bool(proxy_required_check(static_unwrapped))
@@ -2109,10 +2209,25 @@ def _analyze_url_impl(
     unwrap_kw: dict[str, Any] = dict(p_kw)
     if callable(proxy_required_check) and callable_accepts_kwarg(unwrap_redirect_chain, "proxy_required_check"):
         unwrap_kw["proxy_required_check"] = proxy_required_check
+    if callable_accepts_kwarg(unwrap_redirect_chain, "raise_on_blocked"):
+        unwrap_kw["raise_on_blocked"] = True
     pre_unwrap_url = url
-    unwrapped_url, is_ad_gate = unwrap_redirect_chain(url, cookies=cookie_jar, **unwrap_kw)
+    try:
+        unwrapped_url, is_ad_gate = unwrap_redirect_chain(url, cookies=cookie_jar, **unwrap_kw)
+    except LoopbackRedirectBlocked:
+        return [
+            _policy_error_item(
+                pre_unwrap_url,
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+            )
+        ]
     if _is_remote_to_loopback(pre_unwrap_url, unwrapped_url):
-        return [_policy_error_item(pre_unwrap_url, "Blocked: the remote link redirects to a local (loopback) address.")]
+        return [
+            _policy_error_item(
+                pre_unwrap_url,
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+            )
+        ]
     if unwrapped_url != pre_unwrap_url and not proxy_url and callable(proxy_required_check):
         try:
             dest_needs_proxy = bool(proxy_required_check(unwrapped_url))
@@ -2244,7 +2359,12 @@ def _analyze_url_impl(
     if isinstance(probe_exc, LoopbackRedirectBlocked) or (
         probe is not None and _is_remote_to_loopback(effective_url, str(probe.get("resolved_url") or ""))
     ):
-        return [_policy_error_item(url, "Blocked: the remote link redirects to a local (loopback) address.")]
+        return [
+            _policy_error_item(
+                url,
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+            )
+        ]
 
     # If host is completely unreachable (DNS/connection/TLS error), try Debrid if supported, else fail honestly
     if probe is None and probe_exc is not None:
@@ -2323,6 +2443,13 @@ def _analyze_url_impl(
                                 raw_bytes=bytes(t_body),
                                 proxy_url=proxy_url,
                             )
+                except LoopbackRedirectBlocked:
+                    return [
+                        _policy_error_item(
+                            url,
+                            "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                        )
+                    ]
                 except Exception:
                     pass
             cat = infer_category(fname, probe["content_type"])

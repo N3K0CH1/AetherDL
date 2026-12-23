@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .fs_io import _fs_exists, _fs_is_file, _fs_mkdir, _fs_stat
 from .models import AppSettings, DownloadItem, _sanitize_route_label
 
 
@@ -23,7 +24,7 @@ def default_db_path() -> Path:
     from .platform_utils import data_home
 
     base = data_home() / "aether-dl"
-    base.mkdir(parents=True, exist_ok=True)
+    _fs_mkdir(base, parents=True, exist_ok=True)
     return base / "aether.db"
 
 
@@ -32,7 +33,7 @@ class Database:
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         self.db_path = Path(db_path) if db_path is not None else default_db_path()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        _fs_mkdir(self.db_path.parent, parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
         self._deleted_download_ids: dict[str, None] = {}
@@ -74,7 +75,7 @@ class Database:
             # Restrict WAL/SHM sidecar permissions too (they hold proxy passwords, debrid keys & cookies)
             for suffix in ("", "-wal", "-shm"):
                 p_sec = Path(f"{self.db_path}{suffix}")
-                if p_sec.exists():
+                if _fs_exists(p_sec):
                     try:
                         os.chmod(p_sec, 0o600)
                     except OSError:
@@ -205,7 +206,7 @@ class Database:
             # Restrict WAL/SHM sidecar permissions AFTER first commit (fresh installs create -wal/-shm during commit)
             for suffix in ("", "-wal", "-shm"):
                 p_sec = Path(f"{self.db_path}{suffix}")
-                if p_sec.exists():
+                if _fs_exists(p_sec):
                     try:
                         os.chmod(p_sec, 0o600)
                     except OSError:
@@ -312,7 +313,7 @@ class Database:
                         and ":" not in fname
                     ):
                         fpath = Path(str(r["save_dir"])) / fname
-                        if fpath.exists():
+                        if _fs_exists(fpath):
                             scrubbed_hdrs = "{}"
                             try:
                                 raw_h = json.loads(str(r["extra_headers_json"] or "{}"))
@@ -324,8 +325,8 @@ class Database:
                                 scrubbed_hdrs = "{}"
                             tot_b = int(r["total_bytes"] or 0)
                             done_b = int(r["downloaded_bytes"] or 0)
-                            if fpath.is_file():
-                                fsz = fpath.stat().st_size
+                            if _fs_is_file(fpath):
+                                fsz = _fs_stat(fpath).st_size
                                 if fsz > 0:
                                     tot_b = max(tot_b, fsz)
                                     done_b = tot_b
@@ -360,7 +361,7 @@ class Database:
             # Restrict WAL/SHM sidecar permissions AFTER first commit (fresh installs create -wal/-shm during commit)
             for suffix in ("", "-wal", "-shm"):
                 p_sec = Path(f"{self.db_path}{suffix}")
-                if p_sec.exists():
+                if _fs_exists(p_sec):
                     try:
                         os.chmod(p_sec, 0o600)
                     except OSError:

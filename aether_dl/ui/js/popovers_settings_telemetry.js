@@ -8,7 +8,7 @@
 (() => {
   "use strict";
   const UI = (window.AetherUI = window.AetherUI || {});
-  const { callBackend, state, $, $$, esc, t, redactProxyDisplay, finiteNonNeg, formatBytes, formatSpeed, formatEta, safeNumInput, setInputIfUnfocused, syncCookiesBrowserLabels, sameSaveDir, showToast } = UI;
+  const { callBackend, state, $, $$, esc, t, normalizeCategory, redactProxyDisplay, finiteNonNeg, formatBytes, formatSpeed, formatEta, safeNumInput, setInputIfUnfocused, syncCookiesBrowserLabels, sameSaveDir, showToast } = UI;
   const renderDownloads = (...args) => UI.renderDownloads(...args);
   const renderGrabber = (...args) => UI.renderGrabber(...args);
   const renderHistory = (...args) => UI.renderHistory(...args);
@@ -208,11 +208,12 @@
       const pHeight = portal.offsetHeight || 220;
       let top = rect.bottom - shellRect.top + 6;
       if (pHeight > spaceBelow && spaceAbove > spaceBelow) {
-        const maxH = Math.max(80, spaceAbove);
+        const maxH = Math.min(290, Math.max(80, spaceAbove));
         portal.style.maxHeight = `${maxH}px`;
         top = Math.max(12, rect.top - shellRect.top - Math.min(pHeight, maxH) - 6);
       } else {
-        portal.style.maxHeight = `${Math.max(80, spaceBelow)}px`;
+        const maxH = Math.min(290, Math.max(80, spaceBelow));
+        portal.style.maxHeight = `${maxH}px`;
       }
       portal.style.left = `${Math.max(12, left)}px`;
       portal.style.top = `${top}px`;
@@ -881,6 +882,21 @@
 
   let settingsUpdateSeq = 0;
   const settingKeySeq = new Map();
+  const settingKeyInFlight = new Map();
+
+  function mergeIncomingSettings(incoming) {
+    if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
+      return false;
+    }
+    let changedAny = false;
+    for (const [k, v] of Object.entries(incoming)) {
+      if ((settingKeyInFlight.get(k) || 0) > 0) continue;
+      state.settings[k] = v;
+      changedAny = true;
+    }
+    if (changedAny) applyVisualSettings();
+    return changedAny;
+  }
 
   function updateSetting(patch, val) {
     if (typeof patch === "string" && patch) {
@@ -891,10 +907,12 @@
     }
     const seq = ++settingsUpdateSeq;
     const keys = Object.keys(patch);
+    const keysSet = new Set(keys);
     const prevVals = {};
     for (const k of keys) {
       prevVals[k] = state.settings[k];
       settingKeySeq.set(k, seq);
+      settingKeyInFlight.set(k, (settingKeyInFlight.get(k) || 0) + 1);
     }
     Object.assign(state.settings, patch);
     applyVisualSettings();
@@ -916,7 +934,7 @@
         if (res && res.settings && typeof res.settings === "object") {
           let changedAny = false;
           for (const [k, v] of Object.entries(res.settings)) {
-            if (keyNotSuperseded(k)) {
+            if (keyNotSuperseded(k) && (keysSet.has(k) || !(settingKeyInFlight.get(k) > 0))) {
               state.settings[k] = v;
               changedAny = true;
             }
@@ -938,6 +956,13 @@
         }
         if (rolledBack) applyVisualSettings();
         showToast("Settings Error", e.message, "error");
+      })
+      .finally(() => {
+        for (const k of keys) {
+          const rem = (settingKeyInFlight.get(k) || 0) - 1;
+          if (rem > 0) settingKeyInFlight.set(k, rem);
+          else settingKeyInFlight.delete(k);
+        }
       });
   }
 
@@ -1477,6 +1502,7 @@
   }
 
   function switchView(viewName) {
+    closeAllMenus();
     closeSelectPortal();
     closeContextMenu();
     closeTelemetryPopover();
@@ -1511,6 +1537,11 @@
       renderInspector(false);
     }
     updateBadges();
+    if (viewName === "downloads") {
+      renderDownloads();
+    } else if (viewName === "history") {
+      renderHistory();
+    }
     if (viewName === "settings") {
       window.requestAnimationFrame(() => layoutSettingsMasonry(true));
     }
@@ -1887,8 +1918,7 @@
       : state.downloads;
     const counts = { all: catSource.length, video: 0, audio: 0, archive: 0, software: 0, document: 0, image: 0, other: 0 };
     catSource.forEach((d) => {
-      if (counts[d.category] !== undefined) counts[d.category]++;
-      else counts.other++;
+      counts[normalizeCategory(d.category)]++;
     });
     Object.entries(counts).forEach(([k, val]) => {
       const el = $(`#cat-count-${k}`);
@@ -1934,5 +1964,5 @@
     return activeSelectTrigger;
   }
 
-  Object.assign(UI, { closeSelectPortal, syncCookiesUi, engineLabel, syncDebridUi, setCookiesStatus, testCookies, enhanceSelect, syncAllCustomSelects, closeContextMenu, showContextMenu, closeTelemetryPopover, openTelemetryPopover, applyLanguageIfChanged, applyVisualSettings, syncPlatformDataset, syncTorrentEngineUi, renderArchivePasswordsList, addArchivePasswordsFromInput, resetClearArchivePwConfirm, syncSettingsForm, updateSetting, renderThroughput, getProxySummary, renderTelemetry, pendingGrabNamePromises, needsArchivePassword, isTargetInsideSelection, _placeColumnCardsPreservingFocus, layoutSettingsMasonry, rebalanceSettingsMasonry, setSettingsGroup, setSettingsCategory, syncActiveCategoryChips, clearCategoryFilter, resetRemoveConfirm, switchView, resetAllArmedConfirms, handleClearCompletedClick, handleGrabberClearClick, getVisibleGrabbedItems, renderQueueSummary, updateBadges, getActiveSelectTrigger });
+  Object.assign(UI, { closeSelectPortal, syncCookiesUi, engineLabel, syncDebridUi, setCookiesStatus, testCookies, enhanceSelect, syncAllCustomSelects, closeContextMenu, showContextMenu, closeTelemetryPopover, openTelemetryPopover, applyLanguageIfChanged, applyVisualSettings, syncPlatformDataset, syncTorrentEngineUi, syncCaptureBrowserUi, renderArchivePasswordsList, addArchivePasswordsFromInput, resetClearArchivePwConfirm, syncSettingsForm, mergeIncomingSettings, updateSetting, renderThroughput, getProxySummary, renderTelemetry, pendingGrabNamePromises, needsArchivePassword, isTargetInsideSelection, _placeColumnCardsPreservingFocus, layoutSettingsMasonry, rebalanceSettingsMasonry, setSettingsGroup, setSettingsCategory, syncActiveCategoryChips, clearCategoryFilter, resetRemoveConfirm, switchView, resetAllArmedConfirms, handleClearCompletedClick, handleGrabberClearClick, getVisibleGrabbedItems, renderQueueSummary, updateBadges, getActiveSelectTrigger });
 })();

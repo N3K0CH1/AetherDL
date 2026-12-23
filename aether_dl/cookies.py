@@ -17,6 +17,7 @@ import hashlib
 import http.cookiejar
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -394,13 +395,19 @@ def _sanitize_netscape_file(path: Path) -> None:
             pass
 
 
+def _strict_cookie_policy() -> http.cookiejar.DefaultCookiePolicy:
+    return http.cookiejar.DefaultCookiePolicy(
+        strict_ns_domain=http.cookiejar.DefaultCookiePolicy.DomainStrictNonDomain
+    )
+
+
 def _parse_netscape_cookie_jar(path: Path) -> http.cookiejar.CookieJar | None:
     """Resilient Netscape cookies.txt parser that handles >7 columns, #HttpOnly_, and mismatched domain flags."""
     try:
         raw_text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    jar = http.cookiejar.CookieJar()
+    jar = http.cookiejar.CookieJar(policy=_strict_cookie_policy())
     loaded = 0
     for raw_line in raw_text.splitlines():
         line = raw_line.rstrip("\r\n")
@@ -761,7 +768,10 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
     payload_text = "\n".join(lines) + "\n"
     content_sig = hashlib.sha256(payload_text.encode("utf-8", errors="ignore")).hexdigest()[:16]
     run_prefix = "ck-cap" if has_cap else "ck-src"
-    copy_path = runs_dir / f"{run_prefix}-{source or 'none'}-{content_sig}.txt"
+    safe_source = re.sub(r"[^a-z0-9_-]+", "_", (source or "none").lower()) or "none"
+    copy_path = runs_dir / f"{run_prefix}-{safe_source}-{content_sig}.txt"
+    if copy_path.parent != runs_dir or copy_path.resolve().parent != runs_dir.resolve():
+        return {"cookiefile": res.path} if (has_primary and res.path) else {}
     cutoff = time.time() - 86400
     try:
         run_entries = list(runs_dir.iterdir())
@@ -775,7 +785,8 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
                 old.unlink(missing_ok=True)
         except OSError:
             continue
-    try:
+
+    def _write_or_touch() -> dict[str, str]:
         if copy_path.is_file():
             try:
                 os.utime(copy_path, None)
@@ -784,6 +795,14 @@ def ydl_cookie_opts(source: str, custom_file: str = "") -> dict[str, str]:
         else:
             _atomic_write_private(copy_path, payload_text)
         return {"cookiefile": str(copy_path)}
+
+    try:
+        if has_cap:
+            with _capture_lock:
+                if not cap_path.exists():
+                    return {"cookiefile": res.path} if (has_primary and res.path) else {}
+                return _write_or_touch()
+        return _write_or_touch()
     except OSError:
         return {"cookiefile": res.path} if (has_primary and res.path) else {}
 
@@ -920,7 +939,7 @@ def _cached_parsed_cookies(path: Path) -> tuple[http.cookiejar.Cookie, ...]:
 
 def load_capture_cookie_jar() -> httpx.Cookies:
     """Load ONLY persisted in-app capture cookies into an `httpx.Cookies` jar (skipping desktop browser extraction)."""
-    cookies = httpx.Cookies()
+    cookies = httpx.Cookies(http.cookiejar.CookieJar(policy=_strict_cookie_policy()))
     try:
         cap_path = _capture_cookies_path()
     except OSError:
@@ -952,7 +971,7 @@ def load_cookie_jar(source: str, custom_file: str = "") -> http.cookiejar.Cookie
 
     if not primary_cookies and not cap_cookies:
         return None
-    jar = http.cookiejar.CookieJar()
+    jar = http.cookiejar.CookieJar(policy=_strict_cookie_policy())
     for ck in primary_cookies:
         jar.set_cookie(copy.deepcopy(ck))
     for ck in cap_cookies:

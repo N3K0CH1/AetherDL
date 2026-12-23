@@ -353,17 +353,23 @@ class CaptureSessionManager:
                             pass
             self._run_on_ui(_cancel_wk_dls)
         self._close_webkit_window()
+        cancel_seq: int | None = None
         cancel_fn = getattr(self._chromium, "cancel_launch", None)
         if callable(cancel_fn):
-            cancel_fn()
+            res_seq = cancel_fn()
+            if isinstance(res_seq, int) and not isinstance(res_seq, bool):
+                cancel_seq = res_seq
         if (
             self._chromium.is_running()
             or self._chromium_launching
             or bool(getattr(self._chromium, "_promoting_headless", False))
         ):
+            close_kw: dict[str, Any] = {"force": True}
+            if cancel_seq is not None and callable_accepts_kwarg(self._chromium.close_window, "expected_session_seq"):
+                close_kw["expected_session_seq"] = cancel_seq
             threading.Thread(
                 target=self._chromium.close_window,
-                kwargs={"force": True},
+                kwargs=close_kw,
                 name="aether-cdp-cancel",
                 daemon=True,
             ).start()
@@ -384,6 +390,7 @@ class CaptureSessionManager:
         with self._lock:
             if (
                 self._session_seq != expected_seq
+                or self._flow_step_count >= 12
                 or any(
                     int(st.get("session_seq") or 0) == expected_seq and st.get("verified", True)
                     for st in self._live_downloads.values()
@@ -467,6 +474,7 @@ class CaptureSessionManager:
             self._in_human_gate = state == "human_gate"
 
         if state in ("clicked", "cdp_click"):
+            hit_step_cap = False
             with self._lock:
                 self._countdown_last_val = None
                 self._countdown_initial_secs = 0
@@ -474,6 +482,15 @@ class CaptureSessionManager:
                 self._in_progress_ticks = 0
                 self._stuck_ticks = 0
                 self._flow_step_count += 1
+                hit_step_cap = self._flow_step_count >= 12
+            if hit_step_cap:
+                self._cancel_flow_timer()
+                self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url)
+                if self._hidden_mode:
+                    self._reveal_hidden_window(emit_status=False)
+                elif not win.is_visible():
+                    win.present()
+                return
             self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=str(data.get("step") or ""))
             return
 
@@ -931,12 +948,25 @@ class CaptureSessionManager:
         if not chromium_busy_other_route and (
             self._chromium.is_running() or self._chromium_launching
         ):
+            sw_seq: int | None = None
             cancel_fn = getattr(self._chromium, "cancel_launch", None)
             if callable(cancel_fn):
-                cancel_fn()
+                res_seq = cancel_fn()
+                if isinstance(res_seq, int) and not isinstance(res_seq, bool):
+                    sw_seq = res_seq
+            if sw_seq is None:
+                c_lock = getattr(self._chromium, "_lock", None)
+                if c_lock is not None:
+                    with c_lock:
+                        cur_c_seq = getattr(self._chromium, "_session_seq", None)
+                        if isinstance(cur_c_seq, int) and not isinstance(cur_c_seq, bool):
+                            sw_seq = cur_c_seq
+            close_kw_sw: dict[str, Any] = {"force": False}
+            if sw_seq is not None and callable_accepts_kwarg(self._chromium.close_window, "expected_session_seq"):
+                close_kw_sw["expected_session_seq"] = sw_seq
             threading.Thread(
                 target=self._chromium.close_window,
-                kwargs={"force": False},
+                kwargs=close_kw_sw,
                 name="aether-cdp-close-switch",
                 daemon=True,
             ).start()
@@ -970,10 +1000,12 @@ class CaptureSessionManager:
     def _on_unwrapped_url(self, final_url: str, source_window: Any = None) -> None:
         if source_window is not None and self._window is not source_window:
             return
-        self._cancel_flow_timer()
         with self._lock:
             grabbed_id = self._context.get("grabbed_id", "")
             orig_u = self._context.get("orig_url", "")
+        if is_blocked_internal_capture_target(final_url, orig_u):
+            return
+        self._cancel_flow_timer()
         if self._chromium.is_running():
             with self._chromium._lock:
                 cur_seq = self._chromium._session_seq
@@ -1503,6 +1535,10 @@ class CaptureSessionManager:
             )
 
             def _do_http_handoff() -> bool:
+                with self._lock:
+                    cancelled_now = bool(cap_state.get("cancelled") or self._shut_down)
+                    self._live_downloads.pop(cap_state["id"], None)
+                    same_wk_seq = self._session_seq == int(cap_state.get("session_seq") or 0)
                 try:
                     cap_state["wk_dl"].cancel()
                 except Exception:
@@ -1513,9 +1549,8 @@ class CaptureSessionManager:
                         pp.unlink()
                     except OSError:
                         pass
-                with self._lock:
-                    self._live_downloads.pop(cap_state["id"], None)
-                    same_wk_seq = self._session_seq == int(cap_state.get("session_seq") or 0)
+                if cancelled_now:
+                    return False
                 if same_wk_seq:
                     self._close_webkit_window()
                 if (
@@ -1585,14 +1620,20 @@ class CaptureSessionManager:
             return
         registered = self.bridge.downloader.register_webkit_download(dl_item, _cancel_webkit)
         with self._lock:
-            cap_state["dl_item"] = registered
-            cap_state["target_path"] = Path(registered.save_dir) / registered.filename
-            done_bytes = int(cap_state["bytes_received"])
-            tot_bytes = int(cap_state["total_bytes"])
-            early_err = str(cap_state.get("failed_early") or "")
-            promote_now = bool(not early_err and cap_state["finished_early"] and not cap_state.get("promoted"))
-            if promote_now:
-                cap_state["promoted"] = True
+            cancelled_after_reg = bool(cap_state.get("cancelled") or self._shut_down)
+            if not cancelled_after_reg:
+                cap_state["dl_item"] = registered
+                cap_state["target_path"] = Path(registered.save_dir) / registered.filename
+                done_bytes = int(cap_state["bytes_received"])
+                tot_bytes = int(cap_state["total_bytes"])
+                early_err = str(cap_state.get("failed_early") or "")
+                promote_now = bool(not early_err and cap_state["finished_early"] and not cap_state.get("promoted"))
+                if promote_now:
+                    cap_state["promoted"] = True
+
+        if cancelled_after_reg:
+            self.bridge.downloader.fail_webkit_download(registered.id, "Capture cancelled")
+            return
 
         if early_err:
             self.bridge.downloader.fail_webkit_download(registered.id, early_err)
@@ -1603,6 +1644,8 @@ class CaptureSessionManager:
 
         def _finish_ui_switch() -> bool:
             with self._lock:
+                if cap_state.get("cancelled") or self._shut_down:
+                    return False
                 same_wk_seq = self._session_seq == int(cap_state.get("session_seq") or 0)
             if same_wk_seq:
                 self._close_webkit_window()

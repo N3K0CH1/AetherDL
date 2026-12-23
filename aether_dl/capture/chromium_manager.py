@@ -33,9 +33,23 @@ from ..net_utils import USER_AGENT, callable_accepts_kwarg, filename_from_url, i
 from .cdp_client import (
     _CdpWebSocket as _OrigCdpWebSocket,
     _is_internal_browser_url,
+    build_chromium_launch_args,
     cdp_eval_isolated,
+    cdp_notify_isolated,
+    clear_cdp_isolated_world_cache,
+    collect_chromium_capture_roots,
+    dispatch_cdp_trusted_click,
+    is_chromium_profile_live,
+    normalize_profile_exit_state,
+    offscreen_window_xy,
+    parse_cdp_cookies,
+    prune_stale_staging_dir,
     read_devtools_active_port,
+    resolve_chromium_capture_root,
+    resolve_safe_staging_path,
+    unlink_safe_staging_file,
     validate_cdp_ws_url,
+    wait_devtools_active_port,
 )
 from .hooks import (
     _chromium_capture_root,
@@ -65,6 +79,7 @@ from .policy import (
     classify_cdp_response_download,
     format_accept_language,
     is_allowed_capture_navigation,
+    is_allowed_subframe_download,
     is_blocked_internal_capture_target,
     is_known_ad_url,
     is_preintercept_bypassed,
@@ -77,6 +92,7 @@ if TYPE_CHECKING:
     from ..bridge import Bridge
 
 _ORIG_HTTPX = httpx
+_ORIG_POPEN = subprocess.Popen
 
 _CdpWebSocket = _OrigCdpWebSocket
 
@@ -166,12 +182,39 @@ class ChromiumCaptureManager:
         self._launch_cancel_gen = 0
         self._shut_down = False
 
-    def cancel_launch(self) -> None:
-        """Signal any in-flight `open_url()` startup loop or headless promotion to abort immediately."""
+    def _drain_live_downloads(self, reason: str = "Capture cancelled", *, cancel_in_browser: bool = True) -> None:
+        with self._lock:
+            drained = list(self._live_downloads.items())
+            self._live_downloads.clear()
+            ws = self._ws
+            stage_root = self._staging_dir
+            for _gid, st in drained:
+                st["cancelled"] = True
+        for gid, st in drained:
+            if cancel_in_browser and ws is not None and not getattr(ws, "_closed", True):
+                try:
+                    ws.send("Browser.cancelDownload", {"guid": gid})
+                except Exception:
+                    pass
+            dl_item = st.get("dl_item")
+            if dl_item is not None and not st.get("promoted") and hasattr(self.bridge, "downloader"):
+                try:
+                    self.bridge.downloader.fail_webkit_download(dl_item.id, reason)
+                except Exception:
+                    pass
+            base_part = st.get("part_path")
+            part_p = st.get("early_file_path") or base_part
+            unlink_safe_staging_file(part_p, stage_root, Path(base_part).parent if base_part else None)
+
+    def cancel_launch(self) -> int:
+        """Signal any in-flight launch/promotion to abort, cancel live browser downloads, and return the new seq."""
         with self._lock:
             self._launch_cancel_gen += 1
             self._session_seq += 1
+            cancel_seq = self._session_seq
             self._flow_stop_event.set()
+        self._drain_live_downloads("Capture cancelled", cancel_in_browser=True)
+        return cancel_seq
 
     def shutdown(self) -> None:
         """Permanently stop this manager (app exit / in-app restart): abort launches and kill Chromium."""
@@ -293,56 +336,11 @@ class ChromiumCaptureManager:
 
     @staticmethod
     def _offscreen_xy() -> tuple[int, int]:
-        if sys.platform == "win32":
-            try:
-                import ctypes
-                u32 = ctypes.windll.user32
-                return int(u32.GetSystemMetrics(76)) - 1800, int(u32.GetSystemMetrics(77)) - 1800
-            except Exception:
-                pass
-        return -2400, -2400
+        return offscreen_window_xy()
 
     @staticmethod
     def _resolve_capture_root(browser_spec: dict[str, Any] | None = None) -> Path:
-        base = _chromium_capture_root()
-        spec = browser_spec or {}
-        cmd = list(spec.get("command") or [])
-        raw = str(spec.get("path") or (cmd[0] if cmd else "") or "")
-        if raw and sys.platform.startswith("linux"):
-            cands = [raw]
-            try:
-                cands.append(os.path.realpath(raw))
-            except OSError:
-                pass
-            snap_name = ""
-            for c in cands:
-                m = re.match(r"^/snap/([^/]+)/", c)
-                if m and m.group(1) != "bin":
-                    snap_name = m.group(1)
-                    break
-                if c.startswith("/snap/bin/"):
-                    snap_name = Path(c).name.split(".", 1)[0]
-                    break
-            if snap_name:
-                snap_root = Path.home() / "snap" / snap_name / "common" / "aether-dl" / "chromium-capture"
-                try:
-                    snap_root.mkdir(parents=True, exist_ok=True)
-                    snap_root.chmod(0o700)
-                    if os.access(snap_root, os.W_OK):
-                        (snap_root / "staging").mkdir(parents=True, exist_ok=True)
-                        (snap_root / "staging").chmod(0o700)
-                        return snap_root
-                except OSError:
-                    pass
-                fallback = Path.home() / "AetherDL-capture"
-                for d in (fallback, fallback / "staging"):
-                    d.mkdir(parents=True, exist_ok=True)
-                    try:
-                        d.chmod(0o700)
-                    except OSError:
-                        pass
-                return fallback
-        return base
+        return resolve_chromium_capture_root(_chromium_capture_root(), browser_spec)
 
     def _build_chromium_launch_args(
         self,
@@ -353,38 +351,15 @@ class ChromiumCaptureManager:
         hidden: bool = False,
         headless: bool = False,
     ) -> list[str]:
-        proxy_args: list[str] = []
-        if proxy_server_arg:
-            # Explicit loopback bypass (the old `<-loopback>` token REMOVED Chromium's implicit loopback bypass).
-            proxy_args = [
-                f"--proxy-server={proxy_server_arg}",
-                "--proxy-bypass-list=localhost;127.0.0.1;[::1]",
-            ]
-        if headless:
-            mode_args = ["--headless=new", "about:blank"]
-        else:
-            ox, oy = self._offscreen_xy()
-            pos_args = [f"--window-position={ox},{oy}"] if hidden else []
-            mode_args = [*pos_args, "--app=about:blank"]
-        return [
-            f"--user-data-dir={launch_profile}",
-            f"--remote-debugging-port={cdp_port}",
-            "--remote-debugging-address=127.0.0.1",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--no-service-autorun",
-            "--password-store=basic",
-            "--hide-crash-restore-bubble",
-            "--disable-session-crashed-bubble",
-            "--disable-background-timer-throttling",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,Translate,msEdgeSidebarV2,msEdgeWelcomePage,msImplicitSignin",
-            "--window-size=1040,760",
-            *proxy_args,
-            *self._extra_args,
-            *mode_args,
-        ]
+        return build_chromium_launch_args(
+            launch_profile,
+            cdp_port,
+            proxy_server_arg,
+            hidden=hidden,
+            headless=headless,
+            offscreen_xy=self._offscreen_xy(),
+            extra_args=self._extra_args,
+        )
 
     def _terminate_proc(self, expected_ws: _CdpWebSocket | None = None) -> None:
         with self._lock:
@@ -420,7 +395,9 @@ class ChromiumCaptureManager:
             if not promoting:
                 self._suppress_human_gate_toast_url = ""
         if ws is not None:
+            clear_cdp_isolated_world_cache(ws)
             ws.close()
+        self._drain_live_downloads("Capture cancelled", cancel_in_browser=False)
         if proc is not None:
             _terminate_process_tree(proc)
         if ephemeral is not None:
@@ -430,87 +407,17 @@ class ChromiumCaptureManager:
 
     @staticmethod
     def _is_chromium_profile_live(profile_dir: Path) -> bool:
-        if os.name == "nt" or sys.platform == "win32":
-            win_lock = profile_dir / "lockfile"
-            if win_lock.exists():
-                try:
-                    win_lock.unlink()
-                    return False
-                except OSError:
-                    return True
-            return False
-        lock_path = profile_dir / "SingletonLock"
-        if lock_path.is_symlink():
-            try:
-                target = os.readlink(lock_path)
-                pid_str = target.rsplit("-", 1)[-1]
-                if pid_str.isdigit():
-                    os.kill(int(pid_str), 0)
-                    return True
-            except (OSError, ValueError):
-                return False
-        return False
+        return is_chromium_profile_live(profile_dir)
 
     @staticmethod
     def _normalize_profile_exit_state(profile_dir: Path) -> None:
-        """Best-effort: mark the last profile exit as clean so Chromium never shows the 'Restore pages?' bubble.
-
-        Headless->visible promotion and cancel paths may terminate Chromium before it records a clean exit.
-        """
-        for prefs_path in (profile_dir / "Default" / "Preferences",):
-            try:
-                if not prefs_path.is_file():
-                    continue
-                data = json.loads(prefs_path.read_text(encoding="utf-8"))
-                prof = data.get("profile") if isinstance(data, dict) else None
-                if not isinstance(prof, dict):
-                    continue
-                changed = False
-                if "exit_type" in prof and prof.get("exit_type") != "Normal":
-                    prof["exit_type"] = "Normal"
-                    changed = True
-                if "exited_cleanly" in prof and prof.get("exited_cleanly") is not True:
-                    prof["exited_cleanly"] = True
-                    changed = True
-                if changed:
-                    tmp_path = prefs_path.with_name(prefs_path.name + ".aether-tmp")
-                    tmp_path.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-                    os.replace(tmp_path, prefs_path)
-            except Exception:
-                pass
+        normalize_profile_exit_state(profile_dir)
 
     def _prune_stale_staging(self, staging_dir: Path) -> None:
-        """Delete orphaned staging files (> 1h old) and dead ephemeral profile-session-* dirs."""
-        try:
-            with self._lock:
-                active_names = {
-                    Path(st["part_path"]).name
-                    for st in self._live_downloads.values()
-                    if st.get("part_path")
-                }
-                live_ephemeral = self._ephemeral_profile_dir
-            cutoff = time.time() - 3600.0
-            for p in staging_dir.iterdir():
-                if not p.is_file():
-                    continue
-                base_n = p.name[:-11] if p.name.endswith(".crdownload") else p.name
-                if p.name in active_names or base_n in active_names:
-                    continue
-                try:
-                    if p.stat().st_mtime < cutoff:
-                        p.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            root = staging_dir.parent
-            for ep in root.glob("profile-session-*"):
-                if not ep.is_dir():
-                    continue
-                if live_ephemeral is not None and ep == live_ephemeral:
-                    continue
-                if not self._is_chromium_profile_live(ep):
-                    _safe_rmtree(ep)
-        except OSError:
-            pass
+        with self._lock:
+            active_names = {Path(st["part_path"]).name for st in self._live_downloads.values() if st.get("part_path")}
+            live_ephemeral = self._ephemeral_profile_dir
+        prune_stale_staging_dir(staging_dir, active_names, live_ephemeral)
 
     def open_url(
         self,
@@ -573,13 +480,16 @@ class ChromiumCaptureManager:
                 self._terminate_proc()
             if self.is_running() and self._headless_mode != want_headless:
                 if self.has_active_stream():
-                    # Active browser stream cannot switch headless/visible mode without disrupting the transfer;
-                    # callers fall back to WebKitGTK or show a busy warning.
-                    raise ChromiumProxyBusyError(
-                        "Active Chromium download stream in progress; cannot switch capture window visibility mode"
-                    )
-                self._export_cookies()
-                self._terminate_proc()
+                    if not self._headless_mode and want_headless:
+                        # Reuse the running visible Chromium window rather than disrupting the active stream.
+                        want_headless = False
+                    else:
+                        raise ChromiumProxyBusyError(
+                            "Active Chromium download stream in progress; cannot switch capture window visibility mode"
+                        )
+                else:
+                    self._export_cookies()
+                    self._terminate_proc()
 
             root = self._resolve_capture_root(browser_spec)
             with self._lock:
@@ -805,7 +715,8 @@ class ChromiumCaptureManager:
                                 ver_info = r.json()
                                 break
                         except Exception:
-                            time.sleep(0.05)
+                            pass
+                        time.sleep(0.05)
 
                 if self._shut_down:
                     raise RuntimeError("Capture browser manager is shut down")
@@ -814,12 +725,21 @@ class ChromiumCaptureManager:
                 if not ver_info or not ver_info.get("webSocketDebuggerUrl"):
                     raise RuntimeError("Timed out connecting to Chromium DevTools Protocol")
 
+                is_real_local = bool(
+                    isinstance(proc, _ORIG_POPEN)
+                    and browser_spec.get("kind") != "flatpak"
+                    and "/snap/" not in str(cmd[0] if cmd else "")
+                    and "/snap/" not in str(root)
+                    and not str(root).endswith("AetherDL-capture")
+                )
                 if not dt_expected_path:
-                    dt_info = read_devtools_active_port(launch_profile)
-                    if dt_info is not None:
-                        if dt_info[0] != cdp_port:
-                            raise RuntimeError(f"CDP port collision detected ({dt_info[0]} != {cdp_port})")
-                        dt_expected_path = dt_info[1]
+                    dt_expected_path = wait_devtools_active_port(
+                        launch_profile,
+                        cdp_port,
+                        require_present=is_real_local,
+                        timeout=1.0 if is_real_local else 0.0,
+                        abort_check=lambda: proc.poll() is not None or self._shut_down or self._launch_cancel_gen != my_cancel_gen,
+                    )
                 ws_url = validate_cdp_ws_url(
                     str(ver_info["webSocketDebuggerUrl"]),
                     expected_port=cdp_port,
@@ -1019,18 +939,20 @@ class ChromiumCaptureManager:
                     pass
 
     def _apply_unwrap_flag(self, ws: Any, session_id: str) -> None:
-        """Expose `window.__aetherUnwrapMode` so the popup guard only blocks ad hosts during ad-shortener unwraps."""
+        """Expose `window.__aetherUnwrapMode` BEFORE `CHROMIUM_NEW_DOC_GUARD_JS` on every new document."""
         if not ws or getattr(ws, "_closed", True) or not session_id:
             return
         with self._lock:
             flag = bool(self._unwrap_mode)
             prev_ident = self._unwrap_flag_script_ids.pop(session_id, "")
+            prev_guard = self._guard_script_ids.pop(session_id, "")
         src = f"window.__aetherUnwrapMode = {'true' if flag else 'false'};"
-        if prev_ident:
-            try:
-                ws.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": prev_ident}, timeout=1.5, session_id=session_id)
-            except Exception:
-                pass
+        for ident in (prev_ident, prev_guard):
+            if ident:
+                try:
+                    ws.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": ident}, timeout=1.5, session_id=session_id)
+                except Exception:
+                    pass
         try:
             res = ws.call("Page.addScriptToEvaluateOnNewDocument", {"source": src}, timeout=2.0, session_id=session_id)
             ident = res.get("identifier") if isinstance(res, dict) else None
@@ -1039,6 +961,14 @@ class ChromiumCaptureManager:
                     self._unwrap_flag_script_ids[session_id] = ident
         except Exception:
             pass
+        if prev_guard:
+            try:
+                g_res = ws.call("Page.addScriptToEvaluateOnNewDocument", {"source": CHROMIUM_NEW_DOC_GUARD_JS}, timeout=2.5, session_id=session_id)
+                g_id = str((g_res or {}).get("identifier") or "1") if isinstance(g_res, dict) else "1"
+                with self._lock:
+                    self._guard_script_ids[session_id] = g_id
+            except Exception:
+                pass
         try:
             ws.call("Runtime.evaluate", {"expression": src, "returnByValue": False}, timeout=1.5, session_id=session_id)
         except Exception:
@@ -1125,6 +1055,7 @@ class ChromiumCaptureManager:
                     or self._session_seq != expected_seq
                     or self._unwrap_mode
                     or self._preintercept_claimed
+                    or self._flow_step_count >= 12
                     or any(int(st.get("session_seq") or 0) == expected_seq for st in self._live_downloads.values())
                 ):
                     return
@@ -1211,7 +1142,11 @@ class ChromiumCaptureManager:
                                     self._allowed_page_targets.add(sub_tid)
                                     self._visited_primary_targets.add(sub_tid)
                                     # Keep Referer / headless promotion resume URL on the promoted Step-2 tab.
-                                    if sub_url and not sub_url.startswith("about:"):
+                                    if (
+                                        sub_url
+                                        and sub_url.lower().startswith(("http://", "https://"))
+                                        and not is_blocked_internal_capture_target(sub_url, self._context.get("orig_url", ""))
+                                    ):
                                         self._current_url = sub_url
                             break
                     except Exception:
@@ -1258,45 +1193,15 @@ class ChromiumCaptureManager:
             wstate = str((bounds or {}).get("windowState") or "").lower()
             if wstate in ("minimized", "hidden"):
                 return True
+            ox, oy = self._offscreen_xy()
             left = int((bounds or {}).get("left") or 0)
             top = int((bounds or {}).get("top") or 0)
-            return left < -500 or top < -500
+            return left < (ox + 500) or top < (oy + 500)
         except Exception:
             return False
 
     def _dispatch_cdp_trusted_click(self, ws: Any, session_id: str, x: int, y: int) -> None:
-        if ws is None or getattr(ws, "_closed", True) or not session_id:
-            return
-        try:
-            ws.call(
-                "Input.dispatchMouseEvent",
-                {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0},
-                timeout=1.5,
-                session_id=session_id,
-            )
-            ws.call(
-                "Input.dispatchMouseEvent",
-                {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1},
-                timeout=1.5,
-                session_id=session_id,
-            )
-            ws.call(
-                "Input.dispatchMouseEvent",
-                {"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1},
-                timeout=1.5,
-                session_id=session_id,
-            )
-        except Exception:
-            try:
-                cdp_eval_isolated(
-                    ws,
-                    session_id,
-                    "(() => { const el = window.__aetherLastClickedEl; if (el && typeof el.click === 'function') { el.click(); return; } const n = document.querySelectorAll('[data-aether-clicked=\"1\"]'); if (n.length) n[n.length - 1].click(); })()",
-                    timeout=1.5,
-                    return_by_value=False,
-                )
-            except Exception:
-                pass
+        dispatch_cdp_trusted_click(ws, session_id, x, y)
 
     def _handle_flow_probe_result(self, raw_json: str, expected_seq: int, *, session_id: str = "") -> None:
         with self._lock:
@@ -1332,34 +1237,36 @@ class ChromiumCaptureManager:
             was_in_gate = bool(self._in_human_gate)
             self._in_human_gate = state == "human_gate"
 
-        if state == "cdp_click":
-            if not data["coords_valid"]:
+        if state in ("cdp_click", "clicked"):
+            if state == "cdp_click" and not data["coords_valid"]:
                 return
+            already_capped = False
+            hit_step_cap = False
             with self._lock:
-                self._countdown_last_val = None
-                self._countdown_initial_secs = 0
-                self._countdown_same_ticks = 0
-                self._in_progress_ticks = 0
-                self._stuck_ticks = 0
-                self._flow_step_count += 1
-                self._last_click_ts = time.monotonic()
-                self._next_poll_interval = 0.65
-            self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=data["step"])
-            if ws is not None and sid:
-                self._dispatch_cdp_trusted_click(ws, sid, int(data["x"]), int(data["y"]))
-            return
-
-        if state == "clicked":
-            with self._lock:
-                self._countdown_last_val = None
-                self._countdown_initial_secs = 0
-                self._countdown_same_ticks = 0
-                self._in_progress_ticks = 0
-                self._stuck_ticks = 0
-                self._flow_step_count += 1
-                self._last_click_ts = time.monotonic()
-                self._next_poll_interval = 0.65
-            self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=str(data.get("step") or ""))
+                if state == "cdp_click" and self._flow_step_count >= 12:
+                    already_capped = True
+                    self._flow_stop_event.set()
+                else:
+                    self._countdown_last_val = None
+                    self._countdown_initial_secs = 0
+                    self._countdown_same_ticks = 0
+                    self._in_progress_ticks = 0
+                    self._stuck_ticks = 0
+                    self._flow_step_count += 1
+                    self._last_click_ts = time.monotonic()
+                    self._next_poll_interval = 0.65
+                    if self._flow_step_count >= 12:
+                        hit_step_cap = True
+                        self._flow_stop_event.set()
+            if not already_capped:
+                if state == "cdp_click" and ws is not None and sid:
+                    self._dispatch_cdp_trusted_click(ws, sid, int(data["x"]), int(data["y"]))
+                if not hit_step_cap:
+                    self._emit_assistant_status(active=True, phase="advancing", url=page_url, step=str(data.get("step") or ""))
+                    return
+            self._emit_assistant_status(active=True, phase="human_gate", hidden=False, url=page_url)
+            if ws is not None and self._is_window_hidden_or_minimized(ws, tid):
+                self._restore_and_focus_window(ws, tid, sid, initial_phase="human_gate")
             return
 
         if state == "in_progress":
@@ -1636,7 +1543,8 @@ class ChromiumCaptureManager:
             bounds = info.get("bounds") if isinstance(info, dict) else None
             if wid is None:
                 return
-            offscreen = int((bounds or {}).get("left") or 0) < -500 or int((bounds or {}).get("top") or 0) < -500
+            ox, oy = ChromiumCaptureManager._offscreen_xy()
+            offscreen = int((bounds or {}).get("left") or 0) < (ox + 500) or int((bounds or {}).get("top") or 0) < (oy + 500)
             if force_reposition or offscreen:
                 ws.call("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}}, timeout=1.5)
                 ws.call(
@@ -1685,6 +1593,7 @@ class ChromiumCaptureManager:
             if sid:
                 try:
                     self._apply_unwrap_flag(ws, sid)
+                    clear_cdp_isolated_world_cache(ws, sid)
                     ws.call("Page.navigate", {"url": url}, timeout=4.0, session_id=sid)
                     if focus:
                         self._restore_and_focus_window(ws, tid, sid)
@@ -1774,17 +1683,7 @@ class ChromiumCaptureManager:
             except Exception:
                 pass
         if primary_sid_refocus:
-            try:
-                ws.send(
-                    "Runtime.evaluate",
-                    {
-                        "expression": "try { window.__aetherPopupBlockedAt = Date.now(); } catch (_) {}",
-                        "returnByValue": False,
-                    },
-                    session_id=primary_sid_refocus,
-                )
-            except Exception:
-                pass
+            cdp_notify_isolated(ws, primary_sid_refocus, "try { window.__aetherPopupBlockedAt = Date.now(); } catch (_) {}")
 
     def _reap_grace_popup(self, tid: str, expected_seq: int) -> None:
         with self._lock:
@@ -1809,22 +1708,35 @@ class ChromiumCaptureManager:
                 if not tid_att or _is_internal_browser_url(turl_att):
                     return
                 cfg_ws: Any = None
+                kill_att = False
+                turl_att_low = turl_att.strip().lower()
                 with self._lock:
                     orig_u = self._context.get("orig_url", "")
                     if tid_att == self._primary_target_id:
                         self._primary_session_id = sid_att
                     else:
-                        is_ok_att = tid_att in self._allowed_page_targets or (
-                            not is_known_ad_url(turl_att)
-                            and (
-                                not turl_att
-                                or turl_att.startswith(("about:", "data:", "blob:"))
-                                or is_allowed_capture_navigation(turl_att, orig_u)
-                                or is_preintercept_download_url(turl_att, orig_u)
-                                or is_direct_extension(turl_att)
+                        bad_att = bool(
+                            turl_att_low.startswith(("data:", "blob:", "javascript:"))
+                            or is_blocked_internal_capture_target(turl_att, orig_u)
+                        )
+                        is_ok_att = (not bad_att) and (
+                            tid_att in self._allowed_page_targets
+                            or (
+                                not is_known_ad_url(turl_att)
+                                and (
+                                    not turl_att_low
+                                    or turl_att_low == "about:blank"
+                                    or is_allowed_capture_navigation(turl_att, orig_u)
+                                    or is_preintercept_download_url(turl_att, orig_u)
+                                    or (turl_att_low.startswith(("http://", "https://")) and is_direct_extension(turl_att))
+                                )
                             )
                         )
-                        if is_ok_att:
+                        if bad_att:
+                            kill_att = True
+                            should_hide_att = False
+                            need_cfg_att = False
+                        elif is_ok_att:
                             self._allowed_page_targets.add(tid_att)
                             self._allowed_target_sessions[tid_att] = sid_att
                             should_hide_att = bool(self._window_hidden)
@@ -1837,6 +1749,9 @@ class ChromiumCaptureManager:
                         else:
                             should_hide_att = False
                             need_cfg_att = False
+                if kill_att:
+                    self._kill_popup_target(tid_att)
+                    return
                 if cfg_ws is not None:
                     def _init_att_target(
                         w_obj: Any = cfg_ws,
@@ -1857,11 +1772,14 @@ class ChromiumCaptureManager:
             sid_det = str(params.get("sessionId") or "")
             tid_det = str(params.get("targetId") or "")
             with self._lock:
+                ws_det = self._ws
                 if (sid_det and sid_det == self._primary_session_id) or (tid_det and tid_det == self._primary_target_id):
                     self._primary_session_id = ""
                 for k_tid, v_sid in list(self._allowed_target_sessions.items()):
                     if k_tid == tid_det or (sid_det and v_sid == sid_det):
                         self._allowed_target_sessions.pop(k_tid, None)
+            if ws_det is not None and sid_det:
+                clear_cdp_isolated_world_cache(ws_det, sid_det)
             return
 
         if method in ("Target.targetCreated", "Target.targetInfoChanged"):
@@ -1884,12 +1802,21 @@ class ChromiumCaptureManager:
             if need_bind:
                 threading.Thread(target=self._bind_primary_target, args=(tid,), daemon=True).start()
             if not is_primary:
-                if turl and not turl.startswith(("about:", "data:", "blob:")):
+                turl_low = turl.strip().lower()
+                if turl_low and turl_low != "about:blank":
+                    if turl_low.startswith(("data:", "blob:", "javascript:")) or is_blocked_internal_capture_target(turl, orig_url):
+                        self._kill_popup_target(tid)
+                        return
                     if (
                         unwrap
                         and not is_known_ad_url(turl)
                         and not is_ad_shortener_host(turl)
-                        and (is_file_host(turl) or is_media_host(turl) or is_direct_extension(turl) or turl.lower().startswith("magnet:"))
+                        and (
+                            is_file_host(turl)
+                            or is_media_host(turl)
+                            or (turl_low.startswith(("http://", "https://")) and is_direct_extension(turl))
+                            or turl_low.startswith("magnet:")
+                        )
                     ):
                         with self._lock:
                             self._unwrap_mode = False
@@ -1904,7 +1831,10 @@ class ChromiumCaptureManager:
                         return
                     allow_cdn_popup = (
                         not is_known_ad_url(turl)
-                        and (is_preintercept_download_url(turl, orig_url) or is_direct_extension(turl))
+                        and (
+                            is_preintercept_download_url(turl, orig_url)
+                            or (turl_low.startswith(("http://", "https://")) and is_direct_extension(turl))
+                        )
                     )
                     if is_known_ad_url(turl):
                         self._kill_popup_target(tid)
@@ -1953,14 +1883,17 @@ class ChromiumCaptureManager:
                         threading.Thread(target=self._bind_allowed_target, args=(tid,), daemon=True).start()
                 return
             if turl:
-                with self._lock:
-                    self._current_url = turl
+                turl_p_low = turl.strip().lower()
+                if turl_p_low.startswith(("http://", "https://")) and not is_blocked_internal_capture_target(turl, orig_url):
+                    with self._lock:
+                        self._current_url = turl
                 if (
                     unwrap
-                    and not turl.startswith(("about:", "data:", "blob:"))
+                    and not turl_p_low.startswith(("about:", "data:", "blob:"))
                     and not is_known_ad_url(turl)
+                    and not is_blocked_internal_capture_target(turl, orig_url)
                     and not is_ad_shortener_host(turl)
-                    and (is_file_host(turl) or is_media_host(turl) or is_direct_extension(turl) or turl.lower().startswith("magnet:"))
+                    and (is_file_host(turl) or is_media_host(turl) or is_direct_extension(turl) or turl_p_low.startswith("magnet:"))
                 ):
                     with self._lock:
                         self._unwrap_mode = False
@@ -2027,6 +1960,14 @@ class ChromiumCaptureManager:
                 or params.get("responseHeaders") is not None
                 or has_resp_err
             )
+            # Actively abort internal/loopback/LAN/metadata targets requested from non-internal capture origins.
+            with self._lock:
+                ws_chk = self._ws
+                orig_chk = self._context.get("orig_url", "")
+            if url and is_blocked_internal_capture_target(url, orig_chk):
+                if ws_chk is not None and not ws_chk._closed:
+                    self._cdp_fetch_send(ws_chk, "Fetch.failRequest", {"requestId": req_id, "errorReason": "Aborted"}, fetch_sid)
+                return
             # Ultra-fast pass-through for non-download resourceType="Other" browser sub-requests (favicons, manifests, maps, etc.)
             if res_type == "Other" and not is_response_stage:
                 p_other = (urlparse(url).path or "/").lower()
@@ -2071,15 +2012,17 @@ class ChromiumCaptureManager:
                 # Check bypass ONLY against the candidate download URL (never orig_url, so an intermediate HTML page
                 # never poisons subsequent real CDN download URLs for the same file!).
                 bypassed = skip_pre or is_preintercept_bypassed(url)
+                abort_fetch = False
                 if has_resp_err:
                     intercept = False
                 elif is_response_stage:
                     resp_meta = classify_cdp_response_download(
                         url, resp_status, params.get("responseHeaders") or [], method=http_method, orig_url=orig_url
                     )
-                    # Allow Response-stage interception even in hidden iframes / racing new tabs when the server
-                    # explicitly returned an attachment or verified non-ad binary file.
-                    intercept = not unwrap and not bypassed and not claimed and bool(resp_meta.get("is_download"))
+                    sub_dl_allowed = (not is_subframe) or is_allowed_subframe_download(url, cur_url, orig_url)
+                    if resp_meta.get("is_download") and not sub_dl_allowed and not unwrap and frame_id not in self._grace_popup_targets:
+                        abort_fetch = True
+                    intercept = not unwrap and not bypassed and not claimed and bool(resp_meta.get("is_download")) and sub_dl_allowed
                     if not intercept and frame_id and frame_id in self._grace_popup_targets and resp_status not in (301, 302, 303, 307, 308):
                         for h_ent in (params.get("responseHeaders") or []):
                             if isinstance(h_ent, dict) and str(h_ent.get("name") or "").lower() == "content-type":
@@ -2133,7 +2076,9 @@ class ChromiumCaptureManager:
                     daemon=True,
                 ).start()
             else:
-                if is_response_stage and not has_resp_err:
+                if abort_fetch:
+                    self._cdp_fetch_send(ws, "Fetch.failRequest", {"requestId": req_id, "errorReason": "Aborted"}, fetch_sid)
+                elif is_response_stage and not has_resp_err:
                     cont_method = "Fetch.continueRequest" if resp_status in (301, 302, 303, 307, 308) else "Fetch.continueResponse"
                     self._cdp_fetch_send(ws, cont_method, {"requestId": req_id}, fetch_sid)
                 else:
@@ -2145,7 +2090,9 @@ class ChromiumCaptureManager:
         if method == "Target.targetDestroyed":
             tid = str(params.get("targetId") or "")
             promoted_tid = ""
+            evict_sids: list[str] = []
             with self._lock:
+                ws_dest = self._ws
                 self._allowed_page_targets.discard(tid)
                 self._configured_targets.discard(tid)
                 old_sid = self._allowed_target_sessions.pop(tid, "")
@@ -2154,9 +2101,11 @@ class ChromiumCaptureManager:
                 if old_sid:
                     self._unwrap_flag_script_ids.pop(old_sid, None)
                     self._guard_script_ids.pop(old_sid, None)
+                    evict_sids.append(old_sid)
                 if is_primary and self._primary_session_id:
                     self._unwrap_flag_script_ids.pop(self._primary_session_id, None)
                     self._guard_script_ids.pop(self._primary_session_id, None)
+                    evict_sids.append(self._primary_session_id)
                 cur_seq = self._session_seq
                 if is_primary:
                     # If Step 1 closed itself (or the user closed it) while a legitimate Step-2 / unwrap
@@ -2179,6 +2128,8 @@ class ChromiumCaptureManager:
                     st.get("handoff_mode") in ("browser", "probing") and not st.get("cancelled")
                     for st in self._live_downloads.values()
                 )
+            for esid in evict_sids:
+                clear_cdp_isolated_world_cache(ws_dest, esid)
             if is_primary and not promoted_tid:
                 self._emit_assistant_status(active=False, phase="idle")
                 if not has_active_stream:
@@ -2232,7 +2183,7 @@ class ChromiumCaptureManager:
                     "last_bytes": 0,
                     "last_tick": time.monotonic(),
                     "speed_meter": SpeedMeter(),
-                    "part_path": self._staging_dir / guid,
+                    "part_path": self._staging_dir / sanitize_filename(guid, "capture_part"),
                     "target_path": save_dir / fname,
                     "handoff_mode": "probing",
                     "session_seq": self._session_seq,
@@ -2270,8 +2221,11 @@ class ChromiumCaptureManager:
                 st["bytes_received"] = received
                 if total > 0:
                     st["total_bytes"] = total
-                if file_path_str:
-                    st["part_path"] = Path(file_path_str)
+                stage_root = self._staging_dir
+                part_parent = Path(st["part_path"]).parent if st.get("part_path") else None
+                safe_fp = resolve_safe_staging_path(file_path_str, stage_root, part_parent) if file_path_str else None
+                if safe_fp is not None:
+                    st["part_path"] = safe_fp
                 sm = st.get("speed_meter")
                 if sm is None:
                     sm = SpeedMeter()
@@ -2294,8 +2248,8 @@ class ChromiumCaptureManager:
                 should_unlink = False
                 with self._lock:
                     st["finished_early"] = True
-                    if file_path_str:
-                        st["early_file_path"] = Path(file_path_str)
+                    if safe_fp is not None:
+                        st["early_file_path"] = safe_fp
                     mode = st["handoff_mode"]
                     dl_item = st.get("dl_item")
                     part_path = st.get("early_file_path") or st["part_path"]
@@ -2307,20 +2261,17 @@ class ChromiumCaptureManager:
                         st["promoted"] = True
                         should_promote = True
                 if should_unlink:
-                    if part_path and Path(part_path).exists():
-                        try:
-                            Path(part_path).unlink()
-                        except OSError:
-                            pass
+                    unlink_safe_staging_file(part_path, stage_root, part_parent)
                 elif should_promote and dl_item is not None:
-                    done_seq_p = int(st.get("session_seq") or 0) or None
-                    threading.Thread(
-                        target=self._promote_completed_stream,
-                        args=(guid, dl_item.id, Path(part_path), Path(target_path)),
-                        kwargs={"session_seq": done_seq_p},
-                        name=f"aether-cdp-finish-{guid[:8]}",
-                        daemon=True,
-                    ).start()
+                    if resolve_safe_staging_path(part_path, stage_root, part_parent) is not None:
+                        done_seq_p = int(st.get("session_seq") or 0) or None
+                        threading.Thread(
+                            target=self._promote_completed_stream,
+                            args=(guid, dl_item.id, Path(part_path), Path(target_path)),
+                            kwargs={"session_seq": done_seq_p},
+                            name=f"aether-cdp-finish-{guid[:8]}",
+                            daemon=True,
+                        ).start()
             elif state_str == "canceled":
                 should_close_empty = False
                 with self._lock:
@@ -2335,14 +2286,7 @@ class ChromiumCaptureManager:
                     should_close_empty = bool(
                         st.get("cancelled") and same_session and not has_remaining_active
                     )
-                part_path = st.get("part_path")
-                if part_path:
-                    for cand in (Path(part_path), Path(f"{part_path}.crdownload")):
-                        if cand.exists():
-                            try:
-                                cand.unlink()
-                            except OSError:
-                                pass
+                unlink_safe_staging_file(st.get("part_path"), stage_root, part_parent)
                 dl_item = st.get("dl_item")
                 if st.get("handoff_mode") == "browser" and not st.get("cancelled") and dl_item is not None:
                     self.bridge.downloader.fail_webkit_download(dl_item.id, "Browser download cancelled")
@@ -2351,11 +2295,11 @@ class ChromiumCaptureManager:
                     threading.Thread(target=self.close_window, kwargs={"force": False, "expected_session_seq": close_seq}, daemon=True).start()
 
     def _handle_unwrap(self, grabbed_id: str, final_url: str, *, expected_session_seq: int | None = None) -> None:
-        if expected_session_seq is None:
-            with self._lock:
-                cur_seq = self._session_seq
-        else:
-            cur_seq = expected_session_seq
+        with self._lock:
+            orig_u = self._context.get("orig_url", "")
+            cur_seq = self._session_seq if expected_session_seq is None else expected_session_seq
+        if is_blocked_internal_capture_target(final_url, orig_u):
+            return
         self._export_cookies()
         self._emit_assistant_status(active=False, phase="idle")
         self.close_window(force=False, expected_session_seq=cur_seq)
@@ -2377,24 +2321,7 @@ class ChromiumCaptureManager:
             raw_cookies = res.get("cookies") or []
         except Exception:
             return []
-        exported: list[dict[str, Any]] = []
-        for c in raw_cookies:
-            name = str(c.get("name") or "")
-            if not name:
-                continue
-            exp_raw = float(c.get("expires") or 0)
-            exp_ts = int(exp_raw) if exp_raw > 0 else 0
-            exported.append(
-                {
-                    "domain": str(c.get("domain") or ""),
-                    "path": str(c.get("path") or "/"),
-                    "name": name,
-                    "value": str(c.get("value") or ""),
-                    "secure": bool(c.get("secure")),
-                    "http_only": bool(c.get("httpOnly")),
-                    "expires": exp_ts,
-                }
-            )
+        exported = parse_cdp_cookies(raw_cookies)
         if exported:
             if persist:
                 try:
@@ -2572,6 +2499,20 @@ class ChromiumCaptureManager:
                 clear_fn = getattr(dl_mgr, "clear_preintercept_verdict", None)
                 if callable(clear_fn):
                     clear_fn(dl_item.id)
+                with self._lock:
+                    cancelled_wait = bool(self._shut_down or self._launch_cancel_gen != init_cancel_gen)
+                    ws_cw = self._ws
+                if cancelled_wait:
+                    rm_fn = getattr(dl_mgr, "remove", None) or getattr(dl_mgr, "remove_download", None)
+                    if callable(rm_fn):
+                        try:
+                            rm_fn(dl_item.id, delete_file=True)
+                        except Exception:
+                            pass
+                    if ws_cw is not None and not getattr(ws_cw, "_closed", True) and request_id:
+                        self._cdp_fetch_fail(ws_cw, request_id, fetch_session_id)
+                    request_resolved = True
+                    return
 
                 verdict_failed = bool(verdict_box and not verdict_box[0][0])
                 verdict_reason = str(verdict_box[0][1] if verdict_box else "")
@@ -2631,6 +2572,9 @@ class ChromiumCaptureManager:
                         self._cdp_fetch_fail(ws_rel, request_id, fetch_session_id)
                     request_resolved = True
                     time.sleep(0.45)
+                    with self._lock:
+                        if self._shut_down or self._launch_cancel_gen != init_cancel_gen:
+                            return
                     dl_item = _build_dl_item()
                     self._notify_capture_completed(grabbed_id, replace_download_id, orig_url)
                     dl_mgr.enqueue_items([dl_item])
@@ -2772,6 +2716,10 @@ class ChromiumCaptureManager:
             self.close_window(force=False, expected_session_seq=done_seq)
 
     def _handle_download_begin(self, cap_state: dict[str, Any]) -> None:
+        with self._lock:
+            if cap_state.get("cancelled") or self._shut_down:
+                self._emit_assistant_status(active=False, phase="idle")
+                return
         final_url = cap_state["final_url"]
         exported = (
             self._export_cookies(persist=True)
@@ -2863,7 +2811,9 @@ class ChromiumCaptureManager:
                 auto_extract=self.bridge.settings.auto_extract,
             )
             with self._lock:
+                cancelled_http = bool(cap_state.get("cancelled") or self._shut_down)
                 ws = self._ws
+                stage_root = self._staging_dir
                 self._live_downloads.pop(cap_state["id"], None)
             if ws is not None and not ws._closed:
                 try:
@@ -2871,13 +2821,9 @@ class ChromiumCaptureManager:
                 except Exception:
                     pass
             pp: Path | None = cap_state.get("part_path")
-            if pp:
-                for cand in (Path(pp), Path(f"{pp}.crdownload")):
-                    if cand.exists():
-                        try:
-                            cand.unlink()
-                        except OSError:
-                            pass
+            unlink_safe_staging_file(pp, stage_root, Path(pp).parent if pp else None)
+            if cancelled_http:
+                return
             self._notify_capture_completed(cap_state["grabbed_id"], cap_state["replace_download_id"], cap_state.get("orig_url", ""))
             cap_seq_ok = int(cap_state.get("session_seq") or 0)
             with self._lock:
@@ -2958,16 +2904,22 @@ class ChromiumCaptureManager:
             lambda gid=cap_state["id"]: self._cancel_browser_download(gid),
         )
         with self._lock:
-            cap_state["dl_item"] = registered
-            cap_state["target_path"] = Path(registered.save_dir) / registered.filename
-            done_bytes = int(cap_state["bytes_received"])
-            tot_bytes = int(cap_state["total_bytes"])
-            failed_msg = str(cap_state.get("failed_early") or "")
-            promote_now = bool(not failed_msg and cap_state["finished_early"] and not cap_state.get("promoted"))
-            if promote_now:
-                cap_state["promoted"] = True
-            part_now = Path(cap_state.get("early_file_path") or cap_state["part_path"])
-            target_now = Path(cap_state["target_path"])
+            cancelled_after_reg = bool(cap_state.get("cancelled") or self._shut_down)
+            if not cancelled_after_reg:
+                cap_state["dl_item"] = registered
+                cap_state["target_path"] = Path(registered.save_dir) / registered.filename
+                done_bytes = int(cap_state["bytes_received"])
+                tot_bytes = int(cap_state["total_bytes"])
+                failed_msg = str(cap_state.get("failed_early") or "")
+                promote_now = bool(not failed_msg and cap_state["finished_early"] and not cap_state.get("promoted"))
+                if promote_now:
+                    cap_state["promoted"] = True
+                part_now = Path(cap_state.get("early_file_path") or cap_state["part_path"])
+                target_now = Path(cap_state["target_path"])
+
+        if cancelled_after_reg:
+            self.bridge.downloader.fail_webkit_download(registered.id, "Capture cancelled")
+            return
 
         if failed_msg:
             self._emit_assistant_status(active=False, phase="idle")
@@ -3044,6 +2996,8 @@ class ChromiumCaptureManager:
                 if self._ws is not ws:
                     return
                 proc_ref = self._proc
+            if force:
+                self._drain_live_downloads("Capture cancelled", cancel_in_browser=True)
             if ws is not None and not ws._closed:
                 closed_ok = False
                 try:
@@ -3064,12 +3018,9 @@ class ChromiumCaptureManager:
 
     def clear_session_data(self) -> None:
         self.close_window(force=True)
-        roots = [_chromium_capture_root()]
         with self._lock:
             act_root = self._active_capture_root
-        if act_root is not None and act_root not in roots:
-            roots.append(act_root)
-        for root in roots:
+        for root in collect_chromium_capture_roots(_chromium_capture_root(), act_root):
             for ep in root.glob("profile-*"):
                 if ep.is_dir() or ep.is_symlink():
                     _safe_rmtree(ep)

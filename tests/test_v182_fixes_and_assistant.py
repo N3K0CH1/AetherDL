@@ -116,7 +116,7 @@ class TestV182WindowsQbittorrentAndUiFreezeFixes(unittest.TestCase):
                     return MagicMock(status_code=200)
 
                 def post(self, _url: str, **_kw: Any) -> Any:
-                    return MagicMock(status_code=200)
+                    return MagicMock(status_code=200, text="Ok.")
 
             def _cap_popen(cmd: list[str], **_kw: Any) -> _FakeProc:
                 spawned_cmds.append(list(cmd))

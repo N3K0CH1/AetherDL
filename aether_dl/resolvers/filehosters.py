@@ -139,7 +139,7 @@ def _resolve_mediafire_file(
         return _make_error_item(
             url,
             "MediaFire",
-            "Blocked: the remote link redirects to a local (loopback) address.",
+            "Blocked: the remote link redirects to a local (loopback) or internal network address.",
             can_open_browser=False,
         )
     except Exception as exc:
@@ -220,6 +220,13 @@ def _resolve_mediafire(
                                 resolved_item = mf_file_fn(file_page, sub_cli, **mf_kw)
                         except HostCooldownDetected:
                             raise
+                        except LoopbackRedirectBlocked:
+                            return _make_error_item(
+                                file_page,
+                                f"MediaFire ({folder_key})",
+                                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                                can_open_browser=False,
+                            )
                         except Exception as exc:
                             _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                             return _make_error_item(
@@ -258,6 +265,15 @@ def _resolve_mediafire(
                         return items
             except HostCooldownDetected:
                 raise
+            except LoopbackRedirectBlocked:
+                return [
+                    _make_error_item(
+                        url,
+                        "MediaFire",
+                        "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                        can_open_browser=False,
+                    )
+                ]
             except Exception as exc:
                 _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                 return [_make_error_item(url, "MediaFire", f"MediaFire folder error: {_redact_proxy_error(str(exc), proxy_url)}")]
@@ -268,11 +284,21 @@ def _resolve_mediafire(
             _ORIG_RESOLVE_MEDIAFIRE_FILE,
             "aether_dl.resolvers.filehosters",
         )
-        return [
-            mf_file_fn(
-                url, client, cookies=cookies, proxy_url=proxy_url, raise_on_cooldown=raise_on_cooldown
-            )
-        ]
+        try:
+            return [
+                mf_file_fn(
+                    url, client, cookies=cookies, proxy_url=proxy_url, raise_on_cooldown=raise_on_cooldown
+                )
+            ]
+        except LoopbackRedirectBlocked:
+            return [
+                _make_error_item(
+                    url,
+                    "MediaFire",
+                    "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                    can_open_browser=False,
+                )
+            ]
 
 
 
@@ -438,6 +464,8 @@ def _get_gofile_wt(client: httpx.Client, *, force_refresh: bool = False) -> str:
             if m:
                 val = m.group(1)
                 fetched = True
+    except LoopbackRedirectBlocked:
+        raise
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
     if fetched:
@@ -567,6 +595,15 @@ def _resolve_gofile(url: str, cookies: Any = None, *, proxy_url: str | None = No
                 return items
             status = res_json.get("status", "unknown")
             return [_make_error_item(url, "GoFile", f"GoFile returned status: {status}", can_open_browser=True)]
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "GoFile",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "GoFile", f"GoFile error: {_redact_proxy_error(str(exc), proxy_url)}")]
@@ -657,6 +694,15 @@ def _resolve_pixeldrain(
                     ]
             except HostCooldownDetected:
                 raise
+            except LoopbackRedirectBlocked:
+                return [
+                    _make_error_item(
+                        url,
+                        "Pixeldrain",
+                        "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                        can_open_browser=False,
+                    )
+                ]
             except Exception as exc:
                 _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                 return [_make_error_item(url, "Pixeldrain", f"Pixeldrain error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
@@ -689,6 +735,15 @@ def _resolve_pixeldrain(
                     )
                 if items:
                     return items
+            except LoopbackRedirectBlocked:
+                return [
+                    _make_error_item(
+                        url,
+                        "Pixeldrain",
+                        "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                        can_open_browser=False,
+                    )
+                ]
             except Exception as exc:
                 _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                 return [_make_error_item(url, "Pixeldrain", f"Pixeldrain list error: {_redact_proxy_error(str(exc), proxy_url)}")]
@@ -830,6 +885,15 @@ def _resolve_buzzheavier(
             ]
     except HostCooldownDetected:
         raise
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "Buzzheavier",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, "Buzzheavier", f"Buzzheavier error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
@@ -915,11 +979,29 @@ def _resolve_krakenfiles(
                         extra_headers=_finalize_probed_headers(client, extra, direct, info["resolved_url"]),
                     )
                 ]
+            except LoopbackRedirectBlocked:
+                return [
+                    _make_error_item(
+                        url,
+                        "Krakenfiles",
+                        "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                        can_open_browser=False,
+                    )
+                ]
             except Exception as exc:
                 _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                 return [_make_error_item(url, "Krakenfiles", f"Krakenfiles probe failed: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
     except HostCooldownDetected:
         raise
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "Krakenfiles",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, "Krakenfiles", f"Krakenfiles error: {_redact_proxy_error(str(exc), proxy_url)}")]
@@ -1017,6 +1099,15 @@ def _resolve_workupload(
             ]
     except HostCooldownDetected:
         raise
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "Workupload",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, "Workupload", f"Workupload error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
@@ -1073,6 +1164,15 @@ def _resolve_fuckingfast(url: str, cookies: Any = None, *, proxy_url: str | None
                     extra_headers=_finalize_probed_headers(client, extra, direct, info["resolved_url"]),
                 )
             ]
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "FuckingFast",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "FuckingFast", f"FuckingFast error: {_redact_proxy_error(str(exc), proxy_url)}")]
@@ -1218,6 +1318,15 @@ def _resolve_1fichier(
             ]
     except HostCooldownDetected:
         raise
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "1Fichier",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, "1Fichier", f"1Fichier error: {_redact_proxy_error(str(exc), proxy_url)}")]
@@ -1277,6 +1386,15 @@ def _resolve_qiwigg(url: str, cookies: Any = None, *, proxy_url: str | None = No
                     extra_headers=_finalize_probed_headers(client, extra, direct, info["resolved_url"]),
                 )
             ]
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "Qiwi.gg",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "Qiwi.gg", f"Qiwi.gg error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
@@ -1413,6 +1531,15 @@ def _resolve_sendcm_or_datanodes(
             return [_make_error_item(url, label, f"{label} requires completing a browser gate or Debrid unrestriction.", can_open_browser=True)]
     except HostCooldownDetected:
         raise
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                label,
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, label, f"{label} error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]

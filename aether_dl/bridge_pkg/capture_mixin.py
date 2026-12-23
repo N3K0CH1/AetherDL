@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ..models import _sanitize_route_label
-from ..net_utils import callable_accepts_kwarg
+from ..net_utils import callable_accepts_kwarg, is_internal_url
 from ..proxy_manager import DUAL_STACK_DIRECT_IDS, NoHealthyProxyError, RouteSpec
 from ..quotas import host_key_from_url
 from ..web_capture import mark_preintercept_bypass, should_use_hidden_first
@@ -490,13 +490,46 @@ class BridgeCaptureMixin:
 
     def on_capture_unwrapped(self: Any, grabbed_id: str, final_url: str) -> None:
         """Replace an interactive ad-shortener card with the newly unwrapped destination URL."""
+        clean_final = str(final_url or "").strip()
         saved_dir = ""
+        orig_url = ""
         if grabbed_id:
             with self._grab_lock:
                 for g in self._grabbed:
                     if g.id == grabbed_id:
                         saved_dir = g.save_dir
+                        orig_url = str(getattr(g, "url", "") or "").strip()
                         break
+        try:
+            parsed_final = urlparse(clean_final)
+        except ValueError:
+            parsed_final = None
+        scheme = (parsed_final.scheme or "").lower() if parsed_final is not None else ""
+        is_valid_scheme = (
+            (scheme in ("http", "https") and bool(parsed_final and parsed_final.hostname))
+            or (scheme == "magnet" and clean_final.lower().startswith("magnet:?"))
+        )
+        is_blocked_internal = (
+            scheme in ("http", "https")
+            and is_internal_url(clean_final)
+            and (not orig_url or not is_internal_url(orig_url))
+        )
+        if not is_valid_scheme or is_blocked_internal:
+            self.emit_event(
+                "toast",
+                {
+                    "type": "warning",
+                    "title": "Blocked Unsafe Redirect",
+                    "message": (
+                        "Blocked redirect from a remote link to a local or internal network address."
+                        if is_blocked_internal
+                        else "Blocked unsupported or invalid unwrapped redirect URL."
+                    ),
+                },
+            )
+            return
+        if grabbed_id:
+            with self._grab_lock:
                 self._grabbed = [g for g in self._grabbed if g.id != grabbed_id]
             self._emit_grabber(immediate=True)
         self.emit_event(
@@ -508,7 +541,7 @@ class BridgeCaptureMixin:
             },
         )
         self.grab_links_from_text(
-            final_url,
+            clean_final,
             source="capture_unwrap",
             default_save_dir=saved_dir,
         )

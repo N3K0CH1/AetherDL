@@ -19,13 +19,14 @@ from ..net_utils import (
     detect_captcha_or_challenge,
     extract_probe_info,
     filename_from_url,
-    is_loopback_url,
+    is_internal_url,
     redact_proxy_error as _redact_proxy_error,
     sanitize_filename,
 )
 from ..quotas import host_key_from_url
 from .common import (
     HostCooldownDetected,
+    LoopbackRedirectBlocked,
     _browser_headers,
     _call_make_resolver_client as _make_resolver_client,
     _call_probe_http,
@@ -125,7 +126,7 @@ def _resolve_gdrive(url: str, cookies: Any = None, *, proxy_url: str | None = No
     file_m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", path)
     qs = parse_qs(parsed.query)
     file_id = file_m.group(1) if file_m else (qs.get("id", [None])[0])
-    if not file_id:
+    if not file_id or not re.fullmatch(r"[a-zA-Z0-9_-]+", file_id):
         return []
 
     direct = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
@@ -199,6 +200,15 @@ def _resolve_gdrive(url: str, cookies: Any = None, *, proxy_url: str | None = No
             final_err = _classify_gdrive_error(url, html_text, last_url, last_status)
             if final_err is not None:
                 return [final_err]
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "Google Drive",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "Google Drive", f"Google Drive probe failed: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
@@ -297,6 +307,15 @@ def _resolve_yandex_disk(url: str, *, proxy_url: str | None = None) -> list[Grab
             items = parse_yandex_disk_resource(data, dl_href, url)
             if items:
                 return items
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "Yandex Disk",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "Yandex Disk", f"Yandex Disk error: {_redact_proxy_error(str(exc), proxy_url)}")]
@@ -307,14 +326,14 @@ _SAFE_API_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d+)?$")
 
 
 def _is_valid_remote_api_host(raw_host: str) -> bool:
-    """Validate an API-supplied hostname[:port] and reject loopback/SSRF targets."""
+    """Validate an API-supplied hostname[:port] and reject loopback/internal SSRF targets."""
     h = str(raw_host or "").strip()
     if not h or not _SAFE_API_HOST_RE.match(h):
         return False
     host_only = h.split(":", 1)[0].strip().lower()
     if not host_only or ".." in host_only or host_only.startswith(".") or host_only.endswith("."):
         return False
-    return not is_loopback_url(f"https://{h}/")
+    return not is_internal_url(f"https://{h}/")
 
 
 def parse_pcloud_json(payload: dict[str, Any], url: str, fallback_name: str = "") -> list[GrabbedItem]:
@@ -416,10 +435,28 @@ def _resolve_pcloud(url: str, *, proxy_url: str | None = None) -> list[GrabbedIt
                         items[0].filename = info["filename"]
                     elif not items[0].filename and info["filename"]:
                         items[0].filename = info["filename"]
+                except LoopbackRedirectBlocked:
+                    return [
+                        _make_error_item(
+                            url,
+                            "pCloud",
+                            "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                            can_open_browser=False,
+                        )
+                    ]
                 except Exception as exc:
                     _maybe_reraise_transport_error(exc)
                 return items
             return items or [_make_error_item(url, "pCloud", "pCloud returned no files", can_open_browser=True)]
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "pCloud",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "pCloud", f"pCloud error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
@@ -481,6 +518,15 @@ def _resolve_swisstransfer(url: str, *, proxy_url: str | None = None) -> list[Gr
             items = parse_swisstransfer_json(s_json, uuid, url)
             if items:
                 return items
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "SwissTransfer",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
         return [_make_error_item(url, "SwissTransfer", f"SwissTransfer error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
@@ -585,6 +631,15 @@ def _resolve_box_or_mailru_or_viking(
                         ]
     except HostCooldownDetected:
         raise
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                host,
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
         return [_make_error_item(url, host, f"{host} error: {_redact_proxy_error(str(exc), proxy_url)}", can_open_browser=True)]
@@ -637,6 +692,15 @@ def _resolve_nextcloud(url: str, cookies: Any = None, *, proxy_url: str | None =
                         extra_headers=_finalize_probed_headers(client, extra_nc, direct, info["resolved_url"]),
                     )
                 ]
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                "Nextcloud",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
     return []

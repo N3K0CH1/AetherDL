@@ -15,6 +15,7 @@ import ipaddress
 import mimetypes
 import os
 import re
+import select
 import selectors
 import socket
 try:
@@ -224,11 +225,33 @@ def origin_referer(url: str) -> str:
 
 
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_UNICODE_DOT_TRANS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
+def _normalize_url_host(raw_host: str) -> str:
+    """Normalize Unicode dot separators and IDNA/fullwidth host labels before security checks."""
+    host = (raw_host or "").strip().translate(_UNICODE_DOT_TRANS).lower().rstrip(".")
+    if not host:
+        return ""
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            pass
+    return host
 
 
 def _is_internal_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if an IP address is loopback, RFC1918, link-local, ULA, CGNAT, unspecified, or non-global."""
-    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+    """Return True if an IP address is loopback, RFC1918, link-local, site-local, ULA, CGNAT, unspecified, or non-global."""
+    if (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_multicast
+        or ip.is_reserved
+        or bool(getattr(ip, "is_site_local", False))
+    ):
         return True
     if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
         return True
@@ -239,14 +262,14 @@ def _is_internal_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 
 def is_internal_url(url: str) -> bool:
-    """Return True if url targets localhost, loopback, RFC1918, link-local (169.254/16, fe80::/10), ULA, or CGNAT."""
+    """Return True if url targets localhost, loopback, RFC1918, link-local (169.254/16, fe80::/10), site-local, ULA, or CGNAT."""
     if not url:
         return False
     try:
         parsed = urlparse(str(url).strip())
     except ValueError:
         return False
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    host = _normalize_url_host(parsed.hostname or "")
     if not host:
         return False
     if host == "localhost" or host.endswith(".localhost"):
@@ -271,7 +294,7 @@ def is_loopback_url(url: str) -> bool:
         parsed = urlparse(str(url).strip())
     except ValueError:
         return False
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    host = _normalize_url_host(parsed.hostname or "")
     if not host:
         return False
     if host == "localhost" or host.endswith(".localhost"):
@@ -426,7 +449,7 @@ def _get_shared_direct_cffi_share(curl_cffi_mod: Any) -> Any:
 
 
 def _is_ip_literal_or_loopback(host: str) -> bool:
-    h = (host or "").strip().strip("[]").lower()
+    h = _normalize_url_host(host).strip("[]")
     if not h or h == "localhost" or h.endswith(".localhost"):
         return True
     try:
@@ -806,12 +829,19 @@ try:
             )
 
     class _FastSyncBackend(_BaseSyncBackend):
-        """SyncBackend with optional single-flight 60s DNS caching, RFC 8305 Happy Eyeballs, and TLS resumption."""
+        """SyncBackend with optional single-flight 60s DNS caching, RFC 8305 Happy Eyeballs, SSRF IP blocking, and TLS resumption."""
 
-        def __init__(self, *, enable_dns_cache: bool = True, enable_tls_cache: bool = True) -> None:
+        def __init__(
+            self,
+            *,
+            enable_dns_cache: bool = True,
+            enable_tls_cache: bool = True,
+            block_internal_ips: bool = False,
+        ) -> None:
             super().__init__()
             self._enable_dns_cache = bool(enable_dns_cache)
             self._enable_tls_cache = bool(enable_tls_cache)
+            self._block_internal_ips = bool(block_internal_ips)
 
         @staticmethod
         def _apply_socket_options(sock: socket.socket, opts: list[Any]) -> None:
@@ -858,7 +888,8 @@ try:
             overall_timeout = float(timeout) if (timeout is not None and timeout > 0) else 10.0
             deadline = time.monotonic() + overall_timeout
             stagger_s = 0.2
-            sel = selectors.DefaultSelector()
+            use_win_select = sys.platform == "win32"
+            sel: selectors.BaseSelector | None = None if use_win_select else selectors.DefaultSelector()
             pending: dict[socket.socket, Any] = {}
             last_err: OSError | None = None
             winner: tuple[socket.socket, Any] | None = None
@@ -883,7 +914,8 @@ try:
                             cand.settimeout(timeout)
                             return (cand, info_tuple)
                         if err_code in (errno.EINPROGRESS, errno.EWOULDBLOCK, 10035, 10036):
-                            sel.register(cand, selectors.EVENT_WRITE, info_tuple)
+                            if sel is not None:
+                                sel.register(cand, selectors.EVENT_WRITE, info_tuple)
                             pending[cand] = info_tuple
                             return None
                         if sys.platform == "win32":
@@ -923,20 +955,38 @@ try:
                         wait_s = min(wait_s, max(0.01, next_launch_at - time.monotonic()))
                     if wait_s <= 0:
                         raise socket.timeout("timed out")
-                    events = sel.select(timeout=wait_s)
-                    for key, _mask in events:
-                        cand_sock = key.fileobj
-                        info_tuple = key.data
-                        try:
-                            sel.unregister(cand_sock)
-                        except Exception:
-                            pass
-                        pending.pop(cand_sock, None)  # type: ignore[arg-type]
+                    ready_entries: list[tuple[Any, Any, bool]] = []
+                    if use_win_select:
+                        # WinSock reports failed non-blocking connect() in exceptfds (not writefds).
+                        _, writable, exceptional = select.select([], list(pending), list(pending), wait_s)
+                        writable_set = set(writable)
+                        seen_ready: set[Any] = set()
+                        for cand_s in (*writable, *exceptional):
+                            if cand_s in seen_ready:
+                                continue
+                            seen_ready.add(cand_s)
+                            ready_entries.append((cand_s, pending.get(cand_s), cand_s in writable_set))
+                    else:
+                        assert sel is not None
+                        events = sel.select(timeout=wait_s)
+                        for key, _mask in events:
+                            ready_entries.append((key.fileobj, key.data, True))
+                    for cand_sock, info_tuple, is_writable in ready_entries:
+                        if sel is not None:
+                            try:
+                                sel.unregister(cand_sock)
+                            except Exception:
+                                pass
+                        popped_info = pending.pop(cand_sock, info_tuple)  # type: ignore[arg-type]
+                        if popped_info is not None:
+                            info_tuple = popped_info
                         so_err = cand_sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)  # type: ignore[union-attr]
-                        if so_err == 0:
+                        if so_err == 0 and is_writable:
                             cand_sock.settimeout(timeout)  # type: ignore[union-attr]
                             winner = (cand_sock, info_tuple)  # type: ignore[assignment]
                             break
+                        if so_err == 0 and not is_writable:
+                            so_err = 10061 if sys.platform == "win32" else errno.ECONNREFUSED
                         if sys.platform == "win32":
                             so_msg = (
                                 ctypes.FormatError(so_err)
@@ -952,15 +1002,17 @@ try:
                             pass
             finally:
                 for leftover in list(pending):
-                    try:
-                        sel.unregister(leftover)
-                    except Exception:
-                        pass
+                    if sel is not None:
+                        try:
+                            sel.unregister(leftover)
+                        except Exception:
+                            pass
                     try:
                         leftover.close()
                     except OSError:
                         pass
-                sel.close()
+                if sel is not None:
+                    sel.close()
 
             if winner is not None:
                 return winner
@@ -997,6 +1049,16 @@ try:
                 )
                 if not infos:
                     raise OSError(f"getaddrinfo returned an empty list for {host}:{port}")
+                if self._block_internal_ips:
+                    for _af, _st, _pr, _cn, _sa in infos:
+                        ip_str = str(_sa[0]).split("%", 1)[0]
+                        try:
+                            if _is_internal_ip(ipaddress.ip_address(ip_str)):
+                                raise httpx.ConnectError(
+                                    "Blocked connection from a remote URL to an internal network address"
+                                )
+                        except ValueError:
+                            pass
                 if len(infos) > 1 and not _is_ip_literal_or_loopback(host):
                     try:
                         sock, winning_info = self._connect_happy_eyeballs(infos, opts, source_address, timeout)
@@ -1043,17 +1105,26 @@ try:
                         raise OSError(f"getaddrinfo returned an empty list for {host}:{port}")
             return _FastSyncStream(sock, peer_port=port, enable_tls_cache=self._enable_tls_cache)
 
-    _FAST_SYNC_BACKEND = _FastSyncBackend(enable_dns_cache=True, enable_tls_cache=True)
-    _FAST_PROXY_SYNC_BACKEND = _FastSyncBackend(enable_dns_cache=False, enable_tls_cache=False)
+    _FAST_SYNC_BACKEND = _FastSyncBackend(enable_dns_cache=True, enable_tls_cache=True, block_internal_ips=False)
+    _FAST_SYNC_BACKEND_SAFE = _FastSyncBackend(enable_dns_cache=True, enable_tls_cache=True, block_internal_ips=True)
+    _FAST_PROXY_SYNC_BACKEND = _FastSyncBackend(enable_dns_cache=False, enable_tls_cache=False, block_internal_ips=False)
+    _FAST_PROXY_SYNC_BACKEND_SAFE = _FastSyncBackend(enable_dns_cache=False, enable_tls_cache=False, block_internal_ips=True)
 except Exception:
     _httpcore = None  # type: ignore[assignment]
     _FastSyncStream = None  # type: ignore[assignment]
     _FAST_SYNC_BACKEND = None
+    _FAST_SYNC_BACKEND_SAFE = None
     _FAST_PROXY_SYNC_BACKEND = None
+    _FAST_PROXY_SYNC_BACKEND_SAFE = None
 
 
-def configure_client_tcp_nodelay(client: Any, *, enable_fast_backend: bool = True) -> Any:
-    """Enable platform-safe TCP options (TCP_NODELAY, SO_KEEPALIVE, Windows SO_RCVBUF), interruptible streams, and TLS resumption."""
+def configure_client_tcp_nodelay(
+    client: Any,
+    *,
+    enable_fast_backend: bool = True,
+    block_internal_ips: bool = False,
+) -> Any:
+    """Enable platform-safe TCP options (TCP_NODELAY, SO_KEEPALIVE, Windows SO_RCVBUF), interruptible streams, DNS SSRF blocking, and TLS resumption."""
     if client is None or _TCP_NODELAY_OPT is None:
         return client
     transports: list[Any] = []
@@ -1086,10 +1157,14 @@ def configure_client_tcp_nodelay(client: Any, *, enable_fast_backend: bool = Tru
             pool_cls = type(pool).__name__
             chosen_backend = None
             if enable_fast_backend and _FAST_SYNC_BACKEND is not None and pool_cls == "ConnectionPool":
-                chosen_backend = _FAST_SYNC_BACKEND
+                chosen_backend = _FAST_SYNC_BACKEND_SAFE if block_internal_ips else _FAST_SYNC_BACKEND
             elif _FAST_PROXY_SYNC_BACKEND is not None and pool_cls in ("ConnectionPool", "HTTPProxy", "SOCKSProxy"):
-                # Proxied pools get interruptible 2s ticks, soft-stall detection, and TLS resumption with zero direct DNS cache!
-                chosen_backend = _FAST_PROXY_SYNC_BACKEND
+                # Proxied pools dial the user's configured proxy host (often 127.0.0.1 for Tor/local proxies);
+                # only direct ConnectionPools apply DNS-level internal-IP blocking.
+                if pool_cls == "ConnectionPool" and block_internal_ips and _FAST_PROXY_SYNC_BACKEND_SAFE is not None:
+                    chosen_backend = _FAST_PROXY_SYNC_BACKEND_SAFE
+                else:
+                    chosen_backend = _FAST_PROXY_SYNC_BACKEND
             if chosen_backend is not None:
                 try:
                     pool._network_backend = chosen_backend
@@ -1212,15 +1287,16 @@ def make_http_client(
     if target_url and is_loopback_url(target_url):
         kwargs["proxy"] = None
         kwargs["trust_env"] = False
-        return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=True)
-    # Any client opened for a remote target must never follow redirects onto local loopback services
+        return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=True, block_internal_ips=False)
+    block_internal = bool(target_url and not is_internal_url(target_url))
+    # Any client opened for a remote target must never follow redirects or DNS onto local/internal services
     _attach_remote_loopback_guard(kwargs, target_url)
     norm_proxy = normalize_proxy_url(proxy_url)
     if norm_proxy is not None:
         kwargs["proxy"] = norm_proxy
         kwargs["trust_env"] = False
         # Preserve proxy DNS privacy: disable direct DNS cache backend on proxied clients
-        return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=False)
+        return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=False, block_internal_ips=False)
     clean_local = str(local_address or "").strip()
     if clean_local and "transport" not in kwargs:
         kwargs["proxy"] = None
@@ -1239,7 +1315,7 @@ def make_http_client(
         kwargs["transport"] = httpx.HTTPTransport(**tr_kwargs)
     # Direct policy: ambient HTTP(S)_PROXY/ALL_PROXY env vars must never hijack direct downloads (explicit trust_env=True wins)
     kwargs.setdefault("trust_env", False)
-    return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=True)
+    return configure_client_tcp_nodelay(httpx.Client(**kwargs), enable_fast_backend=True, block_internal_ips=block_internal)
 
 
 def extract_probe_info(resp: httpx.Response) -> dict[str, Any]:
@@ -1285,10 +1361,36 @@ _MULTI_LABEL_TLDS = frozenset({
     "com.au", "net.au", "org.au",
     "co.jp", "ne.jp", "or.jp",
     "com.br", "net.br", "org.br",
-    "co.nz", "co.za", "co.in", "com.cn", "com.tw", "com.hk", "com.sg",
+    "co.nz", "org.nz",
+    "co.za", "co.in", "co.ke", "co.kr", "co.id", "co.th", "co.il",
+    "com.cn", "com.tw", "com.hk", "com.sg",
     "com.mx", "com.ar", "com.tr", "com.ua", "com.pl",
+    "com.es", "com.my", "com.ph", "com.vn", "com.co", "com.pe", "com.ve",
+    "com.eg", "com.ng", "com.pk", "com.sa", "com.kw",
     "us.to",
+    # Shared multi-tenant hosting suffixes: never widen host-only cookies across tenants
+    "github.io", "amazonaws.com", "herokuapp.com", "pages.dev", "netlify.app",
+    "vercel.app", "workers.dev", "r2.dev", "azurewebsites.net", "appspot.com",
+    "cloudfront.net", "web.app", "firebaseapp.com", "fly.dev", "onrender.com",
 })
+
+
+def _cookie_eff_request_host(hostname: str) -> str:
+    """Normalize a URL hostname identically to `http.cookiejar.eff_request_host` (`localhost.local`, `[::1].local`)."""
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return ""
+    raw = host.strip("[]")
+    try:
+        ip = ipaddress.ip_address(raw)
+        if isinstance(ip, ipaddress.IPv6Address):
+            return f"[{raw}].local" if "." not in raw else f"[{raw}]"
+        return raw
+    except ValueError:
+        pass
+    if "." not in host:
+        return f"{host}.local"
+    return host
 
 
 def _cookie_scope_domain(hostname: str) -> str:
@@ -1306,10 +1408,14 @@ def _cookie_scope_domain(hostname: str) -> str:
         pass
     if "." not in host:
         return f"{host}.local"
+    if host in _MULTI_LABEL_TLDS:
+        return host
     parts = host.split(".")
     if len(parts) <= 2:
         return f".{host}"
     last2 = ".".join(parts[-2:])
+    if last2 == "amazonaws.com":
+        return host
     if last2 in _MULTI_LABEL_TLDS:
         return f".{'.'.join(parts[-3:])}" if len(parts) >= 3 else host
     return f".{last2}"
@@ -1360,6 +1466,7 @@ def merge_cookie_header_into_jar(
             # Evict conflicting host-only or subdomain cookies with the same name for `host` so stale
             # desktop browser cookies (e.g. old cf_clearance) never duplicate alongside fresh capture cookies.
             if host:
+                eff_h = _cookie_eff_request_host(host)
                 to_clear: list[tuple[str, str, str]] = []
                 try:
                     for existing in list(merged.jar):
@@ -1367,7 +1474,7 @@ def merge_cookie_header_into_jar(
                             continue
                         ex_dom = (getattr(existing, "domain", "") or "").lower()
                         ex_bare = ex_dom.lstrip(".")
-                        if ex_bare and (host == ex_bare or host.endswith("." + ex_bare)):
+                        if ex_bare and (host == ex_bare or eff_h == ex_bare or host.endswith("." + ex_bare)):
                             to_clear.append((existing.domain, existing.path or "/", existing.name))
                     for c_dom, c_path, c_name in to_clear:
                         try:
@@ -1672,7 +1779,8 @@ def _extract_jar_cookie_header(jar_obj: Any, url: str) -> str:
         return ""
     jar = getattr(jar_obj, "jar", jar_obj)
     p = urlparse(url or "")
-    req_host = (p.hostname or "").lower()
+    raw_host = (p.hostname or "").lower()
+    req_host = _cookie_eff_request_host(raw_host)
     req_path = p.path or "/"
     is_https = (p.scheme or "").lower() == "https"
     now = time.time()
@@ -1697,7 +1805,7 @@ def _extract_jar_cookie_header(jar_obj: Any, url: str) -> str:
                 if req_host != dom and not req_host.endswith("." + dom):
                     continue
             else:
-                if req_host != dom:
+                if req_host != dom and (not raw_host or raw_host != dom):
                     continue
             cpath = getattr(ck, "path", "/") or "/"
             if cpath != "/" and not (
@@ -1750,6 +1858,9 @@ def _infer_cffi_impersonate(user_agent: str | None) -> str:
     return "chrome"
 
 
+_CFFI_XFERINFO_UNSUPPORTED_MODS: set[int] = set()
+
+
 class CurlCffiHttpClient:
     """`httpx.Client`-compatible Chrome-TLS impersonation client backed by `curl_cffi.requests.Session`.
 
@@ -1788,11 +1899,50 @@ class CurlCffiHttpClient:
         self._in_flight: int = 0
         self._cancelled: bool = False
         self._closed: bool = False
+        self._active_streams: set[_CurlCffiStreamResponse] = set()
+        self._xferinfo_opts: tuple[Any, Any] | None = None
+        self._cffi_mod_id: int = 0
 
     def cancel(self) -> None:
         """Cooperatively signal in-flight requests to abort between redirect hops without closing active libcurl handles."""
         with self._lock:
             self._cancelled = True
+            streams = list(self._active_streams)
+        for st in streams:
+            st._abort_from_watchdog("Transfer stopped")
+
+    def _should_abort_transfer(self) -> bool:
+        with self._lock:
+            if self._cancelled or self._closed:
+                return True
+            streams = list(self._active_streams)
+        now = time.monotonic()
+        for st in streams:
+            if st._get_aborted_reason():
+                return True
+            ctrl = st._ctrl
+            stop_fn = ctrl._stop_check
+            if stop_fn is not None:
+                try:
+                    if stop_fn():
+                        st._abort_from_watchdog("Transfer stopped")
+                        return True
+                except Exception:
+                    pass
+            stall_fn = ctrl._stall_timeout_fn
+            if stall_fn is not None and st._in_read:
+                try:
+                    lim = float(stall_fn())
+                    if lim > 0.0 and (now - st._last_chunk_ts) >= lim:
+                        st._abort_from_watchdog("Read stalled")
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _xferinfo_callback(self, *_args: Any) -> int:
+        """Best-effort libcurl XFERINFOFUNCTION returning non-zero to abort stalled/stopped transfers."""
+        return 1 if self._should_abort_transfer() else 0
 
     def _merge_cookies(self, cookies: Any) -> None:
         try:
@@ -1820,6 +1970,8 @@ class CurlCffiHttpClient:
 
         opts: dict[Any, Any] = {}
         curl_opt_cls = getattr(curl_cffi, "CurlOpt", None)
+        xferinfo_opts: tuple[Any, Any] | None = None
+        cffi_mod_id = id(curl_cffi)
         if curl_opt_cls is not None:
             # CRITICAL: Set ECH='grease' so curl_cffi 0.17+ chrome/firefox impersonation keeps exact
             # Chrome TLS 1.3 ECH GREASE fingerprint WITHOUT issuing hanging DNS TYPE65 (HTTPS) queries!
@@ -1842,6 +1994,16 @@ class CurlCffiHttpClient:
                 ipres_opt = getattr(curl_opt_cls, "IPRESOLVE", None)
                 if ipres_opt is not None:
                     opts[ipres_opt] = 2 if ":" in self._local_address else 1
+            xfer_opt = getattr(curl_opt_cls, "XFERINFOFUNCTION", None)
+            noprog_opt = getattr(curl_opt_cls, "NOPROGRESS", None)
+            if (
+                xfer_opt is not None
+                and noprog_opt is not None
+                and cffi_mod_id not in _CFFI_XFERINFO_UNSUPPORTED_MODS
+            ):
+                opts[noprog_opt] = 0
+                opts[xfer_opt] = self._xferinfo_callback
+                xferinfo_opts = (xfer_opt, noprog_opt)
 
         share: Any = None
         owns_share = False
@@ -1864,9 +2026,9 @@ class CurlCffiHttpClient:
             sess_kw["curl_options"] = opts
         if share is not None:
             sess_kw["curl_share"] = share
-        try:
-            sess = curl_requests.Session(**sess_kw)
-        except TypeError:
+
+        def _drop_share() -> None:
+            nonlocal share, owns_share
             sess_kw.pop("curl_share", None)
             if share is not None and owns_share:
                 try:
@@ -1875,10 +2037,52 @@ class CurlCffiHttpClient:
                     pass
             share = None
             owns_share = False
+
+        # Pop unsupported optional Session kwargs individually so `trust_env=False` is preserved
+        # whenever only `curl_share` or `curl_options` is unsupported.
+        sess: Any = None
+        while True:
             try:
                 sess = curl_requests.Session(**sess_kw)
-            except TypeError:
-                sess = curl_requests.Session(impersonate=self._impersonate)
+                break
+            except NotImplementedError:
+                if xferinfo_opts is not None:
+                    _CFFI_XFERINFO_UNSUPPORTED_MODS.add(cffi_mod_id)
+                    opts.pop(xferinfo_opts[0], None)
+                    opts.pop(xferinfo_opts[1], None)
+                    xferinfo_opts = None
+                    if not opts:
+                        sess_kw.pop("curl_options", None)
+                    continue
+                raise
+            except TypeError as sess_te:
+                msg_te = str(sess_te)
+                popped = False
+                for opt_k in ("curl_share", "curl_options", "trust_env"):
+                    if opt_k in sess_kw and opt_k in msg_te:
+                        if opt_k == "curl_share":
+                            _drop_share()
+                        else:
+                            sess_kw.pop(opt_k, None)
+                            if opt_k == "curl_options":
+                                xferinfo_opts = None
+                        popped = True
+                        break
+                if not popped:
+                    for opt_k in ("curl_share", "curl_options"):
+                        if opt_k in sess_kw:
+                            if opt_k == "curl_share":
+                                _drop_share()
+                            else:
+                                sess_kw.pop(opt_k, None)
+                                xferinfo_opts = None
+                            popped = True
+                            break
+                if not popped:
+                    if "trust_env" in sess_kw:
+                        sess_kw.pop("trust_env", None)
+                        continue
+                    raise
 
         with self._lock:
             if self._closed:
@@ -1890,6 +2094,8 @@ class CurlCffiHttpClient:
             self._sess = sess
             self._curl_share = share
             self._owns_curl_share = owns_share
+            self._xferinfo_opts = xferinfo_opts
+            self._cffi_mod_id = cffi_mod_id
             return sess
 
     @staticmethod
@@ -1943,7 +2149,8 @@ class CurlCffiHttpClient:
         now_ts = time.time()
         p_url = urlparse(url)
         u_https = p_url.scheme.lower() == "https"
-        u_host = (p_url.hostname or "").lower()
+        raw_u_host = (p_url.hostname or "").lower()
+        u_host = _cookie_eff_request_host(raw_u_host)
         u_path = p_url.path or "/"
         set_fn = getattr(getattr(sess, "cookies", None), "set", None)
         if callable(set_fn):
@@ -2009,7 +2216,7 @@ class CurlCffiHttpClient:
                     if u_host != cdom and not u_host.endswith("." + cdom):
                         continue
                 else:
-                    if u_host != cdom:
+                    if u_host != cdom and (not raw_u_host or raw_u_host != cdom):
                         continue
                 cpath = getattr(ck, "path", "/") or "/"
                 if cpath != "/" and not (u_path == cpath or u_path.startswith(cpath.rstrip("/") + "/")):
@@ -2158,19 +2365,34 @@ class CurlCffiHttpClient:
                 if not callable(fn):
                     fn = lambda target, **k: sess.request(cur_method, target, **k)
                 try:
-                    try:
-                        raw = fn(cur_u, **kw)
-                    except TypeError as te:
-                        # Older curl_cffi versions or mocks may not accept stream_buffer_chunks / accept_encoding / interface
-                        kw_fb = dict(kw)
-                        changed = False
-                        for opt_kw in ("stream_buffer_chunks", "accept_encoding"):
-                            if opt_kw in kw_fb and opt_kw in str(te):
-                                kw_fb.pop(opt_kw, None)
-                                changed = True
-                        if not changed:
+                    kw_cur = dict(kw)
+                    while True:
+                        try:
+                            raw = fn(cur_u, **kw_cur)
+                            break
+                        except NotImplementedError:
+                            if self._xferinfo_opts is not None:
+                                xfer_k, noprog_k = self._xferinfo_opts
+                                if self._cffi_mod_id:
+                                    _CFFI_XFERINFO_UNSUPPORTED_MODS.add(self._cffi_mod_id)
+                                sess_opts = getattr(sess, "curl_options", None)
+                                if isinstance(sess_opts, dict):
+                                    sess_opts.pop(xfer_k, None)
+                                    sess_opts.pop(noprog_k, None)
+                                self._xferinfo_opts = None
+                                continue
                             raise
-                        raw = fn(cur_u, **kw_fb)
+                        except TypeError as te:
+                            # Older curl_cffi versions or mocks may not accept stream_buffer_chunks / accept_encoding
+                            msg_te = str(te)
+                            changed = False
+                            for opt_kw in ("stream_buffer_chunks", "accept_encoding"):
+                                if opt_kw in kw_cur and opt_kw in msg_te:
+                                    kw_cur.pop(opt_kw, None)
+                                    changed = True
+                                    break
+                            if not changed:
+                                raise
                 except Exception as exc:
                     raise _map_cffi_exception(exc) from exc
 
@@ -2225,7 +2447,19 @@ class CurlCffiHttpClient:
 
                 if stream:
                     returned_stream = True
-                    return _CurlCffiStreamResponse(raw, final_u, on_close=self._release_in_flight)
+                    st_holder: list[_CurlCffiStreamResponse] = []
+
+                    def _on_stream_close() -> None:
+                        if st_holder:
+                            with self._lock:
+                                self._active_streams.discard(st_holder[0])
+                        self._release_in_flight()
+
+                    stream_resp = _CurlCffiStreamResponse(raw, final_u, on_close=_on_stream_close)
+                    st_holder.append(stream_resp)
+                    with self._lock:
+                        self._active_streams.add(stream_resp)
+                    return stream_resp
                 return _CurlCffiStreamResponse(raw, final_u)
 
             raise httpx.TooManyRedirects(f"Exceeded redirect limit for {url}")

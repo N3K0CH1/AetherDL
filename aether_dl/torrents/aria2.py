@@ -12,6 +12,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -37,6 +38,7 @@ from .common import (
     _read_bounded_torrent_bytes,
     _register_daemon_atexit,
     _safe_host_path,
+    _safe_rmtree,
     _supports_extent_falloc,
     _terminate_daemon_proc,
 )
@@ -67,6 +69,7 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
         self._port = 0
         self._secret = secrets.token_hex(16)
         self._rpc_url = ""
+        self._tmp_dir = ""
         self._magnet_gids: set[str] = set()
         self._private_gids: set[str] = set()
         self._preexisting_meta_files: set[str] = set()
@@ -78,6 +81,9 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
         self._proc = None
         self._close_http_client_locked()
         _terminate_daemon_proc(proc)
+        if self._tmp_dir:
+            _safe_rmtree(self._tmp_dir)
+            self._tmp_dir = ""
 
     def ensure_running(
         self,
@@ -115,7 +121,25 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                         "aria2c is not installed. Install aria2 with your package manager to download torrents."
                     )
                 self._port = _free_port()
+                self._secret = secrets.token_hex(16)
                 self._rpc_url = f"http://127.0.0.1:{self._port}/jsonrpc"
+                if self._tmp_dir:
+                    _safe_rmtree(self._tmp_dir)
+                self._tmp_dir = tempfile.mkdtemp(prefix="aether-aria2-")
+                conf_path = _safe_host_path(self._tmp_dir) / "aria2.conf"
+                conf_bytes = f"rpc-secret={self._secret}\n".encode("utf-8")
+                if os.name != "nt":
+                    c_fd = os.open(os.fspath(conf_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        os.write(c_fd, conf_bytes)
+                    finally:
+                        os.close(c_fd)
+                    try:
+                        os.chmod(conf_path, 0o600)
+                    except OSError:
+                        pass
+                else:
+                    conf_path.write_bytes(conf_bytes)
                 ul_str = f"{int(ul_limit_kbps)}K" if ul_limit_kbps > 0 else "0"
                 dl_str = f"{int(dl_limit_kbps)}K" if dl_limit_kbps > 0 else "0"
                 dht_str = "true" if enable_dht else "false"
@@ -127,11 +151,10 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
 
                 cmd = [
                     aria2_bin,
-                    "--no-conf=true",
+                    f"--conf-path={_normalize_daemon_save_dir(conf_path)}",
                     "--enable-rpc=true",
                     f"--rpc-listen-port={self._port}",
                     "--rpc-listen-all=false",
-                    f"--rpc-secret={self._secret}",
                     "--quiet=true",
                     "--async-dns=true",
                     f"--file-allocation={alloc_mode}",
@@ -178,13 +201,19 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                 if sequential:
                     cmd.append("--bt-prioritize-piece=head=5M,tail=2M")
 
-                self._proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    **_popen_daemon_kwargs(),
-                )
+                try:
+                    self._proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        **_popen_daemon_kwargs(),
+                    )
+                except Exception:
+                    if self._tmp_dir:
+                        _safe_rmtree(self._tmp_dir)
+                        self._tmp_dir = ""
+                    raise
 
                 # Wait briefly for RPC endpoint to listen
                 deadline = time.monotonic() + 5.0
@@ -494,3 +523,6 @@ class Aria2RpcManager(_PooledHttpRpcMixin):
                 _terminate_daemon_proc(proc)
                 self._proc = None
             self._close_http_client_locked()
+            if self._tmp_dir:
+                _safe_rmtree(self._tmp_dir)
+                self._tmp_dir = ""

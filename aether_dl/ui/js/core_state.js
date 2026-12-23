@@ -45,7 +45,7 @@
   const state = {
     app: {
       name: "AetherDL",
-      version: "1.8.13",
+      version: "1.8.14",
       platform: "linux",
       developer: "N3K0CH1",
       tagline: "",
@@ -176,6 +176,7 @@
     renderedInspectorHasSha: false,
     renderedInspectorHasExt: false,
     renderedInspectorHasQuota: false,
+    hasRenderedQuotaTimer: false,
     captureAssistant: { active: false, hidden: false, phase: "idle", host: "", step: "", seconds: 0, initial_seconds: 0, continue_at_ms: 0, step_count: 0, browser: "" },
   };
 
@@ -214,6 +215,13 @@
     window.AetherI18n
       ? window.AetherI18n.t(key, vars, fallback)
       : formatFallback(fallback !== undefined ? fallback : key, vars);
+
+  const VALID_CATEGORIES = new Set(["video", "audio", "archive", "software", "document", "image", "other"]);
+
+  function normalizeCategory(cat) {
+    const c = typeof cat === "string" ? cat.trim().toLowerCase() : "";
+    return VALID_CATEGORIES.has(c) ? c : "other";
+  }
 
   function redactProxyDisplay(raw) {
     return String(raw ?? "")
@@ -833,5 +841,5 @@
     _syncCaptureCountdownTimer();
   }
 
-  Object.assign(UI, { callBackend, state, $, $$, cssEsc, esc, t, formatCaptureCountdown, renderCaptureAssistantPill, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatSpeed, formatBitrate, formatEta, formatCountdown, MAX_TORRENT_DROP_BYTES, MAX_TEXT_DROP_BYTES, classifyDroppedFile, readDroppedTextFile, safeNumInput, setInputIfUnfocused, syncCookiesBrowserLabels, formatDate, renderThumb, categoryIcon, canVerifyInApp, joinSavePath, sameSaveDir, downloadFolderTarget, primaryActionButtonHtml, dismissToastByKey, showToast });
+  Object.assign(UI, { callBackend, state, $, $$, cssEsc, esc, t, normalizeCategory, formatCaptureCountdown, renderCaptureAssistantPill, redactProxyDisplay, routeChipHtml, finiteNonNeg, formatBytes, formatSpeed, formatBitrate, formatEta, formatCountdown, MAX_TORRENT_DROP_BYTES, MAX_TEXT_DROP_BYTES, classifyDroppedFile, readDroppedTextFile, safeNumInput, setInputIfUnfocused, syncCookiesBrowserLabels, formatDate, renderThumb, categoryIcon, canVerifyInApp, joinSavePath, sameSaveDir, downloadFolderTarget, primaryActionButtonHtml, dismissToastByKey, showToast });
 })();

@@ -512,8 +512,10 @@ class V170CrossPlatformAndSpeedTests(unittest.TestCase):
             fake_qb_proc.poll.return_value = None
             fake_qb_resp = MagicMock()
             fake_qb_resp.status_code = 200
+            fake_qb_resp.text = "Ok."
             fake_qb_http = MagicMock()
             fake_qb_http.get.return_value = fake_qb_resp
+            fake_qb_http.post.return_value = fake_qb_resp
             try:
                 with (
                     patch.object(te_mod.os, "name", "nt"),

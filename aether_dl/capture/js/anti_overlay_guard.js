@@ -53,10 +53,23 @@
     window.open = function(url, target, features) {
       try {
         const raw = String(url || '').trim();
-        if (raw && !raw.startsWith('about:') && !raw.startsWith('blob:') && !raw.startsWith('data:')) {
+        const rawLow = raw.toLowerCase();
+        if (rawLow.startsWith('data:') || rawLow.startsWith('blob:') || rawLow.startsWith('javascript:')) {
+          markPopupBlocked();
+          return null;
+        }
+        if (raw && rawLow !== 'about:blank') {
           const u = resolveUrl(raw, window.location.href);
+          const scheme = String(u.protocol || '').toLowerCase();
+          if (
+            (scheme && scheme !== 'http:' && scheme !== 'https:') ||
+            (!scheme && /^[a-z][a-z0-9+.-]*:/i.test(rawLow) && !rawLow.startsWith('http://') && !rawLow.startsWith('https://'))
+          ) {
+            markPopupBlocked();
+            return null;
+          }
           const h = (u.hostname || '').toLowerCase();
-          if (isAdHost(h)) {
+          if (isAdHost(h) || (isInternalHost(h) && !isInternalHost(window.location.hostname))) {
             markPopupBlocked();
             return null;
           }

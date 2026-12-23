@@ -2,6 +2,38 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [1.8.14] — 2026-12-23
+
+### Full-Codebase Security, Reliability & Cross-Platform (Linux + Windows) Hardening Release
+
+#### Engine, Networking, Disk I/O, Archives & BitTorrent
+- **DNS-Rebinding / IDNA / IPv6 Site-Local SSRF Hardening (`aether_dl/net_utils.py`, `aether_dl/engine/http_single.py`):**
+  - Blocked IPv6 site-local (`fec0::/10`) in `_is_internal_ip()`, normalized Unicode dot separators (`\u3002`, `\uff0e`, `\uff61`) and IDNA ASCII hostnames in `is_internal_url()` / `is_loopback_url()`, and validated post-DNS resolved IPs in `_FastSyncBackend.connect_tcp()` when targeting non-internal origins.
+  - Preserved `trust_env=False` and `allow_redirects=False` on `curl_cffi` `TypeError` fallbacks, loaded `Secure` cookies with `secure=True` across `http -> https` redirects, expanded `_MULTI_LABEL_TLDS` with shared multi-tenant hosting suffixes and ccTLDs, and aligned `localhost`/`[::1]` cookie extraction with `eff_request_host`.
+- **Authenticated Local Torrent RPC Daemons (`aether_dl/torrents/qbittorrent.py`, `transmission.py`, `aria2.py`):**
+  - Enabled per-launch PBKDF2-SHA512 authentication, `LocalHostAuth=true`, `CSRFProtection=true`, and `HostHeaderValidation=true` on managed qBittorrent instances (`0o600` config, automatic login & 403 re-auth).
+  - Enabled HTTP Basic Auth (`rpc-authentication-required: true`, `0o600` `settings.json`) on managed Transmission instances and removed `--no-auth`.
+  - Moved aria2c's RPC secret off process `argv` into a `0o600` `--conf-path=` file.
+- **External Archive CLI Staging, Symlink Protection & Windows `MAX_PATH` (`aether_dl/archives.py`, `aether_dl/fs_io.py`, `aether_dl/engine/*`, `aether_dl/mega_engine.py`, `aether_dl/database.py`):**
+  - Always staged external CLI extractions (`7z`, `unrar`, `bsdtar`, `unzip`) into an isolated temp tree with symlink scrubbing before merging into `final_dest_dir`, passed `-ol-` to `unrar` and `-p` to `.tar.zst` `7z` fallbacks, preferred `_safe_extract_py7zr` for unencrypted `.7z`, blocked symlink following in inner-archive unwraps and `_safe_rmtree()`, fixed Windows backslash-terminated zip directory entries, and shortened `.rar.001`/`.zip.001` unwrap temp names to avoid `ENAMETOOLONG`.
+  - Added `_win_long_fs_path`-backed `_fs_*` helpers across HTTP, MEGA, adapters, manager, archives, and DB to prevent silent Windows `>= 260`-char resume corruption and stranded `.aetherpart` files; stopped swallowing `_safe_unlink` errors on `size_mismatch`; serialized Windows `_fast_preallocate()` with `io_fallback_lock`; fixed Windows Happy Eyeballs `exceptfds` polling; rejected HTTP `206` without `Content-Range` in parallel HTTP and MEGA workers; removed cross-thread `httpx.Client.close()` in Stream-First; wired best-effort libcurl `XFERINFOFUNCTION` abort; reset sticky `force_full_restart`/`force_no_range` after clean restarts; prioritized permanent/HTML worker errors; and ensured child-process cleanup in `reconnect.py`.
+
+#### Capture, CDP, WebKitGTK, JS Payloads & Cookies
+- **Isolated-World Caching & Strict Boundary Enforcement (`aether_dl/capture/cdp_client.py`, `chromium_manager.py`, `policy.py`, `session_manager.py`, `webkit_manager.py`, `aether_dl/capture/js/*`, `aether_dl/cookies.py`):**
+  - Cached CDP isolated-world `executionContextId` per `(ws, session_id)` (eliminating per-tick V8 world/listener leaks and restoring cross-tick navigation state) and removed silent Main World downgrade on error.
+  - Hardened capture SSRF checks to compare exclusively against immutable `orig_url`, actively aborted internal requests/navigations/popups/unwraps across Chromium, WebKitGTK, and JS (`isInternalHost`), unified subframe download gating across both engines (`is_allowed_subframe_download`), blocked `data:`/`blob:`/`javascript:` popups, and gated WebKit `magnet:` unwrapping on `_unwrap_mode`.
+  - Fixed `DevToolsActivePort` symlink/wait checks and non-200 `/json/version` busy-spin, contained `Browser.downloadProgress` `filePath` inside `staging_dir`, preserved IPv6 `[::1]` CDP connections, guarded `_read_loop` JSON/id parsing, rejected whitespace/control chars in CDP WS URLs, fixed `unwrap_mode=True` script re-registration order on reused Chromium sessions, drained Chromium `_live_downloads` on cancel/force-close (fixing `has_active_stream()` wedges), checked standard Windows install directories before `PATH` (preventing CWD browser hijacking), guarded `sanitize_flow_probe_result` against `1e309`/`Infinity`/malformed IPv6/empty hosts, sanitized `ydl_cookie_opts` paths, enforced strict host-only `CookieJar` domain policy, cleared Snap/fallback profiles after restart, reused active visible Chromium streams, capped auto-click loops at 12 steps, and fixed left-monitor offscreen bounds.
+
+#### Bridge, Desktop Shells, Proxies, Debrid, Resolvers, Updater & CI
+- **Cross-Module SSRF, Privacy & Platform Hardening (`aether_dl/resolvers/*`, `debrid.py`, `link_analyzer.py`, `bridge.py`, `bridge_pkg/*`, `app_window.py`, `win_window.py`, `platform_utils.py`, `proxy_manager.py`, `updater.py`, `.github/workflows/ci.yml`):**
+  - Upgraded resolver, Debrid, link-analyzer, thumbnail, `yt-dlp`, and `on_capture_unwrapped` SSRF guards to `is_internal_url()`, ensured `LoopbackRedirectBlocked` returns blocked policy errors instead of falling through, and enforced `remote_dns=True` for `socks5://` via `LocalSocksHttpRelay`.
+  - Hardened `extract_urls()` against malformed bracketed URLs, `normalize_share_url`/`_resolve_gdrive` against `notdropbox.com` and query injection, `_analyze_ftp` with verified TLS (`ssl.create_default_context()`), and `_ydl_extract` loopback proxy suppression.
+  - Added Linux WebKitGTK main-window `decide-policy` navigation guard, resolved Windows `explorer.exe`/`powershell.exe` from `%SystemRoot%`, prevented Windows clipboard drop on transient `OpenClipboard` contention, held Windows `AppMutex` until subsystem shutdown completes, closed `LocalSocksHttpRelay` `0.0.0.0`/`::`/`127.1` self-recursion bypasses, unified `grab_links_from_text` settings snapshots, propagated HTTP errors for binary-only optional packages in `updater.py`, wrapped `extracted_dir` long-path checks and bounded CLI/picker file reads, and fixed Windows CI `$LASTEXITCODE` checks for `pip` and `node --check`.
+
+#### Frontend UI, JS & CSS
+- **16 Verified UI/UX, Accessibility & Visual Fixes (`aether_dl/ui/*`):**
+  - Preserved primary and warning CTA gradients on hover (fixing unreadable white-on-white Light Pearl hover), debounced completed-card single-click inspector open so double-clicking never shifts `.dl-actions` onto Remove, clamped custom `<select>` portal `maxHeight` to `290px`, achieved 100% `-webkit-user-select` WebKitGTK 6.0 parity, synced Downloads/History category filtering and `normalizeCategory()`, guarded `settings_updated` against clobbering in-flight setting edits, completed `renderGrabber` `structSig` and `.pkg-header` fast-path sync, fixed compact select ellipsis and `.grab-title-wrap`/`.chip-route` wrapping, ordered `styles.css` `@media` breakpoints widest-to-narrowest, closed menus/context menus cleanly on view/search/chrome interactions, clamped `.menu-dropdown` right edge, preserved Settings proxy focus, fixed `<1s` quota pill freeze, and refreshed `capture_browsers` in `openEnginesModal`.
+
 ## [1.8.13] — 2026-12-22
 
 ### Capture Layer Security Hardening (External Audit Remediation)

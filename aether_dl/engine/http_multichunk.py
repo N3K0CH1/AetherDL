@@ -21,6 +21,7 @@ from ..fs_io import (
     _DownloadCancelled,
     _DownloadPaused,
     _InsufficientDiskSpaceError,
+    _fs_mkdir,
     _is_disk_full_error,
     _pread_bytes,
     _safe_unlink,
@@ -172,7 +173,7 @@ class _HttpMultiChunkMixin:
             self._emit_update(force=True)
 
         initial_done = sum(c["current"] - c["start"] for c in chunks)
-        part_path.parent.mkdir(parents=True, exist_ok=True)
+        _fs_mkdir(part_path.parent, parents=True, exist_ok=True)
         if cancel_ev.is_set():
             raise _DownloadCancelled()
         fd: int | None = None
@@ -459,32 +460,39 @@ class _HttpMultiChunkMixin:
                                         if resp.status_code == 206:
                                             cr = resp.headers.get("content-range") or ""
                                             m_cr = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr, re.IGNORECASE)
-                                            if m_cr:
-                                                cr_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
-                                                if cr_tot > 0 and total_bytes > 0 and cr_tot != total_bytes:
-                                                    with chunk_lock:
-                                                        if not downshift_ev.is_set():
-                                                            downshift_meta["status_code"] = 206
-                                                            downshift_meta["if_range_mismatch"] = True
-                                                            downshift_meta["preserve_range"] = True
-                                                            downshift_meta["new_total_bytes"] = cr_tot
-                                                            new_et = (resp.headers.get("etag") or "").strip()
-                                                            new_lm = (resp.headers.get("last-modified") or "").strip()
-                                                            if new_et and not new_et.startswith("W/"):
-                                                                downshift_meta["new_etag"] = new_et
-                                                            if new_lm:
-                                                                downshift_meta["new_last_modified"] = new_lm
-                                                            downshift_ev.set()
-                                                        work_cond.notify_all()
-                                                    return
-                                                if int(m_cr.group(1)) != pos:
-                                                    with chunk_lock:
-                                                        if not downshift_ev.is_set():
-                                                            downshift_meta["status_code"] = 206
-                                                            downshift_meta["preserve_range"] = False
-                                                            downshift_ev.set()
-                                                        work_cond.notify_all()
-                                                    return
+                                            if m_cr is None:
+                                                with chunk_lock:
+                                                    if not downshift_ev.is_set():
+                                                        downshift_meta["status_code"] = 206
+                                                        downshift_meta["preserve_range"] = False
+                                                        downshift_ev.set()
+                                                    work_cond.notify_all()
+                                                return
+                                            cr_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
+                                            if cr_tot > 0 and total_bytes > 0 and cr_tot != total_bytes:
+                                                with chunk_lock:
+                                                    if not downshift_ev.is_set():
+                                                        downshift_meta["status_code"] = 206
+                                                        downshift_meta["if_range_mismatch"] = True
+                                                        downshift_meta["preserve_range"] = True
+                                                        downshift_meta["new_total_bytes"] = cr_tot
+                                                        new_et = (resp.headers.get("etag") or "").strip()
+                                                        new_lm = (resp.headers.get("last-modified") or "").strip()
+                                                        if new_et and not new_et.startswith("W/"):
+                                                            downshift_meta["new_etag"] = new_et
+                                                        if new_lm:
+                                                            downshift_meta["new_last_modified"] = new_lm
+                                                        downshift_ev.set()
+                                                    work_cond.notify_all()
+                                                return
+                                            if int(m_cr.group(1)) != pos:
+                                                with chunk_lock:
+                                                    if not downshift_ev.is_set():
+                                                        downshift_meta["status_code"] = 206
+                                                        downshift_meta["preserve_range"] = False
+                                                        downshift_ev.set()
+                                                    work_cond.notify_all()
+                                                return
                                         if expect_file:
                                             ctype = (resp.headers.get("content-type") or "").lower()
                                             cdisp = (resp.headers.get("content-disposition") or "").lower()
@@ -869,7 +877,7 @@ class _HttpMultiChunkMixin:
            Connection 0 completes the entire file uninterrupted and caches a 15-min cap of 1.
         """
         max_chunks = max(1, min(MAX_CHUNKS_PER_DOWNLOAD, int(max_chunks or 1)))
-        part_path.parent.mkdir(parents=True, exist_ok=True)
+        _fs_mkdir(part_path.parent, parents=True, exist_ok=True)
         attempt = 0
         burst_429_retries = 0
         url_refreshed = False
@@ -1394,14 +1402,17 @@ class _HttpMultiChunkMixin:
                                                         raise RuntimeError(f"HTTP {r_w.status_code} on dynamic chunk {c_idx}")
                                                     cr_w = r_w.headers.get("content-range") or ""
                                                     m_cr = re.match(r"bytes\s+(\d+)-[^/]*(?:/(\d+|\*))?", cr_w, re.IGNORECASE)
-                                                    if m_cr:
-                                                        if int(m_cr.group(1)) != pos:
-                                                            raise RuntimeError(f"Content-Range mismatch on chunk {c_idx}")
-                                                        cr_w_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
-                                                        if cr_w_tot > 0 and total_bytes > 0 and cr_w_tot != total_bytes:
-                                                            raise RuntimeError(
-                                                                f"Content-Range total mismatch on chunk {c_idx} ({cr_w_tot} != {total_bytes})"
-                                                            )
+                                                    if m_cr is None:
+                                                        raise RuntimeError(
+                                                            f"Missing or malformed Content-Range on HTTP 206 for chunk {c_idx}"
+                                                        )
+                                                    if int(m_cr.group(1)) != pos:
+                                                        raise RuntimeError(f"Content-Range mismatch on chunk {c_idx}")
+                                                    cr_w_tot = int(m_cr.group(2)) if (m_cr.group(2) and m_cr.group(2).isdigit()) else 0
+                                                    if cr_w_tot > 0 and total_bytes > 0 and cr_w_tot != total_bytes:
+                                                        raise RuntimeError(
+                                                            f"Content-Range total mismatch on chunk {c_idx} ({cr_w_tot} != {total_bytes})"
+                                                        )
                                                     if expect_file:
                                                         ct_w = (r_w.headers.get("content-type") or "").lower()
                                                         cd_w = (r_w.headers.get("content-disposition") or "").lower()
@@ -1639,7 +1650,7 @@ class _HttpMultiChunkMixin:
                                                         it_pre.supports_range = True
                                                         it_pre.chunks = pre_chunks
                                                         self.db.upsert_download(it_pre)
-                                                _fast_preallocate(fd, total_bytes)
+                                                _fast_preallocate(fd, total_bytes, io_lock=io_fallback_lock)
                                             finally:
                                                 with state_lock:
                                                     probe_using_fd[0] = False
@@ -2038,7 +2049,9 @@ class _HttpMultiChunkMixin:
                                     with state_lock:
                                         healthy_workers.discard(0)
                                         mc_was_active = multi_active[0]
-                                    # If conn0 finished the whole file while probe is still hung/tarpitted, abort the probe client immediately
+                                    # If conn0 finished the whole file while probe is still running, cooperatively cancel
+                                    # clients supporting thread-safe cancel() (e.g. CurlCffiHttpClient) and let
+                                    # probe_thread's `with` block close cli_p cleanly (never call httpx.Client.close() cross-thread).
                                     if not mc_was_active and probe_client_ref[0] is not None:
                                         p_cli = probe_client_ref[0]
                                         cancel_fn = getattr(p_cli, "cancel", None)
@@ -2047,10 +2060,6 @@ class _HttpMultiChunkMixin:
                                                 cancel_fn()
                                             except Exception:
                                                 pass
-                                        try:
-                                            p_cli.close()
-                                        except Exception:
-                                            pass
 
                                 # If Connection 0 finished its slice in multi-chunk mode, help steal, bisect, or rescue stragglers
                                 if multi_active[0] and not worker_stop():
@@ -2132,7 +2141,16 @@ class _HttpMultiChunkMixin:
                                 raise _DownloadPaused()
 
                             for werr in worker_errors:
-                                if isinstance(werr, (_QuotaCooldownError, _InsufficientDiskSpaceError, httpx.ProxyError)):
+                                if isinstance(
+                                    werr,
+                                    (
+                                        _QuotaCooldownError,
+                                        _InsufficientDiskSpaceError,
+                                        _PermanentHttpError,
+                                        _HtmlResponseError,
+                                        httpx.ProxyError,
+                                    ),
+                                ):
                                     raise werr
                             if worker_errors:
                                 if multi_active[0] and total_bytes > 0 and not any(

@@ -13,7 +13,6 @@ import struct
 import subprocess
 import sys
 import tarfile
-import threading
 import time
 import uuid
 import zipfile
@@ -24,6 +23,12 @@ from .fs_io import (
     _DownloadCancelled,
     _InsufficientDiskSpaceError,
     _ensure_disk_space,
+    _fs_exists,
+    _fs_is_dir,
+    _fs_is_file,
+    _fs_is_symlink,
+    _fs_mkdir,
+    _fs_stat,
     _kill_process_tree,
     _norm_cli_path,
     _open_with_win_lock_retry,
@@ -511,7 +516,7 @@ def _safe_extract_zip(
     with _open_with_win_lock_retry(lambda: zipfile.ZipFile(_win_long_fs_path(archive_path), "r")) as zf:
         infos = zf.infolist()
         total_uncompressed = 0
-        member_targets: list[tuple[zipfile.ZipInfo, Path, bool]] = []
+        member_targets: list[tuple[zipfile.ZipInfo, Path, bool, bool]] = []
         for member in infos:
             if is_win_mode and _has_unsafe_member_colon(member.filename):
                 raise ValueError(f"Unsafe zip path: {member.filename}")
@@ -519,28 +524,32 @@ def _safe_extract_zip(
             raw_parts = [p for p in norm_raw.split("/") if p]
             if norm_raw.startswith("/") or any(p == ".." for p in raw_parts):
                 raise ValueError(f"Unsafe zip path: {member.filename}")
+            is_dir_member = member.is_dir() or member.filename.endswith("\\")
             rel_path = member.filename
             needs_manual_write = False
             if is_win_mode:
                 san_rel, was_changed = _sanitize_archive_member_for_windows(member.filename)
-                if san_rel:
-                    rel_path = san_rel
-                    needs_manual_write = was_changed
+                if not san_rel:
+                    continue
+                rel_path = san_rel
+                needs_manual_write = was_changed or member.filename.endswith("\\")
+            elif not raw_parts:
+                continue
             target = (dest_dir / rel_path).resolve()
             if not target.is_relative_to(dest_resolved):
                 raise ValueError(f"Unsafe zip path: {member.filename}")
             if real_nt_fs and len(os.fspath(target)) >= 235:
                 needs_manual_write = True
             total_uncompressed += max(0, int(member.file_size))
-            member_targets.append((member, target, needs_manual_write))
+            member_targets.append((member, target, needs_manual_write, is_dir_member))
         ensure_space(dest_dir, total_uncompressed)
-        for member, target, manual_write in member_targets:
+        for member, target, manual_write, is_dir_member in member_targets:
             if cancel_check is not None and cancel_check():
                 raise _DownloadCancelled()
             if not manual_write:
                 zf.extract(member, dest_dir, pwd=pwd_bytes)
                 continue
-            if member.is_dir():
+            if is_dir_member:
                 os.makedirs(_win_long_fs_path(target), exist_ok=True)
                 continue
             os.makedirs(_win_long_fs_path(target.parent), exist_ok=True)
@@ -821,27 +830,54 @@ _ORIG_SAFE_EXTRACT_ZIP = _safe_extract_zip
 _ORIG_SAFE_EXTRACT_PY7ZR = _safe_extract_py7zr
 
 
+def _strip_symlinks_in_tree(root_dir: Path) -> None:
+    """Recursively strip any symlinks inside an isolated staging directory without following them."""
+    stack: list[Path] = [root_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(_win_long_fs_path(cur)) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            child = cur / entry.name
+            try:
+                if entry.is_symlink():
+                    _safe_unlink(child)
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(child)
+            except OSError:
+                pass
+
+
 def _merge_staged_tree(stage_dir: Path, dest_dir: Path, *, _dest_root: Path | None = None) -> None:
     """Move extracted contents from an isolated staging directory into a pre-existing destination folder safely."""
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    _fs_mkdir(dest_dir, parents=True, exist_ok=True)
     root_res = (_dest_root or dest_dir).resolve()
     if not dest_dir.resolve().is_relative_to(root_res):
         raise ValueError("Refusing to merge staged extraction outside destination directory")
-    for child in list(stage_dir.iterdir()):
-        if child.is_symlink():
+    try:
+        with os.scandir(_win_long_fs_path(stage_dir)) as it:
+            children = [stage_dir / entry.name for entry in it]
+    except OSError:
+        children = list(stage_dir.iterdir())
+    for child in children:
+        if _fs_is_symlink(child):
             _safe_unlink(child)
             continue
         target = dest_dir / child.name
-        if target.is_symlink():
+        if _fs_is_symlink(target):
             _safe_unlink(target)
-        if child.is_dir():
-            if target.exists() and not target.is_dir():
+        if _fs_is_dir(child):
+            if _fs_exists(target) and not _fs_is_dir(target):
                 _safe_unlink(target)
             _merge_staged_tree(child, target, _dest_root=root_res)
             _safe_rmtree(child)
         else:
-            if target.exists():
-                if target.is_dir():
+            if _fs_exists(target):
+                if _fs_is_dir(target):
                     _safe_rmtree(target)
                 else:
                     _safe_unlink(target)
@@ -858,7 +894,7 @@ def extract_archive(
     _depth: int = 0,
 ) -> Path | None:
     """Auto-extract supported single and multi-part archives into a sibling subfolder."""
-    if not archive_path.is_file():
+    if _fs_is_symlink(archive_path) or not _fs_is_file(archive_path):
         return None
     name = archive_path.name
     if not _is_extractable_archive_name(name):
@@ -872,29 +908,26 @@ def extract_archive(
     stem_dir_name = _archive_stem(archive_path)
     parent_res = archive_path.parent.resolve()
     final_dest_dir = archive_path.parent / stem_dir_name
-    if final_dest_dir.is_symlink() or (final_dest_dir.exists() and not final_dest_dir.is_dir()):
+    if _fs_is_symlink(final_dest_dir) or (_fs_exists(final_dest_dir) and not _fs_is_dir(final_dest_dir)):
         idx_c = 1
         while True:
             alt_dest = archive_path.parent / (
                 f"{stem_dir_name}_extracted" if idx_c == 1 else f"{stem_dir_name}_extracted_{idx_c}"
             )
-            if not alt_dest.is_symlink() and (not alt_dest.exists() or alt_dest.is_dir()):
+            if not _fs_is_symlink(alt_dest) and (not _fs_exists(alt_dest) or _fs_is_dir(alt_dest)):
                 final_dest_dir = alt_dest
                 break
             idx_c += 1
     if not final_dest_dir.resolve().is_relative_to(parent_res):
         raise ValueError("Refusing to extract archive outside destination directory")
-    dest_existed = final_dest_dir.exists()
-    staged_tmp: Path | None = (
-        archive_path.parent / f".__aether_extract_{uuid.uuid4().hex[:8]}"
-        if dest_existed
-        else None
-    )
-    work_dir = staged_tmp if staged_tmp is not None else final_dest_dir
+    dest_existed = _fs_exists(final_dest_dir)
+    # Always extract into an isolated sibling staging directory so external CLIs (7z/unrar/bsdtar/unzip)
+    # can never overwrite live files or plant symlinks directly into final_dest_dir before sanitization.
+    staged_tmp = archive_path.parent / f".__aether_extract_{uuid.uuid4().hex[:8]}"
     try:
         res = _extract_archive_into(
             archive_path,
-            work_dir,
+            staged_tmp,
             dest_existed=False,
             passwords=passwords,
             register_proc=register_proc,
@@ -902,30 +935,37 @@ def extract_archive(
             cancel_check=cancel_check,
         )
     except BaseException:
-        if staged_tmp is not None and staged_tmp.is_dir():
+        if _fs_is_dir(staged_tmp) or _fs_is_symlink(staged_tmp):
             _safe_rmtree(staged_tmp)
         raise
 
     if res is None:
-        if staged_tmp is not None and staged_tmp.is_dir():
+        if _fs_is_dir(staged_tmp) or _fs_is_symlink(staged_tmp):
             _safe_rmtree(staged_tmp)
         return None
 
-    if staged_tmp is not None:
-        try:
+    try:
+        if _fs_is_dir(staged_tmp):
+            _strip_symlinks_in_tree(staged_tmp)
+        if not dest_existed and not _fs_exists(final_dest_dir) and not _fs_is_symlink(final_dest_dir):
+            try:
+                os.rename(_win_long_fs_path(staged_tmp), _win_long_fs_path(final_dest_dir))
+            except OSError:
+                _merge_staged_tree(staged_tmp, final_dest_dir)
+        else:
             _merge_staged_tree(staged_tmp, final_dest_dir)
-        finally:
-            if staged_tmp.is_dir():
-                _safe_rmtree(staged_tmp)
+    finally:
+        if _fs_is_dir(staged_tmp) or _fs_is_symlink(staged_tmp):
+            _safe_rmtree(staged_tmp)
 
     # Best-effort bounded nested-archive unwrap (e.g., outer.zip wrapping a single inner.zip/.tar/.7z)
-    if _depth < 2 and final_dest_dir.is_dir():
+    if _depth < 2 and _fs_is_dir(final_dest_dir):
         try:
             entries = [p for p in final_dest_dir.iterdir() if not p.name.startswith(".__aether_")]
             if (
                 len(entries) == 1
-                and not entries[0].is_symlink()
-                and entries[0].is_file()
+                and not _fs_is_symlink(entries[0])
+                and _fs_is_file(entries[0])
                 and _is_extractable_archive_name(entries[0].name)
                 and _split_archive_info(entries[0].name) is None
             ):
@@ -963,13 +1003,13 @@ def _extract_archive_into(
     lower = name.lower()
 
     def _cleanup_failed_dest() -> None:
-        if not dest_existed and dest_dir.is_dir():
+        if not dest_existed and (_fs_is_dir(dest_dir) or _fs_is_symlink(dest_dir)):
             _safe_rmtree(dest_dir)
 
     def _reset_dest_for_attempt() -> None:
-        if not dest_existed and dest_dir.is_dir():
+        if not dest_existed and (_fs_is_dir(dest_dir) or _fs_is_symlink(dest_dir)):
             _safe_rmtree(dest_dir)
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        _fs_mkdir(dest_dir, parents=True, exist_ok=True)
 
     def _abort_if_cancelled() -> None:
         if cancel_check is not None and cancel_check():
@@ -998,7 +1038,7 @@ def _extract_archive_into(
     bsdtar_bin = find_binary_fn("bsdtar") or find_bsdtar_fn()
 
     if lower.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst", ".tar")):
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        _fs_mkdir(dest_dir, parents=True, exist_ok=True)
         try:
             extract_tar_fn(archive_path, dest_dir, cancel_check=cancel_check)
             return dest_dir
@@ -1036,10 +1076,13 @@ def _extract_archive_into(
                     _reset_dest_for_attempt()
                     try:
                         run_cmd_fn(
-                            [sevenz, "x", "-y", f"-o{_norm_cli_path(dest_dir)}", _norm_cli_path(archive_path)],
+                            [sevenz, "x", "-y", "-p", f"-o{_norm_cli_path(dest_dir)}", _norm_cli_path(archive_path)],
                             **_tz_run_kw,
                         )
-                        inner_tars = [p for p in dest_dir.iterdir() if p.is_file() and p.name.lower().endswith(".tar")]
+                        inner_tars = [
+                            p for p in dest_dir.iterdir()
+                            if not _fs_is_symlink(p) and _fs_is_file(p) and p.name.lower().endswith(".tar")
+                        ]
                         if len(inner_tars) == 1:
                             inner_t = inner_tars[0]
                             extract_tar_fn(inner_t, dest_dir, cancel_check=cancel_check)
@@ -1165,16 +1208,16 @@ def _extract_archive_into(
         total_vol_bytes = 0
         while True:
             cand_v = archive_path.parent / f"{base_inner}.{vol_idx:03d}"
-            if not cand_v.is_file():
-                if Path(f"{cand_v}.aetherpart").exists() or any(
-                    (archive_path.parent / f"{base_inner}.{later_idx:03d}").exists()
+            if not _fs_is_file(cand_v):
+                if _fs_exists(Path(f"{cand_v}.aetherpart")) or any(
+                    _fs_exists(archive_path.parent / f"{base_inner}.{later_idx:03d}")
                     for later_idx in range(vol_idx + 1, vol_idx + 16)
                 ):
                     _cleanup_failed_dest()
                     raise RuntimeError(f"Missing split archive volume: {cand_v.name}")
                 break
             vols.append(cand_v)
-            total_vol_bytes += cand_v.stat().st_size
+            total_vol_bytes += _fs_stat(cand_v).st_size
             vol_idx += 1
         if not vols:
             return None
@@ -1362,7 +1405,7 @@ def _extract_archive_into(
                         else os.sep
                     )
                     dest_with_sep = norm_dest if norm_dest.endswith(("\\", "/")) else (norm_dest + sep_ch)
-                    rar_cmd = [unrar, "x", "-y", "-o+", pw_arg, norm_arc, dest_with_sep]
+                    rar_cmd = [unrar, "x", "-y", "-o+", "-ol-", pw_arg, norm_arc, dest_with_sep]
                 _invoke_run_cmd(rar_cmd)
 
             if is_split_rar_num and not sevenz:
@@ -1390,20 +1433,18 @@ def _extract_archive_into(
                                     # wrong passwords fail loudly instead of being swallowed by nested-unwrap.
                                     inner_rars = [
                                         p for p in dest_dir.iterdir()
-                                        if p.is_file() and p.name.lower().endswith(".rar")
+                                        if not _fs_is_symlink(p) and _fs_is_file(p) and p.name.lower().endswith(".rar")
                                     ]
                                     if len(inner_rars) == 1 and len(list(dest_dir.iterdir())) == 1:
-                                        reassembled_rar = dest_dir.parent / (
-                                            f".aether-unwrap-{os.getpid()}-{threading.get_ident()}-{inner_rars[0].name}"
-                                        )
+                                        inner_enc = detect_enc_fn(inner_rars[0]) is True
+                                        if inner_enc and not clean_pwds:
+                                            _cleanup_failed_dest()
+                                            raise _ArchivePasswordError(
+                                                "Archive is password-protected (add passwords in Settings → Archive Passwords)"
+                                            )
+                                        reassembled_rar = dest_dir.parent / f".aether-unwrap-{uuid.uuid4().hex[:12]}.rar"
                                         _safe_replace(inner_rars[0], reassembled_rar)
                                         try:
-                                            inner_enc = detect_enc_fn(reassembled_rar) is True
-                                            if inner_enc and not clean_pwds:
-                                                _cleanup_failed_dest()
-                                                raise _ArchivePasswordError(
-                                                    "Archive is password-protected (add passwords in Settings → Archive Passwords)"
-                                                )
                                             inner_cands = (clean_pwds + [""]) if inner_enc else candidates
                                             inner_ok = False
                                             inner_last: Exception | None = None
@@ -1479,48 +1520,51 @@ def _extract_archive_into(
             )
         if lower.endswith(".7z") and (sevenz or has_py7zr or bsdtar_bin):
             for pw in candidates:
-                if sevenz:
-                    _abort_if_cancelled()
-                    _reset_dest_for_attempt()
-                    try:
-                        _run_7z(pw)
-                        return dest_dir
-                    except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
-                        _cleanup_failed_dest()
-                        raise
-                    except Exception as exc:
+                prefer_py7zr = has_py7zr and (not is_encrypted) and (not pw)
+                tools_7z = ("py7zr", "7z", "bsdtar") if prefer_py7zr else ("7z", "py7zr", "bsdtar")
+                for tool_7z in tools_7z:
+                    if tool_7z == "py7zr" and has_py7zr:
                         _abort_if_cancelled()
-                        last_exc = exc
-                        if _is_non_password_fatal(exc):
+                        _reset_dest_for_attempt()
+                        try:
+                            extract_py7zr_fn(archive_path, dest_dir, password=pw, cancel_check=cancel_check)
+                            return dest_dir
+                        except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
                             _cleanup_failed_dest()
                             raise
-                if has_py7zr:
-                    _abort_if_cancelled()
-                    _reset_dest_for_attempt()
-                    try:
-                        extract_py7zr_fn(archive_path, dest_dir, password=pw, cancel_check=cancel_check)
-                        return dest_dir
-                    except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
-                        _cleanup_failed_dest()
-                        raise
-                    except Exception as p7_exc:
+                        except Exception as p7_exc:
+                            _abort_if_cancelled()
+                            last_exc = p7_exc
+                            if not sevenz and _is_non_password_fatal(p7_exc):
+                                _cleanup_failed_dest()
+                                raise
+                    elif tool_7z == "7z" and sevenz:
                         _abort_if_cancelled()
-                        last_exc = p7_exc
-                        if _is_non_password_fatal(p7_exc):
+                        _reset_dest_for_attempt()
+                        try:
+                            _run_7z(pw)
+                            return dest_dir
+                        except (_DownloadCancelled, _InsufficientDiskSpaceError, ValueError):
                             _cleanup_failed_dest()
                             raise
-                if bsdtar_bin and not is_encrypted and not pw:
-                    _abort_if_cancelled()
-                    _reset_dest_for_attempt()
-                    try:
-                        _run_bsdtar("")
-                        return dest_dir
-                    except Exception as exc:
+                        except Exception as exc:
+                            _abort_if_cancelled()
+                            last_exc = exc
+                            if _is_non_password_fatal(exc):
+                                _cleanup_failed_dest()
+                                raise
+                    elif tool_7z == "bsdtar" and bsdtar_bin and not is_encrypted and not pw:
                         _abort_if_cancelled()
-                        last_exc = exc
-                        if _is_non_password_fatal(exc):
-                            _cleanup_failed_dest()
-                            raise
+                        _reset_dest_for_attempt()
+                        try:
+                            _run_bsdtar("")
+                            return dest_dir
+                        except Exception as exc:
+                            _abort_if_cancelled()
+                            last_exc = exc
+                            if _is_non_password_fatal(exc):
+                                _cleanup_failed_dest()
+                                raise
             raise _password_failure_error()
 
         if m_split_num:
@@ -1535,20 +1579,18 @@ def _extract_archive_into(
                             # (ignoring `-p{pw}`); unwrap it directly so encrypted `.zip.001` fails loudly if locked!
                             inner_zips = [
                                 p for p in dest_dir.iterdir()
-                                if p.is_file() and p.name.lower().endswith(".zip")
+                                if not _fs_is_symlink(p) and _fs_is_file(p) and p.name.lower().endswith(".zip")
                             ]
                             if len(inner_zips) == 1 and len(list(dest_dir.iterdir())) == 1:
-                                reassembled_zip = dest_dir.parent / (
-                                    f".aether-unwrap-{os.getpid()}-{threading.get_ident()}-{inner_zips[0].name}"
-                                )
+                                inner_enc_z = detect_enc_fn(inner_zips[0]) is True
+                                if inner_enc_z and not clean_pwds:
+                                    _cleanup_failed_dest()
+                                    raise _ArchivePasswordError(
+                                        "Archive is password-protected (add passwords in Settings → Archive Passwords)"
+                                    )
+                                reassembled_zip = dest_dir.parent / f".aether-unwrap-{uuid.uuid4().hex[:12]}.zip"
                                 _safe_replace(inner_zips[0], reassembled_zip)
                                 try:
-                                    inner_enc_z = detect_enc_fn(reassembled_zip) is True
-                                    if inner_enc_z and not clean_pwds:
-                                        _cleanup_failed_dest()
-                                        raise _ArchivePasswordError(
-                                            "Archive is password-protected (add passwords in Settings → Archive Passwords)"
-                                        )
                                     inner_cands_z = (clean_pwds + [""]) if inner_enc_z else candidates
                                     inner_ok_z = False
                                     inner_last_z: Exception | None = None
@@ -1590,7 +1632,10 @@ def _extract_archive_into(
                                     except OSError:
                                         pass
                         if is_split_tar_num:
-                            inner_files = [p for p in dest_dir.iterdir() if p.is_file()]
+                            inner_files = [
+                                p for p in dest_dir.iterdir()
+                                if not _fs_is_symlink(p) and _fs_is_file(p)
+                            ]
                             if len(inner_files) == 1 and inner_files[0].name.lower().endswith(
                                 (".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst", ".tar")
                             ):
@@ -1613,7 +1658,7 @@ def _extract_archive_into(
                                         _run_7z("", reassembled)
                                         inner_tars = [
                                             p for p in dest_dir.iterdir()
-                                            if p.is_file() and p.name.lower().endswith(".tar") and p != reassembled
+                                            if not _fs_is_symlink(p) and _fs_is_file(p) and p.name.lower().endswith(".tar") and p != reassembled
                                         ]
                                         if len(inner_tars) == 1:
                                             inner_t = inner_tars[0]

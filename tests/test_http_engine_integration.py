@@ -407,7 +407,8 @@ class HttpEngineIntegrationTests(unittest.TestCase):
             self.assertEqual(part.read_bytes(), b"HELLO-CFFI!")
             self.assertIn(("cf_clearance", "tok999", ".example.com", "/", True), captured["jar_set"])
 
-            # Plain http:// URL must NOT receive Secure-flagged cookies!
+            # Plain http:// URL loads Secure cookies into libcurl's jar with secure=True so libcurl
+            # withholds them on HTTP and forwards them cleanly across http -> https redirects.
             captured["jar_set"].clear()
             with patch.dict(sys.modules, {"curl_cffi": fake_curl_pkg, "curl_cffi.requests": fake_curl_req}):
                 ok2, _pp2 = mgr._try_curl_cffi_stream(
@@ -424,7 +425,7 @@ class HttpEngineIntegrationTests(unittest.TestCase):
                     cookies=jar,
                 )
             self.assertTrue(ok2)
-            self.assertEqual(captured["jar_set"], [])
+            self.assertIn(("cf_clearance", "tok999", ".example.com", "/", True), captured["jar_set"])
 
     def test_ytdlp_progress_updates_last_progress_ts(self) -> None:
         """_download_ytdlp progress_hook must update _last_progress_ts so scheduler stall decay works."""

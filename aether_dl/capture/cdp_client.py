@@ -10,15 +10,18 @@ import base64
 import hashlib
 import json
 import os
+import re
 import socket
 import struct
 import sys
 import threading
+import time
+import weakref
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ..fs_io import _kill_process_tree, _resolve_facade_attr, _signal_process_group
+from ..fs_io import _kill_process_tree, _resolve_facade_attr, _safe_rmtree, _signal_process_group
 from ..platform_utils import data_home
 
 _ORIG_DATA_HOME = data_home
@@ -44,17 +47,11 @@ class _CdpWebSocket:
         expected_port: int | None = None,
         max_frame_bytes: int = _DEFAULT_MAX_FRAME_BYTES,
     ) -> None:
-        parsed = urlparse(ws_url)
-        if (parsed.scheme or "").lower() != "ws":
-            raise ValueError(f"Refusing non-ws CDP WebSocket URL: {ws_url}")
-        if not parsed.hostname or not parsed.port:
-            raise ValueError(f"Invalid CDP WebSocket URL: {ws_url}")
-        raw_host = parsed.hostname.strip("[]")
-        if raw_host.lower() not in ("127.0.0.1", "localhost", "::1"):
-            raise ValueError(f"Refusing non-loopback CDP WebSocket host: {raw_host}")
-        if expected_port is not None and int(parsed.port) != int(expected_port):
-            raise ValueError(f"CDP WebSocket port mismatch: {parsed.port} != {expected_port}")
-        connect_host = "127.0.0.1" if raw_host.lower() in ("localhost", "::1") else raw_host
+        clean_url = validate_cdp_ws_url(ws_url, expected_port=expected_port)
+        parsed = urlparse(clean_url)
+        raw_host = (parsed.hostname or "").strip("[]").lower()
+        connect_host = "::1" if raw_host == "::1" else "127.0.0.1"
+        host_hdr = f"[::1]:{parsed.port}" if connect_host == "::1" else f"{connect_host}:{parsed.port}"
         self._max_frame_bytes = max(65536, int(max_frame_bytes or self._DEFAULT_MAX_FRAME_BYTES))
         self._sock = socket.create_connection((connect_host, parsed.port), timeout=timeout)
         try:
@@ -71,7 +68,7 @@ class _CdpWebSocket:
         ).decode("ascii")
         handshake = (
             f"GET {path} HTTP/1.1\r\n"
-            f"Host: {connect_host}:{parsed.port}\r\n"
+            f"Host: {host_hdr}\r\n"
             f"Upgrade: websocket\r\n"
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -102,6 +99,7 @@ class _CdpWebSocket:
             if accept_val != expected_accept:
                 raise ConnectionError("Invalid CDP WebSocket Sec-WebSocket-Accept header")
         except Exception:
+            clear_cdp_isolated_world_cache(self)
             try:
                 self._sock.close()
             except Exception:
@@ -230,8 +228,16 @@ class _CdpWebSocket:
                         data = json.loads(raw_text)
                     except Exception:
                         continue
+                    if not isinstance(data, dict):
+                        continue
                     if "id" in data:
-                        cid = int(data["id"])
+                        raw_id = data["id"]
+                        if isinstance(raw_id, bool):
+                            continue
+                        try:
+                            cid = int(raw_id)
+                        except (TypeError, ValueError):
+                            continue
                         with self._pending_lock:
                             entry = self._pending.pop(cid, None)
                         if entry is not None:
@@ -260,6 +266,7 @@ class _CdpWebSocket:
                     holder["error"] = {"message": "CDP socket disconnected"}
                     ev.set()
                 self._pending.clear()
+            clear_cdp_isolated_world_cache(self)
             try:
                 self._sock.close()
             except Exception:
@@ -306,9 +313,15 @@ def _free_local_port() -> int:
 
 
 def read_devtools_active_port(profile_dir: Path) -> tuple[int, str] | None:
-    """Read Chromium's `DevToolsActivePort` inside the `0700` profile directory if present."""
+    """Read Chromium's `DevToolsActivePort` inside the `0700` profile directory if present (refusing symlinks)."""
+    p = profile_dir / "DevToolsActivePort"
     try:
-        raw = (profile_dir / "DevToolsActivePort").read_text(encoding="utf-8", errors="ignore")
+        if p.is_symlink() or not p.is_file():
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(str(p), flags)
+        with os.fdopen(fd, "rb") as fp:
+            raw = fp.read(4096).decode("utf-8", errors="ignore")
     except OSError:
         return None
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
@@ -320,8 +333,44 @@ def read_devtools_active_port(profile_dir: Path) -> tuple[int, str] | None:
         return None
     if port <= 0 or port > 65535:
         return None
-    ws_path = lines[1] if len(lines) >= 2 and lines[1].startswith("/") else ""
+    ws_path = ""
+    if len(lines) >= 2 and lines[1].startswith("/"):
+        cand = lines[1]
+        if not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "#" for ch in cand):
+            ws_path = cand
     return (port, ws_path)
+
+
+def wait_devtools_active_port(
+    profile_dir: Path,
+    cdp_port: int,
+    *,
+    require_present: bool = False,
+    timeout: float = 1.0,
+    abort_check: Any = None,
+) -> str:
+    """Read (and optionally wait briefly for) `DevToolsActivePort`, verifying port match and returning ws_path."""
+    deadline = time.monotonic() + max(0.0, float(timeout or 0.0))
+    found = False
+    last_path = ""
+    while True:
+        dt_info = read_devtools_active_port(profile_dir)
+        if dt_info is not None:
+            dt_port, dt_path = dt_info
+            if dt_port != cdp_port:
+                raise RuntimeError(f"CDP port collision detected ({dt_port} != {cdp_port})")
+            found = True
+            last_path = dt_path
+            if dt_path or not require_present:
+                return dt_path
+        if not require_present or time.monotonic() >= deadline:
+            break
+        if callable(abort_check) and abort_check():
+            break
+        time.sleep(0.05)
+    if require_present and not found:
+        raise RuntimeError("Chromium DevToolsActivePort missing after startup; refusing unverified CDP endpoint")
+    return last_path
 
 
 def validate_cdp_ws_url(
@@ -330,21 +379,83 @@ def validate_cdp_ws_url(
     expected_port: int | None = None,
     expected_path: str = "",
 ) -> str:
-    """Verify a CDP debugger URL uses `ws://` on loopback and matches the expected port/path."""
-    clean = str(ws_url or "").strip()
-    parsed = urlparse(clean)
+    """Verify a CDP debugger URL uses `ws://` on loopback without whitespace, control chars, userinfo, or fragments."""
+    raw = str(ws_url or "")
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"Invalid CDP WebSocket URL: {raw!r}")
+    if "#" in raw:
+        raise ValueError(f"Refusing CDP WebSocket URL with fragment: {raw}")
+    parsed = urlparse(raw)
     if (parsed.scheme or "").lower() != "ws":
-        raise ValueError(f"Refusing non-ws CDP WebSocket URL: {clean}")
+        raise ValueError(f"Refusing non-ws CDP WebSocket URL: {raw}")
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise ValueError(f"Refusing CDP WebSocket URL with userinfo: {raw}")
+    if parsed.fragment:
+        raise ValueError(f"Refusing CDP WebSocket URL with fragment: {raw}")
     raw_host = (parsed.hostname or "").strip("[]").lower()
     if raw_host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError(f"Refusing non-loopback CDP WebSocket host: {raw_host}")
-    if not parsed.port:
-        raise ValueError(f"Missing CDP WebSocket port: {clean}")
-    if expected_port is not None and int(parsed.port) != int(expected_port):
-        raise ValueError(f"CDP WebSocket port mismatch: {parsed.port} != {expected_port}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid CDP WebSocket port: {raw}") from exc
+    if not port:
+        raise ValueError(f"Missing CDP WebSocket port: {raw}")
+    if expected_port is not None and int(port) != int(expected_port):
+        raise ValueError(f"CDP WebSocket port mismatch: {port} != {expected_port}")
     if expected_path and (parsed.path or "") != expected_path:
         raise ValueError(f"CDP WebSocket path mismatch: {parsed.path!r} != {expected_path!r}")
-    return clean
+    return raw
+
+
+_ISOLATED_WORLD_LOCK = threading.Lock()
+_ISOLATED_WORLD_CACHE: weakref.WeakKeyDictionary[Any, dict[tuple[str, str], int]] = weakref.WeakKeyDictionary()
+
+
+def clear_cdp_isolated_world_cache(ws: Any, session_id: str | None = None) -> None:
+    """Evict cached CDP isolated-world `executionContextId`(s) for a WebSocket (all or one session)."""
+    if ws is None:
+        return
+    with _ISOLATED_WORLD_LOCK:
+        try:
+            sess_map = _ISOLATED_WORLD_CACHE.get(ws)
+        except TypeError:
+            return
+        if not sess_map:
+            return
+        if session_id is None:
+            _ISOLATED_WORLD_CACHE.pop(ws, None)
+        else:
+            sid_s = str(session_id)
+            for k in [k for k in sess_map if k[0] == sid_s]:
+                sess_map.pop(k, None)
+
+
+def _create_cdp_isolated_world(ws: Any, session_id: str, world_name: str, timeout: float) -> int:
+    ft = ws.call("Page.getFrameTree", {}, timeout=min(timeout, 1.5), session_id=session_id)
+    frame_id = str((((ft or {}).get("frameTree") or {}).get("frame") or {}).get("id") or "")
+    if not frame_id:
+        raise RuntimeError("CDP Page.getFrameTree did not return a main frameId")
+    iw = ws.call(
+        "Page.createIsolatedWorld",
+        {"frameId": frame_id, "worldName": world_name, "grantUniveralAccess": False},
+        timeout=min(timeout, 1.5),
+        session_id=session_id,
+    )
+    ctx_id = (iw or {}).get("executionContextId") if isinstance(iw, dict) else None
+    if not isinstance(ctx_id, int) or isinstance(ctx_id, bool) or ctx_id <= 0:
+        raise RuntimeError("CDP Page.createIsolatedWorld did not return a valid executionContextId")
+    return ctx_id
+
+
+def _is_stale_context_error(exc: BaseException) -> bool:
+    low = str(exc or "").lower()
+    if any(tok in low for tok in ("socket closed", "disconnected", "timed out")):
+        return False
+    return any(
+        tok in low
+        for tok in ("cannot find context", "execution context", "context with specified id", "unique context id", "navigated", "-32000")
+    )
 
 
 def cdp_eval_isolated(
@@ -356,24 +467,367 @@ def cdp_eval_isolated(
     timeout: float = 2.0,
     return_by_value: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate JS in a CDP isolated world (preventing page `JSON.stringify`/prototype tampering)."""
-    eval_params: dict[str, Any] = {"expression": expression, "returnByValue": return_by_value}
+    """Evaluate JS in a cached CDP isolated world (preventing page tampering, Main World fallback, & V8 world leaks)."""
+    cache_key = (str(session_id or ""), str(world_name or "aether_capture_probe"))
+    ctx_id: int | None = None
+    with _ISOLATED_WORLD_LOCK:
+        try:
+            sess_map = _ISOLATED_WORLD_CACHE.get(ws)
+            if sess_map is not None:
+                ctx_id = sess_map.get(cache_key)
+        except TypeError:
+            pass
+
+    from_cache = ctx_id is not None
+    if ctx_id is None:
+        try:
+            ctx_id = _create_cdp_isolated_world(ws, session_id, world_name, timeout)
+        except Exception as exc:
+            raise RuntimeError(f"Failed creating CDP isolated world: {exc}") from exc
+        with _ISOLATED_WORLD_LOCK:
+            try:
+                _ISOLATED_WORLD_CACHE.setdefault(ws, {})[cache_key] = ctx_id
+            except TypeError:
+                pass
+
+    eval_params: dict[str, Any] = {
+        "expression": expression,
+        "returnByValue": return_by_value,
+        "contextId": ctx_id,
+    }
     try:
-        ft = ws.call("Page.getFrameTree", {}, timeout=min(timeout, 1.5), session_id=session_id)
-        frame_id = str((((ft or {}).get("frameTree") or {}).get("frame") or {}).get("id") or "")
-        if frame_id:
-            iw = ws.call(
-                "Page.createIsolatedWorld",
-                {"frameId": frame_id, "worldName": world_name, "grantUniveralAccess": False},
-                timeout=min(timeout, 1.5),
-                session_id=session_id,
-            )
-            ctx_id = (iw or {}).get("executionContextId") if isinstance(iw, dict) else None
-            if isinstance(ctx_id, int) and ctx_id > 0:
-                eval_params["contextId"] = ctx_id
-    except Exception:
+        return ws.call("Runtime.evaluate", eval_params, timeout=timeout, session_id=session_id)
+    except Exception as exc:
+        low_err = str(exc or "").lower()
+        if "socket closed" in low_err or "disconnected" in low_err:
+            clear_cdp_isolated_world_cache(ws)
+            raise
+        if not from_cache or not _is_stale_context_error(exc):
+            raise
+        with _ISOLATED_WORLD_LOCK:
+            try:
+                m = _ISOLATED_WORLD_CACHE.get(ws)
+                if m is not None and m.get(cache_key) == ctx_id:
+                    m.pop(cache_key, None)
+            except TypeError:
+                pass
+        try:
+            fresh_ctx = _create_cdp_isolated_world(ws, session_id, world_name, timeout)
+        except Exception as exc2:
+            raise RuntimeError(f"Failed refreshing CDP isolated world: {exc2}") from exc2
+        with _ISOLATED_WORLD_LOCK:
+            try:
+                _ISOLATED_WORLD_CACHE.setdefault(ws, {})[cache_key] = fresh_ctx
+            except TypeError:
+                pass
+        eval_params["contextId"] = fresh_ctx
+        return ws.call("Runtime.evaluate", eval_params, timeout=timeout, session_id=session_id)
+
+
+def cdp_notify_isolated(
+    ws: Any,
+    session_id: str,
+    expression: str,
+    *,
+    world_name: str = "aether_capture_probe",
+    timeout: float = 1.5,
+) -> None:
+    """Fire-and-forget isolated-world JS evaluation without blocking `_CdpWebSocket._read_loop`."""
+    if ws is None or getattr(ws, "_closed", True) or not session_id:
+        return
+    if not callable(getattr(ws, "call", None)):
+        send_fn = getattr(ws, "send", None)
+        if callable(send_fn):
+            try:
+                send_fn("Runtime.evaluate", {"expression": expression, "returnByValue": False}, session_id=session_id)
+            except Exception:
+                pass
+        return
+
+    def _run() -> None:
+        try:
+            cdp_eval_isolated(ws, session_id, expression, world_name=world_name, timeout=timeout, return_by_value=False)
+        except Exception:
+            pass
+
+    if threading.current_thread() is getattr(ws, "_reader", None):
+        threading.Thread(target=_run, name="aether-cdp-iso-notify", daemon=True).start()
+    else:
+        _run()
+
+
+def resolve_safe_staging_path(file_path_str: Any, *allowed_roots: Path | None) -> Path | None:
+    """Resolve a download staging path only if it is not a symlink and stays strictly inside an allowed staging dir."""
+    raw = str(file_path_str or "").strip()
+    if not raw:
+        return None
+    try:
+        cand = Path(raw)
+        if cand.is_symlink():
+            return None
+        resolved = cand.resolve()
+    except OSError:
+        return None
+    for root in allowed_roots:
+        if root is None:
+            continue
+        try:
+            root_res = Path(root).resolve()
+            if resolved != root_res and resolved.is_relative_to(root_res):
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
+def unlink_safe_staging_file(part_path: Any, *allowed_roots: Path | None) -> None:
+    """Unlink a staging file (and `.crdownload` sibling) only when strictly contained within an allowed staging dir."""
+    if not part_path:
+        return
+    for cand in (Path(part_path), Path(f"{part_path}.crdownload")):
+        safe_p = resolve_safe_staging_path(cand, *allowed_roots)
+        if safe_p is not None and safe_p.exists():
+            try:
+                safe_p.unlink()
+            except OSError:
+                pass
+
+
+def collect_chromium_capture_roots(base_root: Path, active_root: Path | None = None) -> list[Path]:
+    """Return the default capture root plus any active or existing Linux Snap/fallback capture roots."""
+    roots: list[Path] = [base_root]
+    if active_root is not None and active_root not in roots:
+        roots.append(active_root)
+    if sys.platform.startswith("linux"):
+        try:
+            home = Path.home()
+            snap_dir = home / "snap"
+            if snap_dir.is_dir():
+                for cand in sorted(snap_dir.glob("*/common/aether-dl/chromium-capture")):
+                    if cand.is_dir() and not cand.is_symlink() and cand not in roots:
+                        roots.append(cand)
+            fallback = home / "AetherDL-capture"
+            if fallback.is_dir() and not fallback.is_symlink() and fallback not in roots:
+                roots.append(fallback)
+        except OSError:
+            pass
+    return roots
+
+
+def offscreen_window_xy() -> tuple[int, int]:
+    """Return offscreen window `(x, y)` coordinates safely beyond all monitors (Windows multi-monitor aware)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            u32 = ctypes.windll.user32
+            return int(u32.GetSystemMetrics(76)) - 1800, int(u32.GetSystemMetrics(77)) - 1800
+        except Exception:
+            pass
+    return -2400, -2400
+
+
+def resolve_chromium_capture_root(base_root: Path, browser_spec: dict[str, Any] | None = None) -> Path:
+    """Resolve a writable capture root (handling Linux Snap confinement fallback with `0700` permissions)."""
+    spec = browser_spec or {}
+    cmd = list(spec.get("command") or [])
+    raw = str(spec.get("path") or (cmd[0] if cmd else "") or "")
+    if raw and sys.platform.startswith("linux"):
+        cands = [raw]
+        try:
+            cands.append(os.path.realpath(raw))
+        except OSError:
+            pass
+        snap_name = ""
+        for c in cands:
+            m = re.match(r"^/snap/([^/]+)/", c)
+            if m and m.group(1) != "bin":
+                snap_name = m.group(1)
+                break
+            if c.startswith("/snap/bin/"):
+                snap_name = Path(c).name.split(".", 1)[0]
+                break
+        if snap_name:
+            snap_root = Path.home() / "snap" / snap_name / "common" / "aether-dl" / "chromium-capture"
+            try:
+                snap_root.mkdir(parents=True, exist_ok=True)
+                snap_root.chmod(0o700)
+                if os.access(snap_root, os.W_OK):
+                    (snap_root / "staging").mkdir(parents=True, exist_ok=True)
+                    (snap_root / "staging").chmod(0o700)
+                    return snap_root
+            except OSError:
+                pass
+            fallback = Path.home() / "AetherDL-capture"
+            for d in (fallback, fallback / "staging"):
+                d.mkdir(parents=True, exist_ok=True)
+                try:
+                    d.chmod(0o700)
+                except OSError:
+                    pass
+            return fallback
+    return base_root
+
+
+def build_chromium_launch_args(
+    launch_profile: Path,
+    cdp_port: int,
+    proxy_server_arg: str = "",
+    *,
+    hidden: bool = False,
+    headless: bool = False,
+    offscreen_xy: tuple[int, int] | None = None,
+    extra_args: list[str] | None = None,
+) -> list[str]:
+    """Build hardened Chromium/Edge CLI launch flags for CDP capture."""
+    proxy_args: list[str] = []
+    if proxy_server_arg:
+        proxy_args = [
+            f"--proxy-server={proxy_server_arg}",
+            "--proxy-bypass-list=localhost;127.0.0.1;[::1]",
+        ]
+    if headless:
+        mode_args = ["--headless=new", "about:blank"]
+    else:
+        ox, oy = offscreen_xy if offscreen_xy is not None else offscreen_window_xy()
+        pos_args = [f"--window-position={ox},{oy}"] if hidden else []
+        mode_args = [*pos_args, "--app=about:blank"]
+    return [
+        f"--user-data-dir={launch_profile}",
+        f"--remote-debugging-port={cdp_port}",
+        "--remote-debugging-address=127.0.0.1",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--no-service-autorun",
+        "--password-store=basic",
+        "--hide-crash-restore-bubble",
+        "--disable-session-crashed-bubble",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,Translate,msEdgeSidebarV2,msEdgeWelcomePage,msImplicitSignin",
+        "--window-size=1040,760",
+        *proxy_args,
+        *(extra_args or []),
+        *mode_args,
+    ]
+
+
+def is_chromium_profile_live(profile_dir: Path) -> bool:
+    """Return True if a live Chromium process currently holds the singleton lock for `profile_dir`."""
+    if os.name == "nt" or sys.platform == "win32":
+        win_lock = profile_dir / "lockfile"
+        if win_lock.exists():
+            try:
+                win_lock.unlink()
+                return False
+            except OSError:
+                return True
+        return False
+    lock_path = profile_dir / "SingletonLock"
+    if lock_path.is_symlink():
+        try:
+            target = os.readlink(lock_path)
+            pid_str = target.rsplit("-", 1)[-1]
+            if pid_str.isdigit():
+                os.kill(int(pid_str), 0)
+                return True
+        except (OSError, ValueError):
+            return False
+    return False
+
+
+def normalize_profile_exit_state(profile_dir: Path) -> None:
+    """Mark the last profile exit clean so Chromium never shows the 'Restore pages?' crash bubble."""
+    for prefs_path in (profile_dir / "Default" / "Preferences",):
+        try:
+            if not prefs_path.is_file():
+                continue
+            data = json.loads(prefs_path.read_text(encoding="utf-8"))
+            prof = data.get("profile") if isinstance(data, dict) else None
+            if not isinstance(prof, dict):
+                continue
+            changed = False
+            if "exit_type" in prof and prof.get("exit_type") != "Normal":
+                prof["exit_type"] = "Normal"
+                changed = True
+            if "exited_cleanly" in prof and prof.get("exited_cleanly") is not True:
+                prof["exited_cleanly"] = True
+                changed = True
+            if changed:
+                tmp_path = prefs_path.with_name(prefs_path.name + ".aether-tmp")
+                tmp_path.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+                os.replace(tmp_path, prefs_path)
+        except Exception:
+            pass
+
+
+def prune_stale_staging_dir(staging_dir: Path, active_names: set[str], live_ephemeral: Path | None) -> None:
+    """Delete orphaned staging files (> 1h old) and dead ephemeral `profile-session-*` dirs."""
+    try:
+        cutoff = time.time() - 3600.0
+        for p in staging_dir.iterdir():
+            if not p.is_file():
+                continue
+            base_n = p.name[:-11] if p.name.endswith(".crdownload") else p.name
+            if p.name in active_names or base_n in active_names:
+                continue
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        root = staging_dir.parent
+        for ep in root.glob("profile-session-*"):
+            if not ep.is_dir() or (live_ephemeral is not None and ep == live_ephemeral):
+                continue
+            if not is_chromium_profile_live(ep):
+                _safe_rmtree(ep)
+    except OSError:
         pass
-    return ws.call("Runtime.evaluate", eval_params, timeout=timeout, session_id=session_id)
+
+
+def dispatch_cdp_trusted_click(ws: Any, session_id: str, x: int, y: int) -> None:
+    """Dispatch a trusted CDP mouse click, falling back to isolated-world `.click()` on RPC failure."""
+    if ws is None or getattr(ws, "_closed", True) or not session_id:
+        return
+    try:
+        ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0}, timeout=1.5, session_id=session_id)
+        ws.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}, timeout=1.5, session_id=session_id)
+        ws.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}, timeout=1.5, session_id=session_id)
+    except Exception:
+        try:
+            cdp_eval_isolated(
+                ws,
+                session_id,
+                "(() => { const el = window.__aetherLastClickedEl; if (el && typeof el.click === 'function') { el.click(); return; } const n = document.querySelectorAll('[data-aether-clicked=\"1\"]'); if (n.length) n[n.length - 1].click(); })()",
+                timeout=1.5,
+                return_by_value=False,
+            )
+        except Exception:
+            pass
+
+
+def parse_cdp_cookies(raw_cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize CDP `Storage.getCookies` entries into AetherDL capture cookie dicts."""
+    exported: list[dict[str, Any]] = []
+    for c in raw_cookies:
+        name = str(c.get("name") or "")
+        if not name:
+            continue
+        exp_raw = float(c.get("expires") or 0)
+        exported.append(
+            {
+                "domain": str(c.get("domain") or ""),
+                "path": str(c.get("path") or "/"),
+                "name": name,
+                "value": str(c.get("value") or ""),
+                "secure": bool(c.get("secure")),
+                "http_only": bool(c.get("httpOnly")),
+                "expires": int(exp_raw) if exp_raw > 0 else 0,
+            }
+        )
+    return exported
 
 
 def _terminate_process_tree(proc: Any, *, term_timeout: float = 2.0, kill_timeout: float = 1.0) -> None:
@@ -405,7 +859,21 @@ __all__ = [
     "_is_internal_browser_url",
     "_signal_process_group",
     "_terminate_process_tree",
+    "build_chromium_launch_args",
     "cdp_eval_isolated",
+    "cdp_notify_isolated",
+    "clear_cdp_isolated_world_cache",
+    "collect_chromium_capture_roots",
+    "dispatch_cdp_trusted_click",
+    "is_chromium_profile_live",
+    "normalize_profile_exit_state",
+    "offscreen_window_xy",
+    "parse_cdp_cookies",
+    "prune_stale_staging_dir",
     "read_devtools_active_port",
+    "resolve_chromium_capture_root",
+    "resolve_safe_staging_path",
+    "unlink_safe_staging_file",
     "validate_cdp_ws_url",
+    "wait_devtools_active_port",
 ]

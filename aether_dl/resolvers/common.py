@@ -30,6 +30,7 @@ from ..net_utils import (
     extract_probe_info,
     filename_from_url,
     infer_category,
+    is_internal_url as _is_internal_url,
     is_loopback_url as _is_loopback_url,
     normalize_proxy_url as _normalize_proxy_url,
     probe_http,
@@ -105,36 +106,42 @@ _RESOLVER_ORIGIN_URL: contextvars.ContextVar[str] = contextvars.ContextVar("aeth
 
 
 def _is_remote_to_loopback(src_url: str, dst_url: str) -> bool:
-    """Return True for a forbidden non-loopback -> loopback transition (`src_url` remote, `dst_url` local)."""
-    return bool(dst_url) and bool(src_url) and _is_loopback_url(str(dst_url)) and not _is_loopback_url(str(src_url))
+    """Return True for a forbidden public -> loopback/internal transition (`src_url` remote, `dst_url` internal)."""
+    return bool(dst_url) and bool(src_url) and _is_internal_url(str(dst_url)) and not _is_internal_url(str(src_url))
 
 
 def _loopback_guard_hooks(origin_url: str) -> dict[str, Any]:
-    """httpx Client kwargs installing a request hook that rejects every hop (incl. redirects) to loopback
-    when `origin_url` is remote, so remote pages can never steer requests at local services."""
-    if not origin_url or _is_loopback_url(str(origin_url)):
+    """httpx Client kwargs installing a request hook that rejects every hop (incl. redirects) to loopback or
+    internal addresses when `origin_url` is remote, so remote pages can never steer requests at internal services."""
+    if not origin_url or _is_internal_url(str(origin_url)):
         return {}
 
     def _guard(request: httpx.Request) -> None:
-        if _is_loopback_url(str(request.url)):
-            raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback address", request=request)
+        if _is_internal_url(str(request.url)):
+            raise LoopbackRedirectBlocked(
+                "Blocked redirect from a remote URL to a loopback or internal network address",
+                request=request,
+            )
 
     return {"event_hooks": {"request": [_guard]}}
 
 
 def _guard_resolved_items(origin_url: str, items: list[GrabbedItem] | None) -> list[GrabbedItem] | None:
-    """Replace resolver outputs pointing a remote origin at loopback with error items."""
-    if not items or not origin_url or _is_loopback_url(origin_url):
+    """Replace resolver outputs pointing a remote origin at loopback or internal addresses with error items."""
+    if not items or not origin_url or _is_internal_url(origin_url):
         return items
     out: list[GrabbedItem] = []
     for it in items:
-        dst = str(getattr(it, "resolved_url", "") or "") or str(getattr(it, "url", "") or "")
-        if it.status != "error" and _is_remote_to_loopback(origin_url, dst):
+        resolved_dst = str(getattr(it, "resolved_url", "") or "")
+        item_dst = str(getattr(it, "url", "") or "")
+        if it.status != "error" and (
+            _is_remote_to_loopback(origin_url, resolved_dst) or _is_remote_to_loopback(origin_url, item_dst)
+        ):
             out.append(
                 _make_error_item(
                     origin_url,
                     it.package_name or "File Host",
-                    "Blocked: the remote link resolved to a local (loopback) address.",
+                    "Blocked: the remote link resolved to a local (loopback) or internal network address.",
                     can_open_browser=False,
                 )
             )
@@ -160,8 +167,17 @@ def _make_resolver_client(
 ) -> httpx.Client:
     """Create an httpx.Client using `proxy_url` or `local_address` (delegating to net_utils.make_http_client when present)."""
     eff_local = local_address if local_address is not None else _RESOLVER_LOCAL_ADDRESS.get()
-    if "event_hooks" not in kwargs:
-        kwargs.update(_loopback_guard_hooks(_RESOLVER_ORIGIN_URL.get()))
+    guard_kw = _loopback_guard_hooks(_RESOLVER_ORIGIN_URL.get())
+    if guard_kw:
+        guard_hooks = guard_kw["event_hooks"]["request"]
+        existing_hooks = kwargs.get("event_hooks")
+        merged_hooks: dict[str, list[Any]] = {}
+        if isinstance(existing_hooks, dict):
+            for hk, hlist in existing_hooks.items():
+                merged_hooks[hk] = list(hlist) if isinstance(hlist, (list, tuple)) else []
+        req_hooks = merged_hooks.get("request") or []
+        merged_hooks["request"] = [*guard_hooks, *req_hooks]
+        kwargs["event_hooks"] = merged_hooks
     eff_httpx = _hr_attr("httpx", httpx, _ORIG_HTTPX)
     fn = getattr(_net_utils, "make_http_client", None)
     if callable(fn) and getattr(_net_utils, "httpx", None) is eff_httpx:
@@ -196,8 +212,9 @@ def _call_probe_http(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Invoke `probe_http` forwarding `proxy_url` / `local_address` safely across mocks and signatures."""
-    if _is_remote_to_loopback(_RESOLVER_ORIGIN_URL.get(), url):
-        raise LoopbackRedirectBlocked("Blocked resolver URL pointing a remote link at a loopback address")
+    origin_u = _RESOLVER_ORIGIN_URL.get()
+    if _is_remote_to_loopback(origin_u, url):
+        raise LoopbackRedirectBlocked("Blocked resolver URL pointing a remote link at a loopback or internal network address")
     probe_fn = _hr_attr("probe_http", probe_http, _ORIG_PROBE_HTTP, "aether_dl.net_utils")
     norm_proxy = _normalize_proxy_url(proxy_url)
     eff_local = str((local_address if local_address is not None else _RESOLVER_LOCAL_ADDRESS.get()) or "").strip() or None
@@ -216,9 +233,18 @@ def _call_probe_http(
                     follow_redirects=True,
                     timeout=httpx.Timeout(12.0, connect=8.0),
                 ) as tmp_cli:
-                    return probe_fn(url, **{**kwargs, "client": tmp_cli})
-        return probe_fn(url, **extra_kw, **kwargs)  # type: ignore[call-arg]
-    return probe_fn(url, **kwargs)
+                    res = probe_fn(url, **{**kwargs, "client": tmp_cli})
+                    if isinstance(res, dict) and _is_remote_to_loopback(origin_u, str(res.get("resolved_url") or "")):
+                        raise LoopbackRedirectBlocked(
+                            "Blocked redirect from a remote URL to a loopback or internal network address"
+                        )
+                    return res
+        res = probe_fn(url, **extra_kw, **kwargs)  # type: ignore[call-arg]
+    else:
+        res = probe_fn(url, **kwargs)
+    if isinstance(res, dict) and _is_remote_to_loopback(origin_u, str(res.get("resolved_url") or "")):
+        raise LoopbackRedirectBlocked("Blocked redirect from a remote URL to a loopback or internal network address")
+    return res
 
 
 def _format_wait_duration(wait_seconds: int) -> str:
@@ -693,10 +719,17 @@ def _fetch_html_or_direct(
     max_html_bytes: int = 4 * 1024 * 1024,
 ) -> tuple[GrabbedItem | None, int, str, str]:
     """Stream-inspect a URL: return a ready GrabbedItem immediately if binary/attachment (never OOMing on multi-GB links), else bounded HTML text."""
-    if _is_remote_to_loopback(_RESOLVER_ORIGIN_URL.get(), url):
-        raise LoopbackRedirectBlocked("Blocked resolver URL pointing a remote link at a loopback address")
+    origin_u = _RESOLVER_ORIGIN_URL.get()
+    if _is_remote_to_loopback(origin_u, url):
+        raise LoopbackRedirectBlocked("Blocked resolver URL pointing a remote link at a loopback or internal network address")
     with client.stream("GET", url, headers=headers) as resp:
         info = extract_probe_info(resp)
+        if _is_remote_to_loopback(origin_u, str(resp.url)) or _is_remote_to_loopback(
+            origin_u, str(info.get("resolved_url") or "")
+        ):
+            raise LoopbackRedirectBlocked(
+                "Blocked redirect from a remote URL to a loopback or internal network address"
+            )
         if not info["is_html"] and resp.status_code < 400 and (
             info["is_attachment"] or (info["content_type"] and not info["content_type"].startswith("text/"))
         ):
@@ -776,6 +809,8 @@ def _resolve_generic_direct(
                     content_type=info["content_type"],
                 )
             ]
+    except LoopbackRedirectBlocked:
+        raise
     except Exception as exc:
         _maybe_reraise_transport_error(exc)
     return []

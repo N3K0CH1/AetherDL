@@ -9,7 +9,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from ..host_resolvers import is_file_host
 from ..link_analyzer import is_ad_shortener_host, is_media_host
@@ -31,9 +30,8 @@ from .js_loader import (
 )
 from .policy import (
     CONTENT_BLOCKER_RULES_JSON,
-    _registrable_domain,
-    _same_host_family,
     is_allowed_capture_navigation,
+    is_allowed_subframe_download,
     is_blocked_internal_capture_target,
     is_known_ad_url,
 )
@@ -244,6 +242,7 @@ class AetherCaptureWindow:
             and uri
             and not uri.startswith(("about:", "data:", "blob:"))
             and not is_known_ad_url(uri)
+            and not is_blocked_internal_capture_target(uri, self._origin_url)
             and not is_ad_shortener_host(uri)
             and (is_file_host(uri) or is_media_host(uri) or is_direct_extension(uri) or uri.lower().startswith("magnet:"))
         ):
@@ -290,28 +289,37 @@ class AetherCaptureWindow:
         try:
             req = nav_action.get_request()
             uri = req.get_uri() if req else ""
+            if uri and is_blocked_internal_capture_target(uri, self._origin_url):
+                self._note_blocked_ad()
+                return None
             base = self._origin_url or self.current_uri()
+            uri_low = uri.lower()
             allow_cdn = bool(
                 uri
+                and uri_low.startswith(("http://", "https://"))
                 and not is_known_ad_url(uri)
-                and (is_preintercept_download_url(uri, base) or is_direct_extension(uri))
+                and (is_preintercept_download_url(uri, self._origin_url or base) or is_direct_extension(uri))
             )
             allow_unwrap_popup = bool(
                 self._unwrap_mode
                 and (
                     is_file_host(uri)
                     or is_media_host(uri)
-                    or is_direct_extension(uri)
-                    or uri.lower().startswith("magnet:")
+                    or (uri_low.startswith(("http://", "https://")) and is_direct_extension(uri))
+                    or uri_low.startswith("magnet:")
                 )
             )
-            if uri and uri.lower().startswith("magnet:"):
-                self._unwrap_mode = False
-                if self._on_unwrapped_url is not None:
-                    try:
-                        self._on_unwrapped_url(uri)
-                    except Exception:
-                        pass
+            if uri and uri_low.startswith("magnet:"):
+                if self._unwrap_mode:
+                    self._unwrap_mode = False
+                    self._sync_unwrap_mode_js()
+                    if self._on_unwrapped_url is not None:
+                        try:
+                            self._on_unwrapped_url(uri)
+                        except Exception:
+                            pass
+                else:
+                    self._note_blocked_ad()
                 return None
             if uri and not is_known_ad_url(uri) and (
                 allow_unwrap_popup or allow_cdn or is_allowed_capture_navigation(uri, base)
@@ -331,14 +339,22 @@ class AetherCaptureWindow:
                 nav_type = nav_action.get_navigation_type() if nav_action else None
                 req = nav_action.get_request() if nav_action else None
                 uri = req.get_uri() if req else ""
+                if uri and is_blocked_internal_capture_target(uri, self._origin_url):
+                    decision.ignore()
+                    self._note_blocked_ad()
+                    return True
                 if uri and uri.lower().startswith("magnet:"):
                     decision.ignore()
-                    self._unwrap_mode = False
-                    if self._on_unwrapped_url is not None:
-                        try:
-                            self._on_unwrapped_url(uri)
-                        except Exception:
-                            pass
+                    if self._unwrap_mode:
+                        self._unwrap_mode = False
+                        self._sync_unwrap_mode_js()
+                        if self._on_unwrapped_url is not None:
+                            try:
+                                self._on_unwrapped_url(uri)
+                            except Exception:
+                                pass
+                    else:
+                        self._note_blocked_ad()
                     return True
                 if (
                     uri
@@ -360,7 +376,7 @@ class AetherCaptureWindow:
                 ok_status = status == 0 or (200 <= status < 400)
                 base = self._origin_url or self.current_uri()
                 if ok_status and ("attachment" in cdisp or (not decision.is_mime_type_supported() and uri)):
-                    if uri and (is_known_ad_url(uri) or is_blocked_internal_capture_target(uri, base, self._origin_url)):
+                    if uri and (is_known_ad_url(uri) or is_blocked_internal_capture_target(uri, self._origin_url)):
                         decision.ignore()
                         self._note_blocked_ad()
                         return True
@@ -369,18 +385,10 @@ class AetherCaptureWindow:
                         if hasattr(decision, "is_main_frame_main_resource")
                         else True
                     )
-                    if not is_main_res and uri:
-                        r_host = (urlparse(uri).hostname or "").lower()
-                        b_host = (urlparse(base).hostname or "").lower()
-                        same_fam = bool(
-                            r_host
-                            and b_host
-                            and _same_host_family(_registrable_domain(r_host), _registrable_domain(b_host))
-                        )
-                        if not same_fam:
-                            decision.ignore()
-                            self._note_blocked_ad()
-                            return True
+                    if not is_main_res and uri and not is_allowed_subframe_download(uri, base, self._origin_url):
+                        decision.ignore()
+                        self._note_blocked_ad()
+                        return True
                     decision.download()
                     return True
                 if (

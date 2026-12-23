@@ -40,7 +40,7 @@ from .downloader import DownloadManager
 from .fs_io import _bind_win32, _win_long_fs_path
 from .link_analyzer import extract_urls
 from .net_utils import callable_accepts_kwarg
-from .platform_utils import CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, data_home
+from .platform_utils import CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, _win_system_exe, data_home
 from .web_capture import CaptureSessionManager
 from .window_common import (
     CLI_URL_PREFIXES as _CLI_URL_PREFIXES,
@@ -76,6 +76,15 @@ DWMWCP_ROUND = 2
 
 AETHER_WIN32_MUTEX_NAME = "dev.n3k0ch1.AetherDL.Mutex"
 _ORIG_WSTRING_AT = ctypes.wstring_at
+_ORIG_PATH_READ_BYTES = Path.read_bytes
+
+
+def _read_bounded_file(fs_p: Path | str, max_bytes: int) -> bytes:
+    """Read at most `max_bytes + 1` bytes to prevent TOCTOU OOM while honoring mocked `Path.read_bytes`."""
+    if isinstance(fs_p, Path) and Path.read_bytes is not _ORIG_PATH_READ_BYTES:
+        return fs_p.read_bytes()[: max_bytes + 1]
+    with (fs_p.open("rb") if isinstance(fs_p, Path) else open(fs_p, "rb")) as fh:
+        return fh.read(max_bytes + 1)
 
 
 def _ptr_val(val: Any) -> int:
@@ -349,7 +358,15 @@ def _decode_utf16le_from_ptr(
     return ctypes.string_at(ptr_addr, n * 2).decode("utf-16-le", errors="replace")
 
 
-def win32_read_clipboard_unicode(*, max_bytes: int = _DEFAULT_CLIPBOARD_MAX_BYTES) -> str | None:
+class _ClipboardBusyError(RuntimeError):
+    """Internal signal that Win32 OpenClipboard failed due to transient lock contention."""
+
+
+def win32_read_clipboard_unicode(
+    *,
+    max_bytes: int = _DEFAULT_CLIPBOARD_MAX_BYTES,
+    raise_on_busy: bool = False,
+) -> str | None:
     """Read `CF_UNICODETEXT` directly via 64-bit-safe Win32 `user32`/`kernel32` APIs."""
     windll = getattr(ctypes, "windll", None)
     if windll is None or not hasattr(windll, "user32") or not hasattr(windll, "kernel32"):
@@ -375,6 +392,8 @@ def win32_read_clipboard_unicode(*, max_bytes: int = _DEFAULT_CLIPBOARD_MAX_BYTE
             return None
         time.sleep(0.01)
     if not opened:
+        if raise_on_busy:
+            raise _ClipboardBusyError("Win32 clipboard temporarily locked by another process")
         return None
 
     try:
@@ -555,16 +574,18 @@ def encode_picked_file_for_bridge(path: str | Path) -> tuple[str, str]:
     if ext_low == ".torrent":
         if size > MAX_TORRENT_IMPORT_BYTES:
             raise ValueError("Torrent file exceeds 32 MiB limit.")
-        with (fs_p.open("rb") if isinstance(fs_p, Path) else open(fs_p, "rb")) as fh:
-            raw_t = fh.read()
+        raw_t = _read_bounded_file(fs_p, MAX_TORRENT_IMPORT_BYTES)
+        if len(raw_t) > MAX_TORRENT_IMPORT_BYTES:
+            raise ValueError("Torrent file exceeds 32 MiB limit.")
         b64 = base64.b64encode(raw_t).decode("ascii")
         return f"__TORRENT_B64__:{b64}", p.name
     if ext_low in _NON_LINK_BINARY_EXTS:
         raise ValueError(f"Unsupported binary file type: {ext_low}")
     if size > MAX_TEXT_IMPORT_BYTES:
         raise ValueError("Link file exceeds 16 MiB limit.")
-    with (fs_p.open("rb") if isinstance(fs_p, Path) else open(fs_p, "rb")) as fh:
-        raw_txt = fh.read()
+    raw_txt = _read_bounded_file(fs_p, MAX_TEXT_IMPORT_BYTES)
+    if len(raw_txt) > MAX_TEXT_IMPORT_BYTES:
+        raise ValueError("Link file exceeds 16 MiB limit.")
     decoded = decode_imported_link_bytes(raw_txt)
     if decoded is None:
         raise ValueError("Selected file appears to be binary rather than a text link list.")
@@ -652,20 +673,12 @@ def process_cli_arguments(window: Any, args: list[str]) -> None:
                 ext_low = cand_p.suffix.lower()
                 if ext_low == ".torrent":
                     if size <= MAX_TORRENT_IMPORT_BYTES:
-                        if isinstance(fs_p, Path):
-                            raw_t = fs_p.read_bytes()
-                        else:
-                            with open(fs_p, "rb") as fh:
-                                raw_t = fh.read(MAX_TORRENT_IMPORT_BYTES + 1)
+                        raw_t = _read_bounded_file(fs_p, MAX_TORRENT_IMPORT_BYTES)
                         if len(raw_t) <= MAX_TORRENT_IMPORT_BYTES and window.bridge.grab_torrent_bytes(raw_t, str(cand_p)) > 0:
                             got_torrent = True
                     continue
                 if ext_low not in _NON_LINK_BINARY_EXTS and size <= MAX_TEXT_IMPORT_BYTES:
-                    if isinstance(fs_p, Path):
-                        raw_txt = fs_p.read_bytes()
-                    else:
-                        with open(fs_p, "rb") as fh:
-                            raw_txt = fh.read(MAX_TEXT_IMPORT_BYTES + 1)
+                    raw_txt = _read_bounded_file(fs_p, MAX_TEXT_IMPORT_BYTES)
                     if len(raw_txt) <= MAX_TEXT_IMPORT_BYTES:
                         decoded = decode_imported_link_bytes(raw_txt)
                         if decoded is not None:
@@ -1050,6 +1063,7 @@ class WinAetherWindow:
         self._wv_window: Any = None
         self._hwnd: int = 0
         self._app_mutex_handle: int = 0
+        self._defer_mutex_release: bool = False
         self._webview_loaded = threading.Event()
         self._stop_event = threading.Event()
         self._js_api = _PyWebViewJsApi(self)
@@ -1257,7 +1271,7 @@ class WinAetherWindow:
             self._update_maximized_state(zoomed)
 
     def _on_closed_event(self, *_args: object) -> None:
-        self._shutdown_resources()
+        self._shutdown_resources(release_mutex=not self._defer_mutex_release)
 
     def _update_maximized_state(self, is_max: bool, *, force: bool = False) -> None:
         target = bool(is_max)
@@ -1369,7 +1383,7 @@ class WinAetherWindow:
         return self.toggle_maximize()
 
     def close(self) -> bool:
-        self._shutdown_resources()
+        self._shutdown_resources(release_mutex=not self._defer_mutex_release)
         if self._wv_window is not None:
             try:
                 self._wv_window.destroy()
@@ -1470,13 +1484,20 @@ class WinAetherWindow:
         return False
 
     # ---------------- Clipboard Read / Write & Zero-Overhead Sequence Monitor ----------------
-    def _read_clipboard_sync(self, *, max_bytes: int = _DEFAULT_CLIPBOARD_MAX_BYTES) -> str | None:
+    def _read_clipboard_sync(
+        self,
+        *,
+        max_bytes: int = _DEFAULT_CLIPBOARD_MAX_BYTES,
+        raise_on_busy: bool = False,
+    ) -> str | None:
+        call_kw: dict[str, Any] = {}
         if max_bytes != _DEFAULT_CLIPBOARD_MAX_BYTES and callable_accepts_kwarg(
             win32_read_clipboard_unicode, "max_bytes"
         ):
-            win_txt = win32_read_clipboard_unicode(max_bytes=max_bytes)
-        else:
-            win_txt = win32_read_clipboard_unicode()
+            call_kw["max_bytes"] = max_bytes
+        if raise_on_busy and callable_accepts_kwarg(win32_read_clipboard_unicode, "raise_on_busy"):
+            call_kw["raise_on_busy"] = True
+        win_txt = win32_read_clipboard_unicode(**call_kw)
         if win_txt is not None:
             return win_txt
         windll = getattr(ctypes, "windll", None)
@@ -1515,11 +1536,16 @@ class WinAetherWindow:
         with self._clip_lock:
             if seq is not None and self._clip_seeded and seq == self._last_clip_seq:
                 return
-            self._last_clip_seq = seq
 
-        text = self._read_clipboard_sync()
+        try:
+            text = self._read_clipboard_sync(raise_on_busy=True)
+        except _ClipboardBusyError:
+            # Transient Win32 OpenClipboard contention: leave _last_clip_seq uncommitted so the next poll retries.
+            return
+
         if not text or len(text) > 512_000:
             with self._clip_lock:
+                self._last_clip_seq = seq
                 self._clip_seeded = True
                 if not text:
                     self._last_clip_hash = ""
@@ -1527,6 +1553,7 @@ class WinAetherWindow:
 
         digest = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
         with self._clip_lock:
+            self._last_clip_seq = seq
             if not self._clip_seeded:
                 self._clip_seeded = True
                 self._last_clip_hash = digest
@@ -1542,7 +1569,10 @@ class WinAetherWindow:
     def seed_clipboard_monitor(self) -> bool:
         """Seed current clipboard hash & Win32 sequence number so pre-existing clipboard text isn't re-grabbed."""
         seq = _win32_clipboard_seq()
-        txt = self._read_clipboard_sync()
+        try:
+            txt = self._read_clipboard_sync(raise_on_busy=True)
+        except _ClipboardBusyError:
+            return False
         digest = hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest() if txt else ""
         with self._clip_lock:
             self._last_clip_seq = seq
@@ -1731,9 +1761,16 @@ class WinAetherWindow:
                 env["AETHER_APP_ID"] = APP_ID
                 env["AETHER_NOTIF_TITLE"] = clean_title
                 env["AETHER_NOTIF_BODY"] = clean_body
+                ps_exe = _win_system_exe(
+                    "System32",
+                    "WindowsPowerShell",
+                    "v1.0",
+                    "powershell.exe",
+                    fallback="powershell.exe",
+                )
                 subprocess.run(
                     [
-                        "powershell.exe",
+                        ps_exe,
                         "-NoProfile",
                         "-NonInteractive",
                         "-WindowStyle",
@@ -1805,37 +1842,48 @@ class WinAetherWindow:
         self.capture_manager.clear_session_data(on_done=callback)
 
     # ---------------- Lifecycle, Shutdown & Clean Windows Restart ----------------
-    def _shutdown_resources(self) -> None:
+    def _release_app_mutex(self) -> None:
+        handle = self._app_mutex_handle
+        if handle:
+            self._app_mutex_handle = 0
+            release_windows_app_mutex(handle)
+
+    def _shutdown_resources(self, *, release_mutex: bool = True) -> None:
         """Idempotently release loopback IPC, clipboard thread, capture browser, download engines & SQLite DB."""
+        already_shut_down = False
         with self._notif_lock:
             if self._resources_shut_down:
-                return
-            self._resources_shut_down = True
-            self._stop_event.set()
-            self._clip_enabled_ev.set()
-            self._ui_queue.put(None)
-            while True:
-                try:
-                    self._notif_queue.put_nowait(None)
-                    break
-                except queue.Full:
+                already_shut_down = True
+            else:
+                self._resources_shut_down = True
+                self._stop_event.set()
+                self._clip_enabled_ev.set()
+                self._ui_queue.put(None)
+                while True:
                     try:
-                        self._notif_queue.get_nowait()
-                    except queue.Empty:
-                        pass
+                        self._notif_queue.put_nowait(None)
+                        break
+                    except queue.Full:
+                        try:
+                            self._notif_queue.get_nowait()
+                        except queue.Empty:
+                            pass
 
-        if self._loopback is not None:
+        if not already_shut_down:
             try:
-                self._loopback.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            self._loopback = None
+                if self._loopback is not None:
+                    try:
+                        self._loopback.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._loopback = None
 
-        if self._app_mutex_handle:
-            release_windows_app_mutex(self._app_mutex_handle)
-            self._app_mutex_handle = 0
-
-        shutdown_window_subsystems(self)
+                shutdown_window_subsystems(self)
+            finally:
+                if release_mutex and not self._defer_mutex_release:
+                    self._release_app_mutex()
+        elif release_mutex and not self._defer_mutex_release:
+            self._release_app_mutex()
 
     def shutdown_all_resources(self) -> None:
         self._shutdown_resources()
@@ -1902,8 +1950,9 @@ def run_windows_app(argv: list[str] | None = None) -> int:
     loopback: _LocalHostBridgeServer | None = None
     try:
         win = WinAetherWindow()
+        win._defer_mutex_release = True
         win._app_mutex_handle = mutex_handle or acquire_windows_app_mutex()
-        mutex_handle = 0  # Ownership transferred to win._shutdown_resources()
+        mutex_handle = 0  # Ownership transferred to win; released in finally after webview + subsystems + relays stop
 
         def _handle_ipc_handoff(args: list[str]) -> None:
             win.focus_window()
@@ -1935,22 +1984,27 @@ def run_windows_app(argv: list[str] | None = None) -> int:
             start_kwargs.pop("icon", None)
             webview.start(**start_kwargs)
     finally:
-        if win is not None:
-            win._shutdown_resources()
-        else:
-            if loopback is not None:
+        try:
+            if win is not None:
+                win._shutdown_resources(release_mutex=False)
+            elif loopback is not None:
                 try:
                     loopback.stop()
                 except Exception:  # noqa: BLE001
                     pass
+            try:
+                from .proxy_manager import _shutdown_global_relays
+
+                _shutdown_global_relays()
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            if win is not None:
+                win._defer_mutex_release = False
+                win._release_app_mutex()
             if mutex_handle:
                 release_windows_app_mutex(mutex_handle)
-        try:
-            from .proxy_manager import _shutdown_global_relays
-
-            _shutdown_global_relays()
-        except Exception:  # noqa: BLE001
-            pass
+                mutex_handle = 0
 
     if win is not None and win._restart_requested:
         spawn_windows_relaunch()

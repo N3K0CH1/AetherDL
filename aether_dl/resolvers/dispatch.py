@@ -28,6 +28,7 @@ from .cloud_shares import (
 )
 from .common import (
     HostCooldownDetected,
+    LoopbackRedirectBlocked,
     _RESOLVER_LOCAL_ADDRESS,
     _RESOLVER_ORIGIN_URL,
     _RESOLVER_RAISE_ON_TRANSPORT,
@@ -325,6 +326,8 @@ def _resolve_file_host_inner(
                         ]
                     else:
                         direct = str(p_short.get("resolved_url") or url)
+                except LoopbackRedirectBlocked:
+                    raise
                 except Exception as exc:
                     _maybe_reraise_transport_error(exc, raise_on_cooldown=raise_on_cooldown)
                     direct = url
@@ -362,6 +365,15 @@ def _resolve_file_host_inner(
             )
         elif _looks_like_nextcloud_url(parsed):
             res = _disp("_resolve_nextcloud", _orig_resolve_nextcloud, _cs)(url, cookies=cookies, **p_kw) or None
+    except LoopbackRedirectBlocked:
+        return [
+            _make_error_item(
+                url,
+                host or "File Host",
+                "Blocked: the remote link redirects to a local (loopback) or internal network address.",
+                can_open_browser=False,
+            )
+        ]
     except HostCooldownDetected as cd_exc:
         if has_debrid and _call_is_debrid_supported(
             url, debrid_provider, debrid_api_key, proxy_url=deb_proxy

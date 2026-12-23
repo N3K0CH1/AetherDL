@@ -24,6 +24,11 @@ from ..fs_io import (
     _DownloadPaused,
     _InsufficientDiskSpaceError,
     _allocated_disk_bytes,
+    _fs_exists,
+    _fs_is_dir,
+    _fs_is_file,
+    _fs_mkdir,
+    _fs_stat,
     _is_disk_full_error,
     _norm_cli_path,
     _safe_host_path,
@@ -159,7 +164,7 @@ class _ProtocolAdaptersMixin:
         _ensure_disk_space(save_dir, len(raw))
         if cancel_ev.is_set():
             raise _DownloadCancelled()
-        save_dir.mkdir(parents=True, exist_ok=True)
+        _fs_mkdir(save_dir, parents=True, exist_ok=True)
         with open(_win_long_fs_path(target_path), "wb") as dfp:
             dfp.write(raw)
         with self._lock:
@@ -192,10 +197,10 @@ class _ProtocolAdaptersMixin:
             orig_filename = item.filename
             resolved_url = (item.resolved_url or "").strip()
             save_dir = Path(item.save_dir)
-            save_dir.mkdir(parents=True, exist_ok=True)
+            _fs_mkdir(save_dir, parents=True, exist_ok=True)
             part_candidate = save_dir / f"{item.filename}.aetherpart"
             reserved = self._reserved_filenames(save_dir, download_id)
-            can_resume = part_candidate.exists() and (bool(item.chunks) or item.downloaded_bytes > 0) and (
+            can_resume = _fs_exists(part_candidate) and (bool(item.chunks) or item.downloaded_bytes > 0) and (
                 item.filename.lower() not in reserved
             )
             if can_resume:
@@ -214,8 +219,8 @@ class _ProtocolAdaptersMixin:
                             break
                     # A failed truncate AND unlink must propagate (chunks stay persisted) rather than clearing
                     # chunks over a still-preallocated zero-filled part that would later look 100% complete.
-                    if part_path.exists():
-                        keep_prefix = min(keep_prefix, part_path.stat().st_size)
+                    if _fs_exists(part_path):
+                        keep_prefix = min(keep_prefix, _fs_stat(part_path).st_size)
                         if keep_prefix > 0:
                             try:
                                 os.truncate(_win_long_fs_path(part_path), keep_prefix)
@@ -230,9 +235,9 @@ class _ProtocolAdaptersMixin:
                     item.downloaded_bytes = keep_prefix
                     self.db.upsert_download(item)
             else:
-                if item.filename.lower() not in reserved and part_candidate.exists():
+                if item.filename.lower() not in reserved and _fs_exists(part_candidate):
                     try:
-                        if part_candidate.stat().st_size == 0:
+                        if _fs_stat(part_candidate).st_size == 0:
                             _safe_unlink(part_candidate)
                     except OSError:
                         pass
@@ -306,7 +311,7 @@ class _ProtocolAdaptersMixin:
         last_ui_tick = [0.0]
         last_quota_flush = [time.monotonic()]
         quota_buf = [0]
-        last_written = [part_path.stat().st_size if part_path.exists() else 0]
+        last_written = [_fs_stat(part_path).st_size if _fs_exists(part_path) else 0]
         disk_checked = [False]
         enc_checked = [False]
         head_checked_in_mem = [False]
@@ -328,7 +333,7 @@ class _ProtocolAdaptersMixin:
                     disk_checked[0] = True
                     _ensure_disk_space(part_path.parent, total_bytes, already_allocated=_allocated_disk_bytes(part_path))
                 # Parallel mode delivers real chunk-0 bytes via on_head_bytes; never read zero-filled prealloc offset 0!
-                if snap_chunks is None and not head_checked_in_mem[0] and not enc_checked[0] and written >= 64 and part_path.exists():
+                if snap_chunks is None and not head_checked_in_mem[0] and not enc_checked[0] and written >= 64 and _fs_exists(part_path):
                     try:
                         with open(_win_long_fs_path(part_path), "rb") as _hfp:
                             _head = _hfp.read(8192)
@@ -444,9 +449,9 @@ class _ProtocolAdaptersMixin:
                 with self._lock:
                     it_chk = self._items.get(download_id)
                     has_mc = bool(it_chk and it_chk.chunks)
-                if not has_mc and part_path.exists():
+                if not has_mc and _fs_exists(part_path):
                     try:
-                        if part_path.stat().st_size == 0:
+                        if _fs_stat(part_path).st_size == 0:
                             _safe_unlink(part_path)
                     except OSError:
                         pass
@@ -455,11 +460,11 @@ class _ProtocolAdaptersMixin:
             raise _DownloadCancelled()
         if pause_ev.is_set() or self._stop_manager.is_set():
             raise _DownloadPaused()
-        if part_path.exists():
+        if _fs_exists(part_path):
             with self._lock:
                 if cancel_ev.is_set() or download_id not in self._items:
                     raise _DownloadCancelled()
-                if target_path.exists() and part_path.resolve() != target_path.resolve():
+                if _fs_exists(target_path) and part_path.resolve() != target_path.resolve():
                     reserved = self._reserved_filenames(target_path.parent, download_id)
                     target_path = _unique_target_path(target_path.parent, target_path.name, reserved=reserved)
                     it_ren = self._items.get(download_id)
@@ -490,7 +495,7 @@ class _ProtocolAdaptersMixin:
             orig_url = item.url
             resolved_url = item.resolved_url or item.url
             save_dir = Path(item.save_dir)
-            save_dir.mkdir(parents=True, exist_ok=True)
+            _fs_mkdir(save_dir, parents=True, exist_ok=True)
             gid = item.torrent_gid
             known_total = item.total_bytes
             known_done = item.downloaded_bytes
@@ -723,10 +728,10 @@ class _ProtocolAdaptersMixin:
                         p_tf = Path(tf_path)
                         if not p_tf.is_absolute():
                             p_tf = save_dir / p_tf
-                        if p_tf.is_dir():
+                        if _fs_is_dir(p_tf):
                             try:
                                 for sub_f in p_tf.rglob("*"):
-                                    if sub_f.is_file():
+                                    if _fs_is_file(sub_f):
                                         try:
                                             sub_key = str(sub_f.resolve())
                                         except OSError:
@@ -916,18 +921,18 @@ class _ProtocolAdaptersMixin:
                 raise _DownloadCancelled()
             url = item.resolved_url or item.url
             save_dir = Path(item.save_dir)
-            save_dir.mkdir(parents=True, exist_ok=True)
+            _fs_mkdir(save_dir, parents=True, exist_ok=True)
             part_candidate = save_dir / f"{item.filename}.aetherpart"
             reserved = self._reserved_filenames(save_dir, download_id)
-            can_resume = part_candidate.exists() and (item.downloaded_bytes > 0) and (
+            can_resume = _fs_exists(part_candidate) and (item.downloaded_bytes > 0) and (
                 item.filename.lower() not in reserved
             )
             if can_resume:
                 target_path = save_dir / item.filename
             else:
-                if item.filename.lower() not in reserved and part_candidate.exists():
+                if item.filename.lower() not in reserved and _fs_exists(part_candidate):
                     try:
-                        if part_candidate.stat().st_size == 0:
+                        if _fs_stat(part_candidate).st_size == 0:
                             _safe_unlink(part_candidate)
                     except OSError:
                         pass
@@ -949,10 +954,10 @@ class _ProtocolAdaptersMixin:
         remote_path = unquote(parsed.path)
         if "\r" in remote_path or "\n" in remote_path:
             raise ValueError("Invalid FTP remote path containing control characters")
-        raw_part_sz = part_path.stat().st_size if part_path.exists() else 0
+        raw_part_sz = _fs_stat(part_path).st_size if _fs_exists(part_path) else 0
         # Never trust an inflated st_size from a crashed preallocation above persisted downloaded_bytes
         existing = min(raw_part_sz, persisted_dl_bytes) if (can_resume and persisted_dl_bytes > 0) else 0
-        if raw_part_sz > existing and part_path.exists():
+        if raw_part_sz > existing and _fs_exists(part_path):
             try:
                 os.truncate(os.fspath(_win_long_fs_path(part_path)), existing)
             except OSError:
@@ -1179,15 +1184,15 @@ class _ProtocolAdaptersMixin:
             except Exception:
                 pass
             if not ftp_ok or should_stop():
-                if part_path.exists():
+                if _fs_exists(part_path):
                     try:
-                        if part_path.stat().st_size == 0:
+                        if _fs_stat(part_path).st_size == 0:
                             _safe_unlink(part_path)
                     except OSError:
                         pass
                 if not cancel_ev.is_set():
                     try:
-                        final_part_sz = part_path.stat().st_size if part_path.exists() else 0
+                        final_part_sz = _fs_stat(part_path).st_size if _fs_exists(part_path) else 0
                     except OSError:
                         final_part_sz = 0
                     with self._lock:
@@ -1209,8 +1214,8 @@ class _ProtocolAdaptersMixin:
                 raise _DownloadCancelled()
             target_path = Path(latest.save_dir) / latest.filename
         renamed_part = Path(f"{target_path}.aetherpart")
-        src_part = renamed_part if renamed_part.exists() else part_path
-        if target_path.exists() and src_part.resolve() != target_path.resolve():
+        src_part = renamed_part if _fs_exists(renamed_part) else part_path
+        if _fs_exists(target_path) and src_part.resolve() != target_path.resolve():
             with self._lock:
                 if cancel_ev.is_set() or download_id not in self._items:
                     raise _DownloadCancelled()
@@ -1242,7 +1247,7 @@ class _ProtocolAdaptersMixin:
             url = item.url
             save_dir = _safe_host_path(item.save_dir)
             if not (os.name == "nt" and "nt" not in sys.builtin_module_names and re.match(r"^(?:\\\\\?\\)?[A-Za-z]:[\\/]|^\\\\", str(item.save_dir))):
-                save_dir.mkdir(parents=True, exist_ok=True)
+                _fs_mkdir(save_dir, parents=True, exist_ok=True)
             fmt_choice = item.format_id
             ydl_format_spec = item.ydl_format_spec
             container = item.container
@@ -1264,11 +1269,11 @@ class _ProtocolAdaptersMixin:
             try:
                 prefix_dot = f"{base_stem}."
                 for p in save_dir.iterdir():
-                    if not p.is_file() or not p.name.startswith(prefix_dot):
+                    if not _fs_is_file(p) or not p.name.startswith(prefix_dot):
                         continue
                     tail_n = p.name[len(prefix_dot):]
                     if p.name.endswith((".part", ".ytdl")) or re.match(r"^f\d+\.", tail_n):
-                        existing_part_bytes += p.stat().st_size
+                        existing_part_bytes += _fs_stat(p).st_size
             except OSError:
                 existing_part_bytes = 0
             can_reuse_stem = existing_part_bytes > 0 and f"{base_stem}{ext_hint}".lower() not in reserved
@@ -1583,16 +1588,16 @@ class _ProtocolAdaptersMixin:
             candidate = PosixPath(last_fp) if "nt" not in sys.builtin_module_names else Path(last_fp)
             if fmt_choice == "audio_mp3":
                 mp3_cand = candidate.with_suffix(".mp3")
-                if mp3_cand.exists():
+                if _fs_exists(mp3_cand):
                     return mp3_cand
             elif fmt_choice == "audio_flac":
                 flac_cand = candidate.with_suffix(".flac")
-                if flac_cand.exists():
+                if _fs_exists(flac_cand):
                     return flac_cand
-            if candidate.exists():
+            if _fs_exists(candidate):
                 return candidate
             for alt_ext in (".ts", ".mp4", ".webm", ".mkv", ".m4a", ".opus", ".ogg", ".wav"):
                 alt = candidate.with_suffix(alt_ext)
-                if alt.exists():
+                if _fs_exists(alt):
                     return alt
         return save_dir / fallback_filename

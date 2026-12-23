@@ -1037,7 +1037,8 @@ class TestV183FullCodebaseQARegressions(unittest.TestCase):
             ):
                 self.assertTrue(pu_mod.reveal_in_file_manager(spaced_file))
                 cmd = popen_mock.call_args[0][0]
-                self.assertEqual(cmd, ["explorer.exe", "/select,", str(spaced_file.resolve())])
+                self.assertEqual(cmd[1:], ["/select,", str(spaced_file.resolve())])
+                self.assertTrue(cmd[0].lower().endswith("explorer.exe"), cmd[0])
 
             # 255-byte UTF-8 clamping on long ASCII & multi-byte collision filenames
             long_name = ("あ" * 90) + ".tar.gz"  # 277 UTF-8 bytes

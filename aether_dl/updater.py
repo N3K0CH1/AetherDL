@@ -570,7 +570,6 @@ def _resolve_pip_proxy_arg(
     raw_target = explicit or (proxy_url or "").strip()
     if not raw_target:
         return ""
-    raw_scheme = (urlparse(raw_target).scheme or "").lower()
     norm = normalize_proxy_url(raw_target)
     if not norm:
         return explicit
@@ -582,7 +581,7 @@ def _resolve_pip_proxy_arg(
             socks_port=int(parsed.port),
             username=unquote(parsed.username) if parsed.username is not None else "",
             password=unquote(parsed.password) if parsed.password is not None else "",
-            remote_dns=(raw_scheme != "socks5"),
+            remote_dns=True,
         )
         return relay.proxy_url
     return explicit if explicit else norm
@@ -600,16 +599,18 @@ def fetch_latest_pypi_version(
     simple_hdrs = {"Accept": "application/vnd.pypi.simple.v1+json"}
 
     def _query(cli: httpx.Client) -> str:
+        if pkg_name in BINARY_ONLY_OPTIONAL_PACKAGES:
+            s_resp = cli.get(simple_url, headers=simple_hdrs)
+            s_resp.raise_for_status()
+            return _select_compatible_simple_version(pkg_name, s_resp.json())
         try:
             s_resp = cli.get(simple_url, headers=simple_hdrs)
             if s_resp.status_code == 200:
                 picked = _select_compatible_simple_version(pkg_name, s_resp.json())
-                if picked or pkg_name in BINARY_ONLY_OPTIONAL_PACKAGES:
+                if picked:
                     return picked
         except Exception:
             pass
-        if pkg_name in BINARY_ONLY_OPTIONAL_PACKAGES:
-            return ""
         resp = cli.get(legacy_url)
         resp.raise_for_status()
         return _select_compatible_pypi_version(resp.json())

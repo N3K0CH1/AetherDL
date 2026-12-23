@@ -488,6 +488,7 @@ class BridgeGrabberMixin:
             deep_scan = self.settings.deep_page_scan
             def_quality = self.settings.default_quality
             auto_direct = self.settings.auto_start_direct
+            auto_open_cap = bool(getattr(self.settings, "auto_open_capture", False))
             cookies_browser = self.settings.cookies_browser
             cookies_file = self.settings.cookies_file
             debrid_provider = self.settings.debrid_provider
@@ -500,6 +501,13 @@ class BridgeGrabberMixin:
             snap_has_debrid = bool(
                 str(debrid_provider or "none").strip().lower() != "none"
                 and str(debrid_api_key or "").strip()
+            )
+            settings_snap = SimpleNamespace(
+                proxy_mode=snap_proxy_mode,
+                proxy_bypass_debrid=snap_bypass_debrid,
+                dual_stack_failover=snap_dual_stack_failover,
+                proxy_hosts_filter=snap_proxy_hosts_filter,
+                auto_open_capture=auto_open_cap,
             )
         cookie_check_lock = threading.Lock()
         cookie_checked = [False]
@@ -544,12 +552,8 @@ class BridgeGrabberMixin:
                 is_non_proxy_scheme = route_url.lower().startswith(("magnet:", "ftp://", "ftps://", "data:"))
                 target_hk = "" if is_non_proxy_scheme else hk_fn(route_url)
                 cur_pmode = snap_proxy_mode
-                policy_settings_snap = SimpleNamespace(
-                    proxy_mode=cur_pmode,
-                    proxy_hosts_filter=snap_proxy_hosts_filter,
-                )
                 if is_ftp_scheme and cur_pmode == "always_proxy" and self._proxy_mgr.is_always_proxy_required(
-                    policy_settings_snap, url=route_url
+                    settings_snap, url=route_url
                 ):
                     raise NoHealthyProxyError(
                         "Always-Proxy mode blocks direct FTP/FTPS connections to prevent real-IP leaks. "
@@ -569,7 +573,7 @@ class BridgeGrabberMixin:
                     )
                     try:
                         selected_route = self._proxy_mgr.select_route(
-                            self.settings,
+                            settings_snap,
                             host_key=target_hk,
                             url=route_url,
                             is_debrid=is_debrid_cand,
@@ -614,7 +618,7 @@ class BridgeGrabberMixin:
                 if getattr(selected_route, "local_address", "") and callable_accepts_kwarg(analyze_fn, "local_address"):
                     route_extra_kw["local_address"] = selected_route.local_address
                 always_proxy_active = cur_pmode == "always_proxy" and self._proxy_mgr.is_always_proxy_required(
-                    policy_settings_snap, url=route_url
+                    settings_snap, url=route_url
                 )
                 policy_kw: dict[str, Any] = {}
                 if callable_accepts_kwarg(analyze_fn, "proxy_bypass_debrid"):
@@ -634,7 +638,7 @@ class BridgeGrabberMixin:
                     and not selected_route.proxy_url
                     and callable_accepts_kwarg(analyze_fn, "proxy_required_check")
                 ):
-                    pm_ref, s_ref = self._proxy_mgr, policy_settings_snap
+                    pm_ref, s_ref = self._proxy_mgr, settings_snap
                     has_deb = snap_has_debrid
                     policy_kw["proxy_required_check"] = lambda u: (
                         pm_ref.is_always_proxy_required(s_ref, url=u)
@@ -789,7 +793,7 @@ class BridgeGrabberMixin:
                     and len(urls) == 1
                     and len(error_items) == 1
                     and error_items[0].can_open_browser
-                    and (instant or self.settings.auto_open_capture)
+                    and (instant or settings_snap.auto_open_capture)
                 )
                 if will_auto_open:
                     target_gate = gate_item or error_items[0]

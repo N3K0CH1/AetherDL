@@ -234,6 +234,99 @@
     return /(?:^|\.)(?=[a-z0-9]*[a-z])(?=[a-z0-9]*\d)(?:(?=[a-z0-9]{12,}\.)|(?=(?:[a-z0-9]*\d){2}))[a-z0-9]{8,}\.(?:shop|click|top|buzz)$/i.test(h);
   };
 
+  const _isInternalIpv4Octets = (a, b, c, d) => {
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  };
+
+  const _parseIpv4Shorthand = (raw) => {
+    const parts = raw.split('.');
+    if (parts.length < 1 || parts.length > 4) return null;
+    const nums = [];
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (!p) return null;
+      let v;
+      if (/^0x[0-9a-f]+$/i.test(p)) v = parseInt(p.slice(2), 16);
+      else if (/^0[0-7]+$/.test(p)) v = parseInt(p, 8);
+      else if (/^\d+$/.test(p)) v = parseInt(p, 10);
+      else return null;
+      if (!Number.isFinite(v) || v < 0) return null;
+      nums.push(v);
+    }
+    let ip32 = 0;
+    if (nums.length === 1) {
+      if (nums[0] > 0xffffffff) return null;
+      ip32 = nums[0];
+    } else if (nums.length === 2) {
+      if (nums[0] > 255 || nums[1] > 0xffffff) return null;
+      ip32 = (nums[0] * 16777216) + nums[1];
+    } else if (nums.length === 3) {
+      if (nums[0] > 255 || nums[1] > 255 || nums[2] > 0xffff) return null;
+      ip32 = (nums[0] * 16777216) + (nums[1] * 65536) + nums[2];
+    } else {
+      if (nums[0] > 255 || nums[1] > 255 || nums[2] > 255 || nums[3] > 255) return null;
+      ip32 = (nums[0] * 16777216) + (nums[1] * 65536) + (nums[2] * 256) + nums[3];
+    }
+    return [(ip32 >>> 24) & 255, (ip32 >>> 16) & 255, (ip32 >>> 8) & 255, ip32 & 255];
+  };
+
+  const _parseIpv6Groups = (raw) => {
+    let s = raw.split('%')[0];
+    if (!s || !s.includes(':')) return null;
+    const lastColon = s.lastIndexOf(':');
+    const tail = s.slice(lastColon + 1);
+    if (tail.includes('.')) {
+      const v4 = _parseIpv4Shorthand(tail);
+      if (!v4) return null;
+      s = s.slice(0, lastColon + 1) + (((v4[0] << 8) | v4[1]).toString(16)) + ':' + (((v4[2] << 8) | v4[3]).toString(16));
+    }
+    const halves = s.split('::');
+    if (halves.length > 2) return null;
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+    const missing = 8 - (left.length + right.length);
+    if (halves.length === 1 ? missing !== 0 : missing < 0) return null;
+    const groups = [];
+    const pushHex = (arr) => {
+      for (let i = 0; i < arr.length; i++) {
+        if (!/^[0-9a-f]{1,4}$/i.test(arr[i])) return false;
+        groups.push(parseInt(arr[i], 16));
+      }
+      return true;
+    };
+    if (!pushHex(left)) return null;
+    for (let i = 0; i < missing; i++) groups.push(0);
+    if (!pushHex(right)) return null;
+    return groups.length === 8 ? groups : null;
+  };
+
+  const isInternalHost = (host) => {
+    const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!h) return false;
+    if (h === 'localhost' || h.endsWith('.localhost')) return true;
+    const v4 = _parseIpv4Shorthand(h);
+    if (v4) return _isInternalIpv4Octets(v4[0], v4[1], v4[2], v4[3]);
+    const g = _parseIpv6Groups(h);
+    if (g) {
+      const zero6 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+      if (zero6 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+      if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+        return _isInternalIpv4Octets((g[6] >> 8) & 255, g[6] & 255, (g[7] >> 8) & 255, g[7] & 255);
+      }
+      if ((g[0] & 0xfe00) === 0xfc00) return true;
+      if ((g[0] & 0xffc0) === 0xfe80) return true;
+      if ((g[0] & 0xffc0) === 0xfec0) return true;
+      if ((g[0] & 0xff00) === 0xff00) return true;
+    }
+    return false;
+  };
+
   const regDomain = (host) => {
     const h = (host || '').toLowerCase().replace(/\.$/, '');
     if (!h || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return h;

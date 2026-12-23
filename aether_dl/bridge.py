@@ -793,7 +793,7 @@ class Bridge(BridgeProxyMixin, BridgeGrabberMixin, BridgeCaptureMixin):
             ext_dir_s = str(item_dict.get("extracted_dir") or "").strip()
             if ext_dir_s:
                 ext_p = Path(ext_dir_s)
-                if ext_p.exists():
+                if os.path.exists(_win_long_fs_path(ext_p)):
                     if open_path(ext_p):
                         return {"ok": True}
                     raise RuntimeError("No file manager found to open extracted folder")

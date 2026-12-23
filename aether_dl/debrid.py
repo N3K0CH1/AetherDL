@@ -21,7 +21,7 @@ from .net_utils import (
     extract_proxy_secret_variants,
     filename_from_url,
     infer_category,
-    is_loopback_url,
+    is_internal_url,
     normalize_proxy_url,
     redact_proxy_error,
     redact_secret_tokens,
@@ -637,7 +637,7 @@ def unrestrict_link(
             if (
                 parsed_direct.scheme.lower() not in ("http", "https")
                 or not (parsed_direct.hostname or "").strip()
-                or is_loopback_url(direct)
+                or is_internal_url(direct)
             ):
                 raise RuntimeError(
                     f"{_PROVIDER_LABELS.get(prov, prov.upper())}: Provider returned an invalid or unsafe download URL"

@@ -7,15 +7,21 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
+import httpx
+
+from ..net_utils import callable_accepts_kwarg
 from .bencode import (
     _enrich_magnet_trackers,
     _normalize_infohash_hex,
@@ -26,6 +32,7 @@ from .bencode import (
 )
 from .common import (
     _PooledHttpRpcMixin,
+    _RpcClientProxy,
     _atomic_write_bytes,
     _normalize_daemon_save_dir,
     _normalized_bt_status,
@@ -51,6 +58,8 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         self._proc: subprocess.Popen[bytes] | None = None
         self._port = 0
         self._base_url = ""
+        self._webui_user = "aether"
+        self._webui_pass = ""
         self._tmp_dir = ""
         self._meta_times: dict[str, tuple[Any, ...]] = {}
         self._hash_aliases: dict[str, str] = {}
@@ -58,6 +67,92 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         self._enable_dht = True
         self._init_rpc_pool()
         _register_daemon_atexit(self)
+
+    @staticmethod
+    def _pbkdf2_password_hash(password: str) -> str:
+        """Encode a qBittorrent WebUI PBKDF2-HMAC-SHA512 digest (`@ByteArray(<b64_salt>:<b64_dk>)`)."""
+        salt = secrets.token_bytes(16)
+        dk = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 100_000, dklen=64)
+        b64_salt = base64.b64encode(salt).decode("ascii")
+        b64_dk = base64.b64encode(dk).decode("ascii")
+        return f"@ByteArray({b64_salt}:{b64_dk})"
+
+    @staticmethod
+    def _write_private_config(path: Path, text: str) -> None:
+        """Write config text with 0o600 permissions on POSIX so per-launch credentials stay user-private."""
+        data = text.encode("utf-8")
+        if os.name != "nt":
+            fd = os.open(os.fspath(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        else:
+            path.write_bytes(data)
+
+    def _csrf_headers(self) -> dict[str, str]:
+        base = self._base_url.rstrip("/")
+        if not base:
+            return {}
+        return {"Referer": f"{base}/", "Origin": base}
+
+    def _login_client(self, client: Any) -> bool:
+        with self._lock:
+            user = self._webui_user
+            pw = self._webui_pass
+            base = self._base_url
+        if not base or not pw:
+            return False
+        r = client.post(
+            f"{base}/api/v2/auth/login",
+            data={"username": user, "password": pw},
+            headers=self._csrf_headers(),
+        )
+        txt = str(getattr(r, "text", "") or "").strip().lower()
+        return getattr(r, "status_code", 0) == 200 and txt.startswith("ok")
+
+    def _rpc_get(self, client: Any, path: str, *, params: dict[str, Any] | None = None) -> Any:
+        url = f"{self._base_url}{path}"
+        kw: dict[str, Any] = {}
+        if params is not None:
+            kw["params"] = params
+        hdrs = self._csrf_headers()
+        if hdrs and (
+            isinstance(client, _RpcClientProxy)
+            or (isinstance(httpx.Client, type) and isinstance(client, httpx.Client))
+            or callable_accepts_kwarg(client.get, "headers")
+        ):
+            kw["headers"] = hdrs
+        r = client.get(url, **kw)
+        if getattr(r, "status_code", 0) == 403 and self._login_client(client):
+            r = client.get(url, **kw)
+        return r
+
+    def _rpc_post(
+        self,
+        client: Any,
+        path: str,
+        *,
+        data: dict[str, Any] | None = None,
+        files: dict[str, Any] | None = None,
+    ) -> Any:
+        url = f"{self._base_url}{path}"
+        kw: dict[str, Any] = {}
+        if data is not None:
+            kw["data"] = data
+        if files is not None:
+            kw["files"] = files
+        hdrs = self._csrf_headers()
+        if hdrs:
+            kw["headers"] = hdrs
+        r = client.post(url, **kw)
+        if getattr(r, "status_code", 0) == 403 and self._login_client(client):
+            r = client.post(url, **kw)
+        return r
 
     @staticmethod
     def _qb_hash(info_hash: str) -> str:
@@ -108,6 +203,10 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                     raise RuntimeError("qbittorrent-nox is not installed.")
                 self._port = _free_port()
                 self._base_url = f"http://127.0.0.1:{self._port}"
+                self._webui_user = "aether"
+                self._webui_pass = secrets.token_urlsafe(24)
+                pb_digest = self._pbkdf2_password_hash(self._webui_pass)
+                self._close_http_client_locked()
                 if self._tmp_dir:
                     _safe_rmtree(self._tmp_dir)
                 self._tmp_dir = tempfile.mkdtemp(prefix="aether-qb-")
@@ -154,13 +253,15 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                     "WebUI\\Enabled=true\n"
                     "WebUI\\Address=127.0.0.1\n"
                     f"WebUI\\Port={self._port}\n"
-                    "WebUI\\LocalHostAuth=false\n"
-                    "WebUI\\AuthSubnetWhitelistEnabled=true\n"
-                    "WebUI\\AuthSubnetWhitelist=127.0.0.1/32\n"
-                    "WebUI\\CSRFProtection=false\n"
+                    f"WebUI\\Username={self._webui_user}\n"
+                    f'WebUI\\Password_PBKDF2="{pb_digest}"\n'
+                    "WebUI\\LocalHostAuth=true\n"
+                    "WebUI\\AuthSubnetWhitelistEnabled=false\n"
+                    "WebUI\\CSRFProtection=true\n"
+                    "WebUI\\HostHeaderValidation=true\n"
                 )
-                (cfg_dir / "qBittorrent.conf").write_text(cfg_text, encoding="utf-8")
-                (cfg_dir / "qBittorrent.ini").write_text(cfg_text, encoding="utf-8")
+                self._write_private_config(cfg_dir / "qBittorrent.conf", cfg_text)
+                self._write_private_config(cfg_dir / "qBittorrent.ini", cfg_text)
 
                 try:
                     qb_cmd = [
@@ -191,10 +292,11 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                             self._cleanup_failed_start()
                             raise RuntimeError("qbittorrent-nox exited unexpectedly")
                         try:
-                            r = client.get(f"{self._base_url}/api/v2/app/version")
-                            if r.status_code == 200:
-                                ready = True
-                                break
+                            if self._login_client(client):
+                                r = self._rpc_get(client, "/api/v2/app/version")
+                                if r.status_code == 200:
+                                    ready = True
+                                    break
                         except Exception:
                             pass
                         time.sleep(0.12)
@@ -238,8 +340,9 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                         "upnp": True,
                     }
                     with self._rpc_client(timeout=4.0) as client:
-                        client.post(
-                            f"{self._base_url}/api/v2/app/setPreferences",
+                        self._rpc_post(
+                            client,
+                            "/api/v2/app/setPreferences",
                             data={"json": json.dumps(startup_prefs)},
                         )
                 except Exception:
@@ -269,7 +372,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
             "firstLastPiecePrio": "true" if sequential else "false",
         }
         with self._rpc_client(timeout=8.0) as client:
-            r = client.post(f"{self._base_url}/api/v2/torrents/add", data=data)
+            r = self._rpc_post(client, "/api/v2/torrents/add", data=data)
             r.raise_for_status()
             if (r.text or "").strip().lower().startswith("fail"):
                 raise RuntimeError(f"qBittorrent rejected magnet link: {r.text.strip()}")
@@ -297,7 +400,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         }
         files = {"torrents": ("download.torrent", raw, "application/x-bittorrent")}
         with self._rpc_client(timeout=8.0) as client:
-            r = client.post(f"{self._base_url}/api/v2/torrents/add", data=data, files=files)
+            r = self._rpc_post(client, "/api/v2/torrents/add", data=data, files=files)
             r.raise_for_status()
             if (r.text or "").strip().lower().startswith("fail"):
                 raise RuntimeError(f"qBittorrent rejected .torrent file: {r.text.strip()}")
@@ -318,12 +421,12 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         with self._lock:
             alt = self._alt_hashes.get(key, "")
         with self._rpc_client(timeout=6.0) as client:
-            r = client.get(f"{self._base_url}/api/v2/torrents/info", params={"hashes": query_h})
+            r = self._rpc_get(client, "/api/v2/torrents/info", params={"hashes": query_h})
             r.raise_for_status()
             rows = r.json()
             if not rows:
                 # Fallback scan catches hybrid torrents re-keyed by libtorrent 2.0 from v1 to truncated v2
-                r_all = client.get(f"{self._base_url}/api/v2/torrents/info")
+                r_all = self._rpc_get(client, "/api/v2/torrents/info")
                 r_all.raise_for_status()
                 cands = {c for c in (key, alt) if c}
                 for row in r_all.json() or []:
@@ -381,7 +484,7 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         if do_reann:
             try:
                 with self._rpc_client(timeout=4.0) as client:
-                    client.post(f"{self._base_url}/api/v2/torrents/reannounce", data={"hashes": actual_hash or key})
+                    self._rpc_post(client, "/api/v2/torrents/reannounce", data={"hashes": actual_hash or key})
             except Exception:
                 pass
 
@@ -401,9 +504,9 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
     def _post_action_with_legacy(self, v5_ep: str, v4_ep: str, gid: str) -> None:
         hashes = self._query_hashes(gid)
         with self._rpc_client(timeout=5.0) as client:
-            r = client.post(f"{self._base_url}/api/v2/torrents/{v5_ep}", data={"hashes": hashes})
+            r = self._rpc_post(client, f"/api/v2/torrents/{v5_ep}", data={"hashes": hashes})
             if r.status_code == 404:
-                client.post(f"{self._base_url}/api/v2/torrents/{v4_ep}", data={"hashes": hashes})
+                self._rpc_post(client, f"/api/v2/torrents/{v4_ep}", data={"hashes": hashes})
 
     def pause(self, gid: str) -> None:
         try:
@@ -426,8 +529,9 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
             self._alt_hashes.pop(key, None)
         try:
             with self._rpc_client(timeout=5.0) as client:
-                client.post(
-                    f"{self._base_url}/api/v2/torrents/delete",
+                self._rpc_post(
+                    client,
+                    "/api/v2/torrents/delete",
                     data={"hashes": hashes, "deleteFiles": "true" if delete_files else "false"},
                 )
         except Exception:
@@ -469,12 +573,13 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
         with self._settings_rpc_lock:
             try:
                 with self._rpc_client(timeout=5.0) as client:
-                    client.post(
-                        f"{self._base_url}/api/v2/app/setPreferences",
+                    self._rpc_post(
+                        client,
+                        "/api/v2/app/setPreferences",
                         data={"json": json.dumps(prefs)},
                     )
                     if sequential is not None:
-                        r_info = client.get(f"{self._base_url}/api/v2/torrents/info")
+                        r_info = self._rpc_get(client, "/api/v2/torrents/info")
                         if r_info.status_code == 200:
                             rows = r_info.json() or []
                             seq_toggle = [
@@ -488,13 +593,15 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                                 if bool(row.get("f_l_piece_prio")) != bool(sequential) and row.get("hash")
                             ]
                             if seq_toggle:
-                                client.post(
-                                    f"{self._base_url}/api/v2/torrents/toggleSequentialDownload",
+                                self._rpc_post(
+                                    client,
+                                    "/api/v2/torrents/toggleSequentialDownload",
                                     data={"hashes": "|".join(seq_toggle)},
                                 )
                             if fl_toggle:
-                                client.post(
-                                    f"{self._base_url}/api/v2/torrents/toggleFirstLastPiecePrio",
+                                self._rpc_post(
+                                    client,
+                                    "/api/v2/torrents/toggleFirstLastPiecePrio",
                                     data={"hashes": "|".join(fl_toggle)},
                                 )
             except Exception:
@@ -502,7 +609,6 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
 
     def shutdown(self) -> None:
         with self._lock:
-            self._closed = True
             self._meta_times.clear()
             self._hash_aliases.clear()
             self._alt_hashes.clear()
@@ -511,12 +617,13 @@ class QBittorrentRpcManager(_PooledHttpRpcMixin):
                 if proc.poll() is None and self._base_url:
                     try:
                         with self._rpc_client(timeout=2.0) as client:
-                            client.post(f"{self._base_url}/api/v2/app/shutdown")
+                            self._rpc_post(client, "/api/v2/app/shutdown")
                         proc.wait(timeout=2.0)
                     except Exception:
                         pass
                 _terminate_daemon_proc(proc)
                 self._proc = None
+            self._closed = True
             self._close_http_client_locked()
             if self._tmp_dir:
                 if self._enable_dht:

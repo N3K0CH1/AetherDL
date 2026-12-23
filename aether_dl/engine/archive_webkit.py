@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,7 +22,19 @@ from ..archives import (
     _is_extractable_archive_name,
     _split_archive_info,
 )
-from ..fs_io import _DownloadCancelled, _safe_replace, _safe_unlink, _unique_target_path
+from ..fs_io import (
+    _DownloadCancelled,
+    _fs_exists,
+    _fs_is_dir,
+    _fs_is_file,
+    _fs_is_symlink,
+    _fs_mkdir,
+    _fs_stat,
+    _safe_replace,
+    _safe_unlink,
+    _unique_target_path,
+    _win_long_fs_path,
+)
 from ..models import DownloadItem
 from ..net_utils import infer_category
 from .constants import _scrub_cookie_header
@@ -45,7 +58,7 @@ class _ArchiveAndWebKitMixin:
         info = self._split_set_key_for_name(fname, save_dir, sibling_names)
         if info is None:
             return ""
-        dir_key = str(save_dir.resolve()) if save_dir.exists() else str(save_dir)
+        dir_key = str(save_dir.resolve()) if _fs_exists(save_dir) else str(save_dir)
         return f"{dir_key}::{info[0]}"
 
     def _clear_sibling_archive_flags_locked(
@@ -65,7 +78,7 @@ class _ArchiveAndWebKitMixin:
             sd = it.save_dir
             if sd not in resolved_cache:
                 p = Path(sd)
-                resolved_cache[sd] = str(p.resolve()) if p.exists() else sd
+                resolved_cache[sd] = str(p.resolve()) if _fs_exists(p) else sd
             if resolved_cache[sd] == dir_key:
                 same_dir_items.append(it)
         sibling_names = {it.filename or "" for it in same_dir_items}
@@ -145,7 +158,7 @@ class _ArchiveAndWebKitMixin:
                 safe_fn = (it.filename or "").strip()
                 save_root = Path(it.save_dir)
                 cand = (save_root / safe_fn) if (safe_fn and safe_fn not in (".", "..")) else Path("")
-                if safe_fn and safe_fn not in (".", "..") and cand.is_file() and _is_extractable_archive_name(cand.name):
+                if safe_fn and safe_fn not in (".", "..") and not _fs_is_symlink(cand) and _fs_is_file(cand) and _is_extractable_archive_name(cand.name):
                     sibling_names = {
                         other.filename or ""
                         for other in self._items.values()
@@ -161,7 +174,7 @@ class _ArchiveAndWebKitMixin:
                         v1 = self._find_ready_multipart_volume1(cand, exclude_download_id=download_id)
                         if v1 is not None:
                             extract_targets = [v1]
-                elif safe_fn and safe_fn not in (".", "..") and cand.is_dir():
+                elif safe_fn and safe_fn not in (".", "..") and _fs_is_dir(cand):
                     try:
                         root_res = save_root.resolve()
                         cand_res = cand.resolve()
@@ -361,7 +374,7 @@ class _ArchiveAndWebKitMixin:
 
     def _reserved_filenames(self, save_dir: Path, exclude_id: str) -> set[str]:
         """Return lowercased filenames already owned by other items in save_dir."""
-        target_dir = str(save_dir.resolve()) if save_dir.exists() else str(save_dir)
+        target_dir = str(save_dir.resolve()) if _fs_exists(save_dir) else str(save_dir)
         reserved: set[str] = set()
         resolved_cache: dict[str, str] = {}
         with self._lock:
@@ -372,7 +385,7 @@ class _ArchiveAndWebKitMixin:
                 it_dir = resolved_cache.get(sd)
                 if it_dir is None:
                     p = Path(sd)
-                    it_dir = str(p.resolve()) if p.exists() else sd
+                    it_dir = str(p.resolve()) if _fs_exists(p) else sd
                     resolved_cache[sd] = it_dir
                 if it_dir == target_dir:
                     reserved.add(it.filename.lower())
@@ -408,7 +421,7 @@ class _ArchiveAndWebKitMixin:
             if not has_old_vol:
                 try:
                     has_old_vol = any(
-                        p.is_file() and (m := _OLD_RAR_VOL_RE.match(p.name)) is not None and m.group("base").lower() == stem
+                        _fs_is_file(p) and (m := _OLD_RAR_VOL_RE.match(p.name)) is not None and m.group("base").lower() == stem
                         for p in save_dir.iterdir()
                     )
                 except OSError:
@@ -424,7 +437,7 @@ class _ArchiveAndWebKitMixin:
             if not has_zvol:
                 try:
                     has_zvol = any(
-                        p.is_file() and (m := _WINZIP_VOL_RE.match(p.name)) is not None and m.group("base").lower() == stem
+                        _fs_is_file(p) and (m := _WINZIP_VOL_RE.match(p.name)) is not None and m.group("base").lower() == stem
                         for p in save_dir.iterdir()
                     )
                 except OSError:
@@ -439,7 +452,7 @@ class _ArchiveAndWebKitMixin:
         targets: list[Path] = []
         try:
             top_files = sorted(
-                (p for p in dir_path.iterdir() if p.is_file() and _is_extractable_archive_name(p.name)),
+                (p for p in dir_path.iterdir() if not _fs_is_symlink(p) and _fs_is_file(p) and _is_extractable_archive_name(p.name)),
                 key=lambda p: p.name.lower(),
             )
             sibling_names = {p.name for p in top_files}
@@ -463,7 +476,7 @@ class _ArchiveAndWebKitMixin:
     ) -> Path | None:
         """If finished_path is part of a multi-part archive and all sibling items completed, return volume 1."""
         save_dir = finished_path.parent
-        dir_res = str(save_dir.resolve()) if save_dir.exists() else str(save_dir)
+        dir_res = str(save_dir.resolve()) if _fs_exists(save_dir) else str(save_dir)
         # Snapshot raw item metadata quickly under _lock so Path.resolve() & iterdir() run OUTSIDE global _lock
         with self._lock:
             raw_items = [
@@ -495,7 +508,7 @@ class _ArchiveAndWebKitMixin:
                 return None
         # Find volume 1 on disk in save_dir (handles .part1.rar, .001, and old-style .rar + .r00)
         try:
-            disk_entries = [p for p in save_dir.iterdir() if p.is_file()]
+            disk_entries = [p for p in save_dir.iterdir() if _fs_is_file(p)]
             all_names = sibling_names | {p.name for p in disk_entries}
             for cand in disk_entries:
                 c_info = self._split_set_key_for_name(cand.name, save_dir, all_names)
@@ -512,7 +525,7 @@ class _ArchiveAndWebKitMixin:
     ) -> DownloadItem:
         """Register an active WebKitGTK Download stream directly into the transfer queue."""
         save_dir = Path(item.save_dir or self.settings.download_dir)
-        save_dir.mkdir(parents=True, exist_ok=True)
+        _fs_mkdir(save_dir, parents=True, exist_ok=True)
         with self._lock:
             reserved = self._reserved_filenames(save_dir, item.id)
             unique_target = _unique_target_path(save_dir, item.filename, reserved=reserved)
@@ -592,7 +605,7 @@ class _ArchiveAndWebKitMixin:
                 has_item = True
                 reserved_names = self._reserved_filenames(final_target.parent, download_id)
         if not has_item:
-            if part_path.exists():
+            if _fs_exists(part_path):
                 try:
                     _safe_unlink(part_path)
                 except OSError:
@@ -600,22 +613,22 @@ class _ArchiveAndWebKitMixin:
             return
 
         # Perform potentially multi-GB file move & archive header inspection OUTSIDE self._lock!
-        if part_path.exists():
-            if final_target.exists() and part_path.resolve() != final_target.resolve():
+        if _fs_exists(part_path):
+            if _fs_exists(final_target) and part_path.resolve() != final_target.resolve():
                 final_target = _unique_target_path(final_target.parent, final_target.name, reserved=reserved_names)
             try:
                 _safe_replace(part_path, final_target)
             except OSError:
-                shutil.move(str(part_path), str(final_target))
-            actual_size = final_target.stat().st_size
-        elif final_target.exists():
-            actual_size = final_target.stat().st_size
+                shutil.move(os.fspath(_win_long_fs_path(part_path)), os.fspath(_win_long_fs_path(final_target)))
+            actual_size = _fs_stat(final_target).st_size
+        elif _fs_exists(final_target):
+            actual_size = _fs_stat(final_target).st_size
         else:
             self.fail_webkit_download(download_id, "Downloaded file is missing from disk")
             return
 
         pre_detected_enc: bool | None = None
-        if final_target.is_file() and _is_extractable_archive_name(final_target.name):
+        if _fs_is_file(final_target) and _is_extractable_archive_name(final_target.name):
             try:
                 pre_detected_enc = detect_archive_file_encryption(final_target)
             except Exception:
@@ -649,7 +662,7 @@ class _ArchiveAndWebKitMixin:
                 )
                 extract_target: Path | None = None
                 extract_set_key = ""
-                if bool(item.auto_extract) and final_target.is_file() and _is_extractable_archive_name(final_target.name):
+                if bool(item.auto_extract) and _fs_is_file(final_target) and _is_extractable_archive_name(final_target.name):
                     if split_info is None:
                         set_k = str(final_target.resolve())
                         if set_k not in self._extracting_sets:

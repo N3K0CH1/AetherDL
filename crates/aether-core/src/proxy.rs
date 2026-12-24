@@ -1669,55 +1669,81 @@ async fn handle_relay_client(
 
             let (upload_done_tx, upload_done_rx) = tokio::sync::oneshot::channel::<()>();
             let mut upload_done_tx = Some(upload_done_tx);
-            let upload_fut = async {
-                if from_buf > 0 {
-                    up_w.write_all(&buffered_tail[..from_buf]).await?;
-                }
-                if remaining > 0 {
-                    let mut limited = (&mut client_r).take(remaining);
-                    let copied = tokio::io::copy(&mut limited, &mut up_w).await?;
-                    if copied < remaining {
-                        let _ = up_w.shutdown().await;
-                        return Err(anyhow!("client closed before sending full Content-Length"));
+            let early_response_sent = {
+                let upload_fut = async {
+                    if from_buf > 0 {
+                        up_w.write_all(&buffered_tail[..from_buf]).await?;
                     }
-                }
-                // Do NOT call `up_w.shutdown()` on normal upload completion (breaks Tor SocksPort).
-                Ok::<(), anyhow::Error>(())
-            };
-            let download_fut = relay_upstream_http_response(
-                &mut up_r,
-                &mut client_w,
-                req_is_head,
-                Some(upload_done_rx),
-            );
-            tokio::pin!(upload_fut);
-            tokio::pin!(download_fut);
-            let mut upload_done = false;
-            let mut upload_err: Option<anyhow::Error> = None;
-            loop {
-                tokio::select! {
-                    res = &mut upload_fut, if !upload_done => {
-                        upload_done = true;
-                        upload_err = res.err();
-                        if let Some(tx) = upload_done_tx.take() {
-                            let _ = tx.send(());
+                    if remaining > 0 {
+                        let mut limited = (&mut client_r).take(remaining);
+                        let copied = tokio::io::copy(&mut limited, &mut up_w).await?;
+                        if copied < remaining {
+                            let _ = up_w.shutdown().await;
+                            return Err(anyhow!("client closed before sending full Content-Length"));
                         }
                     }
-                    res = &mut download_fut => {
-                        match res {
-                            Ok(true) => break,
-                            Ok(false) => {
-                                if let Some(err) = upload_err {
-                                    return Err(err);
+                    // Do NOT call `up_w.shutdown()` on normal upload completion (breaks Tor SocksPort).
+                    Ok::<(), anyhow::Error>(())
+                };
+                let download_fut = relay_upstream_http_response(
+                    &mut up_r,
+                    &mut client_w,
+                    req_is_head,
+                    Some(upload_done_rx),
+                );
+                tokio::pin!(upload_fut);
+                tokio::pin!(download_fut);
+                let mut upload_done = false;
+                let mut upload_err: Option<anyhow::Error> = None;
+                let mut sent = false;
+                loop {
+                    tokio::select! {
+                        res = &mut upload_fut, if !upload_done => {
+                            upload_done = true;
+                            upload_err = res.err();
+                            if let Some(tx) = upload_done_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        res = &mut download_fut => {
+                            match res {
+                                Ok(true) => {
+                                    sent = true;
+                                    break;
                                 }
-                                break;
-                            }
-                            Err(dl_err) => {
-                                return Err(upload_err.unwrap_or(dl_err));
+                                Ok(false) => {
+                                    if let Some(err) = upload_err {
+                                        return Err(err);
+                                    }
+                                    break;
+                                }
+                                Err(dl_err) => {
+                                    return Err(upload_err.unwrap_or(dl_err));
+                                }
                             }
                         }
                     }
                 }
+                sent && (!upload_done || upload_err.is_some())
+            };
+            drop(up_w);
+            drop(up_r);
+            if early_response_sent {
+                // RFC 7230 §6.6 graceful linger-drain after `client_w.shutdown()`:
+                // briefly discard any in-flight request body bytes so closing `client_r`
+                // while the peer is still writing does not trigger a TCP RST on Windows
+                // that discards the forwarded early response (e.g. 401/413) before read.
+                let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                    let mut drain = [0u8; 8192];
+                    let mut drained = 0usize;
+                    while drained < 16 * 1024 * 1024 {
+                        match client_r.read(&mut drain).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => drained += n,
+                        }
+                    }
+                })
+                .await;
             }
         }
     }
@@ -2394,6 +2420,17 @@ mod tests {
                             )
                             .await;
                         let _ = s.shutdown().await;
+                        // RFC 7230 §6.6 linger-drain: avoid immediate closesocket() with unread
+                        // upload bytes, which triggers a Windows TCP RST erasing buffered response.
+                        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                            let mut drain = [0u8; 8192];
+                            while let Ok(n) = s.read(&mut drain).await {
+                                if n == 0 {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
                         drop(s);
                         return;
                     }
@@ -2404,6 +2441,15 @@ mod tests {
                             )
                             .await;
                         let _ = s.shutdown().await;
+                        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                            let mut drain = [0u8; 8192];
+                            while let Ok(n) = s.read(&mut drain).await {
+                                if n == 0 {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
                         drop(s);
                         return;
                     }

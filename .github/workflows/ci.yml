@@ -59,7 +59,7 @@ jobs:
         env:
           AETHER_DISABLE_STARTUP_PROXY_SCAN: "1"
         run: |
-          cargo test --workspace
+          cargo test --workspace --no-fail-fast
 
       - name: Verify CLI flags (--version & --help)
         run: |
@@ -117,7 +117,7 @@ jobs:
         env:
           AETHER_DISABLE_STARTUP_PROXY_SCAN: "1"
         run: |
-          cargo test --workspace
+          cargo test --workspace --no-fail-fast
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
 
       - name: Verify CLI flags (--version & --help)

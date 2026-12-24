@@ -164,17 +164,50 @@ export component Omnibar inherits GlassSurface {
             }
         }
 
-        // State-adaptive actions:
-        // Empty => "Paste & Grab" primary glow CTA (compact icon when narrow)
-        if root.text == "": VerticalLayout {
-            alignment: center;
+        // Wide omnibar (v1.8.14 parity): show Paste & Grab + Grab Links + Download Now together
+        if !root.compact-actions: HorizontalLayout {
             horizontal-stretch: 0;
-            if !root.compact-actions: GlowButton {
+            spacing: 6px;
+            alignment: center;
+
+            GlassButton {
                 text: Tr.omnibar-paste-grab;
+                tone: "cyan";
                 tooltip: Tr.omnibar-paste-grab-title;
                 clicked => { root.paste-and-grab(); }
             }
-            if root.compact-actions: Rectangle {
+
+            GlassButton {
+                text: Tr.omnibar-grab-links;
+                tooltip: Tr.omnibar-grab-links-title;
+                clicked => {
+                    if (root.text != "") {
+                        root.grab-links(root.text);
+                    } else {
+                        omni-input.focus();
+                    }
+                }
+            }
+
+            GlowButton {
+                text: Tr.omnibar-download-now;
+                icon-commands: "M13 2L3 14h9l-1 8 10-12h-9l1-8z";
+                tooltip: Tr.omnibar-download-now-title;
+                clicked => {
+                    if (root.text != "") {
+                        root.download-now(root.text);
+                    } else {
+                        omni-input.focus();
+                    }
+                }
+            }
+        }
+
+        // Compact narrow omnibar (< 680px): adaptive single-button or compact dual CTA
+        if root.compact-actions && root.text == "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
                 width: 34px;
                 height: 31px;
                 border-radius: 9px;
@@ -206,21 +239,20 @@ export component Omnibar inherits GlassSurface {
             }
         }
 
-        // Non-empty => "Grab Links" + glowing "Download Now" CTA (crisp bolt VectorIcon)
-        if root.text != "": HorizontalLayout {
+        if root.compact-actions && root.text != "": HorizontalLayout {
             horizontal-stretch: 0;
             spacing: 6px;
             alignment: center;
 
             GlassButton {
-                compact: root.compact-actions;
+                compact: true;
                 text: Tr.omnibar-grab-links;
                 tooltip: Tr.omnibar-grab-links-title;
                 clicked => { root.grab-links(root.text); }
             }
 
             GlowButton {
-                compact: root.compact-actions;
+                compact: true;
                 text: Tr.omnibar-download-now;
                 icon-commands: "M13 2L3 14h9l-1 8 10-12h-9l1-8z";
                 tooltip: Tr.omnibar-download-now-title;

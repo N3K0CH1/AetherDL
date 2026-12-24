@@ -27,8 +27,9 @@ use tokio::sync::Notify;
 
 use crate::chunk_pool::ChunkPoolCoordinator;
 use crate::client::{
-    is_chrome_tls_host, map_wreq_error, mark_chrome_tls_host, parse_content_range,
-    parse_content_range_total, parse_strong_etag, send_with_redirects_guarded,
+    is_chrome_tls_host, map_wreq_error, mark_chrome_tls_host, parse_content_encoding_chain,
+    parse_content_range, parse_content_range_total, parse_strong_etag,
+    send_with_redirects_guarded,
 };
 use crate::limiter::SpeedMeter;
 use crate::{
@@ -920,6 +921,28 @@ async fn run_multi_chunk_once(
                             "HTTP {status} on chunk {chunk_idx}"
                         )));
                         break;
+                    }
+
+                    // If an intermediary force-compressed a Range/206 response (ignoring
+                    // Accept-Encoding: identity), compressed wire offsets do NOT match
+                    // plaintext file offsets — downshift cleanly to single-stream from byte 0!
+                    match parse_content_encoding_chain(hdrs) {
+                        Ok(chain) if chain.is_empty() => {}
+                        Ok(_) => {
+                            if !downshift_ev.swap(true, Ordering::AcqRel) {
+                                let mut dm = downshift_meta.lock();
+                                dm.status_code = status;
+                                dm.preserve_range = false;
+                            }
+                            stop_any.store(true, Ordering::Release);
+                            coord.notify_all();
+                            break;
+                        }
+                        Err(enc_err) => {
+                            signal_abort();
+                            worker_err = Some(enc_err);
+                            break;
+                        }
                     }
 
                     // Strict 206 Content-Range start & total verification!

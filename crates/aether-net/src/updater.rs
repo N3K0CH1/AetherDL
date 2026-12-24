@@ -41,8 +41,8 @@ use url::Url;
 
 use crate::adapters::{TempYtdlpConfigGuard, AMBIENT_PROXY_ENV_VARS};
 use crate::client::{
-    get_or_build_http_client, parse_content_encoding, send_with_redirects_guarded,
-    HttpClientConfig, RedirectHopGuard, StreamDecompressor,
+    get_or_build_http_client, send_with_redirects_guarded, HttpClientConfig, RedirectHopGuard,
+    StreamDecompressor,
 };
 use crate::http_engine::{wait_for_stop_signal, wait_or_cancel, StopOrTimeout};
 use crate::{CancelToken, NetError, NetResult};
@@ -1007,6 +1007,11 @@ async fn download_and_verify_app_update_with_base(
         return Err(NetError::Cancelled);
     }
     let (ver, tag) = normalize_release_tag(release_tag)?;
+    if !is_newer_version(&ver, APP_VERSION) {
+        return Err(NetError::Other(format!(
+            "Refusing app update to non-newer version {ver} (current {APP_VERSION})"
+        )));
+    }
     let (asset_name, sums_name) = platform_update_asset_names(&ver);
 
     if !route.is_direct && route.proxy_url.as_deref().unwrap_or("").trim().is_empty() {
@@ -1170,8 +1175,7 @@ async fn download_and_verify_app_update_with_base(
             format!("Failed downloading {asset_name} (HTTP {asset_status})"),
         ));
     }
-    let resp_enc = parse_content_encoding(asset_rr.response.headers());
-    let mut decompressor = StreamDecompressor::new(resp_enc)?;
+    let mut decompressor = StreamDecompressor::from_headers(asset_rr.response.headers())?;
     let is_encoded_stream = decompressor.is_active();
     let total_bytes = if is_encoded_stream {
         0
@@ -1707,6 +1711,19 @@ mod tests {
         .await
         .expect_err("traversal release tag must be rejected");
         assert!(err_tag.to_string().contains("Invalid release tag"));
+
+        // 4. Downgrade / non-newer release tag fails closed immediately (monotonic floor)
+        let err_down = download_and_verify_app_update_with_base(
+            "v1.0.0",
+            &route,
+            dir_bad.path(),
+            &cancel,
+            None,
+            Some(&base),
+        )
+        .await
+        .expect_err("downgrade release tag must be rejected");
+        assert!(err_down.to_string().contains("non-newer version"));
     }
 
     #[cfg(unix)]

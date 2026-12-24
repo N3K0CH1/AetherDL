@@ -954,6 +954,70 @@ struct RelayUpstreamConfig {
     expected_auth_b64: String,
 }
 
+const RELAY_MAX_CONCURRENT_CONNS: usize = 256;
+const RELAY_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Copy bytes from `reader` to `writer` while enforcing a per-read/write idle timeout
+/// so a stalled local client or unresponsive upstream cannot pin a relay task forever.
+async fn copy_with_idle_timeout<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle_timeout: Duration,
+) -> std::io::Result<u64>
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match tokio::time::timeout(idle_timeout, reader.read(&mut buf)).await {
+            Ok(Ok(0)) => return Ok(total),
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "relay stream idle timeout",
+                ));
+            }
+        };
+        match tokio::time::timeout(idle_timeout, writer.write_all(&buf[..n])).await {
+            Ok(Ok(())) => total = total.saturating_add(n as u64),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "relay write idle timeout",
+                ));
+            }
+        }
+    }
+}
+
+async fn copy_bidirectional_with_idle_timeout(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    idle_timeout: Duration,
+) -> std::io::Result<()> {
+    let (mut cr, mut cw) = client.split();
+    let (mut ur, mut uw) = upstream.split();
+    let c2u = async {
+        let res = copy_with_idle_timeout(&mut cr, &mut uw, idle_timeout).await;
+        let _ = uw.shutdown().await;
+        res
+    };
+    let u2c = async {
+        let res = copy_with_idle_timeout(&mut ur, &mut cw, idle_timeout).await;
+        let _ = cw.shutdown().await;
+        res
+    };
+    let (r1, r2) = tokio::join!(c2u, u2c);
+    r1?;
+    r2?;
+    Ok(())
+}
+
 impl LocalSocksHttpRelay {
     pub async fn start(
         socks_host: String,
@@ -980,14 +1044,20 @@ impl LocalSocksHttpRelay {
             password,
             expected_auth_b64,
         });
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(RELAY_MAX_CONCURRENT_CONNS));
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     res = listener.accept() => {
                         let Ok((client, _)) = res else { continue };
+                        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                            drop(client);
+                            continue;
+                        };
                         let cfg = cfg.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let _ = handle_relay_client(client, &cfg).await;
                         });
                     }
@@ -1426,13 +1496,13 @@ where
             let remaining = body_len - from_buf as u64;
             if remaining > 0 {
                 let mut limited = up_inner.take(remaining);
-                let _ = tokio::io::copy(&mut limited, client_w).await;
+                let _ = copy_with_idle_timeout(&mut limited, client_w, RELAY_BODY_IDLE_TIMEOUT).await;
             }
         } else {
             if !buffered_body.is_empty() {
                 client_w.write_all(&buffered_body).await?;
             }
-            let _ = tokio::io::copy(up_inner, client_w).await;
+            let _ = copy_with_idle_timeout(up_inner, client_w, RELAY_BODY_IDLE_TIMEOUT).await;
         }
     }
     let _ = client_w.shutdown().await;
@@ -1557,7 +1627,9 @@ async fn handle_relay_client(
         if !buffered_tail.is_empty() {
             upstream.write_all(&buffered_tail).await?;
         }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        let _ =
+            copy_bidirectional_with_idle_timeout(&mut client, &mut upstream, RELAY_BODY_IDLE_TIMEOUT)
+                .await;
     } else {
         // Plain HTTP forward request: strictly require `http://` scheme, enforce single-request
         // framing + `Connection: close` in both directions so Keep-Alive Request #2 credentials
@@ -1676,7 +1748,9 @@ async fn handle_relay_client(
                     }
                     if remaining > 0 {
                         let mut limited = (&mut client_r).take(remaining);
-                        let copied = tokio::io::copy(&mut limited, &mut up_w).await?;
+                        let copied =
+                            copy_with_idle_timeout(&mut limited, &mut up_w, RELAY_BODY_IDLE_TIMEOUT)
+                                .await?;
                         if copied < remaining {
                             let _ = up_w.shutdown().await;
                             return Err(anyhow!("client closed before sending full Content-Length"));
@@ -2976,5 +3050,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(always_backup.route_id, backup_id);
+    }
+
+    #[tokio::test]
+    async fn copy_with_idle_timeout_aborts_stalled_stream() {
+        let (mut a, _b) = tokio::io::duplex(64);
+        let mut sink = tokio::io::sink();
+        let err = copy_with_idle_timeout(&mut a, &mut sink, Duration::from_millis(40))
+            .await
+            .expect_err("stalled stream must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

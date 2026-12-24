@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "aether-app"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aether-capture",
  "aether-core",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "aether-capture"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "aether-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "aether-engine"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aether-capture",
  "aether-core",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "aether-i18n"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "serde_json",
  "sys-locale",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "aether-net"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes",
  "aether-core",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "aether-resolvers"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aether-core",
  "aether-net",

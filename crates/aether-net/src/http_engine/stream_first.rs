@@ -29,8 +29,8 @@ use tokio::sync::Notify;
 
 use crate::chunk_pool::{ChunkPoolCoordinator, DynamicSplitPlan};
 use crate::client::{
-    is_chrome_tls_host, map_wreq_error, parse_content_disposition, parse_content_encoding,
-    parse_content_range, parse_strong_etag, send_with_redirects_guarded, StreamDecompressor,
+    is_chrome_tls_host, map_wreq_error, parse_content_disposition, parse_content_range,
+    parse_strong_etag, send_with_redirects_guarded, StreamDecompressor,
 };
 use crate::limiter::SpeedMeter;
 use crate::{
@@ -81,7 +81,9 @@ pub(super) fn resolve_stream_first_total_bytes(
                 "Invalid HTTP 206 Content-Range start {cr_start} for Stream-First transfer"
             )));
         }
-        Ok(cr_tot_opt.filter(|&t| t > 0).unwrap_or(content_length))
+        // RFC 9110 §14.4: `bytes 0-N/*` means the complete representation length is unknown,
+        // NOT equal to `content_length` (which is only the partial slice length).
+        Ok(cr_tot_opt.filter(|&t| t > 0).unwrap_or(0))
     } else {
         Ok(content_length)
     }
@@ -334,8 +336,7 @@ pub(super) async fn run_stream_first_http(
             }
         }
 
-        let resp_enc = parse_content_encoding(hdrs);
-        let mut decompressor = StreamDecompressor::new(resp_enc)?;
+        let mut decompressor = StreamDecompressor::from_headers(hdrs)?;
         let is_encoded_stream = decompressor.is_active();
 
         let stream_url = rr.final_url.clone();
@@ -398,6 +399,9 @@ pub(super) async fn run_stream_first_http(
 
         if total_bytes > 0 {
             ensure_disk_space(&opts.save_dir, total_bytes, None)
+                .map_err(NetError::InsufficientDiskSpace)?;
+        } else if is_encoded_stream {
+            ensure_disk_space(&opts.save_dir, 16 * 1024 * 1024, None)
                 .map_err(NetError::InsufficientDiskSpace)?;
         }
 
@@ -1366,6 +1370,7 @@ pub(super) async fn run_stream_first_http(
         // Connection 0 streaming loop
         let worker_stop = || should_stop() || abort_ev.load(Ordering::Relaxed);
         let mut pos0 = 0u64;
+        let mut next_encoded_disk_check: u64 = 8 * 1024 * 1024;
         let mut waited_probe = false;
         let mut wbuf0 = Vec::with_capacity(HTTP_SLICE_MAX);
         let mut decoded_scratch = Vec::new();
@@ -1463,6 +1468,15 @@ pub(super) async fn run_stream_first_http(
             }
 
             wbuf0.extend_from_slice(&data_slice[..take]);
+            if is_encoded_stream && pos0.saturating_add(wbuf0.len() as u64) >= next_encoded_disk_check {
+                next_encoded_disk_check = pos0
+                    .saturating_add(wbuf0.len() as u64)
+                    .saturating_add(8 * 1024 * 1024);
+                if let Err(space_err) = ensure_disk_space(&opts.save_dir, 64 * 1024 * 1024, None) {
+                    conn0_err = Some(NetError::InsufficientDiskSpace(space_err));
+                    break;
+                }
+            }
             let need_probe_wait = can_probe
                 && !waited_probe
                 && total_bytes < 8 * 1024 * 1024

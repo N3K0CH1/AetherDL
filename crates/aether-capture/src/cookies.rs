@@ -345,10 +345,22 @@ pub fn format_netscape_cookies(cookies: &[StoredCookie]) -> String {
     lines.join("\n")
 }
 
-/// Read a Netscape `cookies.txt` file safely (enforcing 16 MiB size cap).
+/// Read a Netscape `cookies.txt` file safely (single open + `fstat`, `O_NOFOLLOW` on Unix,
+/// enforcing the 16 MiB size cap without metadata-to-read symlink TOCTOU).
 pub fn read_netscape_cookies_file(path: &Path) -> Result<Vec<StoredCookie>, CaptureError> {
-    let meta = fs::metadata(win_long_fs_path(path)).map_err(|e| {
+    use std::io::Read as _;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(win_long_fs_path(path)).map_err(|e| {
         CaptureError::Cookie(format!("cannot access cookies file {}: {e}", path.display()))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        CaptureError::Cookie(format!("cannot stat cookies file {}: {e}", path.display()))
     })?;
     if !meta.is_file() {
         return Err(CaptureError::Cookie(format!(
@@ -361,8 +373,15 @@ pub fn read_netscape_cookies_file(path: &Path) -> Result<Vec<StoredCookie>, Capt
             "cookies.txt exceeds the 16 MiB size limit".into(),
         ));
     }
-    let bytes = fs::read(win_long_fs_path(path))
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_COOKIE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| CaptureError::Cookie(format!("cannot read {}: {e}", path.display())))?;
+    if (bytes.len() as u64) > MAX_COOKIE_FILE_BYTES {
+        return Err(CaptureError::Cookie(
+            "cookies.txt exceeds the 16 MiB size limit".into(),
+        ));
+    }
     let text = String::from_utf8_lossy(&bytes);
     Ok(parse_netscape_cookies(&text))
 }

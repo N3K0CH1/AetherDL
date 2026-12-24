@@ -1528,7 +1528,11 @@ pub fn pick_thumbnail(info: &Value) -> String {
                     (low.contains(".jpg") || low.contains(".jpeg") || low.contains(".png"))
                         && !low.contains(".webp"),
                 );
-                let w = t.get("width").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let w = t
+                    .get("width")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, i32::MAX as i64) as i32;
                 let ideal_range = i32::from((320..=1280).contains(&w));
                 let w_score = if w <= 1280 { w } else { 1280 - (w / 100) };
                 Some(((is_raster, ideal_range, w_score), u.to_string()))

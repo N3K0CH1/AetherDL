@@ -2,6 +2,32 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [2.1.1] — 2026-12-24
+
+### Audit Hardening, Worker Resilience & `v1.8.14` Visual Parity
+
+#### Transport, MEGA, Archives, Proxy & Parser Hardening
+- **Unified `Content-Encoding` & Decompression-Bomb Protection (`aether-net`):**
+  - Mode A multi-chunk HTTP downloads now detect intermediaries that ignore `Accept-Encoding: identity` and return compressed `206 Partial Content` slices, cleanly unlinking `.aetherpart` and downshifting to single-stream from byte 0 instead of corrupting offsets.
+  - Replaced single-token `Content-Encoding` parsing with ordered right-to-left multi-layer decoding (`gzip, br`, etc.), failing closed on unrecognized tokens or >4 stacked layers.
+  - Added streaming decompression-bomb ratio protection plus live periodic disk-space headroom checks on encoded streams with unknown uncompressed length.
+  - Fixed Mode B Stream-First `206` responses carrying `Content-Range: bytes 0-N/*` (unknown total) so they are no longer treated as complete at the partial slice length.
+  - Strengthened `SSL_CERT_FILE` / `SSL_CERT_DIR` cache fingerprinting with content hashing so same-size/same-mtime PEM edits invalidate cached cert stores.
+- **MEGA Security & Resume Integrity (`aether-net`):** Wrapped folder node decryption keys returned by `decrypt_mega_folder_node` in `Zeroizing`, and keyed MEGA `.aetherpart` resume with a SHA-256 source-identity sidecar (`.megasrc`) so downloading two distinct same-name/same-size MEGA files never splices mismatched bytes.
+- **Worker Panic Resilience & Promote-Window Cleanup (`aether-engine`):** Added abnormal-exit protection to `ActiveTaskGuard` so a panicking download worker transitions its item out of `Downloading` to `Failed` and frees its concurrency slot instead of stalling the queue, and unlinked orphaned promoted files if a concurrent remove/cancel wins inside the promote-to-DB window.
+- **Crash Diagnostics, Proxy Relay, Archives, Updater, Bencode & Capture Hardening:**
+  - Installed a cross-platform `std::panic::set_hook` (`aether-app`) writing redacted crash diagnostics to `<app_data_dir>/crash.log` (essential on Windows `windows_subsystem = "windows"` release builds).
+  - Added a 256-connection semaphore cap and 120 s per-chunk body idle timeout to `LocalSocksHttpRelay` (`aether-core`).
+  - Bounded CLI extractor stdout/stderr drain waits in `archives.rs` with process-tree cleanup when grandchildren hold pipe descriptors open.
+  - Enforced a monotonic version floor in `download_and_verify_app_update` rejecting downgrade/non-newer release tags.
+  - Tightened `bencode.rs` to reject non-canonical BEP-3 integers/lengths (`i03e`, `i+5e`, `i-0e`, `0005:`) and structurally invalid `.torrent` metadata (empty `info` dict, negative file lengths, missing/invalid `piece length`, or v1 `pieces` not a non-zero multiple of 20).
+  - Hardened capture cookie reading (`O_NOFOLLOW` + open-once `fstat`), CDP `/json/version` (`HTTP/1.0`), `about:blank#...` navigation handling, `/cdn/` redirect token matching, and safe `u16`/`i32` conversions.
+
+#### `v1.8.14` Visual Parity & UI Polish (`aether-app`)
+- **Bottom Telemetry Bar Alignment:** Vertically centered all clickable telemetry pills (`Slots`, `Limit`, `Proxy`, `Debrid`, `cooldowns`, version) onto the exact same baseline as `Free` disk text across both comfortable and compact bar widths.
+- **`v1.8.14` Card Density & Omnibar Parity:** Tightened `Theme.card-pad` (`11px` / `8px` compact), `Theme.card-gap` (`8px` / `6px` compact), and `DownloadCard` spacing, folded normal download telemetry back onto a single line (wrapping cleanly only for torrent swarm metadata or narrow `<660px` panes) so 5 download cards fit comfortably in the default viewport, restored the 3-button wide omnibar (`Paste & Grab`, `Grab Links`, `Download Now`), removed the redundant card `ⓘ` icon button, and collapsed stacked `ChunkStrip` bars in Compact Mode.
+- **3-Column Host Quotas Grid & Uppercase Inspector Headers:** Restored the clean `v1.8.14` 3-column Host Quotas card grid (removing the redundant top KPI strip and adding a compact-density card variant), uppercased Transfer Inspector section headers (`STATUS & ENGINE`, `ASSIGNED ROUTE`, `TRANSFER CONTROLS`, etc.), added per-segment hover tooltips to `ChunkStrip`, and updated docs to reflect all 725 verified i18n keys (8,700 strings).
+
 ## [2.1.0] — 2026-12-24
 
 ### Performance, Reliability, Security, Capture, OS Integration & Slint UI/UX Overhaul

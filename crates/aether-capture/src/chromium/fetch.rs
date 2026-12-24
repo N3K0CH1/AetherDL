@@ -856,7 +856,8 @@ impl CaptureSessionManager {
         let resp_status = params
             .get("responseStatusCode")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u16;
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(0);
         let is_response_stage = params.get("responseStatusCode").is_some()
             || params.get("responseHeaders").is_some()
             || has_resp_err;

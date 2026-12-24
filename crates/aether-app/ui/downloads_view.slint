@@ -14,6 +14,7 @@ import {
 
 component DownloadCard inherits GlassCard {
     in property <DownloadRow> item;
+    in property <length> pane-width: 1000px;
 
     callback select-item(string, bool, bool); // (id, ctrl, shift)
     callback pause-item(string);
@@ -73,7 +74,7 @@ component DownloadCard inherits GlassCard {
 
     VerticalLayout {
         padding: Theme.card-pad;
-        spacing: Theme.compact-density ? 6px : 9px;
+        spacing: Theme.compact-density ? 5px : 7px;
 
         // ── Main Content Row ──────────────────────────────────────────────
         HorizontalLayout {
@@ -86,7 +87,7 @@ component DownloadCard inherits GlassCard {
                 horizontal-stretch: 0;
                 CategoryIcon {
                     category: item.category;
-                    box-size: Theme.compact-density ? 32px : 38px;
+                    box-size: Theme.compact-density ? 30px : 36px;
                 }
             }
 
@@ -94,7 +95,7 @@ component DownloadCard inherits GlassCard {
             VerticalLayout {
                 min-width: 0px;
                 horizontal-stretch: 1;
-                spacing: Theme.compact-density ? 3px : 5px;
+                spacing: Theme.compact-density ? 2px : 4px;
                 alignment: center;
 
                 // Title + Status & Route Chips
@@ -146,8 +147,9 @@ component DownloadCard inherits GlassCard {
                     }
                 }
 
-                // Primary Monospace Telemetry Row (never squished by package/engine/swarm metadata)
-                property <bool> has-secondary-meta: item.status == "downloading" || item.status == "seeding" || item.torrent-meta != "";
+                // Single-line telemetry matching v1.8.14 density; only wrap onto a clean 2nd line
+                // when torrent swarm metadata is present or the pane is narrow (< 660px).
+                property <bool> has-secondary-meta: !Theme.compact-density && (item.torrent-meta != "" || (root.pane-width < 660px && (item.status == "downloading" || item.status == "seeding")));
                 property <bool> pkg-on-secondary: has-secondary-meta && item.torrent-meta == "";
 
                 HorizontalLayout {
@@ -401,15 +403,6 @@ component DownloadCard inherits GlassCard {
                         clicked => { root.open-extracted(item.id); }
                     }
 
-                    // Inspect toggle
-                    IconButton {
-                        btn-size: 27px;
-                        tooltip: Tr.inspector-kicker;
-                        active: item.is-selected;
-                        icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01";
-                        clicked => { root.select-item(item.id, false, false); }
-                    }
-
                     // Reveal Folder
                     IconButton {
                         btn-size: 27px;
@@ -455,7 +448,7 @@ component DownloadCard inherits GlassCard {
                 track-height: Theme.compact-density ? 5px : 6px;
             }
 
-            if item.chunks.length > 0 && (item.status == "downloading" || item.status == "paused"): ChunkStrip {
+            if !Theme.compact-density && item.chunks.length > 0 && (item.status == "downloading" || item.status == "paused"): ChunkStrip {
                 chunks: item.chunks;
             }
         }
@@ -779,6 +772,7 @@ export component DownloadsView inherits VerticalLayout {
 
             for item in root.downloads: DownloadCard {
                 item: item;
+                pane-width: root.pane-width;
                 select-item(id, c, s) => { root.select-download(id, c, s); }
                 pause-item(id) => { root.pause-download(id); }
                 resume-item(id) => { root.resume-download(id); }

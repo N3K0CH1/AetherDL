@@ -24,7 +24,7 @@ component InspectorBlock inherits Rectangle {
         spacing: 6px;
 
         Text {
-            text: root.label;
+            text: root.label.to-uppercase();
             font-size: 10px;
             font-weight: 700;
             letter-spacing: 0.8px;
@@ -116,7 +116,7 @@ export component TransferInspector inherits GlassSurface {
                 horizontal-stretch: 1;
                 spacing: 3px;
                 Text {
-                    text: Tr.inspector-kicker;
+                    text: Tr.inspector-kicker.to-uppercase();
                     font-size: 10px;
                     font-weight: 750;
                     letter-spacing: 0.9px;
@@ -486,7 +486,7 @@ export component TransferInspector inherits GlassSurface {
             spacing: 7px;
 
             Text {
-                text: Tr.inspector-controls;
+                text: Tr.inspector-controls.to-uppercase();
                 font-size: 10px;
                 font-weight: 700;
                 letter-spacing: 0.8px;

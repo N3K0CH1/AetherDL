@@ -157,6 +157,22 @@ fn bdecode_next(
             let end = idx + 1 + rel_end;
             let num_str = std::str::from_utf8(&buf[idx + 1..end])
                 .map_err(|_| ResolverError::Other("Invalid UTF-8 in bencode integer".into()))?;
+            // BEP 3 canonical integer validation: reject empty, leading '+', '-0', and leading zeros like '03' or '-03'.
+            let num_bytes = num_str.as_bytes();
+            let canonical_int = !num_bytes.is_empty()
+                && num_bytes != b"-0"
+                && !num_bytes.starts_with(b"+")
+                && !(num_bytes.len() > 1 && num_bytes[0] == b'0')
+                && !(num_bytes.len() > 2 && num_bytes[0] == b'-' && num_bytes[1] == b'0')
+                && num_bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &b)| b.is_ascii_digit() || (i == 0 && b == b'-' && num_bytes.len() > 1));
+            if !canonical_int {
+                return Err(ResolverError::Other(format!(
+                    "Non-canonical bencode integer: {num_str}"
+                )));
+            }
             let val = num_str
                 .parse::<i64>()
                 .map_err(|e| ResolverError::Other(format!("Invalid bencode integer: {e}")))?;
@@ -211,6 +227,15 @@ fn bdecode_next(
             let colon = idx + rel_colon;
             let len_str = std::str::from_utf8(&buf[idx..colon])
                 .map_err(|_| ResolverError::Other("Invalid bencode string length".into()))?;
+            let len_bytes = len_str.as_bytes();
+            let canonical_len = !len_bytes.is_empty()
+                && !(len_bytes.len() > 1 && len_bytes[0] == b'0')
+                && len_bytes.iter().all(u8::is_ascii_digit);
+            if !canonical_len {
+                return Err(ResolverError::Other(format!(
+                    "Non-canonical bencode string length: {len_str}"
+                )));
+            }
             let length = len_str
                 .parse::<usize>()
                 .map_err(|e| ResolverError::Other(format!("Invalid bencode string length: {e}")))?;
@@ -814,6 +839,55 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
             .is_some();
     let is_pure_v2 = has_v2 && !info.contains_key(b"pieces".as_slice());
 
+    // Validate structural BEP 3 / BEP 52 `info` dictionary invariants:
+    // 1. Reject empty `info` dict (must declare `files`, `file tree`, or `length`).
+    if !info.contains_key(b"files".as_slice())
+        && !info.contains_key(b"file tree".as_slice())
+        && !info.contains_key(b"length".as_slice())
+    {
+        return Err(ResolverError::Other(
+            "Invalid .torrent file (info dictionary missing files/file tree/length)".into(),
+        ));
+    }
+    // 2. Validate `piece length` (required positive integer; power-of-two for BEP 52 v2/hybrid).
+    let Some(piece_len) = info
+        .get(b"piece length".as_slice())
+        .and_then(BencodeValue::as_int)
+    else {
+        return Err(ResolverError::Other(
+            "Invalid .torrent file (missing or non-integer piece length)".into(),
+        ));
+    };
+    if piece_len <= 0 {
+        return Err(ResolverError::Other(
+            "Invalid .torrent file (piece length must be positive)".into(),
+        ));
+    }
+    if has_v2 {
+        let pl = piece_len as u64;
+        if pl < 16384 || !pl.is_power_of_two() {
+            return Err(ResolverError::Other(
+                "Invalid v2 .torrent file (piece length must be a power of two >= 16384)".into(),
+            ));
+        }
+    }
+    // 3. Validate v1 `pieces` (required non-empty byte string with length multiple of 20).
+    if !is_pure_v2 {
+        let Some(pieces) = info
+            .get(b"pieces".as_slice())
+            .and_then(BencodeValue::as_bytes)
+        else {
+            return Err(ResolverError::Other(
+                "Invalid .torrent file (missing or non-string pieces)".into(),
+            ));
+        };
+        if pieces.is_empty() || pieces.len() % 20 != 0 {
+            return Err(ResolverError::Other(
+                "Invalid .torrent file (pieces length must be a non-zero multiple of 20)".into(),
+            ));
+        }
+    }
+
     let info_hash_v2 = if has_v2 {
         hex::encode(Sha256::digest(&info_bytes))
     } else {
@@ -885,11 +959,17 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
             if is_pad_attr || parts.first().map(String::as_str) == Some(".pad") {
                 continue;
             }
-            let sz = fd
-                .get(b"length".as_slice())
-                .and_then(BencodeValue::as_int)
-                .unwrap_or(0)
-                .max(0) as u64;
+            let Some(raw_sz) = fd.get(b"length".as_slice()).and_then(BencodeValue::as_int) else {
+                return Err(ResolverError::Other(
+                    "Invalid .torrent file (missing or non-integer file length)".into(),
+                ));
+            };
+            if raw_sz < 0 {
+                return Err(ResolverError::Other(
+                    "Invalid .torrent file (negative file length)".into(),
+                ));
+            }
+            let sz = raw_sz as u64;
             let path = parts.join("/");
             if path.is_empty() {
                 return Err(ResolverError::Other(
@@ -914,11 +994,17 @@ pub fn parse_torrent_bytes(raw: &[u8]) -> Result<TorrentMetadataInfo, ResolverEr
     {
         walk_v2_file_tree(ftree, &[], &mut files_out)?
     } else {
-        let sz = info
-            .get(b"length".as_slice())
-            .and_then(BencodeValue::as_int)
-            .unwrap_or(0)
-            .max(0) as u64;
+        let Some(raw_sz) = info.get(b"length".as_slice()).and_then(BencodeValue::as_int) else {
+            return Err(ResolverError::Other(
+                "Invalid .torrent file (missing or non-integer length)".into(),
+            ));
+        };
+        if raw_sz < 0 {
+            return Err(ResolverError::Other(
+                "Invalid .torrent file (negative file length)".into(),
+            ));
+        }
+        let sz = raw_sz as u64;
         files_out.push(TorrentFileEntry {
             path: name.clone(),
             size: sz,
@@ -3856,5 +3942,70 @@ mod tests {
         .await;
         drop(dead_sock);
         assert_eq!(res, Some((99, 11)));
+    }
+
+    #[test]
+    fn bdecode_rejects_non_canonical_ints_and_lengths_and_malformed_torrents() {
+        for bad in [
+            b"i03e".as_slice(),
+            b"i+5e".as_slice(),
+            b"i-0e".as_slice(),
+            b"i-03e".as_slice(),
+            b"ie".as_slice(),
+            b"0005:hello".as_slice(),
+            b"00:".as_slice(),
+        ] {
+            assert!(
+                bdecode_with_info_span(bad).is_err(),
+                "non-canonical bencode {:?} MUST be rejected",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        // Canonical zero and negative ints remain valid
+        assert_eq!(bdecode_with_info_span(b"i0e").unwrap().0.as_int(), Some(0));
+        assert_eq!(
+            bdecode_with_info_span(b"i-42e").unwrap().0.as_int(),
+            Some(-42)
+        );
+        assert_eq!(bdecode_with_info_span(b"0:").unwrap().0.as_bytes(), Some(b"".as_slice()));
+
+        // Empty info dict rejected
+        assert!(parse_torrent_bytes(b"d4:infodee").is_err());
+
+        // Negative single-file length rejected
+        let mut neg_info = BTreeMap::new();
+        neg_info.insert(b"name".to_vec(), BencodeValue::Bytes(b"a.bin".to_vec()));
+        neg_info.insert(b"length".to_vec(), BencodeValue::Int(-1));
+        neg_info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        neg_info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
+        let mut neg_root = BTreeMap::new();
+        neg_root.insert(b"info".to_vec(), BencodeValue::Dict(neg_info));
+        assert!(parse_torrent_bytes(&bencode(&BencodeValue::Dict(neg_root))).is_err());
+
+        // v1 pieces not multiple of 20 rejected
+        let mut bad_pieces_info = BTreeMap::new();
+        bad_pieces_info.insert(b"name".to_vec(), BencodeValue::Bytes(b"a.bin".to_vec()));
+        bad_pieces_info.insert(b"length".to_vec(), BencodeValue::Int(128));
+        bad_pieces_info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        bad_pieces_info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 19]));
+        let mut bad_pieces_root = BTreeMap::new();
+        bad_pieces_root.insert(b"info".to_vec(), BencodeValue::Dict(bad_pieces_info));
+        assert!(parse_torrent_bytes(&bencode(&BencodeValue::Dict(bad_pieces_root))).is_err());
+
+        // v2 non-power-of-two piece length rejected
+        let mut bad_v2_info = BTreeMap::new();
+        bad_v2_info.insert(b"name".to_vec(), BencodeValue::Bytes(b"a.bin".to_vec()));
+        bad_v2_info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+        bad_v2_info.insert(b"piece length".to_vec(), BencodeValue::Int(20000));
+        let mut leaf = BTreeMap::new();
+        leaf.insert(b"length".to_vec(), BencodeValue::Int(128));
+        let mut empty_k = BTreeMap::new();
+        empty_k.insert(Vec::new(), BencodeValue::Dict(leaf));
+        let mut ftree = BTreeMap::new();
+        ftree.insert(b"a.bin".to_vec(), BencodeValue::Dict(empty_k));
+        bad_v2_info.insert(b"file tree".to_vec(), BencodeValue::Dict(ftree));
+        let mut bad_v2_root = BTreeMap::new();
+        bad_v2_root.insert(b"info".to_vec(), BencodeValue::Dict(bad_v2_info));
+        assert!(parse_torrent_bytes(&bencode(&BencodeValue::Dict(bad_v2_root))).is_err());
     }
 }

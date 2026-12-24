@@ -1001,7 +1001,18 @@ fn safe_extract_zip_reader<R: Read + Seek>(
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| ArchiveError::Failed(format!("Invalid ZIP archive: {e}")))?;
 
+    const MAX_ZIP_ENTRIES: usize = 200_000;
+    const ZIP_BOMB_RATIO_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_ZIP_EXPANSION_RATIO: u64 = 200;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(ArchiveError::Failed(format!(
+            "ZIP archive exceeds maximum entry limit ({MAX_ZIP_ENTRIES})"
+        )));
+    }
+
     let mut total_uncompressed = 0u64;
+    let mut total_compressed = 0u64;
     let mut validated: Vec<(usize, PathBuf, bool)> = Vec::with_capacity(archive.len());
     for idx in 0..archive.len() {
         let entry = archive
@@ -1021,7 +1032,17 @@ fn safe_extract_zip_reader<R: Read + Seek>(
         }
         let is_dir = entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        total_compressed = total_compressed.saturating_add(entry.compressed_size());
         validated.push((idx, dest_dir.join(rel), is_dir));
+    }
+
+    if total_uncompressed >= ZIP_BOMB_RATIO_FLOOR_BYTES
+        && total_uncompressed > total_compressed.max(1).saturating_mul(MAX_ZIP_EXPANSION_RATIO)
+    {
+        return Err(ArchiveError::Failed(format!(
+            "ZIP archive exceeded safe decompression ratio limit ({} bytes from {} compressed bytes, max {}x)",
+            total_uncompressed, total_compressed, MAX_ZIP_EXPANSION_RATIO
+        )));
     }
 
     ensure_disk_space(dest_dir, total_uncompressed, None)
@@ -1727,7 +1748,8 @@ fn safe_cli_archive_path(src: &Path) -> Result<String, ArchiveError> {
 fn drain_pipe_bounded<R: Read + Send + 'static>(
     mut pipe: R,
     max_bytes: usize,
-) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut truncated = false;
@@ -1750,8 +1772,26 @@ fn drain_pipe_bounded<R: Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        (out, truncated)
-    })
+        let _ = tx.send((out, truncated));
+    });
+    rx
+}
+
+fn recv_drain_bounded(
+    rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>,
+    pid: u32,
+) -> (Vec<u8>, bool) {
+    let Some(rx) = rx else {
+        return (Vec::new(), false);
+    };
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(res) => res,
+        Err(_) => {
+            // A leaked grandchild kept the pipe FD open past child exit — terminate its tree!
+            kill_process_tree(pid);
+            rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default()
+        }
+    }
 }
 
 fn run_cli_with_pipes(
@@ -1823,12 +1863,8 @@ fn run_cli_with_pipes(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let (so_bytes, so_trunc) = stdout_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                let (se_bytes, _) = stderr_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
+                let (so_bytes, so_trunc) = recv_drain_bounded(stdout_handle, pid);
+                let (se_bytes, _) = recv_drain_bounded(stderr_handle, pid);
                 let stdout_s = String::from_utf8_lossy(&so_bytes).into_owned();
                 let stderr_s = String::from_utf8_lossy(&se_bytes).into_owned();
 
@@ -5902,6 +5938,63 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
         assert_eq!(
             fs::read(stage_dir.join("sub/hello.txt")).unwrap(),
             b"two-stage-compressed-tar-contents!"
+        );
+    }
+
+    #[test]
+    fn missing_middle_split_volume_and_zip_bomb_ratio_fail_closed() {
+        let dir = tempdir().unwrap();
+
+        // 1. Missing middle volume (.zip.001 + .zip.003 without .002) must fail closed
+        let mut zip_bytes = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            let fopts = zip::write::SimpleFileOptions::default();
+            zw.start_file("payload.bin", fopts).unwrap();
+            zw.write_all(&vec![0x5Au8; 16 * 1024]).unwrap();
+            zw.finish().unwrap();
+        }
+        let third = zip_bytes.len() / 3;
+        let p1 = dir.path().join("split.zip.001");
+        let p3 = dir.path().join("split.zip.003");
+        fs::write(&p1, &zip_bytes[..third]).unwrap();
+        fs::write(&p3, &zip_bytes[third * 2..]).unwrap();
+
+        let opts = ExtractOptions {
+            disable_external_tools: true,
+            ..Default::default()
+        };
+        let err = extract_archive(&p1, &opts)
+            .expect_err("split archive missing .002 must fail closed");
+        assert!(
+            !dir.path().join("split").join("payload.bin").exists(),
+            "failed split extraction must not publish corrupt payload: {err}"
+        );
+
+        // 2. Zip bomb exceeding MAX_ARCHIVE_RATIO (200x) must abort cleanly
+        let bomb_zip = dir.path().join("bomb.zip");
+        {
+            let f = File::create(&bomb_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let fopts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(9));
+            zw.start_file("zeros.bin", fopts).unwrap();
+            let chunk = vec![0u8; 64 * 1024];
+            // 20 MiB of zeros compresses to ~20 KiB (~1000x > MAX_ARCHIVE_RATIO=200)
+            for _ in 0..320 {
+                zw.write_all(&chunk).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let bomb_err = extract_archive(&bomb_zip, &opts)
+            .expect_err("zip bomb exceeding ratio cap must fail closed");
+        assert!(
+            bomb_err.to_string().to_ascii_lowercase().contains("ratio")
+                || bomb_err.to_string().to_ascii_lowercase().contains("bomb")
+                || bomb_err.to_string().to_ascii_lowercase().contains("limit")
+                || bomb_err.to_string().to_ascii_lowercase().contains("exceed"),
+            "unexpected zip-bomb error: {bomb_err}"
         );
     }
 }

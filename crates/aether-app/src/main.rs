@@ -46,7 +46,7 @@ pub(crate) const MAX_IMPORT_READ_BYTES: u64 = 32 * 1024 * 1024 + 1;
 #[derive(Debug, Parser)]
 #[command(
     name = "aether-dl",
-    about = "AetherDL 2.1.0 — Universal Download Manager (GNU GPL v3.0; source GPL-3.0-or-later, N3K0CH1)",
+    about = "AetherDL 2.1.1 — Universal Download Manager (GNU GPL v3.0; source GPL-3.0-or-later, N3K0CH1)",
     disable_version_flag = true
 )]
 struct CliOpts {
@@ -451,6 +451,51 @@ fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
     });
 }
 
+/// Format a panic payload and append a redacted entry to `crash_log_path`.
+fn write_panic_crash_log(crash_log_path: &Path, message: &str, location: &str) {
+    use std::io::Write as _;
+    let safe_msg = aether_core::security::redact_proxy_secrets(message, &[]);
+    let safe_loc = aether_core::security::redact_proxy_secrets(location, &[]);
+    let ts = aether_core::models::unix_now_f64();
+    if let Some(parent) = crash_log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crash_log_path)
+    {
+        let _ = writeln!(
+            f,
+            "[{ts:.3}] {APP_NAME} {APP_VERSION} PANIC at {safe_loc}: {safe_msg}"
+        );
+    }
+}
+
+/// Install a process-wide panic hook that logs redacted crash diagnostics via `tracing`
+/// and persists them to `<app_data_dir>/crash.log` (essential on Windows `windows_subsystem`
+/// builds where stderr is detached).
+fn install_panic_hook() {
+    let crash_log_path = aether_core::platform::app_data_dir().join("crash.log");
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        error!("Unhandled panic at {location}: {payload}");
+        write_panic_crash_log(&crash_log_path, &payload, &location);
+        prev_hook(info);
+    }));
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     attach_parent_console_if_cli_query(&raw_args);
@@ -478,6 +523,8 @@ fn main() {
         .with_env_filter(env_filter)
         .with_target(false)
         .try_init();
+
+    install_panic_hook();
 
     // Acquire single-instance lock (or forward CLI args + caller cwd to running instance and exit 0)
     let remote_slot = Arc::new(Mutex::new(RemoteArgsSlot {
@@ -697,6 +744,25 @@ mod tests {
         let missing_path = dir.join("does_not_exist.txt");
         assert!(read_bounded_import_file(&missing_path).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panic_crash_log_writes_redacted_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "aether_panic_log_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("crash.log");
+        write_panic_crash_log(
+            &log_path,
+            "boom via socks5h://alice:supersecret@proxy.example:1080",
+            "src/main.rs:42:5",
+        );
+        let text = std::fs::read_to_string(&log_path).expect("crash.log must exist");
+        assert!(text.contains("PANIC at src/main.rs:42:5"));
+        assert!(!text.contains("supersecret"), "secrets must be redacted from crash.log");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

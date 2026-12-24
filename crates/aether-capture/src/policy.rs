@@ -963,7 +963,7 @@ pub fn is_allowed_capture_navigation(target_url: &str, base_url: &str) -> bool {
         return true;
     }
     let low = clean.to_ascii_lowercase();
-    if low == "about:blank" || low.starts_with("about:srcdoc") {
+    if low == "about:blank" || low.starts_with("about:blank#") || low.starts_with("about:srcdoc") {
         return true;
     }
     let Ok(parsed) = validate_capture_target_url(base_url, clean) else {
@@ -1202,7 +1202,7 @@ pub fn is_preintercept_download_url(
         if path_low.contains("/download")
             || path_low.contains("/dl/")
             || path_low.contains("/d/")
-            || path_low.contains("/cdn")
+            || path_low.contains("/cdn/")
             || path_low.contains("/cgi-bin/dl.cgi")
             || has_token_query
         {

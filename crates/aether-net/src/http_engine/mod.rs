@@ -45,9 +45,9 @@ use url::Url;
 
 use crate::archives::detect_archive_encryption;
 use crate::client::{
-    build_http_client, decompress_bytes_bounded, detect_captcha_or_challenge,
-    get_or_build_http_client, origin_referer, parse_content_encoding, same_normalized_origin,
-    ContentEncodingKind, HttpClientConfig,
+    build_http_client, decompress_bytes_bounded_chain, detect_captcha_or_challenge,
+    get_or_build_http_client, origin_referer, parse_content_encoding_chain_lossy,
+    same_normalized_origin, HttpClientConfig,
 };
 use crate::limiter::TokenBucketLimiter;
 use crate::{
@@ -693,8 +693,8 @@ pub(crate) async fn read_html_snippet(
     max_bytes: usize,
 ) -> (String, Option<String>) {
     let status = resp.status().as_u16();
-    let enc = parse_content_encoding(resp.headers());
-    let wire_cap = if matches!(enc, ContentEncodingKind::Identity) {
+    let enc_chain = parse_content_encoding_chain_lossy(resp.headers());
+    let wire_cap = if enc_chain.is_empty() {
         max_bytes
     } else {
         max_bytes.saturating_mul(2).min(64 * 1024)
@@ -708,7 +708,7 @@ pub(crate) async fn read_html_snippet(
             break;
         }
     }
-    let decoded = decompress_bytes_bounded(&buf, enc, max_bytes);
+    let decoded = decompress_bytes_bounded_chain(&buf, &enc_chain, max_bytes);
     let html = String::from_utf8_lossy(&decoded).into_owned();
     let challenge = detect_captcha_or_challenge(&html, status);
     let stripped = strip_html_tags(&html);

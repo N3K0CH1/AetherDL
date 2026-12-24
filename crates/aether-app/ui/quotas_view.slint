@@ -11,42 +11,6 @@ import {
     GlassSwitch, GlassChip, ProgressTrack, GlassScrollView
 } from "widgets.slint";
 
-component KpiCard inherits GlassCard {
-    in property <string> label;
-    in property <string> value;
-    in property <color> accent: Theme.accent-cyan;
-
-    height: 68px;
-    horizontal-stretch: 1;
-    show-accent: true;
-    accent-color: accent;
-
-    VerticalLayout {
-        padding-left: 14px;
-        padding-right: 12px;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: 4px;
-        alignment: center;
-
-        Text {
-            text: root.label;
-            font-size: 11px;
-            font-weight: 600;
-            color: Theme.text-muted;
-            overflow: elide;
-        }
-        Text {
-            text: root.value;
-            font-size: 18px;
-            font-weight: 750;
-            font-family: Theme.font-mono;
-            color: root.accent;
-            overflow: elide;
-        }
-    }
-}
-
 component QuotaHostCard inherits GlassCard {
     in property <QuotaRow> item;
 
@@ -60,8 +24,8 @@ component QuotaHostCard inherits GlassCard {
     qta := TouchArea {}
 
     VerticalLayout {
-        padding: 13px;
-        spacing: 9px;
+        padding: Theme.card-pad;
+        spacing: Theme.compact-density ? 5px : 8px;
 
         // Header: Host Label + Global Cap + Cooldown/Ready Badge
         HorizontalLayout {
@@ -135,8 +99,8 @@ component QuotaHostCard inherits GlassCard {
             }
         }
 
-        // Reason / Host Note
-        if item.reason != "" || item.note != "": Text {
+        // Reason / Host Note (collapsed in compact density to keep grid tight)
+        if !Theme.compact-density && (item.reason != "" || item.note != ""): Text {
             text: item.reason != "" ? item.reason : item.note;
             font-size: 11.5px;
             color: Theme.text-muted;
@@ -303,33 +267,14 @@ export component QuotasView inherits VerticalLayout {
         }
     }
 
-    // ── 3 Summary KPI Cards ───────────────────────────────────────────────
-    HorizontalLayout {
-        spacing: 10px;
-
-        KpiCard {
-            label: Tr.quotas-stat-cooldowns;
-            value: root.kpi-cooldowns-text;
-            accent: root.cooling-count > 0 ? Theme.accent-amber : Theme.accent-emerald;
-        }
-        KpiCard {
-            label: Tr.quotas-stat-usage;
-            value: root.kpi-usage-text;
-            accent: Theme.accent-cyan;
-        }
-        KpiCard {
-            label: Tr.quotas-stat-proxies;
-            value: root.kpi-proxies-text;
-            accent: Theme.accent-indigo;
-        }
-    }
-
-    // ── Responsive 2-Column Host Quota Grid + Disclaimer Footer ───────────
+    // ── Responsive 3-Column Host Quota Grid (v1.8.14 parity) + Disclaimer Footer ──
     GlassScrollView {
         vertical-stretch: 1;
         content-height: quotas-body.preferred-height + 12px;
 
         quotas-body := VerticalLayout {
+            x: 0px;
+            y: 0px;
             width: parent.width - 8px;
             height: self.preferred-height;
             spacing: 12px;
@@ -343,7 +288,12 @@ export component QuotasView inherits VerticalLayout {
                 alignment: stretch;
 
                 for item in root.quotas: QuotaHostCard {
-                    min-width: root.pane-width >= 660px ? 300px : max(240px, root.pane-width - 24px);
+                    min-width: 240px;
+                    preferred-width: root.pane-width >= 860px
+                        ? (root.pane-width - 40px) / 3
+                        : (root.pane-width >= 560px
+                            ? (root.pane-width - 28px) / 2
+                            : max(220px, root.pane-width - 24px));
                     horizontal-stretch: 1;
                     item: item;
                     reset-counter(h) => { root.reset-host-counter(h); }

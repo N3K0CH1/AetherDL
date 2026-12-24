@@ -636,7 +636,7 @@ fn decrypt_mega_folder_node(
     attr_b64: &str,
     folder_key: &[u8; 16],
     is_file: bool,
-) -> Option<(Vec<u8>, Value)> {
+) -> Option<(Zeroizing<Vec<u8>>, Value)> {
     let min_len = if is_file { 32 } else { 16 };
     for pair in raw_k.split('/') {
         let Some((_, enc_b64)) = pair.split_once(':') else {
@@ -662,10 +662,28 @@ fn decrypt_mega_folder_node(
             k16
         });
         if let Ok(attrs) = decrypt_attr(attr_b64, &aes_k) {
-            return Some((dec_key.to_vec(), attrs));
+            return Some((dec_key, attrs));
         }
     }
     None
+}
+
+fn mega_part_sidecar_path(part_path: &Path) -> PathBuf {
+    let mut os = part_path.as_os_str().to_os_string();
+    os.push(".megasrc");
+    PathBuf::from(os)
+}
+
+fn mega_part_source_fingerprint(file_id: &str, folder_id: &str, raw_key: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"aether-mega-v1\0");
+    h.update(file_id.as_bytes());
+    h.update([0u8]);
+    h.update(folder_id.as_bytes());
+    h.update([0u8]);
+    h.update(raw_key);
+    hex::encode(h.finalize())
 }
 
 // ── Streaming Parallel & Single-Stream MEGA Downloader ─────────────────────────────────────
@@ -887,19 +905,37 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
 
     fs::create_dir_all(win_long_fs_path(&opts.save_dir))
         .map_err(|e| NetError::Other(format!("Failed to create save_dir: {e}")))?;
+
+    // Compute a deterministic source fingerprint (SHA-256 of file_id + folder_id + key)
+    // so resuming a `.aetherpart` NEVER splices bytes from a different same-name/same-size MEGA file.
+    let source_fp = mega_part_source_fingerprint(&file_id, &folder_id, &raw_key);
     let cand_target = opts.save_dir.join(&initial_filename);
     let cand_part = aether_core::fs_io::part_path(&cand_target);
-    let can_resume = win_long_fs_path(&cand_part).exists()
+    let cand_sidecar = mega_part_sidecar_path(&cand_part);
+    let cand_part_exists = win_long_fs_path(&cand_part).exists()
         && fs::metadata(win_long_fs_path(&cand_part))
             .map(|m| m.len() > 0)
             .unwrap_or(false);
+    let sidecar_matches = cand_part_exists
+        && fs::read_to_string(win_long_fs_path(&cand_sidecar))
+            .map(|s| s.trim() == source_fp)
+            .unwrap_or(false);
+    let can_resume = cand_part_exists && sidecar_matches;
     let (mut filename, mut target_path, part_path) = if can_resume {
         (initial_filename, cand_target, cand_part)
     } else {
         let uniq = unique_target_filename(&opts.save_dir, &initial_filename);
         let tp = opts.save_dir.join(&uniq);
-        (uniq, tp.clone(), aether_core::fs_io::part_path(&tp))
+        let pp = aether_core::fs_io::part_path(&tp);
+        // If a stale part without matching sidecar happened to sit at this path, unlink it cleanly.
+        if win_long_fs_path(&pp).exists() {
+            let _ = safe_unlink_async(&pp).await;
+        }
+        let _ = safe_unlink_async(&mega_part_sidecar_path(&pp)).await;
+        (uniq, tp, pp)
     };
+    let part_sidecar = mega_part_sidecar_path(&part_path);
+    let _ = fs::write(win_long_fs_path(&part_sidecar), source_fp.as_bytes());
 
     let mut existing_init = fs::metadata(win_long_fs_path(&part_path))
         .map(|m| m.len())
@@ -937,6 +973,7 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
             safe_replace_async(&part_path, &target_path)
                 .await
                 .map_err(|e| NetError::Other(format!("Failed to finalize MEGA file: {e}")))?;
+            let _ = safe_unlink_async(&part_sidecar).await;
         }
         return Ok(MegaDownloadOutcome {
             final_path: target_path,
@@ -1001,6 +1038,7 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
                         .map_err(|e| {
                             NetError::Other(format!("Failed to promote MEGA part: {e}"))
                         })?;
+                    let _ = safe_unlink_async(&part_sidecar).await;
                     return Ok(MegaDownloadOutcome {
                         final_path: target_path,
                         filename,
@@ -1134,6 +1172,7 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
     safe_replace_async(&part_path, &target_path)
         .await
         .map_err(|e| NetError::Other(format!("Failed to promote MEGA part: {e}")))?;
+    let _ = safe_unlink_async(&part_sidecar).await;
 
     Ok(MegaDownloadOutcome {
         final_path: target_path,
@@ -2325,7 +2364,7 @@ mod tests {
 
         let (dec_key, attrs) =
             decrypt_mega_folder_node(&multi_k, &attr_b64, &folder_key, true).unwrap();
-        assert_eq!(dec_key, file_raw_key);
+        assert_eq!(dec_key.as_slice(), &file_raw_key);
         assert_eq!(attrs["n"], "multi_k_ok.zip");
 
         // Short 16B key alone must be rejected for files
@@ -2577,6 +2616,11 @@ mod tests {
         assert_eq!(fs::read(&existing_target).unwrap(), b"PREEXISTING-MEGA-DEST");
 
         // Normal early-complete promotion must pick unique `(1)` name instead of overwriting `done.bin`
+        // Write matching source fingerprint sidecar so `.aetherpart` is authenticated for this MEGA source.
+        let sidecar = mega_part_sidecar_path(&existing_part);
+        let raw_k = mega_b64decode(&key_b64).unwrap();
+        fs::write(&sidecar, mega_part_source_fingerprint("TestEarly", "", &raw_k).as_bytes())
+            .unwrap();
         let out = stream_mega_file(MegaDownloadOptions {
             download_id: "m_early_ok".into(),
             url: format!("https://mega.nz/file/TestEarly#{key_b64}"),
@@ -4011,6 +4055,95 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "MEGA cancel_notify must wake immediately without stalling, took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn mega_part_resume_rejects_mismatched_source_for_same_filename_and_size() {
+        use aes::Aes128;
+        use cipher::{KeyIvInit, StreamCipher};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        type Aes128Ctr = ctr::Ctr128BE<Aes128>;
+
+        let size = 64 * 1024usize;
+        let plain_a = vec![0xAAu8; size];
+        let plain_b: Vec<u8> = (0..size).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let key_b_raw = [0x42u8; 32];
+        let (aes_b, iv_b) = split_file_key(&key_b_raw).unwrap();
+        let mut enc_b = plain_b.clone();
+        let mut iv16 = [0u8; 16];
+        iv16[..8].copy_from_slice(&iv_b);
+        Aes128Ctr::new(&aes_b.into(), &iv16.into()).apply_keystream(&mut enc_b);
+
+        let key_b_b64 = mega_b64encode(&key_b_raw);
+        let dir = tempfile::tempdir().unwrap();
+
+        // Seed a stale `.aetherpart` containing bytes from file A (same name & half size) with file A's sidecar
+        let target = dir.path().join("same.bin");
+        let part = aether_core::fs_io::part_path(&target);
+        fs::write(&part, &plain_a[..size / 2]).unwrap();
+        let sidecar = mega_part_sidecar_path(&part);
+        let fp_a = mega_part_source_fingerprint("FILE_AAA", "", &[0x11u8; 32]);
+        fs::write(&sidecar, fp_a.as_bytes()).unwrap();
+
+        // Mock server serves file B's encrypted payload
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let enc_b_arc = Arc::new(enc_b);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = Arc::clone(&enc_b_arc);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let out = stream_mega_file(MegaDownloadOptions {
+            download_id: "mega-src-mismatch".into(),
+            url: format!("https://mega.nz/file/FILE_BBB#{key_b_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/dl/b"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "same.bin".into(),
+            expected_size: size as u64,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://127.0.0.1:9/cs".into()),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            fs::read(&out.final_path).unwrap(),
+            plain_b,
+            "mismatched-source .aetherpart MUST NOT be spliced into file B"
+        );
+        assert_eq!(
+            fs::read(&part).unwrap(),
+            &plain_a[..size / 2],
+            "file A's unrelated paused .aetherpart must remain untouched"
+        );
+        let b_sidecar = mega_part_sidecar_path(&aether_core::fs_io::part_path(&out.final_path));
+        assert!(
+            !b_sidecar.exists(),
+            "file B's MEGA source sidecar should be cleaned up on promotion"
         );
     }
 }

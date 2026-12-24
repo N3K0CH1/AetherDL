@@ -704,6 +704,16 @@ fn collect_custom_env_cert_paths() -> (Vec<std::path::PathBuf>, String) {
             fp_hasher.update(dur.as_secs().to_le_bytes());
             fp_hasher.update(dur.subsec_nanos().to_le_bytes());
         }
+        // Include inode + ctime on Unix so in-place edits or atomic replacements that
+        // preserve size + mtime still invalidate the cached CertStore without extra disk reads.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            fp_hasher.update(meta.dev().to_le_bytes());
+            fp_hasher.update(meta.ino().to_le_bytes());
+            fp_hasher.update(meta.ctime().to_le_bytes());
+            fp_hasher.update(meta.ctime_nsec().to_le_bytes());
+        }
         fp_hasher.update([1u8]);
         existing_paths.push(path);
     }
@@ -1066,6 +1076,13 @@ pub fn get_or_build_http_client(cfg: &HttpClientConfig) -> NetResult<wreq::Clien
 
 // ── Transparent Content-Encoding Decompression Helpers ─────────────────────────────────────
 
+const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
+/// Minimum decoded bytes before enforcing the decompression expansion-ratio guard
+/// (avoids false positives on tiny legitimate highly-compressible responses).
+const DEFAULT_DECOMPRESS_RATIO_FLOOR_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum decoded:compressed expansion ratio enforced once past the floor.
+const DEFAULT_MAX_DECOMPRESS_RATIO: u64 = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContentEncodingKind {
     Identity,
@@ -1075,22 +1092,80 @@ pub(crate) enum ContentEncodingKind {
     Brotli,
 }
 
-pub(crate) fn parse_content_encoding(headers: &HeaderMap) -> ContentEncodingKind {
-    let raw = headers
-        .get(http::header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let token = raw.split(',').next_back().unwrap_or("").trim();
+fn parse_single_encoding_token(token: &str) -> Option<ContentEncodingKind> {
     match token {
-        "" | "identity" => ContentEncodingKind::Identity,
-        "gzip" | "x-gzip" => ContentEncodingKind::Gzip,
-        "deflate" => ContentEncodingKind::Deflate,
-        "zstd" | "zst" => ContentEncodingKind::Zstd,
-        "br" => ContentEncodingKind::Brotli,
-        _ => ContentEncodingKind::Identity,
+        "" | "identity" => Some(ContentEncodingKind::Identity),
+        "gzip" | "x-gzip" => Some(ContentEncodingKind::Gzip),
+        "deflate" => Some(ContentEncodingKind::Deflate),
+        "zstd" | "zst" => Some(ContentEncodingKind::Zstd),
+        "br" => Some(ContentEncodingKind::Brotli),
+        _ => None,
     }
+}
+
+/// Parse ALL `Content-Encoding` header values in wire order (innermost -> outermost).
+/// Rejects unrecognized encodings and excessive stacking (> 4 layers) so multi-layer
+/// or unknown encodings never silently corrupt downloaded files.
+pub(crate) fn parse_content_encoding_chain(headers: &HeaderMap) -> NetResult<Vec<ContentEncodingKind>> {
+    let mut chain = Vec::new();
+    for val in headers.get_all(http::header::CONTENT_ENCODING) {
+        let raw = val
+            .to_str()
+            .map_err(|_| NetError::Other("Invalid non-UTF-8 Content-Encoding header".into()))?;
+        for part in raw.split(',') {
+            let tok = part.trim().to_ascii_lowercase();
+            if tok.is_empty() || tok == "identity" {
+                continue;
+            }
+            let Some(kind) = parse_single_encoding_token(&tok) else {
+                return Err(NetError::Other(format!(
+                    "Unsupported Content-Encoding token '{tok}'"
+                )));
+            };
+            chain.push(kind);
+            if chain.len() > MAX_CONTENT_ENCODING_LAYERS {
+                return Err(NetError::Other(format!(
+                    "Too many stacked Content-Encoding layers (max {MAX_CONTENT_ENCODING_LAYERS})"
+                )));
+            }
+        }
+    }
+    Ok(chain)
+}
+
+/// Best-effort parser for diagnostic/HTML snippet decoding: parses known layers and
+/// logs a warning on unknown tokens rather than failing snippet inspection.
+pub(crate) fn parse_content_encoding_chain_lossy(headers: &HeaderMap) -> Vec<ContentEncodingKind> {
+    let mut chain = Vec::new();
+    for val in headers.get_all(http::header::CONTENT_ENCODING) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for part in raw.split(',') {
+            let tok = part.trim().to_ascii_lowercase();
+            if tok.is_empty() || tok == "identity" {
+                continue;
+            }
+            if let Some(kind) = parse_single_encoding_token(&tok) {
+                if chain.len() < MAX_CONTENT_ENCODING_LAYERS {
+                    chain.push(kind);
+                }
+            } else {
+                tracing::warn!(
+                    "Ignoring unrecognized Content-Encoding token '{tok}' during snippet decode"
+                );
+            }
+        }
+    }
+    chain
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_content_encoding(headers: &HeaderMap) -> ContentEncodingKind {
+    parse_content_encoding_chain_lossy(headers)
+        .last()
+        .copied()
+        .unwrap_or(ContentEncodingKind::Identity)
 }
 
 /// Decompress up to `max_bytes` from a bounded prefix slice according to `enc`,
@@ -1150,10 +1225,34 @@ pub(crate) fn decompress_bytes_bounded(
     }
 }
 
+/// Decompress a multi-layer `Content-Encoding` chain right-to-left (outermost first)
+/// up to `max_bytes`.
+pub(crate) fn decompress_bytes_bounded_chain(
+    raw: &[u8],
+    chain: &[ContentEncodingKind],
+    max_bytes: usize,
+) -> Vec<u8> {
+    if raw.is_empty() || chain.is_empty() {
+        return raw[..raw.len().min(max_bytes)].to_vec();
+    }
+    let mut cur = raw.to_vec();
+    // Apply decoders right-to-left (RFC 9110 §8.4: encodings are listed in application order).
+    let intermediate_cap = max_bytes.saturating_mul(4).clamp(max_bytes, 4 * 1024 * 1024);
+    for (idx, &enc) in chain.iter().rev().enumerate() {
+        let cap = if idx + 1 == chain.len() {
+            max_bytes
+        } else {
+            intermediate_cap
+        };
+        cur = decompress_bytes_bounded(&cur, enc, cap);
+    }
+    cur.truncate(max_bytes);
+    cur
+}
+
 const MAX_DEFLATE_PROBE_BUF: usize = 64 * 1024;
 
 enum StreamDecoderInner {
-    Identity,
     Gzip(Box<flate2::write::MultiGzDecoder<Vec<u8>>>),
     DeflateZlib {
         dec: Box<flate2::write::ZlibDecoder<Vec<u8>>>,
@@ -1165,57 +1264,42 @@ enum StreamDecoderInner {
     Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
 }
 
-/// Streaming decompressor for residual `Content-Encoding` responses (`gzip`, `x-gzip`,
-/// `deflate` zlib/raw, `zstd`, `br`) when a server ignores `Accept-Encoding: identity`.
-pub(crate) struct StreamDecompressor {
-    inner: StreamDecoderInner,
-}
-
-impl StreamDecompressor {
-    pub(crate) fn new(kind: ContentEncodingKind) -> NetResult<Self> {
-        let inner = match kind {
-            ContentEncodingKind::Identity => StreamDecoderInner::Identity,
-            ContentEncodingKind::Gzip => {
-                StreamDecoderInner::Gzip(Box::new(flate2::write::MultiGzDecoder::new(Vec::new())))
-            }
-            ContentEncodingKind::Deflate => StreamDecoderInner::DeflateZlib {
+impl StreamDecoderInner {
+    fn from_kind(kind: ContentEncodingKind) -> NetResult<Option<Self>> {
+        match kind {
+            ContentEncodingKind::Identity => Ok(None),
+            ContentEncodingKind::Gzip => Ok(Some(Self::Gzip(Box::new(
+                flate2::write::MultiGzDecoder::new(Vec::new()),
+            )))),
+            ContentEncodingKind::Deflate => Ok(Some(Self::DeflateZlib {
                 dec: Box::new(flate2::write::ZlibDecoder::new(Vec::new())),
                 initial_buf: Vec::new(),
                 seen_output: false,
-            },
+            })),
             ContentEncodingKind::Zstd => {
                 let dec = zstd::stream::write::Decoder::new(Vec::new())
                     .map_err(|e| NetError::Other(format!("Failed to init zstd decoder: {e}")))?;
-                StreamDecoderInner::Zstd(Box::new(dec))
+                Ok(Some(Self::Zstd(Box::new(dec))))
             }
-            ContentEncodingKind::Brotli => StreamDecoderInner::Brotli(Box::new(
+            ContentEncodingKind::Brotli => Ok(Some(Self::Brotli(Box::new(
                 brotli::DecompressorWriter::new(Vec::new(), 4096),
-            )),
-        };
-        Ok(Self { inner })
+            )))),
+        }
     }
 
-    pub(crate) fn is_active(&self) -> bool {
-        !matches!(self.inner, StreamDecoderInner::Identity)
-    }
-
-    pub(crate) fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> NetResult<()> {
+    fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> NetResult<()> {
         if input.is_empty() {
             return Ok(());
         }
-        match &mut self.inner {
-            StreamDecoderInner::Identity => {
-                out.extend_from_slice(input);
-                Ok(())
-            }
-            StreamDecoderInner::Gzip(dec) => {
+        match self {
+            Self::Gzip(dec) => {
                 dec.write_all(input)
                     .map_err(|e| NetError::Other(format!("Gzip stream decode error: {e}")))?;
                 out.extend_from_slice(dec.get_ref());
                 dec.get_mut().clear();
                 Ok(())
             }
-            StreamDecoderInner::DeflateZlib {
+            Self::DeflateZlib {
                 dec,
                 initial_buf,
                 seen_output,
@@ -1240,34 +1324,33 @@ impl StreamDecompressor {
                         Ok(())
                     }
                     Err(_) if can_fallback => {
-                        // Fallback to RFC 1951 raw deflate replaying ALL buffered initial chunks
                         let mut raw = Box::new(flate2::write::DeflateDecoder::new(Vec::new()));
                         raw.write_all(initial_buf).map_err(|e| {
                             NetError::Other(format!("Deflate stream decode error: {e}"))
                         })?;
                         out.extend_from_slice(raw.get_ref());
                         raw.get_mut().clear();
-                        self.inner = StreamDecoderInner::DeflateRaw(raw);
+                        *self = Self::DeflateRaw(raw);
                         Ok(())
                     }
                     Err(e) => Err(NetError::Other(format!("Deflate stream decode error: {e}"))),
                 }
             }
-            StreamDecoderInner::DeflateRaw(dec) => {
+            Self::DeflateRaw(dec) => {
                 dec.write_all(input)
                     .map_err(|e| NetError::Other(format!("Deflate stream decode error: {e}")))?;
                 out.extend_from_slice(dec.get_ref());
                 dec.get_mut().clear();
                 Ok(())
             }
-            StreamDecoderInner::Zstd(dec) => {
+            Self::Zstd(dec) => {
                 dec.write_all(input)
                     .map_err(|e| NetError::Other(format!("Zstd stream decode error: {e}")))?;
                 out.extend_from_slice(dec.get_ref());
                 dec.get_mut().clear();
                 Ok(())
             }
-            StreamDecoderInner::Brotli(dec) => {
+            Self::Brotli(dec) => {
                 dec.write_all(input)
                     .map_err(|e| NetError::Other(format!("Brotli stream decode error: {e}")))?;
                 out.extend_from_slice(dec.get_ref());
@@ -1277,17 +1360,16 @@ impl StreamDecompressor {
         }
     }
 
-    pub(crate) fn finish(&mut self, out: &mut Vec<u8>) -> NetResult<()> {
-        match &mut self.inner {
-            StreamDecoderInner::Identity => Ok(()),
-            StreamDecoderInner::Gzip(dec) => {
+    fn finish(&mut self, out: &mut Vec<u8>) -> NetResult<()> {
+        match self {
+            Self::Gzip(dec) => {
                 dec.try_finish()
                     .map_err(|e| NetError::Other(format!("Gzip stream finish error: {e}")))?;
                 out.extend_from_slice(dec.get_ref());
                 dec.get_mut().clear();
                 Ok(())
             }
-            StreamDecoderInner::DeflateZlib {
+            Self::DeflateZlib {
                 dec,
                 initial_buf,
                 seen_output,
@@ -1308,26 +1390,26 @@ impl StreamDecompressor {
                     })?;
                     out.extend_from_slice(raw.get_ref());
                     raw.get_mut().clear();
-                    self.inner = StreamDecoderInner::DeflateRaw(raw);
+                    *self = Self::DeflateRaw(raw);
                     Ok(())
                 }
                 Err(e) => Err(NetError::Other(format!("Deflate stream finish error: {e}"))),
             },
-            StreamDecoderInner::DeflateRaw(dec) => {
+            Self::DeflateRaw(dec) => {
                 dec.try_finish()
                     .map_err(|e| NetError::Other(format!("Deflate stream finish error: {e}")))?;
                 out.extend_from_slice(dec.get_ref());
                 dec.get_mut().clear();
                 Ok(())
             }
-            StreamDecoderInner::Zstd(dec) => {
+            Self::Zstd(dec) => {
                 dec.flush()
                     .map_err(|e| NetError::Other(format!("Zstd stream finish error: {e}")))?;
                 out.extend_from_slice(dec.get_ref());
                 dec.get_mut().clear();
                 Ok(())
             }
-            StreamDecoderInner::Brotli(dec) => {
+            Self::Brotli(dec) => {
                 dec.close()
                     .map_err(|e| NetError::Other(format!("Brotli stream finish error: {e}")))?;
                 out.extend_from_slice(dec.get_ref());
@@ -1335,6 +1417,159 @@ impl StreamDecompressor {
                 Ok(())
             }
         }
+    }
+}
+
+/// Streaming decompressor for residual single- or multi-layer `Content-Encoding` responses
+/// (`gzip`, `x-gzip`, `deflate` zlib/raw, `zstd`, `br`) applied right-to-left (outermost first),
+/// with built-in decompression-bomb expansion ratio protection.
+pub(crate) struct StreamDecompressor {
+    /// Decoders stored in decode order (outermost wire encoding first -> innermost last).
+    layers: Vec<StreamDecoderInner>,
+    compressed_in: u64,
+    decompressed_out: u64,
+    ratio_floor_bytes: u64,
+    max_ratio: u64,
+}
+
+impl StreamDecompressor {
+    #[cfg(test)]
+    pub(crate) fn new(kind: ContentEncodingKind) -> NetResult<Self> {
+        Self::from_chain(&[kind])
+    }
+
+    pub(crate) fn from_headers(headers: &HeaderMap) -> NetResult<Self> {
+        let chain = parse_content_encoding_chain(headers)?;
+        Self::from_chain(&chain)
+    }
+
+    pub(crate) fn from_chain(chain: &[ContentEncodingKind]) -> NetResult<Self> {
+        let mut layers = Vec::with_capacity(chain.len());
+        for &kind in chain.iter().rev() {
+            if let Some(dec) = StreamDecoderInner::from_kind(kind)? {
+                layers.push(dec);
+            }
+        }
+        Ok(Self {
+            layers,
+            compressed_in: 0,
+            decompressed_out: 0,
+            ratio_floor_bytes: DEFAULT_DECOMPRESS_RATIO_FLOOR_BYTES,
+            max_ratio: DEFAULT_MAX_DECOMPRESS_RATIO,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_bomb_limits(mut self, floor_bytes: u64, max_ratio: u64) -> Self {
+        self.ratio_floor_bytes = floor_bytes;
+        self.max_ratio = max_ratio;
+        self
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
+    fn check_expansion_ratio(&self) -> NetResult<()> {
+        if !self.is_active() || self.decompressed_out < self.ratio_floor_bytes {
+            return Ok(());
+        }
+        let wire = self.compressed_in.max(1);
+        let limit = wire.saturating_mul(self.max_ratio);
+        if self.decompressed_out > limit {
+            return Err(NetError::Other(format!(
+                "Aborted HTTP decompression bomb ({} bytes decoded from {} compressed bytes, limit {}x)",
+                self.decompressed_out, self.compressed_in, self.max_ratio
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> NetResult<()> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        if self.layers.is_empty() {
+            out.extend_from_slice(input);
+            return Ok(());
+        }
+        self.compressed_in = self.compressed_in.saturating_add(input.len() as u64);
+        if self.layers.len() == 1 {
+            let before = out.len();
+            self.layers[0].push(input, out)?;
+            self.decompressed_out = self
+                .decompressed_out
+                .saturating_add((out.len() - before) as u64);
+            return self.check_expansion_ratio();
+        }
+
+        let mut stage_in = Vec::new();
+        let mut stage_out = Vec::new();
+        self.layers[0].push(input, &mut stage_in)?;
+        for layer in &mut self.layers[1..] {
+            if stage_in.is_empty() {
+                break;
+            }
+            stage_out.clear();
+            layer.push(&stage_in, &mut stage_out)?;
+            std::mem::swap(&mut stage_in, &mut stage_out);
+            if (stage_in.len() as u64) >= self.ratio_floor_bytes {
+                let wire = self.compressed_in.max(1);
+                if (stage_in.len() as u64) > wire.saturating_mul(self.max_ratio) {
+                    return Err(NetError::Other(format!(
+                        "Aborted nested HTTP decompression bomb (limit {}x)",
+                        self.max_ratio
+                    )));
+                }
+            }
+        }
+        self.decompressed_out = self
+            .decompressed_out
+            .saturating_add(stage_in.len() as u64);
+        self.check_expansion_ratio()?;
+        out.extend_from_slice(&stage_in);
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self, out: &mut Vec<u8>) -> NetResult<()> {
+        if self.layers.is_empty() {
+            return Ok(());
+        }
+        if self.layers.len() == 1 {
+            let before = out.len();
+            self.layers[0].finish(out)?;
+            self.decompressed_out = self
+                .decompressed_out
+                .saturating_add((out.len() - before) as u64);
+            return self.check_expansion_ratio();
+        }
+
+        let mut pending = Vec::new();
+        let mut next_buf = Vec::new();
+        let total_layers = self.layers.len();
+        for idx in 0..total_layers {
+            next_buf.clear();
+            if !pending.is_empty() {
+                self.layers[idx].push(&pending, &mut next_buf)?;
+            }
+            self.layers[idx].finish(&mut next_buf)?;
+            std::mem::swap(&mut pending, &mut next_buf);
+            if (pending.len() as u64) >= self.ratio_floor_bytes {
+                let wire = self.compressed_in.max(1);
+                if (pending.len() as u64) > wire.saturating_mul(self.max_ratio) {
+                    return Err(NetError::Other(format!(
+                        "Aborted nested HTTP decompression bomb on finish (limit {}x)",
+                        self.max_ratio
+                    )));
+                }
+            }
+        }
+        self.decompressed_out = self
+            .decompressed_out
+            .saturating_add(pending.len() as u64);
+        self.check_expansion_ratio()?;
+        out.extend_from_slice(&pending);
+        Ok(())
     }
 }
 
@@ -2295,10 +2530,10 @@ fn extract_probe_from_response(
 }
 
 async fn read_body_prefix(resp: wreq::Response, max_bytes: usize) -> Vec<u8> {
-    let enc = parse_content_encoding(resp.headers());
+    let enc_chain = parse_content_encoding_chain_lossy(resp.headers());
     // When reading a compressed prefix (e.g. gzipped or brotli HTML error page), read slightly more
     // wire bytes so decompression yields up to `max_bytes` of plaintext.
-    let wire_cap = if matches!(enc, ContentEncodingKind::Identity) {
+    let wire_cap = if enc_chain.is_empty() {
         max_bytes
     } else {
         max_bytes.saturating_mul(2).min(64 * 1024)
@@ -2312,7 +2547,7 @@ async fn read_body_prefix(resp: wreq::Response, max_bytes: usize) -> Vec<u8> {
             break;
         }
     }
-    decompress_bytes_bounded(&out, enc, max_bytes)
+    decompress_bytes_bounded_chain(&out, &enc_chain, max_bytes)
 }
 
 /// Probe an HTTP/HTTPS URL using `HEAD` -> `Range: bytes=0-0` (draining 1 byte on 206) -> `GET` fallback.
@@ -4098,22 +4333,21 @@ mod tests {
         std::fs::write(&pem_path, pem).unwrap();
 
         let unique_fp = format!("unit-test-fp-{}", uuid::Uuid::new_v4().simple());
-        let before = CUSTOM_CERT_DISK_READS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            cert_store_cache().lock().get(&unique_fp).is_none(),
+            "fresh fingerprint must not be cached yet"
+        );
         let store1 = load_or_cached_custom_env_cert_store(std::slice::from_ref(&pem_path), &unique_fp)
             .expect("valid PEM + WebPKI roots must construct CertStore");
-        let after_first = CUSTOM_CERT_DISK_READS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
-            after_first > before,
-            "first uncached load should read cert file from disk"
+            cert_store_cache().lock().get(&unique_fp).is_some(),
+            "first load must populate CertStore cache"
         );
 
+        // Remove the PEM file on disk so a second call can ONLY succeed by hitting the cache!
+        std::fs::remove_file(&pem_path).unwrap();
         let store2 = load_or_cached_custom_env_cert_store(std::slice::from_ref(&pem_path), &unique_fp)
-            .expect("cached fingerprint must return CertStore");
-        let after_second = CUSTOM_CERT_DISK_READS.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(
-            after_second, after_first,
-            "second call with identical fingerprint must hit CertStore cache without disk reads"
-        );
+            .expect("cached fingerprint must return CertStore without re-reading disk");
 
         // Verify constructed CertStore builds a usable wreq::Client cleanly
         let _client = wreq::Client::builder()
@@ -4195,5 +4429,82 @@ mod tests {
         dec.push(&raw_wire, &mut out).unwrap();
         dec.finish(&mut out).unwrap();
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn multi_layer_content_encoding_decodes_right_to_left_and_rejects_unknown() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let plain = b"AetherDL multi-layer gzip+br payload verification 0123456789!".repeat(40);
+        // Apply gzip first, then brotli -> header is `Content-Encoding: gzip, br`
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&plain).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let mut br_bytes = Vec::new();
+        {
+            let mut bw = brotli::CompressorWriter::new(&mut br_bytes, 4096, 4, 22);
+            bw.write_all(&gz_bytes).unwrap();
+        }
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            http::header::CONTENT_ENCODING,
+            http::HeaderValue::from_static("gzip, br"),
+        );
+        let mut dec = StreamDecompressor::from_headers(&hdrs).unwrap();
+        assert!(dec.is_active());
+        let mut out = Vec::new();
+        for chunk in br_bytes.chunks(17) {
+            dec.push(chunk, &mut out).unwrap();
+        }
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, plain);
+
+        // Unknown encoding token must fail closed (never silently corrupt downloaded file)
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert(
+            http::header::CONTENT_ENCODING,
+            http::HeaderValue::from_static("gzip, x-mystery-codec"),
+        );
+        let err = StreamDecompressor::from_headers(&bad_hdrs)
+            .err()
+            .expect("unknown Content-Encoding must fail closed");
+        assert!(err.to_string().contains("Unsupported Content-Encoding"));
+    }
+
+    #[test]
+    fn stream_decompressor_aborts_decompression_bomb_past_ratio_limit() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        // 2 MiB of zeros compresses to ~2 KiB (>1000x ratio)
+        let zeros = vec![0u8; 2 * 1024 * 1024];
+        let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+        gz.write_all(&zeros).unwrap();
+        let bomb_wire = gz.finish().unwrap();
+        assert!(bomb_wire.len() < 4096);
+
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Gzip)
+            .unwrap()
+            .with_bomb_limits(512 * 1024, 100);
+        let mut out = Vec::new();
+        let mut hit_err = None;
+        for chunk in bomb_wire.chunks(256) {
+            if let Err(e) = dec.push(chunk, &mut out) {
+                hit_err = Some(e);
+                break;
+            }
+        }
+        if hit_err.is_none() {
+            hit_err = dec.finish(&mut out).err();
+        }
+        let err = hit_err.expect("decompression bomb MUST abort before completing");
+        assert!(
+            err.to_string().contains("decompression bomb"),
+            "unexpected error: {err}"
+        );
     }
 }

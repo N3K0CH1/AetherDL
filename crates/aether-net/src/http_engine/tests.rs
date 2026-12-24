@@ -935,7 +935,7 @@ async fn mode_b_206_uses_content_range_total_and_rejects_nonzero_or_missing_cont
     );
     assert_eq!(
         resolve_stream_first_total_bytes(206, 1000, Some("bytes 0-999/*")).unwrap(),
-        1000
+        0
     );
     assert_eq!(resolve_stream_first_total_bytes(200, 1000, None).unwrap(), 1000);
     assert!(resolve_stream_first_total_bytes(206, 1000, Some("bytes 100-1099/5000")).is_err());
@@ -3869,4 +3869,179 @@ async fn stream_first_keeps_brotli_response_unranged_and_decompresses_cleanly() 
         0,
         "encoded Brotli stream must NOT issue Range probes or parallel Range workers"
     );
+}
+
+#[test]
+fn stream_first_open_ended_206_content_range_star_returns_unknown_total() {
+    use super::stream_first::resolve_stream_first_total_bytes;
+    let tot = resolve_stream_first_total_bytes(206, 4096, Some("bytes 0-4095/*")).unwrap();
+    assert_eq!(
+        tot, 0,
+        "bytes 0-N/* has unknown total and must NOT be treated as complete at slice length"
+    );
+    let known = resolve_stream_first_total_bytes(206, 4096, Some("bytes 0-4095/8192")).unwrap();
+    assert_eq!(known, 8192);
+}
+
+#[tokio::test]
+async fn mode_a_force_compressed_206_downshifts_cleanly_to_single_stream() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    // >2 MiB payload so Mode A multi-chunk starts with 4 workers.
+    let plain: Vec<u8> = (0usize..(2 * 1024 * 1024 + 137))
+        .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8)
+        .collect();
+    let expected_sha = hex::encode(sha2::Sha256::digest(&plain));
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&plain).unwrap();
+    let gz_full = Arc::new(gz.finish().unwrap());
+    let plain_len = plain.len();
+    let saw_ranged_gzip = Arc::new(AtomicUsize::new(0));
+    let saw_unranged = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gz_srv = Arc::clone(&gz_full);
+    let srg = Arc::clone(&saw_ranged_gzip);
+    let su = Arc::clone(&saw_unranged);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let gz_c = Arc::clone(&gz_srv);
+            let srg_c = Arc::clone(&srg);
+            let su_c = Arc::clone(&su);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_head = req.starts_with("HEAD ");
+                let has_range = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+                if is_head {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {plain_len}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if has_range {
+                    // Hostile intermediary ignores Accept-Encoding: identity and returns gzip on 206!
+                    srg_c.fetch_add(1, Ordering::SeqCst);
+                    let fake_slice = &gz_c[..gz_c.len().min(65536)];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes 0-{}/{plain_len}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        fake_slice.len() - 1,
+                        fake_slice.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(fake_slice).await;
+                } else {
+                    // Single-stream fallback without Range gets the full gzipped payload
+                    su_c.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        gz_c.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&gz_c).await;
+                }
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let mut opts = HttpDownloadOptions::simple(
+        format!("http://127.0.0.1:{port}/encoded.bin"),
+        dir.path().to_path_buf(),
+        "encoded.bin",
+    );
+    opts.total_bytes = plain_len as u64;
+    opts.supports_range = true;
+    opts.desired_chunks = 4;
+    opts.host_caps = Some(Arc::new(RuntimeHostCapTable::new()));
+
+    let out = download_http(opts).await.unwrap();
+    assert_eq!(
+        compute_file_sha256(&out.final_path).unwrap(),
+        expected_sha,
+        "Mode A downshift from force-compressed 206 must produce byte-exact plaintext"
+    );
+    assert!(saw_ranged_gzip.load(Ordering::SeqCst) >= 1);
+    assert!(saw_unranged.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_with_416_recovers_cleanly_to_byte_exact_file() {
+    let payload = b"AetherDL redirect 416 recovery verification payload!".repeat(300);
+    let expected_sha = hex::encode(sha2::Sha256::digest(&payload));
+
+    // Target server rejects ranged request with 416, accepts fresh GET with 200 OK
+    let dst_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst_port = dst_listener.local_addr().unwrap().port();
+    let dst_payload = Arc::new(payload.clone());
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = dst_listener.accept().await {
+            let body = Arc::clone(&dst_payload);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let has_range = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+                if has_range {
+                    let resp = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                }
+            });
+        }
+    });
+
+    // Redirector server (different port = different origin!) 302s to target
+    let src_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let src_port = src_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = src_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{dst_port}/file.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    // Seed an oversized stale `.aetherpart` so single-stream tries a resume Range first -> 416 -> clean restart!
+    let stale_part = aether_core::fs_io::part_path(&dir.path().join("redir.bin"));
+    std::fs::write(&stale_part, vec![0xEEu8; payload.len() + 512]).unwrap();
+
+    let mut opts = HttpDownloadOptions::simple(
+        format!("http://127.0.0.1:{src_port}/start"),
+        dir.path().to_path_buf(),
+        "redir.bin",
+    );
+    opts.desired_chunks = 1;
+    opts.supports_range = true;
+
+    let out = download_http(opts).await.unwrap();
+    assert_eq!(compute_file_sha256(&out.final_path).unwrap(), expected_sha);
 }

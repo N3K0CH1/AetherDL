@@ -153,7 +153,7 @@ impl AetherEngine {
             exit_guard,
             prior_exits,
         } = reg;
-        let task_guard =
+        let mut task_guard =
             ActiveTaskGuard::worker(Arc::clone(&self), download_id.clone(), run_id, exit_guard);
 
         // Wait for any prior worker or extraction for the same `download_id` to exit cleanly
@@ -261,6 +261,8 @@ impl AetherEngine {
             }
         }
 
+        // Mark normal completion BEFORE dropping guard so Drop only treats panics/aborts as abnormal.
+        task_guard.mark_finished();
         // Release worker maps & exit barrier BEFORE notifying the scheduler
         drop(task_guard);
         self.refresh_sleep_inhibitor();
@@ -1597,6 +1599,7 @@ impl AetherEngine {
         };
         quota_batcher.flush();
 
+        let mut orphaned_final: Option<PathBuf> = None;
         {
             let mut map = self.downloads.write();
             if self.is_current_worker(download_id, run_id)
@@ -1612,7 +1615,15 @@ impl AetherEngine {
                 it.chunks.clear();
                 it.password_protected |= outcome.password_protected;
                 self.persist_download(it, false);
+            } else if cancel_token.load(Ordering::Acquire) && !map.contains_key(download_id) {
+                // Item was cancelled & removed in the microsecond window between file promotion
+                // and DB recording — unlink the newly promoted file so it is not orphaned on disk.
+                orphaned_final = Some(outcome.final_path.clone());
             }
+        }
+        if let Some(orphan) = orphaned_final {
+            let _ = safe_unlink(&orphan);
+            return Err(NetError::Cancelled);
         }
         Ok(outcome.final_path)
     }

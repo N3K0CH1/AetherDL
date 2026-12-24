@@ -264,8 +264,9 @@ pub async fn fetch_cdp_json_version(
             .await
             .map_err(CaptureError::Io)?;
         let _ = stream.set_nodelay(true);
+        // Use HTTP/1.0 so Chromium never responds with chunked Transfer-Encoding.
         let req = format!(
-            "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            "GET /json/version HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
         );
         stream
             .write_all(req.as_bytes())

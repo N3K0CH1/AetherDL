@@ -1322,7 +1322,9 @@ export component ChunkStrip inherits Rectangle {
     border-radius: 2px;
     background: transparent;
 
-    for chunk in root.chunks: Rectangle {
+    for chunk[idx] in root.chunks: Rectangle {
+        property <string> chunk-tip: "Chunk " + (idx + 1) + " • " + round(clamp(chunk.fill-ratio, 0.0, 1.0) * 100) + "%";
+
         x: parent.width * clamp(chunk.start-ratio, 0.0, 1.0);
         y: 0px;
         width: max(2px, parent.width * clamp(chunk.width-ratio, 0.0, 1.0) - 2px);
@@ -1338,6 +1340,21 @@ export component ChunkStrip inherits Rectangle {
             height: parent.height;
             border-radius: 2px;
             background: @linear-gradient(90deg, #0284c7 0%, #38bdf8 100%);
+        }
+
+        TouchArea {
+            changed has-hover => {
+                if (self.has-hover) {
+                    TooltipState.show(
+                        chunk-tip,
+                        self.absolute-position.x + self.width / 2,
+                        self.absolute-position.y,
+                        self.height
+                    );
+                } else {
+                    TooltipState.hide-if(chunk-tip);
+                }
+            }
         }
     }
 }

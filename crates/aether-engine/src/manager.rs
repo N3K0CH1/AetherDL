@@ -150,6 +150,7 @@ pub(crate) struct ActiveTaskGuard {
     id: String,
     run_id: u64,
     cleanup_worker_maps: bool,
+    completed_normally: bool,
     exit_guard: Option<ExitGuard>,
 }
 
@@ -165,8 +166,13 @@ impl ActiveTaskGuard {
             id,
             run_id,
             cleanup_worker_maps: true,
+            completed_normally: false,
             exit_guard: Some(exit_guard),
         }
+    }
+
+    pub(crate) fn mark_finished(&mut self) {
+        self.completed_normally = true;
     }
 
     pub(crate) fn auxiliary(
@@ -180,6 +186,7 @@ impl ActiveTaskGuard {
             id,
             run_id,
             cleanup_worker_maps: false,
+            completed_normally: true,
             exit_guard: Some(exit_guard),
         }
     }
@@ -187,6 +194,45 @@ impl ActiveTaskGuard {
 
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
+        let abnormal_worker_exit = self.cleanup_worker_maps && !self.completed_normally;
+        let was_current = abnormal_worker_exit && self.engine.is_current_worker(&self.id, self.run_id);
+
+        if was_current {
+            if let Some(tx) = self.engine.preintercept_txs.lock().remove(&self.id) {
+                let _ = tx.send(aether_capture::PreInterceptVerdict::Rejected {
+                    reason: "Download worker terminated unexpectedly".into(),
+                });
+            }
+            let updated = {
+                let mut map = self.engine.downloads.write();
+                if let Some(it) = map.get_mut(&self.id)
+                    && matches!(
+                        it.status,
+                        DownloadStatus::Downloading | DownloadStatus::Extracting
+                    )
+                {
+                    it.status = DownloadStatus::Failed;
+                    it.speed_bps = 0.0;
+                    it.eta_seconds = 0;
+                    if it.error.is_empty() {
+                        it.error = "Download worker terminated unexpectedly".into();
+                    }
+                    self.engine.persist_download(it, false);
+                    true
+                } else {
+                    false
+                }
+            };
+            if updated {
+                tracing::error!(
+                    id = %self.id,
+                    run_id = self.run_id,
+                    "Download worker exited abnormally (panic/abort); marked item Failed to preserve queue slots"
+                );
+                self.engine.emit_downloads_updated(true);
+            }
+        }
+
         self.engine.release_io_owner(&self.id, self.run_id);
         if self.cleanup_worker_maps {
             self.engine.cleanup_worker_tokens(&self.id, self.run_id);
@@ -194,6 +240,11 @@ impl Drop for ActiveTaskGuard {
         self.engine.unregister_active_task(&self.id, self.run_id);
         // Drop exit_guard LAST so waiters only wake after all maps/handles are released.
         self.exit_guard.take();
+
+        if abnormal_worker_exit {
+            self.engine.refresh_sleep_inhibitor();
+            self.engine.scheduler_notify.notify_one();
+        }
     }
 }
 
@@ -6011,7 +6062,7 @@ mod tests {
             "run_ytdlp_update must fail closed under always_proxy: {ytdlp_err}"
         );
         let app_upd_err = engine
-            .download_and_verify_app_update("v2.1.0", None)
+            .download_and_verify_app_update("v9.9.9", None)
             .await
             .unwrap_err();
         assert!(
@@ -6150,6 +6201,53 @@ mod tests {
                 "new download must stay above old Completed history items (fresh={fresh_pos}, hist={hist_pos})"
             );
         }
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn panicking_worker_marks_item_failed_and_frees_concurrency_slot() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("panic_slot.db")).unwrap());
+        let engine = AetherEngine::with_database(db).unwrap();
+
+        let mut item = DownloadItem::new(
+            "https://example.invalid/panic.bin".into(),
+            "panic.bin".into(),
+            dir.path().to_string_lossy().into_owned(),
+        );
+        item.id = "panic-item-1".into();
+        item.status = DownloadStatus::Downloading;
+        engine.downloads.write().insert(item.id.clone(), item);
+        let reg = engine.register_worker_task("panic-item-1");
+
+        // Spawn a worker task that intentionally panics without calling `mark_finished()`.
+        let eng_clone = Arc::clone(&engine);
+        let join_res = tokio::spawn(async move {
+            let _guard = ActiveTaskGuard::worker(
+                eng_clone,
+                "panic-item-1".into(),
+                reg.run_id,
+                reg.exit_guard,
+            );
+            panic!("simulated worker panic");
+        })
+        .await;
+        assert!(join_res.is_err(), "spawned task must panic");
+
+        // Item MUST leave `Downloading` -> `Failed` and release its active task handle.
+        let status_after = engine
+            .downloads
+            .read()
+            .get("panic-item-1")
+            .map(|d| (d.status, d.error.clone()))
+            .unwrap();
+        assert_eq!(status_after.0, DownloadStatus::Failed);
+        assert!(status_after.1.contains("terminated unexpectedly"));
+        assert!(
+            !engine.workers.lock().contains_key("panic-item-1"),
+            "worker slot token must be released after panic"
+        );
 
         engine.shutdown().await;
     }

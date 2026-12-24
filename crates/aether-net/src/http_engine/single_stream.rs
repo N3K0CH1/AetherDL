@@ -27,7 +27,7 @@ use http::Method;
 use parking_lot::Mutex;
 
 use crate::client::{
-    is_chrome_tls_host, map_wreq_error, parse_content_disposition, parse_content_encoding,
+    is_chrome_tls_host, map_wreq_error, parse_content_disposition, parse_content_encoding_chain,
     parse_content_range, parse_content_range_total, parse_strong_etag,
     send_with_redirects_guarded, ManagedCookieJar, StreamDecompressor,
 };
@@ -520,12 +520,9 @@ pub(super) async fn run_single_stream_http(
             }
         }
 
-        let resp_enc = parse_content_encoding(hdrs);
+        let resp_enc_chain = parse_content_encoding_chain(hdrs)?;
         let written_start = if append_mode { existing } else { 0 };
-        if append_mode
-            && written_start > 0
-            && resp_enc != crate::client::ContentEncodingKind::Identity
-        {
+        if append_mode && written_start > 0 && !resp_enc_chain.is_empty() {
             // Cannot feed a mid-stream byte offset into a fresh StreamDecompressor:
             // treat as non-resumable and restart cleanly from byte 0!
             range_resets += 1;
@@ -546,7 +543,7 @@ pub(super) async fn run_single_stream_http(
             st.last_modified.clear();
             continue;
         }
-        let mut decompressor = StreamDecompressor::new(resp_enc)?;
+        let mut decompressor = StreamDecompressor::from_chain(&resp_enc_chain)?;
         let is_encoded_stream = decompressor.is_active();
         let stream_len = if is_encoded_stream {
             0
@@ -649,6 +646,9 @@ pub(super) async fn run_single_stream_http(
                 if append_mode { Some(&part_path) } else { None },
             )
             .map_err(NetError::InsufficientDiskSpace)?;
+        } else if is_encoded_stream {
+            ensure_disk_space(&opts.save_dir, 16 * 1024 * 1024, None)
+                .map_err(NetError::InsufficientDiskSpace)?;
         }
 
         let mut open_opts = OpenOptions::new();
@@ -667,6 +667,7 @@ pub(super) async fn run_single_stream_http(
         let mut fp_slot = Some(fp);
 
         let mut written = written_start;
+        let mut next_encoded_disk_check: u64 = 8 * 1024 * 1024;
         let mut meter = SpeedMeter::new();
         wbuf.clear();
         let mut head_buf = Vec::new();
@@ -752,6 +753,11 @@ pub(super) async fn run_single_stream_http(
                 written += n;
                 last_flush = Instant::now();
                 meter.record(n);
+                if is_encoded_stream && written >= next_encoded_disk_check {
+                    next_encoded_disk_check = written.saturating_add(8 * 1024 * 1024);
+                    ensure_disk_space(&opts.save_dir, 64 * 1024 * 1024, None)
+                        .map_err(NetError::InsufficientDiskSpace)?;
+                }
 
                 if !enc_checked && head_buf.len() >= 64 {
                     let det = check_archive_encryption_and_notify(

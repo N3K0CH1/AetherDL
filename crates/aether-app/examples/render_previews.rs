@@ -3,7 +3,7 @@
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
 //! Headless Slint software-renderer screenshot generator for visual UI/UX verification
-//! and `docs/screenshots/*.png` generation of AetherDL 2.1.0 across Dark Obsidian,
+//! and `docs/screenshots/*.png` generation of AetherDL 2.1.1 across Dark Obsidian,
 //! Light Pearl, LinkGrabber (with video thumbnail), Host Quotas, Proxies Settings,
 //! Command Palette, and German Localization.
 
@@ -203,6 +203,49 @@ fn sample_downloads() -> Vec<DownloadRow> {
             confirm_cancel: false,
         },
         DownloadRow {
+            id: s("dl2b"),
+            filename: s("Godot-4.4-Vulkan-Demo.tar.zst"),
+            package_name: s("Game Dev"),
+            url: s("https://downloads.godotengine.org/4.4/Godot-4.4-Vulkan-Demo.tar.zst"),
+            save_dir: s("/home/alex/Downloads"),
+            dest_path: s("/home/alex/Downloads/Godot-4.4-Vulkan-Demo.tar.zst"),
+            engine: s("http"),
+            engine_label: s("Auto-Rotated Proxy"),
+            quality_label: s("Multi-Chunk (2x)"),
+            category: s("archive"),
+            status: s("downloading"),
+            status_label: s("Downloading"),
+            total_text: s("1.7 GB"),
+            downloaded_text: s("775 MB"),
+            size_summary: s("775 MB / 1.7 GB"),
+            speed_text: s("27.1 MB/s"),
+            eta_text: s("ETA 36s"),
+            progress: 0.44,
+            percent_text: s("44%"),
+            error: s(""),
+            route_label: s("Mullvad NL (Amsterdam)"),
+            is_live: false,
+            password_protected: false,
+            has_extracted_dir: false,
+            extracted_dir: s(""),
+            can_verify: false,
+            quota_countdown_text: s(""),
+            active_chunks: 2,
+            bitrate_text: s(""),
+            torrent_meta: s(""),
+            sha256: s(""),
+            media_profile: s(""),
+            completed_at_text: s(""),
+            chunks: ModelRc::new(VecModel::from(vec![
+                ChunkBarData { id: 0, start_ratio: 0.0, width_ratio: 0.50, fill_ratio: 0.49, percent: 49 },
+                ChunkBarData { id: 1, start_ratio: 0.50, width_ratio: 0.50, fill_ratio: 0.39, percent: 39 },
+            ])),
+            is_selected: false,
+            is_multi_selected: false,
+            is_kb_focused: false,
+            confirm_cancel: false,
+        },
+        DownloadRow {
             id: s("dl3"),
             filename: s("archlinux-2026.12.01-x86_64.iso"),
             package_name: s("BitTorrent Swarm"),
@@ -312,21 +355,21 @@ fn main() {
         })
         .collect();
 
-    app.set_app_version(s("2.1.0"));
-    app.set_speed_text(s("102.3 MB/s"));
-    app.set_active_status_text(s("3 active"));
+    app.set_app_version(s("2.1.1"));
+    app.set_speed_text(s("129.4 MB/s"));
+    app.set_active_status_text(s("4 active"));
     app.set_has_active_downloads(true);
-    app.set_active_queued_text(s("3 active • 0 queued"));
+    app.set_active_queued_text(s("4 active • 0 queued"));
     app.set_peak_speed_text(s("Peak: 141 MB/s"));
-    app.set_downloads_count(4);
+    app.set_downloads_count(5);
     app.set_grabber_count(3);
     app.set_history_count(1);
     app.set_quota_cooldown_count(2);
-    app.set_cat_all_count(4);
+    app.set_cat_all_count(5);
     app.set_cat_video_count(1);
-    app.set_cat_archive_count(1);
+    app.set_cat_archive_count(2);
     app.set_cat_software_count(2);
-    app.set_active_count(3);
+    app.set_active_count(4);
     app.set_completed_count(1);
     app.set_total_downloads_count(4);
     app.set_downloads(ModelRc::new(VecModel::from(dls)));
@@ -541,9 +584,9 @@ fn main() {
     // 4. Host Quotas Dark
     app.set_active_view(s("quotas"));
     app.set_quotas_cooling_count(2);
-    app.set_quotas_with_usage_count(4);
+    app.set_quotas_with_usage_count(6);
     app.set_quotas_kpi_cooldowns(s("2"));
-    app.set_quotas_kpi_usage(s("12.6 GB"));
+    app.set_quotas_kpi_usage(s("14.2 GB"));
     app.set_quotas_kpi_proxies(s("3 / 3"));
     app.set_quotas(ModelRc::new(VecModel::from(vec![
         QuotaRow {
@@ -595,6 +638,22 @@ fn main() {
             tracked_text: s("Tracked: 2.4 GB"),
         },
         QuotaRow {
+            host: s("dropbox"),
+            label: s("Dropbox"),
+            used_text: s("640 MB transferred (24h window) • Est. this device"),
+            limit_text: s(""),
+            window_text: s("24h"),
+            percent_used: 0.22,
+            is_global_cap: true,
+            is_cooling: false,
+            status_badge: s("Ready"),
+            direct_badge: s(""),
+            proxy_badge: s(""),
+            reason: s(""),
+            note: s("Account-wide Dropbox bandwidth limit — IP rotation cannot bypass global caps."),
+            tracked_text: s("Tracked: 640 MB"),
+        },
+        QuotaRow {
             host: s("pixeldrain"),
             label: s("Pixeldrain"),
             used_text: s("2.3 GB / ~6.0 GB (24h) • Est. this device"),
@@ -609,6 +668,22 @@ fn main() {
             reason: s(""),
             note: s("IP-scoped rolling 24-hour free bandwidth allowance."),
             tracked_text: s("Tracked: 2.3 GB"),
+        },
+        QuotaRow {
+            host: s("gofile"),
+            label: s("GoFile"),
+            used_text: s("1000 MB transferred (24h window) • Est. this device"),
+            limit_text: s(""),
+            window_text: s("24h"),
+            percent_used: 0.28,
+            is_global_cap: false,
+            is_cooling: false,
+            status_badge: s("Ready"),
+            direct_badge: s(""),
+            proxy_badge: s(""),
+            reason: s(""),
+            note: s("High-speed guest downloads with isolated per-proxy session tokens."),
+            tracked_text: s("Tracked: 1000 MB"),
         },
     ])));
     save_frame(&sw, 1280, 820, &out_dir.join("quotas-dark.png"));
@@ -678,14 +753,16 @@ fn main() {
     dls_de[0].eta_text = s("Restzeit 30s");
     dls_de[1].status_label = s("Wird geladen");
     dls_de[1].eta_text = s("Restzeit 36s");
-    dls_de[2].status_label = s("Seeden");
-    dls_de[2].percent_text = s("1.42×");
-    dls_de[2].torrent_meta = s("S: 84 P: 19 • Verhältnis 1.42");
-    dls_de[3].status_label = s("Abgeschlossen");
+    dls_de[2].status_label = s("Wird geladen");
+    dls_de[2].eta_text = s("Restzeit 36s");
+    dls_de[3].status_label = s("Seeden");
+    dls_de[3].percent_text = s("1.42×");
+    dls_de[3].torrent_meta = s("S: 84 P: 19 • Verhältnis 1.42");
+    dls_de[4].status_label = s("Abgeschlossen");
     let inspected_de = dls_de[1].clone();
     app.set_downloads(ModelRc::new(VecModel::from(dls_de)));
-    app.set_active_status_text(s("3 aktiv"));
-    app.set_active_queued_text(s("3 aktiv • 0 wartend"));
+    app.set_active_status_text(s("4 aktiv"));
+    app.set_active_queued_text(s("4 aktiv • 0 wartend"));
     app.set_peak_speed_text(s("Spitze: 141 MB/s"));
     app.set_telemetry_disk_text(s("Frei: 384 GB"));
     app.set_telemetry_slots_text(s("Slots: 2 / 4"));

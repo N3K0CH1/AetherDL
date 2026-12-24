@@ -49,7 +49,7 @@ export component AppWindow inherits Window {
     in-out property <string> active-view: "downloads"; // downloads|grabber|history|quotas|settings
     in-out property <string> active-category: "all";
     in property <string> active-category-label: "";
-    in property <string> app-version: "2.1.0";
+    in property <string> app-version: "2.1.1";
 
     // ── Titlebar & Live Throughput State ──────────────────────────────────
     in property <string> speed-text: "0 B/s";
@@ -1293,6 +1293,8 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             padding-left: compact-bar ? 8px : 12px;
                             padding-right: compact-bar ? 8px : 12px;
+                            padding-top: 5px;
+                            padding-bottom: 5px;
                             spacing: compact-bar ? 4px : 8px;
                             alignment: stretch;
 

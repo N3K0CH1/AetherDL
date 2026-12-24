@@ -62,7 +62,7 @@ try {
     $ErrorActionPreference = $PrevEapVer
 }
 if ($VerExit -ne 0 -or $VerOutput -notmatch [regex]::Escape($AppVersion)) {
-    throw "AetherDL.exe --version failed or mismatched version $AppVersion: exit $VerExit ('$VerOutput')"
+    throw "AetherDL.exe --version failed or mismatched version ${AppVersion}: exit $VerExit ('$VerOutput')"
 }
 Write-Host "    $VerOutput"
 

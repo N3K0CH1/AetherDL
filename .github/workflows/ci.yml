@@ -86,6 +86,19 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Check PowerShell script syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tokens = $null
+          $Errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/build-windows.ps1").Path, [ref]$Tokens, [ref]$Errors)
+          if ($Errors -and $Errors.Count -gt 0) {
+            $Errors | ForEach-Object { Write-Error $_.ToString() }
+            throw "PowerShell syntax errors in scripts/build-windows.ps1"
+          }
+          Write-Host "PowerShell syntax OK: scripts/build-windows.ps1"
+
       - name: Configure LLVM/Clang for BoringSSL bindgen
         shell: pwsh
         run: |

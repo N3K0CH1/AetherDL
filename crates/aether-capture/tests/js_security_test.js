@@ -3188,16 +3188,53 @@ function createWebIdlCmpRealm() {
   });
 
   vm.runInContext(`
+    const _String = String;
     const _lower = String.prototype.toLowerCase;
     const _upper = String.prototype.toUpperCase;
     const _trim = String.prototype.trim;
-    const _split = String.prototype.split;
+    const _indexOf = String.prototype.indexOf;
+    const _slice = String.prototype.slice;
+    const _charCodeAt = String.prototype.charCodeAt;
     const _hasOwn = Object.prototype.hasOwnProperty;
     const _arrPush = Array.prototype.push;
     const _arrSlice = Array.prototype.slice;
     const _arrIncludes = Array.prototype.includes;
     const _isArr = Array.isArray;
     const _objEntries = Object.entries;
+    const _splitComma = (str) => {
+      const s = _String(str);
+      const out = [];
+      let start = 0;
+      while (true) {
+        const idx = _indexOf.call(s, ',', start);
+        if (idx === -1) {
+          _arrPush.call(out, _slice.call(s, start));
+          break;
+        }
+        _arrPush.call(out, _slice.call(s, start, idx));
+        start = idx + 1;
+      }
+      return out;
+    };
+    const _splitWs = (str) => {
+      const s = _String(str);
+      const out = [];
+      let start = -1;
+      for (let i = 0; i < s.length; i++) {
+        const c = _charCodeAt.call(s, i);
+        const ws = c === 32 || c === 9 || c === 10 || c === 12 || c === 13;
+        if (ws) {
+          if (start !== -1) {
+            _arrPush.call(out, _slice.call(s, start, i));
+            start = -1;
+          }
+        } else if (start === -1) {
+          start = i;
+        }
+      }
+      if (start !== -1) _arrPush.call(out, _slice.call(s, start));
+      return out;
+    };
     const _wm = new WeakMap();
     const _getState = (obj, brand) => {
       const st = _wm.get(obj);
@@ -3287,7 +3324,7 @@ function createWebIdlCmpRealm() {
 
     const _matchSimple = (el, sel) => {
       const st = _getState(el, 'Element');
-      const parts = _split.call(String(sel), ',');
+      const parts = _splitComma(sel);
       for (let i = 0; i < parts.length; i++) {
         const s = _trim.call(parts[i]);
         if (!s) continue;
@@ -3304,7 +3341,7 @@ function createWebIdlCmpRealm() {
         if (s === 'details[name]' && st.tagName === 'DETAILS' && _hasOwn.call(st.attrs, 'name')) return true;
         if (s === '[ping]' && _hasOwn.call(st.attrs, 'ping')) return true;
         if (s === '[id]' && _hasOwn.call(st.attrs, 'id')) return true;
-        if (s === '.cf-turnstile' && _arrIncludes.call(_split.call(String(st.attrs.class || ''), /\\s+/), 'cf-turnstile')) return true;
+        if (s === '.cf-turnstile' && _arrIncludes.call(_splitWs(st.attrs.class || ''), 'cf-turnstile')) return true;
       }
       return false;
     };

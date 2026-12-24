@@ -1,0 +1,1122 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Downloads Queue View & Completed / History View
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { DownloadRow } from "types.slint";
+import {
+    GlassSurface, GlassCard, GlassButton, GlowButton, DangerButton, IconButton,
+    GlassTextInput, GlassChip, ProgressTrack, ChunkStrip, CategoryIcon, KeyCap,
+    DropdownCycleButton, VectorIcon, GlassScrollView
+} from "widgets.slint";
+
+component DownloadCard inherits GlassCard {
+    in property <DownloadRow> item;
+
+    callback select-item(string);
+    callback pause-item(string);
+    callback resume-item(string);
+    callback retry-item(string);
+    callback stop-seeding(string);
+    callback cancel-item(string, bool);
+    callback move-to-top(string);
+    callback open-file(string);
+    callback open-extracted(string);
+    callback open-folder(string);
+    callback verify-in-app(string);
+    callback open-quotas;
+    callback open-archive-password(string);
+    callback context-menu(string, length, length);
+    callback card-error-focus-changed(string, bool);
+
+    selected: item.is-selected;
+    hovered: card-ta.has-hover;
+    show-accent: item.status == "downloading" || item.status == "seeding" || item.status == "failed" || item.status == "extracting";
+    accent-color:
+        item.status == "downloading" ? Theme.accent-cyan :
+        item.status == "seeding"     ? Theme.accent-emerald :
+        item.status == "extracting"  ? Theme.accent-purple :
+        item.status == "failed"      ? Theme.accent-rose :
+                                       Theme.accent-indigo;
+
+    card-ta := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.context-menu(item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+        clicked => { root.select-item(item.id); }
+        double-clicked => {
+            if (item.status == "completed") {
+                root.open-file(item.id);
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding: Theme.card-pad;
+        spacing: Theme.compact-density ? 6px : 9px;
+
+        // ── Main Content Row ──────────────────────────────────────────────
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: stretch;
+
+            // Left Category Icon
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                CategoryIcon {
+                    category: item.category;
+                    box-size: Theme.compact-density ? 32px : 38px;
+                }
+            }
+
+            // Center Info Stack
+            VerticalLayout {
+                min-width: 0px;
+                horizontal-stretch: 1;
+                spacing: Theme.compact-density ? 3px : 5px;
+                alignment: center;
+
+                // Title + Status & Route Chips
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        text: item.filename;
+                        font-size: Theme.compact-density ? 12.5px : 13.5px;
+                        font-weight: 650;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        min-width: 48px;
+                        overflow: elide;
+                    }
+
+                    if item.is-live: GlassChip {
+                        text: "LIVE";
+                        tone: "rose";
+                    }
+
+                    if item.password-protected: GlassChip {
+                        text: Tr.dl-card-password-chip;
+                        tone: "amber";
+                        clickable: true;
+                        clicked => { root.open-archive-password(item.id); }
+                    }
+
+                    if item.route-label != "": GlassChip {
+                        text: Tr.via-prefix + item.route-label;
+                        tone: "cyan";
+                        elide-text: true;
+                        max-width: 175px;
+                    }
+
+                    GlassChip {
+                        text: item.status-label;
+                        tone: Theme.status-tone(item.status);
+                    }
+
+                    if item.quota-countdown-text != "": GlassChip {
+                        text: item.quota-countdown-text;
+                        tone: "amber";
+                        clickable: true;
+                        monospace: true;
+                        clicked => { root.open-quotas(); }
+                    }
+                }
+
+                // Monospace Metadata Row
+                HorizontalLayout {
+                    spacing: 5px;
+                    alignment: start;
+
+                    if item.package-name != "": Text {
+                        text: item.package-name;
+                        font-size: 11.5px;
+                        font-weight: 500;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        min-width: 0px;
+                        max-width: 150px;
+                        overflow: elide;
+                    }
+
+                    if item.package-name != "" && item.size-summary != "": Text {
+                        text: "•";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
+                    if item.size-summary != "": Text {
+                        text: item.size-summary;
+                        font-size: 11.5px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+
+                    if item.speed-text != "" && (item.status == "downloading" || item.status == "seeding"): Text {
+                        text: "•";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
+                    if item.speed-text != "" && (item.status == "downloading" || item.status == "seeding"): Text {
+                        text: item.speed-text;
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        font-family: Theme.font-mono;
+                        color: item.status == "seeding" ? Theme.accent-emerald : Theme.accent-cyan;
+                        vertical-alignment: center;
+                    }
+
+                    if item.eta-text != "" && item.status == "downloading": Text {
+                        text: "• " + item.eta-text;
+                        font-size: 11.5px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
+                    if item.active-chunks > 1 && item.status == "downloading": GlassChip {
+                        text: item.active-chunks + "×";
+                        tone: "cyan";
+                        monospace: true;
+                    }
+
+                    if item.engine-label != "": Text {
+                        text: "• " + item.engine-label;
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
+                    if item.torrent-meta != "": Text {
+                        text: "• " + item.torrent-meta;
+                        font-size: 11px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
+                    if item.bitrate-text != "" && item.torrent-meta == "": Text {
+                        text: "• " + item.bitrate-text;
+                        font-size: 11px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Selectable Error Row when failed/error
+                if item.error != "": Rectangle {
+                    border-radius: 7px;
+                    background: Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.12 : 0.08);
+                    border-width: 1px;
+                    border-color: Theme.accent-rose.with-alpha(0.30);
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        TextInput {
+                            text: item.error;
+                            read-only: true;
+                            font-size: 11px;
+                            color: Theme.accent-rose;
+                            wrap: word-wrap;
+                            single-line: false;
+                            selection-background-color: Theme.accent-rose.with-alpha(0.30);
+                            changed has-focus => { root.card-error-focus-changed(item.id, self.has-focus); }
+                        }
+                    }
+                }
+            }
+
+            // Right Side Readout + Contextual Action Buttons (vertically centered)
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: 5px;
+                    alignment: center;
+
+                    Text {
+                        horizontal-stretch: 0;
+                        text: item.percent-text;
+                        font-size: 12px;
+                        font-weight: 700;
+                        font-family: Theme.font-mono;
+                        color: item.status == "completed" || item.status == "seeding"
+                            ? Theme.accent-emerald
+                            : (item.status == "failed" ? Theme.accent-rose : Theme.text-secondary);
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
+
+                    // Verify in App (when verification needed)
+                    if item.can-verify: GlassButton {
+                        text: Tr.dl-card-verify-in-app;
+                        tone: "amber";
+                        compact: true;
+                        clicked => { root.verify-in-app(item.id); }
+                    }
+
+                    // Move to Top (when queued)
+                    if item.status == "queued": IconButton {
+                        btn-size: 27px;
+                        icon-commands: "M12 19V5 M5 12l7-7 7 7";
+                        clicked => { root.move-to-top(item.id); }
+                    }
+
+                    // Pause (when downloading)
+                    if item.status == "downloading": IconButton {
+                        btn-size: 27px;
+                        icon-commands: "M6 4h4v16H6z M14 4h4v16h-4z";
+                        clicked => { root.pause-item(item.id); }
+                    }
+
+                    // Stop Seeding (when seeding)
+                    if item.status == "seeding": GlassButton {
+                        text: Tr.dl-card-stop-seeding;
+                        compact: true;
+                        clicked => { root.stop-seeding(item.id); }
+                    }
+
+                    // Resume (when paused)
+                    if item.status == "paused": IconButton {
+                        btn-size: 27px;
+                        icon-commands: "M5 3l14 9-14 9V3z";
+                        active: true;
+                        clicked => { root.resume-item(item.id); }
+                    }
+
+                    // Retry (when failed)
+                    if item.status == "failed": IconButton {
+                        btn-size: 27px;
+                        icon-commands: "M1 4v6h6 M23 20v-6h-6 M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15";
+                        active: true;
+                        clicked => { root.retry-item(item.id); }
+                    }
+
+                    // Open File (when completed)
+                    if item.status == "completed": IconButton {
+                        btn-size: 27px;
+                        icon-commands: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6 M15 3h6v6 M10 14L21 3";
+                        clicked => { root.open-file(item.id); }
+                    }
+
+                    // Open Extracted Folder
+                    if item.has-extracted-dir: GlassButton {
+                        text: Tr.dl-card-extracted;
+                        tone: "cyan";
+                        compact: true;
+                        clicked => { root.open-extracted(item.id); }
+                    }
+
+                    // Inspect toggle
+                    IconButton {
+                        btn-size: 27px;
+                        active: item.is-selected;
+                        icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01";
+                        clicked => { root.select-item(item.id); }
+                    }
+
+                    // Reveal Folder
+                    IconButton {
+                        btn-size: 27px;
+                        icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
+                        clicked => { root.open-folder(item.id); }
+                    }
+
+                    // Cancel / Remove (2-click armed confirm for active items; Shift+Click skips confirmation)
+                    if item.confirm-cancel: DangerButton {
+                        text: Tr.dl-card-cancel-confirm;
+                        armed: true;
+                        compact: true;
+                        clicked => { root.cancel-item(item.id, false); }
+                    }
+                    if !item.confirm-cancel: IconButton {
+                        btn-size: 27px;
+                        danger: true;
+                        split-shift-click: true;
+                        icon-commands: "M18 6L6 18 M6 6l12 12";
+                        clicked => { root.cancel-item(item.id, false); }
+                        shift-clicked => { root.cancel-item(item.id, true); }
+                    }
+                }
+            }
+        }
+
+        // ── Progress Track + Proportional Multi-Chunk Mini Strip ──────────
+        VerticalLayout {
+            spacing: 4px;
+
+            ProgressTrack {
+                progress: item.progress;
+                indeterminate: item.status == "extracting" || (item.status == "downloading" && item.progress <= 0.001 && item.is-live);
+                active-glow: item.status == "downloading";
+                tone:
+                    item.status == "completed" || item.status == "seeding" ? "emerald" :
+                    item.status == "failed"     ? "rose" :
+                    item.status == "extracting" ? "purple" :
+                    item.status == "paused"     ? "amber" :
+                                                  "cyan";
+                track-height: Theme.compact-density ? 5px : 6px;
+            }
+
+            if item.chunks.length > 0 && (item.status == "downloading" || item.status == "paused"): ChunkStrip {
+                chunks: item.chunks;
+            }
+        }
+    }
+}
+
+export component DownloadsView inherits VerticalLayout {
+    in property <[DownloadRow]> downloads: [];
+    in property <int> total-downloads-count: 0;
+    in property <string> status-filter: "all";
+    in property <string> active-category: "all";
+    in property <string> active-category-label: "";
+    in property <string> queue-summary-text: "";
+    in-out property <string> search-query: "";
+    in property <string> sort-mode: "queue";
+
+    in property <int> active-count: 0;
+    in property <int> queued-count: 0;
+    in property <int> paused-count: 0;
+    in property <int> completed-count: 0;
+    in property <int> failed-count: 0;
+    in property <bool> clear-done-armed: false;
+    in property <length> pane-width: 1000px;
+    out property <bool> search-has-focus: search-box.has-focus;
+
+    callback set-status-filter(string);
+    callback clear-category-filter;
+    callback search-changed(string);
+    callback set-sort-mode(string);
+    callback retry-failed-all;
+    callback start-all;
+    callback pause-all;
+    callback clear-done;
+    callback reset-all-filters;
+    callback paste-from-clipboard;
+    callback open-import-dialog;
+    callback open-command-palette;
+
+    // Row actions
+    callback select-download(string);
+    callback pause-download(string);
+    callback resume-download(string);
+    callback retry-download(string);
+    callback stop-seeding(string);
+    callback cancel-download(string, bool);
+    callback move-to-top(string);
+    callback open-file(string);
+    callback open-extracted(string);
+    callback open-folder(string);
+    callback verify-in-app(string);
+    callback open-quotas;
+    callback open-archive-password(string);
+    callback open-context-menu(string, length, length);
+    callback open-stage-context-menu(length, length);
+    callback card-error-focus-changed(string, bool);
+
+    public function focus-search() {
+        search-box.focus-input();
+    }
+
+    property <bool> narrow-toolbar: root.pane-width < 680px;
+
+    spacing: 10px;
+
+    // ── Top Filter Pills Row ──────────────────────────────────────────────
+    FlexboxLayout {
+        spacing-horizontal: 6px;
+        spacing-vertical: 6px;
+        alignment: start;
+
+        GlassButton {
+            text: Tr.dl-filter-all;
+            compact: true;
+            active: root.status-filter == "all";
+            clicked => { root.set-status-filter("all"); }
+        }
+        GlassButton {
+            text: Tr.dl-filter-active;
+            badge: root.active-count > 0 ? root.active-count : "";
+            compact: true;
+            active: root.status-filter == "active";
+            clicked => { root.set-status-filter("active"); }
+        }
+        GlassButton {
+            text: Tr.dl-filter-queued;
+            badge: root.queued-count > 0 ? root.queued-count : "";
+            compact: true;
+            active: root.status-filter == "queued";
+            clicked => { root.set-status-filter("queued"); }
+        }
+        GlassButton {
+            text: Tr.dl-filter-paused;
+            badge: root.paused-count > 0 ? root.paused-count : "";
+            compact: true;
+            active: root.status-filter == "paused";
+            clicked => { root.set-status-filter("paused"); }
+        }
+        GlassButton {
+            text: Tr.dl-filter-completed;
+            badge: root.completed-count > 0 ? root.completed-count : "";
+            compact: true;
+            active: root.status-filter == "completed";
+            clicked => { root.set-status-filter("completed"); }
+        }
+        GlassButton {
+            text: Tr.dl-filter-failed;
+            badge: root.failed-count > 0 ? root.failed-count : "";
+            compact: true;
+            active: root.status-filter == "failed";
+            clicked => { root.set-status-filter("failed"); }
+        }
+
+        if root.active-category != "all": GlassChip {
+            text: root.active-category-label != "" ? root.active-category-label : root.active-category;
+            tone: "indigo";
+            dismissible: true;
+            dismissed => { root.clear-category-filter(); }
+        }
+
+        if root.queue-summary-text != "": GlassChip {
+            text: root.queue-summary-text;
+            tone: "cyan";
+            monospace: true;
+        }
+    }
+
+    // ── Search, Sort & Queue Action Bar (splits cleanly into 2 rows when narrow) ──
+    VerticalLayout {
+        spacing: 7px;
+
+        HorizontalLayout {
+            spacing: 7px;
+            alignment: stretch;
+
+            search-box := GlassTextInput {
+                horizontal-stretch: 1;
+                min-width: 140px;
+                compact: true;
+                text <=> root.search-query;
+                placeholder: Tr.dl-search-placeholder;
+                leading-icon-commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+                edited(q) => { root.search-changed(q); }
+            }
+
+            DropdownCycleButton {
+                horizontal-stretch: 0;
+                compact: true;
+                width: 132px;
+                current-value: root.sort-mode;
+                display-label:
+                    root.sort-mode == "active" ? Tr.dl-sort-active :
+                    root.sort-mode == "newest" ? Tr.dl-sort-newest :
+                    root.sort-mode == "name"   ? Tr.dl-sort-name :
+                    root.sort-mode == "size"   ? Tr.dl-sort-size :
+                                                 Tr.dl-sort-queue;
+                options: ["queue", "active", "newest", "name", "size"];
+                option-labels: [
+                    Tr.dl-sort-queue, Tr.dl-sort-active, Tr.dl-sort-newest,
+                    Tr.dl-sort-name, Tr.dl-sort-size
+                ];
+                selected(v) => { root.set-sort-mode(v); }
+            }
+
+            if !root.narrow-toolbar && root.failed-count > 0: GlassButton {
+                text: Tr.dl-retry-failed + " (" + root.failed-count + ")";
+                tone: "amber";
+                compact: true;
+                clicked => { root.retry-failed-all(); }
+            }
+
+            if !root.narrow-toolbar && (root.paused-count > 0 || root.queued-count > 0): GlassButton {
+                text: Tr.dl-start-all;
+                tone: "cyan";
+                compact: true;
+                clicked => { root.start-all(); }
+            }
+
+            if !root.narrow-toolbar && root.active-count > 0: GlassButton {
+                text: Tr.dl-pause-all;
+                compact: true;
+                clicked => { root.pause-all(); }
+            }
+
+            if !root.narrow-toolbar && root.completed-count > 0: DangerButton {
+                text: root.clear-done-armed ? Tr.dl-confirm-clear-done : Tr.dl-clear-done;
+                armed: root.clear-done-armed;
+                compact: true;
+                clicked => { root.clear-done(); }
+            }
+        }
+
+        if root.narrow-toolbar && (root.failed-count > 0 || root.paused-count > 0 || root.queued-count > 0 || root.active-count > 0 || root.completed-count > 0): FlexboxLayout {
+            spacing-horizontal: 6px;
+            spacing-vertical: 6px;
+            alignment: start;
+
+            if root.failed-count > 0: GlassButton {
+                text: Tr.dl-retry-failed + " (" + root.failed-count + ")";
+                tone: "amber";
+                compact: true;
+                clicked => { root.retry-failed-all(); }
+            }
+
+            if root.paused-count > 0 || root.queued-count > 0: GlassButton {
+                text: Tr.dl-start-all;
+                tone: "cyan";
+                compact: true;
+                clicked => { root.start-all(); }
+            }
+
+            if root.active-count > 0: GlassButton {
+                text: Tr.dl-pause-all;
+                compact: true;
+                clicked => { root.pause-all(); }
+            }
+
+            if root.completed-count > 0: DangerButton {
+                text: root.clear-done-armed ? Tr.dl-confirm-clear-done : Tr.dl-clear-done;
+                armed: root.clear-done-armed;
+                compact: true;
+                clicked => { root.clear-done(); }
+            }
+        }
+    }
+
+    // ── Transfer List or Empty State ──────────────────────────────────────
+    if downloads.length > 0: GlassScrollView {
+        vertical-stretch: 1;
+        content-height: dl-list.preferred-height + 10px;
+
+        // Stage background right-click target for empty trailing area
+        TouchArea {
+            width: parent.width;
+            height: max(parent.height, dl-list.preferred-height + 10px);
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                    root.open-stage-context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
+        }
+
+        dl-list := VerticalLayout {
+            width: parent.width - 8px;
+            spacing: Theme.card-gap;
+            padding-bottom: 6px;
+
+            for item in root.downloads: DownloadCard {
+                item: item;
+                select-item(id) => { root.select-download(id); }
+                pause-item(id) => { root.pause-download(id); }
+                resume-item(id) => { root.resume-download(id); }
+                retry-item(id) => { root.retry-download(id); }
+                stop-seeding(id) => { root.stop-seeding(id); }
+                cancel-item(id, skip) => { root.cancel-download(id, skip); }
+                move-to-top(id) => { root.move-to-top(id); }
+                open-file(id) => { root.open-file(id); }
+                open-extracted(id) => { root.open-extracted(id); }
+                open-folder(id) => { root.open-folder(id); }
+                verify-in-app(id) => { root.verify-in-app(id); }
+                open-quotas => { root.open-quotas(); }
+                open-archive-password(id) => { root.open-archive-password(id); }
+                context-menu(id, x, y) => { root.open-context-menu(id, x, y); }
+                card-error-focus-changed(id, focused) => { root.card-error-focus-changed(id, focused); }
+            }
+        }
+    }
+
+    // ── Ready Empty State ─────────────────────────────────────────────────
+    if downloads.length == 0 && total-downloads-count == 0: Rectangle {
+        vertical-stretch: 1;
+
+        TouchArea {
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                    root.open-stage-context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
+        }
+
+        GlassSurface {
+            width: min(560px, parent.width - 24px);
+            height: empty-col.preferred-height + 48px;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2 - 12px);
+            surface-bg: Theme.card-bg;
+
+            empty-col := VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                alignment: center;
+
+                // Glowing icon emblem
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 54px;
+                        height: 54px;
+                        border-radius: 16px;
+                        background: Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.14 : 0.10);
+                        border-width: 1px;
+                        border-color: Theme.accent-cyan.with-alpha(0.38);
+                        drop-shadow-blur: 18px * Theme.glow-strength;
+                        drop-shadow-color: Theme.glow-cyan;
+
+                        VectorIcon {
+                            width: 26px;
+                            height: 26px;
+                            icon-color: Theme.accent-cyan;
+                            commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3";
+                        }
+                    }
+                }
+
+                Text {
+                    text: Tr.dl-empty-ready-title;
+                    font-size: 17px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: Tr.dl-empty-ready-desc;
+                    font-size: 12.5px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: center;
+
+                    GlowButton {
+                        text: Tr.common-paste-clipboard;
+                        clicked => { root.paste-from-clipboard(); }
+                    }
+                    GlassButton {
+                        text: Tr.common-import-links;
+                        clicked => { root.open-import-dialog(); }
+                    }
+                }
+
+                FlexboxLayout {
+                    spacing: 6px;
+                    alignment: center;
+
+                    GlassChip { text: "HTTP 32×"; tone: "cyan"; monospace: true; }
+                    GlassChip { text: "MEGA"; tone: "rose"; monospace: true; }
+                    GlassChip { text: "BitTorrent"; tone: "emerald"; monospace: true; }
+                    GlassChip { text: "yt-dlp"; tone: "pink"; monospace: true; }
+                    GlassChip { text: "Auto-Extract"; tone: "purple"; monospace: true; }
+                    GlassChip { text: "Ctrl+K"; tone: "indigo"; monospace: true; clickable: true; clicked => { root.open-command-palette(); } }
+                }
+            }
+        }
+    }
+
+    // ── Filtered Empty State ──────────────────────────────────────────────
+    if downloads.length == 0 && total-downloads-count > 0: Rectangle {
+        vertical-stretch: 1;
+
+        TouchArea {
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                    root.open-stage-context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
+        }
+
+        GlassSurface {
+            width: min(440px, parent.width - 24px);
+            height: filt-col.preferred-height + 40px;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2 - 12px);
+            surface-bg: Theme.card-bg;
+
+            filt-col := VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                alignment: center;
+
+                Text {
+                    text: Tr.dl-empty-filtered-title;
+                    font-size: 15.5px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: Tr.dl-empty-filtered-desc;
+                    font-size: 12.5px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    GlowButton {
+                        text: Tr.dl-empty-show-all;
+                        clicked => { root.reset-all-filters(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Completed / History View ──────────────────────────────────────────────
+export component HistoryView inherits VerticalLayout {
+    in property <[DownloadRow]> items: [];
+    in property <int> total-history-count: 0;
+    in property <string> active-category: "all";
+    in property <string> active-category-label: "";
+    in-out property <string> search-query: "";
+    in property <string> sort-mode: "newest";
+    in property <bool> clear-history-armed: false;
+    in property <length> pane-width: 1000px;
+    out property <bool> search-has-focus: hist-search.has-focus;
+
+    callback clear-category-filter;
+    callback search-changed(string);
+    callback set-sort-mode(string);
+    callback open-download-dir;
+    callback clear-history;
+    callback reset-filters;
+
+    callback select-item(string);
+    callback open-file(string);
+    callback open-folder(string);
+    callback open-extracted(string);
+    callback redownload-item(string);
+    callback copy-url(string);
+    callback remove-item(string);
+    callback open-context-menu(string, length, length);
+
+    public function focus-search() {
+        hist-search.focus-input();
+    }
+
+    property <bool> narrow-toolbar: root.pane-width < 680px;
+
+    spacing: 10px;
+
+    // ── Header Toolbar (splits cleanly into 2 rows when narrow) ───────────
+    VerticalLayout {
+        spacing: 7px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: stretch;
+
+            Text {
+                text: Tr.history-heading;
+                font-size: 16px;
+                font-weight: 750;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+
+            if root.active-category != "all": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlassChip {
+                    text: root.active-category-label != "" ? root.active-category-label : root.active-category;
+                    tone: "indigo";
+                    dismissible: true;
+                    dismissed => { root.clear-category-filter(); }
+                }
+            }
+
+            hist-search := GlassTextInput {
+                horizontal-stretch: 1;
+                min-width: 120px;
+                compact: true;
+                text <=> root.search-query;
+                placeholder: Tr.history-search-placeholder;
+                leading-icon-commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+                edited(q) => { root.search-changed(q); }
+            }
+
+            if !root.narrow-toolbar: DropdownCycleButton {
+                horizontal-stretch: 0;
+                compact: true;
+                width: 126px;
+                current-value: root.sort-mode;
+                display-label:
+                    root.sort-mode == "name" ? Tr.dl-sort-name :
+                    root.sort-mode == "size" ? Tr.dl-sort-size :
+                                               Tr.dl-sort-newest;
+                options: ["newest", "name", "size"];
+                option-labels: [Tr.dl-sort-newest, Tr.dl-sort-name, Tr.dl-sort-size];
+                selected(v) => { root.set-sort-mode(v); }
+            }
+
+            if !root.narrow-toolbar: GlassButton {
+                text: Tr.history-open-folder;
+                compact: true;
+                clicked => { root.open-download-dir(); }
+            }
+
+            if !root.narrow-toolbar && root.total-history-count > 0: DangerButton {
+                text: root.clear-history-armed ? Tr.history-confirm-clear : Tr.history-clear;
+                armed: root.clear-history-armed;
+                compact: true;
+                clicked => { root.clear-history(); }
+            }
+        }
+
+        if root.narrow-toolbar: FlexboxLayout {
+            spacing-horizontal: 6px;
+            spacing-vertical: 6px;
+            alignment: start;
+
+            DropdownCycleButton {
+                horizontal-stretch: 0;
+                compact: true;
+                width: 126px;
+                current-value: root.sort-mode;
+                display-label:
+                    root.sort-mode == "name" ? Tr.dl-sort-name :
+                    root.sort-mode == "size" ? Tr.dl-sort-size :
+                                               Tr.dl-sort-newest;
+                options: ["newest", "name", "size"];
+                option-labels: [Tr.dl-sort-newest, Tr.dl-sort-name, Tr.dl-sort-size];
+                selected(v) => { root.set-sort-mode(v); }
+            }
+
+            GlassButton {
+                text: Tr.history-open-folder;
+                compact: true;
+                clicked => { root.open-download-dir(); }
+            }
+
+            if root.total-history-count > 0: DangerButton {
+                text: root.clear-history-armed ? Tr.history-confirm-clear : Tr.history-clear;
+                armed: root.clear-history-armed;
+                compact: true;
+                clicked => { root.clear-history(); }
+            }
+        }
+    }
+
+    // ── Completed List ────────────────────────────────────────────────────
+    if items.length > 0: GlassScrollView {
+        vertical-stretch: 1;
+        content-height: hist-col.preferred-height + 10px;
+
+        hist-col := VerticalLayout {
+            width: parent.width - 8px;
+            spacing: Theme.card-gap;
+
+            for item in root.items: GlassCard {
+                selected: item.is-selected;
+                hovered: hta.has-hover;
+                show-accent: true;
+                accent-color: Theme.accent-emerald;
+
+                hta := TouchArea {
+                    mouse-cursor: pointer;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                            root.open-context-menu(item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                    clicked => { root.select-item(item.id); }
+                    double-clicked => { root.open-file(item.id); }
+                }
+
+                HorizontalLayout {
+                    padding: Theme.card-pad;
+                    spacing: 11px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        CategoryIcon {
+                            category: item.category;
+                            box-size: Theme.compact-density ? 32px : 36px;
+                        }
+                    }
+
+                    VerticalLayout {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+
+                            Text {
+                                text: item.filename;
+                                font-size: 13px;
+                                font-weight: 650;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                min-width: 48px;
+                                overflow: elide;
+                            }
+
+                            GlassChip {
+                                text: item.status-label != "" ? item.status-label : Tr.dl-filter-completed;
+                                tone: "emerald";
+                            }
+
+                            if item.sha256 != "": GlassChip {
+                                text: "SHA-256";
+                                tone: "cyan";
+                                monospace: true;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+
+                            if item.size-summary != "": Text {
+                                text: item.size-summary;
+                                font-size: 11.5px;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-secondary;
+                            }
+                            if item.engine-label != "": Text {
+                                text: "• " + item.engine-label;
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                            if item.completed-at-text != "": Text {
+                                text: "• " + item.completed-at-text;
+                                font-size: 11.5px;
+                                color: Theme.text-muted;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: 5px;
+                            alignment: center;
+
+                            GlassButton {
+                                text: Tr.dl-card-open;
+                                compact: true;
+                                clicked => { root.open-file(item.id); }
+                            }
+
+                            if item.has-extracted-dir: GlassButton {
+                                text: Tr.dl-card-extracted;
+                                tone: "cyan";
+                                compact: true;
+                                clicked => { root.open-extracted(item.id); }
+                            }
+
+                            // Folder
+                            IconButton {
+                                icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
+                                clicked => { root.open-folder(item.id); }
+                            }
+
+                            // Inspect / SHA-256
+                            IconButton {
+                                active: item.is-selected;
+                                icon-commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z M9 12l2 2 4-4";
+                                clicked => { root.select-item(item.id); }
+                            }
+
+                            // Re-download
+                            IconButton {
+                                icon-commands: "M1 4v6h6 M23 20v-6h-6 M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15";
+                                clicked => { root.redownload-item(item.id); }
+                            }
+
+                            // Copy URL
+                            IconButton {
+                                icon-commands: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M9 2h6v4H9z";
+                                clicked => { root.copy-url(item.id); }
+                            }
+
+                            // Remove
+                            IconButton {
+                                danger: true;
+                                icon-commands: "M18 6L6 18 M6 6l12 12";
+                                clicked => { root.remove-item(item.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Empty States ──────────────────────────────────────────────────────
+    if items.length == 0: Rectangle {
+        vertical-stretch: 1;
+
+        GlassSurface {
+            width: min(460px, parent.width - 24px);
+            height: he-col.preferred-height + 42px;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2 - 12px);
+            surface-bg: Theme.card-bg;
+
+            he-col := VerticalLayout {
+                padding: 22px;
+                spacing: 10px;
+                alignment: center;
+
+                Text {
+                    text: root.total-history-count == 0 ? Tr.history-empty-title : Tr.history-empty-filtered-title;
+                    font-size: 15.5px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.total-history-count == 0 ? Tr.history-empty-desc : Tr.history-empty-filtered-desc;
+                    font-size: 12.5px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                if root.total-history-count > 0: HorizontalLayout {
+                    alignment: center;
+                    GlowButton {
+                        text: Tr.history-clear-filter;
+                        clicked => { root.reset-filters(); }
+                    }
+                }
+            }
+        }
+    }
+}

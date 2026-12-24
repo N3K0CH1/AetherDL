@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Universal Omnibar with Animated Scan-Beam & State-Adaptive CTAs
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { GlassSurface, VectorIcon, IconButton, GlassButton, GlowButton, GlassChip } from "widgets.slint";
+
+export component Omnibar inherits GlassSurface {
+    in-out property <string> text: "";
+    in property <int> analyzing-count: 0;
+    in property <string> analyzing-text: "";
+    in property <length> pane-width: 1000px;
+    out property <bool> has-focus: omni-input.has-focus;
+
+    callback grab-links(string);
+    callback download-now(string);
+    callback paste-and-grab;
+    callback open-import-dialog;
+    callback open-batch-modal;
+
+    public function focus-input() {
+        omni-input.focus();
+    }
+
+    property <float> beam-phase: analyzing-count > 0 ? mod(animation-tick() / 1300ms, 1.0) : 0.0;
+    property <bool> compact-actions: root.pane-width < 680px;
+
+    height: 48px;
+    corner-radius: 14px;
+    surface-bg: Theme.card-bg;
+    surface-border: omni-input.has-focus
+        ? Theme.accent-cyan.with-alpha(0.75)
+        : Theme.border-card;
+    drop-shadow-blur: omni-input.has-focus ? (16px * Theme.glow-strength) : 8px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-color: omni-input.has-focus ? Theme.glow-cyan : Theme.shadow-soft;
+
+    // Animated top cyan -> pink scan-beam while analyzing links
+    if analyzing-count > 0: Rectangle {
+        x: (parent.width + parent.width * 0.40) * root.beam-phase - parent.width * 0.40;
+        y: 0px;
+        width: parent.width * 0.40;
+        height: 2px;
+        background: Theme.scan-beam-grad;
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 8px;
+        alignment: stretch;
+
+        // Leading link icon
+        VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                width: 16px;
+                height: 16px;
+                icon-color: omni-input.has-focus ? Theme.accent-cyan : Theme.text-muted;
+                commands: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71";
+            }
+        }
+
+        // URL Text Input + Placeholder
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "": Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: Tr.omnibar-placeholder;
+                font-size: 12.5px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            omni-input := TextInput {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                font-size: 12.5px;
+                color: Theme.text-primary;
+                selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                selection-foreground-color: Theme.text-primary;
+                vertical-alignment: center;
+                single-line: true;
+
+                accepted => {
+                    if (root.text != "") {
+                        root.grab-links(root.text);
+                    }
+                }
+            }
+        }
+
+        // Clear button when non-empty
+        if root.text != "": VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                background: clr-ta.has-hover ? Theme.pill-hover : transparent;
+                Text {
+                    text: "×";
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                clr-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.text = ""; }
+                }
+            }
+        }
+
+        // Analyzing count pill
+        if analyzing-count > 0: VerticalLayout {
+            alignment: center;
+            GlassChip {
+                text: analyzing-text != "" ? analyzing-text : ("Probing " + analyzing-count + "…");
+                tone: "cyan";
+            }
+        }
+
+        // Import file (.txt / .torrent) icon button (Ctrl+I)
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                btn-size: 31px;
+                icon-commands: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M12 18v-6 M9 15l3-3 3 3";
+                clicked => { root.open-import-dialog(); }
+            }
+        }
+
+        // Batch Pattern Generator icon button (Ctrl+B)
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                btn-size: 31px;
+                icon-commands: "M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z";
+                clicked => { root.open-batch-modal(); }
+            }
+        }
+
+        // State-adaptive actions:
+        // Empty => "Paste & Grab" primary glow CTA (compact icon when narrow)
+        if root.text == "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            if !root.compact-actions: GlowButton {
+                text: Tr.omnibar-paste-grab;
+                clicked => { root.paste-and-grab(); }
+            }
+            if root.compact-actions: Rectangle {
+                width: 34px;
+                height: 31px;
+                border-radius: 9px;
+                background: pg-ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient;
+                border-width: 1px;
+                border-color: rgba(255, 255, 255, 0.24);
+                drop-shadow-blur: (pg-ta.has-hover ? 16px : 10px) * Theme.glow-strength;
+                drop-shadow-color: Theme.glow-cyan;
+                VectorIcon {
+                    width: 15px;
+                    height: 15px;
+                    icon-color: #ffffff;
+                    commands: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M9 2h6v4H9z";
+                }
+                pg-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.paste-and-grab(); }
+                }
+            }
+        }
+
+        // Non-empty => "Grab Links" + glowing "⚡ Download Now" CTA
+        if root.text != "": HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 6px;
+            alignment: center;
+
+            GlassButton {
+                compact: root.compact-actions;
+                text: Tr.omnibar-grab-links;
+                clicked => { root.grab-links(root.text); }
+            }
+
+            GlowButton {
+                compact: root.compact-actions;
+                text: "⚡ " + Tr.omnibar-download-now;
+                clicked => { root.download-now(root.text); }
+            }
+        }
+    }
+}

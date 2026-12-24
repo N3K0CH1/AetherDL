@@ -1,6 +1,8 @@
 {
-  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
-  "python.testing.unittestEnabled": true,
-  "python.testing.unittestArgs": ["-v", "-s", "tests", "-t", "."],
-  "files.exclude": { "**/__pycache__": true }
+  "rust-analyzer.cargo.allFeatures": false,
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.extraArgs": ["--all-targets", "--", "-D", "warnings"],
+  "files.exclude": {
+    "target/": true
+  }
 }

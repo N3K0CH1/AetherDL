@@ -1,6 +1,19 @@
 {
   "version": "0.2.0",
   "configurations": [
-    { "name": "AetherDL", "type": "debugpy", "request": "launch", "module": "aether_dl.main", "console": "integratedTerminal" }
+    {
+      "name": "AetherDL (Rust + Slint)",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": {
+        "args": ["build", "--bin=aether-dl", "--package=aether-app"],
+        "filter": {
+          "name": "aether-dl",
+          "kind": "bin"
+        }
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}"
+    }
   ]
 }

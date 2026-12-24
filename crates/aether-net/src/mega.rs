@@ -1,0 +1,3383 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+//! Native MEGA (`mega.nz` / `mega.co.nz`) link parser, JSON-RPC API client,
+//! seekable AES-128-CTR stream decryptor at arbitrary unaligned offsets,
+//! parallel multi-chunk streaming (up to 6 workers, bisection up to 48 chunks),
+//! HTTP 509 quota cooldown parsing, and crash-safe contiguous prefix truncation.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use aether_core::fs_io::{
+    ensure_disk_space, fast_preallocate, is_enospc, safe_replace, safe_unlink,
+    unique_target_filename, win_long_fs_path,
+};
+use aether_core::models::{infer_category, ChunkState, GrabbedItem, RouteSpec};
+use aether_core::quotas::parse_retry_after_header;
+use aether_core::security::{
+    is_loopback_url, is_valid_remote_http_url, redact_proxy_secrets, sanitize_filename,
+};
+use aes::Aes128;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use cipher::{BlockModeDecrypt, KeyInit, KeyIvInit, StreamCipher, StreamCipherSeek};
+use futures::StreamExt;
+use http::Method;
+use parking_lot::Mutex;
+use regex::Regex;
+use serde_json::{json, Value};
+use url::Url;
+
+use crate::archives::detect_archive_encryption;
+use crate::chunk_pool::ChunkPoolCoordinator;
+use crate::client::{
+    build_http_client, map_wreq_error, parse_content_range, send_with_redirects, HttpClientConfig,
+};
+use crate::http_engine::{EncryptionDetectedCallback, ProgressCallback, ProgressUpdate};
+use crate::limiter::{SpeedMeter, TokenBucketLimiter};
+use crate::{CancelToken, NetError, NetResult, DEFAULT_USER_AGENT};
+
+pub const MEGA_API_URL: &str = "https://g.api.mega.co.nz/cs";
+pub const MEGA_FOLDER_MAX_ITEMS: usize = 500;
+pub const MEGA_MULTI_CHUNK_THRESHOLD: u64 = 2 * 1024 * 1024;
+pub const MEGA_MAX_PARALLEL_WORKERS: usize = 6;
+pub const MEGA_MAX_BISECT_CHUNKS: usize = 48;
+
+type Aes128Ctr = ctr::Ctr128BE<Aes128>;
+type Aes128CbcDec = cbc::Decryptor<Aes128>;
+type Aes128EcbDec = ecb::Decryptor<Aes128>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MegaLinkKind {
+    File,
+    Folder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MegaParsedUrl {
+    pub kind: MegaLinkKind,
+    pub id: String,
+    pub key: String,
+    pub node_id: String,
+}
+
+/// Parse modern (`/file/{id}#{key}`, `/folder/{id}#{key}[/file/{nid}]`) and legacy
+/// (`/#!{id}!{key}`, `/#F!{id}!{key}`) MEGA URLs.
+pub fn parse_mega_url(raw_url: &str) -> Option<MegaParsedUrl> {
+    static FILE_RE: OnceLock<Regex> = OnceLock::new();
+    static FOLDER_RE: OnceLock<Regex> = OnceLock::new();
+
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !(host == "mega.nz"
+        || host == "mega.co.nz"
+        || host.ends_with(".mega.nz")
+        || host.ends_with(".mega.co.nz"))
+    {
+        return None;
+    }
+
+    let path = parsed.path().trim_matches('/');
+    let frag = parsed.fragment().unwrap_or("").trim();
+    if frag.is_empty() {
+        return None;
+    }
+
+    let file_re = FILE_RE.get_or_init(|| Regex::new(r"^file/([A-Za-z0-9_-]+)$").unwrap());
+    if let Some(caps) = file_re.captures(path) {
+        let key = frag
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !key.is_empty() {
+            return Some(MegaParsedUrl {
+                kind: MegaLinkKind::File,
+                id: caps[1].to_string(),
+                key,
+                node_id: String::new(),
+            });
+        }
+    }
+
+    let folder_re = FOLDER_RE.get_or_init(|| Regex::new(r"^folder/([A-Za-z0-9_-]+)$").unwrap());
+    if let Some(caps) = folder_re.captures(path) {
+        let parts: Vec<&str> = frag.split('/').collect();
+        let key = parts
+            .first()
+            .copied()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let node_id = if parts.len() >= 3 && parts[1] == "file" {
+            parts[2].to_string()
+        } else {
+            String::new()
+        };
+        if !key.is_empty() {
+            return Some(MegaParsedUrl {
+                kind: MegaLinkKind::Folder,
+                id: caps[1].to_string(),
+                key,
+                node_id,
+            });
+        }
+    }
+
+    // Legacy: /#!{id}!{key} or /#F!{id}!{key}
+    if let Some(rest) = frag.strip_prefix('!') {
+        let segs: Vec<&str> = rest.split('!').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 2 {
+            return Some(MegaParsedUrl {
+                kind: MegaLinkKind::File,
+                id: segs[0].to_string(),
+                key: segs[1].to_string(),
+                node_id: String::new(),
+            });
+        }
+    } else if let Some(rest) = frag.strip_prefix("F!") {
+        let segs: Vec<&str> = rest.split('!').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 2 {
+            return Some(MegaParsedUrl {
+                kind: MegaLinkKind::Folder,
+                id: segs[0].to_string(),
+                key: segs[1].to_string(),
+                node_id: String::new(),
+            });
+        }
+    }
+
+    None
+}
+
+/// Decode MEGA unpadded URL-safe Base64 (tolerating optional trailing `=`).
+pub fn mega_b64decode(s: &str) -> NetResult<Vec<u8>> {
+    let clean = s
+        .trim()
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_");
+    URL_SAFE_NO_PAD
+        .decode(clean.as_bytes())
+        .map_err(|e| NetError::MegaPermanent(format!("Invalid MEGA Base64 key: {e}")))
+}
+
+/// Encode bytes into MEGA unpadded URL-safe Base64.
+pub fn mega_b64encode(data: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(data)
+}
+
+/// Split a 32-byte MEGA file key into `(16-byte AES-128 key, 8-byte IV nonce)`.
+pub fn split_file_key(raw_key: &[u8]) -> NetResult<([u8; 16], [u8; 8])> {
+    if raw_key.len() < 32 {
+        return Err(NetError::MegaPermanent(
+            "Invalid MEGA file key length (expected >= 32 bytes)".into(),
+        ));
+    }
+    let mut aes_key = [0u8; 16];
+    for i in 0..16 {
+        aes_key[i] = raw_key[i] ^ raw_key[i + 16];
+    }
+    let mut iv_nonce = [0u8; 8];
+    iv_nonce.copy_from_slice(&raw_key[16..24]);
+    Ok((aes_key, iv_nonce))
+}
+
+/// Decrypt a MEGA node key using AES-128-ECB (input length must be a non-zero multiple of 16).
+pub fn aes_ecb_decrypt(data: &[u8], key: &[u8; 16]) -> NetResult<Vec<u8>> {
+    if data.is_empty() || !data.len().is_multiple_of(16) {
+        return Err(NetError::MegaPermanent(
+            "Invalid AES-128-ECB ciphertext block length".into(),
+        ));
+    }
+    let mut out = data.to_vec();
+    let mut dec = Aes128EcbDec::new(key.into());
+    for chunk in out.as_chunks_mut::<16>().0 {
+        let mut block = aes::Block::default();
+        block.copy_from_slice(chunk);
+        dec.decrypt_block(&mut block);
+        chunk.copy_from_slice(&block);
+    }
+    Ok(out)
+}
+
+/// Decrypt a MEGA attribute payload (`MEGA{...}`) using AES-128-CBC with zero IV.
+pub fn decrypt_attr(attr_b64: &str, aes_key: &[u8; 16]) -> NetResult<Value> {
+    let mut raw = mega_b64decode(attr_b64)?;
+    if raw.is_empty() || !raw.len().is_multiple_of(16) {
+        return Err(NetError::MegaPermanent(
+            "Invalid MEGA attribute ciphertext length".into(),
+        ));
+    }
+    let iv = [0u8; 16];
+    let mut dec = Aes128CbcDec::new(aes_key.into(), &iv.into());
+    for chunk in raw.as_chunks_mut::<16>().0 {
+        let mut block = aes::Block::default();
+        block.copy_from_slice(chunk);
+        dec.decrypt_block(&mut block);
+        chunk.copy_from_slice(&block);
+    }
+    while raw.last() == Some(&0) {
+        raw.pop();
+    }
+    if !raw.starts_with(b"MEGA") {
+        return Err(NetError::MegaPermanent(
+            "Failed to decrypt MEGA metadata (wrong key)".into(),
+        ));
+    }
+    let json_slice = &raw[4..];
+    let trimmed = match json_slice.iter().rposition(|&b| b == b'}') {
+        Some(end) => &json_slice[..=end],
+        None => json_slice,
+    };
+    serde_json::from_slice(trimmed)
+        .map_err(|e| NetError::MegaPermanent(format!("Invalid MEGA attribute JSON: {e}")))
+}
+
+/// Seekable AES-128-CTR decryptor supporting arbitrary unaligned byte offsets.
+pub struct MegaCtrDecryptor {
+    cipher: Aes128Ctr,
+}
+
+impl MegaCtrDecryptor {
+    /// Decrypt/encrypt `buf` in-place from the current stream offset.
+    pub fn apply_keystream(&mut self, buf: &mut [u8]) {
+        self.cipher.apply_keystream(buf);
+    }
+
+    /// Decrypt `src` into a newly allocated plaintext `Vec<u8>`.
+    pub fn decrypt_copy(&mut self, src: &[u8]) -> Vec<u8> {
+        let mut out = src.to_vec();
+        self.cipher.apply_keystream(&mut out);
+        out
+    }
+}
+
+/// Create a seekable AES-128-CTR decryptor positioned at exact byte `offset` (aligned or unaligned).
+pub fn make_ctr_keystream(
+    aes_key: &[u8; 16],
+    iv_nonce: &[u8; 8],
+    offset: u64,
+) -> MegaCtrDecryptor {
+    let mut initial_iv = [0u8; 16];
+    initial_iv[..8].copy_from_slice(iv_nonce);
+    let mut cipher = Aes128Ctr::new(aes_key.into(), &initial_iv.into());
+    if offset > 0 {
+        cipher.seek(offset);
+    }
+    MegaCtrDecryptor { cipher }
+}
+
+fn api_error_message(code: i64) -> &'static str {
+    match code {
+        -2 => "Invalid MEGA link or missing key.",
+        -3 => "Temporary MEGA server congestion — retry shortly.",
+        -4 => "MEGA API rate limit reached — wait a moment.",
+        -9 => "File or folder no longer exists on MEGA.",
+        -11 => "Access denied by MEGA.",
+        -14 => "MEGA decryption key mismatch.",
+        -16 => "This MEGA account or link has been suspended.",
+        -17 => "MEGA quota limit exceeded.",
+        -18 => "Resource temporarily unavailable on MEGA.",
+        _ => "MEGA API returned an error.",
+    }
+}
+
+fn check_mega_api_code(code: i64) -> NetResult<()> {
+    if code >= 0 {
+        return Ok(());
+    }
+    if code == -17 {
+        return Err(NetError::MegaQuotaExceeded {
+            wait_seconds: 3600.0,
+            exact: false,
+        });
+    }
+    if matches!(code, -2 | -9 | -11 | -14 | -16) {
+        return Err(NetError::MegaPermanent(api_error_message(code).into()));
+    }
+    Err(NetError::Other(format!(
+        "{} (code {code})",
+        api_error_message(code)
+    )))
+}
+
+async fn mega_api_call(
+    payload: &Value,
+    query_params: &[(&str, &str)],
+    route: &RouteSpec,
+    api_base: &str,
+) -> NetResult<Value> {
+    let mut url = Url::parse(api_base)
+        .map_err(|e| NetError::Other(format!("Invalid MEGA API URL: {e}")))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        for (k, v) in query_params {
+            qp.append_pair(k, v);
+        }
+    }
+    let url_str = url.to_string();
+    let mut cfg = HttpClientConfig::for_target(
+        &url_str,
+        route.proxy_url.as_deref(),
+        route.local_address.as_deref(),
+    );
+    cfg.connect_timeout = Duration::from_secs(6);
+    cfg.read_timeout = Some(Duration::from_secs(12));
+    cfg.identity_encoding = false;
+    let client = build_http_client(&cfg)?;
+
+    let resp = client
+        .post(&url_str)
+        .header("User-Agent", DEFAULT_USER_AGENT)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| map_wreq_error(e, cfg.proxy_url.as_deref()))?;
+
+    let status = resp.status().as_u16();
+    if status == 509 {
+        let mega_tl = resp
+            .headers()
+            .get("x-mega-time-left")
+            .and_then(|v| v.to_str().ok());
+        let retry_after = resp
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok());
+        let (wait_seconds, exact) = parse_retry_after_header(mega_tl, retry_after);
+        return Err(NetError::MegaQuotaExceeded {
+            wait_seconds,
+            exact,
+        });
+    }
+    if status == 407 && cfg.proxy_url.is_some() {
+        return Err(NetError::ProxyTransport(
+            "HTTP 407 Proxy Authentication Required".into(),
+        ));
+    }
+    if status >= 400 {
+        return Err(NetError::Other(format!("MEGA API returned HTTP {status}")));
+    }
+
+    resp.json::<Value>().await.map_err(|e| {
+        NetError::Other(format!(
+            "Invalid JSON from MEGA API: {}",
+            redact_proxy_secrets(&e.to_string(), &[])
+        ))
+    })
+}
+
+/// Resolved file metadata returned by MEGA JSON-RPC `a=g`.
+#[derive(Debug, Clone)]
+pub struct MegaFileMeta {
+    pub filename: String,
+    pub size: u64,
+    pub dl_url: String,
+    pub aes_key: [u8; 16],
+    pub iv_nonce: [u8; 8],
+}
+
+/// Query MEGA API for file metadata and fresh encrypted HTTPS stream URL.
+pub async fn fetch_mega_file_download(
+    file_id: &str,
+    raw_key: &[u8],
+    folder_id: &str,
+    route: &RouteSpec,
+    api_url_override: Option<&str>,
+) -> NetResult<MegaFileMeta> {
+    let (aes_key, iv_nonce) = split_file_key(raw_key)?;
+    let (req_obj, params): (Value, Vec<(&str, &str)>) = if !folder_id.is_empty() {
+        (
+            json!([{"a": "g", "g": 1, "n": file_id}]),
+            vec![("id", "1"), ("n", folder_id)],
+        )
+    } else {
+        (json!([{"a": "g", "g": 1, "p": file_id}]), vec![("id", "1")])
+    };
+
+    let api_base = api_url_override.unwrap_or(MEGA_API_URL);
+    let data = mega_api_call(&req_obj, &params, route, api_base).await?;
+
+    if let Some(code) = data.as_i64() {
+        check_mega_api_code(code)?;
+    }
+    let arr = data
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| NetError::Other("Unexpected response from MEGA API".into()))?;
+    let entry = &arr[0];
+    if let Some(code) = entry.as_i64() {
+        check_mega_api_code(code)?;
+    }
+    let dl_url = entry
+        .get("g")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| NetError::Other("MEGA API returned no download URL".into()))?
+        .to_string();
+    if !is_loopback_url(api_base) && !is_valid_remote_http_url(&dl_url) {
+        return Err(NetError::permanent_http(
+            403,
+            "Blocked untrusted or internal MEGA download URL",
+        ));
+    }
+    let attr_b64 = entry.get("at").and_then(|v| v.as_str()).unwrap_or("");
+    let attrs = decrypt_attr(attr_b64, &aes_key)?;
+    let raw_name = attrs
+        .get("n")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let fname = if raw_name.is_empty() {
+        sanitize_filename(&format!("mega_{file_id}"))
+    } else {
+        sanitize_filename(raw_name)
+    };
+    let size = entry.get("s").and_then(|v| v.as_u64()).unwrap_or(0);
+
+    Ok(MegaFileMeta {
+        filename: fname,
+        size,
+        dl_url,
+        aes_key,
+        iv_nonce,
+    })
+}
+
+/// Resolve a MEGA file or folder URL into `GrabbedItem`s (folder listing capped at 500 items).
+pub async fn resolve_mega_url(
+    url: &str,
+    route: &RouteSpec,
+    api_url_override: Option<&str>,
+) -> NetResult<Vec<GrabbedItem>> {
+    let Some(parsed) = parse_mega_url(url) else {
+        return Err(NetError::MegaPermanent(
+            "Missing MEGA decryption key (#...) or invalid link format.".into(),
+        ));
+    };
+    let raw_key = mega_b64decode(&parsed.key)?;
+
+    if parsed.kind == MegaLinkKind::File {
+        let meta =
+            fetch_mega_file_download(&parsed.id, &raw_key, "", route, api_url_override).await?;
+        let mut item = GrabbedItem::ready(url.to_string(), meta.filename.clone());
+        item.resolved_url = meta.dl_url;
+        item.package_name = "MEGA".into();
+        item.size_bytes = meta.size;
+        item.engine = "mega".into();
+        item.host_key = "mega".into();
+        item.category = infer_category(&meta.filename, "");
+        item.supports_range = true;
+        return Ok(vec![item]);
+    }
+
+    // Folder listing via `a=f`
+    if raw_key.len() < 16 {
+        return Err(NetError::MegaPermanent("Invalid MEGA folder key".into()));
+    }
+    let mut folder_key = [0u8; 16];
+    folder_key.copy_from_slice(&raw_key[..16]);
+
+    let api_base = api_url_override.unwrap_or(MEGA_API_URL);
+    let data = mega_api_call(
+        &json!([{"a": "f", "c": 1, "r": 1}]),
+        &[("id", "1"), ("n", &parsed.id)],
+        route,
+        api_base,
+    )
+    .await?;
+
+    if let Some(code) = data.as_i64() {
+        check_mega_api_code(code)?;
+    }
+    let entry = data
+        .as_array()
+        .and_then(|a| a.first())
+        .ok_or_else(|| NetError::Other("Unexpected MEGA folder response".into()))?;
+    if let Some(code) = entry.as_i64() {
+        check_mega_api_code(code)?;
+    }
+    if let Some(code) = entry.get("f").and_then(|v| v.as_i64()) {
+        check_mega_api_code(code)?;
+    }
+    let nodes = entry
+        .get("f")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let all_ids: HashSet<String> = nodes
+        .iter()
+        .filter_map(|n| n.get("h").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+
+    let mut folder_name = format!("MEGA ({})", parsed.id);
+    for node in &nodes {
+        if node.get("t").and_then(|v| v.as_i64()) != Some(1) {
+            continue;
+        }
+        let nid = node.get("h").and_then(|v| v.as_str()).unwrap_or("");
+        let raw_k = node.get("k").and_then(|v| v.as_str()).unwrap_or("");
+        let attr_b64 = node.get("a").and_then(|v| v.as_str()).unwrap_or("");
+        let parent_id = node.get("p").and_then(|v| v.as_str()).unwrap_or("");
+        let is_root = nid == parsed.id || !all_ids.contains(parent_id);
+        if let Some((_, attrs)) = decrypt_mega_folder_node(raw_k, attr_b64, &folder_key, false)
+            && let Some(n) = attrs.get("n").and_then(|v| v.as_str())
+        {
+            let clean = sanitize_filename(n);
+            if !clean.is_empty() {
+                folder_name = clean;
+                if is_root {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut total_files = 0usize;
+    let mut truncated = 0usize;
+    for node in &nodes {
+        if node.get("t").and_then(|v| v.as_i64()) != Some(0) {
+            continue;
+        }
+        let nid = node.get("h").and_then(|v| v.as_str()).unwrap_or("");
+        let raw_k = node.get("k").and_then(|v| v.as_str()).unwrap_or("");
+        let attr_b64 = node.get("a").and_then(|v| v.as_str()).unwrap_or("");
+        if nid.is_empty() || !raw_k.contains(':') {
+            continue;
+        }
+        if !parsed.node_id.is_empty() && nid != parsed.node_id {
+            continue;
+        }
+        total_files += 1;
+        if items.len() >= MEGA_FOLDER_MAX_ITEMS {
+            truncated += 1;
+            continue;
+        }
+        let Some((node_raw_key, attrs)) =
+            decrypt_mega_folder_node(raw_k, attr_b64, &folder_key, true)
+        else {
+            continue;
+        };
+        let fname = attrs
+            .get("n")
+            .and_then(|v| v.as_str())
+            .map(sanitize_filename)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("mega_{nid}.bin"));
+
+        let node_url = format!("https://mega.nz/file/{nid}#{}", mega_b64encode(&node_raw_key));
+        let mut item = GrabbedItem::ready(node_url, fname.clone());
+        item.resolved_url = format!("mega-node://{}/{nid}", parsed.id);
+        item.package_name = folder_name.clone();
+        item.size_bytes = node.get("s").and_then(|v| v.as_u64()).unwrap_or(0);
+        item.engine = "mega".into();
+        item.host_key = "mega".into();
+        item.category = infer_category(&fname, "");
+        item.supports_range = true;
+        items.push(item);
+    }
+
+    if truncated > 0 {
+        let mut notice = GrabbedItem::error(
+            url.to_string(),
+            format!(
+                "MEGA folder contains {total_files} files; staged the first {MEGA_FOLDER_MAX_ITEMS} files."
+            ),
+            false,
+        );
+        notice.filename = format!("+ {truncated} more files in folder (limit {MEGA_FOLDER_MAX_ITEMS})");
+        notice.package_name = folder_name;
+        notice.engine = "mega".into();
+        notice.host_key = "mega".into();
+        items.push(notice);
+    }
+
+    if items.is_empty() {
+        return Err(NetError::MegaPermanent(
+            "No downloadable files found in MEGA folder.".into(),
+        ));
+    }
+    Ok(items)
+}
+
+/// Iterate all `/`-delimited `<owner>:<enc_key>` pairs in a MEGA shared-folder node's `k` field,
+/// enforcing key length (`>= 32` for files, `>= 16` for folders), and return the candidate that
+/// validly decrypts the node's `a` attribute block.
+fn decrypt_mega_folder_node(
+    raw_k: &str,
+    attr_b64: &str,
+    folder_key: &[u8; 16],
+    is_file: bool,
+) -> Option<(Vec<u8>, Value)> {
+    let min_len = if is_file { 32 } else { 16 };
+    for pair in raw_k.split('/') {
+        let Some((_, enc_b64)) = pair.split_once(':') else {
+            continue;
+        };
+        let Ok(enc_bytes) = mega_b64decode(enc_b64) else {
+            continue;
+        };
+        let Ok(dec_key) = aes_ecb_decrypt(&enc_bytes, folder_key) else {
+            continue;
+        };
+        if dec_key.len() < min_len {
+            continue;
+        }
+        let aes_k = if is_file {
+            match split_file_key(&dec_key) {
+                Ok((k, _)) => k,
+                Err(_) => continue,
+            }
+        } else {
+            let mut k16 = [0u8; 16];
+            k16.copy_from_slice(&dec_key[..16]);
+            k16
+        };
+        if let Ok(attrs) = decrypt_attr(attr_b64, &aes_k) {
+            return Some((dec_key, attrs));
+        }
+    }
+    None
+}
+
+// ── Streaming Parallel & Single-Stream MEGA Downloader ─────────────────────────────────────
+
+pub struct MegaDownloadOptions {
+    pub download_id: String,
+    pub url: String,
+    pub resolved_url: String,
+    pub save_dir: PathBuf,
+    pub filename: String,
+    pub expected_size: u64,
+    pub max_chunks: usize,
+    pub route: RouteSpec,
+    pub limiter: Arc<TokenBucketLimiter>,
+    pub pause_token: CancelToken,
+    pub cancel_token: CancelToken,
+    pub on_progress: Option<ProgressCallback>,
+    pub on_encryption_detected: Option<EncryptionDetectedCallback>,
+    pub api_url_override: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MegaDownloadOutcome {
+    pub final_path: PathBuf,
+    pub filename: String,
+    pub total_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub password_protected: bool,
+    pub used_parallel: bool,
+}
+
+fn select_mega_flush_bytes(bytes_hint: u64, limiter: &TokenBucketLimiter) -> usize {
+    if limiter.is_throttled() {
+        64 * 1024
+    } else if bytes_hint >= 8 * 1024 * 1024 {
+        1024 * 1024
+    } else if bytes_hint >= 2 * 1024 * 1024 {
+        512 * 1024
+    } else {
+        256 * 1024
+    }
+}
+
+/// Return true if an error from `run_mega_parallel` must fast-fail in `stream_mega_file`
+/// without triggering a wasted MEGA API refresh or single-stream fallback.
+fn should_fast_fail_mega_parallel(err: &NetError) -> bool {
+    matches!(
+        err,
+        NetError::MegaQuotaExceeded { .. }
+            | NetError::MegaPermanent(_)
+            | NetError::InsufficientDiskSpace(_)
+            | NetError::PermanentHttp { .. }
+            | NetError::ProxyRequired(_)
+            | NetError::ProxyTransport(_)
+            | NetError::Cancelled
+            | NetError::Paused
+    )
+}
+
+/// Extract the highest-priority fatal/policy error from parallel MEGA worker errors
+/// so quota, disk-full, SSRF/permanent HTTP, and proxy errors take precedence over
+/// single-stream downshifts and generic transient errors.
+fn prioritize_mega_parallel_error(errors: &mut Vec<NetError>) -> Option<NetError> {
+    for pred in [
+        (|e: &NetError| matches!(e, NetError::MegaQuotaExceeded { .. })) as fn(&NetError) -> bool,
+        |e: &NetError| matches!(e, NetError::InsufficientDiskSpace(_)),
+        |e: &NetError| matches!(e, NetError::ProxyRequired(_)),
+        |e: &NetError| matches!(e, NetError::PermanentHttp { .. }),
+        |e: &NetError| matches!(e, NetError::MegaPermanent(_)),
+        |e: &NetError| matches!(e, NetError::ProxyTransport(_)),
+    ] {
+        if let Some(idx) = errors.iter().position(pred) {
+            return Some(errors.swap_remove(idx));
+        }
+    }
+    None
+}
+
+/// Resolve post-join parallel MEGA worker results into an early exit (`Some(NetResult<bool>)`)
+/// or `None` when all workers completed cleanly without cancel/pause/downshift/errors.
+fn resolve_mega_parallel_exit(
+    errors: &mut Vec<NetError>,
+    cancelled: bool,
+    paused: bool,
+    downshifted: bool,
+) -> Option<NetResult<bool>> {
+    if !cancelled && let Some(err) = prioritize_mega_parallel_error(errors) {
+        return Some(Err(err));
+    }
+    if cancelled {
+        return Some(Err(NetError::Cancelled));
+    }
+    if paused {
+        return Some(Err(NetError::Paused));
+    }
+    if downshifted {
+        return Some(Ok(false));
+    }
+    if !errors.is_empty() {
+        return Some(Err(errors.remove(0)));
+    }
+    None
+}
+
+/// Compute contiguous completed prefix starting at `base_offset` across sorted chunks.
+fn contiguous_prefix(base_offset: u64, chunks: &[ChunkState], total_size: u64) -> u64 {
+    let mut ordered = chunks.to_vec();
+    ordered.sort_by_key(|c| c.start);
+    let mut prefix = base_offset;
+    for ch in ordered {
+        if ch.start != prefix {
+            break;
+        }
+        prefix = ch.current.max(ch.start);
+        if ch.current <= ch.end {
+            break;
+        }
+    }
+    prefix.clamp(base_offset, total_size)
+}
+
+/// Download and AES-128-CTR decrypt a MEGA file with parallel multi-chunk streaming (up to 6
+/// workers, straggler bisection up to 48 chunks), single-stream fallback, HTTP 509 cooldown
+/// handling, and crash-safe contiguous prefix truncation on pause/509/downshift/error!
+pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownloadOutcome> {
+    let parsed = parse_mega_url(&opts.url)
+        .ok_or_else(|| NetError::MegaPermanent("Invalid MEGA URL".into()))?;
+    let raw_key = mega_b64decode(&parsed.key)?;
+
+    let mut folder_id = String::new();
+    let mut file_id = parsed.id.clone();
+    if let Some(rest) = opts.resolved_url.strip_prefix("mega-node://")
+        && let Some((fid, nid)) = rest.split_once('/') {
+            folder_id = fid.to_string();
+            file_id = nid.to_string();
+        }
+
+    let api_override = opts.api_url_override.as_deref();
+    let api_base = api_override.unwrap_or(MEGA_API_URL);
+    let mut url_is_fresh = false;
+    let (mut dl_url, mut total_size, aes_key, iv_nonce, initial_filename) = if (opts
+        .resolved_url
+        .starts_with("http://")
+        || opts.resolved_url.starts_with("https://"))
+        && opts.resolved_url != opts.url
+        && parse_mega_url(&opts.resolved_url).is_none()
+        && folder_id.is_empty()
+        && opts.expected_size > 0
+        && !opts.filename.is_empty()
+        && (is_loopback_url(api_base) || is_valid_remote_http_url(&opts.resolved_url))
+    {
+        let (k, iv) = split_file_key(&raw_key)?;
+        (
+            opts.resolved_url.clone(),
+            opts.expected_size,
+            k,
+            iv,
+            sanitize_filename(&opts.filename),
+        )
+    } else {
+        let meta =
+            fetch_mega_file_download(&file_id, &raw_key, &folder_id, &opts.route, api_override)
+                .await?;
+        url_is_fresh = true;
+        (
+            meta.dl_url,
+            meta.size,
+            meta.aes_key,
+            meta.iv_nonce,
+            meta.filename,
+        )
+    };
+
+    fs::create_dir_all(win_long_fs_path(&opts.save_dir))
+        .map_err(|e| NetError::Other(format!("Failed to create save_dir: {e}")))?;
+    let cand_target = opts.save_dir.join(&initial_filename);
+    let cand_part = aether_core::fs_io::part_path(&cand_target);
+    let can_resume = win_long_fs_path(&cand_part).exists()
+        && fs::metadata(win_long_fs_path(&cand_part))
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+    let (mut filename, mut target_path, part_path) = if can_resume {
+        (initial_filename, cand_target, cand_part)
+    } else {
+        let uniq = unique_target_filename(&opts.save_dir, &initial_filename);
+        let tp = opts.save_dir.join(&uniq);
+        (uniq, tp.clone(), aether_core::fs_io::part_path(&tp))
+    };
+
+    let existing_init = fs::metadata(win_long_fs_path(&part_path))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let existing_init = if total_size > 0 && existing_init > total_size {
+        0
+    } else {
+        existing_init
+    };
+
+    if total_size > 0 {
+        ensure_disk_space(&opts.save_dir, total_size, Some(&part_path))
+            .map_err(NetError::InsufficientDiskSpace)?;
+    }
+
+    if total_size > 0 && existing_init == total_size {
+        if opts.cancel_token.load(Ordering::Relaxed) {
+            return Err(NetError::Cancelled);
+        }
+        if opts.pause_token.load(Ordering::Relaxed) {
+            return Err(NetError::Paused);
+        }
+        if win_long_fs_path(&part_path).exists() {
+            if win_long_fs_path(&target_path).exists() && part_path != target_path {
+                filename = unique_target_filename(&opts.save_dir, &filename);
+                target_path = opts.save_dir.join(&filename);
+            }
+            safe_replace(&part_path, &target_path)
+                .map_err(|e| NetError::Other(format!("Failed to finalize MEGA file: {e}")))?;
+        }
+        return Ok(MegaDownloadOutcome {
+            final_path: target_path,
+            filename,
+            total_bytes: total_size,
+            downloaded_bytes: total_size,
+            password_protected: false,
+            used_parallel: false,
+        });
+    }
+
+    let password_protected = Arc::new(AtomicBool::new(false));
+    let should_stop = {
+        let p = opts.pause_token.clone();
+        let c = opts.cancel_token.clone();
+        move || p.load(Ordering::Relaxed) || c.load(Ordering::Relaxed)
+    };
+
+    let eff_parallel = opts.max_chunks.clamp(1, MEGA_MAX_PARALLEL_WORKERS);
+    let mut used_parallel = false;
+
+    if eff_parallel > 1
+        && total_size > 0
+        && total_size.saturating_sub(existing_init) >= MEGA_MULTI_CHUNK_THRESHOLD
+        && !should_stop()
+    {
+        match run_mega_parallel(
+            &opts,
+            &dl_url,
+            aes_key,
+            iv_nonce,
+            &part_path,
+            total_size,
+            existing_init,
+            eff_parallel,
+            &password_protected,
+        )
+        .await
+        {
+            Ok(true) => {
+                used_parallel = true;
+                if opts.cancel_token.load(Ordering::Relaxed) {
+                    return Err(NetError::Cancelled);
+                }
+                if opts.pause_token.load(Ordering::Relaxed) {
+                    return Err(NetError::Paused);
+                }
+                if win_long_fs_path(&target_path).exists() && part_path != target_path {
+                    filename = unique_target_filename(&opts.save_dir, &filename);
+                    target_path = opts.save_dir.join(&filename);
+                }
+                safe_replace(&part_path, &target_path)
+                    .map_err(|e| NetError::Other(format!("Failed to promote MEGA part: {e}")))?;
+                return Ok(MegaDownloadOutcome {
+                    final_path: target_path,
+                    filename,
+                    total_bytes: total_size,
+                    downloaded_bytes: total_size,
+                    password_protected: password_protected.load(Ordering::Relaxed),
+                    used_parallel,
+                });
+            }
+            Ok(false) => {
+                // Clean downshift to single-stream (contiguous prefix already truncated!)
+            }
+            Err(e) if should_fast_fail_mega_parallel(&e) => return Err(e),
+            Err(_) => {
+                // Refresh URL once before falling back to single-stream if API available
+                url_is_fresh = true;
+                match fetch_mega_file_download(
+                    &file_id,
+                    &raw_key,
+                    &folder_id,
+                    &opts.route,
+                    api_override,
+                )
+                .await
+                {
+                    Ok(meta) => {
+                        dl_url = meta.dl_url;
+                        if meta.size > 0 {
+                            total_size = meta.size;
+                        }
+                    }
+                    Err(e) if should_fast_fail_mega_parallel(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    // Single-stream AES-128-CTR fallback with Range resume
+    if let Err(e) = run_mega_single_stream(
+        &opts,
+        &dl_url,
+        aes_key,
+        iv_nonce,
+        &part_path,
+        total_size,
+        &password_protected,
+    )
+    .await
+    {
+        if !should_fast_fail_mega_parallel(&e) && !url_is_fresh && !should_stop() {
+            match fetch_mega_file_download(
+                &file_id,
+                &raw_key,
+                &folder_id,
+                &opts.route,
+                api_override,
+            )
+            .await
+            {
+                Ok(meta) => {
+                    dl_url = meta.dl_url;
+                    if meta.size > 0 {
+                        total_size = meta.size;
+                    }
+                    run_mega_single_stream(
+                        &opts,
+                        &dl_url,
+                        aes_key,
+                        iv_nonce,
+                        &part_path,
+                        total_size,
+                        &password_protected,
+                    )
+                    .await?;
+                }
+                Err(e2) if should_fast_fail_mega_parallel(&e2) => return Err(e2),
+                Err(_) => return Err(e),
+            }
+        } else {
+            return Err(e);
+        }
+    }
+
+    if opts.cancel_token.load(Ordering::Relaxed) {
+        return Err(NetError::Cancelled);
+    }
+    if opts.pause_token.load(Ordering::Relaxed) {
+        return Err(NetError::Paused);
+    }
+
+    if win_long_fs_path(&target_path).exists() && part_path != target_path {
+        filename = unique_target_filename(&opts.save_dir, &filename);
+        target_path = opts.save_dir.join(&filename);
+    }
+    safe_replace(&part_path, &target_path)
+        .map_err(|e| NetError::Other(format!("Failed to promote MEGA part: {e}")))?;
+
+    Ok(MegaDownloadOutcome {
+        final_path: target_path,
+        filename,
+        total_bytes: total_size,
+        downloaded_bytes: total_size,
+        password_protected: password_protected.load(Ordering::Relaxed),
+        used_parallel,
+    })
+}
+
+/// Clamp the requested MEGA parallel worker count to `[1, min(rem_total, usize::MAX)]`
+/// without `u64 -> usize` truncation wrap-around on 32-bit platforms (e.g., `4 GiB = 2^32`).
+fn clamp_mega_workers(num_workers: usize, rem_total: u64) -> usize {
+    if rem_total == 0 {
+        return 0;
+    }
+    num_workers.clamp(1, rem_total.min(usize::MAX as u64) as usize)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mega_parallel(
+    opts: &MegaDownloadOptions,
+    dl_url: &str,
+    aes_key: [u8; 16],
+    iv_nonce: [u8; 8],
+    part_path: &Path,
+    total_size: u64,
+    start_offset: u64,
+    num_workers: usize,
+    password_protected: &Arc<AtomicBool>,
+) -> NetResult<bool> {
+    let base_offset = start_offset.min(total_size);
+    let rem_total = total_size.saturating_sub(base_offset);
+    if rem_total == 0 {
+        return Ok(true);
+    }
+
+    let eff_workers = clamp_mega_workers(num_workers, rem_total);
+    let step = rem_total / eff_workers as u64;
+    let mut chunks = Vec::with_capacity(eff_workers);
+    for idx in 0..eff_workers {
+        let c_start = base_offset + (idx as u64) * step;
+        let c_end = if idx == eff_workers - 1 {
+            total_size - 1
+        } else {
+            c_start + step - 1
+        };
+        chunks.push(ChunkState {
+            id: idx as u32,
+            start: c_start,
+            end: c_end,
+            current: c_start,
+        });
+    }
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.create(true).read(true).write(true);
+    if base_offset == 0 {
+        open_opts.truncate(true);
+    }
+    let file = open_opts
+        .open(win_long_fs_path(part_path))
+        .map_err(|e| NetError::Other(format!("Failed to open MEGA part file: {e}")))?;
+
+    if let Err(e) = fast_preallocate(&file, total_size, false) {
+        let _ = file.set_len(base_offset);
+        if is_enospc(&e) {
+            return Err(NetError::InsufficientDiskSpace(
+                "Insufficient disk space preallocating MEGA download".into(),
+            ));
+        }
+        return Err(NetError::Other(format!("MEGA preallocate failed: {e}")));
+    }
+
+    let file = Arc::new(file);
+    let coord = Arc::new(ChunkPoolCoordinator::with_limits(
+        chunks,
+        0..eff_workers,
+        [],
+        MEGA_MULTI_CHUNK_THRESHOLD,
+        MEGA_MAX_BISECT_CHUNKS,
+    ));
+
+    let truncate_to_prefix = |file: &File, coord: &ChunkPoolCoordinator| -> u64 {
+        let snap = coord.snapshot_chunks();
+        let prefix = contiguous_prefix(base_offset, &snap, total_size);
+        let _ = file.set_len(prefix);
+        if let Some(ref cb) = opts.on_progress {
+            cb(ProgressUpdate {
+                downloaded_bytes: prefix,
+                total_bytes: total_size,
+                speed_bps: 0.0,
+                eta_seconds: 0,
+                chunks: Vec::new(),
+            });
+        }
+        prefix
+    };
+
+    let cfg = HttpClientConfig::for_target(
+        dl_url,
+        opts.route.proxy_url.as_deref(),
+        opts.route.local_address.as_deref(),
+    );
+    let client = match build_http_client(&cfg) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            truncate_to_prefix(&file, &coord);
+            return Err(e);
+        }
+    };
+
+    let abort_ev = Arc::new(AtomicBool::new(false));
+    let downshift_ev = Arc::new(AtomicBool::new(false));
+    let meter = Arc::new(Mutex::new(SpeedMeter::new()));
+    let head_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let head_done = Arc::new(AtomicBool::new(base_offset > 0));
+    let last_report = Arc::new(Mutex::new(Instant::now()));
+
+    let mut handles = Vec::with_capacity(eff_workers);
+    for worker_id in 0..eff_workers {
+        let client = client.clone();
+        let file = file.clone();
+        let coord = coord.clone();
+        let meter = meter.clone();
+        let head_buf = head_buf.clone();
+        let head_done = head_done.clone();
+        let last_report = last_report.clone();
+        let abort_ev = abort_ev.clone();
+        let downshift_ev = downshift_ev.clone();
+        let pause_tok = opts.pause_token.clone();
+        let cancel_tok = opts.cancel_token.clone();
+        let limiter = opts.limiter.clone();
+        let dl_url = dl_url.to_string();
+        let proxy_url = cfg.proxy_url.clone();
+        let on_progress = opts.on_progress.clone();
+        let on_enc = opts.on_encryption_detected.clone();
+        let pw_flag = password_protected.clone();
+        let fname_enc = opts.filename.clone();
+
+        handles.push(tokio::spawn(async move {
+            let w_stop = || {
+                pause_tok.load(Ordering::Relaxed)
+                    || cancel_tok.load(Ordering::Relaxed)
+                    || abort_ev.load(Ordering::Relaxed)
+                    || downshift_ev.load(Ordering::Relaxed)
+            };
+
+            let mut cur_chunk = Some(worker_id);
+            let mut result: NetResult<()> = Ok(());
+
+            while let Some(chunk_idx) = cur_chunk {
+                if w_stop() {
+                    break;
+                }
+
+                let mut w_try = 0u32;
+                let mut chunk_ok = false;
+
+                while w_try < 3 && !w_stop() {
+                    let Some((c_start, mut end, mut pos)) = coord.chunk_bounds(chunk_idx) else {
+                        chunk_ok = true;
+                        break;
+                    };
+                    if pos > end {
+                        chunk_ok = true;
+                        break;
+                    }
+                    let req_end = end;
+                    let mut dec = make_ctr_keystream(&aes_key, &iv_nonce, pos);
+                    let mut hdrs = HashMap::new();
+                    hdrs.insert("Range".into(), format!("bytes={pos}-{req_end}"));
+                    hdrs.insert("Accept-Encoding".into(), "identity".into());
+
+                    let send_res = send_with_redirects(
+                        &client,
+                        Method::GET,
+                        &dl_url,
+                        &hdrs,
+                        true,
+                        proxy_url.as_deref(),
+                        None,
+                    )
+                    .await;
+
+                    let rr = match send_res {
+                        Ok(r) => r,
+                        Err(e) if e.is_permanent() || e.is_proxy_transport() => {
+                            abort_ev.store(true, Ordering::Release);
+                            result = Err(e);
+                            break;
+                        }
+                        Err(e) => {
+                            if cancel_tok.load(Ordering::Relaxed)
+                                || pause_tok.load(Ordering::Relaxed)
+                            {
+                                break;
+                            }
+                            w_try += 1;
+                            if w_try >= 3 || w_stop() {
+                                abort_ev.store(true, Ordering::Release);
+                                result = Err(e);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(350 * w_try as u64)).await;
+                            continue;
+                        }
+                    };
+                    if pause_tok.load(Ordering::Relaxed)
+                        || cancel_tok.load(Ordering::Relaxed)
+                        || abort_ev.load(Ordering::Relaxed)
+                    {
+                        break;
+                    }
+
+                    let status = rr.response.status().as_u16();
+                    if status == 509 {
+                        let mega_tl = rr
+                            .response
+                            .headers()
+                            .get("x-mega-time-left")
+                            .and_then(|v| v.to_str().ok());
+                        let ra = rr
+                            .response
+                            .headers()
+                            .get(http::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok());
+                        let (wait_seconds, exact) = parse_retry_after_header(mega_tl, ra);
+                        abort_ev.store(true, Ordering::Release);
+                        result = Err(NetError::MegaQuotaExceeded {
+                            wait_seconds,
+                            exact,
+                        });
+                        break;
+                    }
+                    if status == 407 && proxy_url.is_some() {
+                        abort_ev.store(true, Ordering::Release);
+                        result = Err(NetError::ProxyTransport(
+                            "HTTP 407 Proxy Authentication Required".into(),
+                        ));
+                        break;
+                    }
+                    if status == 200 || status == 429 {
+                        downshift_ev.store(true, Ordering::Release);
+                        break;
+                    }
+                    if matches!(status, 502 | 503) {
+                        w_try += 1;
+                        if w_try < 3 && !w_stop() {
+                            tokio::time::sleep(Duration::from_millis(350 * w_try as u64)).await;
+                            continue;
+                        }
+                        downshift_ev.store(true, Ordering::Release);
+                        break;
+                    }
+                    if status != 206 {
+                        abort_ev.store(true, Ordering::Release);
+                        result = Err(NetError::Other(format!(
+                            "MEGA stream returned HTTP {status}"
+                        )));
+                        break;
+                    }
+                    let cr = rr
+                        .response
+                        .headers()
+                        .get(http::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    match parse_content_range(cr) {
+                        Some((cr_start, _, _)) if cr_start == pos => {}
+                        _ => {
+                            downshift_ev.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+
+                    if w_stop() {
+                        break;
+                    }
+                    let mut stream = rr.response.bytes_stream();
+                    let mut plain_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                    let mut last_flush = Instant::now();
+                    let mut cached_bver = coord.bisect_version();
+                    let mut stream_err: Option<NetError> = None;
+
+                    while !w_stop() {
+                        let Some(item) = stream.next().await else {
+                            break;
+                        };
+                        if w_stop() {
+                            break;
+                        }
+                        let enc_bytes = match item {
+                            Ok(b) => b,
+                            Err(e) => {
+                                stream_err = Some(map_wreq_error(e, proxy_url.as_deref()));
+                                break;
+                            }
+                        };
+                        if enc_bytes.is_empty() {
+                            continue;
+                        }
+
+                        let cur_bv = coord.bisect_version();
+                        if cur_bv != cached_bver {
+                            end = coord.chunk_end(chunk_idx);
+                            cached_bver = cur_bv;
+                        }
+                        let buffered_pos = pos + plain_buf.len() as u64;
+                        if buffered_pos > end {
+                            break;
+                        }
+                        let rem = (end - buffered_pos).saturating_add(1);
+                        let take = (enc_bytes.len() as u64).min(rem) as usize;
+                        if take == 0 {
+                            break;
+                        }
+
+                        limiter.consume_async(take as u64, w_stop).await;
+                        if w_stop() {
+                            break;
+                        }
+
+                        let start_off = plain_buf.len();
+                        plain_buf.extend_from_slice(&enc_bytes[..take]);
+                        dec.apply_keystream(&mut plain_buf[start_off..]);
+
+                        let transferred = pos.saturating_sub(c_start) + plain_buf.len() as u64;
+                        let flush_thresh = select_mega_flush_bytes(transferred, &limiter);
+                        if plain_buf.len() >= flush_thresh
+                            || last_flush.elapsed() >= Duration::from_millis(100)
+                            || pos + plain_buf.len() as u64 > end
+                        {
+                            let flush_res = coord.flush_coalesced_buffer(
+                                &file,
+                                chunk_idx,
+                                pos,
+                                &mut plain_buf,
+                                Some(&meter),
+                                Some(|prev_pos: u64, written: &[u8]| {
+                                    if chunk_idx == 0
+                                        && !head_done.load(Ordering::Relaxed)
+                                        && prev_pos < 8192
+                                    {
+                                        let mut hb = head_buf.lock();
+                                        if prev_pos == hb.len() as u64 {
+                                            let need = 8192usize.saturating_sub(hb.len());
+                                            hb.extend_from_slice(&written[..written.len().min(need)]);
+                                            if hb.len() >= 64 {
+                                                let enc_det =
+                                                    detect_archive_encryption(&hb, &[], total_size);
+                                                if enc_det == Some(true)
+                                                    && !pw_flag.swap(true, Ordering::AcqRel)
+                                                    && let Some(ref cb) = on_enc {
+                                                        cb(&fname_enc);
+                                                    }
+                                                if enc_det.is_some() || hb.len() >= 8192 {
+                                                    head_done.store(true, Ordering::Relaxed);
+                                                }
+                                            }
+                                        } else {
+                                            head_done.store(true, Ordering::Relaxed);
+                                        }
+                                    }
+                                }),
+                            );
+                            match flush_res {
+                                Ok((new_pos, new_end, finished)) => {
+                                    pos = new_pos;
+                                    end = new_end;
+                                    last_flush = Instant::now();
+                                    let mut lr = last_report.lock();
+                                    if lr.elapsed() >= Duration::from_millis(120) || finished {
+                                        *lr = Instant::now();
+                                        drop(lr);
+                                        if let Some(ref cb) = on_progress {
+                                            let done = base_offset + coord.total_downloaded();
+                                            let bps = meter.lock().sample();
+                                            let eta = if total_size > done && bps > 1.0 {
+                                                ((total_size - done) as f64 / bps) as u64
+                                            } else {
+                                                0
+                                            };
+                                            cb(ProgressUpdate {
+                                                downloaded_bytes: done,
+                                                total_bytes: total_size,
+                                                speed_bps: bps,
+                                                eta_seconds: eta,
+                                                chunks: coord.snapshot_chunks(),
+                                            });
+                                        }
+                                    }
+                                    if finished && end < req_end {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    abort_ev.store(true, Ordering::Release);
+                                    stream_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if !plain_buf.is_empty() {
+                        match coord.flush_coalesced_buffer::<fn(u64, &[u8])>(
+                            &file,
+                            chunk_idx,
+                            pos,
+                            &mut plain_buf,
+                            Some(&meter),
+                            None,
+                        ) {
+                            Ok((new_pos, _, _)) => {
+                                pos = new_pos;
+                            }
+                            Err(e) => {
+                                abort_ev.store(true, Ordering::Release);
+                                if stream_err.is_none()
+                                    || matches!(e, NetError::InsufficientDiskSpace(_))
+                                {
+                                    stream_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(e) = stream_err {
+                        if matches!(
+                            e,
+                            NetError::InsufficientDiskSpace(_) | NetError::ProxyTransport(_)
+                        ) {
+                            abort_ev.store(true, Ordering::Release);
+                            result = Err(e);
+                            break;
+                        }
+                        if w_stop() {
+                            if !cancel_tok.load(Ordering::Relaxed)
+                                && !pause_tok.load(Ordering::Relaxed)
+                            {
+                                result = Err(e);
+                            }
+                            break;
+                        }
+                        w_try += 1;
+                        if w_try >= 3 {
+                            abort_ev.store(true, Ordering::Release);
+                            result = Err(e);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(350 * w_try as u64)).await;
+                        continue;
+                    }
+
+                    end = coord.chunk_end(chunk_idx);
+                    if pos > end || w_stop() {
+                        chunk_ok = true;
+                        break;
+                    }
+                    w_try += 1;
+                    if w_try < 3 {
+                        tokio::time::sleep(Duration::from_millis(350 * w_try as u64)).await;
+                    } else {
+                        abort_ev.store(true, Ordering::Release);
+                        result = Err(NetError::Other(format!(
+                            "Incomplete MEGA chunk {chunk_idx}"
+                        )));
+                        break;
+                    }
+                }
+
+                if result.is_err() || w_stop() || !chunk_ok {
+                    break;
+                }
+
+                let (next_idx, _, _) = coord
+                    .claim_next_chunk_async(
+                        worker_id,
+                        w_stop,
+                        || !abort_ev.load(Ordering::Relaxed) && !downshift_ev.load(Ordering::Relaxed),
+                        false,
+                    )
+                    .await;
+                cur_chunk = next_idx;
+            }
+
+            coord.release_worker(worker_id);
+            result
+        }));
+    }
+
+    let mut errors = Vec::new();
+    for h in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => errors.push(e),
+            Err(join_e) => errors.push(NetError::Other(format!("MEGA worker join error: {join_e}"))),
+        }
+    }
+
+    // Prioritize quota / disk-full / permanent / proxy errors ahead of downshift,
+    // AND ALWAYS truncate to contiguous prefix on any early exit!
+    if let Some(exit_res) = resolve_mega_parallel_exit(
+        &mut errors,
+        opts.cancel_token.load(Ordering::Relaxed),
+        opts.pause_token.load(Ordering::Relaxed),
+        downshift_ev.load(Ordering::Acquire),
+    ) {
+        truncate_to_prefix(&file, &coord);
+        return exit_res;
+    }
+
+    let final_done = base_offset + coord.total_downloaded();
+    if final_done < total_size {
+        truncate_to_prefix(&file, &coord);
+        return Err(NetError::Other(format!(
+            "Incomplete MEGA parallel stream ({final_done} / {total_size} bytes)"
+        )));
+    }
+    Ok(true)
+}
+
+async fn run_mega_single_stream(
+    opts: &MegaDownloadOptions,
+    dl_url: &str,
+    aes_key: [u8; 16],
+    iv_nonce: [u8; 8],
+    part_path: &Path,
+    total_size: u64,
+    password_protected: &Arc<AtomicBool>,
+) -> NetResult<()> {
+    let cfg = HttpClientConfig::for_target(
+        dl_url,
+        opts.route.proxy_url.as_deref(),
+        opts.route.local_address.as_deref(),
+    );
+    let client = build_http_client(&cfg)?;
+    let should_stop = || {
+        opts.pause_token.load(Ordering::Relaxed) || opts.cancel_token.load(Ordering::Relaxed)
+    };
+    let mut force_restart = false;
+
+    for attempt in 0..3u32 {
+        if should_stop() {
+            break;
+        }
+        let mut existing = fs::metadata(win_long_fs_path(part_path))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if (total_size > 0 && existing > total_size) || force_restart {
+            existing = 0;
+        }
+        if total_size > 0 && existing == total_size {
+            return Ok(());
+        }
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Accept-Encoding".into(), "identity".into());
+        if existing > 0 {
+            hdrs.insert("Range".into(), format!("bytes={existing}-"));
+        }
+
+        let rr = match send_with_redirects(
+            &client,
+            Method::GET,
+            dl_url,
+            &hdrs,
+            true,
+            cfg.proxy_url.as_deref(),
+            None,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if opts.cancel_token.load(Ordering::Relaxed) {
+                    return Err(NetError::Cancelled);
+                }
+                if opts.pause_token.load(Ordering::Relaxed)
+                    && !e.is_permanent()
+                    && !e.is_proxy_transport()
+                {
+                    return Err(NetError::Paused);
+                }
+                if e.is_permanent() || e.is_proxy_transport() || attempt >= 2 {
+                    return Err(e);
+                }
+                tokio::time::sleep(Duration::from_secs((attempt + 1) as u64)).await;
+                continue;
+            }
+        };
+        if opts.cancel_token.load(Ordering::Relaxed) {
+            return Err(NetError::Cancelled);
+        }
+        if opts.pause_token.load(Ordering::Relaxed) {
+            return Err(NetError::Paused);
+        }
+
+        let status = rr.response.status().as_u16();
+        if status == 509 {
+            let mega_tl = rr
+                .response
+                .headers()
+                .get("x-mega-time-left")
+                .and_then(|v| v.to_str().ok());
+            let ra = rr
+                .response
+                .headers()
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok());
+            let (wait_seconds, exact) = parse_retry_after_header(mega_tl, ra);
+            return Err(NetError::MegaQuotaExceeded {
+                wait_seconds,
+                exact,
+            });
+        }
+        if status == 407 && cfg.proxy_url.is_some() {
+            return Err(NetError::ProxyTransport(
+                "HTTP 407 Proxy Authentication Required".into(),
+            ));
+        }
+        if status >= 400 {
+            return Err(NetError::Other(format!(
+                "MEGA stream returned HTTP {status}"
+            )));
+        }
+        if status != 200 && status != 206 {
+            return Err(NetError::Other(format!(
+                "Unexpected HTTP {status} while downloading"
+            )));
+        }
+
+        let mut append = false;
+        if status == 206 {
+            let cr = rr
+                .response
+                .headers()
+                .get(http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let cr_start = parse_content_range(cr).map(|(s, _, _)| s);
+            if existing > 0 {
+                if cr_start == Some(existing) {
+                    append = true;
+                } else {
+                    force_restart = true;
+                    continue;
+                }
+            } else if cr_start != Some(0) {
+                force_restart = true;
+                continue;
+            }
+        }
+
+        let offset = if append { existing } else { 0 };
+        if offset == 0 {
+            force_restart = false;
+        }
+        let mut open_opts = OpenOptions::new();
+        open_opts.create(true).write(true);
+        if append {
+            open_opts.append(true);
+        } else {
+            open_opts.truncate(true);
+        }
+        let mut fp = open_opts
+            .open(win_long_fs_path(part_path))
+            .map_err(|e| NetError::Other(format!("Failed to open MEGA part: {e}")))?;
+        if offset == 0 && total_size > 0 {
+            let _ = fast_preallocate(&fp, total_size, true);
+        }
+
+        let mut dec = make_ctr_keystream(&aes_key, &iv_nonce, offset);
+        let mut written = offset;
+        let mut meter = SpeedMeter::new();
+        let mut head_buf = Vec::new();
+        let mut head_done = offset > 0;
+        let mut plain_buf = Vec::with_capacity(256 * 1024);
+        let mut last_flush = Instant::now();
+        let mut stream = rr.response.bytes_stream();
+
+        let flush_single = |fp: &mut fs::File,
+                            plain_buf: &mut Vec<u8>,
+                            written: &mut u64,
+                            meter: &mut SpeedMeter,
+                            head_buf: &mut Vec<u8>,
+                            head_done: &mut bool|
+         -> NetResult<()> {
+            if !plain_buf.is_empty() {
+                if !*head_done && *written < 8192 {
+                    let need = 8192usize.saturating_sub(head_buf.len());
+                    head_buf.extend_from_slice(&plain_buf[..plain_buf.len().min(need)]);
+                }
+                if let Err(e) = fp.write_all(plain_buf) {
+                    if is_enospc(&e) {
+                        return Err(NetError::InsufficientDiskSpace(
+                            "Disk became full while writing MEGA download".into(),
+                        ));
+                    }
+                    return Err(NetError::Other(format!("MEGA disk write failed: {e}")));
+                }
+                let n = plain_buf.len() as u64;
+                *written += n;
+                plain_buf.clear();
+                meter.record(n);
+                if !*head_done && head_buf.len() >= 64 {
+                    let det = detect_archive_encryption(head_buf, &[], total_size);
+                    if det == Some(true) && !password_protected.swap(true, Ordering::AcqRel)
+                        && let Some(ref cb) = opts.on_encryption_detected {
+                            cb(&opts.filename);
+                        }
+                    if det.is_some() || head_buf.len() >= 8192 {
+                        *head_done = true;
+                    }
+                }
+            }
+            if let Some(ref cb) = opts.on_progress {
+                let bps = meter.sample();
+                let eta = if total_size > *written && bps > 1.0 {
+                    ((total_size - *written) as f64 / bps) as u64
+                } else {
+                    0
+                };
+                cb(ProgressUpdate {
+                    downloaded_bytes: *written,
+                    total_bytes: total_size,
+                    speed_bps: bps,
+                    eta_seconds: eta,
+                    chunks: Vec::new(),
+                });
+            }
+            Ok(())
+        };
+
+        let mut stream_err: Option<NetError> = None;
+        while !should_stop() {
+            let Some(item) = stream.next().await else {
+                break;
+            };
+            if should_stop() {
+                break;
+            }
+            let enc_chunk = match item {
+                Ok(b) => b,
+                Err(e) => {
+                    stream_err = Some(map_wreq_error(e, cfg.proxy_url.as_deref()));
+                    break;
+                }
+            };
+            if enc_chunk.is_empty() {
+                continue;
+            }
+            opts.limiter
+                .consume_async(enc_chunk.len() as u64, should_stop)
+                .await;
+            if should_stop() {
+                break;
+            }
+            let off = plain_buf.len();
+            plain_buf.extend_from_slice(&enc_chunk);
+            dec.apply_keystream(&mut plain_buf[off..]);
+
+            let thresh = select_mega_flush_bytes(written - offset + plain_buf.len() as u64, &opts.limiter);
+            if plain_buf.len() >= thresh || last_flush.elapsed() >= Duration::from_millis(100) {
+                flush_single(
+                    &mut fp,
+                    &mut plain_buf,
+                    &mut written,
+                    &mut meter,
+                    &mut head_buf,
+                    &mut head_done,
+                )?;
+                last_flush = Instant::now();
+            }
+        }
+        flush_single(
+            &mut fp,
+            &mut plain_buf,
+            &mut written,
+            &mut meter,
+            &mut head_buf,
+            &mut head_done,
+        )?;
+        let _ = fp.flush();
+
+        if let Some(e) = stream_err {
+            if opts.cancel_token.load(Ordering::Relaxed) {
+                return Err(NetError::Cancelled);
+            }
+            if opts.pause_token.load(Ordering::Relaxed)
+                && !e.is_permanent()
+                && !e.is_proxy_transport()
+            {
+                return Err(NetError::Paused);
+            }
+            if e.is_permanent() || e.is_proxy_transport() || attempt >= 2 {
+                return Err(e);
+            }
+            tokio::time::sleep(Duration::from_secs((attempt + 1) as u64)).await;
+            continue;
+        }
+        if should_stop() {
+            if written == 0 {
+                let _ = safe_unlink(part_path);
+            }
+            return Ok(());
+        }
+        if total_size > 0 && written < total_size {
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_secs((attempt + 1) as u64)).await;
+                continue;
+            }
+            return Err(NetError::Other(format!(
+                "Incomplete MEGA stream ({written} / {total_size} bytes)"
+            )));
+        }
+        return Ok(());
+    }
+
+    if should_stop() {
+        return Ok(());
+    }
+    Err(NetError::Other(
+        "MEGA single-stream failed after exhausting retries (HTTP 206 Content-Range mismatch)"
+            .into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cipher::BlockModeEncrypt;
+
+    #[test]
+    fn parse_modern_and_legacy_mega_urls() {
+        let p1 = parse_mega_url("https://mega.nz/file/AbCdEf12#keyXYZ123").unwrap();
+        assert_eq!(p1.kind, MegaLinkKind::File);
+        assert_eq!(p1.id, "AbCdEf12");
+        assert_eq!(p1.key, "keyXYZ123");
+
+        let p2 = parse_mega_url("https://mega.nz/folder/Fold99#fkey00/file/Node77").unwrap();
+        assert_eq!(p2.kind, MegaLinkKind::Folder);
+        assert_eq!(p2.id, "Fold99");
+        assert_eq!(p2.key, "fkey00");
+        assert_eq!(p2.node_id, "Node77");
+
+        let p3 = parse_mega_url("https://mega.co.nz/#!OldId!OldKey").unwrap();
+        assert_eq!(p3.kind, MegaLinkKind::File);
+        assert_eq!(p3.id, "OldId");
+        assert_eq!(p3.key, "OldKey");
+
+        let p4 = parse_mega_url("https://mega.nz/#F!OldFold!OldFKey").unwrap();
+        assert_eq!(p4.kind, MegaLinkKind::Folder);
+        assert_eq!(p4.id, "OldFold");
+        assert_eq!(p4.key, "OldFKey");
+
+        assert!(parse_mega_url("https://example.com/file/abc#key").is_none());
+    }
+
+    #[test]
+    fn mega_key_split_ecb_cbc_and_arbitrary_offset_ctr_decryption() {
+        let raw_key: [u8; 32] = [
+            0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed,
+            0xfe, 0x0f, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+            0x0d, 0x0e, 0x0f, 0x10,
+        ];
+        let (aes_key, iv_nonce) = split_file_key(&raw_key).unwrap();
+        assert_eq!(aes_key[0], 0x10 ^ 0x01);
+        assert_eq!(iv_nonce, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+
+        // Encrypt + decrypt attribute JSON with AES-128-CBC (zero IV)
+        let mut attr_plain = b"MEGA{\"n\":\"test_archive.7z\"}".to_vec();
+        while !attr_plain.len().is_multiple_of(16) {
+            attr_plain.push(0);
+        }
+        let mut attr_ct = attr_plain.clone();
+        let mut enc = cbc::Encryptor::<Aes128>::new((&aes_key).into(), (&[0u8; 16]).into());
+        for chunk in attr_ct.as_chunks_mut::<16>().0 {
+            let mut blk = aes::Block::default();
+            blk.copy_from_slice(chunk);
+            enc.encrypt_block(&mut blk);
+            chunk.copy_from_slice(&blk);
+        }
+        let attr_val = decrypt_attr(&mega_b64encode(&attr_ct), &aes_key).unwrap();
+        assert_eq!(attr_val["n"], "test_archive.7z");
+
+        // Arbitrary unaligned AES-128-CTR offsets must match full-stream decryption byte-for-byte!
+        let plaintext: Vec<u8> = (0..100_000u32).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let mut enc_ctr = make_ctr_keystream(&aes_key, &iv_nonce, 0);
+        let ciphertext = enc_ctr.decrypt_copy(&plaintext);
+
+        for &(off, len) in &[
+            (0usize, 13usize),
+            (1, 37),
+            (15, 1),
+            (16, 16),
+            (17, 100),
+            (4099, 8197),
+            (65533, 4096),
+            (99990, 10),
+        ] {
+            let mut dec_sub = make_ctr_keystream(&aes_key, &iv_nonce, off as u64);
+            let got = dec_sub.decrypt_copy(&ciphertext[off..off + len]);
+            assert_eq!(
+                got,
+                &plaintext[off..off + len],
+                "CTR mismatch at unaligned offset {off} len {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_folder_multi_entry_k_selects_valid_key_and_rejects_short_file_keys() {
+        let folder_key: [u8; 16] = [0x42; 16];
+        let wrong_owner_key: [u8; 16] = [0x99; 16];
+        let file_raw_key: [u8; 32] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11,
+        ];
+        let (aes_key, _) = split_file_key(&file_raw_key).unwrap();
+
+        // Encrypt attribute JSON with `aes_key`
+        let mut attr_plain = b"MEGA{\"n\":\"multi_k_ok.zip\"}".to_vec();
+        while !attr_plain.len().is_multiple_of(16) {
+            attr_plain.push(0);
+        }
+        let mut attr_ct = attr_plain.clone();
+        let mut cbc_enc = cbc::Encryptor::<Aes128>::new((&aes_key).into(), (&[0u8; 16]).into());
+        for chunk in attr_ct.as_chunks_mut::<16>().0 {
+            let mut blk = aes::Block::default();
+            blk.copy_from_slice(chunk);
+            cbc_enc.encrypt_block(&mut blk);
+            chunk.copy_from_slice(&blk);
+        }
+        let attr_b64 = mega_b64encode(&attr_ct);
+
+        // Encrypt `file_raw_key` with wrong owner key (entry 0), short 16B key (entry 1), and valid folder_key (entry 2)
+        let ecb_encrypt = |plain: &[u8], k: &[u8; 16]| -> String {
+            let mut buf = plain.to_vec();
+            let mut enc = ecb::Encryptor::<Aes128>::new(k.into());
+            for chunk in buf.as_chunks_mut::<16>().0 {
+                let mut blk = aes::Block::default();
+                blk.copy_from_slice(chunk);
+                enc.encrypt_block(&mut blk);
+                chunk.copy_from_slice(&blk);
+            }
+            mega_b64encode(&buf)
+        };
+        let k_wrong = ecb_encrypt(&file_raw_key, &wrong_owner_key);
+        let k_short = ecb_encrypt(&file_raw_key[..16], &folder_key);
+        let k_valid = ecb_encrypt(&file_raw_key, &folder_key);
+        let multi_k = format!("ownerA:{k_wrong}/ownerB:{k_short}/shareRoot:{k_valid}");
+
+        let (dec_key, attrs) =
+            decrypt_mega_folder_node(&multi_k, &attr_b64, &folder_key, true).unwrap();
+        assert_eq!(dec_key, file_raw_key);
+        assert_eq!(attrs["n"], "multi_k_ok.zip");
+
+        // Short 16B key alone must be rejected for files
+        assert!(decrypt_mega_folder_node(&format!("ownerB:{k_short}"), &attr_b64, &folder_key, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn single_stream_206_exhaustion_returns_err_and_unique_target_preserves_existing() {
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let raw_key = [0x33u8; 32];
+        let (aes_key, iv_nonce) = split_file_key(&raw_key).unwrap();
+        let key_b64 = mega_b64encode(&raw_key);
+
+        // 1. Server that always returns mismatched Content-Range 206 -> MUST return Err, never Ok!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 999-1999/2000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let err = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_206".into(),
+            url: format!("https://mega.nz/file/Test206#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "m206.bin".into(),
+            expected_size: 2000,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, NetError::Other(ref m) if m.contains("206")),
+            "expected 206 exhaustion Err, got: {err:?}"
+        );
+
+        // 2. Existing file is preserved via unique_target_filename instead of overwritten!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let mut enc = make_ctr_keystream(&aes_key, &iv_nonce, 0);
+        let ct = Arc::new(enc.decrypt_copy(b"NEW-MEGA-CONTENT"));
+        let ct_srv = ct.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener2.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    ct_srv.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&ct_srv).await;
+            }
+        });
+        fs::write(dir.path().join("exist.bin"), b"ORIGINAL").unwrap();
+        let out = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_uniq".into(),
+            url: format!("https://mega.nz/file/TestUniq#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port2}/blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "exist.bin".into(),
+            expected_size: ct.len() as u64,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port2}/cs")),
+        })
+        .await
+        .unwrap();
+        assert_eq!(fs::read(dir.path().join("exist.bin")).unwrap(), b"ORIGINAL");
+        assert_eq!(out.filename, "exist (1).bin");
+        assert_eq!(fs::read(&out.final_path).unwrap(), b"NEW-MEGA-CONTENT");
+    }
+
+    #[test]
+    fn remote_mega_dl_url_rejects_internal_ssrf_urls() {
+        assert!(!is_loopback_url(MEGA_API_URL));
+        assert!(!is_valid_remote_http_url("http://169.254.169.254/latest/meta-data/"));
+        assert!(!is_valid_remote_http_url("http://127.0.0.1:8080/secret"));
+        assert!(!is_valid_remote_http_url("file:///etc/passwd"));
+        assert!(is_valid_remote_http_url("https://gfs208n123.userstorage.mega.co.nz/dl/abc"));
+    }
+
+    #[test]
+    fn mega_worker_clamp_handles_4gib_without_32bit_truncation() {
+        assert_eq!(clamp_mega_workers(6, 0), 0);
+        assert_eq!(clamp_mega_workers(6, 1), 1);
+        assert_eq!(clamp_mega_workers(6, 3), 3);
+        assert_eq!(clamp_mega_workers(0, 100), 1);
+        assert_eq!(clamp_mega_workers(6, 4_294_967_296u64), 6);
+        assert_eq!(clamp_mega_workers(6, u64::MAX), 6);
+    }
+
+    #[tokio::test]
+    async fn mega_single_stream_rejects_non_200_206_statuses_and_preserves_part_file() {
+        use tempfile::tempdir;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let raw_key = [0x44u8; 32];
+        let key_b64 = mega_b64encode(&raw_key);
+
+        for (status_code, status_line) in [
+            (204u16, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
+            (302u16, "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            (304u16, "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(status_line.as_bytes()).await;
+                }
+            });
+
+            let dir = tempdir().unwrap();
+            let fname = format!("mega_{status_code}.bin");
+            let part = dir.path().join(format!("{fname}.aetherpart"));
+            let sentinel = b"MEGA-RESUMED-PREFIX-DO-NOT-DESTROY";
+            fs::write(&part, sentinel).unwrap();
+
+            let err = stream_mega_file(MegaDownloadOptions {
+                download_id: format!("m_{status_code}"),
+                url: format!("https://mega.nz/file/Test{status_code}#{key_b64}"),
+                resolved_url: format!("http://127.0.0.1:{port}/blob"),
+                save_dir: dir.path().to_path_buf(),
+                filename: fname.clone(),
+                expected_size: 4096,
+                max_chunks: 1,
+                route: RouteSpec::direct(),
+                limiter: Arc::new(TokenBucketLimiter::new(0)),
+                pause_token: Arc::new(AtomicBool::new(false)),
+                cancel_token: Arc::new(AtomicBool::new(false)),
+                on_progress: None,
+                on_encryption_detected: None,
+                api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
+            })
+            .await
+            .unwrap_err();
+
+            assert!(
+                matches!(err, NetError::Other(ref m) if m.contains(&status_code.to_string())),
+                "MEGA single-stream must reject HTTP {status_code}, got: {err:?}"
+            );
+            assert!(
+                !dir.path().join(&fname).exists(),
+                "final file must not be created on HTTP {status_code}"
+            );
+            assert_eq!(
+                fs::read(&part).unwrap(),
+                sentinel,
+                "existing MEGA .aetherpart must not be truncated or unlinked on HTTP {status_code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mega_early_complete_preserves_existing_target_and_honors_cancel_pause() {
+        use tempfile::tempdir;
+
+        let raw_key = [0x55u8; 32];
+        let key_b64 = mega_b64encode(&raw_key);
+        let dir = tempdir().unwrap();
+
+        let existing_target = dir.path().join("done.bin");
+        let existing_part = dir.path().join("done.bin.aetherpart");
+        let part_bytes = b"ALREADY-COMPLETE-MEGA-PART-BYTES";
+        fs::write(&existing_target, b"PREEXISTING-MEGA-DEST").unwrap();
+        fs::write(&existing_part, part_bytes).unwrap();
+
+        // Cancelled token must abort before promoting
+        let err_cancel = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_early_cancel".into(),
+            url: format!("https://mega.nz/file/TestEarly#{key_b64}"),
+            resolved_url: "http://127.0.0.1:9/unused".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "done.bin".into(),
+            expected_size: part_bytes.len() as u64,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(true)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://127.0.0.1:9/cs".into()),
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err_cancel, NetError::Cancelled));
+        assert!(existing_part.exists());
+        assert_eq!(fs::read(&existing_target).unwrap(), b"PREEXISTING-MEGA-DEST");
+
+        // Paused token must abort before promoting
+        let err_pause = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_early_pause".into(),
+            url: format!("https://mega.nz/file/TestEarly#{key_b64}"),
+            resolved_url: "http://127.0.0.1:9/unused".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "done.bin".into(),
+            expected_size: part_bytes.len() as u64,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(true)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://127.0.0.1:9/cs".into()),
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err_pause, NetError::Paused));
+        assert!(existing_part.exists());
+        assert_eq!(fs::read(&existing_target).unwrap(), b"PREEXISTING-MEGA-DEST");
+
+        // Normal early-complete promotion must pick unique `(1)` name instead of overwriting `done.bin`
+        let out = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_early_ok".into(),
+            url: format!("https://mega.nz/file/TestEarly#{key_b64}"),
+            resolved_url: "http://127.0.0.1:9/unused".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "done.bin".into(),
+            expected_size: part_bytes.len() as u64,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://127.0.0.1:9/cs".into()),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read(&existing_target).unwrap(), b"PREEXISTING-MEGA-DEST");
+        assert_eq!(out.filename, "done (1).bin");
+        assert_eq!(out.final_path, dir.path().join("done (1).bin"));
+        assert_eq!(fs::read(&out.final_path).unwrap(), part_bytes);
+    }
+
+    async fn read_http_head(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 512];
+        while buf.len() < 8192 {
+            match sock.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn mega_http_407_with_proxy_maps_to_proxy_transport() {
+        use std::sync::atomic::AtomicUsize;
+        use tempfile::tempdir;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let api_post_hits = Arc::new(AtomicUsize::new(0));
+        let ranged_get_hits = Arc::new(AtomicUsize::new(0));
+        let unranged_get_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let api_c = api_post_hits.clone();
+        let ranged_c = ranged_get_hits.clone();
+        let unranged_c = unranged_get_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let api_c = api_c.clone();
+                let ranged_c = ranged_c.clone();
+                let unranged_c = unranged_c.clone();
+                tokio::spawn(async move {
+                    let req = read_http_head(&mut sock).await;
+                    let low = req.to_ascii_lowercase();
+                    if low.starts_with("post ") {
+                        api_c.fetch_add(1, Ordering::Relaxed);
+                    } else if low.contains("\r\nrange:") {
+                        ranged_c.fetch_add(1, Ordering::Relaxed);
+                    } else if low.starts_with("get ") {
+                        unranged_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
+                                Proxy-Authenticate: Basic realm=\"test\"\r\n\
+                                Content-Length: 0\r\n\
+                                Connection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let raw_key = [0x66u8; 32];
+        let key_b64 = mega_b64encode(&raw_key);
+        let mut proxy_route = RouteSpec::direct();
+        proxy_route.is_direct = false;
+        proxy_route.proxy_url = Some(format!("http://127.0.0.1:{proxy_port}"));
+
+        // 1. `mega_api_call` (via `fetch_mega_file_download`) maps proxied HTTP 407 -> ProxyTransport
+        let api_err = fetch_mega_file_download(
+            "Test407Api",
+            &raw_key,
+            "",
+            &proxy_route,
+            Some("http://g.api.mega.co.nz/cs"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(api_err, NetError::ProxyTransport(ref m) if m.contains("407")),
+            "expected ProxyTransport(407) from mega_api_call, got: {api_err:?}"
+        );
+        assert_eq!(api_post_hits.load(Ordering::Relaxed), 1);
+
+        // 2. `run_mega_single_stream` maps proxied HTTP 407 -> ProxyTransport without retrying
+        api_post_hits.store(0, Ordering::Relaxed);
+        ranged_get_hits.store(0, Ordering::Relaxed);
+        unranged_get_hits.store(0, Ordering::Relaxed);
+        let dir = tempdir().unwrap();
+        let single_err = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_407_single".into(),
+            url: format!("https://mega.nz/file/Test407S#{key_b64}"),
+            resolved_url: "http://gfs.userstorage.mega.co.nz/dl/test407_single".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "m407_single.bin".into(),
+            expected_size: 4096,
+            max_chunks: 1,
+            route: proxy_route.clone(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://g.api.mega.co.nz/cs".into()),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(single_err, NetError::ProxyTransport(ref m) if m.contains("407")),
+            "expected ProxyTransport(407) from run_mega_single_stream, got: {single_err:?}"
+        );
+        assert_eq!(unranged_get_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(api_post_hits.load(Ordering::Relaxed), 0);
+
+        // 3. `run_mega_parallel` maps proxied HTTP 407 -> ProxyTransport, and `stream_mega_file`
+        //    fast-fails immediately WITHOUT API refresh or single-stream fallback!
+        api_post_hits.store(0, Ordering::Relaxed);
+        ranged_get_hits.store(0, Ordering::Relaxed);
+        unranged_get_hits.store(0, Ordering::Relaxed);
+        let parallel_err = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_407_parallel".into(),
+            url: format!("https://mega.nz/file/Test407P#{key_b64}"),
+            resolved_url: "http://gfs.userstorage.mega.co.nz/dl/test407_parallel".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "m407_parallel.bin".into(),
+            expected_size: MEGA_MULTI_CHUNK_THRESHOLD,
+            max_chunks: 2,
+            route: proxy_route,
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://g.api.mega.co.nz/cs".into()),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(parallel_err, NetError::ProxyTransport(ref m) if m.contains("407")),
+            "expected ProxyTransport(407) from run_mega_parallel, got: {parallel_err:?}"
+        );
+        let parallel_hits = ranged_get_hits.load(Ordering::Relaxed);
+        assert!(
+            (1..=2).contains(&parallel_hits),
+            "expected 1..=2 ranged parallel requests without retries, got {parallel_hits}"
+        );
+        assert_eq!(
+            api_post_hits.load(Ordering::Relaxed),
+            0,
+            "ProxyTransport must fast-fail without calling MEGA API refresh"
+        );
+        assert_eq!(
+            unranged_get_hits.load(Ordering::Relaxed),
+            0,
+            "ProxyTransport must fast-fail without falling back to single-stream"
+        );
+        let part_len = fs::metadata(dir.path().join("m407_parallel.bin.aetherpart"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(part_len, 0, "parallel 407 abort must truncate part file to contiguous prefix");
+
+        // 4. Direct (non-proxy) HTTP 407 must NOT falsely classify as ProxyTransport
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_port = direct_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = direct_listener.accept().await {
+                let _ = read_http_head(&mut sock).await;
+                let resp = "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let direct_err = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_407_direct".into(),
+            url: format!("https://mega.nz/file/Test407D#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{direct_port}/blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "m407_direct.bin".into(),
+            expected_size: 4096,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{direct_port}/cs")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(direct_err, NetError::Other(ref m) if m.contains("407")),
+            "direct HTTP 407 without proxy must map to NetError::Other, got: {direct_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mega_parallel_prioritizes_fatal_errors_ahead_of_downshift() {
+        use std::sync::atomic::AtomicUsize;
+        use tempfile::tempdir;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::Barrier;
+
+        // 1. Pure unit checks: every fatal/policy error beats BOTH `downshift_ev` and `NetError::Other`
+        type ErrPred = fn(&NetError) -> bool;
+        let cases: Vec<(&str, NetError, ErrPred)> = vec![
+            (
+                "MegaQuotaExceeded",
+                NetError::MegaQuotaExceeded {
+                    wait_seconds: 120.0,
+                    exact: true,
+                },
+                |e| matches!(e, NetError::MegaQuotaExceeded { .. }),
+            ),
+            (
+                "InsufficientDiskSpace",
+                NetError::InsufficientDiskSpace("disk full".into()),
+                |e| matches!(e, NetError::InsufficientDiskSpace(_)),
+            ),
+            (
+                "ProxyRequired",
+                NetError::ProxyRequired("always-proxy policy".into()),
+                |e| matches!(e, NetError::ProxyRequired(_)),
+            ),
+            (
+                "PermanentHttp",
+                NetError::permanent_http(403, "SSRF blocked"),
+                |e| matches!(e, NetError::PermanentHttp { status: 403, .. }),
+            ),
+            (
+                "MegaPermanent",
+                NetError::MegaPermanent("file deleted".into()),
+                |e| matches!(e, NetError::MegaPermanent(_)),
+            ),
+            (
+                "ProxyTransport",
+                NetError::ProxyTransport("HTTP 407 Proxy Authentication Required".into()),
+                |e| matches!(e, NetError::ProxyTransport(_)),
+            ),
+        ];
+        for (label, err, pred) in cases {
+            assert!(
+                should_fast_fail_mega_parallel(&err),
+                "{label} must fast-fail in stream_mega_file without single-stream fallback"
+            );
+            let mut errs = vec![NetError::Other("transient socket reset".into()), err];
+            let res = resolve_mega_parallel_exit(&mut errs, false, false, true)
+                .expect("expected early exit");
+            match res {
+                Err(chosen) => assert!(
+                    pred(&chosen),
+                    "{label} must beat downshift_ev and NetError::Other, got: {chosen:?}"
+                ),
+                Ok(v) => panic!("{label} must not be masked by downshift (got Ok({v}))"),
+            }
+        }
+        assert!(
+            !should_fast_fail_mega_parallel(&NetError::Other("transient".into())),
+            "generic NetError::Other must remain eligible for API refresh + single-stream fallback"
+        );
+
+        // Priority ordering among all 6 fatal variants:
+        // MegaQuotaExceeded > InsufficientDiskSpace > ProxyRequired > PermanentHttp > MegaPermanent > ProxyTransport
+        let mut ranked = vec![
+            NetError::Other("transient".into()),
+            NetError::ProxyTransport("407".into()),
+            NetError::MegaPermanent("deleted".into()),
+            NetError::permanent_http(403, "blocked"),
+            NetError::ProxyRequired("policy".into()),
+            NetError::InsufficientDiskSpace("enospc".into()),
+            NetError::MegaQuotaExceeded {
+                wait_seconds: 60.0,
+                exact: true,
+            },
+        ];
+        assert!(matches!(
+            prioritize_mega_parallel_error(&mut ranked),
+            Some(NetError::MegaQuotaExceeded { .. })
+        ));
+        assert!(matches!(
+            prioritize_mega_parallel_error(&mut ranked),
+            Some(NetError::InsufficientDiskSpace(_))
+        ));
+        assert!(matches!(
+            prioritize_mega_parallel_error(&mut ranked),
+            Some(NetError::ProxyRequired(_))
+        ));
+        assert!(matches!(
+            prioritize_mega_parallel_error(&mut ranked),
+            Some(NetError::PermanentHttp { .. })
+        ));
+        assert!(matches!(
+            prioritize_mega_parallel_error(&mut ranked),
+            Some(NetError::MegaPermanent(_))
+        ));
+        assert!(matches!(
+            prioritize_mega_parallel_error(&mut ranked),
+            Some(NetError::ProxyTransport(_))
+        ));
+        assert!(prioritize_mega_parallel_error(&mut ranked).is_none());
+
+        // Cancel beats fatal errors; clean downshift wins when only transient Other exists; pause beats downshift
+        let mut cancel_errs = vec![NetError::InsufficientDiskSpace("full".into())];
+        assert!(matches!(
+            resolve_mega_parallel_exit(&mut cancel_errs, true, false, true),
+            Some(Err(NetError::Cancelled))
+        ));
+        let mut downshift_errs = vec![NetError::Other("sibling peer reset".into())];
+        assert!(matches!(
+            resolve_mega_parallel_exit(&mut downshift_errs, false, false, true),
+            Some(Ok(false))
+        ));
+        let mut pause_errs = vec![NetError::Other("transient".into())];
+        assert!(matches!(
+            resolve_mega_parallel_exit(&mut pause_errs, false, true, true),
+            Some(Err(NetError::Paused))
+        ));
+
+        // 2. End-to-end async `stream_mega_file`: worker 0 gets HTTP 200 (`downshift_ev = true`)
+        //    while worker 1 hits an SSRF-blocked redirect (`NetError::PermanentHttp { status: 403 }`).
+        //    `run_mega_parallel` must return PermanentHttp ahead of downshift, AND `stream_mega_file`
+        //    must return it immediately WITHOUT calling MEGA API refresh or single-stream fallback!
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let single_hits = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api_c = api_hits.clone();
+        let single_c = single_hits.clone();
+        let bar_c = barrier.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let api_c = api_c.clone();
+                let single_c = single_c.clone();
+                let bar_c = bar_c.clone();
+                tokio::spawn(async move {
+                    let req = read_http_head(&mut sock).await;
+                    let low = req.to_ascii_lowercase();
+                    if low.starts_with("post ") || low.contains(" /cs") {
+                        api_c.fetch_add(1, Ordering::Relaxed);
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if !low.contains("\r\nrange:") {
+                        single_c.fetch_add(1, Ordering::Relaxed);
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    // Synchronize both parallel workers so downshift (200) and SSRF 302 both complete
+                    bar_c.wait().await;
+                    if low.contains("range: bytes=0-") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 302 Found\r\n\
+                                    Location: file:///etc/passwd\r\n\
+                                    Content-Length: 0\r\n\
+                                    Connection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let raw_key = [0x77u8; 32];
+        let key_b64 = mega_b64encode(&raw_key);
+        let dir = tempdir().unwrap();
+        let err = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_prio_perm".into(),
+            url: format!("https://mega.nz/file/TestPrio#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "mprio.bin".into(),
+            expected_size: MEGA_MULTI_CHUNK_THRESHOLD,
+            max_chunks: 2,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, NetError::PermanentHttp { status: 403, .. }),
+            "expected PermanentHttp(403) ahead of downshift_ev, got: {err:?}"
+        );
+        assert_eq!(
+            api_hits.load(Ordering::Relaxed),
+            0,
+            "PermanentHttp must fast-fail in stream_mega_file without MEGA API refresh"
+        );
+        assert_eq!(
+            single_hits.load(Ordering::Relaxed),
+            0,
+            "PermanentHttp must fast-fail in stream_mega_file without single-stream fallback"
+        );
+        let part_len = fs::metadata(dir.path().join("mprio.bin.aetherpart"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(
+            part_len, 0,
+            "PermanentHttp early exit must truncate part file to contiguous prefix"
+        );
+
+        // 3. End-to-end async `stream_mega_file` via proxy: worker 0 gets HTTP 200 (`downshift_ev`)
+        //    while worker 1 gets HTTP 407 (`ProxyTransport`) -> ProxyTransport beats downshift_ev!
+        let p_api_hits = Arc::new(AtomicUsize::new(0));
+        let p_single_hits = Arc::new(AtomicUsize::new(0));
+        let p_barrier = Arc::new(Barrier::new(2));
+        let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_port = p_listener.local_addr().unwrap().port();
+        let pa = p_api_hits.clone();
+        let ps = p_single_hits.clone();
+        let pb = p_barrier.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = p_listener.accept().await {
+                let pa = pa.clone();
+                let ps = ps.clone();
+                let pb = pb.clone();
+                tokio::spawn(async move {
+                    let req = read_http_head(&mut sock).await;
+                    let low = req.to_ascii_lowercase();
+                    if low.starts_with("post ") {
+                        pa.fetch_add(1, Ordering::Relaxed);
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if !low.contains("\r\nrange:") {
+                        ps.fetch_add(1, Ordering::Relaxed);
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    pb.wait().await;
+                    if low.contains("range: bytes=0-") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
+                                    Proxy-Authenticate: Basic realm=\"test\"\r\n\
+                                    Content-Length: 0\r\n\
+                                    Connection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        let mut proxy_route = RouteSpec::direct();
+        proxy_route.is_direct = false;
+        proxy_route.proxy_url = Some(format!("http://127.0.0.1:{p_port}"));
+        let err_proxy = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_prio_407".into(),
+            url: format!("https://mega.nz/file/TestPrio407#{key_b64}"),
+            resolved_url: "http://gfs.userstorage.mega.co.nz/dl/prio_407".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "mprio407.bin".into(),
+            expected_size: MEGA_MULTI_CHUNK_THRESHOLD,
+            max_chunks: 2,
+            route: proxy_route,
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://g.api.mega.co.nz/cs".into()),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_proxy, NetError::ProxyTransport(ref m) if m.contains("407")),
+            "expected ProxyTransport(407) ahead of downshift_ev, got: {err_proxy:?}"
+        );
+        assert_eq!(p_api_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(p_single_hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_mega_file_url_refresh_propagates_fatal_quota_permanent_and_proxy_errors() {
+        use std::sync::atomic::AtomicUsize;
+        use tempfile::tempdir;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let raw_key = [0x88u8; 32];
+        let key_b64 = mega_b64encode(&raw_key);
+        let dir = tempdir().unwrap();
+
+        // Direct mock server: ranged GET returns 403 (so run_mega_parallel returns non-fast-fail Other
+        // and stream_mega_file invokes fetch_mega_file_download URL refresh); POST /cs returns the
+        // configured API response per path.
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let single_hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api_c = api_hits.clone();
+        let single_c = single_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let api_c = api_c.clone();
+                let single_c = single_c.clone();
+                tokio::spawn(async move {
+                    let req = read_http_head(&mut sock).await;
+                    let low = req.to_ascii_lowercase();
+                    if low.starts_with("post ") {
+                        api_c.fetch_add(1, Ordering::Relaxed);
+                        let body = if low.contains("/cs_quota") {
+                            "[-17]"
+                        } else if low.contains("/cs_perm") {
+                            "[-9]"
+                        } else {
+                            "[-3]"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if low.contains("\r\nrange:") {
+                        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        single_c.fetch_add(1, Ordering::Relaxed);
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        // 1. Refresh returning MEGA API -17 -> propagates MegaQuotaExceeded without single-stream fallback
+        api_hits.store(0, Ordering::Relaxed);
+        single_hits.store(0, Ordering::Relaxed);
+        let err_quota = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_ref_quota".into(),
+            url: format!("https://mega.nz/file/RefQuota1#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/stale_blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "mref_quota.bin".into(),
+            expected_size: MEGA_MULTI_CHUNK_THRESHOLD,
+            max_chunks: 2,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs_quota")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_quota, NetError::MegaQuotaExceeded { .. }),
+            "expected MegaQuotaExceeded from URL refresh, got: {err_quota:?}"
+        );
+        assert_eq!(api_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            single_hits.load(Ordering::Relaxed),
+            0,
+            "MegaQuotaExceeded on refresh must NOT fall through to single-stream on stale URL"
+        );
+
+        // 2. Refresh returning MEGA API -9 -> propagates MegaPermanent without single-stream fallback
+        api_hits.store(0, Ordering::Relaxed);
+        single_hits.store(0, Ordering::Relaxed);
+        let err_perm = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_ref_perm".into(),
+            url: format!("https://mega.nz/file/RefPerm01#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/stale_blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "mref_perm.bin".into(),
+            expected_size: MEGA_MULTI_CHUNK_THRESHOLD,
+            max_chunks: 2,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs_perm")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_perm, NetError::MegaPermanent(_)),
+            "expected MegaPermanent from URL refresh, got: {err_perm:?}"
+        );
+        assert_eq!(api_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            single_hits.load(Ordering::Relaxed),
+            0,
+            "MegaPermanent on refresh must NOT fall through to single-stream on stale URL"
+        );
+
+        // 3. Refresh returning proxied HTTP 407 -> propagates ProxyTransport without single-stream fallback
+        let p_api_hits = Arc::new(AtomicUsize::new(0));
+        let p_single_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let pa = p_api_hits.clone();
+        let ps = p_single_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let pa = pa.clone();
+                let ps = ps.clone();
+                tokio::spawn(async move {
+                    let req = read_http_head(&mut sock).await;
+                    let low = req.to_ascii_lowercase();
+                    if low.starts_with("post ") {
+                        pa.fetch_add(1, Ordering::Relaxed);
+                        let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
+                                    Proxy-Authenticate: Basic realm=\"test\"\r\n\
+                                    Content-Length: 0\r\n\
+                                    Connection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if low.contains("\r\nrange:") {
+                        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        ps.fetch_add(1, Ordering::Relaxed);
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut proxy_route = RouteSpec::direct();
+        proxy_route.is_direct = false;
+        proxy_route.proxy_url = Some(format!("http://127.0.0.1:{proxy_port}"));
+
+        let err_proxy = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_ref_407".into(),
+            url: format!("https://mega.nz/file/RefPrx407#{key_b64}"),
+            resolved_url: "http://gfs.userstorage.mega.co.nz/dl/stale_ref_407".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "mref_407.bin".into(),
+            expected_size: MEGA_MULTI_CHUNK_THRESHOLD,
+            max_chunks: 2,
+            route: proxy_route,
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://g.api.mega.co.nz/cs".into()),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_proxy, NetError::ProxyTransport(ref m) if m.contains("407")),
+            "expected ProxyTransport(407) from URL refresh, got: {err_proxy:?}"
+        );
+        assert_eq!(p_api_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            p_single_hits.load(Ordering::Relaxed),
+            0,
+            "ProxyTransport on refresh must NOT fall through to single-stream on stale URL"
+        );
+
+        // 4. Transient refresh error (MEGA API -3) still falls through to single-stream fallback
+        api_hits.store(0, Ordering::Relaxed);
+        single_hits.store(0, Ordering::Relaxed);
+        let err_transient = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_ref_transient".into(),
+            url: format!("https://mega.nz/file/RefTrans1#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/stale_blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "mref_transient.bin".into(),
+            expected_size: MEGA_MULTI_CHUNK_THRESHOLD,
+            max_chunks: 2,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs_transient")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_transient, NetError::Other(_)),
+            "expected NetError::Other after single-stream fallback on transient refresh error, got: {err_transient:?}"
+        );
+        assert_eq!(api_hits.load(Ordering::Relaxed), 1);
+        assert!(
+            single_hits.load(Ordering::Relaxed) >= 1,
+            "transient refresh error must still fall through to single-stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_mega_file_single_stream_refreshes_expired_cached_url_and_propagates_fatal_refresh_errors() {
+        use std::sync::atomic::AtomicUsize;
+        use tempfile::tempdir;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let raw_key: [u8; 32] = [
+            0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe,
+            0x0f, 0x10, 0x05, 0x15, 0x25, 0x35, 0x45, 0x55, 0x65, 0x75, 0x85, 0x95, 0xa5, 0xb5,
+            0xc5, 0xd5, 0xe5, 0xf5,
+        ];
+        let (aes_key, iv_nonce) = split_file_key(&raw_key).unwrap();
+        let key_b64 = mega_b64encode(&raw_key);
+
+        // Encrypt attribute JSON for mock MEGA API response
+        let mut attr_plain = b"MEGA{\"n\":\"small_refresh.bin\"}".to_vec();
+        while !attr_plain.len().is_multiple_of(16) {
+            attr_plain.push(0);
+        }
+        let mut attr_ct = attr_plain.clone();
+        let mut cbc_enc = cbc::Encryptor::<Aes128>::new((&aes_key).into(), (&[0u8; 16]).into());
+        for chunk in attr_ct.as_chunks_mut::<16>().0 {
+            let mut blk = aes::Block::default();
+            blk.copy_from_slice(chunk);
+            cbc_enc.encrypt_block(&mut blk);
+            chunk.copy_from_slice(&blk);
+        }
+        let attr_b64 = mega_b64encode(&attr_ct);
+
+        // 64 KiB (< MEGA_MULTI_CHUNK_THRESHOLD = 2 MiB) so stream_mega_file takes single-stream directly
+        let plaintext: Vec<u8> = (0..(64 * 1024u32))
+            .map(|i| ((i.wrapping_mul(41) ^ 0x55) & 0xFF) as u8)
+            .collect();
+        let mut enc_ctr = make_ctr_keystream(&aes_key, &iv_nonce, 0);
+        let ciphertext = Arc::new(enc_ctr.decrypt_copy(&plaintext));
+
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let stale_hits = Arc::new(AtomicUsize::new(0));
+        let fresh_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let api_c = api_hits.clone();
+        let stale_c = stale_hits.clone();
+        let fresh_c = fresh_hits.clone();
+        let ct_srv = ciphertext.clone();
+        let attr_srv = attr_b64.clone();
+        let total_len = plaintext.len();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let api_c = api_c.clone();
+                let stale_c = stale_c.clone();
+                let fresh_c = fresh_c.clone();
+                let ct_srv = ct_srv.clone();
+                let attr_srv = attr_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_http_head(&mut sock).await;
+                    let low = req.to_ascii_lowercase();
+                    if low.starts_with("post ") {
+                        api_c.fetch_add(1, Ordering::SeqCst);
+                        let body = if low.contains("/cs_ok") {
+                            format!(
+                                "[{{\"g\":\"http://127.0.0.1:{port}/fresh_blob\",\"at\":\"{attr_srv}\",\"s\":{total_len}}}]"
+                            )
+                        } else if low.contains("/cs_stale_fresh") {
+                            format!(
+                                "[{{\"g\":\"http://127.0.0.1:{port}/stale_blob\",\"at\":\"{attr_srv}\",\"s\":{total_len}}}]"
+                            )
+                        } else if low.contains("/cs_quota") {
+                            "[-17]".into()
+                        } else if low.contains("/cs_perm") {
+                            "[-9]".into()
+                        } else {
+                            "[-3]".into()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if low.contains("/stale_blob") {
+                        stale_c.fetch_add(1, Ordering::SeqCst);
+                        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if low.contains("/fresh_blob") {
+                        fresh_c.fetch_add(1, Ordering::SeqCst);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            ct_srv.len()
+                        );
+                        if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                            let _ = sock.write_all(&ct_srv).await;
+                        }
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+
+        // 1. Small (< 2 MiB) MEGA download with expired cached resolved_url (403) refreshes once and completes byte-exact
+        let out = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_ss_ref_ok".into(),
+            url: format!("https://mega.nz/file/SsRefOk1#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/stale_blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "small_refresh.bin".into(),
+            expected_size: plaintext.len() as u64,
+            max_chunks: 4,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs_ok")),
+        })
+        .await
+        .expect("single-stream MEGA download should refresh expired cached URL and succeed");
+        assert!(!out.used_parallel);
+        assert_eq!(out.downloaded_bytes, plaintext.len() as u64);
+        assert_eq!(fs::read(&out.final_path).unwrap(), plaintext);
+        assert_eq!(stale_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fresh_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Refresh returning -17 propagates MegaQuotaExceeded
+        api_hits.store(0, Ordering::SeqCst);
+        let err_q = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_ss_ref_17".into(),
+            url: format!("https://mega.nz/file/SsRef17a#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/stale_blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "small_q.bin".into(),
+            expected_size: plaintext.len() as u64,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs_quota")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_q, NetError::MegaQuotaExceeded { .. }),
+            "expected MegaQuotaExceeded on single-stream refresh -17, got: {err_q:?}"
+        );
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Refresh returning -9 propagates MegaPermanent
+        api_hits.store(0, Ordering::SeqCst);
+        let err_p = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_ss_ref_9".into(),
+            url: format!("https://mega.nz/file/SsRef09a#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/stale_blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "small_p.bin".into(),
+            expected_size: plaintext.len() as u64,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs_perm")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_p, NetError::MegaPermanent(_)),
+            "expected MegaPermanent on single-stream refresh -9, got: {err_p:?}"
+        );
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Transient refresh error (-3) returns the original single-stream HTTP 403 error
+        api_hits.store(0, Ordering::SeqCst);
+        let err_t = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_ss_ref_trans".into(),
+            url: format!("https://mega.nz/file/SsRefTr1#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/stale_blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "small_t.bin".into(),
+            expected_size: plaintext.len() as u64,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs_transient")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_t, NetError::Other(ref m) if m.contains("403")),
+            "expected original HTTP 403 error on transient refresh failure, got: {err_t:?}"
+        );
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+
+        // 5. Already-fresh startup URL (resolved_url empty) does NOT trigger a redundant second API refresh
+        api_hits.store(0, Ordering::SeqCst);
+        let err_fresh = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_ss_already_fresh".into(),
+            url: format!("https://mega.nz/file/SsFresh1#{key_b64}"),
+            resolved_url: String::new(),
+            save_dir: dir.path().to_path_buf(),
+            filename: String::new(),
+            expected_size: 0,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs_stale_fresh")),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_fresh, NetError::Other(ref m) if m.contains("403")),
+            "expected HTTP 403 without second refresh, got: {err_fresh:?}"
+        );
+        assert_eq!(
+            api_hits.load(Ordering::SeqCst),
+            1,
+            "startup-fetched URL must not trigger a second MEGA API refresh"
+        );
+
+        // 6. Proxied HTTP 407 on single-stream refresh propagates ProxyTransport
+        let p_api_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let pa = p_api_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let pa = pa.clone();
+                tokio::spawn(async move {
+                    let req = read_http_head(&mut sock).await;
+                    let low = req.to_ascii_lowercase();
+                    if low.starts_with("post ") {
+                        pa.fetch_add(1, Ordering::SeqCst);
+                        let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
+                                    Proxy-Authenticate: Basic realm=\"test\"\r\n\
+                                    Content-Length: 0\r\n\
+                                    Connection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        let mut proxy_route = RouteSpec::direct();
+        proxy_route.is_direct = false;
+        proxy_route.proxy_url = Some(format!("http://127.0.0.1:{proxy_port}"));
+        let err_407 = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_ss_ref_407".into(),
+            url: format!("https://mega.nz/file/SsRef407#{key_b64}"),
+            resolved_url: "http://gfs.userstorage.mega.co.nz/dl/stale_small_407".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "small_407.bin".into(),
+            expected_size: plaintext.len() as u64,
+            max_chunks: 1,
+            route: proxy_route,
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some("http://g.api.mega.co.nz/cs".into()),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_407, NetError::ProxyTransport(ref m) if m.contains("407")),
+            "expected ProxyTransport(407) on single-stream refresh 407, got: {err_407:?}"
+        );
+        assert_eq!(p_api_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn mega_single_stream_pause_during_send_preserves_existing_part() {
+        use tempfile::tempdir;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let raw_key: [u8; 32] = [
+            0x31, 0x42, 0x53, 0x64, 0x75, 0x86, 0x97, 0xa8, 0xb9, 0xca, 0xdb, 0xec, 0xfd, 0x0e,
+            0x1f, 0x20, 0x09, 0x19, 0x29, 0x39, 0x49, 0x59, 0x69, 0x79, 0x89, 0x99, 0xa9, 0xb9,
+            0xc9, 0xd9, 0xe9, 0xf9,
+        ];
+        let key_b64 = mega_b64encode(&raw_key);
+        let expected_size = 64 * 1024u64;
+        let sentinel = b"EXISTING-MEGA-PART-SENTINEL-DO-NOT-TRUNCATE".to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_seen = Arc::new(Notify::new());
+        let allow_reply = Arc::new(Notify::new());
+        let drop_conn = Arc::new(AtomicBool::new(false));
+        let req_seen_srv = Arc::clone(&req_seen);
+        let allow_reply_srv = Arc::clone(&allow_reply);
+        let drop_conn_srv = Arc::clone(&drop_conn);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let req_seen_c = Arc::clone(&req_seen_srv);
+                let allow_reply_c = Arc::clone(&allow_reply_srv);
+                let drop_conn_c = Arc::clone(&drop_conn_srv);
+                tokio::spawn(async move {
+                    let _ = read_http_head(&mut sock).await;
+                    req_seen_c.notify_one();
+                    allow_reply_c.notified().await;
+                    if drop_conn_c.load(Ordering::Acquire) {
+                        drop(sock);
+                        return;
+                    }
+                    // Respond with HTTP 200 OK (ignoring Range) which would truncate .aetherpart
+                    // if the post-send stop check were missing!
+                    let body = vec![0x5Au8; expected_size as usize];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                        let _ = sock.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        // 1. Delayed HTTP 200 OK arriving after pause_token is set:
+        //    must return Err(NetError::Paused) and preserve pre-existing .aetherpart untouched!
+        {
+            drop_conn.store(false, Ordering::Release);
+            let dir = tempdir().unwrap();
+            let part = dir.path().join("mega_pause.bin.aetherpart");
+            fs::write(&part, &sentinel).unwrap();
+
+            let pause_tok = Arc::new(AtomicBool::new(false));
+            let pause_w = Arc::clone(&pause_tok);
+            let req_seen_w = Arc::clone(&req_seen);
+            let allow_reply_w = Arc::clone(&allow_reply);
+            let pauser = tokio::spawn(async move {
+                req_seen_w.notified().await;
+                pause_w.store(true, Ordering::Release);
+                allow_reply_w.notify_one();
+            });
+
+            let err = stream_mega_file(MegaDownloadOptions {
+                download_id: "m_ss_pause_200".into(),
+                url: format!("https://mega.nz/file/SsPause1#{key_b64}"),
+                resolved_url: format!("http://127.0.0.1:{port}/blob"),
+                save_dir: dir.path().to_path_buf(),
+                filename: "mega_pause.bin".into(),
+                expected_size,
+                max_chunks: 1,
+                route: RouteSpec::direct(),
+                limiter: Arc::new(TokenBucketLimiter::new(0)),
+                pause_token: pause_tok,
+                cancel_token: Arc::new(AtomicBool::new(false)),
+                on_progress: None,
+                on_encryption_detected: None,
+                api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
+            })
+            .await
+            .unwrap_err();
+            pauser.await.unwrap();
+
+            assert!(
+                matches!(err, NetError::Paused),
+                "expected NetError::Paused when paused during MEGA single-stream send, got: {err:?}"
+            );
+            assert_eq!(
+                fs::read(&part).unwrap(),
+                sentinel,
+                "pre-existing MEGA .aetherpart bytes must remain untouched when paused during send"
+            );
+            assert!(!dir.path().join("mega_pause.bin").exists());
+        }
+
+        // 2. Transient connection drop after pause_token is set:
+        //    must map to Err(NetError::Paused) and preserve pre-existing .aetherpart untouched!
+        {
+            drop_conn.store(true, Ordering::Release);
+            let dir = tempdir().unwrap();
+            let part = dir.path().join("mega_pause_err.bin.aetherpart");
+            fs::write(&part, &sentinel).unwrap();
+
+            let pause_tok = Arc::new(AtomicBool::new(false));
+            let pause_w = Arc::clone(&pause_tok);
+            let req_seen_w = Arc::clone(&req_seen);
+            let allow_reply_w = Arc::clone(&allow_reply);
+            let pauser = tokio::spawn(async move {
+                req_seen_w.notified().await;
+                pause_w.store(true, Ordering::Release);
+                allow_reply_w.notify_one();
+            });
+
+            let err = stream_mega_file(MegaDownloadOptions {
+                download_id: "m_ss_pause_err".into(),
+                url: format!("https://mega.nz/file/SsPause2#{key_b64}"),
+                resolved_url: format!("http://127.0.0.1:{port}/blob"),
+                save_dir: dir.path().to_path_buf(),
+                filename: "mega_pause_err.bin".into(),
+                expected_size,
+                max_chunks: 1,
+                route: RouteSpec::direct(),
+                limiter: Arc::new(TokenBucketLimiter::new(0)),
+                pause_token: pause_tok,
+                cancel_token: Arc::new(AtomicBool::new(false)),
+                on_progress: None,
+                on_encryption_detected: None,
+                api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
+            })
+            .await
+            .unwrap_err();
+            pauser.await.unwrap();
+
+            assert!(
+                matches!(err, NetError::Paused),
+                "expected NetError::Paused on transient send error after MEGA pause, got: {err:?}"
+            );
+            assert_eq!(fs::read(&part).unwrap(), sentinel);
+        }
+    }
+}

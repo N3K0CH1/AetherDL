@@ -2,6 +2,32 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [2.0.0] — 2026-12-24
+
+### Complete Native Rust 2024 + Slint 1.19 Rewrite
+
+AetherDL v2.0.0 replaces the entire legacy Python/WebView stack with a **zero-runtime native Rust 2024 + Slint 1.19.1** desktop application organized as a clean 7-crate Cargo workspace (`aether-core`, `aether-i18n`, `aether-net`, `aether-capture`, `aether-resolvers`, `aether-engine`, `aether-app`), while keeping **100% feature parity and seamless SQLite database compatibility** with v1.8.x upgrades.
+
+#### Architecture, UI & Performance
+- **Native Slint 1.19 GPU/Software UI (`crates/aether-app`):** Rebuilt the entire AetherDL interface natively in Slint — custom frameless window chrome, Aether Midnight (dark) and Light Pearl (light) themes, Downloads/LinkGrabber/Completed/Host Quotas/Settings views, proportional per-chunk progress bars, live throughput sparkline, Transfer Inspector drawer & SHA-256 verification, 39-command Command Palette (`Ctrl+K`), Batch Pattern Generator, Archive Password & Proxy/Engines modals, context menus, clipboard watcher, system tray, and single-instance IPC forwarding.
+- **Full 12-Language Localization (`crates/aether-i18n`):** All 12 locales (`en`, `de`, `es`, `fr`, `pt`, `ru`, `ja`, `ko`, `zh_CN`, `pl`, `tr`, `it`) compiled directly into the binary with exact 642-key parity (7,704 verified strings).
+- **High-Throughput Native Download Engine (`crates/aether-net`, `crates/aether-core`):**
+  - Chrome-TLS (`wreq` / BoringSSL) HTTP/2 & HTTP/1.1 engine with Mode A (multi-chunk 206 + dynamic tail bisection), Mode B (Stream-First instant-start mid-stream splitting), and Mode C (single-stream resume + capped-range support), per-host AIMD concurrency caps, token-bucket speed limiter, sparse/fallocate preallocation, and Windows `\\?\` long-path support.
+  - Native pure-Rust MEGA AES-128-CTR parallel & single-stream downloader with automatic expired-URL refresh.
+  - Native pure-Rust FTP & Explicit/Implicit FTPS (`tokio-rustls` verified WebPKI roots) plus hardened `yt-dlp` adapter with structured stderr progress and process-tree cancellation.
+  - Native ZIP / 7z / TAR(+gz/zst/xz/bz2) archive extractors, pure-Rust `.001` byte-split joiner, real-time encryption detection, strict multi-part volume kind grouping, and isolated-staging CLI extractors (`7z`, `unrar`, `bsdtar`, `unzip`).
+- **Resolvers, Debrid & Native + External BitTorrent (`crates/aether-resolvers`):**
+  - Built-in native BitTorrent engine (`librqbit`) plus authenticated managed RPC integrations for qBittorrent, Transmission, aria2c, and rTorrent (Unix SCGI), with strict public/private session slot isolation, BEP-47/BEP-52/SSRF-validated `.torrent` and magnet parsing, and zero external-daemon leakage on private torrents.
+  - All 17 first-class / 39 mapped quota hosts, filehosters, cloud shares, shorteners, code/mod hosts, and Debrid providers (Real-Debrid, AllDebrid, TorBox, Premiumize, Debrid-Link).
+- **Hardened Native CDP Capture Engine (`crates/aether-capture`):**
+  - Pure-Rust Chromium DevTools Protocol client with loopback/symlink validation, isolated-world Flow Assistant probes, headless-to-visible promotion pinning `orig_url`, single-slot pre-intercept contention retry, Chrome/Edge/Brave/Opera/Firefox cookie import, and `[LegacyOverrideBuiltIns]` DOM-clobbering & Main-World prototype-tampering immunity across all capture JS guards.
+- **Comprehensive Security & Reliability Hardening (19 Iterative Audit Passes):**
+  - End-to-end SSRF and `always_proxy` fail-closed enforcement across HTTP redirects (including multi-hop `internal -> remote -> internal`), resolvers, BitTorrent magnets/torrents, `yt-dlp`, MEGA, updater, and CDP `Fetch` (`Document`/`Other`/`Ping`).
+  - Atomic lock-ordered SQLite persistence (`downloads -> db.conn -> db.tombstones`), non-dereferencing symlink/junction deletion, graceful shutdown preservation of completed transfers and extractions, and per-item quota-route alignment across `reconcile_quota_auto_resume`, `start_all`, and `pause_item_on_quota`.
+  - Verified by **432 Rust unit & integration tests** and **297 Node.js JavaScript security behavioral tests** (0 Clippy warnings across all workspace targets).
+- **Zero-Runtime Packaging & CI:**
+  - Single-binary Linux portable tarball (`.tar.gz`) + self-extracting installer (`.run`) and Windows x64 Inno Setup installer (`-setup.exe`) + portable `.zip` with SHA-256 checksums and dual-OS GitHub Actions CI (`ubuntu-latest` + `windows-latest`).
+
 ## [1.8.14] — 2026-12-23
 
 ### Full-Codebase Security, Reliability & Cross-Platform (Linux + Windows) Hardening Release

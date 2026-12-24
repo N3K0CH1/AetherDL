@@ -41,7 +41,7 @@ body:
     attributes:
       label: AetherDL version
       description: Shown in **Help → About AetherDL**.
-      placeholder: "e.g. 1.8.0"
+      placeholder: "e.g. 2.0.0"
     validations:
       required: true
 
@@ -61,8 +61,7 @@ body:
       options:
         - Direct (built-in resolver)
         - Debrid (AllDebrid / Real-Debrid / TorBox / Debrid-Link / Premiumize)
-        - Guided Browser Capture (Chromium CDP)
-        - Guided Browser Capture (WebKitGTK)
+        - Guided Browser Capture (Chromium / Edge CDP)
         - Through a proxy (Auto-Rotate / Always Use Proxy Pool)
         - Premium account cookies
     validations:

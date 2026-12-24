@@ -1,0 +1,33 @@
+[package]
+name = "aether-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+aether-core = { workspace = true }
+aether-net = { workspace = true }
+aether-resolvers = { workspace = true }
+aether-capture = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+url = { workspace = true }
+http = { workspace = true }
+encoding_rs = { workspace = true }
+base64 = { workspace = true }
+wreq = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+zip = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }

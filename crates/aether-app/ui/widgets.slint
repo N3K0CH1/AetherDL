@@ -1,0 +1,1055 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Reusable Liquid Glass Primitives & Vector Icons
+
+import { Theme } from "theme.slint";
+import { ChunkBarData } from "types.slint";
+
+// ── Crisp Vector Icon Wrapper (24x24 viewBox) ─────────────────────────────
+export component VectorIcon inherits Path {
+    in property <color> icon-color: Theme.text-secondary;
+    in property <length> icon-stroke: 1.8px;
+    in property <bool> filled: false;
+
+    width: 16px;
+    height: 16px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: filled ? transparent : icon-color;
+    stroke-width: filled ? 0px : icon-stroke;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: filled ? icon-color : transparent;
+}
+
+// ── Category Colored Square Icon Badge ────────────────────────────────────
+export component CategoryIcon inherits Rectangle {
+    in property <string> category: "other";
+    in property <length> box-size: 36px;
+
+    property <color> tone: Theme.category-color(category);
+
+    width: box-size;
+    height: box-size;
+    border-radius: 10px;
+    background: tone.with-alpha(Theme.dark-mode ? 0.14 : 0.10);
+    border-width: 1px;
+    border-color: tone.with-alpha(Theme.dark-mode ? 0.34 : 0.28);
+
+    // Video camera / film
+    if category == "video": VectorIcon {
+        icon-color: root.tone;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M23 7l-7 5 7 5V7z M3 5h11a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z";
+    }
+    // Audio note
+    if category == "audio": VectorIcon {
+        icon-color: root.tone;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M9 18V5l12-2v13 M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M18 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6z";
+    }
+    // Archive box
+    if category == "archive": VectorIcon {
+        icon-color: root.tone;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M21 8v13H3V8 M1 3h22v5H1V3z M10 12h4";
+    }
+    // Software layers / cube
+    if category == "software": VectorIcon {
+        icon-color: root.tone;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M12 2L2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5";
+    }
+    // Document page
+    if category == "document": VectorIcon {
+        icon-color: root.tone;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M8 13h8 M8 17h6";
+    }
+    // Image frame
+    if category == "image": VectorIcon {
+        icon-color: root.tone;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z M21 15l-5-5L5 21";
+    }
+    // Generic file / globe
+    if category != "video" && category != "audio" && category != "archive" && category != "software" && category != "document" && category != "image": VectorIcon {
+        icon-color: root.tone;
+        width: box-size * 0.50;
+        height: box-size * 0.50;
+        commands: "M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z M13 2v7h7";
+    }
+}
+
+// ── Frosted Liquid Glass Surface ──────────────────────────────────────────
+export component GlassSurface inherits Rectangle {
+    in property <length> corner-radius: Theme.radius-lg;
+    in property <color> surface-bg: Theme.glass-bg;
+    in property <color> surface-border: Theme.border-card;
+    in property <length> blur-amount: Theme.blur-chrome;
+    in property <bool> show-specular: true;
+
+    border-radius: corner-radius;
+    background: surface-bg;
+    border-width: 1px;
+    border-color: surface-border;
+    backdrop-blur: blur-amount;
+    clip: true;
+
+    // Specular 1px top sheen
+    if show-specular: Rectangle {
+        x: corner-radius * 0.6;
+        y: 0px;
+        width: max(0px, parent.width - corner-radius * 1.2);
+        height: 1px;
+        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+    }
+
+    @children
+}
+
+// ── Elevated Interactive Liquid Glass Card ────────────────────────────────
+export component GlassCard inherits Rectangle {
+    in property <bool> hovered: false;
+    in property <bool> selected: false;
+    in property <bool> show-accent: false;
+    in property <color> accent-color: Theme.accent-cyan;
+    in property <length> corner-radius: Theme.radius-md;
+    in property <length> blur-amount: Theme.blur-card;
+
+    border-radius: corner-radius;
+    background: selected ? Theme.card-selected : (hovered ? Theme.card-hover : Theme.card-bg);
+    border-width: 1px;
+    border-color: selected
+        ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.68 : 0.55)
+        : (hovered ? Theme.border-strong : Theme.border-card);
+    backdrop-blur: blur-amount;
+    drop-shadow-blur: selected ? (16px * Theme.glow-strength) : (hovered ? 12px : 6px);
+    drop-shadow-offset-y: 3px;
+    drop-shadow-color: selected ? Theme.glow-cyan : Theme.shadow-soft;
+    clip: true;
+
+    animate background, border-color { duration: 140ms; easing: ease-out; }
+
+    // Top specular glass highlight
+    Rectangle {
+        x: corner-radius * 0.6;
+        y: 0px;
+        width: max(0px, parent.width - corner-radius * 1.2);
+        height: 1px;
+        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+    }
+
+    // Optional left semantic accent bar
+    if show-accent: Rectangle {
+        x: 0px;
+        y: 6px;
+        width: 3px;
+        height: max(0px, parent.height - 12px);
+        border-radius: 2px;
+        background: accent-color;
+    }
+
+    @children
+}
+
+// ── Semantic Glass Chip / Pill Badge ──────────────────────────────────────
+export component GlassChip inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "neutral"; // cyan|indigo|emerald|amber|rose|purple|pink|neutral
+    in property <bool> clickable: false;
+    in property <bool> dismissible: false;
+    in property <bool> monospace: false;
+    in property <bool> elide-text: false;
+    callback clicked;
+    callback dismissed;
+
+    horizontal-stretch: 0;
+    height: 22px;
+    border-radius: Theme.radius-pill;
+    background: clickable && ta.has-hover
+        ? (Theme.dark-mode ? Theme.chip-bg(tone).brighter(0.20) : Theme.chip-bg(tone).darker(0.08))
+        : Theme.chip-bg(tone);
+    border-width: 1px;
+    border-color: Theme.chip-border(tone);
+
+    ta := TouchArea {
+        enabled: root.clickable && !root.dismissible;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: dismissible ? 4px : 8px;
+        spacing: 4px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: 600;
+            font-family: root.monospace ? Theme.font-mono : "";
+            color: Theme.chip-fg(tone);
+            vertical-alignment: center;
+            overflow: root.elide-text ? elide : clip;
+        }
+
+        if dismissible: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 15px;
+                height: 15px;
+                border-radius: 8px;
+                background: dta.has-hover ? Theme.chip-fg(tone).with-alpha(0.22) : transparent;
+
+                Text {
+                    text: "×";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: Theme.chip-fg(tone);
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                dta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.dismissed(); }
+                }
+            }
+        }
+    }
+}
+
+// ── Keyboard Shortcut KeyCap ──────────────────────────────────────────────
+export component KeyCap inherits Rectangle {
+    in property <string> text;
+
+    height: 20px;
+    min-width: 24px;
+    border-radius: 6px;
+    background: Theme.pill-bg;
+    border-width: 1px;
+    border-color: Theme.border-card;
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-size: 10.5px;
+            font-weight: 600;
+            font-family: Theme.font-mono;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// ── Standard Glass Button ─────────────────────────────────────────────────
+export component GlassButton inherits Rectangle {
+    in property <string> text;
+    in property <string> badge: "";
+    in property <bool> active: false;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    in property <string> tone: "neutral"; // neutral | cyan | amber | emerald | rose
+    callback clicked;
+
+    horizontal-stretch: 0;
+    height: compact ? 27px : 32px;
+    border-radius: 9px;
+    opacity: enabled ? 1.0 : 0.48;
+    background: active
+        ? Theme.cta-gradient
+        : (tone != "neutral"
+            ? (ta.has-hover
+                ? (Theme.dark-mode ? Theme.chip-bg(tone).brighter(0.16) : Theme.chip-bg(tone).darker(0.08))
+                : Theme.chip-bg(tone))
+            : (ta.pressed ? Theme.pill-hover : (ta.has-hover ? Theme.pill-hover : Theme.pill-bg)));
+    border-width: 1px;
+    border-color: active
+        ? Theme.accent-cyan.with-alpha(0.55)
+        : (tone != "neutral" ? Theme.chip-border(tone) : (ta.has-hover ? Theme.border-strong : Theme.border-card));
+
+    animate background, border-color { duration: 120ms; }
+
+    HorizontalLayout {
+        padding-left: compact ? 8px : 12px;
+        padding-right: compact ? 8px : 12px;
+        spacing: 5px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-size: compact ? 11.5px : 12.5px;
+            font-weight: active ? 650 : 550;
+            color: active ? Theme.text-on-accent : (tone != "neutral" ? Theme.chip-fg(tone) : Theme.text-primary);
+            vertical-alignment: center;
+        }
+
+        if badge != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                height: 17px;
+                min-width: 18px;
+                border-radius: 9px;
+                background: active ? rgba(255, 255, 255, 0.22) : Theme.pill-bg;
+                HorizontalLayout {
+                    padding-left: 5px;
+                    padding-right: 5px;
+                    alignment: center;
+                    Text {
+                        text: root.badge;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                        color: active ? #ffffff : Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        clicked => { root.clicked(); }
+    }
+}
+
+// ── Glowing Primary CTA Button (Cyan -> Indigo) ───────────────────────────
+export component GlowButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    in property <bool> warning-mode: false;
+    callback clicked;
+
+    horizontal-stretch: 0;
+    height: compact ? 28px : 33px;
+    border-radius: 9px;
+    opacity: enabled ? 1.0 : 0.48;
+    background: warning-mode
+        ? (ta.has-hover
+            ? @linear-gradient(135deg, #9a3412 0%, #b45309 100%)
+            : @linear-gradient(135deg, #92400e 0%, #78350f 100%))
+        : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient);
+    border-width: 1px;
+    border-color: warning-mode
+        ? Theme.accent-amber.with-alpha(0.65)
+        : rgba(255, 255, 255, 0.24);
+    drop-shadow-blur: (ta.has-hover ? 18px : 12px) * Theme.glow-strength;
+    drop-shadow-offset-y: 2px;
+    drop-shadow-color: warning-mode
+        ? Theme.accent-amber.with-alpha(0.38)
+        : Theme.glow-cyan;
+
+    animate drop-shadow-blur { duration: 140ms; }
+
+    HorizontalLayout {
+        padding-left: compact ? 10px : 14px;
+        padding-right: compact ? 10px : 14px;
+        spacing: 6px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-size: compact ? 11.5px : 12.5px;
+            font-weight: 650;
+            color: #ffffff;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        clicked => { root.clicked(); }
+    }
+}
+
+// ── Danger / Destructive Confirm Button ───────────────────────────────────
+export component DangerButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> armed: false;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    horizontal-stretch: 0;
+    height: compact ? 27px : 32px;
+    border-radius: 9px;
+    opacity: enabled ? 1.0 : 0.48;
+    background: armed
+        ? #be123c
+        : (ta.has-hover ? Theme.accent-rose.with-alpha(0.24) : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.14 : 0.09));
+    border-width: 1px;
+    border-color: armed ? #fb7185 : Theme.accent-rose.with-alpha(0.42);
+
+    HorizontalLayout {
+        padding-left: compact ? 8px : 12px;
+        padding-right: compact ? 8px : 12px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-size: compact ? 11.5px : 12px;
+            font-weight: 650;
+            color: armed ? #ffffff : Theme.accent-rose;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// ── Compact Rounded Square Icon Button ────────────────────────────────────
+export component IconButton inherits Rectangle {
+    in property <string> glyph: "";
+    in property <string> icon-commands: "";
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <bool> split-shift-click: false;
+    in property <length> btn-size: 29px;
+    callback clicked;
+    callback shift-clicked;
+
+    property <bool> pressed-with-shift: false;
+
+    horizontal-stretch: 0;
+    width: btn-size;
+    height: btn-size;
+    border-radius: 8px;
+    opacity: enabled ? 1.0 : 0.45;
+    background: danger && ta.has-hover
+        ? Theme.accent-rose.with-alpha(0.22)
+        : (active
+            ? Theme.accent-cyan.with-alpha(0.20)
+            : (ta.has-hover ? Theme.pill-hover : Theme.pill-bg));
+    border-width: 1px;
+    border-color: danger && ta.has-hover
+        ? Theme.accent-rose.with-alpha(0.48)
+        : (active ? Theme.accent-cyan.with-alpha(0.45) : (ta.has-hover ? Theme.border-strong : Theme.border-card));
+
+    animate background, border-color { duration: 110ms; }
+
+    if icon-commands != "": VectorIcon {
+        width: btn-size * 0.50;
+        height: btn-size * 0.50;
+        commands: root.icon-commands;
+        icon-color: danger && ta.has-hover
+            ? Theme.accent-rose
+            : (active ? Theme.accent-cyan : Theme.text-secondary);
+    }
+
+    if icon-commands == "": Text {
+        text: root.glyph;
+        font-size: 13px;
+        font-weight: 600;
+        color: danger && ta.has-hover
+            ? Theme.accent-rose
+            : (active ? Theme.accent-cyan : Theme.text-secondary);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.pressed-with-shift = ev.modifiers.shift;
+            }
+        }
+        clicked => {
+            if (root.split-shift-click && root.pressed-with-shift) {
+                root.shift-clicked();
+            } else {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// ── Animated Liquid Glass Switch ──────────────────────────────────────────
+export component GlassSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 38px;
+    height: 21px;
+    border-radius: 11px;
+    opacity: enabled ? 1.0 : 0.48;
+    background: checked
+        ? @linear-gradient(90deg, #0ea5e9 0%, #2dd4bf 100%)
+        : Theme.track-bg;
+    border-width: 1px;
+    border-color: checked ? Theme.accent-cyan.with-alpha(0.55) : Theme.border-card;
+
+    animate background { duration: 150ms; }
+
+    Rectangle {
+        x: root.checked ? (parent.width - self.width - 3px) : 3px;
+        y: (parent.height - self.height) / 2;
+        width: 15px;
+        height: 15px;
+        border-radius: 8px;
+        background: #ffffff;
+        drop-shadow-blur: 4px;
+        drop-shadow-color: rgba(0, 0, 0, 0.30);
+
+        animate x { duration: 150ms; easing: ease-out; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+// ── Glass Checkbox ────────────────────────────────────────────────────────
+export component GlassCheckbox inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    opacity: enabled ? 1.0 : 0.48;
+    background: checked ? Theme.cta-gradient : Theme.input-bg;
+    border-width: 1px;
+    border-color: checked ? Theme.accent-cyan : Theme.border-strong;
+
+    if checked: VectorIcon {
+        width: 12px;
+        height: 12px;
+        icon-color: #ffffff;
+        icon-stroke: 2.6px;
+        commands: "M20 6L9 17l-5-5";
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+// ── Interactive Range Glass Slider ────────────────────────────────────────
+export component GlassSlider inherits Rectangle {
+    in property <int> minimum: 1;
+    in property <int> maximum: 10;
+    in property <int> value: 4;
+    callback changed(int);
+
+    property <float> ratio: clamp(
+        (root.value - root.minimum) / max(1, root.maximum - root.minimum),
+        0.0, 1.0
+    );
+
+    height: 24px;
+    min-width: 110px;
+
+    // Background track
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: parent.width;
+        height: 6px;
+        border-radius: 3px;
+        background: Theme.track-bg;
+
+        // Filled active gradient track
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width * root.ratio;
+            height: parent.height;
+            border-radius: 3px;
+            background: Theme.progress-grad;
+        }
+    }
+
+    // Glowing handle knob
+    Rectangle {
+        x: clamp(parent.width * root.ratio - self.width / 2, 0px, parent.width - self.width);
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: #ffffff;
+        border-width: 2px;
+        border-color: Theme.accent-cyan;
+        drop-shadow-blur: 8px * Theme.glow-strength;
+        drop-shadow-color: Theme.glow-cyan;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+
+        pure function value-for-x(px: length) -> int {
+            return clamp(
+                round(root.minimum + (px / root.width) * (root.maximum - root.minimum)),
+                root.minimum,
+                root.maximum
+            );
+        }
+
+        function update-from-x(px: length) {
+            if (root.width > 0px && value-for-x(px) != root.value) {
+                root.changed(value-for-x(px));
+            }
+        }
+
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                update-from-x(self.mouse-x);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                update-from-x(self.mouse-x);
+            }
+        }
+    }
+}
+
+// ── Frosted Text Input ────────────────────────────────────────────────────
+export component GlassTextInput inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    in property <bool> is-password: false;
+    in property <bool> monospace: false;
+    in property <bool> clearable: true;
+    in property <bool> compact: false;
+    in property <string> leading-icon-commands: "";
+    out property <bool> has-focus: inp.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    callback cleared;
+
+    public function focus-input() {
+        inp.focus();
+    }
+
+    height: compact ? 30px : 34px;
+    border-radius: 9px;
+    background: Theme.input-bg;
+    border-width: 1px;
+    border-color: inp.has-focus ? Theme.accent-cyan : Theme.border-card;
+    drop-shadow-blur: inp.has-focus ? (10px * Theme.glow-strength) : 0px;
+    drop-shadow-color: Theme.glow-cyan;
+
+    animate border-color { duration: 120ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 6px;
+        spacing: 7px;
+        alignment: stretch;
+
+        if leading-icon-commands != "": VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                width: 14px;
+                height: 14px;
+                icon-color: inp.has-focus ? Theme.accent-cyan : Theme.text-muted;
+                commands: root.leading-icon-commands;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "": Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                font-size: compact ? 12px : 12.5px;
+                font-family: root.monospace ? Theme.font-mono : "";
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            inp := TextInput {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                font-size: compact ? 12px : 12.5px;
+                font-family: root.monospace ? Theme.font-mono : "";
+                color: Theme.text-primary;
+                selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                selection-foreground-color: Theme.text-primary;
+                vertical-alignment: center;
+                single-line: true;
+                input-type: root.is-password ? InputType.password : InputType.text;
+
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+            }
+        }
+
+        if clearable && root.text != "": VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                background: cta.has-hover ? Theme.pill-hover : transparent;
+                Text {
+                    text: "×";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                cta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.text = "";
+                        root.edited("");
+                        root.cleared();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Multiline Frosted TextArea ────────────────────────────────────────────
+export component GlassTextArea inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    in property <bool> monospace: true;
+    callback edited(string);
+
+    min-height: 76px;
+    border-radius: 10px;
+    background: Theme.input-bg;
+    border-width: 1px;
+    border-color: area.has-focus ? Theme.accent-cyan : Theme.border-card;
+    clip: true;
+
+    if root.text == "": Text {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        text: root.placeholder;
+        font-size: 11.5px;
+        font-family: root.monospace ? Theme.font-mono : "";
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+
+    Flickable {
+        x: 8px;
+        y: 6px;
+        width: parent.width - 16px;
+        height: parent.height - 12px;
+        content-width: self.width;
+        content-height: max(self.height, area.preferred-height + 8px);
+
+        area := TextInput {
+            width: parent.width;
+            height: max(parent.height, self.preferred-height + 4px);
+            text <=> root.text;
+            font-size: 11.5px;
+            font-family: root.monospace ? Theme.font-mono : "";
+            color: Theme.text-primary;
+            selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+            selection-foreground-color: Theme.text-primary;
+            single-line: false;
+            wrap: word-wrap;
+            edited => { root.edited(self.text); }
+        }
+    }
+}
+
+// ── Progress Track (Determinate + Indeterminate Shimmer + Trailing Dot) ───
+export component ProgressTrack inherits Rectangle {
+    in property <float> progress: 0.0; // 0.0 .. 1.0
+    in property <bool> indeterminate: false;
+    in property <bool> active-glow: true;
+    in property <string> tone: "cyan"; // cyan | emerald | rose | purple | amber
+    in property <length> track-height: 6px;
+
+    property <float> clamped: clamp(progress, 0.0, 1.0);
+    property <float> pulse-phase: indeterminate ? mod(animation-tick() / 1600ms, 1.0) : 0.0;
+
+    height: track-height;
+    border-radius: track-height / 2;
+    background: Theme.track-bg;
+    clip: true;
+
+    // Determinate fill
+    if !indeterminate: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width * root.clamped;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        background:
+            tone == "emerald" ? Theme.seeding-grad :
+            tone == "rose"    ? Theme.quota-cool-grad :
+            tone == "purple"  ? @linear-gradient(90deg, #8b5cf6 0%, #c084fc 100%) :
+            tone == "amber"   ? @linear-gradient(90deg, #d97706 0%, #fbbf24 100%) :
+                                Theme.progress-grad;
+
+        animate width { duration: 180ms; easing: ease-out; }
+    }
+
+    // Trailing bright glow dot when actively progressing
+    if !indeterminate && active-glow && clamped > 0.01 && clamped < 0.995: Rectangle {
+        x: max(0px, parent.width * root.clamped - track-height);
+        y: 0px;
+        width: track-height;
+        height: track-height;
+        border-radius: track-height / 2;
+        background: #ffffff;
+        opacity: 0.85;
+    }
+
+    // Indeterminate shimmer sweep
+    if indeterminate: Rectangle {
+        x: (parent.width + parent.width * 0.36) * root.pulse-phase - parent.width * 0.36;
+        y: 0px;
+        width: parent.width * 0.36;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        background: Theme.scan-beam-grad;
+    }
+}
+
+// ── Proportional Multi-Chunk Strip ────────────────────────────────────────
+export component ChunkStrip inherits Rectangle {
+    in property <[ChunkBarData]> chunks;
+
+    height: 4px;
+    border-radius: 2px;
+    background: transparent;
+
+    for chunk in root.chunks: Rectangle {
+        x: parent.width * clamp(chunk.start-ratio, 0.0, 1.0);
+        y: 0px;
+        width: max(2px, parent.width * clamp(chunk.width-ratio, 0.0, 1.0) - 2px);
+        height: parent.height;
+        border-radius: 2px;
+        background: Theme.track-bg;
+        clip: true;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width * clamp(chunk.fill-ratio, 0.0, 1.0);
+            height: parent.height;
+            border-radius: 2px;
+            background: @linear-gradient(90deg, #0284c7 0%, #38bdf8 100%);
+        }
+    }
+}
+
+// ── Inline Glass Dropdown Selector (PopupWindow + Checkmark Rows) ─────────
+export component DropdownCycleButton inherits Rectangle {
+    in property <string> current-value: "";
+    in property <string> display-label: "";
+    in property <[string]> options: [];
+    in property <[string]> option-labels: [];
+    in property <bool> compact: false;
+    in property <length> popup-min-width: 190px;
+    callback selected(string);
+
+    property <string> shown-text: display-label != "" ? display-label : current-value;
+
+    height: compact ? 27px : 32px;
+    border-radius: 9px;
+    background: popup.is-open ? Theme.pill-hover : (ta.has-hover ? Theme.pill-hover : Theme.input-bg);
+    border-width: 1px;
+    border-color: popup.is-open ? Theme.accent-cyan : (ta.has-hover ? Theme.border-strong : Theme.border-card);
+
+    HorizontalLayout {
+        padding-left: compact ? 9px : 11px;
+        padding-right: compact ? 7px : 9px;
+        spacing: 6px;
+        alignment: space-between;
+
+        Text {
+            text: root.shown-text;
+            font-size: compact ? 11.5px : 12px;
+            font-weight: 550;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            VectorIcon {
+                width: 12px;
+                height: 12px;
+                icon-color: Theme.text-muted;
+                commands: popup.is-open ? "M18 15l-6-6-6 6" : "M6 9l6 6 6-6";
+            }
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.options.length > 0) {
+                popup.show();
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: max(root.width, root.popup-min-width);
+        height: min(290px, root.options.length * 32px + 12px);
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 12px;
+            background: Theme.dropdown-bg;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            backdrop-blur: Theme.blur-overlay;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: Theme.shadow-deep;
+            clip: true;
+
+            Flickable {
+                x: 5px;
+                y: 5px;
+                width: parent.width - 10px;
+                height: parent.height - 10px;
+                content-width: self.width;
+                content-height: opts-col.preferred-height;
+
+                opts-col := VerticalLayout {
+                    width: parent.width;
+                    spacing: 2px;
+
+                    for opt[idx] in root.options: Rectangle {
+                        height: 30px;
+                        border-radius: 7px;
+                        property <bool> is-cur: opt == root.current-value;
+                        property <string> lbl: idx < root.option-labels.length ? root.option-labels[idx] : opt;
+
+                        background: is-cur
+                            ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.18 : 0.12)
+                            : (row-ta.has-hover ? Theme.pill-hover : transparent);
+
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
+                            spacing: 6px;
+
+                            Text {
+                                text: lbl;
+                                font-size: 12px;
+                                font-weight: is-cur ? 650 : 500;
+                                color: is-cur ? Theme.accent-cyan : Theme.text-primary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+
+                            if is-cur: VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VectorIcon {
+                                    width: 13px;
+                                    height: 13px;
+                                    icon-color: Theme.accent-cyan;
+                                    icon-stroke: 2.3px;
+                                    commands: "M20 6L9 17l-5-5";
+                                }
+                            }
+                        }
+
+                        row-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                popup.close();
+                                root.selected(opt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Custom Liquid Glass Vertical Scroll Container ─────────────────────────
+export component GlassScrollView inherits Rectangle {
+    in property <length> content-height: 0px;
+    in-out property <length> scroll-y <=> flick.content-y;
+    out property <length> visible-width: flick.width;
+    out property <length> view-height: flick.height;
+
+    property <bool> needs-scroll: content-height > self.height + 2px;
+    property <float> scroll-ratio: needs-scroll
+        ? clamp(-flick.content-y / max(1px, content-height - self.height), 0.0, 1.0)
+        : 0.0;
+    property <length> thumb-h: needs-scroll
+        ? max(28px, self.height * (self.height / max(self.height, content-height)))
+        : 0px;
+
+    clip: true;
+
+    flick := Flickable {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: max(self.height, root.content-height);
+        interactive: true;
+
+        @children
+    }
+
+    // Subtle floating translucent scrollbar thumb
+    if needs-scroll: Rectangle {
+        x: parent.width - 6px;
+        y: 4px + (parent.height - 8px - root.thumb-h) * root.scroll-ratio;
+        width: 4px;
+        height: root.thumb-h;
+        border-radius: 2px;
+        background: Theme.dark-mode ? rgba(255, 255, 255, 0.22) : rgba(15, 23, 42, 0.22);
+    }
+}

@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Reactive Internationalization Catalog (12 Languages)
+
+export global Tr {
+    // ── App & Menus ───────────────────────────────────────────────────────
+    in-out property <string> app-name: "AetherDL";
+    in-out property <string> menu-file: "File";
+    in-out property <string> menu-downloads: "Downloads";
+    in-out property <string> menu-grabber: "LinkGrabber";
+    in-out property <string> menu-tools: "Tools";
+    in-out property <string> menu-view: "View";
+    in-out property <string> menu-help: "Help";
+
+    in-out property <string> menu-file-add-links: "Add Links";
+    in-out property <string> menu-file-paste-grab: "Paste & Analyze Clipboard";
+    in-out property <string> menu-file-import: "Import Links or .torrent…";
+    in-out property <string> menu-file-open-dir: "Open Downloads Folder";
+    in-out property <string> menu-file-settings: "Settings";
+    in-out property <string> menu-file-quit: "Quit AetherDL";
+
+    in-out property <string> menu-dl-start-all: "Start / Resume All";
+    in-out property <string> menu-dl-pause-all: "Pause All";
+    in-out property <string> menu-dl-clear-completed: "Clear Completed";
+    in-out property <string> menu-dl-auto-extract: "Auto-Extract Archives";
+    in-out property <string> menu-dl-speed-limit: "Speed Limit";
+
+    in-out property <string> menu-grab-start-selected: "Send Selected to Downloads";
+    in-out property <string> menu-grab-clear: "Clear LinkGrabber";
+    in-out property <string> menu-grab-clipboard: "Clipboard Monitor";
+    in-out property <string> menu-grab-deep-scan: "Deep Webpage Link Scan";
+    in-out property <string> menu-grab-auto-direct: "Auto-Start Direct Links";
+
+    in-out property <string> menu-tools-cmd-palette: "Command Palette…";
+    in-out property <string> menu-tools-batch-gen: "Batch Link Pattern Generator…";
+    in-out property <string> menu-tools-capture: "Built-in Browser Capture…";
+    in-out property <string> menu-tools-quotas: "Host Quotas & Limits";
+    in-out property <string> menu-tools-engines: "Inspect Active Engines…";
+    in-out property <string> menu-tools-updater: "App & Engine Updater…";
+
+    in-out property <string> menu-view-toggle-theme: "Switch Dark / Light Theme";
+    in-out property <string> menu-view-speed-graph: "Show Live Speed Graph";
+    in-out property <string> menu-view-glow: "Glow Intensity";
+    in-out property <string> menu-view-density: "Card Density";
+
+    in-out property <string> menu-help-shortcuts: "Keyboard Shortcuts";
+    in-out property <string> menu-help-about: "About AetherDL";
+    in-out property <string> menu-help-version: "Version";
+    in-out property <string> menu-help-developer: "Developer";
+
+    // ── Common ────────────────────────────────────────────────────────────
+    in-out property <string> common-add: "Add";
+    in-out property <string> common-browse: "Browse…";
+    in-out property <string> common-cancel: "Cancel";
+    in-out property <string> common-show: "Show";
+    in-out property <string> common-hide: "Hide";
+    in-out property <string> common-unlimited: "Unlimited";
+    in-out property <string> common-apply: "Apply";
+    in-out property <string> common-paste-clipboard: "Paste from Clipboard";
+    in-out property <string> common-import-links: "Import Links / .torrent…";
+    in-out property <string> common-close: "Close";
+    in-out property <string> via-prefix: "Via: ";
+    in-out property <string> cap-pill-show: "Show";
+
+    in-out property <string> glow-none: "None";
+    in-out property <string> glow-subtle: "Subtle";
+    in-out property <string> glow-vivid: "Vivid";
+    in-out property <string> glow-ultra: "Ultra";
+    in-out property <string> density-comfortable: "Comfortable";
+    in-out property <string> density-compact: "Compact";
+
+    // ── Sidebar & Navigation ──────────────────────────────────────────────
+    in-out property <string> cmd-trigger-label: "Command Palette";
+    in-out property <string> sidebar-transfers: "TRANSFERS";
+    in-out property <string> sidebar-system: "SYSTEM";
+    in-out property <string> sidebar-categories: "CATEGORIES";
+    in-out property <string> nav-downloads: "Downloads";
+    in-out property <string> nav-grabber: "LinkGrabber";
+    in-out property <string> nav-history: "Completed";
+    in-out property <string> nav-quotas: "Host Quotas";
+    in-out property <string> nav-settings: "Settings";
+
+    in-out property <string> cat-all: "All Types";
+    in-out property <string> cat-video: "Video";
+    in-out property <string> cat-audio: "Audio";
+    in-out property <string> cat-archive: "Archives";
+    in-out property <string> cat-software: "Software";
+    in-out property <string> cat-document: "Docs";
+    in-out property <string> cat-image: "Images";
+    in-out property <string> cat-other: "Other";
+
+    in-out property <string> widget-live-throughput: "LIVE THROUGHPUT";
+    in-out property <string> sidebar-clip-watch: "Clipboard Watch";
+    in-out property <string> sidebar-clip-active: "Active";
+    in-out property <string> sidebar-clip-paused: "Paused";
+
+    // ── Omnibar ───────────────────────────────────────────────────────────
+    in-out property <string> omnibar-placeholder: "Paste any URL, MEGA, magnet:, playlist, cloud share, FTP, or [01-10] pattern (or drop .torrent)…";
+    in-out property <string> omnibar-paste-grab: "Paste & Grab";
+    in-out property <string> omnibar-grab-links: "Grab Links";
+    in-out property <string> omnibar-download-now: "Download Now";
+
+    // ── Downloads & Completed ─────────────────────────────────────────────
+    in-out property <string> dl-filter-all: "All";
+    in-out property <string> dl-filter-active: "Active";
+    in-out property <string> dl-filter-queued: "Queued";
+    in-out property <string> dl-filter-paused: "Paused";
+    in-out property <string> dl-filter-completed: "Completed";
+    in-out property <string> dl-filter-failed: "Failed";
+    in-out property <string> dl-search-placeholder: "Search transfers…";
+    in-out property <string> dl-sort-queue: "Queue Order";
+    in-out property <string> dl-sort-active: "Active First";
+    in-out property <string> dl-sort-newest: "Newest";
+    in-out property <string> dl-sort-name: "Name A–Z";
+    in-out property <string> dl-sort-size: "Largest";
+    in-out property <string> dl-retry-failed: "Retry Failed";
+    in-out property <string> dl-start-all: "Start All";
+    in-out property <string> dl-pause-all: "Pause All";
+    in-out property <string> dl-clear-done: "Clear Done";
+    in-out property <string> dl-confirm-clear-done: "Confirm Clear Done?";
+    in-out property <string> dl-card-stop-seeding: "Stop Seeding";
+    in-out property <string> dl-card-verify-in-app: "Verify in App";
+    in-out property <string> dl-card-password-chip: "🔒 Password";
+    in-out property <string> dl-card-cancel-confirm: "Cancel?";
+    in-out property <string> dl-card-open: "Open";
+    in-out property <string> dl-card-extracted: "Extracted";
+    in-out property <string> dl-empty-ready-title: "Ready for Any Download Link";
+    in-out property <string> dl-empty-ready-desc: "Paste direct HTTP/FTP links, YouTube/streaming playlists, MEGA, BitTorrent magnets, or [01-10] sequences above — or copy any URL and Clipboard Watch will catch it.";
+    in-out property <string> dl-empty-filtered-title: "No Matching Transfers";
+    in-out property <string> dl-empty-filtered-desc: "No transfers match the active status, category, or search filter.";
+    in-out property <string> dl-empty-show-all: "Show All Transfers";
+
+    in-out property <string> history-heading: "Completed Downloads";
+    in-out property <string> history-search-placeholder: "Search completed…";
+    in-out property <string> history-open-folder: "Open Folder";
+    in-out property <string> history-clear: "Clear History";
+    in-out property <string> history-confirm-clear: "Confirm Clear?";
+    in-out property <string> history-empty-title: "No Completed Downloads Yet";
+    in-out property <string> history-empty-desc: "Finished transfers will appear here with quick open, SHA-256 checksum verification, folder reveal, and re-download controls.";
+    in-out property <string> history-empty-filtered-title: "No Matching Completed Downloads";
+    in-out property <string> history-empty-filtered-desc: "No finished transfers match the active category or search query.";
+    in-out property <string> history-clear-filter: "Clear Filter";
+
+    // ── LinkGrabber ───────────────────────────────────────────────────────
+    in-out property <string> grabber-heading: "LinkGrabber Staging";
+    in-out property <string> grabber-search-placeholder: "Filter staged…";
+    in-out property <string> grabber-batch-quality: "Batch Quality…";
+    in-out property <string> grabber-batch-best: "All: Best Quality";
+    in-out property <string> grabber-batch-2160p: "All: 4K (2160p)";
+    in-out property <string> grabber-batch-1440p: "All: 2K (1440p)";
+    in-out property <string> grabber-batch-1080p: "All: 1080p HD";
+    in-out property <string> grabber-batch-720p: "All: 720p HD";
+    in-out property <string> grabber-batch-480p: "All: SD (480p)";
+    in-out property <string> grabber-batch-360p: "All: 360p";
+    in-out property <string> grabber-batch-mp3: "All: MP3 320k";
+    in-out property <string> grabber-batch-flac: "All: FLAC Lossless";
+    in-out property <string> grabber-card-debrid: "⚡ Debrid";
+    in-out property <string> grabber-card-fast-mirror: "Fast Mirror";
+    in-out property <string> grabber-card-slow-tier: "Slow Free Tier";
+    in-out property <string> grabber-clear-search: "Clear Search";
+    in-out property <string> grabber-start-selected-prefix: "Start Selected (";
+    in-out property <string> grabber-fastest-first: "Fastest First";
+    in-out property <string> grabber-folder-all: "Folder for All…";
+    in-out property <string> grabber-clear-errors: "Clear Errors";
+    in-out property <string> grabber-select-all: "Select All";
+    in-out property <string> grabber-deselect-all: "Deselect All";
+    in-out property <string> grabber-clear: "Clear";
+    in-out property <string> grabber-confirm-clear: "Confirm Clear?";
+    in-out property <string> grabber-from-start: "From Start";
+    in-out property <string> grabber-browser-btn: "Browser";
+    in-out property <string> grabber-empty-title: "LinkGrabber is Clear";
+    in-out property <string> grabber-empty-desc: "Paste URLs in the Omnibar, drop a .txt or .torrent file, or copy any link to stage packages and pick formats before downloading.";
+    in-out property <string> grabber-batch-gen-btn: "Batch Generator…";
+
+    // ── Host Quotas ───────────────────────────────────────────────────────
+    in-out property <string> quotas-filter-all: "All Hosts";
+    in-out property <string> quotas-filter-cooldown: "Cooling Down";
+    in-out property <string> quotas-filter-used: "With Usage";
+    in-out property <string> quotas-search-placeholder: "Filter filehosts…";
+    in-out property <string> quotas-auto-resume: "Auto-Resume";
+    in-out property <string> quotas-refresh: "Refresh";
+    in-out property <string> quotas-stat-cooldowns: "Active Cooldowns";
+    in-out property <string> quotas-stat-usage: "Rolling Usage";
+    in-out property <string> quotas-stat-proxies: "Healthy Proxy Routes";
+    in-out property <string> quotas-global-cap: "Global Cap";
+    in-out property <string> quotas-ready: "Ready";
+    in-out property <string> quotas-reset-counter: "Reset Counter";
+    in-out property <string> quotas-clear-cooldown: "Clear Cooldown";
+    in-out property <string> quotas-reset-filter: "Reset Filter";
+    in-out property <string> quotas-empty-title: "No Matching File Hosts";
+    in-out property <string> quotas-empty-desc: "Adjust your Host Quotas filter or search query to inspect rolling device usage and cooldown timers.";
+    in-out property <string> quotas-disclaimer: "Local usage bars track bytes downloaded by this device inside each host's rolling window. Exact cooldown timers come directly from server rate-limit headers (such as MEGA HTTP 509 or HTTP 429 Retry-After). IP-scoped hosts can rotate through your configured Proxy Pool automatically.";
+
+    // ── Settings ──────────────────────────────────────────────────────────
+    in-out property <string> settings-cat-all: "All";
+    in-out property <string> settings-cat-interface: "Interface";
+    in-out property <string> settings-cat-downloads: "Downloads & Speed";
+    in-out property <string> settings-cat-network: "Proxies & Capture";
+    in-out property <string> settings-cat-media: "Media & Torrents";
+    in-out property <string> settings-cat-integrations: "Integrations";
+    in-out property <string> settings-search-placeholder: "Search settings…";
+    in-out property <string> settings-search-empty-title: "No Matching Settings";
+    in-out property <string> settings-search-empty-desc: "No preference matches your search query.";
+    in-out property <string> settings-language-auto: "Auto (System Language)";
+
+    in-out property <string> settings-appearance-title: "Appearance & Interface";
+    in-out property <string> settings-language-title: "Interface Language";
+    in-out property <string> settings-language-sub: "Translates menus, controls, and status messages instantly";
+    in-out property <string> settings-theme-dark: "Dark Obsidian";
+    in-out property <string> settings-theme-light: "Light Pearl";
+    in-out property <string> settings-glow-sub: "Adjust ambient neon halo & progress aura";
+    in-out property <string> settings-density-sub: "Choose spacious cards or dense queue rows";
+    in-out property <string> settings-notifications-title: "Desktop Notifications";
+    in-out property <string> settings-notifications-sub: "Notify on completed or failed downloads";
+    in-out property <string> settings-sparkline-title: "Live Speed Sparkline";
+    in-out property <string> settings-sparkline-sub: "Show real-time throughput graph in sidebar";
+
+    in-out property <string> settings-storage-title: "Storage & Extraction";
+    in-out property <string> settings-storage-dir-label: "Default Download Directory";
+    in-out property <string> settings-storage-extract-sub: "Automatically unpack .zip, .tar.*, .7z, and .rar files";
+
+    in-out property <string> settings-speed-title: "Speed & Multi-Chunk Engine";
+    in-out property <string> settings-speed-max-concurrent: "Max Concurrent Downloads";
+    in-out property <string> settings-speed-max-concurrent-sub: "Active queue slots running in parallel";
+    in-out property <string> settings-speed-chunks: "Parallel Chunks per File";
+    in-out property <string> settings-speed-chunks-sub: "Segmented HTTP connections — auto-probes each host mid-stream";
+    in-out property <string> settings-speed-limit: "Global Speed Limit (KB/s)";
+    in-out property <string> settings-speed-limit-sub: "0 = Unlimited bandwidth";
+    in-out property <string> settings-speed-quota-resume: "Auto-Resume After Quota Reset";
+    in-out property <string> settings-speed-quota-resume-sub: "Automatically requeue host downloads once their quota cooldown expires";
+
+    in-out property <string> settings-pw-title: "Archive Passwords";
+    in-out property <string> settings-pw-sub: "Tried automatically when auto-extracting password-protected .zip, .rar, and .7z archives.";
+    in-out property <string> settings-pw-placeholder: "Add archive password (or paste list)…";
+    in-out property <string> settings-pw-empty: "No archive passwords saved yet.";
+    in-out property <string> settings-pw-clear-confirm: "Clear All?";
+
+    in-out property <string> proxy-card-title: "Proxies & IP Rotation";
+    in-out property <string> proxy-mode-title: "Proxy Routing Mode";
+    in-out property <string> proxy-mode-sub: "Rotate exit IPs automatically when free-tier filehosters hit per-IP cooldowns";
+    in-out property <string> proxy-mode-auto-rotate: "Auto-Rotate on Quota / Cooldown (Recommended)";
+    in-out property <string> proxy-mode-always-proxy: "Always Use Proxy Pool";
+    in-out property <string> proxy-mode-off: "Off (Direct Only)";
+    in-out property <string> proxy-presets-label: "1-Click Presets & Bulk Import";
+    in-out property <string> proxy-preset-tor: "+ Local Tor 9050";
+    in-out property <string> proxy-preset-socks5: "+ Local SOCKS5 1080";
+    in-out property <string> proxy-preset-mullvad: "+ Mullvad WireGuard";
+    in-out property <string> proxy-preset-clash: "+ Clash 7890";
+    in-out property <string> proxy-preset-v2ray: "+ v2rayN 10808";
+    in-out property <string> proxy-preset-warp: "+ WARP 40000";
+    in-out property <string> proxy-bulk-placeholder: "socks5h://127.0.0.1:9050, http://user:pass@host:port, host:port:user:pass, or {session}…";
+    in-out property <string> proxy-btn-add: "Add Proxies";
+    in-out property <string> proxy-btn-scan-local: "Scan Local";
+    in-out property <string> proxy-btn-scanning: "Scanning…";
+    in-out property <string> proxy-btn-test-all: "Test All";
+    in-out property <string> proxy-btn-testing: "Testing…";
+    in-out property <string> proxy-btn-clear: "Clear All";
+    in-out property <string> proxy-row-tor-isolate: "Tor Stream Isolation";
+    in-out property <string> proxy-row-auto-badge: "Auto-Detected";
+    in-out property <string> proxy-empty: "No proxies configured yet — paste endpoints above or click a 1-click preset.";
+    in-out property <string> proxy-bypass-debrid-title: "Bypass Proxies for Debrid & Localhost";
+    in-out property <string> proxy-bypass-debrid-sub: "Keep unlocked multi-gigabit Debrid CDN streams and local RPC daemons on direct path";
+    in-out property <string> proxy-capture-affinity-title: "Match Browser Capture to Assigned Proxy";
+    in-out property <string> proxy-capture-affinity-sub: "Ensures IP-bound host cookies & download tokens match the transfer's exit IP";
+    in-out property <string> proxy-flow-assist-title: "Guided Capture Flow Assistant";
+    in-out property <string> proxy-flow-assist-sub: "Blocks ad popups & clicks routine free-tier steps; halts immediately for human CAPTCHAs";
+    in-out property <string> proxy-dual-stack-title: "Automatic Dual-Stack Direct Failover (IPv4 / IPv6)";
+    in-out property <string> proxy-dual-stack-sub: "Switch between IPv4 and IPv6 when dual-stack hosts hit per-IP limits";
+    in-out property <string> proxy-auto-discover-title: "Auto-Detect Local VPN & System Proxies";
+    in-out property <string> proxy-auto-discover-sub: "Discover active local SOCKS5/VPN listeners (Mullvad, Clash, v2rayN, WARP, Tor)";
+    in-out property <string> proxy-advanced-title: "Advanced Routing & Reconnect Fallback";
+    in-out property <string> proxy-hosts-filter-label: "Limit Proxy Rotation to Specific Hosts (Optional)";
+    in-out property <string> proxy-hosts-filter-placeholder: "Empty = all IP-limited filehosters (or e.g. 1fichier.com, rapidgator.net)";
+    in-out property <string> proxy-reconnect-enable: "Enable VPN / Router Reconnect Fallback Command";
+    in-out property <string> proxy-reconnect-wait: "Wait for active downloads before reconnecting";
+    in-out property <string> proxy-reconnect-placeholder: "e.g. mullvad reconnect  or  nmcli con down vpn && nmcli con up vpn";
+    in-out property <string> proxy-reconnect-test: "Test Reconnect";
+
+    in-out property <string> settings-browser-title: "Browser Capture & Cookies";
+    in-out property <string> settings-browser-auto-open: "Auto-Open In-App Verification";
+    in-out property <string> settings-browser-auto-open-sub: "Open verification browser automatically when a Cloudflare/CAPTCHA link is grabbed";
+    in-out property <string> settings-browser-verify: "Verification Browser";
+    in-out property <string> settings-browser-auto-best: "Auto (Best Available)";
+    in-out property <string> settings-browser-session-title: "In-App Capture Session";
+    in-out property <string> settings-browser-session-sub: "Persistent Cloudflare & host verification cookies";
+    in-out property <string> settings-browser-clear-session: "Clear Session";
+    in-out property <string> settings-browser-cookies-title: "Browser Session Cookies";
+    in-out property <string> settings-browser-cookies-sub: "Authenticate age-gated or private media downloads";
+    in-out property <string> settings-browser-cookies-none: "None (Public)";
+    in-out property <string> settings-browser-cookies-file-opt: "cookies.txt file…";
+    in-out property <string> settings-browser-no-file: "No file selected";
+    in-out property <string> settings-browser-reading-cookies: "Reading cookies…";
+    in-out property <string> settings-browser-cookies-file: "cookies.txt (Netscape format)";
+    in-out property <string> settings-browser-test-cookies: "Test Cookies";
+
+    in-out property <string> quality-best: "Best Quality (Auto)";
+    in-out property <string> quality-2160p: "4K Ultra HD (2160p)";
+    in-out property <string> quality-1440p: "2K QHD (1440p)";
+    in-out property <string> quality-1080p: "Full HD (1080p)";
+    in-out property <string> quality-720p: "HD (720p)";
+    in-out property <string> quality-480p: "SD (480p)";
+    in-out property <string> quality-360p: "Low (360p)";
+    in-out property <string> quality-audio-mp3: "Audio Only (MP3 320k)";
+    in-out property <string> quality-audio-flac: "Audio Only (FLAC)";
+
+    in-out property <string> settings-media-title: "LinkGrabber & Media";
+    in-out property <string> settings-media-clip-title: "Automatic Clipboard Monitor";
+    in-out property <string> settings-media-clip-sub: "Capture copied links into LinkGrabber automatically";
+    in-out property <string> settings-media-deep-sub: "Extract downloadable assets from release & index pages";
+    in-out property <string> settings-media-direct-sub: "Queue single direct files immediately without staging";
+    in-out property <string> settings-media-default-quality: "Default Media Quality";
+    in-out property <string> settings-media-quality-sub: "Preferred preset for media streams";
+
+    in-out property <string> settings-torrent-title: "BitTorrent Engine";
+    in-out property <string> settings-torrent-backend: "BitTorrent Backend";
+    in-out property <string> settings-torrent-upload-limit: "Upload Speed Limit (KB/s)";
+    in-out property <string> settings-torrent-upload-limit-sub: "0 = Unlimited seeding bandwidth";
+    in-out property <string> settings-torrent-seed-ratio: "Target Seed Ratio";
+    in-out property <string> settings-torrent-seed-ratio-sub: "Stop seeding automatically after reaching ratio";
+    in-out property <string> settings-torrent-seed-stop-imm: "0.0 (Stop immediately)";
+    in-out property <string> settings-torrent-advanced: "Advanced Swarm, Port & Seeding Controls";
+    in-out property <string> settings-torrent-seed-time: "Max Seed Time (minutes)";
+    in-out property <string> settings-torrent-max-peers: "Max Peers per Torrent";
+    in-out property <string> settings-torrent-port: "BitTorrent Listen Port";
+    in-out property <string> settings-torrent-dht: "Enable DHT, LPD & Peer Exchange";
+    in-out property <string> settings-torrent-enc: "Require Protocol Encryption";
+    in-out property <string> settings-torrent-seq: "Sequential Piece Download";
+
+    in-out property <string> settings-debrid-title: "Debrid & Multi-Hoster";
+    in-out property <string> settings-debrid-provider: "Debrid Provider";
+    in-out property <string> settings-debrid-none: "None";
+    in-out property <string> settings-debrid-alldebrid-best: "AllDebrid (Best for Filehosters)";
+    in-out property <string> settings-debrid-connected: "Connected";
+    in-out property <string> settings-debrid-verifying: "Verifying key…";
+    in-out property <string> settings-debrid-sub: "Unrestrict Rapidgator, Nitroflare, Turbobit & gated links";
+    in-out property <string> settings-debrid-key-label: "API Token / Key";
+    in-out property <string> settings-debrid-key-placeholder: "Paste API key…";
+    in-out property <string> settings-debrid-test-key: "Test Key";
+    in-out property <string> settings-debrid-premium-chunks: "Multi-Chunk for Premium Hoster Accounts";
+    in-out property <string> settings-debrid-premium-chunks-sub: "Allow browser-stream handoff probing for paid Rapidgator & Nitroflare accounts";
+
+    in-out property <string> settings-updater-title: "App & Engine Updates";
+    in-out property <string> settings-updater-check: "Check for Updates";
+    in-out property <string> settings-updater-inspect: "Inspect Active Engines";
+
+    // ── Inspector ─────────────────────────────────────────────────────────
+    in-out property <string> inspector-kicker: "TRANSFER INSPECTOR";
+    in-out property <string> inspector-status-engine: "STATUS & ENGINE";
+    in-out property <string> inspector-quota-cooldown: "HOST COOLDOWN";
+    in-out property <string> inspector-view-quotas: "Host Quotas →";
+    in-out property <string> inspector-route: "ASSIGNED ROUTE";
+    in-out property <string> inspector-transferred: "TRANSFERRED";
+    in-out property <string> inspector-error: "ERROR DETAILS";
+    in-out property <string> inspector-enc-title: "ARCHIVE ENCRYPTION";
+    in-out property <string> inspector-enc-protected: "🔒 Password-protected archive";
+    in-out property <string> inspector-enc-set: "Set Archive Password…";
+    in-out property <string> inspector-swarm: "BITTORRENT SWARM";
+    in-out property <string> inspector-media: "MEDIA STREAM PROFILE";
+    in-out property <string> inspector-source-url: "SOURCE URL";
+    in-out property <string> inspector-copy-url: "Copy URL";
+    in-out property <string> inspector-destination: "DESTINATION";
+    in-out property <string> inspector-copy-path: "Copy Path";
+    in-out property <string> inspector-sha-title: "SHA-256 INTEGRITY";
+    in-out property <string> inspector-sha-compute: "Compute SHA-256 Checksum";
+    in-out property <string> inspector-sha-computing: "Computing SHA-256…";
+    in-out property <string> inspector-sha-copy: "Copy Hash";
+    in-out property <string> inspector-sha-placeholder: "Paste expected SHA-256 to compare…";
+    in-out property <string> inspector-sha-match: "✓ SHA-256 Match Verified";
+    in-out property <string> inspector-sha-mismatch: "✕ Checksum Mismatch";
+    in-out property <string> inspector-chunks-title: "PARALLEL CHUNK CONNECTIONS";
+    in-out property <string> inspector-controls: "TRANSFER CONTROLS";
+    in-out property <string> inspector-open-file: "Open File";
+    in-out property <string> inspector-open-extracted: "Open Extracted";
+    in-out property <string> inspector-pause: "Pause";
+    in-out property <string> inspector-resume: "Resume";
+    in-out property <string> inspector-retry: "Retry";
+    in-out property <string> inspector-show-folder: "Show in Folder";
+    in-out property <string> inspector-force-start: "Force Start";
+    in-out property <string> inspector-redownload: "Re-download";
+    in-out property <string> inspector-delete-file: "Delete File";
+    in-out property <string> inspector-confirm-delete: "Confirm Delete File?";
+
+    // ── Command Palette & Modals ──────────────────────────────────────────
+    in-out property <string> cmd-placeholder: "Search commands, views, proxy modes, or switch language…";
+    in-out property <string> cmd-empty: "No matching commands found.";
+    in-out property <string> cmd-foot-nav: "↑↓ Navigate";
+    in-out property <string> cmd-foot-run: "↵ Run";
+    in-out property <string> cmd-foot-close: "Esc Close";
+
+    in-out property <string> modal-shortcuts-title: "Keyboard Shortcuts";
+    in-out property <string> modal-batch-title: "Batch Link Pattern Generator";
+    in-out property <string> modal-batch-desc: "Generate numbered sequences using [start-end] syntax (leading zeros are preserved automatically):";
+    in-out property <string> modal-batch-send: "Send to LinkGrabber";
+    in-out property <string> modal-batch-dl-now: "Download All Now";
+    in-out property <string> modal-capture-title: "Browser Verification & Capture";
+    in-out property <string> modal-capture-open: "Open Capture Window";
+    in-out property <string> modal-updater-title: "App & Engine Updater";
+    in-out property <string> modal-updater-check-again: "Check Again";
+    in-out property <string> modal-updater-checking: "Checking…";
+    in-out property <string> modal-updater-update-btn: "Update";
+    in-out property <string> modal-updater-not-installed: "Not installed";
+    in-out property <string> modal-updater-releases: "Open GitHub Releases";
+    in-out property <string> modal-engines-title: "Inspect Active Engines";
+    in-out property <string> modal-pw-title: "Password-Protected Archive";
+    in-out property <string> modal-pw-placeholder: "Enter archive password…";
+    in-out property <string> modal-pw-save-title: "Save to Archive Passwords list";
+    in-out property <string> modal-pw-save-sub: "Reuse automatically for future encrypted archives in Settings";
+    in-out property <string> modal-pw-skip: "Skip";
+    in-out property <string> modal-pw-pause-dl: "Pause Download";
+    in-out property <string> modal-pw-save-auto: "Save & Auto-Extract";
+    in-out property <string> modal-pw-extract-now: "Extract Now";
+
+    in-out property <string> about-title: "About AetherDL";
+    in-out property <string> about-original-author: "Original Author";
+    in-out property <string> about-view-license: "View License (GPL-3.0)";
+    in-out property <string> about-view-notice: "View Notice & Terms";
+    in-out property <string> legal-back-about: "← Back to About";
+
+    // ── Telemetry Popovers, Drop Overlay & System Tray ────────────────────
+    in-out property <string> tpop-speed-title: "Global Speed Limit";
+    in-out property <string> tpop-slots-title: "Max Concurrent Slots";
+    in-out property <string> tpop-custom-placeholder: "Custom KB/s (0 = max)";
+    in-out property <string> tpop-all-speed: "All Speed Settings →";
+    in-out property <string> tpop-all-slots: "All Queue Settings →";
+
+    in-out property <string> drop-title: "Drop links, .txt, or .torrent files";
+    in-out property <string> drop-sub: "Release anywhere to analyze in LinkGrabber";
+
+    in-out property <string> tray-show: "Show AetherDL";
+    in-out property <string> tray-paste-grab: "Paste & Grab Clipboard";
+    in-out property <string> tray-start-all: "Start All";
+    in-out property <string> tray-pause-all: "Pause All";
+    in-out property <string> tray-quit: "Quit";
+}

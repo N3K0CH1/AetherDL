@@ -37,6 +37,23 @@ copyrighted by N3K0CH1 in AetherDL:
    distinct from official releases by N3K0CH1.
 
 --------------------------------------------------------------------------------
+Third-Party Components — Slint GUI Framework (GNU GPL v3.0)
+--------------------------------------------------------------------------------
+
+Starting with AetherDL v2.0.0, the native desktop user interface is built with
+the Slint GUI toolkit (Copyright SixtyFPS GmbH, https://slint.dev), elected
+under its GNU General Public License version 3.0 (`GPL-3.0-only`) license
+option. While AetherDL's own source files remain licensed under
+`GPL-3.0-or-later` with the Section 7(b)/(c) additional terms above, combined
+compiled binaries distributed with Slint are governed by GNU GPL v3.0.
+
+Core networking, TLS impersonation (`wreq` / BoringSSL), BitTorrent (`librqbit`),
+SQLite (`rusqlite`), and archive decompression crates are included under their
+respective open-source permissive licenses (MIT, Apache-2.0, BSD, ISC, Public
+Domain). Corresponding Source for every release is published at:
+https://github.com/N3K0CH1/AetherDL
+
+--------------------------------------------------------------------------------
 Prior Releases
 --------------------------------------------------------------------------------
 

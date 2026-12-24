@@ -1,0 +1,1392 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Command Palette, All 7 Modals, Legal Viewer, Telemetry Popovers, Context Menu, Toasts & Drag-Drop
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import {
+    CommandRow, ToastRow, ContextMenuItem, ShortcutRow, EngineRow, UpdateRow
+} from "types.slint";
+import {
+    GlassSurface, GlassCard, GlassButton, GlowButton, DangerButton, IconButton,
+    GlassTextInput, GlassSwitch, GlassChip, KeyCap, VectorIcon, GlassScrollView
+} from "widgets.slint";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 1. COMMAND PALETTE SPOTLIGHT (Ctrl+K)
+// ═══════════════════════════════════════════════════════════════════════════
+export component CommandPaletteOverlay inherits Rectangle {
+    in property <[CommandRow]> items: [];
+    in-out property <string> query: "";
+    in-out property <int> selected-index: 0;
+
+    callback query-changed(string);
+    callback run-command(string);
+    callback dismiss;
+
+    public function focus-search() {
+        cmd-input.focus();
+    }
+
+    function ensure-selected-visible() {
+        if (root.items.length <= 0 || root.selected-index <= 0) {
+            cmd-scroll.scroll-y = 0px;
+        } else if (root.selected-index >= root.items.length - 1) {
+            cmd-scroll.scroll-y = min(0px, cmd-scroll.view-height - cmd-scroll.content-height);
+        } else {
+            if (-(cmd-scroll.scroll-y) > (cmd-scroll.content-height * (root.selected-index / max(1, root.items.length))) - 34px) {
+                cmd-scroll.scroll-y = min(0px, -((cmd-scroll.content-height * (root.selected-index / max(1, root.items.length))) - 34px));
+            }
+            if (-(cmd-scroll.scroll-y) + cmd-scroll.view-height < (cmd-scroll.content-height * ((root.selected-index + 1) / max(1, root.items.length))) + 28px) {
+                cmd-scroll.scroll-y = max(
+                    min(0px, cmd-scroll.view-height - cmd-scroll.content-height),
+                    -((cmd-scroll.content-height * ((root.selected-index + 1) / max(1, root.items.length))) + 28px - cmd-scroll.view-height)
+                );
+            }
+        }
+    }
+
+    background: Theme.scrim-bg;
+
+    // Click scrim to close
+    TouchArea {
+        clicked => { root.dismiss(); }
+    }
+
+    GlassSurface {
+        width: min(610px, parent.width - 40px);
+        height: min(500px, parent.height - 96px);
+        x: (parent.width - self.width) / 2;
+        y: max(56px, (parent.height - self.height) * 0.24);
+        corner-radius: 16px;
+        surface-bg: Theme.dropdown-bg;
+        surface-border: Theme.border-strong;
+        blur-amount: Theme.blur-overlay;
+        drop-shadow-blur: 36px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: Theme.shadow-deep;
+
+        // Absorb clicks inside modal
+        TouchArea {}
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // Search input header
+            HorizontalLayout {
+                height: 50px;
+                padding-left: 14px;
+                padding-right: 12px;
+                spacing: 10px;
+                alignment: stretch;
+
+                VerticalLayout {
+                    alignment: center;
+                    VectorIcon {
+                        width: 17px;
+                        height: 17px;
+                        icon-color: Theme.accent-cyan;
+                        commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+
+                    if root.query == "": Text {
+                        x: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text: Tr.cmd-placeholder;
+                        font-size: 13.5px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    cmd-input := TextInput {
+                        x: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text <=> root.query;
+                        font-size: 13.5px;
+                        color: Theme.text-primary;
+                        selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                        vertical-alignment: center;
+                        single-line: true;
+
+                        edited => {
+                            root.selected-index = 0;
+                            cmd-scroll.scroll-y = 0px;
+                            root.query-changed(self.text);
+                        }
+
+                        key-pressed(ev) => {
+                            if (ev.text == Key.Escape) {
+                                root.dismiss();
+                                return accept;
+                            }
+                            if (ev.text == Key.DownArrow) {
+                                if (root.items.length > 0) {
+                                    root.selected-index = mod(root.selected-index + 1, root.items.length);
+                                    root.ensure-selected-visible();
+                                }
+                                return accept;
+                            }
+                            if (ev.text == Key.UpArrow) {
+                                if (root.items.length > 0) {
+                                    root.selected-index = mod(root.selected-index + root.items.length - 1, root.items.length);
+                                    root.ensure-selected-visible();
+                                }
+                                return accept;
+                            }
+                            if (ev.text == Key.Return) {
+                                if (root.items.length > 0 && root.selected-index >= 0 && root.selected-index < root.items.length) {
+                                    root.run-command(root.items[root.selected-index].id);
+                                }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 22px;
+                        border-radius: 6px;
+                        background: esc-ta.has-hover ? Theme.pill-hover : Theme.pill-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-card;
+                        HorizontalLayout {
+                            padding-left: 7px;
+                            padding-right: 7px;
+                            Text {
+                                text: "Esc";
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                        }
+                        esc-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.dismiss(); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // Grouped command rows
+            cmd-scroll := GlassScrollView {
+                vertical-stretch: 1;
+                content-height: cmd-list.preferred-height + 10px;
+
+                cmd-list := VerticalLayout {
+                    width: parent.width - 8px;
+                    padding: 8px;
+                    spacing: 3px;
+
+                    if root.items.length == 0: Text {
+                        height: 64px;
+                        text: Tr.cmd-empty;
+                        font-size: 13px;
+                        color: Theme.text-muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    for item[idx] in root.items: VerticalLayout {
+                        spacing: 3px;
+
+                        if item.group != "" && (idx == 0 || root.items[idx - 1].group != item.group): Text {
+                            text: item.group;
+                            font-size: 10px;
+                            font-weight: 750;
+                            letter-spacing: 0.9px;
+                            color: Theme.text-muted;
+                            height: idx == 0 ? 20px : 28px;
+                            vertical-alignment: bottom;
+                        }
+
+                        Rectangle {
+                            height: 35px;
+                            border-radius: 9px;
+                            property <bool> is-hi: idx == root.selected-index || row-ta.has-hover;
+                            background: idx == root.selected-index
+                                ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.17 : 0.12)
+                                : (row-ta.has-hover ? Theme.pill-bg : transparent);
+                            border-width: 1px;
+                            border-color: idx == root.selected-index
+                                ? Theme.accent-cyan.with-alpha(0.45)
+                                : transparent;
+
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 10px;
+                                spacing: 9px;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: item.active ? Theme.accent-emerald : Theme.accent-cyan;
+                                    }
+                                }
+
+                                Text {
+                                    text: item.title;
+                                    font-size: 12.5px;
+                                    font-weight: idx == root.selected-index ? 650 : 500;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+
+                                if item.active: VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: 9px;
+                                        background: Theme.accent-emerald.with-alpha(0.18);
+                                        border-width: 1px;
+                                        border-color: Theme.accent-emerald.with-alpha(0.55);
+                                        VectorIcon {
+                                            width: 11px;
+                                            height: 11px;
+                                            icon-color: Theme.accent-emerald;
+                                            icon-stroke: 2.5px;
+                                            commands: "M20 6L9 17l-5-5";
+                                        }
+                                    }
+                                }
+
+                                if item.badge != "": VerticalLayout {
+                                    alignment: center;
+                                    KeyCap { text: item.badge; }
+                                }
+
+                                if item.shortcut != "": VerticalLayout {
+                                    alignment: center;
+                                    KeyCap { text: item.shortcut; }
+                                }
+                            }
+
+                            row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.run-command(item.id); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // Footer hints
+            HorizontalLayout {
+                height: 34px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 14px;
+                alignment: start;
+
+                Text { text: Tr.cmd-foot-nav;   font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                Text { text: "•";               font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                Text { text: Tr.cmd-foot-run;   font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                Text { text: "•";               font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                Text { text: Tr.cmd-foot-close; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+            }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 2. MODAL DIALOG CONTAINER (ALL 7 MODALS + FULL LEGAL VIEWER)
+// ═══════════════════════════════════════════════════════════════════════════
+export component ModalOverlay inherits Rectangle {
+    in property <string> active-modal: "none"; // shortcuts|batch|capture|updater|engines|archive-password|about
+    in property <string> app-version: "2.0.0";
+
+    // 1. Shortcuts
+    in property <[ShortcutRow]> shortcuts: [];
+
+    // 2. Batch Pattern Generator
+    in-out property <string> batch-pattern: "";
+    in property <[string]> batch-preview: [];
+    in property <int> batch-total-count: 0;
+    in property <string> batch-hint: "";
+
+    // 3. Browser Capture Prompt
+    in-out property <string> capture-url: "";
+    in property <string> capture-browser-label: "Chromium";
+    in property <string> capture-desc: "";
+    in property <string> capture-hint: "";
+
+    // 4. Updater
+    in property <[UpdateRow]> updates: [];
+    in property <bool> updater-checking: false;
+    in property <string> updater-status-text: "";
+
+    // 5. Active Engines
+    in property <[EngineRow]> engines: [];
+
+    // 6. Archive Password Modal
+    in property <string> pw-modal-download-id: "";
+    in property <string> pw-modal-filename: "";
+    in property <string> pw-modal-desc: "";
+    in property <bool> pw-modal-is-completed: false;
+    in property <bool> pw-modal-can-pause: false;
+    in-out property <string> pw-modal-input: "";
+    in-out property <bool> pw-modal-reveal: false;
+    in-out property <bool> pw-modal-save-to-list: true;
+
+    // 7. About & Legal Viewer
+    in-out property <string> legal-doc-mode: ""; // "" | "license" | "notice"
+    in property <string> legal-doc-title: "";
+    in property <string> legal-doc-text: "";
+
+    // Callbacks
+    callback dismiss;
+    callback restore-key-focus;
+    callback batch-pattern-changed(string);
+    callback batch-send-grabber(string);
+    callback batch-download-now(string);
+    callback capture-submit(string);
+    callback updater-check-again;
+    callback updater-install-item(string);
+    callback updater-open-releases;
+    callback engines-open-updater;
+    callback pw-modal-submit(string, string, bool); // (download_id, password, save_to_list)
+    callback pw-modal-pause(string);
+    callback about-open-legal(string); // "license" | "notice"
+
+    background: Theme.scrim-bg;
+
+    TouchArea {
+        clicked => { root.dismiss(); }
+    }
+
+    GlassSurface {
+        width: active-modal == "about" && legal-doc-mode != ""
+            ? min(720px, parent.width - 48px)
+            : (active-modal == "engines" || active-modal == "updater" || active-modal == "shortcuts"
+                ? min(620px, parent.width - 48px)
+                : min(520px, parent.width - 48px));
+        height: active-modal == "about" && legal-doc-mode != ""
+            ? min(580px, parent.height - 80px)
+            : min(560px, modal-col.preferred-height + 2px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        corner-radius: 16px;
+        surface-bg: Theme.dropdown-bg;
+        surface-border: Theme.border-strong;
+        blur-amount: Theme.blur-overlay;
+        drop-shadow-blur: 36px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: Theme.shadow-deep;
+
+        TouchArea {}
+
+        modal-col := VerticalLayout {
+            padding: 18px;
+            spacing: 13px;
+
+            // ── Modal Header ──────────────────────────────────────────────
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: stretch;
+
+                Text {
+                    text:
+                        active-modal == "shortcuts"        ? Tr.modal-shortcuts-title :
+                        active-modal == "batch"            ? Tr.modal-batch-title :
+                        active-modal == "capture"          ? Tr.modal-capture-title :
+                        active-modal == "updater"          ? Tr.modal-updater-title :
+                        active-modal == "engines"          ? Tr.modal-engines-title :
+                        active-modal == "archive-password" ? Tr.modal-pw-title :
+                        active-modal == "about" && legal-doc-mode != "" ? root.legal-doc-title :
+                                                             Tr.about-title;
+                    font-size: 16px;
+                    font-weight: 750;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+
+                IconButton {
+                    btn-size: 28px;
+                    icon-commands: "M18 6L6 18 M6 6l12 12";
+                    clicked => { root.dismiss(); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // ── 1. KEYBOARD SHORTCUTS ─────────────────────────────────────
+            if active-modal == "shortcuts": GlassScrollView {
+                height: 390px;
+                content-height: sc-list.preferred-height + 8px;
+
+                sc-list := VerticalLayout {
+                    width: parent.width - 8px;
+                    spacing: 5px;
+
+                    for row in root.shortcuts: Rectangle {
+                        height: 32px;
+                        border-radius: 8px;
+                        background: Theme.card-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-card;
+
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 11px;
+                            spacing: 10px;
+                            Text {
+                                text: row.description;
+                                font-size: 12.5px;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                KeyCap { text: row.keys; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── 2. BATCH LINK PATTERN GENERATOR ───────────────────────────
+            if active-modal == "batch": VerticalLayout {
+                spacing: 11px;
+
+                Text {
+                    text: Tr.modal-batch-desc;
+                    font-size: 12.5px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                GlassTextInput {
+                    monospace: true;
+                    text <=> root.batch-pattern;
+                    placeholder: "https://example.com/archive.part[01-10].rar";
+                    edited(v) => { root.batch-pattern-changed(v); }
+                    accepted(v) => {
+                        if (root.batch-total-count > 0) {
+                            root.batch-send-grabber(v);
+                        }
+                    }
+                }
+
+                if root.batch-hint != "": Text {
+                    text: root.batch-hint;
+                    font-size: 11.5px;
+                    color: root.batch-total-count > 0 ? Theme.accent-emerald : Theme.accent-amber;
+                    wrap: word-wrap;
+                }
+
+                if root.batch-preview.length > 0: Rectangle {
+                    border-radius: 10px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-card;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        for line in root.batch-preview: Text {
+                            text: line;
+                            font-size: 11px;
+                            font-family: Theme.font-mono;
+                            color: Theme.accent-cyan;
+                            overflow: elide;
+                        }
+                        if root.batch-total-count > root.batch-preview.length: Text {
+                            text: "… (" + root.batch-total-count + " total URLs)";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Theme.text-muted;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    GlassButton {
+                        text: Tr.common-cancel;
+                        clicked => { root.dismiss(); }
+                    }
+                    GlassButton {
+                        text: Tr.modal-batch-send;
+                        enabled: root.batch-total-count > 0;
+                        clicked => { root.batch-send-grabber(root.batch-pattern); }
+                    }
+                    GlowButton {
+                        text: "⚡ " + Tr.modal-batch-dl-now;
+                        enabled: root.batch-total-count > 0;
+                        clicked => { root.batch-download-now(root.batch-pattern); }
+                    }
+                }
+            }
+
+            // ── 3. BROWSER CAPTURE PROMPT ─────────────────────────────────
+            if active-modal == "capture": VerticalLayout {
+                spacing: 11px;
+
+                HorizontalLayout {
+                    spacing: 7px;
+                    alignment: start;
+                    GlassChip {
+                        text: "Active Browser: " + root.capture-browser-label;
+                        tone: "indigo";
+                    }
+                }
+
+                Text {
+                    text: root.capture-desc != ""
+                        ? root.capture-desc
+                        : "Open any Cloudflare Turnstile, member-gated, or timer host page. Complete any human check and click Download — AetherDL intercepts the transfer automatically:";
+                    font-size: 12.5px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                GlassTextInput {
+                    monospace: true;
+                    text <=> root.capture-url;
+                    placeholder: "https://…";
+                    accepted(v) => { root.capture-submit(v); }
+                }
+
+                if root.capture-hint != "": Text {
+                    text: root.capture-hint;
+                    font-size: 11.5px;
+                    color: Theme.accent-rose;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    GlassButton { text: Tr.common-cancel; clicked => { root.dismiss(); } }
+                    GlowButton {
+                        text: Tr.modal-capture-open;
+                        clicked => { root.capture-submit(root.capture-url); }
+                    }
+                }
+            }
+
+            // ── 4. APP & ENGINE UPDATER ───────────────────────────────────
+            if active-modal == "updater": VerticalLayout {
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: stretch;
+                    Text {
+                        text: root.updater-status-text;
+                        font-size: 12.5px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    GlassButton {
+                        compact: true;
+                        text: root.updater-checking ? Tr.modal-updater-checking : Tr.modal-updater-check-again;
+                        enabled: !root.updater-checking;
+                        clicked => { root.updater-check-again(); }
+                    }
+                }
+
+                GlassScrollView {
+                    height: 290px;
+                    content-height: upd-list.preferred-height + 8px;
+
+                    upd-list := VerticalLayout {
+                        width: parent.width - 8px;
+                        spacing: 7px;
+
+                        for u in root.updates: GlassCard {
+                            HorizontalLayout {
+                                padding: 10px;
+                                spacing: 10px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    Text { text: u.name; font-size: 13px; font-weight: 700; color: Theme.text-primary; }
+                                    Text { text: u.role; font-size: 11.5px; color: Theme.text-muted; wrap: word-wrap; }
+                                    Text {
+                                        text: "Current: " + u.current-version
+                                            + (u.latest-version != "" ? ("   →   Latest: " + u.latest-version) : "");
+                                        font-size: 11px;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.text-secondary;
+                                    }
+                                    if u.error != "": Text {
+                                        text: u.error;
+                                        font-size: 11px;
+                                        color: Theme.accent-rose;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: center;
+                                    GlassChip {
+                                        text: u.status;
+                                        tone: u.update-available ? "amber" : (u.error != "" ? "rose" : "emerald");
+                                    }
+                                    if u.update-available: GlowButton {
+                                        compact: true;
+                                        text: Tr.modal-updater-update-btn;
+                                        clicked => { root.updater-install-item(u.name); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+                    GlassButton {
+                        text: Tr.modal-updater-releases;
+                        tone: "cyan";
+                        clicked => { root.updater-open-releases(); }
+                    }
+                    GlassButton { text: Tr.common-close; clicked => { root.dismiss(); } }
+                }
+            }
+
+            // ── 5. INSPECT ACTIVE ENGINES ─────────────────────────────────
+            if active-modal == "engines": VerticalLayout {
+                spacing: 10px;
+
+                GlassScrollView {
+                    height: 330px;
+                    content-height: eng-list.preferred-height + 8px;
+
+                    eng-list := VerticalLayout {
+                        width: parent.width - 8px;
+                        spacing: 7px;
+
+                        for eng in root.engines: GlassCard {
+                            show-accent: true;
+                            accent-color: eng.available ? Theme.accent-emerald : Theme.accent-amber;
+
+                            HorizontalLayout {
+                                padding: 10px;
+                                spacing: 10px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 7px;
+                                        Text { text: eng.name; font-size: 13px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+                                        if eng.version != "": GlassChip { text: eng.version; tone: "neutral"; monospace: true; }
+                                    }
+                                    Text { text: eng.role; font-size: 11.5px; color: Theme.text-secondary; wrap: word-wrap; }
+                                    if !eng.available && eng.install-hint != "": Text {
+                                        text: eng.install-hint;
+                                        font-size: 11px;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.accent-amber;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    GlassChip {
+                                        text: eng.available ? Tr.quotas-ready : Tr.modal-updater-not-installed;
+                                        tone: eng.available ? "emerald" : "amber";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+                    GlowButton {
+                        text: Tr.settings-updater-check;
+                        clicked => { root.engines-open-updater(); }
+                    }
+                    GlassButton { text: Tr.common-close; clicked => { root.dismiss(); } }
+                }
+            }
+
+            // ── 6. ARCHIVE PASSWORD PROMPT ────────────────────────────────
+            if active-modal == "archive-password": VerticalLayout {
+                spacing: 12px;
+
+                Text {
+                    text: root.pw-modal-desc != ""
+                        ? root.pw-modal-desc
+                        : (root.pw-modal-filename + " is password-protected.");
+                    font-size: 12.5px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 7px;
+                    GlassTextInput {
+                        horizontal-stretch: 1;
+                        is-password: !root.pw-modal-reveal;
+                        text <=> root.pw-modal-input;
+                        placeholder: Tr.modal-pw-placeholder;
+                        accepted(v) => {
+                            if (v != "") {
+                                root.pw-modal-submit(root.pw-modal-download-id, v, root.pw-modal-save-to-list);
+                            }
+                        }
+                    }
+                    GlassButton {
+                        text: root.pw-modal-reveal ? Tr.common-hide : Tr.common-show;
+                        clicked => { root.pw-modal-reveal = !root.pw-modal-reveal; }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text { text: Tr.modal-pw-save-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                        Text { text: Tr.modal-pw-save-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        GlassSwitch {
+                            checked: root.pw-modal-save-to-list;
+                            toggled(v) => { root.pw-modal-save-to-list = v; }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    GlassButton {
+                        text: Tr.modal-pw-skip;
+                        clicked => { root.dismiss(); }
+                    }
+                    if root.pw-modal-can-pause: DangerButton {
+                        text: Tr.modal-pw-pause-dl;
+                        clicked => { root.pw-modal-pause(root.pw-modal-download-id); }
+                    }
+                    GlowButton {
+                        text: root.pw-modal-is-completed ? Tr.modal-pw-extract-now : Tr.modal-pw-save-auto;
+                        enabled: root.pw-modal-input != "";
+                        clicked => {
+                            root.pw-modal-submit(root.pw-modal-download-id, root.pw-modal-input, root.pw-modal-save-to-list);
+                        }
+                    }
+                }
+            }
+
+            // ── 7A. ABOUT AETHERDL ────────────────────────────────────────
+            if active-modal == "about" && legal-doc-mode == "": VerticalLayout {
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 14px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 72px;
+                        height: 72px;
+                        border-radius: 18px;
+                        background: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.16 : 0.10);
+                        border-width: 1px;
+                        border-color: Theme.accent-cyan.with-alpha(0.38);
+                        drop-shadow-blur: 18px * Theme.glow-strength;
+                        drop-shadow-color: Theme.glow-cyan;
+
+                        Image {
+                            width: 56px;
+                            height: 56px;
+                            source: @image-url("../../../assets/icons/128.png");
+                            image-fit: contain;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 5px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            spacing: 7px;
+                            alignment: start;
+                            Text {
+                                text: "AetherDL";
+                                font-size: 20px;
+                                font-weight: 800;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                            GlassChip { text: "v" + root.app-version; tone: "cyan"; monospace: true; }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            GlassChip {
+                                text: Tr.about-original-author + ": N3K0CH1";
+                                tone: "indigo";
+                                monospace: true;
+                            }
+                            GlassChip {
+                                text: "GPL-3.0-or-later";
+                                tone: "emerald";
+                                monospace: true;
+                            }
+                        }
+                    }
+                }
+
+                GlassCard {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        Text {
+                            text: "Native Rust • Slint 1.19 Liquid Glass • BoringSSL / Chrome-TLS • librqbit • Multi-Chunk HTTP/MEGA/Debrid";
+                            font-size: 12px;
+                            font-weight: 650;
+                            color: Theme.accent-cyan;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Universal flagship desktop download manager engineered in pure Rust for ultra-low memory footprint, stealth Chrome-TLS impersonation, adaptive 32× multi-chunk segmentation, native MEGA AES-CTR decryption, BitTorrent swarming, automatic proxy rotation, and in-app Cloudflare verification capture.";
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-card;
+
+                    VerticalLayout {
+                        padding: 11px;
+                        spacing: 4px;
+                        Text {
+                            text: "Copyright (C) 2026 N3K0CH1";
+                            font-size: 11.5px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                        }
+                        Text {
+                            text: "This program comes with ABSOLUTELY NO WARRANTY; you may redistribute it under the terms of GNU GPL v3.0 or later (combined binaries built with Slint are governed by GNU GPL v3.0), subject to GPL-3.0 §5(d) and §7(b)/(c) attribution and modified-version marking terms. Use the buttons below to view LICENSE and NOTICE.";
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 7px;
+                        GlassButton {
+                            text: Tr.about-view-license;
+                            tone: "cyan";
+                            compact: true;
+                            clicked => { root.about-open-legal("license"); }
+                        }
+                        GlassButton {
+                            text: Tr.about-view-notice;
+                            tone: "indigo";
+                            compact: true;
+                            clicked => { root.about-open-legal("notice"); }
+                        }
+                    }
+
+                    GlowButton {
+                        text: Tr.common-close;
+                        compact: true;
+                        clicked => { root.dismiss(); }
+                    }
+                }
+            }
+
+            // ── 7B. FULL SCROLLABLE LEGAL DOCUMENT VIEWER ─────────────────
+            if active-modal == "about" && legal-doc-mode != "": VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 10px;
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 10px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-card;
+                    clip: true;
+
+                    GlassScrollView {
+                        x: 6px;
+                        y: 6px;
+                        width: parent.width - 12px;
+                        height: parent.height - 12px;
+                        content-height: legal-txt.preferred-height + 16px;
+
+                        legal-txt := TextInput {
+                            width: parent.width - 12px;
+                            text: root.legal-doc-text;
+                            read-only: true;
+                            single-line: false;
+                            wrap: word-wrap;
+                            font-size: 11px;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-secondary;
+                            selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                            selection-foreground-color: Theme.text-primary;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    GlassButton {
+                        text: Tr.legal-back-about;
+                        clicked => {
+                            root.legal-doc-mode = "";
+                            root.restore-key-focus();
+                        }
+                    }
+                    GlowButton {
+                        text: Tr.common-close;
+                        clicked => { root.dismiss(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 3. TELEMETRY QUICK POPOVERS (Speed Limit & Max Slots)
+// ═══════════════════════════════════════════════════════════════════════════
+export component TelemetryPopoverOverlay inherits Rectangle {
+    in property <string> active-popover: "none"; // "none" | "speed" | "slots"
+    in property <int> current-speed-limit-kbps: 0;
+    in property <int> current-max-slots: 4;
+    in-out property <string> custom-speed-input: "";
+
+    property <bool> custom-speed-valid:
+        root.custom-speed-input.is-float()
+        && root.custom-speed-input.to-float() >= 0.0
+        && root.custom-speed-input.to-float() <= 2147483647.0;
+
+    callback set-speed-limit(int);
+    callback set-max-slots(int);
+    callback open-speed-settings;
+    callback dismiss;
+
+    background: transparent;
+
+    TouchArea {
+        clicked => { root.dismiss(); }
+    }
+
+    // Speed Limit Popover
+    if active-popover == "speed": GlassSurface {
+        width: 312px;
+        height: spd-pop-col.preferred-height + 2px;
+        x: min(parent.width - self.width - 16px, max(246px, 420px));
+        y: parent.height - self.height - 46px;
+        corner-radius: 14px;
+        surface-bg: Theme.dropdown-bg;
+        surface-border: Theme.border-strong;
+        blur-amount: Theme.blur-overlay;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.shadow-deep;
+
+        TouchArea {}
+
+        spd-pop-col := VerticalLayout {
+            padding: 13px;
+            spacing: 10px;
+
+            Text {
+                text: Tr.tpop-speed-title;
+                font-size: 13px;
+                font-weight: 700;
+                color: Theme.text-primary;
+            }
+
+            FlexboxLayout {
+                spacing: 6px;
+                GlassButton { compact: true; text: Tr.common-unlimited; active: root.current-speed-limit-kbps == 0;     clicked => { root.set-speed-limit(0); } }
+                GlassButton { compact: true; text: "500 KB/s";         active: root.current-speed-limit-kbps == 500;   clicked => { root.set-speed-limit(500); } }
+                GlassButton { compact: true; text: "1 MB/s";           active: root.current-speed-limit-kbps == 1024;  clicked => { root.set-speed-limit(1024); } }
+                GlassButton { compact: true; text: "2 MB/s";           active: root.current-speed-limit-kbps == 2048;  clicked => { root.set-speed-limit(2048); } }
+                GlassButton { compact: true; text: "5 MB/s";           active: root.current-speed-limit-kbps == 5120;  clicked => { root.set-speed-limit(5120); } }
+                GlassButton { compact: true; text: "10 MB/s";          active: root.current-speed-limit-kbps == 10240; clicked => { root.set-speed-limit(10240); } }
+                GlassButton { compact: true; text: "25 MB/s";          active: root.current-speed-limit-kbps == 25600; clicked => { root.set-speed-limit(25600); } }
+                GlassButton { compact: true; text: "50 MB/s";          active: root.current-speed-limit-kbps == 51200; clicked => { root.set-speed-limit(51200); } }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                GlassTextInput {
+                    horizontal-stretch: 1;
+                    compact: true;
+                    monospace: true;
+                    text <=> root.custom-speed-input;
+                    placeholder: Tr.tpop-custom-placeholder;
+                    accepted(v) => {
+                        if (v.is-float() && v.to-float() >= 0.0 && v.to-float() <= 2147483647.0) {
+                            root.set-speed-limit(round(v.to-float()));
+                        }
+                    }
+                }
+                GlowButton {
+                    compact: true;
+                    text: Tr.common-apply;
+                    enabled: root.custom-speed-valid;
+                    clicked => {
+                        if (root.custom-speed-valid) {
+                            root.set-speed-limit(round(root.custom-speed-input.to-float()));
+                        }
+                    }
+                }
+            }
+
+            GlassButton {
+                compact: true;
+                text: Tr.tpop-all-speed;
+                clicked => { root.open-speed-settings(); }
+            }
+        }
+    }
+
+    // Max Concurrent Slots Popover (1..10)
+    if active-popover == "slots": GlassSurface {
+        width: 286px;
+        height: slt-pop-col.preferred-height + 2px;
+        x: min(parent.width - self.width - 16px, max(246px, 320px));
+        y: parent.height - self.height - 46px;
+        corner-radius: 14px;
+        surface-bg: Theme.dropdown-bg;
+        surface-border: Theme.border-strong;
+        blur-amount: Theme.blur-overlay;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.shadow-deep;
+
+        TouchArea {}
+
+        slt-pop-col := VerticalLayout {
+            padding: 13px;
+            spacing: 10px;
+
+            Text {
+                text: Tr.tpop-slots-title;
+                font-size: 13px;
+                font-weight: 700;
+                color: Theme.text-primary;
+            }
+
+            FlexboxLayout {
+                spacing: 6px;
+                for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]: GlassButton {
+                    width: 46px;
+                    compact: true;
+                    text: n;
+                    active: root.current-max-slots == n;
+                    clicked => { root.set-max-slots(n); }
+                }
+            }
+
+            GlassButton {
+                compact: true;
+                text: Tr.tpop-all-slots;
+                clicked => { root.open-speed-settings(); }
+            }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 4. RIGHT-CLICK CONTEXT MENU OVERLAY
+// ═══════════════════════════════════════════════════════════════════════════
+export component ContextMenuOverlay inherits Rectangle {
+    in property <[ContextMenuItem]> items: [];
+    in property <length> anchor-x: 0px;
+    in property <length> anchor-y: 0px;
+
+    callback item-clicked(string);
+    callback dismiss;
+
+    background: transparent;
+
+    TouchArea {
+        clicked => { root.dismiss(); }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.dismiss();
+            }
+        }
+    }
+
+    GlassSurface {
+        width: 236px;
+        height: ctx-col.preferred-height + 2px;
+        x: clamp(root.anchor-x, 8px, max(8px, parent.width - self.width - 8px));
+        y: clamp(root.anchor-y, 8px, max(8px, parent.height - self.height - 8px));
+        corner-radius: 12px;
+        surface-bg: Theme.dropdown-bg;
+        surface-border: Theme.border-strong;
+        blur-amount: Theme.blur-overlay;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.shadow-deep;
+
+        TouchArea {}
+
+        ctx-col := VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+
+            for item in root.items: Rectangle {
+                height: item.is-separator ? 9px : 30px;
+                border-radius: 7px;
+                background: !item.is-separator && cta.has-hover
+                    ? (item.is-danger ? Theme.accent-rose.with-alpha(0.18) : Theme.pill-hover)
+                    : transparent;
+
+                if item.is-separator: Rectangle {
+                    x: 6px;
+                    y: 4px;
+                    width: parent.width - 12px;
+                    height: 1px;
+                    background: Theme.divider;
+                }
+
+                if !item.is-separator: HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+
+                    if item.checked: VerticalLayout {
+                        alignment: center;
+                        VectorIcon {
+                            width: 12px;
+                            height: 12px;
+                            icon-color: Theme.accent-emerald;
+                            icon-stroke: 2.5px;
+                            commands: "M20 6L9 17l-5-5";
+                        }
+                    }
+
+                    Text {
+                        text: item.label;
+                        font-size: 12px;
+                        font-weight: 520;
+                        color: item.is-danger ? Theme.accent-rose : Theme.text-primary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+
+                    if item.shortcut != "": VerticalLayout {
+                        alignment: center;
+                        KeyCap { text: item.shortcut; }
+                    }
+                }
+
+                cta := TouchArea {
+                    enabled: !item.is-separator;
+                    mouse-cursor: pointer;
+                    clicked => { root.item-clicked(item.id); }
+                }
+            }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5. TOAST NOTIFICATION STACK
+// ═══════════════════════════════════════════════════════════════════════════
+export component ToastStackOverlay inherits Rectangle {
+    in property <[ToastRow]> toasts: [];
+
+    callback toast-clicked(string);
+    callback toast-dismissed(string);
+
+    height: toast-col.preferred-height;
+
+    toast-col := VerticalLayout {
+        width: parent.width;
+        spacing: 8px;
+
+        for t in root.toasts: GlassCard {
+            show-accent: true;
+            accent-color:
+                t.kind == "success" ? Theme.accent-emerald :
+                t.kind == "warning" ? Theme.accent-amber :
+                t.kind == "error"   ? Theme.accent-rose :
+                                      Theme.accent-cyan;
+            background: Theme.dropdown-bg;
+            border-color: Theme.border-strong;
+            blur-amount: Theme.blur-overlay;
+            drop-shadow-blur: 20px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: Theme.shadow-deep;
+
+            TouchArea {
+                enabled: t.action-hint != "";
+                mouse-cursor: t.action-hint != "" ? pointer : default;
+                clicked => { root.toast-clicked(t.id); }
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 10px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+
+                    Text {
+                        text: t.title;
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                    }
+                    if t.message != "": Text {
+                        text: t.message;
+                        font-size: 11.5px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                    if t.action-hint != "": Text {
+                        text: t.action-hint;
+                        font-size: 11px;
+                        font-weight: 650;
+                        color: Theme.accent-cyan;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: start;
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: dta.has-hover ? Theme.pill-hover : transparent;
+                        Text {
+                            text: "×";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        dta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.toast-dismissed(t.id); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 6. FULL-WINDOW DRAG-AND-DROP OVERLAY
+// ═══════════════════════════════════════════════════════════════════════════
+export component DragDropOverlay inherits Rectangle {
+    background: Theme.scrim-bg;
+    backdrop-blur: 14px;
+
+    GlassSurface {
+        width: min(480px, parent.width - 64px);
+        height: 210px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        corner-radius: 20px;
+        surface-bg: Theme.dropdown-bg;
+        surface-border: Theme.accent-cyan;
+        border-width: 2px;
+        drop-shadow-blur: 32px * max(0.5, Theme.glow-strength);
+        drop-shadow-color: Theme.glow-cyan;
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 12px;
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 54px;
+                    height: 54px;
+                    border-radius: 16px;
+                    background: Theme.accent-cyan.with-alpha(0.16);
+                    border-width: 1px;
+                    border-color: Theme.accent-cyan.with-alpha(0.50);
+                    VectorIcon {
+                        width: 26px;
+                        height: 26px;
+                        icon-color: Theme.accent-cyan;
+                        commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12";
+                    }
+                }
+            }
+
+            Text {
+                text: Tr.drop-title;
+                font-size: 17px;
+                font-weight: 750;
+                color: Theme.text-primary;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: Tr.drop-sub;
+                font-size: 12.5px;
+                color: Theme.text-secondary;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}

@@ -1,0 +1,905 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Custom 44px Frameless Liquid Glass Titlebar & Rich Menu Bar
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { CapturePillState } from "types.slint";
+import { VectorIcon, KeyCap } from "widgets.slint";
+
+component MenuRow inherits Rectangle {
+    in property <string> label;
+    in property <string> shortcut: "";
+    in property <bool> checkable: false;
+    in property <bool> checked: false;
+    in property <bool> danger: false;
+    callback clicked;
+
+    height: 30px;
+    border-radius: 7px;
+    background: ta.has-hover
+        ? (danger ? Theme.accent-rose.with-alpha(0.18) : Theme.pill-hover)
+        : transparent;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        if checkable: VerticalLayout {
+            width: 14px;
+            alignment: center;
+            if checked: VectorIcon {
+                width: 13px;
+                height: 13px;
+                icon-color: Theme.accent-emerald;
+                icon-stroke: 2.5px;
+                commands: "M20 6L9 17l-5-5";
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: 500;
+            color: danger ? Theme.accent-rose : Theme.text-primary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        if shortcut != "": KeyCap {
+            text: root.shortcut;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MenuSep inherits Rectangle {
+    height: 9px;
+    Rectangle {
+        x: 6px;
+        y: 4px;
+        width: parent.width - 12px;
+        height: 1px;
+        background: Theme.divider;
+    }
+}
+
+component MenuInlinePill inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked;
+
+    height: 24px;
+    border-radius: 6px;
+    background: active ? Theme.cta-gradient : (ta.has-hover ? Theme.pill-hover : Theme.pill-bg);
+    border-width: 1px;
+    border-color: active ? Theme.accent-cyan.with-alpha(0.55) : Theme.border-card;
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: active ? 650 : 500;
+            color: active ? #ffffff : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component TitleMenuTrigger inherits Rectangle {
+    in property <string> text;
+    in property <bool> is-open: false;
+    in property <bool> compact: false;
+    callback clicked;
+
+    horizontal-stretch: 0;
+    height: 28px;
+    border-radius: 7px;
+    background: is-open ? Theme.pill-hover : (ta.has-hover ? Theme.pill-bg : transparent);
+
+    HorizontalLayout {
+        padding-left: root.compact ? 6px : 9px;
+        padding-right: root.compact ? 6px : 9px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-size: root.compact ? 12px : 12.5px;
+            font-weight: 520;
+            color: is-open || ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component TitleBar inherits Rectangle {
+    // ── Live state inputs ─────────────────────────────────────────────────
+    in property <string> speed-text: "0 B/s";
+    in property <string> active-status-text: "Idle";
+    in property <bool> has-active-downloads: false;
+    in property <CapturePillState> capture-pill;
+    in property <string> app-version: "2.0.0";
+    in property <bool> compact-brand: false;
+    in property <bool> compact-layout: false;
+
+    // Menu checkbox states
+    in property <bool> auto-extract: true;
+    in property <int> speed-limit-kbps: 0;
+    in property <bool> clipboard-monitor: true;
+    in property <bool> deep-page-scan: false;
+    in property <bool> auto-start-direct: false;
+    in property <bool> show-speed-graph: true;
+
+    // ── Window & Action Callbacks ─────────────────────────────────────────
+    callback start-window-drag;
+    callback minimize-window;
+    callback toggle-maximize;
+    callback close-window;
+
+    callback toggle-theme;
+    callback jump-active-downloads;
+    callback capture-show-browser;
+    callback capture-cancel;
+
+    // Menu actions
+    callback menu-focus-omnibar;
+    callback menu-paste-grab;
+    callback menu-import-links;
+    callback menu-open-download-dir;
+    callback menu-open-settings;
+    callback menu-quit;
+
+    callback menu-start-all;
+    callback menu-pause-all;
+    callback menu-clear-completed;
+    callback menu-toggle-auto-extract;
+    callback menu-set-speed-limit(int);
+
+    callback menu-grabber-start-selected;
+    callback menu-grabber-clear;
+    callback menu-toggle-clipboard;
+    callback menu-toggle-deep-scan;
+    callback menu-toggle-auto-direct;
+
+    callback menu-open-command-palette;
+    callback menu-open-batch-modal;
+    callback menu-open-capture-modal;
+    callback menu-open-quotas;
+    callback menu-open-engines-modal;
+    callback menu-open-updater-modal;
+
+    callback menu-toggle-speed-graph;
+    callback menu-set-glow(string);
+    callback menu-set-density(string);
+
+    callback menu-open-shortcuts-modal;
+    callback menu-open-about-modal;
+
+    public pure function has-open-menu() -> bool {
+        return file-pop.is-open || dl-pop.is-open || grab-pop.is-open
+            || tools-pop.is-open || view-pop.is-open || help-pop.is-open;
+    }
+
+    public function close-all-menus() {
+        file-pop.close();
+        dl-pop.close();
+        grab-pop.close();
+        tools-pop.close();
+        view-pop.close();
+        help-pop.close();
+    }
+
+    height: 44px;
+    border-radius: Theme.is-maximized ? 0px : 14px;
+    background: Theme.chrome-bg;
+    border-width: 1px;
+    border-color: Theme.border-chrome;
+    backdrop-blur: Theme.blur-chrome;
+
+    // Top specular glass gleam
+    Rectangle {
+        x: 16px;
+        y: 0px;
+        width: max(0px, parent.width - 32px);
+        height: 1px;
+        background: @linear-gradient(90deg, transparent 0%, Theme.specular-top 50%, transparent 100%);
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: stretch;
+
+        // ── Brand Logo + Title ────────────────────────────────────────────
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 8px;
+            alignment: center;
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Image {
+                    width: 24px;
+                    height: 24px;
+                    source: @image-url("../../../assets/icons/64.png");
+                    image-fit: contain;
+                }
+            }
+
+            if !root.compact-brand: Text {
+                text: Tr.app-name;
+                font-size: 14px;
+                font-weight: 750;
+                letter-spacing: 0.2px;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+        }
+
+        if !root.compact-layout: Rectangle { width: 4px; horizontal-stretch: 0; }
+
+        // ── 6 Menu Triggers with Glass Popups ─────────────────────────────
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: root.compact-layout ? 1px : 2px;
+                alignment: center;
+
+                // 1. File
+                file-btn := TitleMenuTrigger {
+                    text: Tr.menu-file;
+                    compact: root.compact-layout;
+                    is-open: file-pop.is-open;
+                    clicked => { file-pop.show(); }
+
+                file-pop := PopupWindow {
+                    x: 0px;
+                    y: 34px;
+                    width: 268px;
+                    height: 214px;
+                    close-policy: PopupClosePolicy.close-on-click-outside;
+
+                    Rectangle {
+                        width: 100%; height: 100%;
+                        border-radius: 12px;
+                        background: Theme.dropdown-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        backdrop-blur: Theme.blur-overlay;
+                        drop-shadow-blur: 24px;
+                        drop-shadow-offset-y: 8px;
+                        drop-shadow-color: Theme.shadow-deep;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+                            MenuRow { label: Tr.menu-file-add-links; shortcut: "Ctrl+N"; clicked => { file-pop.close(); root.menu-focus-omnibar(); } }
+                            MenuRow { label: Tr.menu-file-paste-grab; shortcut: "Ctrl+Shift+V"; clicked => { file-pop.close(); root.menu-paste-grab(); } }
+                            MenuRow { label: Tr.menu-file-import; shortcut: "Ctrl+I"; clicked => { file-pop.close(); root.menu-import-links(); } }
+                            MenuRow { label: Tr.menu-file-open-dir; shortcut: "Ctrl+O"; clicked => { file-pop.close(); root.menu-open-download-dir(); } }
+                            MenuSep {}
+                            MenuRow { label: Tr.menu-file-settings; shortcut: "Ctrl+,"; clicked => { file-pop.close(); root.menu-open-settings(); } }
+                            MenuRow { label: Tr.menu-file-quit; shortcut: "Ctrl+Q"; danger: true; clicked => { file-pop.close(); root.menu-quit(); } }
+                        }
+                    }
+                }
+            }
+
+            // 2. Downloads
+            dl-btn := TitleMenuTrigger {
+                text: Tr.menu-downloads;
+                compact: root.compact-layout;
+                is-open: dl-pop.is-open;
+                clicked => { dl-pop.show(); }
+
+                dl-pop := PopupWindow {
+                    x: 0px;
+                    y: 34px;
+                    width: 288px;
+                    height: 256px;
+                    close-policy: PopupClosePolicy.close-on-click-outside;
+
+                    Rectangle {
+                        width: 100%; height: 100%;
+                        border-radius: 12px;
+                        background: Theme.dropdown-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        backdrop-blur: Theme.blur-overlay;
+                        drop-shadow-blur: 24px;
+                        drop-shadow-offset-y: 8px;
+                        drop-shadow-color: Theme.shadow-deep;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+                            MenuRow { label: Tr.menu-dl-start-all; shortcut: "F5"; clicked => { dl-pop.close(); root.menu-start-all(); } }
+                            MenuRow { label: Tr.menu-dl-pause-all; shortcut: "F6"; clicked => { dl-pop.close(); root.menu-pause-all(); } }
+                            MenuRow { label: Tr.menu-dl-clear-completed; clicked => { dl-pop.close(); root.menu-clear-completed(); } }
+                            MenuSep {}
+                            MenuRow { label: Tr.menu-dl-auto-extract; checkable: true; checked: root.auto-extract; clicked => { dl-pop.close(); root.menu-toggle-auto-extract(); } }
+                            MenuSep {}
+                            VerticalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 2px;
+                                padding-bottom: 4px;
+                                spacing: 5px;
+                                Text {
+                                    text: Tr.menu-dl-speed-limit;
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-muted;
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    MenuInlinePill { horizontal-stretch: 1; text: Tr.common-unlimited; active: root.speed-limit-kbps == 0; clicked => { dl-pop.close(); root.menu-set-speed-limit(0); } }
+                                    MenuInlinePill { horizontal-stretch: 1; text: "50 MB/s"; active: root.speed-limit-kbps == 51200; clicked => { dl-pop.close(); root.menu-set-speed-limit(51200); } }
+                                    MenuInlinePill { horizontal-stretch: 1; text: "20 MB/s"; active: root.speed-limit-kbps == 20480; clicked => { dl-pop.close(); root.menu-set-speed-limit(20480); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    MenuInlinePill { horizontal-stretch: 1; text: "10 MB/s"; active: root.speed-limit-kbps == 10240; clicked => { dl-pop.close(); root.menu-set-speed-limit(10240); } }
+                                    MenuInlinePill { horizontal-stretch: 1; text: "5 MB/s"; active: root.speed-limit-kbps == 5120; clicked => { dl-pop.close(); root.menu-set-speed-limit(5120); } }
+                                    MenuInlinePill { horizontal-stretch: 1; text: "1 MB/s"; active: root.speed-limit-kbps == 1024; clicked => { dl-pop.close(); root.menu-set-speed-limit(1024); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. LinkGrabber
+            grab-btn := TitleMenuTrigger {
+                text: Tr.menu-grabber;
+                compact: root.compact-layout;
+                is-open: grab-pop.is-open;
+                clicked => { grab-pop.show(); }
+
+                grab-pop := PopupWindow {
+                    x: 0px;
+                    y: 34px;
+                    width: 268px;
+                    height: 186px;
+                    close-policy: PopupClosePolicy.close-on-click-outside;
+
+                    Rectangle {
+                        width: 100%; height: 100%;
+                        border-radius: 12px;
+                        background: Theme.dropdown-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        backdrop-blur: Theme.blur-overlay;
+                        drop-shadow-blur: 24px;
+                        drop-shadow-offset-y: 8px;
+                        drop-shadow-color: Theme.shadow-deep;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+                            MenuRow { label: Tr.menu-grab-start-selected; clicked => { grab-pop.close(); root.menu-grabber-start-selected(); } }
+                            MenuRow { label: Tr.menu-grab-clear; clicked => { grab-pop.close(); root.menu-grabber-clear(); } }
+                            MenuSep {}
+                            MenuRow { label: Tr.menu-grab-clipboard; shortcut: "Ctrl+M"; checkable: true; checked: root.clipboard-monitor; clicked => { grab-pop.close(); root.menu-toggle-clipboard(); } }
+                            MenuRow { label: Tr.menu-grab-deep-scan; checkable: true; checked: root.deep-page-scan; clicked => { grab-pop.close(); root.menu-toggle-deep-scan(); } }
+                            MenuRow { label: Tr.menu-grab-auto-direct; checkable: true; checked: root.auto-start-direct; clicked => { grab-pop.close(); root.menu-toggle-auto-direct(); } }
+                        }
+                    }
+                }
+            }
+
+            // 4. Tools
+            tools-btn := TitleMenuTrigger {
+                text: Tr.menu-tools;
+                compact: root.compact-layout;
+                is-open: tools-pop.is-open;
+                clicked => { tools-pop.show(); }
+
+                tools-pop := PopupWindow {
+                    x: 0px;
+                    y: 34px;
+                    width: 284px;
+                    height: 214px;
+                    close-policy: PopupClosePolicy.close-on-click-outside;
+
+                    Rectangle {
+                        width: 100%; height: 100%;
+                        border-radius: 12px;
+                        background: Theme.dropdown-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        backdrop-blur: Theme.blur-overlay;
+                        drop-shadow-blur: 24px;
+                        drop-shadow-offset-y: 8px;
+                        drop-shadow-color: Theme.shadow-deep;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+                            MenuRow { label: Tr.menu-tools-cmd-palette; shortcut: "Ctrl+K"; clicked => { tools-pop.close(); root.menu-open-command-palette(); } }
+                            MenuRow { label: Tr.menu-tools-batch-gen; shortcut: "Ctrl+B"; clicked => { tools-pop.close(); root.menu-open-batch-modal(); } }
+                            MenuRow { label: Tr.menu-tools-capture; clicked => { tools-pop.close(); root.menu-open-capture-modal(); } }
+                            MenuRow { label: Tr.menu-tools-quotas; shortcut: "Ctrl+4"; clicked => { tools-pop.close(); root.menu-open-quotas(); } }
+                            MenuSep {}
+                            MenuRow { label: Tr.menu-tools-engines; clicked => { tools-pop.close(); root.menu-open-engines-modal(); } }
+                            MenuRow { label: Tr.menu-tools-updater; clicked => { tools-pop.close(); root.menu-open-updater-modal(); } }
+                        }
+                    }
+                }
+            }
+
+            // 5. View
+            view-btn := TitleMenuTrigger {
+                text: Tr.menu-view;
+                compact: root.compact-layout;
+                is-open: view-pop.is-open;
+                clicked => { view-pop.show(); }
+
+                view-pop := PopupWindow {
+                    x: 0px;
+                    y: 34px;
+                    width: 280px;
+                    height: 204px;
+                    close-policy: PopupClosePolicy.close-on-click-outside;
+
+                    Rectangle {
+                        width: 100%; height: 100%;
+                        border-radius: 12px;
+                        background: Theme.dropdown-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        backdrop-blur: Theme.blur-overlay;
+                        drop-shadow-blur: 24px;
+                        drop-shadow-offset-y: 8px;
+                        drop-shadow-color: Theme.shadow-deep;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+                            MenuRow { label: Tr.menu-view-toggle-theme; shortcut: "Ctrl+T"; clicked => { view-pop.close(); root.toggle-theme(); } }
+                            MenuRow { label: Tr.menu-view-speed-graph; checkable: true; checked: root.show-speed-graph; clicked => { view-pop.close(); root.menu-toggle-speed-graph(); } }
+                            MenuSep {}
+                            VerticalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 2px;
+                                padding-bottom: 4px;
+                                spacing: 5px;
+                                Text { text: Tr.menu-view-glow; font-size: 10.5px; font-weight: 700; color: Theme.text-muted; }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    MenuInlinePill { text: Tr.glow-none; active: Theme.glow-intensity == "none"; clicked => { view-pop.close(); root.menu-set-glow("none"); } }
+                                    MenuInlinePill { text: Tr.glow-subtle; active: Theme.glow-intensity == "subtle"; clicked => { view-pop.close(); root.menu-set-glow("subtle"); } }
+                                    MenuInlinePill { text: Tr.glow-vivid; active: Theme.glow-intensity == "vivid"; clicked => { view-pop.close(); root.menu-set-glow("vivid"); } }
+                                    MenuInlinePill { text: Tr.glow-ultra; active: Theme.glow-intensity == "ultra"; clicked => { view-pop.close(); root.menu-set-glow("ultra"); } }
+                                }
+                            }
+                            VerticalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 2px;
+                                padding-bottom: 4px;
+                                spacing: 5px;
+                                Text { text: Tr.menu-view-density; font-size: 10.5px; font-weight: 700; color: Theme.text-muted; }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    MenuInlinePill { text: Tr.density-comfortable; active: !Theme.compact-density; clicked => { view-pop.close(); root.menu-set-density("comfortable"); } }
+                                    MenuInlinePill { text: Tr.density-compact; active: Theme.compact-density; clicked => { view-pop.close(); root.menu-set-density("compact"); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. Help
+            help-btn := TitleMenuTrigger {
+                text: Tr.menu-help;
+                compact: root.compact-layout;
+                is-open: help-pop.is-open;
+                clicked => { help-pop.show(); }
+
+                help-pop := PopupWindow {
+                    x: 0px;
+                    y: 34px;
+                    width: 244px;
+                    height: 146px;
+                    close-policy: PopupClosePolicy.close-on-click-outside;
+
+                    Rectangle {
+                        width: 100%; height: 100%;
+                        border-radius: 12px;
+                        background: Theme.dropdown-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        backdrop-blur: Theme.blur-overlay;
+                        drop-shadow-blur: 24px;
+                        drop-shadow-offset-y: 8px;
+                        drop-shadow-color: Theme.shadow-deep;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+                            MenuRow { label: Tr.menu-help-shortcuts; shortcut: "?"; clicked => { help-pop.close(); root.menu-open-shortcuts-modal(); } }
+                            MenuRow { label: Tr.menu-help-about; clicked => { help-pop.close(); root.menu-open-about-modal(); } }
+                            MenuSep {}
+                            HorizontalLayout {
+                                height: 24px;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text { text: Tr.menu-help-version; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; horizontal-stretch: 1; }
+                                Text { text: "v" + root.app-version; font-size: 11px; font-weight: 600; font-family: Theme.font-mono; color: Theme.accent-cyan; vertical-alignment: center; }
+                            }
+                            HorizontalLayout {
+                                height: 24px;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text { text: Tr.menu-help-developer; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; horizontal-stretch: 1; }
+                                Text { text: "N3K0CH1"; font-size: 11px; font-weight: 650; font-family: Theme.font-mono; color: Theme.text-secondary; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
+
+        // ── Center Drag Spacer ────────────────────────────────────────────
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 12px;
+
+            TouchArea {
+                mouse-cursor: default;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                        root.start-window-drag();
+                    }
+                }
+                double-clicked => {
+                    root.toggle-maximize();
+                }
+            }
+        }
+
+        // ── Capture Assistant Live Pill ───────────────────────────────────
+        if capture-pill.active: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+
+            Rectangle {
+                horizontal-stretch: 0;
+                height: 28px;
+                border-radius: Theme.radius-pill;
+                background: capture-pill.state == "human_gate"
+                    ? Theme.accent-amber.with-alpha(Theme.dark-mode ? 0.18 : 0.13)
+                    : Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.20 : 0.12);
+                border-width: 1px;
+                border-color: capture-pill.state == "human_gate"
+                    ? Theme.accent-amber.with-alpha(0.55)
+                    : Theme.accent-indigo.with-alpha(0.48);
+                clip: true;
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 6px;
+                    spacing: 6px;
+                    alignment: center;
+
+                    // Live indicator dot
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 4px;
+                            background: capture-pill.state == "human_gate" ? Theme.accent-amber : Theme.accent-cyan;
+                        }
+                    }
+
+                    Text {
+                        text: capture-pill.label;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        max-width: root.compact-layout ? 130px : 210px;
+                        overflow: elide;
+                    }
+
+                    if capture-pill.countdown-text != "": VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            height: 18px;
+                            border-radius: 9px;
+                            background: Theme.accent-amber.with-alpha(0.22);
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: capture-pill.countdown-text;
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.accent-amber;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    if !capture-pill.browser-visible: VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            height: 20px;
+                            border-radius: 7px;
+                            background: cap-show-ta.has-hover ? Theme.pill-hover : Theme.pill-bg;
+                            border-width: 1px;
+                            border-color: Theme.border-card;
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                Text {
+                                    text: Tr.cap-pill-show;
+                                    font-size: 10.5px;
+                                    font-weight: 650;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            cap-show-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.capture-show-browser(); }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 10px;
+                            background: cap-cancel-ta.has-hover ? Theme.accent-rose.with-alpha(0.24) : transparent;
+                            Text {
+                                text: "×";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: cap-cancel-ta.has-hover ? Theme.accent-rose : Theme.text-muted;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            cap-cancel-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.capture-cancel(); }
+                            }
+                        }
+                    }
+                }
+
+                // Bottom 2px progress bar
+                Rectangle {
+                    x: 0px;
+                    y: parent.height - 2px;
+                    width: parent.width * clamp(capture-pill.progress, 0.0, 1.0);
+                    height: 2px;
+                    background: capture-pill.state == "human_gate" ? Theme.accent-amber : Theme.accent-cyan;
+                }
+            }
+        }
+
+        // ── Live Speed Pill ───────────────────────────────────────────────
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+
+            Rectangle {
+                horizontal-stretch: 0;
+                height: 28px;
+                border-radius: Theme.radius-pill;
+                background: spd-ta.has-hover ? Theme.pill-hover : Theme.pill-bg;
+                border-width: 1px;
+                border-color: has-active-downloads
+                    ? Theme.accent-cyan.with-alpha(0.45)
+                    : Theme.border-card;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 11px;
+                    spacing: 6px;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 4px;
+                            background: has-active-downloads ? Theme.accent-cyan : Theme.text-muted;
+                            drop-shadow-blur: has-active-downloads ? (8px * Theme.glow-strength) : 0px;
+                            drop-shadow-color: Theme.accent-cyan;
+                        }
+                    }
+
+                    Text {
+                        text: root.speed-text;
+                        font-size: 12px;
+                        font-weight: 700;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    if !root.compact-layout: Text {
+                        text: "•";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
+                    if !root.compact-layout: Text {
+                        text: root.active-status-text;
+                        font-size: 12px;
+                        font-weight: 550;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+
+                spd-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.jump-active-downloads(); }
+                }
+            }
+        }
+
+        // ── Theme Toggle Button (Ctrl+T) ──────────────────────────────────
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+
+            Rectangle {
+                horizontal-stretch: 0;
+                width: 28px;
+                height: 28px;
+                border-radius: 14px;
+                background: theme-ta.has-hover ? Theme.pill-hover : Theme.pill-bg;
+                border-width: 1px;
+                border-color: theme-ta.has-hover ? Theme.border-strong : Theme.border-card;
+
+                VectorIcon {
+                    width: 14px;
+                    height: 14px;
+                    icon-color: Theme.dark-mode ? Theme.text-secondary : Theme.accent-amber;
+                    commands: Theme.dark-mode
+                        ? "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
+                        : "M12 1v2 M12 21v2 M4.22 4.22l1.42 1.42 M18.36 18.36l1.42 1.42 M1 12h2 M21 12h2 M4.22 19.78l1.42-1.42 M18.36 5.64l1.42-1.42 M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10z";
+                }
+
+                theme-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-theme(); }
+                }
+            }
+        }
+
+        // ── Window Control Cluster (_, □/❐, ×) ────────────────────────────
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+
+            Rectangle {
+                horizontal-stretch: 0;
+                height: 28px;
+                border-radius: Theme.radius-pill;
+                background: Theme.pill-bg;
+                border-width: 1px;
+                border-color: Theme.border-card;
+
+                HorizontalLayout {
+                    padding-left: 2px;
+                    padding-right: 2px;
+                    spacing: 2px;
+                    alignment: center;
+
+                    // Minimize
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            width: 30px;
+                            height: 24px;
+                            border-radius: 12px;
+                            background: min-ta.has-hover ? Theme.pill-hover : transparent;
+                            VectorIcon {
+                                width: 11px;
+                                height: 11px;
+                                icon-color: Theme.text-secondary;
+                                commands: "M5 12h14";
+                            }
+                            min-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.minimize-window(); }
+                            }
+                        }
+                    }
+
+                    // Maximize / Restore
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            width: 30px;
+                            height: 24px;
+                            border-radius: 12px;
+                            background: max-ta.has-hover ? Theme.pill-hover : transparent;
+                            VectorIcon {
+                                width: 11px;
+                                height: 11px;
+                                icon-color: Theme.text-secondary;
+                                commands: Theme.is-maximized
+                                    ? "M8 8h10v10H8z M6 16H4V4h12v2"
+                                    : "M5 5h14v14H5z";
+                            }
+                            max-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-maximize(); }
+                            }
+                        }
+                    }
+
+                    // Close
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            width: 30px;
+                            height: 24px;
+                            border-radius: 12px;
+                            background: cls-ta.has-hover ? Theme.accent-rose.with-alpha(0.28) : transparent;
+                            VectorIcon {
+                                width: 11px;
+                                height: 11px;
+                                icon-color: cls-ta.has-hover ? Theme.accent-rose : Theme.text-secondary;
+                                commands: "M18 6L6 18 M6 6l12 12";
+                            }
+                            cls-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.close-window(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Right Collapsible Transfer Inspector Panel (320px)
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { DownloadRow } from "types.slint";
+import {
+    GlassSurface, GlassButton, GlowButton, DangerButton, IconButton,
+    GlassTextInput, GlassChip, ProgressTrack, GlassScrollView
+} from "widgets.slint";
+
+component InspectorBlock inherits Rectangle {
+    in property <string> label;
+
+    border-radius: 12px;
+    background: Theme.card-bg;
+    border-width: 1px;
+    border-color: Theme.border-card;
+
+    VerticalLayout {
+        padding: 11px;
+        spacing: 6px;
+
+        Text {
+            text: root.label;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.8px;
+            color: Theme.text-muted;
+        }
+
+        @children
+    }
+}
+
+export component TransferInspector inherits GlassSurface {
+    in property <DownloadRow> item;
+    in property <bool> sha-computing: false;
+    in-out property <string> expected-sha256: "";
+    in property <string> sha-verify-state: ""; // "" | "match" | "mismatch"
+    in property <bool> delete-file-armed: false;
+
+    property <bool> error-input-focused: false;
+    property <bool> sha256-input-focused: false;
+    property <bool> expected-sha256-input-focused: false;
+    property <bool> has-error-section: item.error != "";
+    property <bool> has-sha256-section: item.status == "completed" && item.sha256 != "";
+
+    changed has-error-section => {
+        if (!self.has-error-section && self.error-input-focused) {
+            self.error-input-focused = false;
+            root.restore-key-focus();
+        }
+    }
+
+    changed has-sha256-section => {
+        if (!self.has-sha256-section && (self.sha256-input-focused || self.expected-sha256-input-focused)) {
+            self.sha256-input-focused = false;
+            self.expected-sha256-input-focused = false;
+            root.restore-key-focus();
+        }
+    }
+
+    out property <bool> has-input-focus:
+        (root.has-error-section && root.error-input-focused)
+        || url-input.has-focus
+        || dest-input.has-focus
+        || (root.has-sha256-section && (root.sha256-input-focused || root.expected-sha256-input-focused));
+
+    callback input-focus-changed(bool);
+    callback restore-key-focus;
+    callback close-inspector;
+    callback open-quotas;
+    callback open-archive-password(string);
+    callback copy-url(string);
+    callback copy-path(string);
+    callback compute-sha256(string);
+    callback copy-sha256(string);
+    callback expected-sha256-changed(string);
+
+    // Pinned footer control callbacks
+    callback open-file(string);
+    callback open-extracted(string);
+    callback pause-item(string);
+    callback stop-seeding(string);
+    callback resume-item(string);
+    callback retry-item(string);
+    callback open-folder(string);
+    callback force-start(string);
+    callback verify-in-app(string);
+    callback redownload(string);
+    callback delete-file(string);
+
+    changed has-input-focus => {
+        root.input-focus-changed(self.has-input-focus);
+    }
+
+    width: 320px;
+    corner-radius: Theme.radius-lg;
+    surface-bg: Theme.chrome-bg;
+    surface-border: Theme.border-chrome;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        // ── Header ────────────────────────────────────────────────────────
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: stretch;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 3px;
+                Text {
+                    text: Tr.inspector-kicker;
+                    font-size: 10px;
+                    font-weight: 750;
+                    letter-spacing: 0.9px;
+                    color: Theme.accent-cyan;
+                }
+                Text {
+                    text: item.filename;
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                    max-height: 38px;
+                    overflow: elide;
+                }
+            }
+
+            VerticalLayout {
+                alignment: start;
+                IconButton {
+                    btn-size: 28px;
+                    icon-commands: "M18 6L6 18 M6 6l12 12";
+                    clicked => { root.close-inspector(); }
+                }
+            }
+        }
+
+        // ── Scrollable Body Blocks ────────────────────────────────────────
+        GlassScrollView {
+            vertical-stretch: 1;
+            content-height: insp-body.preferred-height + 8px;
+
+            insp-body := VerticalLayout {
+                width: parent.width - 8px;
+                spacing: 9px;
+
+                // 1. Hero Block: Status & Engine + Progress
+                InspectorBlock {
+                    label: Tr.inspector-status-engine;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        GlassChip {
+                            text: item.status-label;
+                            tone: Theme.status-tone(item.status);
+                        }
+                        if item.quality-label != "": GlassChip {
+                            text: item.quality-label;
+                            tone: "indigo";
+                        }
+                    }
+
+                    Text {
+                        text: item.engine-label != "" ? item.engine-label : item.engine;
+                        font-size: 12px;
+                        font-weight: 550;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // 2. Conditional Host Quota Cooldown
+                if item.quota-countdown-text != "": InspectorBlock {
+                    label: Tr.inspector-quota-cooldown;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: space-between;
+                        GlassChip {
+                            text: item.quota-countdown-text;
+                            tone: "amber";
+                            monospace: true;
+                        }
+                        GlassButton {
+                            text: Tr.inspector-view-quotas;
+                            compact: true;
+                            tone: "amber";
+                            clicked => { root.open-quotas(); }
+                        }
+                    }
+                }
+
+                // 3. Conditional Assigned Route
+                if item.route-label != "": InspectorBlock {
+                    label: Tr.inspector-route;
+                    HorizontalLayout {
+                        alignment: start;
+                        GlassChip {
+                            text: Tr.via-prefix + item.route-label;
+                            tone: "cyan";
+                            elide-text: true;
+                            max-width: 268px;
+                        }
+                    }
+                }
+
+                // 4. Transferred Progress Block
+                InspectorBlock {
+                    label: Tr.inspector-transferred;
+
+                    HorizontalLayout {
+                        Text {
+                            text: item.size-summary != "" ? item.size-summary : (item.downloaded-text + " / " + item.total-text);
+                            font-size: 12px;
+                            font-weight: 600;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-primary;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: item.percent-text;
+                            font-size: 12px;
+                            font-weight: 750;
+                            font-family: Theme.font-mono;
+                            color: Theme.accent-cyan;
+                        }
+                    }
+
+                    if item.speed-text != "" || item.eta-text != "": Text {
+                        text: item.speed-text + (item.eta-text != "" ? (" • " + item.eta-text) : "");
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        font-family: Theme.font-mono;
+                        color: item.status == "seeding" ? Theme.accent-emerald : Theme.accent-cyan;
+                    }
+
+                    ProgressTrack {
+                        progress: item.progress;
+                        indeterminate: item.status == "extracting";
+                        active-glow: item.status == "downloading";
+                        tone:
+                            item.status == "completed" || item.status == "seeding" ? "emerald" :
+                            item.status == "failed"     ? "rose" :
+                            item.status == "extracting" ? "purple" :
+                                                          "cyan";
+                        track-height: 6px;
+                    }
+                }
+
+                // 5. Conditional Error Details
+                if item.error != "": InspectorBlock {
+                    label: Tr.inspector-error;
+                    error-input := TextInput {
+                        text: item.error;
+                        read-only: true;
+                        single-line: false;
+                        wrap: word-wrap;
+                        font-size: 11.5px;
+                        color: Theme.accent-rose;
+                        selection-background-color: Theme.accent-rose.with-alpha(0.30);
+                        changed has-focus => { root.error-input-focused = self.has-focus; }
+                    }
+                }
+
+                // 6. Conditional Archive Encryption
+                if item.password-protected: InspectorBlock {
+                    label: Tr.inspector-enc-title;
+                    Text {
+                        text: Tr.inspector-enc-protected;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.accent-amber;
+                    }
+                    GlassButton {
+                        text: Tr.inspector-enc-set;
+                        tone: "amber";
+                        compact: true;
+                        clicked => { root.open-archive-password(item.id); }
+                    }
+                }
+
+                // 7. Conditional BitTorrent Swarm Stats
+                if item.torrent-meta != "": InspectorBlock {
+                    label: Tr.inspector-swarm;
+                    Text {
+                        text: item.torrent-meta;
+                        font-size: 11.5px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // 8. Conditional Media Stream Profile
+                if item.media-profile != "" || item.bitrate-text != "": InspectorBlock {
+                    label: Tr.inspector-media;
+                    Text {
+                        text: item.media-profile != "" ? item.media-profile : item.bitrate-text;
+                        font-size: 11.5px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // 9. Source URL + Copy URL (read-only selectable)
+                InspectorBlock {
+                    label: Tr.inspector-source-url;
+                    url-input := TextInput {
+                        text: item.url;
+                        read-only: true;
+                        single-line: false;
+                        wrap: word-wrap;
+                        font-size: 11px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-secondary;
+                        selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                        selection-foreground-color: Theme.text-primary;
+                    }
+                    GlassButton {
+                        text: Tr.inspector-copy-url;
+                        compact: true;
+                        clicked => { root.copy-url(item.id); }
+                    }
+                }
+
+                // 10. Destination + Copy Path (read-only selectable)
+                InspectorBlock {
+                    label: Tr.inspector-destination;
+                    dest-input := TextInput {
+                        text: item.dest-path != "" ? item.dest-path : (item.save-dir + "/" + item.filename);
+                        read-only: true;
+                        single-line: false;
+                        wrap: word-wrap;
+                        font-size: 11px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-secondary;
+                        selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                        selection-foreground-color: Theme.text-primary;
+                    }
+                    GlassButton {
+                        text: Tr.inspector-copy-path;
+                        compact: true;
+                        clicked => { root.copy-path(item.id); }
+                    }
+                }
+
+                // 11. SHA-256 Integrity Checksum (Completed items)
+                if item.status == "completed": InspectorBlock {
+                    label: Tr.inspector-sha-title;
+
+                    if item.sha256 == "": GlassButton {
+                        text: root.sha-computing ? Tr.inspector-sha-computing : Tr.inspector-sha-compute;
+                        enabled: !root.sha-computing;
+                        compact: true;
+                        clicked => { root.compute-sha256(item.id); }
+                    }
+
+                    if item.sha256 != "": VerticalLayout {
+                        spacing: 6px;
+                        Rectangle {
+                            border-radius: 7px;
+                            background: Theme.input-bg;
+                            border-width: 1px;
+                            border-color: Theme.border-card;
+                            VerticalLayout {
+                                padding: 7px;
+                                sha256-input := TextInput {
+                                    text: item.sha256;
+                                    read-only: true;
+                                    single-line: false;
+                                    wrap: word-wrap;
+                                    font-size: 10.5px;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.accent-cyan;
+                                    changed has-focus => { root.sha256-input-focused = self.has-focus; }
+                                }
+                            }
+                        }
+                        GlassButton {
+                            text: Tr.inspector-sha-copy;
+                            compact: true;
+                            clicked => { root.copy-sha256(item.id); }
+                        }
+                        expected-sha256-input := GlassTextInput {
+                            compact: true;
+                            monospace: true;
+                            text <=> root.expected-sha256;
+                            placeholder: Tr.inspector-sha-placeholder;
+                            edited(v) => { root.expected-sha256-changed(v); }
+                            changed has-focus => { root.expected-sha256-input-focused = self.has-focus; }
+                        }
+                        if root.sha-verify-state == "match": GlassChip {
+                            text: Tr.inspector-sha-match;
+                            tone: "emerald";
+                        }
+                        if root.sha-verify-state == "mismatch": GlassChip {
+                            text: Tr.inspector-sha-mismatch;
+                            tone: "rose";
+                        }
+                    }
+                }
+
+                // 12. Parallel Chunk Connections List
+                if item.chunks.length > 0: InspectorBlock {
+                    label: Tr.inspector-chunks-title + " (" + item.chunks.length + ")";
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        for chunk in item.chunks: HorizontalLayout {
+                            spacing: 8px;
+                            alignment: stretch;
+
+                            Text {
+                                text: "Chunk " + (chunk.id + 1);
+                                font-size: 11px;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-secondary;
+                                width: 58px;
+                                vertical-alignment: center;
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                ProgressTrack {
+                                    progress: clamp(chunk.fill-ratio, 0.0, 1.0);
+                                    active-glow: false;
+                                    tone: chunk.percent >= 100 ? "emerald" : "cyan";
+                                    track-height: 5px;
+                                }
+                            }
+
+                            Text {
+                                text: chunk.percent + "%";
+                                font-size: 11px;
+                                font-weight: 650;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-secondary;
+                                width: 34px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Pinned Footer Transfer Controls ───────────────────────────────
+        Rectangle {
+            height: 1px;
+            background: Theme.divider;
+        }
+
+        VerticalLayout {
+            spacing: 7px;
+
+            Text {
+                text: Tr.inspector-controls;
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 0.8px;
+                color: Theme.text-muted;
+            }
+
+            FlexboxLayout {
+                spacing: 6px;
+                alignment: start;
+
+                if item.status == "completed": GlowButton {
+                    text: Tr.inspector-open-file;
+                    compact: true;
+                    clicked => { root.open-file(item.id); }
+                }
+
+                if item.has-extracted-dir: GlassButton {
+                    text: Tr.inspector-open-extracted;
+                    tone: "cyan";
+                    compact: true;
+                    clicked => { root.open-extracted(item.id); }
+                }
+
+                if item.status == "downloading": GlassButton {
+                    text: Tr.inspector-pause;
+                    compact: true;
+                    clicked => { root.pause-item(item.id); }
+                }
+
+                if item.status == "seeding": GlassButton {
+                    text: Tr.dl-card-stop-seeding;
+                    compact: true;
+                    clicked => { root.stop-seeding(item.id); }
+                }
+
+                if item.status == "paused": GlowButton {
+                    text: Tr.inspector-resume;
+                    compact: true;
+                    clicked => { root.resume-item(item.id); }
+                }
+
+                if item.status == "failed": GlowButton {
+                    text: Tr.inspector-retry;
+                    compact: true;
+                    clicked => { root.retry-item(item.id); }
+                }
+
+                if item.status == "queued": GlassButton {
+                    text: Tr.inspector-force-start;
+                    tone: "cyan";
+                    compact: true;
+                    clicked => { root.force-start(item.id); }
+                }
+
+                if item.can-verify: GlassButton {
+                    text: Tr.dl-card-verify-in-app;
+                    tone: "amber";
+                    compact: true;
+                    clicked => { root.verify-in-app(item.id); }
+                }
+
+                GlassButton {
+                    text: Tr.inspector-show-folder;
+                    compact: true;
+                    clicked => { root.open-folder(item.id); }
+                }
+
+                GlassButton {
+                    text: Tr.inspector-redownload;
+                    compact: true;
+                    clicked => { root.redownload(item.id); }
+                }
+
+                DangerButton {
+                    text: root.delete-file-armed ? Tr.inspector-confirm-delete : Tr.inspector-delete-file;
+                    armed: root.delete-file-armed;
+                    compact: true;
+                    clicked => { root.delete-file(item.id); }
+                }
+            }
+        }
+    }
+}

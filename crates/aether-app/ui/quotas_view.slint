@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Host Quotas & Rate-Limit Cooldown Dashboard
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { QuotaRow } from "types.slint";
+import {
+    GlassSurface, GlassCard, GlassButton, GlowButton, GlassTextInput,
+    GlassSwitch, GlassChip, ProgressTrack, GlassScrollView
+} from "widgets.slint";
+
+component KpiCard inherits GlassCard {
+    in property <string> label;
+    in property <string> value;
+    in property <color> accent: Theme.accent-cyan;
+
+    height: 68px;
+    horizontal-stretch: 1;
+    show-accent: true;
+    accent-color: accent;
+
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 4px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.text-muted;
+            overflow: elide;
+        }
+        Text {
+            text: root.value;
+            font-size: 18px;
+            font-weight: 750;
+            font-family: Theme.font-mono;
+            color: root.accent;
+            overflow: elide;
+        }
+    }
+}
+
+component QuotaHostCard inherits GlassCard {
+    in property <QuotaRow> item;
+
+    callback reset-counter(string);
+    callback clear-cooldown(string);
+
+    hovered: qta.has-hover;
+    show-accent: item.is-cooling;
+    accent-color: Theme.accent-amber;
+
+    qta := TouchArea {}
+
+    VerticalLayout {
+        padding: 13px;
+        spacing: 9px;
+
+        // Header: Host Label + Global Cap + Cooldown/Ready Badge
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: stretch;
+
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 6px;
+                alignment: start;
+
+                Text {
+                    text: item.label;
+                    font-size: 14px;
+                    font-weight: 750;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if item.is-global-cap: VerticalLayout {
+                    alignment: center;
+                    GlassChip {
+                        text: Tr.quotas-global-cap;
+                        tone: "neutral";
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                GlassChip {
+                    text: item.status-badge;
+                    tone: item.is-cooling ? "amber" : "emerald";
+                    monospace: item.is-cooling;
+                }
+            }
+        }
+
+        // Usage & Window Summary (already formatted in used-text)
+        Text {
+            text: item.used-text;
+            font-size: 11.5px;
+            font-family: Theme.font-mono;
+            color: Theme.text-secondary;
+            overflow: elide;
+        }
+
+        // Usage / Cooldown Progress Track
+        ProgressTrack {
+            progress: clamp(item.percent-used, 0.0, 1.0);
+            active-glow: false;
+            tone: item.is-cooling ? "rose" : (item.percent-used > 0.75 ? "amber" : "cyan");
+            track-height: 6px;
+        }
+
+        // Direct & Proxy Route Status Chips
+        if item.direct-badge != "" || item.proxy-badge != "": HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+
+            if item.direct-badge != "": GlassChip {
+                text: item.direct-badge;
+                tone: item.is-cooling ? "amber" : "emerald";
+                monospace: true;
+            }
+            if item.proxy-badge != "": GlassChip {
+                text: item.proxy-badge;
+                tone: "cyan";
+            }
+        }
+
+        // Reason / Host Note
+        if item.reason != "" || item.note != "": Text {
+            text: item.reason != "" ? item.reason : item.note;
+            font-size: 11.5px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+
+        // Footer: Tracked Total + Actions
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: stretch;
+
+            Text {
+                text: item.tracked-text;
+                font-size: 11px;
+                font-family: Theme.font-mono;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+
+            GlassButton {
+                text: Tr.quotas-reset-counter;
+                compact: true;
+                clicked => { root.reset-counter(item.host); }
+            }
+
+            if item.is-cooling: GlassButton {
+                text: Tr.quotas-clear-cooldown;
+                tone: "amber";
+                compact: true;
+                clicked => { root.clear-cooldown(item.host); }
+            }
+        }
+    }
+}
+
+export component QuotasView inherits VerticalLayout {
+    in property <[QuotaRow]> quotas: [];
+    in property <string> filter-mode: "all"; // all | cooldown | used
+    in property <int> cooling-count: 0;
+    in property <int> with-usage-count: 0;
+    in-out property <string> search-query: "";
+    in property <bool> auto-resume: true;
+
+    // 3 Summary KPIs
+    in property <string> kpi-cooldowns-text: "0";
+    in property <string> kpi-usage-text: "0 B";
+    in property <string> kpi-proxies-text: "0 / 0";
+    in property <length> pane-width: 1000px;
+    out property <bool> search-has-focus: q-search-wide.has-focus || q-search-narrow.has-focus;
+
+    callback set-filter-mode(string);
+    callback search-changed(string);
+    callback toggle-auto-resume(bool);
+    callback refresh-quotas;
+    callback reset-host-counter(string);
+    callback clear-host-cooldown(string);
+    callback reset-filter;
+
+    public function focus-search() {
+        if (root.narrow-toolbar) {
+            q-search-narrow.focus-input();
+        } else {
+            q-search-wide.focus-input();
+        }
+    }
+
+    property <bool> narrow-toolbar: root.pane-width < 720px;
+
+    changed narrow-toolbar => {
+        if (root.narrow-toolbar && q-search-wide.has-focus) {
+            q-search-narrow.focus-input();
+        } else if (!root.narrow-toolbar && q-search-narrow.has-focus) {
+            q-search-wide.focus-input();
+        }
+    }
+
+    spacing: 11px;
+
+    // ── Top Filter & Controls Bar (splits cleanly into 2 rows when narrow) ─
+    VerticalLayout {
+        spacing: root.narrow-toolbar ? 7px : 0px;
+
+        HorizontalLayout {
+            spacing: 7px;
+            alignment: stretch;
+
+            GlassButton {
+                text: Tr.quotas-filter-all;
+                compact: true;
+                active: root.filter-mode == "all";
+                clicked => { root.set-filter-mode("all"); }
+            }
+            GlassButton {
+                text: Tr.quotas-filter-cooldown;
+                badge: root.cooling-count > 0 ? root.cooling-count : "";
+                compact: true;
+                active: root.filter-mode == "cooldown";
+                clicked => { root.set-filter-mode("cooldown"); }
+            }
+            GlassButton {
+                text: Tr.quotas-filter-used;
+                badge: root.with-usage-count > 0 ? root.with-usage-count : "";
+                compact: true;
+                active: root.filter-mode == "used";
+                clicked => { root.set-filter-mode("used"); }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: root.narrow-toolbar ? 4px : 120px;
+
+                q-search-wide := GlassTextInput {
+                    visible: !root.narrow-toolbar;
+                    width: parent.width;
+                    y: (parent.height - self.height) / 2;
+                    compact: true;
+                    text <=> root.search-query;
+                    placeholder: Tr.quotas-search-placeholder;
+                    leading-icon-commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+                    edited(q) => { root.search-changed(q); }
+                }
+            }
+
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 7px;
+                alignment: center;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassSwitch {
+                        checked: root.auto-resume;
+                        toggled(v) => { root.toggle-auto-resume(v); }
+                    }
+                }
+                Text {
+                    text: Tr.quotas-auto-resume;
+                    font-size: 12px;
+                    font-weight: 550;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+
+            GlassButton {
+                text: Tr.quotas-refresh;
+                compact: true;
+                clicked => { root.refresh-quotas(); }
+            }
+        }
+
+        q-search-narrow := GlassTextInput {
+            visible: root.narrow-toolbar;
+            height: root.narrow-toolbar ? 30px : 0px;
+            compact: true;
+            text <=> root.search-query;
+            placeholder: Tr.quotas-search-placeholder;
+            leading-icon-commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+            edited(q) => { root.search-changed(q); }
+        }
+    }
+
+    // ── 3 Summary KPI Cards ───────────────────────────────────────────────
+    HorizontalLayout {
+        spacing: 10px;
+
+        KpiCard {
+            label: Tr.quotas-stat-cooldowns;
+            value: root.kpi-cooldowns-text;
+            accent: root.cooling-count > 0 ? Theme.accent-amber : Theme.accent-emerald;
+        }
+        KpiCard {
+            label: Tr.quotas-stat-usage;
+            value: root.kpi-usage-text;
+            accent: Theme.accent-cyan;
+        }
+        KpiCard {
+            label: Tr.quotas-stat-proxies;
+            value: root.kpi-proxies-text;
+            accent: Theme.accent-indigo;
+        }
+    }
+
+    // ── Responsive 2-Column Host Quota Grid + Disclaimer Footer ───────────
+    GlassScrollView {
+        vertical-stretch: 1;
+        content-height: quotas-body.preferred-height + 12px;
+
+        quotas-body := VerticalLayout {
+            width: parent.width - 8px;
+            height: self.preferred-height;
+            spacing: 12px;
+            padding-bottom: 8px;
+            alignment: start;
+
+            if quotas.length > 0: FlexboxLayout {
+                vertical-stretch: 0;
+                spacing-horizontal: 10px;
+                spacing-vertical: 10px;
+                alignment: stretch;
+
+                for item in root.quotas: QuotaHostCard {
+                    min-width: root.pane-width >= 660px ? 300px : max(240px, root.pane-width - 24px);
+                    horizontal-stretch: 1;
+                    item: item;
+                    reset-counter(h) => { root.reset-host-counter(h); }
+                    clear-cooldown(h) => { root.clear-host-cooldown(h); }
+                }
+            }
+
+            if quotas.length == 0: GlassSurface {
+                vertical-stretch: 0;
+                surface-bg: Theme.card-bg;
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 10px;
+                    alignment: center;
+                    Text {
+                        text: Tr.quotas-empty-title;
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: Tr.quotas-empty-desc;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        GlowButton {
+                            text: Tr.quotas-reset-filter;
+                            clicked => { root.reset-filter(); }
+                        }
+                    }
+                }
+            }
+
+            // Disclaimer Footer Card
+            GlassSurface {
+                vertical-stretch: 0;
+                corner-radius: 12px;
+                surface-bg: Theme.card-bg;
+                show-specular: false;
+
+                VerticalLayout {
+                    padding: 12px;
+                    Text {
+                        text: Tr.quotas-disclaimer;
+                        font-size: 11.5px;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

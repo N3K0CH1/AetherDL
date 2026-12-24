@@ -1,0 +1,2114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Complete Settings View — All 10 Liquid Glass Preference Cards (Responsive 2-Column Grid)
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { SettingsState, ProxyRow } from "types.slint";
+import {
+    GlassSurface, GlassCard, GlassButton, GlowButton, DangerButton, IconButton,
+    GlassTextInput, GlassTextArea, GlassSwitch, GlassCheckbox, GlassSlider,
+    GlassChip, DropdownCycleButton, VectorIcon, GlassScrollView
+} from "widgets.slint";
+
+component SettingCardHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> icon-commands;
+    in property <color> icon-tone: Theme.accent-cyan;
+    in property <string> badge-text: "";
+    in property <string> badge-tone: "neutral";
+
+    spacing: 9px;
+    alignment: stretch;
+
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 8px;
+            background: icon-tone.with-alpha(Theme.dark-mode ? 0.16 : 0.11);
+            border-width: 1px;
+            border-color: icon-tone.with-alpha(0.36);
+
+            VectorIcon {
+                width: 15px;
+                height: 15px;
+                icon-color: icon-tone;
+                commands: root.icon-commands;
+            }
+        }
+    }
+
+    Text {
+        text: root.title;
+        font-size: 14px;
+        font-weight: 700;
+        color: Theme.text-primary;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        overflow: elide;
+    }
+
+    if badge-text != "": VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        GlassChip {
+            text: root.badge-text;
+            tone: root.badge-tone;
+        }
+    }
+}
+
+component SettingToggleRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle: "";
+    in property <bool> checked: false;
+    callback toggled(bool);
+
+    spacing: 10px;
+    alignment: stretch;
+
+    VerticalLayout {
+        min-width: 0px;
+        horizontal-stretch: 1;
+        spacing: 2px;
+        alignment: center;
+
+        Text {
+            text: root.title;
+            font-size: 12.5px;
+            font-weight: 600;
+            color: Theme.text-primary;
+            wrap: word-wrap;
+        }
+        if subtitle != "": Text {
+            text: root.subtitle;
+            font-size: 11px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        GlassSwitch {
+            checked: root.checked;
+            toggled(v) => { root.toggled(v); }
+        }
+    }
+}
+
+component ThemeSwatchCard inherits Rectangle {
+    in property <string> label;
+    in property <bool> is-dark-swatch: true;
+    in property <bool> selected: false;
+    callback clicked;
+
+    height: 76px;
+    horizontal-stretch: 1;
+    border-radius: 12px;
+    background: is-dark-swatch
+        ? @linear-gradient(135deg, #060b1a 0%, #101d3b 65%, #1c1b46 100%)
+        : @linear-gradient(135deg, #edf2fb 0%, #ffffff 65%, #dbeafe 100%);
+    border-width: selected ? 2px : 1px;
+    border-color: selected ? Theme.accent-cyan : Theme.border-card;
+    drop-shadow-blur: selected ? (12px * Theme.glow-strength) : 0px;
+    drop-shadow-color: Theme.glow-cyan;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        alignment: space-between;
+
+        // Mini preview window chrome dots
+        HorizontalLayout {
+            spacing: 5px;
+            alignment: start;
+            Rectangle { width: 22px; height: 6px; border-radius: 3px; background: is-dark-swatch ? #38bdf8 : #0369a1; }
+            Rectangle { width: 14px; height: 6px; border-radius: 3px; background: is-dark-swatch ? #818cf8 : #4338ca; }
+            Rectangle { width: 10px; height: 6px; border-radius: 3px; background: is-dark-swatch ? #f472b6 : #be185d; }
+        }
+
+        HorizontalLayout {
+            alignment: space-between;
+            Text {
+                text: root.label;
+                font-size: 12px;
+                font-weight: 700;
+                color: is-dark-swatch ? #f4f8ff : #0c1527;
+                vertical-alignment: center;
+            }
+            if selected: Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                background: #0369a1;
+                VectorIcon {
+                    width: 11px;
+                    height: 11px;
+                    icon-color: #ffffff;
+                    icon-stroke: 2.5px;
+                    commands: "M20 6L9 17l-5-5";
+                }
+            }
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// ── Left Column Settings Cards (Appearance, Speed, Proxies, Media, Debrid) ──
+component SettingsLeftColumn inherits VerticalLayout {
+    in-out property <SettingsState> settings;
+    in property <bool> show-appearance: true;
+    in property <bool> show-speed: true;
+    in property <bool> show-proxies: true;
+    in property <bool> show-media: true;
+    in property <bool> show-debrid: true;
+
+    in-out property <string> speed-limit-input: "0";
+    in property <[ProxyRow]> proxies: [];
+    in property <string> proxy-pool-badge: "Direct Only";
+    in property <string> proxy-pool-badge-tone: "neutral";
+    in-out property <string> proxy-bulk-input: "";
+    in property <bool> proxy-scanning: false;
+    in property <bool> proxy-testing-all: false;
+    in property <bool> clear-proxies-armed: false;
+    in-out property <bool> show-advanced-proxy: false;
+    in-out property <bool> reveal-debrid-key: false;
+    in property <string> debrid-status-text: "";
+    in property <bool> debrid-connected: false;
+    in property <bool> debrid-testing: false;
+
+    callback set-language(string);
+    callback set-theme(string);
+    callback set-glow-intensity(string);
+    callback set-card-density(string);
+    callback set-notifications(bool);
+    callback set-show-speed-graph(bool);
+    callback set-max-concurrent(int);
+    callback set-chunks-per-download(int);
+    callback set-speed-limit-text(string);
+    callback set-quota-auto-resume(bool);
+    callback set-proxy-mode(string);
+    callback add-proxy-preset(string);
+    callback add-bulk-proxies(string);
+    callback scan-local-proxies;
+    callback test-all-proxies;
+    callback clear-all-proxies;
+    callback toggle-proxy-enabled(string, bool);
+    callback test-single-proxy(string);
+    callback remove-proxy(string);
+    callback set-proxy-bypass-debrid(bool);
+    callback set-proxy-capture-affinity(bool);
+    callback set-capture-auto-advance(bool);
+    callback set-dual-stack-failover(bool);
+    callback set-auto-discover-proxies(bool);
+    callback set-proxy-hosts-filter(string);
+    callback set-reconnect-enabled(bool);
+    callback set-reconnect-wait-active(bool);
+    callback set-reconnect-command(string);
+    callback test-reconnect-command;
+    callback set-clipboard-monitor(bool);
+    callback set-deep-page-scan(bool);
+    callback set-auto-start-direct(bool);
+    callback set-default-quality(string);
+    callback set-debrid-provider(string);
+    callback set-debrid-api-key(string);
+    callback test-debrid-key;
+    callback set-premium-multi-chunk(bool);
+    callback restore-key-focus;
+
+    spacing: 12px;
+    alignment: start;
+
+    // ── 1. Appearance & Interface ─────────────────────────────────────────
+    if show-appearance: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-appearance-title;
+                icon-tone: Theme.accent-pink;
+                icon-commands: "M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z";
+            }
+
+            // Language selector (Auto + 12 languages)
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-language-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: Tr.settings-language-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 170px;
+                        popup-min-width: 205px;
+                        current-value: root.settings.language;
+                        display-label:
+                            root.settings.language == "en" ? "English" :
+                            root.settings.language == "de" ? "Deutsch" :
+                            root.settings.language == "es" ? "Español" :
+                            root.settings.language == "fr" ? "Français" :
+                            root.settings.language == "pt" ? "Português" :
+                            root.settings.language == "it" ? "Italiano" :
+                            root.settings.language == "ru" ? "Русский" :
+                            root.settings.language == "pl" ? "Polski" :
+                            root.settings.language == "tr" ? "Türkçe" :
+                            root.settings.language == "ja" ? "日本語" :
+                            root.settings.language == "zh" ? "简体中文" :
+                            root.settings.language == "ko" ? "한국어" :
+                                                             Tr.settings-language-auto;
+                        options: ["auto", "en", "de", "es", "fr", "pt", "it", "ru", "pl", "tr", "ja", "zh", "ko"];
+                        option-labels: [
+                            Tr.settings-language-auto, "English", "Deutsch", "Español",
+                            "Français", "Português", "Italiano", "Русский",
+                            "Polski", "Türkçe", "日本語", "简体中文", "한국어"
+                        ];
+                        selected(v) => { root.set-language(v); }
+                    }
+                }
+            }
+
+            // Visual Theme Swatches: Dark Obsidian & Light Pearl
+            HorizontalLayout {
+                spacing: 10px;
+                ThemeSwatchCard {
+                    label: Tr.settings-theme-dark;
+                    is-dark-swatch: true;
+                    selected: Theme.dark-mode;
+                    clicked => { root.set-theme("dark"); }
+                }
+                ThemeSwatchCard {
+                    label: Tr.settings-theme-light;
+                    is-dark-swatch: false;
+                    selected: !Theme.dark-mode;
+                    clicked => { root.set-theme("light"); }
+                }
+            }
+
+            // Glow Intensity pills
+            VerticalLayout {
+                spacing: 5px;
+                Text { text: Tr.menu-view-glow; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                Text { text: Tr.settings-glow-sub; font-size: 11px; color: Theme.text-muted; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    GlassButton { horizontal-stretch: 1; compact: true; text: Tr.glow-none;   active: root.settings.glow-intensity == "none";   clicked => { root.set-glow-intensity("none"); } }
+                    GlassButton { horizontal-stretch: 1; compact: true; text: Tr.glow-subtle; active: root.settings.glow-intensity == "subtle"; clicked => { root.set-glow-intensity("subtle"); } }
+                    GlassButton { horizontal-stretch: 1; compact: true; text: Tr.glow-vivid;  active: root.settings.glow-intensity == "vivid";  clicked => { root.set-glow-intensity("vivid"); } }
+                    GlassButton { horizontal-stretch: 1; compact: true; text: Tr.glow-ultra;  active: root.settings.glow-intensity == "ultra";  clicked => { root.set-glow-intensity("ultra"); } }
+                }
+            }
+
+            // Card Density pills
+            VerticalLayout {
+                spacing: 5px;
+                Text { text: Tr.menu-view-density; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                Text { text: Tr.settings-density-sub; font-size: 11px; color: Theme.text-muted; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    GlassButton { horizontal-stretch: 1; compact: true; text: Tr.density-comfortable; active: root.settings.card-density != "compact"; clicked => { root.set-card-density("comfortable"); } }
+                    GlassButton { horizontal-stretch: 1; compact: true; text: Tr.density-compact;     active: root.settings.card-density == "compact"; clicked => { root.set-card-density("compact"); } }
+                }
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-notifications-title;
+                subtitle: Tr.settings-notifications-sub;
+                checked: root.settings.notifications;
+                toggled(v) => { root.set-notifications(v); }
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-sparkline-title;
+                subtitle: Tr.settings-sparkline-sub;
+                checked: root.settings.show-speed-graph;
+                toggled(v) => { root.set-show-speed-graph(v); }
+            }
+        }
+    }
+
+    // ── 3. Speed & Multi-Chunk Engine ─────────────────────────────────────
+    if show-speed: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-speed-title;
+                icon-tone: Theme.accent-cyan;
+                icon-commands: "M13 2L3 14h9l-1 8 10-12h-9l1-8z";
+            }
+
+            // Max Concurrent Slider (1..10)
+            VerticalLayout {
+                spacing: 5px;
+                HorizontalLayout {
+                    Text { text: Tr.settings-speed-max-concurrent; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; horizontal-stretch: 1; vertical-alignment: center; }
+                    GlassChip { text: root.settings.max-concurrent + " slots"; tone: "cyan"; monospace: true; }
+                }
+                Text { text: Tr.settings-speed-max-concurrent-sub; font-size: 11px; color: Theme.text-muted; }
+                GlassSlider {
+                    minimum: 1;
+                    maximum: 10;
+                    value: root.settings.max-concurrent;
+                    changed(v) => { root.set-max-concurrent(v); }
+                }
+            }
+
+            // Parallel Chunks Slider (1..32)
+            VerticalLayout {
+                spacing: 5px;
+                HorizontalLayout {
+                    Text { text: Tr.settings-speed-chunks; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; horizontal-stretch: 1; vertical-alignment: center; }
+                    GlassChip { text: root.settings.chunks-per-download + "×"; tone: "indigo"; monospace: true; }
+                }
+                Text { text: Tr.settings-speed-chunks-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                GlassSlider {
+                    minimum: 1;
+                    maximum: 32;
+                    value: root.settings.chunks-per-download;
+                    changed(v) => { root.set-chunks-per-download(v); }
+                }
+            }
+
+            // Global Speed Limit KB/s
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-speed-limit; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: Tr.settings-speed-limit-sub; font-size: 11px; color: Theme.text-muted; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassTextInput {
+                        width: 114px;
+                        compact: true;
+                        monospace: true;
+                        clearable: false;
+                        text <=> root.speed-limit-input;
+                        accepted(v) => { root.set-speed-limit-text(v); }
+                        edited(v) => { root.set-speed-limit-text(v); }
+                    }
+                }
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-speed-quota-resume;
+                subtitle: Tr.settings-speed-quota-resume-sub;
+                checked: root.settings.quota-auto-resume;
+                toggled(v) => { root.set-quota-auto-resume(v); }
+            }
+        }
+    }
+
+    // ── 5. Proxies & IP Rotation ──────────────────────────────────────────
+    if show-proxies: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 11px;
+
+            SettingCardHeader {
+                title: Tr.proxy-card-title;
+                icon-tone: Theme.accent-cyan;
+                icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M2 12h20 M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z";
+                badge-text: root.proxy-pool-badge;
+                badge-tone: root.proxy-pool-badge-tone;
+            }
+
+            // Proxy Routing Mode
+            VerticalLayout {
+                spacing: 5px;
+                Text { text: Tr.proxy-mode-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                Text { text: Tr.proxy-mode-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                DropdownCycleButton {
+                    current-value: root.settings.proxy-mode;
+                    display-label:
+                        root.settings.proxy-mode == "always_proxy" ? Tr.proxy-mode-always-proxy :
+                        root.settings.proxy-mode == "off"          ? Tr.proxy-mode-off :
+                                                                     Tr.proxy-mode-auto-rotate;
+                    options: ["auto_rotate", "always_proxy", "off"];
+                    option-labels: [
+                        Tr.proxy-mode-auto-rotate,
+                        Tr.proxy-mode-always-proxy,
+                        Tr.proxy-mode-off
+                    ];
+                    selected(v) => { root.set-proxy-mode(v); }
+                }
+            }
+
+            // 6 One-Click Presets
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: Tr.proxy-presets-label; font-size: 12px; font-weight: 650; color: Theme.text-secondary; }
+                FlexboxLayout {
+                    spacing-horizontal: 6px;
+                    spacing-vertical: 6px;
+                    alignment: start;
+                    GlassButton { compact: true; text: Tr.proxy-preset-tor;     clicked => { root.add-proxy-preset("tor"); } }
+                    GlassButton { compact: true; text: Tr.proxy-preset-socks5;  clicked => { root.add-proxy-preset("socks5"); } }
+                    GlassButton { compact: true; text: Tr.proxy-preset-mullvad; clicked => { root.add-proxy-preset("mullvad"); } }
+                    GlassButton { compact: true; text: Tr.proxy-preset-clash;   clicked => { root.add-proxy-preset("clash"); } }
+                    GlassButton { compact: true; text: Tr.proxy-preset-v2ray;   clicked => { root.add-proxy-preset("v2ray"); } }
+                    GlassButton { compact: true; text: Tr.proxy-preset-warp;    clicked => { root.add-proxy-preset("warp"); } }
+                }
+            }
+
+            // Bulk Proxy Input + Action Row
+            GlassTextArea {
+                height: 66px;
+                text <=> root.proxy-bulk-input;
+                placeholder: Tr.proxy-bulk-placeholder;
+            }
+
+            FlexboxLayout {
+                spacing-horizontal: 6px;
+                spacing-vertical: 6px;
+                alignment: start;
+                GlowButton {
+                    compact: true;
+                    text: Tr.proxy-btn-add;
+                    clicked => {
+                        if (root.proxy-bulk-input != "") {
+                            root.add-bulk-proxies(root.proxy-bulk-input);
+                            root.proxy-bulk-input = "";
+                        }
+                    }
+                }
+                GlassButton {
+                    compact: true;
+                    text: root.proxy-scanning ? Tr.proxy-btn-scanning : Tr.proxy-btn-scan-local;
+                    enabled: !root.proxy-scanning;
+                    clicked => { root.scan-local-proxies(); }
+                }
+                GlassButton {
+                    compact: true;
+                    text: root.proxy-testing-all ? Tr.proxy-btn-testing : Tr.proxy-btn-test-all;
+                    enabled: !root.proxy-testing-all && root.proxies.length > 0;
+                    clicked => { root.test-all-proxies(); }
+                }
+                if root.proxies.length > 0: DangerButton {
+                    compact: true;
+                    text: root.clear-proxies-armed ? (Tr.proxy-btn-clear + " (" + root.proxies.length + ")?") : Tr.proxy-btn-clear;
+                    armed: root.clear-proxies-armed;
+                    clicked => { root.clear-all-proxies(); }
+                }
+            }
+
+            // Live Proxy List (right-aligned status badge next to Test / ×)
+            if root.proxies.length > 0: VerticalLayout {
+                spacing: 6px;
+
+                for px in root.proxies: Rectangle {
+                    border-radius: 10px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: px.quarantined
+                        ? Theme.accent-amber.with-alpha(0.42)
+                        : (px.healthy ? Theme.accent-emerald.with-alpha(0.30) : Theme.border-card);
+
+                    HorizontalLayout {
+                        padding: 9px;
+                        spacing: 8px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            GlassCheckbox {
+                                checked: px.enabled;
+                                toggled(v) => { root.toggle-proxy-enabled(px.id, v); }
+                            }
+                        }
+
+                        // Health dot
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background:
+                                    !px.enabled    ? Theme.text-muted :
+                                    px.testing     ? Theme.accent-cyan :
+                                    px.quarantined ? Theme.accent-amber :
+                                    px.healthy     ? Theme.accent-emerald :
+                                                     Theme.accent-rose;
+                            }
+                        }
+
+                        // Left info stretches to push status badge + action icons right
+                        VerticalLayout {
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            spacing: 3px;
+                            alignment: center;
+
+                            Text {
+                                text: px.label;
+                                font-size: 12px;
+                                font-weight: 650;
+                                color: Theme.text-primary;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: px.redacted-url;
+                                font-size: 11px;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+
+                            if px.tor-isolate || px.auto-discovered || px.last-error != "": FlexboxLayout {
+                                spacing-horizontal: 5px;
+                                spacing-vertical: 4px;
+                                if px.tor-isolate: GlassChip { text: Tr.proxy-row-tor-isolate; tone: "cyan"; }
+                                if px.auto-discovered: GlassChip { text: Tr.proxy-row-auto-badge; tone: "indigo"; }
+                                if px.last-error != "": GlassChip { text: px.last-error; tone: "rose"; elide-text: true; max-width: 190px; }
+                            }
+                        }
+
+                        // Right-aligned green/amber status pill directly next to Test & ×
+                        if px.status-badge != "": VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            GlassChip {
+                                text: px.status-badge;
+                                tone: px.healthy ? "emerald" : (px.quarantined ? "amber" : "neutral");
+                                monospace: true;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            HorizontalLayout {
+                                horizontal-stretch: 0;
+                                spacing: 4px;
+                                alignment: center;
+                                IconButton {
+                                    btn-size: 26px;
+                                    icon-commands: "M22 12h-4l-3 9L9 3l-3 9H2";
+                                    clicked => { root.test-single-proxy(px.id); }
+                                }
+                                IconButton {
+                                    btn-size: 26px;
+                                    danger: true;
+                                    icon-commands: "M18 6L6 18 M6 6l12 12";
+                                    clicked => { root.remove-proxy(px.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.proxies.length == 0: Text {
+                text: Tr.proxy-empty;
+                font-size: 11.5px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+
+            // 5 Proxy Routing & Capture Switches
+            SettingToggleRow {
+                title: Tr.proxy-bypass-debrid-title;
+                subtitle: Tr.proxy-bypass-debrid-sub;
+                checked: root.settings.proxy-bypass-debrid;
+                toggled(v) => { root.set-proxy-bypass-debrid(v); }
+            }
+            SettingToggleRow {
+                title: Tr.proxy-capture-affinity-title;
+                subtitle: Tr.proxy-capture-affinity-sub;
+                checked: root.settings.proxy-capture-affinity;
+                toggled(v) => { root.set-proxy-capture-affinity(v); }
+            }
+            SettingToggleRow {
+                title: Tr.proxy-flow-assist-title;
+                subtitle: Tr.proxy-flow-assist-sub;
+                checked: root.settings.capture-auto-advance;
+                toggled(v) => { root.set-capture-auto-advance(v); }
+            }
+            SettingToggleRow {
+                title: Tr.proxy-dual-stack-title;
+                subtitle: Tr.proxy-dual-stack-sub;
+                checked: root.settings.dual-stack-failover;
+                toggled(v) => { root.set-dual-stack-failover(v); }
+            }
+            SettingToggleRow {
+                title: Tr.proxy-auto-discover-title;
+                subtitle: Tr.proxy-auto-discover-sub;
+                checked: root.settings.auto-discover-local-proxies;
+                toggled(v) => { root.set-auto-discover-proxies(v); }
+            }
+
+            // Expandable Advanced Routing & Reconnect Fallback Accordion (full-header click area!)
+            Rectangle {
+                border-radius: 10px;
+                background: Theme.pill-bg;
+                border-width: 1px;
+                border-color: Theme.border-card;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        height: 26px;
+                        border-radius: 7px;
+                        background: adv-proxy-ta.has-hover ? Theme.pill-hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            spacing: 8px;
+                            Text {
+                                text: Tr.proxy-advanced-title;
+                                font-size: 12px;
+                                font-weight: 650;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VectorIcon {
+                                    width: 14px;
+                                    height: 14px;
+                                    icon-color: Theme.text-muted;
+                                    commands: root.show-advanced-proxy ? "M18 15l-6-6-6 6" : "M6 9l6 6 6-6";
+                                }
+                            }
+                        }
+
+                        adv-proxy-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.show-advanced-proxy = !root.show-advanced-proxy;
+                                if (!root.show-advanced-proxy) {
+                                    root.restore-key-focus();
+                                }
+                            }
+                        }
+                    }
+
+                    if root.show-advanced-proxy: VerticalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        padding-bottom: 2px;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text { text: Tr.proxy-hosts-filter-label; font-size: 11.5px; font-weight: 600; color: Theme.text-primary; }
+                            GlassTextInput {
+                                compact: true;
+                                monospace: true;
+                                text <=> root.settings.proxy-hosts-filter;
+                                placeholder: Tr.proxy-hosts-filter-placeholder;
+                                accepted(v) => { root.set-proxy-hosts-filter(v); }
+                                edited(v) => { root.set-proxy-hosts-filter(v); }
+                            }
+                        }
+
+                        SettingToggleRow {
+                            title: Tr.proxy-reconnect-enable;
+                            checked: root.settings.reconnect-enabled;
+                            toggled(v) => { root.set-reconnect-enabled(v); }
+                        }
+
+                        SettingToggleRow {
+                            title: Tr.proxy-reconnect-wait;
+                            checked: root.settings.reconnect-wait-for-active;
+                            toggled(v) => { root.set-reconnect-wait-active(v); }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 7px;
+                            GlassTextInput {
+                                horizontal-stretch: 1;
+                                compact: true;
+                                monospace: true;
+                                text <=> root.settings.reconnect-command;
+                                placeholder: Tr.proxy-reconnect-placeholder;
+                                accepted(v) => { root.set-reconnect-command(v); }
+                                edited(v) => { root.set-reconnect-command(v); }
+                            }
+                            GlassButton {
+                                compact: true;
+                                text: Tr.proxy-reconnect-test;
+                                clicked => { root.test-reconnect-command(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 7. LinkGrabber & Media ────────────────────────────────────────────
+    if show-media: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-media-title;
+                icon-tone: Theme.accent-pink;
+                icon-commands: "M23 7l-7 5 7 5V7z M3 5h11a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z";
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-media-clip-title;
+                subtitle: Tr.settings-media-clip-sub;
+                checked: root.settings.clipboard-monitor;
+                toggled(v) => { root.set-clipboard-monitor(v); }
+            }
+            SettingToggleRow {
+                title: Tr.menu-grab-deep-scan;
+                subtitle: Tr.settings-media-deep-sub;
+                checked: root.settings.deep-page-scan;
+                toggled(v) => { root.set-deep-page-scan(v); }
+            }
+            SettingToggleRow {
+                title: Tr.menu-grab-auto-direct;
+                subtitle: Tr.settings-media-direct-sub;
+                checked: root.settings.auto-start-direct;
+                toggled(v) => { root.set-auto-start-direct(v); }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-media-default-quality; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: Tr.settings-media-quality-sub; font-size: 11px; color: Theme.text-muted; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 170px;
+                        popup-min-width: 210px;
+                        current-value: root.settings.default-quality;
+                        display-label:
+                            root.settings.default-quality == "2160p"      ? Tr.quality-2160p :
+                            root.settings.default-quality == "1440p"      ? Tr.quality-1440p :
+                            root.settings.default-quality == "1080p"      ? Tr.quality-1080p :
+                            root.settings.default-quality == "720p"       ? Tr.quality-720p :
+                            root.settings.default-quality == "480p"       ? Tr.quality-480p :
+                            root.settings.default-quality == "360p"       ? Tr.quality-360p :
+                            root.settings.default-quality == "audio_mp3"  ? Tr.quality-audio-mp3 :
+                            root.settings.default-quality == "audio_flac" ? Tr.quality-audio-flac :
+                                                                            Tr.quality-best;
+                        options: ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "audio_mp3", "audio_flac"];
+                        option-labels: [
+                            Tr.quality-best, Tr.quality-2160p, Tr.quality-1440p,
+                            Tr.quality-1080p, Tr.quality-720p, Tr.quality-480p,
+                            Tr.quality-360p, Tr.quality-audio-mp3, Tr.quality-audio-flac
+                        ];
+                        selected(v) => { root.set-default-quality(v); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 9. Debrid & Multi-Hoster ──────────────────────────────────────────
+    if show-debrid: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-debrid-title;
+                icon-tone: Theme.accent-purple;
+                icon-commands: "M13 2L3 14h9l-1 8 10-12h-9l1-8z";
+                badge-text: root.debrid-connected ? Tr.settings-debrid-connected : "";
+                badge-tone: "emerald";
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-debrid-provider; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: Tr.settings-debrid-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 170px;
+                        popup-min-width: 225px;
+                        current-value: root.settings.debrid-provider;
+                        display-label:
+                            root.settings.debrid-provider == "alldebrid"  ? "AllDebrid" :
+                            root.settings.debrid-provider == "realdebrid" ? "Real-Debrid" :
+                            root.settings.debrid-provider == "debridlink" ? "Debrid-Link" :
+                            root.settings.debrid-provider == "premiumize" ? "Premiumize" :
+                            root.settings.debrid-provider == "torbox"     ? "TorBox" :
+                                                                            Tr.settings-debrid-none;
+                        options: ["none", "alldebrid", "realdebrid", "debridlink", "premiumize", "torbox"];
+                        option-labels: [
+                            Tr.settings-debrid-none,
+                            Tr.settings-debrid-alldebrid-best,
+                            "Real-Debrid",
+                            "Debrid-Link",
+                            "Premiumize",
+                            "TorBox"
+                        ];
+                        selected(v) => { root.set-debrid-provider(v); }
+                    }
+                }
+            }
+
+            if root.settings.debrid-provider != "none": VerticalLayout {
+                spacing: 6px;
+                Text { text: Tr.settings-debrid-key-label; font-size: 12px; font-weight: 600; color: Theme.text-primary; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    GlassTextInput {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        monospace: true;
+                        is-password: !root.reveal-debrid-key;
+                        text <=> root.settings.debrid-api-key;
+                        placeholder: Tr.settings-debrid-key-placeholder;
+                        edited(v) => { root.set-debrid-api-key(v); }
+                        accepted(v) => { root.set-debrid-api-key(v); }
+                    }
+                    GlassButton {
+                        compact: true;
+                        text: root.reveal-debrid-key ? Tr.common-hide : Tr.common-show;
+                        clicked => { root.reveal-debrid-key = !root.reveal-debrid-key; }
+                    }
+                    GlowButton {
+                        compact: true;
+                        text: root.debrid-testing ? Tr.settings-debrid-verifying : Tr.settings-debrid-test-key;
+                        enabled: !root.debrid-testing;
+                        clicked => { root.test-debrid-key(); }
+                    }
+                }
+                if root.debrid-status-text != "": Text {
+                    text: root.debrid-status-text;
+                    font-size: 11.5px;
+                    color: root.debrid-connected ? Theme.accent-emerald : Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-debrid-premium-chunks;
+                subtitle: Tr.settings-debrid-premium-chunks-sub;
+                checked: root.settings.premium-multi-chunk;
+                toggled(v) => { root.set-premium-multi-chunk(v); }
+            }
+        }
+    }
+}
+
+// ── Right Column Settings Cards (Storage, Passwords, Browser, Torrent, Updater) ──
+component SettingsRightColumn inherits VerticalLayout {
+    in-out property <SettingsState> settings;
+    in property <bool> show-storage: true;
+    in property <bool> show-passwords: true;
+    in property <bool> show-browser: true;
+    in property <bool> show-torrent: true;
+    in property <bool> show-updater: true;
+
+    in property <[string]> archive-passwords: [];
+    in-out property <bool> reveal-passwords: false;
+    in-out property <string> new-password-input: "";
+    in property <bool> clear-passwords-armed: false;
+    in property <string> capture-browser-status: "";
+    in property <string> cookies-status-text: "";
+    in property <bool> cookies-testing: false;
+    in property <string> torrent-status-badge: "librqbit ready";
+    in property <string> torrent-status-badge-tone: "emerald";
+    in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
+    in-out property <bool> show-advanced-torrent: false;
+    in property <string> updater-summary-text: "";
+    in-out property <string> torrent-upload-input: "0";
+    in-out property <string> torrent-seed-time-input: "0";
+    in-out property <string> torrent-max-peers-input: "120";
+    in-out property <string> torrent-listen-port-input: "6881";
+
+    callback browse-download-dir;
+    callback set-download-dir(string);
+    callback set-auto-extract(bool);
+    callback add-archive-password(string);
+    callback remove-archive-password(string);
+    callback clear-archive-passwords;
+    callback set-auto-open-capture(bool);
+    callback set-capture-browser(string);
+    callback clear-capture-session;
+    callback set-cookies-browser(string);
+    callback set-cookies-file(string);
+    callback browse-cookies-file;
+    callback test-cookies;
+    callback set-torrent-engine(string);
+    callback set-torrent-upload-limit-text(string);
+    callback set-torrent-seed-ratio(string);
+    callback set-torrent-seed-time-text(string);
+    callback set-torrent-max-peers-text(string);
+    callback set-torrent-listen-port-text(string);
+    callback set-torrent-dht(bool);
+    callback set-torrent-encryption(bool);
+    callback set-torrent-sequential(bool);
+    callback open-updater-modal;
+    callback open-engines-modal;
+    callback restore-key-focus;
+
+    spacing: 12px;
+    alignment: start;
+
+    // ── 2. Storage & Extraction ───────────────────────────────────────────
+    if show-storage: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-storage-title;
+                icon-tone: Theme.accent-indigo;
+                icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
+            }
+
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: Tr.settings-storage-dir-label; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                HorizontalLayout {
+                    spacing: 7px;
+                    GlassTextInput {
+                        horizontal-stretch: 1;
+                        monospace: true;
+                        text <=> root.settings.download-dir;
+                        clearable: false;
+                        accepted(v) => { root.set-download-dir(v); }
+                        edited(v) => { root.set-download-dir(v); }
+                    }
+                    GlassButton {
+                        text: Tr.common-browse;
+                        clicked => { root.browse-download-dir(); }
+                    }
+                }
+            }
+
+            SettingToggleRow {
+                title: Tr.menu-dl-auto-extract;
+                subtitle: Tr.settings-storage-extract-sub;
+                checked: root.settings.auto-extract;
+                toggled(v) => { root.set-auto-extract(v); }
+            }
+        }
+    }
+
+    // ── 4. Archive Passwords ──────────────────────────────────────────────
+    if show-passwords: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 11px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                SettingCardHeader {
+                    horizontal-stretch: 1;
+                    title: Tr.settings-pw-title;
+                    icon-tone: Theme.accent-amber;
+                    icon-commands: "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4";
+                    badge-text: root.archive-passwords.length + "";
+                    badge-tone: "amber";
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassButton {
+                        text: root.reveal-passwords ? Tr.common-hide : Tr.common-show;
+                        compact: true;
+                        clicked => { root.reveal-passwords = !root.reveal-passwords; }
+                    }
+                }
+            }
+
+            Text {
+                text: Tr.settings-pw-sub;
+                font-size: 11.5px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 7px;
+                GlassTextInput {
+                    horizontal-stretch: 1;
+                    compact: true;
+                    is-password: !root.reveal-passwords;
+                    text <=> root.new-password-input;
+                    placeholder: Tr.settings-pw-placeholder;
+                    accepted(v) => {
+                        if (v != "") {
+                            root.add-archive-password(v);
+                            root.new-password-input = "";
+                        }
+                    }
+                }
+                GlowButton {
+                    text: Tr.common-add;
+                    compact: true;
+                    clicked => {
+                        if (root.new-password-input != "") {
+                            root.add-archive-password(root.new-password-input);
+                            root.new-password-input = "";
+                        }
+                    }
+                }
+                if root.archive-passwords.length > 0: DangerButton {
+                    text: root.clear-passwords-armed ? Tr.settings-pw-clear-confirm : Tr.grabber-clear;
+                    armed: root.clear-passwords-armed;
+                    compact: true;
+                    clicked => { root.clear-archive-passwords(); }
+                }
+            }
+
+            if root.archive-passwords.length > 0: FlexboxLayout {
+                spacing-horizontal: 6px;
+                spacing-vertical: 6px;
+                alignment: start;
+
+                for pw in root.archive-passwords: GlassChip {
+                    text: root.reveal-passwords ? pw : "••••••••";
+                    tone: "amber";
+                    monospace: true;
+                    dismissible: true;
+                    dismissed => { root.remove-archive-password(pw); }
+                }
+            }
+
+            if root.archive-passwords.length == 0: Text {
+                text: Tr.settings-pw-empty;
+                font-size: 11.5px;
+                color: Theme.text-muted;
+            }
+        }
+    }
+
+    // ── 6. Browser Capture & Cookies ──────────────────────────────────────
+    if show-browser: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-browser-title;
+                icon-tone: Theme.accent-indigo;
+                icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M2 12h20 M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z";
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-browser-auto-open;
+                subtitle: Tr.settings-browser-auto-open-sub;
+                checked: root.settings.auto-open-capture;
+                toggled(v) => { root.set-auto-open-capture(v); }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-browser-verify; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: root.capture-browser-status; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 162px;
+                        popup-min-width: 196px;
+                        current-value: root.settings.capture-browser;
+                        display-label:
+                            root.settings.capture-browser == "chrome"   ? "Google Chrome" :
+                            root.settings.capture-browser == "chromium" ? "Chromium" :
+                            root.settings.capture-browser == "brave"    ? "Brave" :
+                            root.settings.capture-browser == "vivaldi"  ? "Vivaldi" :
+                            root.settings.capture-browser == "edge"     ? "Microsoft Edge" :
+                            root.settings.capture-browser == "opera"    ? "Opera" :
+                                                                          Tr.settings-browser-auto-best;
+                        options: ["auto", "chrome", "chromium", "brave", "vivaldi", "edge", "opera"];
+                        option-labels: [
+                            Tr.settings-browser-auto-best,
+                            "Google Chrome", "Chromium", "Brave",
+                            "Vivaldi", "Microsoft Edge", "Opera"
+                        ];
+                        selected(v) => { root.set-capture-browser(v); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-browser-session-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: Tr.settings-browser-session-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassButton {
+                        text: Tr.settings-browser-clear-session;
+                        compact: true;
+                        clicked => { root.clear-capture-session(); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-browser-cookies-title; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: Tr.settings-browser-cookies-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 162px;
+                        popup-min-width: 196px;
+                        current-value: root.settings.cookies-browser;
+                        display-label:
+                            root.settings.cookies-browser == "file"      ? Tr.settings-browser-cookies-file-opt :
+                            root.settings.cookies-browser == "firefox"   ? "Firefox" :
+                            root.settings.cookies-browser == "librewolf" ? "LibreWolf" :
+                            root.settings.cookies-browser == "waterfox"  ? "Waterfox" :
+                            root.settings.cookies-browser == "chrome"    ? "Chrome" :
+                            root.settings.cookies-browser == "chromium"  ? "Chromium" :
+                            root.settings.cookies-browser == "brave"     ? "Brave" :
+                            root.settings.cookies-browser == "edge"      ? "Edge" :
+                            root.settings.cookies-browser == "vivaldi"   ? "Vivaldi" :
+                            root.settings.cookies-browser == "opera"     ? "Opera" :
+                                                                           Tr.settings-browser-cookies-none;
+                        options: ["none", "file", "firefox", "librewolf", "waterfox", "chrome", "chromium", "brave", "edge", "vivaldi", "opera"];
+                        option-labels: [
+                            Tr.settings-browser-cookies-none,
+                            Tr.settings-browser-cookies-file-opt,
+                            "Firefox", "LibreWolf", "Waterfox",
+                            "Google Chrome", "Chromium", "Brave",
+                            "Microsoft Edge", "Vivaldi", "Opera"
+                        ];
+                        selected(v) => { root.set-cookies-browser(v); }
+                    }
+                }
+            }
+
+            if root.settings.cookies-browser == "file": VerticalLayout {
+                spacing: 5px;
+                Text { text: Tr.settings-browser-cookies-file; font-size: 11.5px; font-weight: 600; color: Theme.text-secondary; }
+                HorizontalLayout {
+                    spacing: 7px;
+                    GlassTextInput {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        monospace: true;
+                        text <=> root.settings.cookies-file;
+                        placeholder: Tr.settings-browser-no-file;
+                        clearable: false;
+                        accepted(v) => { root.set-cookies-file(v); }
+                        edited(v) => { root.set-cookies-file(v); }
+                    }
+                    GlassButton {
+                        compact: true;
+                        text: Tr.common-browse;
+                        clicked => { root.browse-cookies-file(); }
+                    }
+                }
+            }
+
+            if root.settings.cookies-browser != "none": HorizontalLayout {
+                spacing: 8px;
+                GlassButton {
+                    compact: true;
+                    text: root.cookies-testing ? Tr.settings-browser-reading-cookies : Tr.settings-browser-test-cookies;
+                    enabled: !root.cookies-testing;
+                    clicked => { root.test-cookies(); }
+                }
+                if root.cookies-status-text != "": Text {
+                    text: root.cookies-status-text;
+                    font-size: 11.5px;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // ── 8. BitTorrent Engine ──────────────────────────────────────────────
+    if show-torrent: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-torrent-title;
+                icon-tone: Theme.accent-emerald;
+                icon-commands: "M12 2L2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5";
+                badge-text: root.torrent-status-badge;
+                badge-tone: root.torrent-status-badge-tone;
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-torrent-backend; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: root.torrent-status-sub; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 162px;
+                        popup-min-width: 210px;
+                        current-value: root.settings.torrent-engine;
+                        display-label:
+                            root.settings.torrent-engine == "native" || root.settings.torrent-engine == "librqbit" ? "Native librqbit" :
+                            root.settings.torrent-engine == "qbittorrent"  ? "qBittorrent" :
+                            root.settings.torrent-engine == "transmission" ? "Transmission" :
+                            root.settings.torrent-engine == "rtorrent"     ? "rTorrent" :
+                            root.settings.torrent-engine == "aria2c" || root.settings.torrent-engine == "aria2" ? "aria2c" :
+                                                                             "Auto (Best)";
+                        options: ["auto", "native", "qbittorrent", "transmission", "rtorrent", "aria2c"];
+                        option-labels: [
+                            "Auto (Best Available)",
+                            "Native librqbit (Rust)",
+                            "qBittorrent",
+                            "Transmission",
+                            "rTorrent",
+                            "aria2c"
+                        ];
+                        selected(v) => { root.set-torrent-engine(v); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-torrent-upload-limit; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: Tr.settings-torrent-upload-limit-sub; font-size: 11px; color: Theme.text-muted; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassTextInput {
+                        width: 112px;
+                        compact: true;
+                        monospace: true;
+                        clearable: false;
+                        text <=> root.torrent-upload-input;
+                        accepted(v) => { root.set-torrent-upload-limit-text(v); }
+                        edited(v) => { root.set-torrent-upload-limit-text(v); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: Tr.settings-torrent-seed-ratio; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: Tr.settings-torrent-seed-ratio-sub; font-size: 11px; color: Theme.text-muted; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    DropdownCycleButton {
+                        width: 162px;
+                        popup-min-width: 200px;
+                        current-value: root.settings.torrent-seed-ratio;
+                        display-label:
+                            root.settings.torrent-seed-ratio == "0.0"       ? Tr.settings-torrent-seed-stop-imm :
+                            root.settings.torrent-seed-ratio == "0.5"       ? "0.5" :
+                            root.settings.torrent-seed-ratio == "1.0"       ? "1.0" :
+                            root.settings.torrent-seed-ratio == "2.0"       ? "2.0" :
+                            root.settings.torrent-seed-ratio == "unlimited" ? Tr.common-unlimited :
+                            root.settings.torrent-seed-ratio;
+                        options: ["0.0", "0.5", "1.0", "2.0", "unlimited"];
+                        option-labels: [Tr.settings-torrent-seed-stop-imm, "0.5", "1.0", "2.0", Tr.common-unlimited];
+                        selected(v) => { root.set-torrent-seed-ratio(v); }
+                    }
+                }
+            }
+
+            // Expandable Advanced Swarm Accordion (full-header click area!)
+            Rectangle {
+                border-radius: 10px;
+                background: Theme.pill-bg;
+                border-width: 1px;
+                border-color: Theme.border-card;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        height: 26px;
+                        border-radius: 7px;
+                        background: adv-tor-ta.has-hover ? Theme.pill-hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            spacing: 8px;
+                            Text {
+                                text: Tr.settings-torrent-advanced;
+                                font-size: 12px;
+                                font-weight: 650;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VectorIcon {
+                                    width: 14px;
+                                    height: 14px;
+                                    icon-color: Theme.text-muted;
+                                    commands: root.show-advanced-torrent ? "M18 15l-6-6-6 6" : "M6 9l6 6 6-6";
+                                }
+                            }
+                        }
+
+                        adv-tor-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.show-advanced-torrent = !root.show-advanced-torrent;
+                                if (!root.show-advanced-torrent) {
+                                    root.restore-key-focus();
+                                }
+                            }
+                        }
+                    }
+
+                    if root.show-advanced-torrent: VerticalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        padding-bottom: 2px;
+                        spacing: 9px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: Tr.settings-torrent-seed-time; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                            GlassTextInput {
+                                width: 96px; compact: true; monospace: true; clearable: false;
+                                text <=> root.torrent-seed-time-input;
+                                edited(v) => { root.set-torrent-seed-time-text(v); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: Tr.settings-torrent-max-peers; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                            GlassTextInput {
+                                width: 96px; compact: true; monospace: true; clearable: false;
+                                text <=> root.torrent-max-peers-input;
+                                edited(v) => { root.set-torrent-max-peers-text(v); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: Tr.settings-torrent-port; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
+                            GlassTextInput {
+                                width: 96px; compact: true; monospace: true; clearable: false;
+                                text <=> root.torrent-listen-port-input;
+                                edited(v) => { root.set-torrent-listen-port-text(v); }
+                            }
+                        }
+
+                        SettingToggleRow {
+                            title: Tr.settings-torrent-dht;
+                            checked: root.settings.torrent-enable-dht;
+                            toggled(v) => { root.set-torrent-dht(v); }
+                        }
+                        SettingToggleRow {
+                            title: Tr.settings-torrent-enc;
+                            checked: root.settings.torrent-require-encryption;
+                            toggled(v) => { root.set-torrent-encryption(v); }
+                        }
+                        SettingToggleRow {
+                            title: Tr.settings-torrent-seq;
+                            checked: root.settings.torrent-sequential;
+                            toggled(v) => { root.set-torrent-sequential(v); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 10. App & Engine Updates ──────────────────────────────────────────
+    if show-updater: GlassCard {
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+
+            SettingCardHeader {
+                title: Tr.settings-updater-title;
+                icon-tone: Theme.accent-cyan;
+                icon-commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12";
+                badge-text: "v2.0.0";
+                badge-tone: "cyan";
+            }
+
+            Text {
+                text: root.updater-summary-text;
+                font-size: 12px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+
+            FlexboxLayout {
+                spacing-horizontal: 8px;
+                spacing-vertical: 8px;
+                alignment: start;
+                GlowButton {
+                    text: Tr.settings-updater-check;
+                    clicked => { root.open-updater-modal(); }
+                }
+                GlassButton {
+                    text: Tr.settings-updater-inspect;
+                    clicked => { root.open-engines-modal(); }
+                }
+            }
+        }
+    }
+}
+
+export component SettingsView inherits VerticalLayout {
+    in-out property <SettingsState> settings;
+    in-out property <string> active-category: "all"; // all|interface|downloads|network|media|integrations
+    in-out property <string> search-query: "";
+    in property <length> pane-width: 1000px;
+    out property <bool> search-has-focus: set-search-wide.has-focus || set-search-narrow.has-focus;
+
+    // Optional search match flags (default true when search empty)
+    in property <bool> match-appearance: true;
+    in property <bool> match-storage: true;
+    in property <bool> match-speed: true;
+    in property <bool> match-passwords: true;
+    in property <bool> match-proxies: true;
+    in property <bool> match-browser: true;
+    in property <bool> match-media: true;
+    in property <bool> match-torrent: true;
+    in property <bool> match-debrid: true;
+    in property <bool> match-updater: true;
+
+    // Archive Passwords dynamic state
+    in property <[string]> archive-passwords: [];
+    in-out property <bool> reveal-passwords: false;
+    in-out property <string> new-password-input: "";
+    in property <bool> clear-passwords-armed: false;
+
+    // Proxies dynamic state
+    in property <[ProxyRow]> proxies: [];
+    in property <string> proxy-pool-badge: "Direct Only";
+    in property <string> proxy-pool-badge-tone: "neutral";
+    in-out property <string> proxy-bulk-input: "";
+    in property <bool> proxy-scanning: false;
+    in property <bool> proxy-testing-all: false;
+    in property <bool> clear-proxies-armed: false;
+    in-out property <bool> show-advanced-proxy: false;
+
+    // Browser & Cookies status
+    in property <string> capture-browser-status: "Auto — Chromium • Full Cloudflare Turnstile support";
+    in property <string> cookies-status-text: "";
+    in property <bool> cookies-testing: false;
+
+    // BitTorrent status
+    in property <string> torrent-status-badge: "librqbit ready";
+    in property <string> torrent-status-badge-tone: "emerald";
+    in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
+    in-out property <bool> show-advanced-torrent: false;
+
+    // Debrid status
+    in-out property <bool> reveal-debrid-key: false;
+    in property <string> debrid-status-text: "";
+    in property <bool> debrid-connected: false;
+    in property <bool> debrid-testing: false;
+
+    // Updater status summary
+    in property <string> updater-summary-text: "Native Rust core + optional yt-dlp & FFmpeg sidecars";
+
+    // Numeric string proxies for numeric inputs
+    in-out property <string> speed-limit-input: "0";
+    in-out property <string> torrent-upload-input: "0";
+    in-out property <string> torrent-seed-time-input: "0";
+    in-out property <string> torrent-max-peers-input: "120";
+    in-out property <string> torrent-listen-port-input: "6881";
+
+    // ── Callbacks ─────────────────────────────────────────────────────────
+    callback category-changed(string);
+    callback search-changed(string);
+
+    // Appearance
+    callback set-language(string);
+    callback set-theme(string);
+    callback set-glow-intensity(string);
+    callback set-card-density(string);
+    callback set-notifications(bool);
+    callback set-show-speed-graph(bool);
+
+    // Storage & Speed
+    callback browse-download-dir;
+    callback set-download-dir(string);
+    callback set-auto-extract(bool);
+    callback set-max-concurrent(int);
+    callback set-chunks-per-download(int);
+    callback set-speed-limit-text(string);
+    callback set-quota-auto-resume(bool);
+
+    // Archive Passwords
+    callback add-archive-password(string);
+    callback remove-archive-password(string);
+    callback clear-archive-passwords;
+
+    // Proxies & IP Rotation
+    callback set-proxy-mode(string);
+    callback add-proxy-preset(string); // tor | socks5 | mullvad | clash | v2ray | warp
+    callback add-bulk-proxies(string);
+    callback scan-local-proxies;
+    callback test-all-proxies;
+    callback clear-all-proxies;
+    callback toggle-proxy-enabled(string, bool);
+    callback test-single-proxy(string);
+    callback remove-proxy(string);
+    callback set-proxy-bypass-debrid(bool);
+    callback set-proxy-capture-affinity(bool);
+    callback set-capture-auto-advance(bool);
+    callback set-dual-stack-failover(bool);
+    callback set-auto-discover-proxies(bool);
+    callback set-proxy-hosts-filter(string);
+    callback set-reconnect-enabled(bool);
+    callback set-reconnect-wait-active(bool);
+    callback set-reconnect-command(string);
+    callback test-reconnect-command;
+
+    // Browser Capture & Cookies
+    callback set-auto-open-capture(bool);
+    callback set-capture-browser(string);
+    callback clear-capture-session;
+    callback set-cookies-browser(string);
+    callback set-cookies-file(string);
+    callback browse-cookies-file;
+    callback test-cookies;
+
+    // LinkGrabber & Media
+    callback set-clipboard-monitor(bool);
+    callback set-deep-page-scan(bool);
+    callback set-auto-start-direct(bool);
+    callback set-default-quality(string);
+
+    // BitTorrent
+    callback set-torrent-engine(string);
+    callback set-torrent-upload-limit-text(string);
+    callback set-torrent-seed-ratio(string);
+    callback set-torrent-seed-time-text(string);
+    callback set-torrent-max-peers-text(string);
+    callback set-torrent-listen-port-text(string);
+    callback set-torrent-dht(bool);
+    callback set-torrent-encryption(bool);
+    callback set-torrent-sequential(bool);
+
+    // Debrid & Updates
+    callback set-debrid-provider(string);
+    callback set-debrid-api-key(string);
+    callback test-debrid-key;
+    callback set-premium-multi-chunk(bool);
+    callback open-updater-modal;
+    callback open-engines-modal;
+    callback restore-key-focus;
+
+    public function focus-search() {
+        if (root.narrow-header) {
+            set-search-narrow.focus-input();
+        } else {
+            set-search-wide.focus-input();
+        }
+    }
+
+    property <bool> show-appearance: (active-category == "all" || active-category == "interface") && match-appearance;
+    property <bool> show-storage:    (active-category == "all" || active-category == "downloads") && match-storage;
+    property <bool> show-speed:      (active-category == "all" || active-category == "downloads") && match-speed;
+    property <bool> show-passwords:  (active-category == "all" || active-category == "downloads") && match-passwords;
+    property <bool> show-proxies:    (active-category == "all" || active-category == "network")   && match-proxies;
+    property <bool> show-browser:    (active-category == "all" || active-category == "network")   && match-browser;
+    property <bool> show-media:      (active-category == "all" || active-category == "media")     && match-media;
+    property <bool> show-torrent:    (active-category == "all" || active-category == "media")     && match-torrent;
+    property <bool> show-debrid:     (active-category == "all" || active-category == "integrations") && match-debrid;
+    property <bool> show-updater:    (active-category == "all" || active-category == "integrations") && match-updater;
+
+    property <bool> has-left-cards:  show-appearance || show-speed || show-proxies || show-media || show-debrid;
+    property <bool> has-right-cards: show-storage || show-passwords || show-browser || show-torrent || show-updater;
+    property <bool> any-card-visible: has-left-cards || has-right-cards;
+    property <bool> use-two-cols: root.pane-width >= 820px && has-left-cards && has-right-cards;
+    property <bool> narrow-header: root.pane-width < 760px;
+
+    changed narrow-header => {
+        if (root.narrow-header && set-search-wide.has-focus) {
+            set-search-narrow.focus-input();
+        } else if (!root.narrow-header && set-search-narrow.has-focus) {
+            set-search-wide.focus-input();
+        }
+    }
+
+    changed use-two-cols => {
+        if (!set-search-wide.has-focus && !set-search-narrow.has-focus) {
+            root.restore-key-focus();
+        }
+    }
+
+    spacing: 11px;
+
+    // ── Category Pills + Live Settings Search ─────────────────────────────
+    VerticalLayout {
+        spacing: root.narrow-header ? 7px : 0px;
+
+        HorizontalLayout {
+            spacing: root.narrow-header ? 0px : 8px;
+            alignment: stretch;
+
+            FlexboxLayout {
+                horizontal-stretch: 1;
+                spacing-horizontal: 6px;
+                spacing-vertical: 6px;
+                alignment: start;
+
+                GlassButton {
+                    text: Tr.settings-cat-all;
+                    compact: true;
+                    active: root.active-category == "all";
+                    clicked => { root.active-category = "all"; root.category-changed("all"); }
+                }
+                GlassButton {
+                    text: Tr.settings-cat-interface;
+                    compact: true;
+                    active: root.active-category == "interface";
+                    clicked => { root.active-category = "interface"; root.category-changed("interface"); }
+                }
+                GlassButton {
+                    text: Tr.settings-cat-downloads;
+                    compact: true;
+                    active: root.active-category == "downloads";
+                    clicked => { root.active-category = "downloads"; root.category-changed("downloads"); }
+                }
+                GlassButton {
+                    text: Tr.settings-cat-network;
+                    compact: true;
+                    active: root.active-category == "network";
+                    clicked => { root.active-category = "network"; root.category-changed("network"); }
+                }
+                GlassButton {
+                    text: Tr.settings-cat-media;
+                    compact: true;
+                    active: root.active-category == "media";
+                    clicked => { root.active-category = "media"; root.category-changed("media"); }
+                }
+                GlassButton {
+                    text: Tr.settings-cat-integrations;
+                    compact: true;
+                    active: root.active-category == "integrations";
+                    clicked => { root.active-category = "integrations"; root.category-changed("integrations"); }
+                }
+            }
+
+            set-search-wide := GlassTextInput {
+                visible: !root.narrow-header;
+                width: root.narrow-header ? 0px : 215px;
+                horizontal-stretch: 0;
+                compact: true;
+                text <=> root.search-query;
+                placeholder: Tr.settings-search-placeholder;
+                leading-icon-commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+                edited(q) => { root.search-changed(q); }
+            }
+        }
+
+        set-search-narrow := GlassTextInput {
+            visible: root.narrow-header;
+            height: root.narrow-header ? 30px : 0px;
+            compact: true;
+            text <=> root.search-query;
+            placeholder: Tr.settings-search-placeholder;
+            leading-icon-commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+            edited(q) => { root.search-changed(q); }
+        }
+    }
+
+    // ── Responsive 2-Column / 1-Column Scrollable Cards Container ─────────
+    if any-card-visible: GlassScrollView {
+        vertical-stretch: 1;
+        content-height: (root.use-two-cols ? two-col-wrap.preferred-height : one-col-wrap.preferred-height) + 16px;
+
+        // 2-Column Masonry Grid on wide viewports (>= 820px) with multiple cards
+        two-col-wrap := HorizontalLayout {
+            visible: root.use-two-cols;
+            width: parent.width - 8px;
+            height: self.preferred-height;
+            spacing: 12px;
+            alignment: stretch;
+
+            if root.use-two-cols: SettingsLeftColumn {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                settings <=> root.settings;
+                show-appearance: root.show-appearance;
+                show-speed: root.show-speed;
+                show-proxies: root.show-proxies;
+                show-media: root.show-media;
+                show-debrid: root.show-debrid;
+                speed-limit-input <=> root.speed-limit-input;
+                proxies: root.proxies;
+                proxy-pool-badge: root.proxy-pool-badge;
+                proxy-pool-badge-tone: root.proxy-pool-badge-tone;
+                proxy-bulk-input <=> root.proxy-bulk-input;
+                proxy-scanning: root.proxy-scanning;
+                proxy-testing-all: root.proxy-testing-all;
+                clear-proxies-armed: root.clear-proxies-armed;
+                show-advanced-proxy <=> root.show-advanced-proxy;
+                reveal-debrid-key <=> root.reveal-debrid-key;
+                debrid-status-text: root.debrid-status-text;
+                debrid-connected: root.debrid-connected;
+                debrid-testing: root.debrid-testing;
+
+                set-language(l)               => { root.set-language(l); }
+                set-theme(t)                  => { root.set-theme(t); }
+                set-glow-intensity(g)         => { root.set-glow-intensity(g); }
+                set-card-density(d)           => { root.set-card-density(d); }
+                set-notifications(v)          => { root.set-notifications(v); }
+                set-show-speed-graph(v)       => { root.set-show-speed-graph(v); }
+                set-max-concurrent(n)         => { root.set-max-concurrent(n); }
+                set-chunks-per-download(n)    => { root.set-chunks-per-download(n); }
+                set-speed-limit-text(s)       => { root.set-speed-limit-text(s); }
+                set-quota-auto-resume(v)      => { root.set-quota-auto-resume(v); }
+                set-proxy-mode(m)             => { root.set-proxy-mode(m); }
+                add-proxy-preset(p)           => { root.add-proxy-preset(p); }
+                add-bulk-proxies(b)           => { root.add-bulk-proxies(b); }
+                scan-local-proxies            => { root.scan-local-proxies(); }
+                test-all-proxies              => { root.test-all-proxies(); }
+                clear-all-proxies             => { root.clear-all-proxies(); }
+                toggle-proxy-enabled(id, v)   => { root.toggle-proxy-enabled(id, v); }
+                test-single-proxy(id)         => { root.test-single-proxy(id); }
+                remove-proxy(id)              => { root.remove-proxy(id); }
+                set-proxy-bypass-debrid(v)    => { root.set-proxy-bypass-debrid(v); }
+                set-proxy-capture-affinity(v) => { root.set-proxy-capture-affinity(v); }
+                set-capture-auto-advance(v)   => { root.set-capture-auto-advance(v); }
+                set-dual-stack-failover(v)    => { root.set-dual-stack-failover(v); }
+                set-auto-discover-proxies(v)  => { root.set-auto-discover-proxies(v); }
+                set-proxy-hosts-filter(s)     => { root.set-proxy-hosts-filter(s); }
+                set-reconnect-enabled(v)      => { root.set-reconnect-enabled(v); }
+                set-reconnect-wait-active(v)  => { root.set-reconnect-wait-active(v); }
+                set-reconnect-command(s)      => { root.set-reconnect-command(s); }
+                test-reconnect-command        => { root.test-reconnect-command(); }
+                set-clipboard-monitor(v)      => { root.set-clipboard-monitor(v); }
+                set-deep-page-scan(v)         => { root.set-deep-page-scan(v); }
+                set-auto-start-direct(v)      => { root.set-auto-start-direct(v); }
+                set-default-quality(q)        => { root.set-default-quality(q); }
+                set-debrid-provider(p)        => { root.set-debrid-provider(p); }
+                set-debrid-api-key(k)         => { root.set-debrid-api-key(k); }
+                test-debrid-key               => { root.test-debrid-key(); }
+                set-premium-multi-chunk(v)    => { root.set-premium-multi-chunk(v); }
+                restore-key-focus             => { root.restore-key-focus(); }
+            }
+
+            if root.use-two-cols: SettingsRightColumn {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                settings <=> root.settings;
+                show-storage: root.show-storage;
+                show-passwords: root.show-passwords;
+                show-browser: root.show-browser;
+                show-torrent: root.show-torrent;
+                show-updater: root.show-updater;
+                archive-passwords: root.archive-passwords;
+                reveal-passwords <=> root.reveal-passwords;
+                new-password-input <=> root.new-password-input;
+                clear-passwords-armed: root.clear-passwords-armed;
+                capture-browser-status: root.capture-browser-status;
+                cookies-status-text: root.cookies-status-text;
+                cookies-testing: root.cookies-testing;
+                torrent-status-badge: root.torrent-status-badge;
+                torrent-status-badge-tone: root.torrent-status-badge-tone;
+                torrent-status-sub: root.torrent-status-sub;
+                show-advanced-torrent <=> root.show-advanced-torrent;
+                updater-summary-text: root.updater-summary-text;
+                torrent-upload-input <=> root.torrent-upload-input;
+                torrent-seed-time-input <=> root.torrent-seed-time-input;
+                torrent-max-peers-input <=> root.torrent-max-peers-input;
+                torrent-listen-port-input <=> root.torrent-listen-port-input;
+
+                browse-download-dir              => { root.browse-download-dir(); }
+                set-download-dir(d)              => { root.set-download-dir(d); }
+                set-auto-extract(v)              => { root.set-auto-extract(v); }
+                add-archive-password(p)          => { root.add-archive-password(p); }
+                remove-archive-password(p)       => { root.remove-archive-password(p); }
+                clear-archive-passwords          => { root.clear-archive-passwords(); }
+                set-auto-open-capture(v)         => { root.set-auto-open-capture(v); }
+                set-capture-browser(b)           => { root.set-capture-browser(b); }
+                clear-capture-session            => { root.clear-capture-session(); }
+                set-cookies-browser(b)           => { root.set-cookies-browser(b); }
+                set-cookies-file(f)              => { root.set-cookies-file(f); }
+                browse-cookies-file              => { root.browse-cookies-file(); }
+                test-cookies                     => { root.test-cookies(); }
+                set-torrent-engine(e)            => { root.set-torrent-engine(e); }
+                set-torrent-upload-limit-text(s) => { root.set-torrent-upload-limit-text(s); }
+                set-torrent-seed-ratio(r)        => { root.set-torrent-seed-ratio(r); }
+                set-torrent-seed-time-text(s)    => { root.set-torrent-seed-time-text(s); }
+                set-torrent-max-peers-text(s)    => { root.set-torrent-max-peers-text(s); }
+                set-torrent-listen-port-text(s)  => { root.set-torrent-listen-port-text(s); }
+                set-torrent-dht(v)               => { root.set-torrent-dht(v); }
+                set-torrent-encryption(v)        => { root.set-torrent-encryption(v); }
+                set-torrent-sequential(v)        => { root.set-torrent-sequential(v); }
+                open-updater-modal               => { root.open-updater-modal(); }
+                open-engines-modal               => { root.open-engines-modal(); }
+                restore-key-focus                => { root.restore-key-focus(); }
+            }
+        }
+
+        // Single-Column Layout on narrow viewports (< 820px) or single-card views
+        one-col-wrap := VerticalLayout {
+            visible: !root.use-two-cols;
+            width: parent.width - 8px;
+            height: self.preferred-height;
+            spacing: 12px;
+            alignment: start;
+
+            if !root.use-two-cols && root.has-left-cards: SettingsLeftColumn {
+                settings <=> root.settings;
+                show-appearance: root.show-appearance;
+                show-speed: root.show-speed;
+                show-proxies: root.show-proxies;
+                show-media: root.show-media;
+                show-debrid: root.show-debrid;
+                speed-limit-input <=> root.speed-limit-input;
+                proxies: root.proxies;
+                proxy-pool-badge: root.proxy-pool-badge;
+                proxy-pool-badge-tone: root.proxy-pool-badge-tone;
+                proxy-bulk-input <=> root.proxy-bulk-input;
+                proxy-scanning: root.proxy-scanning;
+                proxy-testing-all: root.proxy-testing-all;
+                clear-proxies-armed: root.clear-proxies-armed;
+                show-advanced-proxy <=> root.show-advanced-proxy;
+                reveal-debrid-key <=> root.reveal-debrid-key;
+                debrid-status-text: root.debrid-status-text;
+                debrid-connected: root.debrid-connected;
+                debrid-testing: root.debrid-testing;
+
+                set-language(l)               => { root.set-language(l); }
+                set-theme(t)                  => { root.set-theme(t); }
+                set-glow-intensity(g)         => { root.set-glow-intensity(g); }
+                set-card-density(d)           => { root.set-card-density(d); }
+                set-notifications(v)          => { root.set-notifications(v); }
+                set-show-speed-graph(v)       => { root.set-show-speed-graph(v); }
+                set-max-concurrent(n)         => { root.set-max-concurrent(n); }
+                set-chunks-per-download(n)    => { root.set-chunks-per-download(n); }
+                set-speed-limit-text(s)       => { root.set-speed-limit-text(s); }
+                set-quota-auto-resume(v)      => { root.set-quota-auto-resume(v); }
+                set-proxy-mode(m)             => { root.set-proxy-mode(m); }
+                add-proxy-preset(p)           => { root.add-proxy-preset(p); }
+                add-bulk-proxies(b)           => { root.add-bulk-proxies(b); }
+                scan-local-proxies            => { root.scan-local-proxies(); }
+                test-all-proxies              => { root.test-all-proxies(); }
+                clear-all-proxies             => { root.clear-all-proxies(); }
+                toggle-proxy-enabled(id, v)   => { root.toggle-proxy-enabled(id, v); }
+                test-single-proxy(id)         => { root.test-single-proxy(id); }
+                remove-proxy(id)              => { root.remove-proxy(id); }
+                set-proxy-bypass-debrid(v)    => { root.set-proxy-bypass-debrid(v); }
+                set-proxy-capture-affinity(v) => { root.set-proxy-capture-affinity(v); }
+                set-capture-auto-advance(v)   => { root.set-capture-auto-advance(v); }
+                set-dual-stack-failover(v)    => { root.set-dual-stack-failover(v); }
+                set-auto-discover-proxies(v)  => { root.set-auto-discover-proxies(v); }
+                set-proxy-hosts-filter(s)     => { root.set-proxy-hosts-filter(s); }
+                set-reconnect-enabled(v)      => { root.set-reconnect-enabled(v); }
+                set-reconnect-wait-active(v)  => { root.set-reconnect-wait-active(v); }
+                set-reconnect-command(s)      => { root.set-reconnect-command(s); }
+                test-reconnect-command        => { root.test-reconnect-command(); }
+                set-clipboard-monitor(v)      => { root.set-clipboard-monitor(v); }
+                set-deep-page-scan(v)         => { root.set-deep-page-scan(v); }
+                set-auto-start-direct(v)      => { root.set-auto-start-direct(v); }
+                set-default-quality(q)        => { root.set-default-quality(q); }
+                set-debrid-provider(p)        => { root.set-debrid-provider(p); }
+                set-debrid-api-key(k)         => { root.set-debrid-api-key(k); }
+                test-debrid-key               => { root.test-debrid-key(); }
+                set-premium-multi-chunk(v)    => { root.set-premium-multi-chunk(v); }
+                restore-key-focus             => { root.restore-key-focus(); }
+            }
+
+            if !root.use-two-cols && root.has-right-cards: SettingsRightColumn {
+                settings <=> root.settings;
+                show-storage: root.show-storage;
+                show-passwords: root.show-passwords;
+                show-browser: root.show-browser;
+                show-torrent: root.show-torrent;
+                show-updater: root.show-updater;
+                archive-passwords: root.archive-passwords;
+                reveal-passwords <=> root.reveal-passwords;
+                new-password-input <=> root.new-password-input;
+                clear-passwords-armed: root.clear-passwords-armed;
+                capture-browser-status: root.capture-browser-status;
+                cookies-status-text: root.cookies-status-text;
+                cookies-testing: root.cookies-testing;
+                torrent-status-badge: root.torrent-status-badge;
+                torrent-status-badge-tone: root.torrent-status-badge-tone;
+                torrent-status-sub: root.torrent-status-sub;
+                show-advanced-torrent <=> root.show-advanced-torrent;
+                updater-summary-text: root.updater-summary-text;
+                torrent-upload-input <=> root.torrent-upload-input;
+                torrent-seed-time-input <=> root.torrent-seed-time-input;
+                torrent-max-peers-input <=> root.torrent-max-peers-input;
+                torrent-listen-port-input <=> root.torrent-listen-port-input;
+
+                browse-download-dir              => { root.browse-download-dir(); }
+                set-download-dir(d)              => { root.set-download-dir(d); }
+                set-auto-extract(v)              => { root.set-auto-extract(v); }
+                add-archive-password(p)          => { root.add-archive-password(p); }
+                remove-archive-password(p)       => { root.remove-archive-password(p); }
+                clear-archive-passwords          => { root.clear-archive-passwords(); }
+                set-auto-open-capture(v)         => { root.set-auto-open-capture(v); }
+                set-capture-browser(b)           => { root.set-capture-browser(b); }
+                clear-capture-session            => { root.clear-capture-session(); }
+                set-cookies-browser(b)           => { root.set-cookies-browser(b); }
+                set-cookies-file(f)              => { root.set-cookies-file(f); }
+                browse-cookies-file              => { root.browse-cookies-file(); }
+                test-cookies                     => { root.test-cookies(); }
+                set-torrent-engine(e)            => { root.set-torrent-engine(e); }
+                set-torrent-upload-limit-text(s) => { root.set-torrent-upload-limit-text(s); }
+                set-torrent-seed-ratio(r)        => { root.set-torrent-seed-ratio(r); }
+                set-torrent-seed-time-text(s)    => { root.set-torrent-seed-time-text(s); }
+                set-torrent-max-peers-text(s)    => { root.set-torrent-max-peers-text(s); }
+                set-torrent-listen-port-text(s)  => { root.set-torrent-listen-port-text(s); }
+                set-torrent-dht(v)               => { root.set-torrent-dht(v); }
+                set-torrent-encryption(v)        => { root.set-torrent-encryption(v); }
+                set-torrent-sequential(v)        => { root.set-torrent-sequential(v); }
+                open-updater-modal               => { root.open-updater-modal(); }
+                open-engines-modal               => { root.open-engines-modal(); }
+                restore-key-focus                => { root.restore-key-focus(); }
+            }
+        }
+    }
+
+    // ── Empty Search State (No Matching Settings) ─────────────────────────
+    if !any-card-visible: Rectangle {
+        vertical-stretch: 1;
+
+        GlassSurface {
+            width: min(440px, parent.width - 24px);
+            height: se-col.preferred-height + 40px;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2 - 12px);
+            surface-bg: Theme.card-bg;
+
+            se-col := VerticalLayout {
+                padding: 22px;
+                spacing: 10px;
+                alignment: center;
+
+                Text {
+                    text: Tr.settings-search-empty-title;
+                    font-size: 15.5px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: Tr.settings-search-empty-desc;
+                    font-size: 12.5px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    GlowButton {
+                        text: Tr.grabber-clear-search;
+                        clicked => {
+                            root.search-query = "";
+                            root.search-changed("");
+                            root.active-category = "all";
+                            root.category-changed("all");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,107 @@
+name: Build Linux Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      upload_to_release:
+        description: "Upload built Linux artifacts to GitHub Release (empty to skip, or 'true' / tag name)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux x64 Portable Tarball & Self-Extracting Installer
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            clang \
+            libclang-dev \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libgl1-mesa-dev \
+            libdbus-1-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux release artifacts
+        run: |
+          bash scripts/build-release.sh
+
+      - name: Smoke-test Linux release artifacts
+        run: |
+          set -euo pipefail
+          VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          (cd dist && sha256sum -c SHA256SUMS-linux.txt)
+          bash "dist/AetherDL-${VER}-linux-installer.run" --check
+
+      - name: Upload Linux build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AetherDL-linux-x64
+          if-no-files-found: error
+          path: |
+            dist/AetherDL-*-linux.tar.gz
+            dist/AetherDL-*-linux-installer.run
+            dist/SHA256SUMS-linux.txt
+
+      - name: Upload Linux assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.upload_to_release != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE: ${{ inputs.upload_to_release }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$REF_FULL" == refs/tags/v* ]]; then
+            TAG="$REF_NAME"
+          elif [[ "${INPUT_RELEASE,,}" =~ ^(true|1|yes)$ ]]; then
+            TAG="v${VER}"
+          elif [[ -z "$INPUT_RELEASE" || "${INPUT_RELEASE,,}" =~ ^(false|0|no|skip|none)$ ]]; then
+            exit 0
+          else
+            TAG="$INPUT_RELEASE"
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "AetherDL $TAG" --generate-notes || true
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" \
+              "dist/AetherDL-${VER}-linux.tar.gz" \
+              "dist/AetherDL-${VER}-linux-installer.run" \
+              "dist/SHA256SUMS-linux.txt" \
+              --clobber; then
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1

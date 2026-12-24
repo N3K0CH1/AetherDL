@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Liquid Glass Theme Engine — Dark Obsidian & Light Pearl
+
+export global Theme {
+    in-out property <bool> dark-mode: true;
+    in-out property <string> glow-intensity: "vivid"; // "none" | "subtle" | "vivid" | "ultra"
+    in-out property <bool> compact-density: false;
+    in-out property <bool> is-downloading: false;
+    in-out property <bool> is-maximized: false;
+
+    out property <float> glow-strength:
+        glow-intensity == "none" ? 0.0 :
+        glow-intensity == "subtle" ? 0.45 :
+        glow-intensity == "ultra" ? 1.6 : 1.0;
+
+    // ── Base & Glass Surfaces ─────────────────────────────────────────────
+    out property <color> bg-base:       dark-mode ? #040711                 : #edf2fb;
+    out property <color> chrome-bg:     dark-mode ? rgba(9, 14, 29, 0.72)   : rgba(248, 251, 255, 0.82);
+    out property <color> glass-bg:      dark-mode ? rgba(12, 19, 38, 0.68)  : rgba(255, 255, 255, 0.78);
+    out property <color> card-bg:       dark-mode ? rgba(18, 28, 52, 0.62)  : rgba(255, 255, 255, 0.88);
+    out property <color> card-hover:    dark-mode ? rgba(26, 40, 72, 0.80)  : rgba(255, 255, 255, 0.97);
+    out property <color> card-selected: dark-mode ? rgba(22, 39, 74, 0.82)  : rgba(235, 244, 255, 0.96);
+    out property <color> input-bg:      dark-mode ? rgba(7, 12, 27, 0.86)   : rgba(241, 246, 254, 0.96);
+    out property <color> pill-bg:       dark-mode ? rgba(255, 255, 255, 0.075) : rgba(15, 23, 42, 0.06);
+    out property <color> pill-hover:    dark-mode ? rgba(255, 255, 255, 0.13)  : rgba(15, 23, 42, 0.11);
+    out property <color> dropdown-bg:   dark-mode ? rgba(9, 15, 32, 0.96)   : rgba(255, 255, 255, 0.97);
+    out property <color> scrim-bg:      dark-mode ? rgba(3, 6, 16, 0.64)    : rgba(226, 234, 248, 0.64);
+    out property <color> track-bg:      dark-mode ? rgba(255, 255, 255, 0.10) : rgba(15, 23, 42, 0.10);
+
+    // ── Text Hierarchy (WCAG 2.1 AA >= 4.5:1) ─────────────────────────────
+    out property <color> text-primary:   dark-mode ? #f4f8ff                    : #0c1527;
+    out property <color> text-secondary: dark-mode ? rgba(219, 232, 255, 0.86)  : rgba(15, 23, 42, 0.84);
+    out property <color> text-muted:     dark-mode ? rgba(196, 213, 245, 0.76)  : rgba(30, 41, 59, 0.76);
+    out property <color> text-on-accent: #ffffff;
+
+    // ── Borders & Specular Highlights ─────────────────────────────────────
+    out property <color> border-chrome:  dark-mode ? rgba(255, 255, 255, 0.11)  : rgba(15, 23, 42, 0.09);
+    out property <color> border-card:    dark-mode ? rgba(255, 255, 255, 0.13)  : rgba(15, 23, 42, 0.11);
+    out property <color> border-strong:  dark-mode ? rgba(255, 255, 255, 0.26)  : rgba(51, 65, 85, 0.38);
+    out property <color> specular-top:   dark-mode ? rgba(255, 255, 255, 0.28)  : rgba(255, 255, 255, 0.96);
+    out property <color> divider:        dark-mode ? rgba(255, 255, 255, 0.08)  : rgba(15, 23, 42, 0.08);
+
+    // ── Semantic Accents ──────────────────────────────────────────────────
+    out property <color> accent-cyan:    dark-mode ? #38bdf8 : #0369a1;
+    out property <color> accent-indigo:  dark-mode ? #818cf8 : #4338ca;
+    out property <color> accent-pink:    dark-mode ? #f472b6 : #be185d;
+    out property <color> accent-emerald: dark-mode ? #34d399 : #047857;
+    out property <color> accent-amber:   dark-mode ? #fbbf24 : #92400e;
+    out property <color> accent-rose:    dark-mode ? #fb7185 : #be123c;
+    out property <color> accent-purple:  dark-mode ? #c084fc : #7e22ce;
+
+    // ── CTA Gradients & Glows (WCAG 2.1 AA >= 4.5:1 with #ffffff) ─────────
+    out property <color> cta-start:      #0369a1;
+    out property <color> cta-end:        #4338ca;
+    out property <brush> cta-gradient:   @linear-gradient(135deg, cta-start 0%, cta-end 100%);
+    out property <brush> cta-hover-grad: @linear-gradient(135deg, #0277b6 0%, #4f46e5 100%);
+    out property <brush> progress-grad:  @linear-gradient(90deg, #0ea5e9 0%, #38bdf8 55%, #818cf8 100%);
+    out property <brush> seeding-grad:   @linear-gradient(90deg, #059669 0%, #10b981 60%, #34d399 100%);
+    out property <brush> quota-cool-grad:@linear-gradient(90deg, #f43f5e 0%, #fb7185 55%, #fbbf24 100%);
+    out property <brush> scan-beam-grad: @linear-gradient(90deg, #38bdf8 0%, #818cf8 50%, #f472b6 100%);
+
+    // ── Shadows & Blur Metrics ────────────────────────────────────────────
+    out property <length> blur-chrome:   20px;
+    out property <length> blur-card:     18px;
+    out property <length> blur-overlay:  26px;
+    out property <color> shadow-soft:    dark-mode ? rgba(0, 0, 0, 0.42) : rgba(15, 23, 42, 0.11);
+    out property <color> shadow-deep:    dark-mode ? rgba(0, 0, 0, 0.65) : rgba(15, 23, 42, 0.22);
+    out property <color> glow-cyan:      accent-cyan.with-alpha(clamp((dark-mode ? 0.26 : 0.16) * glow-strength, 0.0, 0.55));
+    out property <color> glow-indigo:    accent-indigo.with-alpha(clamp((dark-mode ? 0.24 : 0.14) * glow-strength, 0.0, 0.50));
+    out property <color> glow-pink:      accent-pink.with-alpha(clamp((dark-mode ? 0.16 : 0.09) * glow-strength, 0.0, 0.40));
+    out property <color> glow-emerald:   accent-emerald.with-alpha(clamp((dark-mode ? 0.20 : 0.12) * glow-strength, 0.0, 0.45));
+
+    // ── Spacing & Radii ───────────────────────────────────────────────────
+    out property <length> radius-sm:     8px;
+    out property <length> radius-md:     12px;
+    out property <length> radius-lg:     16px;
+    out property <length> radius-pill:   999px;
+    out property <length> card-pad:      compact-density ? 9px : 13px;
+    out property <length> card-gap:      compact-density ? 7px : 10px;
+    out property <string> font-mono:     "JetBrains Mono, Cascadia Code, Consolas, monospace";
+
+    // ── Helper Functions ──────────────────────────────────────────────────
+    public pure function chip-bg(tone: string) -> color {
+        if (tone == "cyan")    { return accent-cyan.with-alpha(dark-mode ? 0.15 : 0.11); }
+        if (tone == "indigo")  { return accent-indigo.with-alpha(dark-mode ? 0.17 : 0.11); }
+        if (tone == "emerald") { return accent-emerald.with-alpha(dark-mode ? 0.15 : 0.11); }
+        if (tone == "amber")   { return accent-amber.with-alpha(dark-mode ? 0.16 : 0.11); }
+        if (tone == "rose")    { return accent-rose.with-alpha(dark-mode ? 0.17 : 0.11); }
+        if (tone == "purple")  { return accent-purple.with-alpha(dark-mode ? 0.17 : 0.11); }
+        if (tone == "pink")    { return accent-pink.with-alpha(dark-mode ? 0.16 : 0.11); }
+        return pill-bg;
+    }
+
+    public pure function chip-fg(tone: string) -> color {
+        if (tone == "cyan")    { return accent-cyan; }
+        if (tone == "indigo")  { return accent-indigo; }
+        if (tone == "emerald") { return accent-emerald; }
+        if (tone == "amber")   { return accent-amber; }
+        if (tone == "rose")    { return accent-rose; }
+        if (tone == "purple")  { return accent-purple; }
+        if (tone == "pink")    { return accent-pink; }
+        return text-secondary;
+    }
+
+    public pure function chip-border(tone: string) -> color {
+        if (tone == "cyan")    { return accent-cyan.with-alpha(dark-mode ? 0.36 : 0.28); }
+        if (tone == "indigo")  { return accent-indigo.with-alpha(dark-mode ? 0.36 : 0.28); }
+        if (tone == "emerald") { return accent-emerald.with-alpha(dark-mode ? 0.36 : 0.28); }
+        if (tone == "amber")   { return accent-amber.with-alpha(dark-mode ? 0.38 : 0.30); }
+        if (tone == "rose")    { return accent-rose.with-alpha(dark-mode ? 0.38 : 0.30); }
+        if (tone == "purple")  { return accent-purple.with-alpha(dark-mode ? 0.38 : 0.30); }
+        if (tone == "pink")    { return accent-pink.with-alpha(dark-mode ? 0.36 : 0.28); }
+        return border-card;
+    }
+
+    public pure function category-color(cat: string) -> color {
+        if (cat == "video")    { return accent-pink; }
+        if (cat == "audio")    { return accent-purple; }
+        if (cat == "archive")  { return accent-indigo; }
+        if (cat == "software") { return accent-cyan; }
+        if (cat == "document") { return accent-amber; }
+        if (cat == "image")    { return accent-emerald; }
+        return text-muted;
+    }
+
+    public pure function status-tone(status: string) -> string {
+        if (status == "downloading") { return "cyan"; }
+        if (status == "seeding")     { return "emerald"; }
+        if (status == "completed")   { return "emerald"; }
+        if (status == "extracting")  { return "purple"; }
+        if (status == "queued")      { return "indigo"; }
+        if (status == "paused")      { return "amber"; }
+        if (status == "failed")      { return "rose"; }
+        return "neutral";
+    }
+}

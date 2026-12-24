@@ -1,6 +1,9 @@
-.venv/
-__pycache__/
-*.pyc
-build/
-dist/
+/target/
+/dist/
+/build/
+*.aetherpart
 *.db
+*.db-wal
+*.db-shm
+.DS_Store
+Thumbs.db

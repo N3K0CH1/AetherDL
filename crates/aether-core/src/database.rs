@@ -1,0 +1,1146 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+//! SQLite persistence layer 100% schema-compatible with AetherDL v1.8.14 `aether.db`.
+//! Supports WAL mode, `0o600` private permissions, forward migrations, tombstone guards,
+//! crash recovery, host quota events, per-route cooldowns, proxies, and settings.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+use crate::fs_io::{enforce_private_permissions, win_long_fs_path};
+use crate::models::{
+    clean_chunks, sanitize_route_label, unix_now_f64, AppSettings, ChunkState, DownloadItem,
+    DownloadStatus, ProxyEntry,
+};
+use crate::platform::{app_data_dir, default_download_dir};
+use crate::security::{redact_proxy_secrets, sanitize_filename};
+
+const TOMBSTONE_CAP: usize = 4096;
+
+/// `(host_key, route_id, reset_at, reason, exact)` row returned by [`Database::load_active_cooldowns`].
+pub type ActiveCooldownRow = (String, String, f64, String, bool);
+
+pub struct Database {
+    path: PathBuf,
+    conn: Mutex<Connection>,
+    tombstones: Mutex<(HashSet<String>, VecDeque<String>)>,
+    last_quota_prune: Mutex<f64>,
+}
+
+impl Database {
+    /// Open or create the default `<data_home>/aether-dl/aether.db`.
+    pub fn open_default() -> Result<Self> {
+        let dir = app_data_dir();
+        fs::create_dir_all(win_long_fs_path(&dir))?;
+        enforce_private_permissions(&dir, true);
+        Self::open(&dir.join("aether.db"))
+    }
+
+    /// Open or create a SQLite database at `path` (migrates v1.x schemas seamlessly).
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(win_long_fs_path(parent))?;
+            enforce_private_permissions(parent, true);
+        }
+        // Pre-create with 0o600 on POSIX before SQLite touches it
+        let long_path = win_long_fs_path(path);
+        if !long_path.exists() {
+            let _ = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&long_path);
+            enforce_private_permissions(path, false);
+        }
+
+        let conn = Connection::open(&long_path)
+            .with_context(|| format!("failed to open SQLite DB at {}", path.display()))?;
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-8000;
+             PRAGMA mmap_size=67108864;",
+        );
+
+        let db = Self {
+            path: path.to_path_buf(),
+            conn: Mutex::new(conn),
+            tombstones: Mutex::new((HashSet::new(), VecDeque::new())),
+            last_quota_prune: Mutex::new(0.0),
+        };
+        db.init_schema()?;
+        db.enforce_db_permissions();
+        db.recover_interrupted()?;
+        Ok(db)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn enforce_db_permissions(&self) {
+        enforce_private_permissions(&self.path, false);
+        let base = self.path.to_string_lossy();
+        for suffix in ["-wal", "-shm"] {
+            let p = PathBuf::from(format!("{base}{suffix}"));
+            if win_long_fs_path(&p).exists() {
+                enforce_private_permissions(&p, false);
+            }
+        }
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS downloads (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                resolved_url TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL,
+                package_name TEXT NOT NULL DEFAULT 'Direct Downloads',
+                save_dir TEXT NOT NULL,
+                engine TEXT NOT NULL DEFAULT 'http',
+                format_id TEXT NOT NULL DEFAULT 'best',
+                quality_label TEXT NOT NULL DEFAULT 'Original',
+                category TEXT NOT NULL DEFAULT 'other',
+                thumbnail TEXT NOT NULL DEFAULT '',
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                speed_bps REAL NOT NULL DEFAULT 0.0,
+                eta_seconds INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'queued',
+                error TEXT NOT NULL DEFAULT '',
+                chunks_json TEXT NOT NULL DEFAULT '[]',
+                supports_range INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                completed_at REAL,
+                auto_extract INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads (status);
+
+            CREATE TABLE IF NOT EXISTS quota_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                host TEXT NOT NULL,
+                bytes INTEGER NOT NULL,
+                ts REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_quota_host_ts ON quota_events (host, ts);
+            CREATE INDEX IF NOT EXISTS idx_quota_ts ON quota_events (ts);
+
+            CREATE TABLE IF NOT EXISTS host_cooldowns (
+                host_key TEXT NOT NULL,
+                route_id TEXT NOT NULL DEFAULT 'direct',
+                reset_at REAL NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                exact INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (host_key, route_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_host_cooldowns_reset ON host_cooldowns (reset_at);
+
+            CREATE TABLE IF NOT EXISTS proxies (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL DEFAULT '',
+                scheme TEXT NOT NULL DEFAULT 'http',
+                host TEXT NOT NULL DEFAULT '',
+                port INTEGER NOT NULL DEFAULT 0,
+                username TEXT NOT NULL DEFAULT '',
+                password TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                tor_isolate INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0,
+                last_ip TEXT NOT NULL DEFAULT '',
+                last_latency_ms INTEGER,
+                last_ok_at REAL NOT NULL DEFAULT 0.0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL DEFAULT 0.0
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+        )?;
+
+        // Forward-migrate any missing columns on `downloads` (upgrading from older v1.x DBs)
+        let mut stmt = conn.prepare("PRAGMA table_info(downloads)")?;
+        let existing_cols: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let extra_cols: &[(&str, &str)] = &[
+            ("priority", "INTEGER NOT NULL DEFAULT 0"),
+            ("sha256", "TEXT NOT NULL DEFAULT ''"),
+            ("bitrate_kbps", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_live", "INTEGER NOT NULL DEFAULT 0"),
+            ("live_from_start", "INTEGER NOT NULL DEFAULT 0"),
+            ("container", "TEXT NOT NULL DEFAULT 'auto'"),
+            ("codec", "TEXT NOT NULL DEFAULT 'auto'"),
+            ("ydl_format_spec", "TEXT NOT NULL DEFAULT ''"),
+            ("extra_headers_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("host_key", "TEXT NOT NULL DEFAULT ''"),
+            ("quota_reset_at", "REAL NOT NULL DEFAULT 0.0"),
+            ("seeders", "INTEGER NOT NULL DEFAULT 0"),
+            ("peers", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_bps", "REAL NOT NULL DEFAULT 0.0"),
+            ("share_ratio", "REAL NOT NULL DEFAULT 0.0"),
+            ("torrent_gid", "TEXT NOT NULL DEFAULT ''"),
+            ("etag", "TEXT NOT NULL DEFAULT ''"),
+            ("last_modified", "TEXT NOT NULL DEFAULT ''"),
+            ("password_protected", "INTEGER NOT NULL DEFAULT 0"),
+            ("uploaded_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("seeding_elapsed_secs", "REAL NOT NULL DEFAULT 0.0"),
+            ("route_id", "TEXT NOT NULL DEFAULT 'direct'"),
+            ("route_label", "TEXT NOT NULL DEFAULT ''"),
+            ("extracted_dir", "TEXT NOT NULL DEFAULT ''"),
+        ];
+        for (col, ddl) in extra_cols {
+            if !existing_cols.contains(*col) {
+                conn.execute(&format!("ALTER TABLE downloads ADD COLUMN {col} {ddl}"), [])?;
+            }
+        }
+
+        // Migrate legacy single-PK `host_cooldowns` table to composite `(host_key, route_id)`
+        let mut hc_stmt = conn.prepare("PRAGMA table_info(host_cooldowns)")?;
+        let hc_cols: Vec<(String, i32)> = hc_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i32>(5)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(hc_stmt);
+        let pk_set: HashSet<&str> = hc_cols
+            .iter()
+            .filter(|(_, pk)| *pk > 0)
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if !pk_set.contains("host_key") || !pk_set.contains("route_id") {
+            let has_host_key = hc_cols.iter().any(|(n, _)| n == "host_key");
+            let src_col = if has_host_key { "host_key" } else { "host" };
+            let has_route = hc_cols.iter().any(|(n, _)| n == "route_id");
+            let route_expr = if has_route {
+                "COALESCE(route_id, 'direct')"
+            } else {
+                "'direct'"
+            };
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE host_cooldowns_v2_mig (
+                     host_key TEXT NOT NULL,
+                     route_id TEXT NOT NULL DEFAULT 'direct',
+                     reset_at REAL NOT NULL,
+                     reason TEXT NOT NULL DEFAULT '',
+                     exact INTEGER NOT NULL DEFAULT 1,
+                     PRIMARY KEY (host_key, route_id)
+                 );
+                 INSERT OR REPLACE INTO host_cooldowns_v2_mig (host_key, route_id, reset_at, reason, exact)
+                 SELECT {src_col}, {route_expr}, reset_at, COALESCE(reason, ''), COALESCE(exact, 1) FROM host_cooldowns;
+                 DROP TABLE host_cooldowns;
+                 ALTER TABLE host_cooldowns_v2_mig RENAME TO host_cooldowns;
+                 CREATE INDEX IF NOT EXISTS idx_host_cooldowns_reset ON host_cooldowns (reset_at);
+                 COMMIT;"
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Crash recovery on startup matching v1.8.14 semantics:
+    /// - `extracting` items whose destination file exists on disk promote cleanly to `completed`
+    ///   with sensitive headers scrubbed; otherwise revert to `paused`.
+    /// - `downloading` and `seeding` items reset to `paused` with zero live speed/ETA.
+    pub fn recover_interrupted(&self) -> Result<()> {
+        let now = unix_now_f64();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Inspect extracting rows first
+        struct ExtractingRow {
+            id: String,
+            save_dir: String,
+            filename: String,
+            total_bytes: i64,
+            downloaded_bytes: i64,
+            completed_at: Option<f64>,
+            error: String,
+            extra_headers_json: String,
+        }
+        let rows: Vec<ExtractingRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, save_dir, filename, total_bytes, downloaded_bytes, completed_at, error, extra_headers_json
+                 FROM downloads WHERE status = 'extracting'",
+            )?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok(ExtractingRow {
+                        id: r.get(0)?,
+                        save_dir: r.get(1)?,
+                        filename: r.get(2)?,
+                        total_bytes: r.get(3)?,
+                        downloaded_bytes: r.get(4)?,
+                        completed_at: r.get(5)?,
+                        error: r.get(6)?,
+                        extra_headers_json: r.get(7)?,
+                    })
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
+            mapped
+        };
+
+        for row in rows {
+            let ExtractingRow {
+                id,
+                save_dir,
+                filename,
+                total_bytes: tot,
+                downloaded_bytes: done,
+                completed_at: comp_at,
+                error: err,
+                extra_headers_json: hdr_json,
+            } = row;
+            let safe_leaf = sanitize_filename(&filename);
+            let target = PathBuf::from(&save_dir).join(&safe_leaf);
+            let long_t = win_long_fs_path(&target);
+            if let Ok(meta) = fs::metadata(&long_t) {
+                let sz = if meta.is_file() { meta.len() } else { 0 };
+                let final_tot = (tot.max(0) as u64).max(sz);
+                let final_done = (done.max(0) as u64).max(sz);
+                let mut hdrs: HashMap<String, String> =
+                    serde_json::from_str(&hdr_json).unwrap_or_default();
+                hdrs.retain(|k, _| {
+                    let kl = k.to_ascii_lowercase();
+                    kl != "cookie" && kl != "authorization" && kl != "proxy-authorization"
+                });
+                let clean_hdrs = serde_json::to_string(&hdrs).unwrap_or_else(|_| "{}".into());
+                let warn_err = if err.trim().is_empty() {
+                    "Archive extraction was interrupted — file is complete".to_string()
+                } else {
+                    err
+                };
+                let _ = tx.execute(
+                    "UPDATE downloads
+                     SET status='completed', speed_bps=0.0, upload_bps=0.0, eta_seconds=0,
+                         total_bytes=?1, downloaded_bytes=?2, completed_at=?3, error=?4, extra_headers_json=?5
+                     WHERE id=?6",
+                    params![
+                        final_tot as i64,
+                        final_done as i64,
+                        comp_at.unwrap_or(now),
+                        warn_err,
+                        clean_hdrs,
+                        id
+                    ],
+                );
+            } else {
+                let _ = tx.execute(
+                    "UPDATE downloads SET status='paused', speed_bps=0.0, upload_bps=0.0, eta_seconds=0 WHERE id=?1",
+                    params![id],
+                );
+            }
+        }
+
+        tx.execute(
+            "UPDATE downloads
+             SET status='paused', speed_bps=0.0, upload_bps=0.0, eta_seconds=0
+             WHERE status IN ('downloading', 'seeding')",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn record_tombstone(&self, id: &str) {
+        let mut guard = self.tombstones.lock();
+        if guard.0.insert(id.to_string()) {
+            guard.1.push_back(id.to_string());
+            while guard.1.len() > TOMBSTONE_CAP {
+                if let Some(old) = guard.1.pop_front() {
+                    guard.0.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn is_tombstoned(&self, id: &str) -> bool {
+        self.tombstones.lock().0.contains(id)
+    }
+
+    pub fn clear_tombstone(&self, id: &str) {
+        let mut guard = self.tombstones.lock();
+        if guard.0.remove(id) {
+            guard.1.retain(|existing| existing != id);
+        }
+    }
+
+    /// Upsert a download item (blocked if tombstoned unless `allow_resurrect = true`).
+    pub fn upsert_download(&self, item: &DownloadItem, allow_resurrect: bool) -> Result<()> {
+        let chunks_json = serde_json::to_string(&item.chunks).unwrap_or_else(|_| "[]".into());
+        let hdr_json =
+            serde_json::to_string(&item.extra_headers).unwrap_or_else(|_| "{}".into());
+        let route_label = if item.route_id == "direct" {
+            String::new()
+        } else {
+            sanitize_route_label(&item.route_label)
+        };
+        let clean_err = redact_proxy_secrets(&item.error, &[]);
+
+        // Strict lock order: `conn` -> `tombstones` prevents TOCTOU resurrection racing `delete_download`.
+        let conn = self.conn.lock();
+        if !allow_resurrect && self.is_tombstoned(&item.id) {
+            return Ok(());
+        }
+        if allow_resurrect {
+            self.clear_tombstone(&item.id);
+        }
+        conn.execute(
+            "INSERT INTO downloads (
+                id, url, resolved_url, filename, package_name, save_dir, engine, format_id,
+                quality_label, category, thumbnail, total_bytes, downloaded_bytes, speed_bps,
+                eta_seconds, status, error, chunks_json, supports_range, created_at, completed_at,
+                auto_extract, priority, sha256, bitrate_kbps, is_live, live_from_start, container,
+                codec, ydl_format_spec, extra_headers_json, host_key, quota_reset_at, seeders,
+                peers, upload_bps, share_ratio, torrent_gid, etag, last_modified,
+                password_protected, uploaded_bytes, seeding_elapsed_secs, route_id, route_label,
+                extracted_dir
+            ) VALUES (
+                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,
+                ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,
+                ?41,?42,?43,?44,?45,?46
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                url=excluded.url, resolved_url=excluded.resolved_url, filename=excluded.filename,
+                package_name=excluded.package_name, save_dir=excluded.save_dir, engine=excluded.engine,
+                format_id=excluded.format_id, quality_label=excluded.quality_label,
+                category=excluded.category, thumbnail=excluded.thumbnail, total_bytes=excluded.total_bytes,
+                downloaded_bytes=excluded.downloaded_bytes, speed_bps=excluded.speed_bps,
+                eta_seconds=excluded.eta_seconds, status=excluded.status, error=excluded.error,
+                chunks_json=excluded.chunks_json, supports_range=excluded.supports_range,
+                created_at=excluded.created_at, completed_at=excluded.completed_at,
+                auto_extract=excluded.auto_extract, priority=excluded.priority, sha256=excluded.sha256,
+                bitrate_kbps=excluded.bitrate_kbps, is_live=excluded.is_live,
+                live_from_start=excluded.live_from_start, container=excluded.container,
+                codec=excluded.codec, ydl_format_spec=excluded.ydl_format_spec,
+                extra_headers_json=excluded.extra_headers_json, host_key=excluded.host_key,
+                quota_reset_at=excluded.quota_reset_at, seeders=excluded.seeders, peers=excluded.peers,
+                upload_bps=excluded.upload_bps, share_ratio=excluded.share_ratio,
+                torrent_gid=excluded.torrent_gid, etag=excluded.etag,
+                last_modified=excluded.last_modified, password_protected=excluded.password_protected,
+                uploaded_bytes=excluded.uploaded_bytes, seeding_elapsed_secs=excluded.seeding_elapsed_secs,
+                route_id=excluded.route_id, route_label=excluded.route_label,
+                extracted_dir=excluded.extracted_dir",
+            params![
+                item.id,
+                item.url,
+                item.resolved_url,
+                item.filename,
+                item.package_name,
+                item.save_dir,
+                item.engine,
+                item.format_id,
+                item.quality_label,
+                item.category,
+                item.thumbnail,
+                item.total_bytes as i64,
+                item.downloaded_bytes as i64,
+                item.speed_bps,
+                item.eta_seconds as i64,
+                item.status.as_str(),
+                clean_err,
+                chunks_json,
+                item.supports_range as i32,
+                item.created_at,
+                item.completed_at,
+                item.auto_extract as i32,
+                item.priority,
+                item.sha256,
+                item.bitrate_kbps as i64,
+                item.is_live as i32,
+                item.live_from_start as i32,
+                item.container,
+                item.codec,
+                item.ydl_format_spec,
+                hdr_json,
+                item.host_key,
+                item.quota_reset_at,
+                item.seeders as i64,
+                item.peers as i64,
+                item.upload_bps,
+                item.share_ratio,
+                item.torrent_gid,
+                item.etag,
+                item.last_modified,
+                item.password_protected as i32,
+                item.uploaded_bytes as i64,
+                item.seeding_elapsed_secs,
+                item.route_id,
+                route_label,
+                item.extracted_dir,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lightweight live progress update restricted to `downloading`/`seeding` rows.
+    pub fn update_download_progress(&self, item: &DownloadItem) -> Result<()> {
+        let chunks_json = serde_json::to_string(&item.chunks).unwrap_or_else(|_| "[]".into());
+        // Strict lock order: `conn` -> `tombstones`.
+        let conn = self.conn.lock();
+        if self.is_tombstoned(&item.id) {
+            return Ok(());
+        }
+        conn.execute(
+            "UPDATE downloads SET
+                total_bytes=?1, downloaded_bytes=?2, speed_bps=?3, eta_seconds=?4,
+                chunks_json=?5, seeders=?6, peers=?7, upload_bps=?8, share_ratio=?9,
+                uploaded_bytes=?10, seeding_elapsed_secs=?11, etag=?12, last_modified=?13,
+                password_protected=?14
+             WHERE id=?15 AND status IN ('downloading', 'seeding')",
+            params![
+                item.total_bytes as i64,
+                item.downloaded_bytes as i64,
+                item.speed_bps,
+                item.eta_seconds as i64,
+                chunks_json,
+                item.seeders as i64,
+                item.peers as i64,
+                item.upload_bps,
+                item.share_ratio,
+                item.uploaded_bytes as i64,
+                item.seeding_elapsed_secs,
+                item.etag,
+                item.last_modified,
+                item.password_protected as i32,
+                item.id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load all downloads ordered by `(priority DESC, created_at DESC)`, surviving corrupt rows gracefully.
+    pub fn load_downloads(&self) -> Result<Vec<DownloadItem>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT
+                id, url, resolved_url, filename, package_name, save_dir, engine, format_id,
+                quality_label, category, thumbnail, total_bytes, downloaded_bytes, speed_bps,
+                eta_seconds, status, error, chunks_json, supports_range, created_at, completed_at,
+                auto_extract, priority, sha256, bitrate_kbps, is_live, live_from_start, container,
+                codec, ydl_format_spec, extra_headers_json, host_key, quota_reset_at, seeders,
+                peers, upload_bps, share_ratio, torrent_gid, etag, last_modified,
+                password_protected, uploaded_bytes, seeding_elapsed_secs, route_id, route_label,
+                extracted_dir
+             FROM downloads
+             ORDER BY priority DESC, created_at DESC",
+        )?;
+        let fallback_dir = default_download_dir().to_string_lossy().into_owned();
+        let iter = stmt.query_map([], |r| {
+            let chunks_raw: String = r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "[]".into());
+            let mut downloaded = r.get::<_, i64>(12).unwrap_or(0).max(0) as u64;
+            let parsed_chunks: Vec<ChunkState> = match serde_json::from_str::<Vec<ChunkState>>(&chunks_raw) {
+                Ok(v) => match clean_chunks(&v) {
+                    Some(clean) => clean,
+                    None => {
+                        downloaded = 0;
+                        Vec::new()
+                    }
+                },
+                Err(_) => {
+                    if !chunks_raw.trim().is_empty() && chunks_raw.trim() != "[]" {
+                        downloaded = 0;
+                    }
+                    Vec::new()
+                }
+            };
+            let hdr_raw: String = r.get::<_, Option<String>>(30)?.unwrap_or_else(|| "{}".into());
+            let extra_headers: HashMap<String, String> =
+                serde_json::from_str(&hdr_raw).unwrap_or_default();
+            let raw_name: String = r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "download".into());
+            let raw_dir: String = r.get::<_, Option<String>>(5)?.unwrap_or_else(|| fallback_dir.clone());
+            let route_id: String = r.get::<_, Option<String>>(43)?.unwrap_or_else(|| "direct".into());
+            let raw_rlabel: String = r.get::<_, Option<String>>(44)?.unwrap_or_default();
+
+            Ok(DownloadItem {
+                id: r.get(0)?,
+                url: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                resolved_url: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                filename: sanitize_filename(&raw_name),
+                package_name: r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "Direct Downloads".into()),
+                save_dir: if raw_dir.trim().is_empty() { fallback_dir.clone() } else { raw_dir },
+                engine: r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "http".into()),
+                format_id: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "best".into()),
+                quality_label: r.get::<_, Option<String>>(8)?.unwrap_or_else(|| "Original".into()),
+                category: r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "other".into()),
+                thumbnail: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                total_bytes: r.get::<_, i64>(11).unwrap_or(0).max(0) as u64,
+                downloaded_bytes: downloaded,
+                speed_bps: r.get::<_, f64>(13).unwrap_or(0.0).max(0.0),
+                eta_seconds: r.get::<_, i64>(14).unwrap_or(0).max(0) as u64,
+                status: DownloadStatus::from_str_lossy(&r.get::<_, Option<String>>(15)?.unwrap_or_default()),
+                error: redact_proxy_secrets(&r.get::<_, Option<String>>(16)?.unwrap_or_default(), &[]),
+                chunks: parsed_chunks,
+                supports_range: r.get::<_, i32>(18).unwrap_or(0) != 0,
+                created_at: r.get::<_, f64>(19).unwrap_or_else(|_| unix_now_f64()),
+                completed_at: r.get(20)?,
+                auto_extract: r.get::<_, i32>(21).unwrap_or(1) != 0,
+                priority: r.get::<_, i32>(22).unwrap_or(0),
+                sha256: r.get::<_, Option<String>>(23)?.unwrap_or_default(),
+                bitrate_kbps: r.get::<_, i64>(24).unwrap_or(0).max(0) as u32,
+                is_live: r.get::<_, i32>(25).unwrap_or(0) != 0,
+                live_from_start: r.get::<_, i32>(26).unwrap_or(0) != 0,
+                container: r.get::<_, Option<String>>(27)?.unwrap_or_else(|| "auto".into()),
+                codec: r.get::<_, Option<String>>(28)?.unwrap_or_else(|| "auto".into()),
+                ydl_format_spec: r.get::<_, Option<String>>(29)?.unwrap_or_default(),
+                extra_headers,
+                host_key: r.get::<_, Option<String>>(31)?.unwrap_or_default(),
+                quota_reset_at: r.get::<_, f64>(32).unwrap_or(0.0).max(0.0),
+                seeders: r.get::<_, i64>(33).unwrap_or(0).max(0) as u32,
+                peers: r.get::<_, i64>(34).unwrap_or(0).max(0) as u32,
+                upload_bps: r.get::<_, f64>(35).unwrap_or(0.0).max(0.0),
+                share_ratio: r.get::<_, f64>(36).unwrap_or(0.0).max(0.0),
+                torrent_gid: r.get::<_, Option<String>>(37)?.unwrap_or_default(),
+                etag: r.get::<_, Option<String>>(38)?.unwrap_or_default(),
+                last_modified: r.get::<_, Option<String>>(39)?.unwrap_or_default(),
+                password_protected: r.get::<_, i32>(40).unwrap_or(0) != 0,
+                uploaded_bytes: r.get::<_, i64>(41).unwrap_or(0).max(0) as u64,
+                seeding_elapsed_secs: r.get::<_, f64>(42).unwrap_or(0.0).max(0.0),
+                route_label: if route_id == "direct" { String::new() } else { sanitize_route_label(&raw_rlabel) },
+                route_id,
+                extracted_dir: r.get::<_, Option<String>>(45)?.unwrap_or_default(),
+            })
+        })?;
+        Ok(iter.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn delete_download(&self, id: &str) -> Result<()> {
+        // Strict lock order: `conn` -> `tombstones` so deletes and upserts serialize atomically.
+        let conn = self.conn.lock();
+        self.record_tombstone(id);
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_completed(&self) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM downloads WHERE status = 'completed'")?;
+            let mapped = stmt
+                .query_map([], |r| r.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
+            mapped
+        };
+        tx.execute("DELETE FROM downloads WHERE status = 'completed'", [])?;
+        tx.commit()?;
+        for id in &ids {
+            self.record_tombstone(id);
+        }
+        Ok(ids)
+    }
+
+    // ── Settings & Meta Flags ──────────────────────────────────────────────
+
+    pub fn load_settings(&self) -> Result<AppSettings> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT key, value FROM settings WHERE key NOT LIKE '\\_meta\\_%' ESCAPE '\\'",
+        )?;
+        let mut map = HashMap::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows.flatten() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&row.1) {
+                map.insert(row.0, val);
+            }
+        }
+        Ok(AppSettings::from_kv_map(&map))
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        let map = settings.to_kv_map();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            for (k, v) in map {
+                if k.starts_with("_meta_") {
+                    continue;
+                }
+                let encoded = serde_json::to_string(&v)?;
+                stmt.execute(params![k, encoded])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_meta_flag(&self, name: &str) -> bool {
+        let key = format!("_meta_{name}");
+        let conn = self.conn.lock();
+        conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<bool>(&v).ok())
+        .unwrap_or(false)
+    }
+
+    pub fn set_meta_flag(&self, name: &str, value: bool) -> Result<()> {
+        let key = format!("_meta_{name}");
+        let encoded = serde_json::to_string(&value)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, encoded],
+        )?;
+        Ok(())
+    }
+
+    // ── Quota Events & Per-Route Cooldowns ─────────────────────────────────
+
+    pub fn record_quota_bytes(&self, host: &str, bytes: u64) -> Result<()> {
+        if bytes == 0 || host.is_empty() {
+            return Ok(());
+        }
+        let now = unix_now_f64();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO quota_events (host, bytes, ts) VALUES (?1, ?2, ?3)",
+            params![host, bytes as i64, now],
+        )?;
+        let mut last = self.last_quota_prune.lock();
+        if now - *last >= 300.0 {
+            let cutoff = now - 48.0 * 3600.0;
+            let _ = conn.execute("DELETE FROM quota_events WHERE ts < ?1", params![cutoff]);
+            *last = now;
+        }
+        Ok(())
+    }
+
+    pub fn sum_quota_bytes(&self, host: &str, since_ts: f64) -> Result<u64> {
+        let conn = self.conn.lock();
+        let total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(bytes), 0) FROM quota_events WHERE host = ?1 AND ts >= ?2",
+            params![host, since_ts],
+            |r| r.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+
+    pub fn clear_quota_events(&self, host: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM quota_events WHERE host = ?1", params![host])?;
+        Ok(())
+    }
+
+    pub fn set_host_cooldown(
+        &self,
+        host_key: &str,
+        route_id: &str,
+        reset_at: f64,
+        reason: &str,
+        exact: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO host_cooldowns (host_key, route_id, reset_at, reason, exact)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(host_key, route_id) DO UPDATE SET
+                reset_at = excluded.reset_at,
+                reason = excluded.reason,
+                exact = excluded.exact",
+            params![
+                host_key,
+                if route_id.is_empty() { "direct" } else { route_id },
+                reset_at,
+                reason,
+                exact as i32
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_active_cooldowns(&self, now: f64) -> Result<Vec<ActiveCooldownRow>> {
+        let conn = self.conn.lock();
+        let _ = conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?1", params![now]);
+        let mut stmt = conn.prepare(
+            "SELECT host_key, route_id, reset_at, reason, exact FROM host_cooldowns WHERE reset_at > ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i32>(4)? != 0,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn clear_host_cooldown(&self, host_key: &str, route_id: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock();
+        if let Some(rid) = route_id {
+            let escaped = escape_sql_like(rid);
+            let like_pat = format!("{escaped}#%");
+            conn.execute(
+                "DELETE FROM host_cooldowns WHERE host_key = ?1 AND (route_id = ?2 OR route_id LIKE ?3 ESCAPE '\\')",
+                params![host_key, rid, like_pat],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM host_cooldowns WHERE host_key = ?1",
+                params![host_key],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_route_cooldowns(&self, route_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        let escaped = escape_sql_like(route_id);
+        let like_pat = format!("{escaped}#%");
+        conn.execute(
+            "DELETE FROM host_cooldowns WHERE route_id = ?1 OR route_id LIKE ?2 ESCAPE '\\'",
+            params![route_id, like_pat],
+        )?;
+        Ok(())
+    }
+
+    /// Clear all direct (`direct`, `direct_ipv4`, `direct_ipv6`) cooldowns in SQLite for every
+    /// host EXCEPT those listed in `excluded_global_hosts` (covers all 39 hosters + any dynamic host).
+    pub fn clear_direct_cooldowns_except(&self, excluded_global_hosts: &[&str]) -> Result<()> {
+        let conn = self.conn.lock();
+        if excluded_global_hosts.is_empty() {
+            conn.execute(
+                "DELETE FROM host_cooldowns WHERE route_id IN ('direct', 'direct_ipv4', 'direct_ipv6')",
+                [],
+            )?;
+            return Ok(());
+        }
+        let placeholders = (1..=excluded_global_hosts.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "DELETE FROM host_cooldowns \
+             WHERE route_id IN ('direct', 'direct_ipv4', 'direct_ipv6') \
+               AND host_key NOT IN ({placeholders})"
+        );
+        let values: Vec<&dyn rusqlite::ToSql> = excluded_global_hosts
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
+        conn.execute(&sql, values.as_slice())?;
+        Ok(())
+    }
+
+    // ── Proxies ────────────────────────────────────────────────────────────
+
+    pub fn load_proxies(&self) -> Result<Vec<ProxyEntry>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, label, scheme, host, port, username, password, enabled, tor_isolate,
+                    priority, last_ip, last_latency_ms, last_ok_at, last_error, created_at
+             FROM proxies
+             ORDER BY priority DESC, created_at ASC, rowid ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProxyEntry {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    scheme: r.get(2)?,
+                    host: r.get(3)?,
+                    port: r.get::<_, i64>(4)?.clamp(0, 65535) as u16,
+                    username: r.get(5)?,
+                    password: r.get(6)?,
+                    enabled: r.get::<_, i32>(7)? != 0,
+                    tor_isolate: r.get::<_, i32>(8)? != 0,
+                    priority: r.get(9)?,
+                    last_ip: r.get(10)?,
+                    last_latency_ms: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u32),
+                    last_ok_at: r.get(12)?,
+                    last_error: r.get(13)?,
+                    created_at: r.get(14)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn upsert_proxy(&self, p: &ProxyEntry) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO proxies (
+                id, label, scheme, host, port, username, password, enabled, tor_isolate,
+                priority, last_ip, last_latency_ms, last_ok_at, last_error, created_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+            ON CONFLICT(id) DO UPDATE SET
+                label=excluded.label, scheme=excluded.scheme, host=excluded.host,
+                port=excluded.port, username=excluded.username, password=excluded.password,
+                enabled=excluded.enabled, tor_isolate=excluded.tor_isolate,
+                priority=excluded.priority, last_ip=excluded.last_ip,
+                last_latency_ms=excluded.last_latency_ms, last_ok_at=excluded.last_ok_at,
+                last_error=excluded.last_error",
+            params![
+                p.id,
+                p.label,
+                p.scheme,
+                p.host,
+                p.port as i64,
+                p.username,
+                p.password,
+                p.enabled as i32,
+                p.tor_isolate as i32,
+                p.priority,
+                p.last_ip,
+                p.last_latency_ms.map(|v| v as i64),
+                p.last_ok_at,
+                p.last_error,
+                p.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_proxy(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM proxies WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_proxies(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM proxies", [])?;
+        Ok(())
+    }
+
+    pub fn close_clean(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+    }
+}
+
+fn escape_sql_like(input: &str) -> String {
+    input
+        .replace('\\', r"\\")
+        .replace('%', r"\%")
+        .replace('_', r"\_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sqlite_roundtrip_tombstone_and_crash_recovery() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("aether.db");
+        let db = Database::open(&db_path).unwrap();
+
+        let mut item = DownloadItem::new(
+            "https://example.com/archive.zip".into(),
+            "archive.zip".into(),
+            dir.path().to_string_lossy().into_owned(),
+        );
+        item.status = DownloadStatus::Downloading;
+        item.chunks = vec![ChunkState {
+            id: 0,
+            start: 0,
+            end: 1023,
+            current: 512,
+        }];
+        db.upsert_download(&item, true).unwrap();
+
+        // Tombstone blocks late worker resurrection
+        db.delete_download(&item.id).unwrap();
+        db.upsert_download(&item, false).unwrap();
+        assert!(db.load_downloads().unwrap().is_empty());
+
+        // Crash recovery promotes extracting item whose file exists on disk
+        let done_path = dir.path().join("complete.rar");
+        fs::write(&done_path, b"12345678").unwrap();
+        let mut ext = DownloadItem::new(
+            "https://example.com/complete.rar".into(),
+            "complete.rar".into(),
+            dir.path().to_string_lossy().into_owned(),
+        );
+        ext.status = DownloadStatus::Extracting;
+        ext.extra_headers.insert("Cookie".into(), "secret=1".into());
+        db.upsert_download(&ext, true).unwrap();
+        drop(db);
+
+        let db2 = Database::open(&db_path).unwrap();
+        let loaded = db2.load_downloads().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].status, DownloadStatus::Completed);
+        assert_eq!(loaded[0].downloaded_bytes, 8);
+        assert!(!loaded[0].extra_headers.contains_key("Cookie"));
+
+        // Settings save (IMMEDIATE transaction) & load with escaped `_meta_%` LIKE filter
+        let s = AppSettings {
+            max_concurrent: 5,
+            ..Default::default()
+        };
+        db2.save_settings(&s).unwrap();
+        db2.set_meta_flag("first_run_done", true).unwrap();
+        assert!(db2.get_meta_flag("first_run_done"));
+        let loaded_s = db2.load_settings().unwrap();
+        assert_eq!(loaded_s.max_concurrent, 5);
+    }
+
+    #[test]
+    fn clear_tombstone_removes_stale_fifo_entries_preventing_premature_eviction() {
+        let dir = tempdir().unwrap();
+
+        // 1. Delete "A" -> resurrect -> delete (TOMBSTONE_CAP - 1) others -> delete "A" again:
+        //    without FIFO cleanup, the stale "A" at the front immediately pops and evicts the new "A".
+        let db1 = Database::open(&dir.path().join("tomb1.db")).unwrap();
+        db1.record_tombstone("A");
+        db1.clear_tombstone("A");
+        for i in 0..(TOMBSTONE_CAP - 1) {
+            db1.record_tombstone(&format!("other-{i}"));
+        }
+        db1.record_tombstone("A");
+        assert!(
+            db1.is_tombstoned("A"),
+            "freshly re-tombstoned 'A' must not be evicted by stale FIFO entry"
+        );
+        {
+            let guard = db1.tombstones.lock();
+            assert_eq!(guard.0.len(), TOMBSTONE_CAP);
+            assert_eq!(guard.1.len(), TOMBSTONE_CAP);
+        }
+
+        // 2. Delete "A" -> resurrect -> delete TOMBSTONE_CAP (4096) others -> delete "A" again:
+        let db2 = Database::open(&dir.path().join("tomb2.db")).unwrap();
+        db2.record_tombstone("A");
+        db2.clear_tombstone("A");
+        for i in 0..TOMBSTONE_CAP {
+            db2.record_tombstone(&format!("other-{i}"));
+        }
+        db2.record_tombstone("A");
+        assert!(db2.is_tombstoned("A"));
+        {
+            let guard = db2.tombstones.lock();
+            assert_eq!(guard.0.len(), TOMBSTONE_CAP);
+            assert_eq!(guard.1.len(), TOMBSTONE_CAP);
+        }
+
+        // 3. Delete "A" -> resurrect -> delete "A" -> delete (TOMBSTONE_CAP - 1) others:
+        //    "A" must remain tombstoned for its full FIFO lifetime.
+        let db3 = Database::open(&dir.path().join("tomb3.db")).unwrap();
+        db3.record_tombstone("A");
+        db3.clear_tombstone("A");
+        db3.record_tombstone("A");
+        for i in 0..(TOMBSTONE_CAP - 1) {
+            db3.record_tombstone(&format!("other-{i}"));
+        }
+        assert!(
+            db3.is_tombstoned("A"),
+            "'A' must survive TOMBSTONE_CAP - 1 subsequent deletes after clear_tombstone"
+        );
+    }
+
+    #[test]
+    fn concurrent_delete_and_upsert_progress_never_resurrects_deleted_row() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("race.db")).unwrap();
+
+        for round in 0..40usize {
+            let mut item = DownloadItem::new(
+                format!("https://example.com/file_{round}.bin"),
+                format!("file_{round}.bin"),
+                dir.path().to_string_lossy().into_owned(),
+            );
+            item.status = DownloadStatus::Downloading;
+            item.total_bytes = 10_000;
+            item.downloaded_bytes = 1_000;
+            db.upsert_download(&item, true).unwrap();
+
+            let barrier = Barrier::new(3);
+            let deleted = AtomicBool::new(false);
+
+            std::thread::scope(|s| {
+                // Thread 1: concurrent non-resurrecting upserts (worker state flushes)
+                let db_ref = &db;
+                let item_ref = &item;
+                let bar_ref = &barrier;
+                let del_ref = &deleted;
+                s.spawn(move || {
+                    let mut local = item_ref.clone();
+                    bar_ref.wait();
+                    let mut post_delete_iters = 0usize;
+                    while post_delete_iters < 12 {
+                        local.downloaded_bytes += 1;
+                        db_ref.upsert_download(&local, false).unwrap();
+                        if del_ref.load(Ordering::Acquire) {
+                            post_delete_iters += 1;
+                        }
+                    }
+                });
+
+                // Thread 2: concurrent live progress updates
+                let db_ref = &db;
+                let item_ref = &item;
+                let bar_ref = &barrier;
+                let del_ref = &deleted;
+                s.spawn(move || {
+                    let mut local = item_ref.clone();
+                    bar_ref.wait();
+                    let mut post_delete_iters = 0usize;
+                    while post_delete_iters < 12 {
+                        local.downloaded_bytes += 2;
+                        db_ref.update_download_progress(&local).unwrap();
+                        if del_ref.load(Ordering::Acquire) {
+                            post_delete_iters += 1;
+                        }
+                    }
+                });
+
+                // Thread 3: delete the item mid-flight
+                barrier.wait();
+                for _ in 0..(round % 5) {
+                    std::thread::yield_now();
+                }
+                db.delete_download(&item.id).unwrap();
+                deleted.store(true, Ordering::Release);
+            });
+
+            assert!(
+                db.is_tombstoned(&item.id),
+                "round {round}: deleted id must remain tombstoned"
+            );
+            let remaining = db.load_downloads().unwrap();
+            assert!(
+                remaining.iter().all(|row| row.id != item.id),
+                "round {round}: deleted row {} was resurrected in SQLite!",
+                item.id
+            );
+        }
+    }
+}

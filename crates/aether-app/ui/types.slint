@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Shared Data Model Structs for AetherDL Slint UI
+
+export struct ChunkBarData {
+    id: int,
+    start-ratio: float,
+    width-ratio: float,
+    fill-ratio: float,
+    percent: int,
+}
+
+export struct DownloadRow {
+    id: string,
+    filename: string,
+    package-name: string,
+    url: string,
+    save-dir: string,
+    dest-path: string,
+    engine: string,
+    engine-label: string,
+    quality-label: string,
+    category: string,
+    status: string,
+    status-label: string,
+    total-text: string,
+    downloaded-text: string,
+    size-summary: string,
+    speed-text: string,
+    eta-text: string,
+    progress: float,
+    percent-text: string,
+    error: string,
+    route-label: string,
+    is-live: bool,
+    password-protected: bool,
+    has-extracted-dir: bool,
+    extracted-dir: string,
+    can-verify: bool,
+    quota-countdown-text: string,
+    active-chunks: int,
+    bitrate-text: string,
+    torrent-meta: string,
+    sha256: string,
+    media-profile: string,
+    completed-at-text: string,
+    chunks: [ChunkBarData],
+    is-selected: bool,
+    confirm-cancel: bool,
+}
+
+export struct GrabbedRow {
+    id: string,
+    url: string,
+    filename: string,
+    package-name: string,
+    size-text: string,
+    engine: string,
+    category: string,
+    status: string,
+    error: string,
+    selected: bool,
+    is-pkg-header: bool,
+    pkg-collapsed: bool,
+    pkg-count: int,
+    pkg-selected-count: int,
+    pkg-size-text: string,
+    pkg-summary-text: string,
+    speed-tier: string,
+    route-label: string,
+    is-live: bool,
+    live-from-start: bool,
+    meta-text: string,
+    custom-dir: string,
+    can-open-browser: bool,
+    formats: [string],
+    selected-format: string,
+    containers: [string],
+    selected-container: string,
+    codecs: [string],
+    selected-codec: string,
+    has-media-options: bool,
+}
+
+export struct QuotaRow {
+    host: string,
+    label: string,
+    used-text: string,
+    limit-text: string,
+    window-text: string,
+    percent-used: float,
+    is-global-cap: bool,
+    is-cooling: bool,
+    status-badge: string,
+    direct-badge: string,
+    proxy-badge: string,
+    reason: string,
+    note: string,
+    tracked-text: string,
+}
+
+export struct ProxyRow {
+    id: string,
+    label: string,
+    redacted-url: string,
+    enabled: bool,
+    healthy: bool,
+    quarantined: bool,
+    testing: bool,
+    tor-isolate: bool,
+    auto-discovered: bool,
+    status-badge: string,
+    last-error: string,
+}
+
+export struct EngineRow {
+    id: string,
+    name: string,
+    role: string,
+    available: bool,
+    version: string,
+    install-hint: string,
+}
+
+export struct UpdateRow {
+    name: string,
+    role: string,
+    current-version: string,
+    latest-version: string,
+    status: string,
+    update-available: bool,
+    error: string,
+}
+
+export struct CommandRow {
+    id: string,
+    group: string,
+    title: string,
+    shortcut: string,
+    active: bool,
+    badge: string,
+}
+
+export struct ToastRow {
+    id: string,
+    kind: string,
+    title: string,
+    message: string,
+    persistent: bool,
+    action-hint: string,
+}
+
+export struct ContextMenuItem {
+    id: string,
+    label: string,
+    shortcut: string,
+    is-separator: bool,
+    is-danger: bool,
+    checked: bool,
+}
+
+export struct ShortcutRow {
+    keys: string,
+    description: string,
+}
+
+export struct CapturePillState {
+    active: bool,
+    state: string,
+    host: string,
+    label: string,
+    countdown-text: string,
+    progress: float,
+    browser-visible: bool,
+}
+
+export struct SettingsState {
+    download-dir: string,
+    max-concurrent: int,
+    chunks-per-download: int,
+    speed-limit-kbps: int,
+    theme: string,
+    glow-intensity: string,
+    card-density: string,
+    clipboard-monitor: bool,
+    auto-extract: bool,
+    deep-page-scan: bool,
+    auto-start-direct: bool,
+    auto-open-capture: bool,
+    capture-browser: string,
+    default-quality: string,
+    cookies-browser: string,
+    cookies-file: string,
+    debrid-provider: string,
+    debrid-api-key: string,
+    premium-multi-chunk: bool,
+    quota-auto-resume: bool,
+    torrent-engine: string,
+    torrent-upload-limit-kbps: int,
+    torrent-seed-ratio: string,
+    torrent-seed-time-mins: int,
+    torrent-max-peers: int,
+    torrent-listen-port: int,
+    torrent-enable-dht: bool,
+    torrent-require-encryption: bool,
+    torrent-sequential: bool,
+    show-speed-graph: bool,
+    notifications: bool,
+    language: string,
+    proxy-mode: string,
+    proxy-bypass-debrid: bool,
+    proxy-capture-affinity: bool,
+    proxy-hosts-filter: string,
+    dual-stack-failover: bool,
+    auto-discover-local-proxies: bool,
+    capture-auto-advance: bool,
+    reconnect-enabled: bool,
+    reconnect-command: string,
+    reconnect-wait-for-active: bool,
+}

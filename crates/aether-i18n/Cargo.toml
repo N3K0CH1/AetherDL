@@ -1,0 +1,10 @@
+[package]
+name = "aether-i18n"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+sys-locale = { workspace = true }

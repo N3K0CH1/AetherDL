@@ -1,0 +1,918 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// LinkGrabber Staging View, Package Groups, Format Pickers & Floating Batch Dock
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { GrabbedRow } from "types.slint";
+import {
+    GlassSurface, GlassCard, GlassButton, GlowButton, DangerButton, IconButton,
+    GlassTextInput, GlassCheckbox, GlassChip, CategoryIcon, DropdownCycleButton,
+    VectorIcon, GlassScrollView
+} from "widgets.slint";
+
+component PackageHeaderCard inherits GlassSurface {
+    in property <GrabbedRow> item;
+
+    callback toggle-collapse(string);
+    callback toggle-select(string, bool);
+    callback start-package(string);
+    callback set-package-folder(string);
+    callback remove-package(string);
+    callback context-menu(string, length, length);
+
+    corner-radius: 12px;
+    surface-bg: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.14 : 0.08);
+    surface-border: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.34 : 0.24);
+    height: 44px;
+
+    TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.context-menu(item.package-name, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 9px;
+        alignment: stretch;
+
+        // Collapse chevron button
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 6px;
+                background: chev-ta.has-hover ? Theme.pill-hover : transparent;
+                VectorIcon {
+                    width: 14px;
+                    height: 14px;
+                    icon-color: Theme.accent-cyan;
+                    commands: item.pkg-collapsed ? "M9 18l6-6-6-6" : "M6 9l6 6 6-6";
+                }
+                chev-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-collapse(item.package-name); }
+                }
+            }
+        }
+
+        // Package checkbox
+        VerticalLayout {
+            alignment: center;
+            GlassCheckbox {
+                checked: item.pkg-selected-count > 0 && item.pkg-selected-count == item.pkg-count;
+                toggled(v) => { root.toggle-select(item.package-name, v); }
+            }
+        }
+
+        // Package Name
+        Text {
+            text: item.package-name;
+            font-size: 13px;
+            font-weight: 700;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        // Summary Chip
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            GlassChip {
+                text: item.pkg-summary-text != ""
+                    ? item.pkg-summary-text
+                    : (item.pkg-count + " files" + (item.pkg-size-text != "" ? (" • " + item.pkg-size-text) : ""));
+                tone: "indigo";
+                monospace: true;
+            }
+        }
+
+        // Package Actions (vertically centered)
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 5px;
+                alignment: center;
+
+                IconButton {
+                    btn-size: 27px;
+                    active: true;
+                    icon-commands: "M5 3l14 9-14 9V3z";
+                    clicked => { root.start-package(item.package-name); }
+                }
+                IconButton {
+                    btn-size: 27px;
+                    icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
+                    clicked => { root.set-package-folder(item.package-name); }
+                }
+                IconButton {
+                    btn-size: 27px;
+                    danger: true;
+                    icon-commands: "M18 6L6 18 M6 6l12 12";
+                    clicked => { root.remove-package(item.package-name); }
+                }
+            }
+        }
+    }
+}
+
+component StagedItemCard inherits GlassCard {
+    in property <GrabbedRow> item;
+    in property <length> pane-width: 1000px;
+
+    callback toggle-select(string, bool);
+    callback rename-item(string, string);
+    callback select-format(string, string);
+    callback select-container(string, string);
+    callback select-codec(string, string);
+    callback toggle-live-from-start(string, bool);
+    callback start-item(string);
+    callback set-item-folder(string);
+    callback remove-item(string);
+    callback retry-item(string);
+    callback verify-in-app(string);
+    callback open-in-browser(string);
+    callback context-menu(string, length, length);
+    callback grabber-item-focus-changed(string, bool);
+    callback restore-key-focus;
+
+    property <bool> is-error: item.status == "error";
+    property <bool> compact-media-row: root.pane-width < 840px;
+    property <string> synced-id: item.id;
+    property <string> synced-filename: item.filename;
+    property <string> edit-item-id: "";
+
+    changed synced-id => {
+        root.edit-item-id = "";
+        name-inp.text = item.filename;
+        if (name-inp.has-focus) {
+            root.restore-key-focus();
+        }
+    }
+
+    changed synced-filename => {
+        if (!name-inp.has-focus) {
+            name-inp.text = item.filename;
+        }
+    }
+
+    hovered: sta.has-hover;
+    selected: item.selected && !is-error;
+    show-accent: is-error;
+    accent-color: Theme.accent-rose;
+
+    sta := TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.context-menu(item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding: Theme.card-pad;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: stretch;
+
+            // Selection Checkbox (or error alert dot)
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                if !is-error: GlassCheckbox {
+                    checked: item.selected;
+                    toggled(v) => { root.toggle-select(item.id, v); }
+                }
+                if is-error: Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: Theme.accent-rose.with-alpha(0.20);
+                    border-width: 1px;
+                    border-color: Theme.accent-rose;
+                    Text {
+                        text: "!";
+                        font-size: 11px;
+                        font-weight: 800;
+                        color: Theme.accent-rose;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Category Icon
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                CategoryIcon {
+                    category: item.category;
+                    box-size: Theme.compact-density ? 32px : 36px;
+                }
+            }
+
+            // Editable Title + Badges + Meta/URL
+            VerticalLayout {
+                min-width: 0px;
+                horizontal-stretch: 1;
+                spacing: 4px;
+                alignment: center;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: stretch;
+
+                    // Inline-editable filename (commits ONLY on Enter or focus loss)
+                    Rectangle {
+                        min-width: 140px;
+                        horizontal-stretch: 1;
+                        height: 24px;
+                        border-radius: 6px;
+                        background: name-inp.has-focus ? Theme.input-bg : transparent;
+                        border-width: name-inp.has-focus ? 1px : 0px;
+                        border-color: Theme.accent-cyan;
+
+                        name-inp := TextInput {
+                            x: 4px;
+                            width: parent.width - 8px;
+                            height: parent.height;
+                            text: item.filename;
+                            font-size: 13px;
+                            font-weight: 650;
+                            color: is-error ? Theme.accent-rose : Theme.text-primary;
+                            vertical-alignment: center;
+                            single-line: true;
+                            read-only: is-error;
+                            selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+                            accepted => {
+                                if (!is-error && (root.edit-item-id == "" || root.edit-item-id == item.id) && self.text != item.filename) {
+                                    root.rename-item(item.id, self.text);
+                                }
+                                root.edit-item-id = "";
+                                self.text = item.filename;
+                                root.restore-key-focus();
+                            }
+                            changed has-focus => {
+                                if (self.has-focus) {
+                                    root.edit-item-id = item.id;
+                                    root.grabber-item-focus-changed(item.id, true);
+                                } else {
+                                    if (!is-error && root.edit-item-id == item.id && self.text != item.filename) {
+                                        root.rename-item(item.id, self.text);
+                                    }
+                                    root.grabber-item-focus-changed(root.edit-item-id != "" ? root.edit-item-id : item.id, false);
+                                    root.edit-item-id = "";
+                                    self.text = item.filename;
+                                }
+                            }
+                        }
+                    }
+
+                    if item.is-live: GlassChip { text: "LIVE"; tone: "rose"; }
+
+                    if item.speed-tier == "debrid": GlassChip { text: Tr.grabber-card-debrid; tone: "purple"; }
+                    if item.speed-tier == "fast": GlassChip { text: Tr.grabber-card-fast-mirror; tone: "emerald"; }
+                    if item.speed-tier == "slow": GlassChip { text: Tr.grabber-card-slow-tier; tone: "amber"; }
+
+                    if item.route-label != "": GlassChip {
+                        text: Tr.via-prefix + item.route-label;
+                        tone: "cyan";
+                        elide-text: true;
+                        max-width: 190px;
+                    }
+
+                    if item.engine != "": GlassChip {
+                        text: item.engine;
+                        tone: "neutral";
+                        monospace: true;
+                    }
+                }
+
+                // Meta line (rendered cleanly once — no duplicate package/size prefix)
+                if !is-error: HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    if item.meta-text != "" || item.size-text != "": Text {
+                        text: item.meta-text != "" ? item.meta-text : item.size-text;
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+                    if item.custom-dir != "": GlassChip {
+                        text: "📁 " + item.custom-dir;
+                        tone: "indigo";
+                    }
+                }
+
+                // Error details
+                if is-error && item.error != "": Text {
+                    text: item.error;
+                    font-size: 11.5px;
+                    color: Theme.accent-rose;
+                    wrap: word-wrap;
+                }
+
+                // URL line
+                Text {
+                    text: item.url;
+                    font-size: 10.5px;
+                    font-family: Theme.font-mono;
+                    color: Theme.text-muted;
+                    overflow: elide;
+                }
+            }
+
+            // Right Controls (vertically centered): Inline Media Options (wide) OR Error Actions + Item Action Icons
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: 5px;
+                    alignment: center;
+
+                    if !is-error && item.has-media-options && !root.compact-media-row: HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 5px;
+                        alignment: center;
+
+                        if item.containers.length > 0: DropdownCycleButton {
+                            compact: true;
+                            width: 78px;
+                            popup-min-width: 110px;
+                            current-value: item.selected-container;
+                            options: item.containers;
+                            selected(v) => { root.select-container(item.id, v); }
+                        }
+
+                        if item.formats.length > 0: DropdownCycleButton {
+                            compact: true;
+                            width: 116px;
+                            popup-min-width: 165px;
+                            current-value: item.selected-format;
+                            options: item.formats;
+                            selected(v) => { root.select-format(item.id, v); }
+                        }
+
+                        if item.codecs.length > 0: DropdownCycleButton {
+                            compact: true;
+                            width: 82px;
+                            popup-min-width: 120px;
+                            current-value: item.selected-codec;
+                            options: item.codecs;
+                            selected(v) => { root.select-codec(item.id, v); }
+                        }
+
+                        if item.is-live: GlassButton {
+                            text: Tr.grabber-from-start;
+                            compact: true;
+                            active: item.live-from-start;
+                            clicked => { root.toggle-live-from-start(item.id, !item.live-from-start); }
+                        }
+                    }
+
+                    if is-error: HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 5px;
+                        alignment: center;
+
+                        GlassButton {
+                            text: Tr.dl-card-verify-in-app;
+                            tone: "amber";
+                            compact: true;
+                            clicked => { root.verify-in-app(item.id); }
+                        }
+
+                        if item.can-open-browser: GlassButton {
+                            text: Tr.grabber-browser-btn;
+                            compact: true;
+                            clicked => { root.open-in-browser(item.id); }
+                        }
+
+                        IconButton {
+                            btn-size: 28px;
+                            active: true;
+                            icon-commands: "M1 4v6h6 M23 20v-6h-6 M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15";
+                            clicked => { root.retry-item(item.id); }
+                        }
+                    }
+
+                    if !is-error: IconButton {
+                        btn-size: 28px;
+                        active: true;
+                        icon-commands: "M5 3l14 9-14 9V3z";
+                        clicked => { root.start-item(item.id); }
+                    }
+
+                    if !is-error: IconButton {
+                        btn-size: 28px;
+                        icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
+                        clicked => { root.set-item-folder(item.id); }
+                    }
+
+                    IconButton {
+                        btn-size: 28px;
+                        danger: true;
+                        icon-commands: "M18 6L6 18 M6 6l12 12";
+                        clicked => { root.remove-item(item.id); }
+                    }
+                }
+            }
+        }
+
+        // Compact second row for media format dropdowns on narrow panes (< 840px)
+        if !is-error && item.has-media-options && root.compact-media-row: HorizontalLayout {
+            padding-left: 64px;
+            spacing: 6px;
+            alignment: start;
+
+            if item.containers.length > 0: DropdownCycleButton {
+                horizontal-stretch: 0;
+                compact: true;
+                width: 82px;
+                popup-min-width: 110px;
+                current-value: item.selected-container;
+                options: item.containers;
+                selected(v) => { root.select-container(item.id, v); }
+            }
+
+            if item.formats.length > 0: DropdownCycleButton {
+                horizontal-stretch: 0;
+                compact: true;
+                width: 124px;
+                popup-min-width: 165px;
+                current-value: item.selected-format;
+                options: item.formats;
+                selected(v) => { root.select-format(item.id, v); }
+            }
+
+            if item.codecs.length > 0: DropdownCycleButton {
+                horizontal-stretch: 0;
+                compact: true;
+                width: 86px;
+                popup-min-width: 120px;
+                current-value: item.selected-codec;
+                options: item.codecs;
+                selected(v) => { root.select-codec(item.id, v); }
+            }
+
+            if item.is-live: GlassButton {
+                text: Tr.grabber-from-start;
+                compact: true;
+                active: item.live-from-start;
+                clicked => { root.toggle-live-from-start(item.id, !item.live-from-start); }
+            }
+        }
+    }
+}
+
+export component GrabberView inherits VerticalLayout {
+    in property <[GrabbedRow]> items: [];
+    in property <int> total-items-count: 0;
+    in property <int> ready-count: 0;
+    in property <int> selected-count: 0;
+    in property <int> error-count: 0;
+    in property <int> analyzing-count: 0;
+    in property <string> selected-size-text: "";
+    in property <string> summary-text: "";
+    in property <string> analyzing-chip-text: "";
+    in property <string> analyzing-empty-title: "";
+    in property <bool> exceeds-disk-space: false;
+    in property <string> disk-warning-text: "";
+    in property <bool> all-selected: false;
+    in property <bool> clear-armed: false;
+    in-out property <string> search-query: "";
+    in property <string> batch-quality: "";
+    in property <length> pane-width: 1000px;
+    out property <bool> search-has-focus: grab-search.has-focus;
+
+    callback search-changed(string);
+    callback apply-batch-quality(string);
+    callback sort-fastest-first;
+    callback set-folder-for-all;
+    callback retry-failed-all;
+    callback clear-errors;
+    callback toggle-select-all;
+    callback clear-all;
+    callback start-selected;
+    callback paste-from-clipboard;
+    callback open-batch-modal;
+
+    // Package callbacks
+    callback toggle-package-collapse(string);
+    callback toggle-package-select(string, bool);
+    callback start-package(string);
+    callback set-package-folder(string);
+    callback remove-package(string);
+    callback open-package-context-menu(string, length, length);
+
+    // Item callbacks
+    callback toggle-item-select(string, bool);
+    callback rename-item(string, string);
+    callback select-item-format(string, string);
+    callback select-item-container(string, string);
+    callback select-item-codec(string, string);
+    callback toggle-item-live-from-start(string, bool);
+    callback start-item(string);
+    callback set-item-folder(string);
+    callback remove-item(string);
+    callback retry-item(string);
+    callback verify-in-app(string);
+    callback open-in-browser(string);
+    callback open-item-context-menu(string, length, length);
+    callback open-stage-context-menu(length, length);
+    callback grabber-item-focus-changed(string, bool);
+    callback restore-key-focus;
+
+    public function focus-search() {
+        grab-search.focus-input();
+    }
+
+    property <bool> narrow-toolbar: root.pane-width < 760px;
+
+    spacing: 10px;
+
+    // ── Top Staging Toolbar (splits cleanly into 2 rows when narrow) ──────
+    VerticalLayout {
+        spacing: 7px;
+
+        HorizontalLayout {
+            spacing: 7px;
+            alignment: stretch;
+
+            Text {
+                text: Tr.grabber-heading;
+                font-size: 15.5px;
+                font-weight: 750;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+
+            if root.analyzing-count > 0: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlassChip {
+                    text: root.analyzing-chip-text != ""
+                        ? root.analyzing-chip-text
+                        : ("Analyzing " + root.analyzing-count + "…");
+                    tone: "cyan";
+                }
+            }
+
+            grab-search := GlassTextInput {
+                horizontal-stretch: 1;
+                min-width: 120px;
+                compact: true;
+                text <=> root.search-query;
+                placeholder: Tr.grabber-search-placeholder;
+                leading-icon-commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+                edited(q) => { root.search-changed(q); }
+            }
+
+            if !root.narrow-toolbar: DropdownCycleButton {
+                horizontal-stretch: 0;
+                compact: true;
+                width: 138px;
+                popup-min-width: 178px;
+                current-value: root.batch-quality;
+                display-label:
+                    root.batch-quality == "best"  ? Tr.grabber-batch-best :
+                    root.batch-quality == "2160p" ? Tr.grabber-batch-2160p :
+                    root.batch-quality == "1440p" ? Tr.grabber-batch-1440p :
+                    root.batch-quality == "1080p" ? Tr.grabber-batch-1080p :
+                    root.batch-quality == "720p"  ? Tr.grabber-batch-720p :
+                    root.batch-quality == "480p"  ? Tr.grabber-batch-480p :
+                    root.batch-quality == "360p"  ? Tr.grabber-batch-360p :
+                    root.batch-quality == "mp3"   ? Tr.grabber-batch-mp3 :
+                    root.batch-quality == "flac"  ? Tr.grabber-batch-flac :
+                                                    Tr.grabber-batch-quality;
+                options: ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "mp3", "flac"];
+                option-labels: [
+                    Tr.grabber-batch-best, Tr.grabber-batch-2160p, Tr.grabber-batch-1440p,
+                    Tr.grabber-batch-1080p, Tr.grabber-batch-720p, Tr.grabber-batch-480p,
+                    Tr.grabber-batch-360p, Tr.grabber-batch-mp3, Tr.grabber-batch-flac
+                ];
+                selected(v) => { root.apply-batch-quality(v); }
+            }
+
+            if !root.narrow-toolbar: GlassButton {
+                text: Tr.grabber-fastest-first;
+                compact: true;
+                clicked => { root.sort-fastest-first(); }
+            }
+
+            if !root.narrow-toolbar: GlassButton {
+                text: Tr.grabber-folder-all;
+                compact: true;
+                clicked => { root.set-folder-for-all(); }
+            }
+
+            if !root.narrow-toolbar && root.error-count > 0: GlassButton {
+                text: Tr.dl-retry-failed + " (" + root.error-count + ")";
+                tone: "amber";
+                compact: true;
+                clicked => { root.retry-failed-all(); }
+            }
+
+            if !root.narrow-toolbar && root.error-count > 0: DangerButton {
+                text: Tr.grabber-clear-errors + " (" + root.error-count + ")";
+                compact: true;
+                clicked => { root.clear-errors(); }
+            }
+        }
+
+        if root.narrow-toolbar: FlexboxLayout {
+            spacing-horizontal: 6px;
+            spacing-vertical: 6px;
+            alignment: start;
+
+            DropdownCycleButton {
+                horizontal-stretch: 0;
+                compact: true;
+                width: 138px;
+                popup-min-width: 178px;
+                current-value: root.batch-quality;
+                display-label:
+                    root.batch-quality == "best"  ? Tr.grabber-batch-best :
+                    root.batch-quality == "2160p" ? Tr.grabber-batch-2160p :
+                    root.batch-quality == "1440p" ? Tr.grabber-batch-1440p :
+                    root.batch-quality == "1080p" ? Tr.grabber-batch-1080p :
+                    root.batch-quality == "720p"  ? Tr.grabber-batch-720p :
+                    root.batch-quality == "480p"  ? Tr.grabber-batch-480p :
+                    root.batch-quality == "360p"  ? Tr.grabber-batch-360p :
+                    root.batch-quality == "mp3"   ? Tr.grabber-batch-mp3 :
+                    root.batch-quality == "flac"  ? Tr.grabber-batch-flac :
+                                                    Tr.grabber-batch-quality;
+                options: ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "mp3", "flac"];
+                option-labels: [
+                    Tr.grabber-batch-best, Tr.grabber-batch-2160p, Tr.grabber-batch-1440p,
+                    Tr.grabber-batch-1080p, Tr.grabber-batch-720p, Tr.grabber-batch-480p,
+                    Tr.grabber-batch-360p, Tr.grabber-batch-mp3, Tr.grabber-batch-flac
+                ];
+                selected(v) => { root.apply-batch-quality(v); }
+            }
+
+            GlassButton {
+                text: Tr.grabber-fastest-first;
+                compact: true;
+                clicked => { root.sort-fastest-first(); }
+            }
+
+            GlassButton {
+                text: Tr.grabber-folder-all;
+                compact: true;
+                clicked => { root.set-folder-for-all(); }
+            }
+
+            if root.error-count > 0: GlassButton {
+                text: Tr.dl-retry-failed + " (" + root.error-count + ")";
+                tone: "amber";
+                compact: true;
+                clicked => { root.retry-failed-all(); }
+            }
+
+            if root.error-count > 0: DangerButton {
+                text: Tr.grabber-clear-errors + " (" + root.error-count + ")";
+                compact: true;
+                clicked => { root.clear-errors(); }
+            }
+        }
+    }
+
+    // ── Staged Cards & Package Groups ─────────────────────────────────────
+    if items.length > 0: GlassScrollView {
+        vertical-stretch: 1;
+        content-height: grab-list.preferred-height + 12px;
+
+        // Stage background right-click target
+        TouchArea {
+            width: parent.width;
+            height: max(parent.height, grab-list.preferred-height + 12px);
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                    root.open-stage-context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
+        }
+
+        grab-list := VerticalLayout {
+            width: parent.width - 8px;
+            spacing: 8px;
+            padding-bottom: 6px;
+
+            for item in root.items: Rectangle {
+                height: item.is-pkg-header ? 44px : card-box.preferred-height;
+
+                if item.is-pkg-header: PackageHeaderCard {
+                    width: parent.width;
+                    item: item;
+                    toggle-collapse(p) => { root.toggle-package-collapse(p); }
+                    toggle-select(p, v) => { root.toggle-package-select(p, v); }
+                    start-package(p) => { root.start-package(p); }
+                    set-package-folder(p) => { root.set-package-folder(p); }
+                    remove-package(p) => { root.remove-package(p); }
+                    context-menu(p, x, y) => { root.open-package-context-menu(p, x, y); }
+                }
+
+                card-box := VerticalLayout {
+                    width: parent.width;
+                    if !item.is-pkg-header: StagedItemCard {
+                        item: item;
+                        pane-width: root.pane-width;
+                        toggle-select(id, v) => { root.toggle-item-select(id, v); }
+                        rename-item(id, n) => { root.rename-item(id, n); }
+                        select-format(id, f) => { root.select-item-format(id, f); }
+                        select-container(id, c) => { root.select-item-container(id, c); }
+                        select-codec(id, c) => { root.select-item-codec(id, c); }
+                        toggle-live-from-start(id, v) => { root.toggle-item-live-from-start(id, v); }
+                        start-item(id) => { root.start-item(id); }
+                        set-item-folder(id) => { root.set-item-folder(id); }
+                        remove-item(id) => { root.remove-item(id); }
+                        retry-item(id) => { root.retry-item(id); }
+                        verify-in-app(id) => { root.verify-in-app(id); }
+                        open-in-browser(id) => { root.open-in-browser(id); }
+                        context-menu(id, x, y) => { root.open-item-context-menu(id, x, y); }
+                        grabber-item-focus-changed(id, focused) => { root.grabber-item-focus-changed(id, focused); }
+                        restore-key-focus => { root.restore-key-focus(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Empty State ───────────────────────────────────────────────────────
+    if items.length == 0: Rectangle {
+        vertical-stretch: 1;
+
+        TouchArea {
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                    root.open-stage-context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
+        }
+
+        GlassSurface {
+            width: min(490px, parent.width - 24px);
+            height: ge-col.preferred-height + 44px;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2 - 12px);
+            surface-bg: Theme.card-bg;
+
+            ge-col := VerticalLayout {
+                padding: 22px;
+                spacing: 11px;
+                alignment: center;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 48px;
+                        height: 48px;
+                        border-radius: 14px;
+                        background: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.16 : 0.10);
+                        border-width: 1px;
+                        border-color: Theme.accent-indigo.with-alpha(0.38);
+
+                        VectorIcon {
+                            width: 22px;
+                            height: 22px;
+                            icon-color: Theme.accent-indigo;
+                            commands: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71";
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.analyzing-count > 0
+                        ? (root.analyzing-empty-title != "" ? root.analyzing-empty-title : ("Analyzing " + root.analyzing-count + " Link(s)…"))
+                        : Tr.grabber-empty-title;
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: Tr.grabber-empty-desc;
+                    font-size: 12.5px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: center;
+                    GlowButton {
+                        text: Tr.common-paste-clipboard;
+                        clicked => { root.paste-from-clipboard(); }
+                    }
+                    GlassButton {
+                        text: Tr.grabber-batch-gen-btn;
+                        clicked => { root.open-batch-modal(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Floating Bottom Batch Dock ────────────────────────────────────────
+    if total-items-count > 0: GlassSurface {
+        height: 52px;
+        corner-radius: 14px;
+        surface-bg: Theme.chrome-bg;
+        surface-border: exceeds-disk-space
+            ? Theme.accent-amber.with-alpha(0.55)
+            : Theme.border-strong;
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: Theme.shadow-soft;
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 10px;
+            spacing: 10px;
+            alignment: stretch;
+
+            VerticalLayout {
+                alignment: center;
+                GlassButton {
+                    text: root.all-selected ? Tr.grabber-deselect-all : Tr.grabber-select-all;
+                    compact: true;
+                    clicked => { root.toggle-select-all(); }
+                }
+            }
+
+            HorizontalLayout {
+                min-width: 0px;
+                horizontal-stretch: 1;
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: root.summary-text != ""
+                        ? root.summary-text
+                        : (root.selected-count + " of " + root.ready-count + " ready"
+                            + (root.selected-size-text != "" ? (" • " + root.selected-size-text) : ""));
+                    font-size: 12px;
+                    font-weight: 600;
+                    font-family: Theme.font-mono;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+
+                if root.exceeds-disk-space && root.disk-warning-text != "": VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    GlassChip {
+                        text: "⚠ " + root.disk-warning-text;
+                        tone: "rose";
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                DangerButton {
+                    text: root.clear-armed ? Tr.grabber-confirm-clear : Tr.grabber-clear;
+                    armed: root.clear-armed;
+                    compact: true;
+                    clicked => { root.clear-all(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                GlowButton {
+                    text: Tr.grabber-start-selected-prefix + root.selected-count
+                        + (root.selected-size-text != "" ? (" • " + root.selected-size-text) : "") + ")";
+                    enabled: root.selected-count > 0;
+                    warning-mode: root.exceeds-disk-space;
+                    clicked => { root.start-selected(); }
+                }
+            }
+        }
+    }
+}

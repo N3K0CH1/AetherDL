@@ -31,7 +31,7 @@ body:
     attributes:
       label: AetherDL version
       description: Shown in **Help → About AetherDL**.
-      placeholder: "e.g. 1.8.0"
+      placeholder: "e.g. 2.0.0"
     validations:
       required: true
 
@@ -97,7 +97,7 @@ body:
         - Multi-Chunk HTTP/HTTPS / Stream-First engine
         - FTP / FTPS
         - yt-dlp / Media (4K, livestream, audio extraction)
-        - "BitTorrent: libtorrent"
+        - "BitTorrent: Built-in (librqbit)"
         - "BitTorrent: qBittorrent (qbittorrent-nox)"
         - "BitTorrent: Transmission"
         - "BitTorrent: rTorrent"
@@ -106,7 +106,7 @@ body:
         - Debrid provider (AllDebrid / Real-Debrid / TorBox / Debrid-Link / Premiumize)
         - Proxy pool / Quota rotation / Reconnect
         - Host Quotas & cooldown timers
-        - Guided Browser Capture (Chromium CDP / WebKitGTK)
+        - Guided Browser Capture (Chromium / Edge CDP)
         - LinkGrabber / Deep Scan / Batch patterns
         - Archive extraction / Archive Passwords
         - UI / UX / Theme (Dark Obsidian / Light Pearl)
@@ -172,12 +172,11 @@ body:
       label: Relevant dependency versions (optional)
       description: Fill in whichever apply.
       placeholder: |
-        Python: 3.13.1
+        aether-dl --version: 2.0.0
         yt-dlp: 2026.11.30
         ffmpeg: 7.1
-        libtorrent / qbittorrent-nox / transmission / rtorrent / aria2c: ...
-        WebKitGTK: 2.50
-        Chromium (capture): ...
+        qbittorrent-nox / transmission / rtorrent / aria2c: ...
+        Chromium / Edge (capture): ...
       render: text
     validations:
       required: false

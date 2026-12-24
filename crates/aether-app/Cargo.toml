@@ -1,0 +1,36 @@
+[package]
+name = "aether-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aether-dl"
+path = "src/main.rs"
+
+[dependencies]
+aether-core = { workspace = true }
+aether-i18n = { workspace = true }
+aether-resolvers = { workspace = true }
+aether-capture = { workspace = true }
+aether-engine = { workspace = true }
+slint = { workspace = true }
+tiny-skia = { workspace = true }
+tokio = { workspace = true }
+rfd = { workspace = true }
+arboard = { workspace = true }
+clap = { workspace = true }
+parking_lot = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+chrono = { workspace = true }
+
+[build-dependencies]
+slint-build = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

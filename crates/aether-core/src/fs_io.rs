@@ -1,0 +1,837 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Portions contributed by flychscake under the MIT License — see LICENSE and NOTICE.
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply to N3K0CH1's work — see NOTICE.
+
+//! Cross-platform parallel random-access disk I/O, preallocation, Windows long paths,
+//! AV-lock retry helpers, disk-space checks, and SHA-256 verification.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use crate::security::{extract_compound_ext, sanitize_filename};
+
+pub const DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+const WIN_LOCK_RETRIES_MS: &[u64] = &[20, 40, 80, 150, 250];
+
+/// Lexically normalize `.` and `..` components without hitting the filesystem
+/// (required before prepending Windows `\\?\` extended-length prefixes, which bypass Win32 normalization).
+pub fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => parts.push(comp),
+            },
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        PathBuf::from(".")
+    } else {
+        let mut out = PathBuf::new();
+        for p in parts {
+            out.push(p.as_os_str());
+        }
+        out
+    }
+}
+
+/// Convert a path to Windows extended-length `\\?\` form when needed (`>= 235` chars).
+#[cfg(windows)]
+pub fn win_long_fs_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\?\") || s.len() < 235 {
+        return path.to_path_buf();
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let normalized = lexical_normalize_path(&abs);
+    let abs_str = normalized.to_string_lossy().replace('/', r"\");
+    if abs_str.starts_with(r"\\?\") {
+        PathBuf::from(abs_str)
+    } else if let Some(rest) = abs_str.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{rest}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{abs_str}"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn win_long_fs_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Strip `\\?\` / `\\?\UNC\` prefix before passing paths to Windows Shell APIs (`explorer.exe`).
+pub fn strip_win_long_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Write `buf` completely at `offset` without mutating the file cursor (safe for parallel chunks!).
+pub fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !buf.is_empty() {
+            match file.write_at(buf, offset) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short 0-byte pwrite",
+                    ));
+                }
+                Ok(n) => {
+                    offset += n as u64;
+                    buf = &buf[n..];
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            match file.seek_write(buf, offset) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short 0-byte seek_write",
+                    ));
+                }
+                Ok(n) => {
+                    offset += n as u64;
+                    buf = &buf[n..];
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Read up to `buf.len()` bytes at `offset` without mutating the file cursor.
+pub fn pread_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        loop {
+            match file.read_at(buf, offset) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        loop {
+            match file.seek_read(buf, offset) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+}
+
+/// Fast OS-assisted preallocation:
+/// - Linux: `fallocate(FALLOC_FL_KEEP_SIZE)` for single-stream or `mode=0` for multi-chunk
+/// - Windows NTFS: marks sparse (`FSCTL_SET_SPARSE`) before `set_len` to avoid VDL zero-fill stalls
+pub fn fast_preallocate(file: &File, size: u64, keep_size: bool) -> io::Result<()> {
+    if size == 0 {
+        if !keep_size && file.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            file.set_len(0)?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mode = if keep_size { libc::FALLOC_FL_KEEP_SIZE } else { 0 };
+        if let Ok(len64) = libc::off64_t::try_from(size) {
+            let rc = unsafe { libc::fallocate64(file.as_raw_fd(), mode, 0, len64) };
+            if rc == 0 {
+                if !keep_size && file.metadata().map(|m| m.len() > size).unwrap_or(false) {
+                    file.set_len(size)?;
+                }
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOSPC) {
+                return Err(err);
+            }
+        }
+        if !keep_size {
+            file.set_len(size)?;
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        if !keep_size {
+            file.set_len(size)?;
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        let handle = file.as_raw_handle() as HANDLE;
+        let mut bytes_ret: u32 = 0;
+        unsafe {
+            let _ = DeviceIoControl(
+                handle,
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_ret,
+                std::ptr::null_mut(),
+            );
+        }
+        if !keep_size {
+            file.set_len(size)?;
+        }
+        Ok(())
+    }
+}
+
+/// Return true if an `io::Error` represents insufficient disk space (`ENOSPC` / `ERROR_DISK_FULL`).
+pub fn is_enospc(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ENOSPC) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(112) | Some(39)) {
+        return true;
+    }
+    false
+}
+
+/// Query free and total bytes on the filesystem containing `dir` (walking up to nearest existing ancestor).
+pub fn disk_usage(dir: &Path) -> io::Result<(u64, u64)> {
+    let mut probe = dir.to_path_buf();
+    while !win_long_fs_path(&probe).exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    if probe.as_os_str().is_empty() {
+        probe = PathBuf::from(".");
+    }
+    let probe_path = win_long_fs_path(&probe);
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let cstr = CString::new(probe_path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let frsize = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        let free = (stat.f_bavail as u64).saturating_mul(frsize);
+        let total = (stat.f_blocks as u64).saturating_mul(frsize);
+        Ok((free, total))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let wide: Vec<u16> = probe_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((free_avail, total_bytes))
+    }
+}
+
+/// Real on-disk allocated bytes for an existing file (accounts for sparse/preallocated files).
+pub fn allocated_bytes(path: &Path) -> u64 {
+    let p = win_long_fs_path(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&p)
+            .map(|m| m.blocks().saturating_mul(512))
+            .unwrap_or(0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError, NO_ERROR};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetCompressedFileSizeW, INVALID_FILE_SIZE,
+        };
+        let wide: Vec<u16> = p
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut high: u32 = 0;
+        let (low, err) = unsafe {
+            SetLastError(NO_ERROR);
+            let low = GetCompressedFileSizeW(wide.as_ptr(), &mut high);
+            let err = GetLastError();
+            (low, err)
+        };
+        if low == INVALID_FILE_SIZE && err != NO_ERROR {
+            fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+        } else {
+            ((high as u64) << 32) | (low as u64)
+        }
+    }
+}
+
+/// Ensure the filesystem containing `dir` has enough free space (`needed - already_alloc + 64 MiB`).
+pub fn ensure_disk_space(dir: &Path, needed_bytes: u64, existing_part: Option<&Path>) -> Result<(), String> {
+    if needed_bytes == 0 {
+        return Ok(());
+    }
+    let already = existing_part.map(allocated_bytes).unwrap_or(0);
+    let net_needed = needed_bytes
+        .saturating_sub(already)
+        .saturating_add(DISK_HEADROOM_BYTES);
+    if let Ok((free, _)) = disk_usage(dir)
+        && free < net_needed {
+            return Err(format!(
+                "Insufficient disk space: need {} more, only {} free",
+                format_bytes(net_needed),
+                format_bytes(free)
+            ));
+        }
+    Ok(())
+}
+
+/// Open a file with Windows Defender / sharing-violation retries.
+pub fn open_with_retry(path: &Path, opts: &OpenOptions) -> io::Result<File> {
+    let p = win_long_fs_path(path);
+    let mut last_err = None;
+    for (idx, delay) in std::iter::once(&0u64)
+        .chain(WIN_LOCK_RETRIES_MS.iter())
+        .enumerate()
+    {
+        if idx > 0 {
+            thread::sleep(Duration::from_millis(*delay));
+        }
+        match opts.open(&p) {
+            Ok(f) => return Ok(f),
+            Err(e) if is_transient_win_lock(&e) => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("failed to open file")))
+}
+
+/// Atomically replace `dst` with `src`, retrying transient Windows AV locks.
+pub fn safe_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    let s = win_long_fs_path(src);
+    let d = win_long_fs_path(dst);
+    let mut last_err = None;
+    for (idx, delay) in std::iter::once(&0u64)
+        .chain(WIN_LOCK_RETRIES_MS.iter())
+        .enumerate()
+    {
+        if idx > 0 {
+            thread::sleep(Duration::from_millis(*delay));
+        }
+        match fs::rename(&s, &d) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_win_lock(&e) => {
+                // Never unlink `dst` here — if `src` is locked by AV, unlinking `dst`
+                // would destroy an existing destination file. Clearing read-only on `dst`
+                // is non-destructive while `fs::rename` (MoveFileExW REPLACE_EXISTING) retries.
+                let _ = clear_readonly(&d);
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("failed to replace file")))
+}
+
+/// Return true when `meta` describes a Windows directory symlink or NTFS junction
+/// (name-surrogate directory reparse point), which requires `RemoveDirectoryW`
+/// (`fs::remove_dir`) rather than `DeleteFileW` (`fs::remove_file`).
+///
+/// Rust's `FileType::is_symlink()` checks `IsReparseTagNameSurrogate`, returning `true` for
+/// both directory symlinks and NTFS junctions while returning `false` for real directories
+/// (including Windows OneDrive / Cloud Files / ProjFS non-surrogate reparse directories).
+#[cfg(windows)]
+fn is_win_dir_reparse_link(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 && meta.file_type().is_symlink()
+}
+
+/// Remove a file or symlink/junction if it exists, retrying transient Windows AV locks.
+///
+/// On Windows, directory symlinks and NTFS junctions carry `FILE_ATTRIBUTE_DIRECTORY`
+/// and must be removed via `fs::remove_dir` (`RemoveDirectoryW`) rather than
+/// `fs::remove_file` (`DeleteFileW`); real non-reparse directories are never removed
+/// via `fs::remove_dir`.
+pub fn safe_unlink(path: &Path) -> io::Result<()> {
+    let p = win_long_fs_path(path);
+    let mut last_err = None;
+    for (idx, delay) in std::iter::once(&0u64)
+        .chain(WIN_LOCK_RETRIES_MS.iter())
+        .enumerate()
+    {
+        if idx > 0 {
+            thread::sleep(Duration::from_millis(*delay));
+        }
+        #[cfg(windows)]
+        let res = match fs::symlink_metadata(&p) {
+            Ok(meta) if is_win_dir_reparse_link(&meta) => fs::remove_dir(&p),
+            Ok(meta) if meta.is_dir() => {
+                return match fs::remove_file(&p) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                };
+            }
+            Ok(_) => fs::remove_file(&p),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => fs::remove_file(&p),
+        };
+        #[cfg(not(windows))]
+        let res = fs::remove_file(&p);
+
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_transient_win_lock(&e) => {
+                let _ = clear_readonly(&p);
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("failed to unlink file")))
+}
+
+/// Recursively remove a directory tree without following symlinks and clearing read-only bits.
+pub fn safe_rmtree(path: &Path) -> io::Result<()> {
+    let p = win_long_fs_path(path);
+    let meta = match fs::symlink_metadata(&p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return safe_unlink(&p);
+    }
+    make_tree_writable_no_follow(&p);
+    let mut last_err = None;
+    for (idx, delay) in std::iter::once(&0u64)
+        .chain(WIN_LOCK_RETRIES_MS.iter())
+        .enumerate()
+    {
+        if idx > 0 {
+            thread::sleep(Duration::from_millis(*delay));
+        }
+        match fs::remove_dir_all(&p) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_transient_win_lock(&e) || e.kind() == io::ErrorKind::PermissionDenied => {
+                make_tree_writable_no_follow(&p);
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("failed to remove directory")))
+}
+
+fn make_tree_writable_no_follow(dir: &Path) {
+    let _ = clear_readonly(dir);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let ep = win_long_fs_path(&entry.path());
+        let Ok(meta) = fs::symlink_metadata(&ep) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let _ = safe_unlink(&ep);
+        } else if meta.is_dir() {
+            make_tree_writable_no_follow(&ep);
+        } else {
+            let _ = clear_readonly(&ep);
+        }
+    }
+}
+
+fn clear_readonly(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut perms = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = perms.mode();
+        let add = if meta.is_dir() { 0o700 } else { 0o600 };
+        perms.set_mode(mode | add);
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+    }
+    fs::set_permissions(path, perms)
+}
+
+fn is_transient_win_lock(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33))
+            || err.kind() == io::ErrorKind::PermissionDenied
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Set restrictive `0o600` (file) or `0o700` (dir) permissions on POSIX.
+pub fn enforce_private_permissions(path: &Path, is_dir: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if is_dir { 0o700 } else { 0o600 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, is_dir);
+    }
+}
+
+/// Choose a unique target filename in `dir` that collides neither with an existing file nor `.aetherpart`.
+pub fn unique_target_filename(dir: &Path, desired: &str) -> String {
+    let base = sanitize_filename(desired);
+    let candidate = dir.join(&base);
+    let part = part_path(&candidate);
+    if !win_long_fs_path(&candidate).exists() && !win_long_fs_path(&part).exists() {
+        return base;
+    }
+    let ext = extract_compound_ext(&base);
+    let stem = &base[..base.len() - ext.len()];
+    for n in 1u32..10_000 {
+        let suffix = format!(" ({n}){ext}");
+        let max_stem = 215usize.saturating_sub(suffix.len());
+        let mut end = max_stem.min(stem.len());
+        while end > 0 && !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        let name = format!("{}{suffix}", &stem[..end]);
+        let p = dir.join(&name);
+        if !win_long_fs_path(&p).exists() && !win_long_fs_path(&part_path(&p)).exists() {
+            return name;
+        }
+    }
+    base
+}
+
+/// Return the `.aetherpart` companion path for a target file.
+pub fn part_path(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".aetherpart");
+    PathBuf::from(os)
+}
+
+/// Compute lowercase hex SHA-256 of a file using streaming 1 MiB reads.
+pub fn compute_file_sha256(path: &Path) -> io::Result<String> {
+    let mut file = File::open(win_long_fs_path(path))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Human-friendly binary byte formatting matching AetherDL UI (`1.8 GB`, `40.5 MB`, `0 B`).
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB", "PB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else if val >= 10.0 {
+        format!("{val:.1} {}", UNITS[idx])
+    } else {
+        format!("{val:.2} {}", UNITS[idx])
+    }
+}
+
+pub fn format_speed(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.0 {
+        return "0 B/s".into();
+    }
+    format!("{}/s", format_bytes(bps as u64))
+}
+
+pub fn format_eta(seconds: u64) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    let h = seconds / 3600;
+    let m = (seconds % 3600) / 60;
+    let s = seconds % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn pwrite_and_pread_random_offsets() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("chunk.bin");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&p)
+            .unwrap();
+        fast_preallocate(&file, 65536, false).unwrap();
+        pwrite_all(&file, 4096, b"AetherDL-2.0").unwrap();
+        pwrite_all(&file, 0, b"HEAD").unwrap();
+        let mut buf = [0u8; 12];
+        assert_eq!(pread_at(&file, 4096, &mut buf).unwrap(), 12);
+        assert_eq!(&buf, b"AetherDL-2.0");
+        let hash = compute_file_sha256(&p).unwrap();
+        assert_eq!(hash.len(), 64);
+    }
+
+    #[test]
+    fn fast_preallocate_truncates_oversized_file_and_respects_keep_size() {
+        let dir = tempdir().unwrap();
+
+        // 1. Pre-existing 64 KiB file shrunk to 16 KiB with keep_size = false
+        let p = dir.path().join("oversized.bin");
+        fs::write(&p, vec![0xABu8; 64 * 1024]).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&p)
+            .unwrap();
+        fast_preallocate(&file, 16 * 1024, false).unwrap();
+        assert_eq!(
+            file.metadata().unwrap().len(),
+            16 * 1024,
+            "fast_preallocate(..., false) must shrink oversized files to exact target size"
+        );
+
+        // 2. Growing 16 KiB -> 48 KiB with keep_size = false sets exact length
+        fast_preallocate(&file, 48 * 1024, false).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 48 * 1024);
+
+        // 3. keep_size = true must neither shrink an existing 48 KiB file nor grow a 0-byte file
+        fast_preallocate(&file, 16 * 1024, true).unwrap();
+        assert_eq!(
+            file.metadata().unwrap().len(),
+            48 * 1024,
+            "fast_preallocate(..., true) must not shrink reported file length"
+        );
+
+        // 4. Shrinking to 0 with keep_size = false truncates cleanly
+        fast_preallocate(&file, 0, false).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+
+        let empty_p = dir.path().join("keep_size_empty.bin");
+        let empty_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&empty_p)
+            .unwrap();
+        fast_preallocate(&empty_file, 16 * 1024, true).unwrap();
+        assert_eq!(
+            empty_file.metadata().unwrap().len(),
+            0,
+            "fast_preallocate(..., true) on empty file must preserve 0 logical length"
+        );
+    }
+
+    #[test]
+    fn safe_rmtree_removes_readonly_and_symlinks_without_following() {
+        let dir = tempdir().unwrap();
+        let victim = dir.path().join("outside.txt");
+        fs::write(&victim, b"keep-me").unwrap();
+        let target = dir.path().join("tree");
+        fs::create_dir_all(&target).unwrap();
+        let ro = target.join("ro.txt");
+        fs::write(&ro, b"readonly").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            symlink(&victim, target.join("link")).unwrap();
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        safe_rmtree(&target).unwrap();
+        assert!(!target.exists());
+        assert!(victim.exists(), "outside symlink target must survive");
+    }
+
+    #[test]
+    fn lexical_normalize_collapses_dot_and_dotdot() {
+        assert_eq!(
+            lexical_normalize_path(Path::new("/a/b/./c/../d")),
+            PathBuf::from("/a/b/d")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("/../../x/./y")),
+            PathBuf::from("/x/y")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("foo/bar/../baz")),
+            PathBuf::from("foo/baz")
+        );
+    }
+
+    #[test]
+    fn disk_usage_handles_empty_and_nonexistent_relative_paths() {
+        let (_free_empty, total_empty) = disk_usage(Path::new("")).unwrap();
+        assert!(total_empty > 0, "expected total > 0 for empty path");
+        let (_free_rel, total_rel) =
+            disk_usage(Path::new("nonexistent_relative_dir_xyz")).unwrap();
+        assert!(
+            total_rel > 0,
+            "expected total > 0 for nonexistent relative path"
+        );
+    }
+
+    #[test]
+    fn safe_unlink_refuses_real_directory_and_removes_directory_symlinks_safely() {
+        let dir = tempdir().unwrap();
+        let real_dir = dir.path().join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let keep = real_dir.join("keep.txt");
+        fs::write(&keep, b"must-survive").unwrap();
+
+        // Real non-reparse directories MUST NOT be removed by safe_unlink
+        assert!(safe_unlink(&real_dir).is_err());
+        assert!(real_dir.is_dir());
+        assert!(keep.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir_link = dir.path().join("dir_link");
+            symlink(&real_dir, &dir_link).unwrap();
+            safe_unlink(&dir_link).unwrap();
+            assert!(fs::symlink_metadata(&dir_link).is_err());
+            assert!(keep.is_file(), "directory symlink target must survive safe_unlink");
+
+            let tree = dir.path().join("tree_with_dir_link");
+            fs::create_dir_all(&tree).unwrap();
+            symlink(&real_dir, tree.join("nested_dir_link")).unwrap();
+            safe_rmtree(&tree).unwrap();
+            assert!(!tree.exists());
+            assert!(keep.is_file(), "directory symlink target must survive safe_rmtree");
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_dir;
+            let dir_link = dir.path().join("dir_link");
+            if symlink_dir(&real_dir, &dir_link).is_ok() {
+                safe_unlink(&dir_link).unwrap();
+                assert!(fs::symlink_metadata(&dir_link).is_err());
+                assert!(keep.is_file(), "directory symlink target must survive safe_unlink");
+
+                let tree = dir.path().join("tree_with_dir_link");
+                fs::create_dir_all(&tree).unwrap();
+                if symlink_dir(&real_dir, tree.join("nested_dir_link")).is_ok() {
+                    safe_rmtree(&tree).unwrap();
+                    assert!(!tree.exists());
+                    assert!(keep.is_file(), "directory symlink target must survive safe_rmtree");
+                }
+            }
+        }
+    }
+}

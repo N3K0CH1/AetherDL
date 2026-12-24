@@ -14,21 +14,17 @@ mkdir -p "$ICON_DIR" "$APP_DIR"
 
 cp "$SCRIPT_DIR/assets/aether-dl.svg" "$ICON_DIR/${APP_ID}.svg"
 cp "$SCRIPT_DIR/assets/aether-dl.svg" "$ICON_DIR/aether-dl.svg"
-SRCASSETS="$SCRIPT_DIR/assets"
 for s in 16 32 48 64 96 128 256 512; do
   mkdir -p "$ICON_ROOT/${s}x${s}/apps"
-  cp "$SRCASSETS/icons/${s}.png" "$ICON_ROOT/${s}x${s}/apps/${APP_ID}.png"
+  cp "$SCRIPT_DIR/assets/icons/${s}.png" "$ICON_ROOT/${s}x${s}/apps/${APP_ID}.png"
 done
 rm -f "$ICON_ROOT/icon-theme.cache"
 command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
 
-# Remove legacy duplicate desktop entry if present
 rm -f "$APP_DIR/aether-dl.desktop"
 
 escape_desktop_exec() {
-  # FreeDesktop Desktop Entry Spec requires two-pass escaping for quoted Exec args:
-  # GLib.KeyFile unescapes \\ -> \ first, then Exec unescapes \", \$, \`, \\ inside quotes.
   local s="$1"
   local bs='\'
   local dq='"'
@@ -48,11 +44,11 @@ cat > "$APP_DIR/${APP_ID}.desktop" <<EOF
 Type=Application
 Name=AetherDL
 GenericName=Download Manager
-Comment=Universal Linux Download Manager
+Comment=Universal Download Manager
 Exec="$EXEC_PATH_ESC" %U
 Icon=$APP_ID
 Terminal=false
-Categories=Network;FileTransfer;GTK;
+Categories=Network;FileTransfer;
 MimeType=application/x-bittorrent;x-scheme-handler/magnet;
 Keywords=download;downloader;yt-dlp;youtube;torrent;jdownloader;
 X-GNOME-UsesNotifications=true

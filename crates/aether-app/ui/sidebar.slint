@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+// Left Glass Navigation Sidebar, Category Grid, Sparkline & Clipboard Dock
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { GlassSurface, VectorIcon, KeyCap, GlassSwitch } from "widgets.slint";
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-commands;
+    in property <bool> active: false;
+    in property <int> badge-count: 0;
+    in property <string> badge-tone: "neutral"; // neutral | cyan | amber
+    callback clicked;
+
+    height: 36px;
+    border-radius: 10px;
+    background: active
+        ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.16 : 0.12)
+        : (ta.has-hover ? Theme.pill-bg : transparent);
+    border-width: 1px;
+    border-color: active
+        ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.45 : 0.36)
+        : transparent;
+
+    animate background, border-color { duration: 130ms; }
+
+    // Left vertical neon bar when active
+    if active: Rectangle {
+        x: 2px;
+        y: 8px;
+        width: 3px;
+        height: parent.height - 16px;
+        border-radius: 2px;
+        background: Theme.accent-cyan;
+    }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 9px;
+        spacing: 9px;
+        alignment: stretch;
+
+        VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                width: 15px;
+                height: 15px;
+                icon-color: active ? Theme.accent-cyan : Theme.text-secondary;
+                commands: root.icon-commands;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 12.5px;
+            font-weight: active ? 650 : 520;
+            color: active ? Theme.text-primary : Theme.text-secondary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        if badge-count > 0: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 19px;
+                min-width: 21px;
+                border-radius: 10px;
+                background:
+                    badge-tone == "cyan"  ? Theme.chip-bg("cyan") :
+                    badge-tone == "amber" ? Theme.chip-bg("amber") :
+                                            Theme.pill-bg;
+                border-width: 1px;
+                border-color:
+                    badge-tone == "cyan"  ? Theme.chip-border("cyan") :
+                    badge-tone == "amber" ? Theme.chip-border("amber") :
+                                            Theme.border-card;
+
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    alignment: center;
+                    Text {
+                        text: root.badge-count;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                        font-family: Theme.font-mono;
+                        color:
+                            badge-tone == "cyan"  ? Theme.accent-cyan :
+                            badge-tone == "amber" ? Theme.accent-amber :
+                                                    Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component CategoryChipRow inherits Rectangle {
+    in property <string> label;
+    in property <int> count: 0;
+    in property <color> dot-color: Theme.accent-indigo;
+    in property <bool> active: false;
+    callback clicked;
+
+    height: 27px;
+    border-radius: 8px;
+    background: active
+        ? Theme.pill-hover
+        : (ta.has-hover ? Theme.pill-bg : transparent);
+    border-width: 1px;
+    border-color: active ? Theme.border-strong : transparent;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 7px;
+        spacing: 6px;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.dot-color;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 11.5px;
+            font-weight: active ? 650 : 500;
+            color: active ? Theme.text-primary : Theme.text-secondary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.count;
+            font-size: 10.5px;
+            font-weight: 600;
+            font-family: Theme.font-mono;
+            color: active ? Theme.text-primary : Theme.text-muted;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Sidebar inherits GlassSurface {
+    in property <bool> narrow-mode: false;
+    in property <string> active-view: "downloads";
+    in property <string> active-category: "all";
+
+    // Nav counts
+    in property <int> downloads-count: 0;
+    in property <int> grabber-count: 0;
+    in property <int> history-count: 0;
+    in property <int> quota-cooldown-count: 0;
+
+    // Category counts
+    in property <int> cat-all-count: 0;
+    in property <int> cat-video-count: 0;
+    in property <int> cat-audio-count: 0;
+    in property <int> cat-archive-count: 0;
+    in property <int> cat-software-count: 0;
+    in property <int> cat-document-count: 0;
+    in property <int> cat-image-count: 0;
+    in property <int> cat-other-count: 0;
+
+    // Live Throughput sparkline dock
+    in property <bool> show-speed-graph: true;
+    in property <string> current-speed-text: "0 B/s";
+    in property <string> active-queued-text: "0 active • 0 queued";
+    in property <string> peak-speed-text: "Peak: 0 B/s";
+    in property <image> sparkline-image;
+
+    // Clipboard Watch
+    in property <bool> clipboard-monitor: true;
+
+    callback open-command-palette;
+    callback select-view(string);
+    callback select-category(string);
+    callback toggle-clipboard(bool);
+
+    width: narrow-mode ? 210px : 232px;
+    surface-bg: Theme.chrome-bg;
+    surface-border: Theme.border-chrome;
+    corner-radius: Theme.radius-lg;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        // ── Command Palette Trigger ───────────────────────────────────────
+        Rectangle {
+            height: 34px;
+            border-radius: 10px;
+            background: cmd-ta.has-hover ? Theme.pill-hover : Theme.input-bg;
+            border-width: 1px;
+            border-color: cmd-ta.has-hover ? Theme.border-strong : Theme.border-card;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 7px;
+                spacing: 7px;
+
+                VerticalLayout {
+                    alignment: center;
+                    VectorIcon {
+                        width: 14px;
+                        height: 14px;
+                        icon-color: Theme.text-muted;
+                        commands: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.35-4.35";
+                    }
+                }
+
+                Text {
+                    text: Tr.cmd-trigger-label;
+                    font-size: 12px;
+                    font-weight: 520;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    KeyCap { text: "Ctrl+K"; }
+                }
+            }
+
+            cmd-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open-command-palette(); }
+            }
+        }
+
+        // ── Scrollable Middle Navigation Area ─────────────────────────────
+        Flickable {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: nav-body.preferred-height;
+
+            nav-body := VerticalLayout {
+                width: parent.width;
+                spacing: 4px;
+
+                // TRANSFERS section
+                Text {
+                    text: Tr.sidebar-transfers;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 0.9px;
+                    color: Theme.text-muted;
+                    height: 20px;
+                    vertical-alignment: bottom;
+                }
+
+                NavItem {
+                    label: Tr.nav-downloads;
+                    icon-commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3";
+                    active: root.active-view == "downloads";
+                    badge-count: root.downloads-count;
+                    badge-tone: "neutral";
+                    clicked => { root.select-view("downloads"); }
+                }
+
+                NavItem {
+                    label: Tr.nav-grabber;
+                    icon-commands: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71";
+                    active: root.active-view == "grabber";
+                    badge-count: root.grabber-count;
+                    badge-tone: "cyan";
+                    clicked => { root.select-view("grabber"); }
+                }
+
+                NavItem {
+                    label: Tr.nav-history;
+                    icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 6v6l4 2";
+                    active: root.active-view == "history";
+                    badge-count: root.history-count;
+                    badge-tone: "neutral";
+                    clicked => { root.select-view("history"); }
+                }
+
+                // SYSTEM section
+                Text {
+                    text: Tr.sidebar-system;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 0.9px;
+                    color: Theme.text-muted;
+                    height: 24px;
+                    vertical-alignment: bottom;
+                }
+
+                NavItem {
+                    label: Tr.nav-quotas;
+                    icon-commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z M12 8v4 M12 16h.01";
+                    active: root.active-view == "quotas";
+                    badge-count: root.quota-cooldown-count;
+                    badge-tone: "amber";
+                    clicked => { root.select-view("quotas"); }
+                }
+
+                NavItem {
+                    label: Tr.nav-settings;
+                    icon-commands: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
+                    active: root.active-view == "settings";
+                    badge-count: 0;
+                    clicked => { root.select-view("settings"); }
+                }
+
+                // CATEGORIES 2-col grid
+                Text {
+                    text: Tr.sidebar-categories;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 0.9px;
+                    color: Theme.text-muted;
+                    height: 26px;
+                    vertical-alignment: bottom;
+                }
+
+                CategoryChipRow {
+                    label: Tr.cat-all;
+                    count: root.cat-all-count;
+                    dot-color: Theme.accent-indigo;
+                    active: root.active-category == "all";
+                    clicked => { root.select-category("all"); }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    CategoryChipRow {
+                        horizontal-stretch: 1;
+                        label: Tr.cat-video;
+                        count: root.cat-video-count;
+                        dot-color: Theme.accent-pink;
+                        active: root.active-category == "video";
+                        clicked => { root.select-category("video"); }
+                    }
+                    CategoryChipRow {
+                        horizontal-stretch: 1;
+                        label: Tr.cat-audio;
+                        count: root.cat-audio-count;
+                        dot-color: Theme.accent-purple;
+                        active: root.active-category == "audio";
+                        clicked => { root.select-category("audio"); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    CategoryChipRow {
+                        horizontal-stretch: 1;
+                        label: Tr.cat-archive;
+                        count: root.cat-archive-count;
+                        dot-color: Theme.accent-indigo;
+                        active: root.active-category == "archive";
+                        clicked => { root.select-category("archive"); }
+                    }
+                    CategoryChipRow {
+                        horizontal-stretch: 1;
+                        label: Tr.cat-software;
+                        count: root.cat-software-count;
+                        dot-color: Theme.accent-cyan;
+                        active: root.active-category == "software";
+                        clicked => { root.select-category("software"); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    CategoryChipRow {
+                        horizontal-stretch: 1;
+                        label: Tr.cat-document;
+                        count: root.cat-document-count;
+                        dot-color: Theme.accent-amber;
+                        active: root.active-category == "document";
+                        clicked => { root.select-category("document"); }
+                    }
+                    CategoryChipRow {
+                        horizontal-stretch: 1;
+                        label: Tr.cat-image;
+                        count: root.cat-image-count;
+                        dot-color: Theme.accent-emerald;
+                        active: root.active-category == "image";
+                        clicked => { root.select-category("image"); }
+                    }
+                }
+
+                CategoryChipRow {
+                    label: Tr.cat-other;
+                    count: root.cat-other-count;
+                    dot-color: Theme.text-muted;
+                    active: root.active-category == "other";
+                    clicked => { root.select-category("other"); }
+                }
+            }
+        }
+
+        // ── Bottom Dock: Live Throughput Sparkline ────────────────────────
+        if show-speed-graph: Rectangle {
+            border-radius: 12px;
+            background: Theme.card-bg;
+            border-width: 1px;
+            border-color: Theme.border-card;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    Text {
+                        text: Tr.widget-live-throughput;
+                        font-size: 9.5px;
+                        font-weight: 700;
+                        letter-spacing: 0.7px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.current-speed-text;
+                        font-size: 11.5px;
+                        font-weight: 750;
+                        font-family: Theme.font-mono;
+                        color: Theme.accent-cyan;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Rust tiny-skia rendered sparkline image
+                Rectangle {
+                    height: 46px;
+                    border-radius: 7px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: Theme.divider;
+                    clip: true;
+
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.sparkline-image;
+                        image-fit: fill;
+                    }
+                }
+
+                HorizontalLayout {
+                    Text {
+                        text: root.active-queued-text;
+                        font-size: 10px;
+                        color: Theme.text-muted;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.peak-speed-text;
+                        font-size: 10px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-secondary;
+                    }
+                }
+            }
+        }
+
+        // ── Bottom Dock: Clipboard Watch Card ─────────────────────────────
+        Rectangle {
+            height: 48px;
+            border-radius: 12px;
+            background: Theme.card-bg;
+            border-width: 1px;
+            border-color: clipboard-monitor
+                ? Theme.accent-emerald.with-alpha(Theme.dark-mode ? 0.35 : 0.28)
+                : Theme.border-card;
+
+            HorizontalLayout {
+                padding-left: 11px;
+                padding-right: 10px;
+                spacing: 9px;
+                alignment: stretch;
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: clipboard-monitor ? Theme.accent-emerald : Theme.text-muted;
+                        drop-shadow-blur: clipboard-monitor ? (8px * Theme.glow-strength) : 0px;
+                        drop-shadow-color: Theme.accent-emerald;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 1px;
+                    Text {
+                        text: Tr.sidebar-clip-watch;
+                        font-size: 12px;
+                        font-weight: 650;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: clipboard-monitor ? Tr.sidebar-clip-active : Tr.sidebar-clip-paused;
+                        font-size: 10.5px;
+                        color: clipboard-monitor ? Theme.accent-emerald : Theme.text-muted;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    GlassSwitch {
+                        checked: root.clipboard-monitor;
+                        toggled(val) => { root.toggle-clipboard(val); }
+                    }
+                }
+            }
+        }
+    }
+}

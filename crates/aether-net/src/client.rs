@@ -1,0 +1,2667 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+//! `wreq` HTTP/HTTPS client factory with Chrome 136 TLS + HTTP/2 impersonation, manual
+//! SSRF-hardened redirect following, RFC 6265 cookie jar propagation, coherent
+//! `Sec-Fetch-Site` headers, HTTP probing (`HEAD` -> `Range: bytes=0-0` -> `GET`),
+//! anti-bot challenge detection, and Chrome-TLS host TTL cache.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use aether_core::proxy::normalize_proxy_url;
+use aether_core::security::{
+    can_forward_cookies, cookie_domain_matches, cookie_path_matches, is_internal_host,
+    is_internal_ip, is_loopback_host, is_loopback_ip, is_loopback_url, is_public_suffix,
+    normalize_host_dots, parse_legacy_ipv4, redact_proxy_secrets, registrable_domain,
+    sanitize_filename, validate_http_redirect,
+};
+use futures::StreamExt;
+use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::{Method, StatusCode};
+use parking_lot::Mutex;
+use percent_encoding::percent_decode_str;
+use regex::Regex;
+use url::Url;
+use wreq_util::{Emulation, Platform, Profile};
+
+use crate::{NetError, NetResult, DEFAULT_USER_AGENT, MAX_REDIRECT_HOPS};
+
+const CHROME_TLS_CACHE_DEFAULT_TTL_SECS: u64 = 1800;
+const CHROME_TLS_CACHE_CAP: usize = 128;
+
+const NAV_ONLY_HEADER_KEYS: &[&str] = &[
+    "sec-fetch-user",
+    "upgrade-insecure-requests",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+];
+
+// ── Chrome-TLS Host TTL Cache (1800s TTL, cap 128) ─────────────────────────────────────────
+
+struct ChromeTlsCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, Instant>,
+}
+
+impl ChromeTlsCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::with_capacity(CHROME_TLS_CACHE_CAP),
+            entries: HashMap::with_capacity(CHROME_TLS_CACHE_CAP),
+        }
+    }
+
+    fn normalize_key(host_or_url: &str) -> String {
+        let s = host_or_url.trim();
+        if s.is_empty() {
+            return String::new();
+        }
+        if s.contains("://") {
+            Url::parse(s)
+                .ok()
+                .and_then(|u| u.host_str().map(normalize_host_dots))
+                .unwrap_or_default()
+        } else {
+            normalize_host_dots(s)
+        }
+    }
+
+    fn mark(&mut self, host_or_url: &str, ttl: Duration) {
+        let key = Self::normalize_key(host_or_url);
+        if key.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let exp = now + ttl.max(Duration::from_secs(30));
+
+        // Prune expired entries if at capacity
+        if self.entries.len() >= CHROME_TLS_CACHE_CAP && !self.entries.contains_key(&key) {
+            self.entries.retain(|_, &mut v| v > now);
+            self.order.retain(|k| self.entries.contains_key(k));
+            while self.entries.len() >= CHROME_TLS_CACHE_CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, exp);
+    }
+
+    fn is_marked(&mut self, host_or_url: &str) -> bool {
+        let key = Self::normalize_key(host_or_url);
+        if key.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(&exp) = self.entries.get(&key) {
+            if exp > now {
+                return true;
+            }
+            self.entries.remove(&key);
+            self.order.retain(|k| k != &key);
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+fn chrome_tls_cache() -> &'static Mutex<ChromeTlsCache> {
+    static CACHE: OnceLock<Mutex<ChromeTlsCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ChromeTlsCache::new()))
+}
+
+/// Record a host/URL as requiring Chrome-TLS impersonation for the default 1800s TTL (cap 128).
+pub fn mark_chrome_tls_host(host_or_url: &str) {
+    mark_chrome_tls_host_ttl(
+        host_or_url,
+        Duration::from_secs(CHROME_TLS_CACHE_DEFAULT_TTL_SECS),
+    );
+}
+
+/// Record a host/URL in the Chrome-TLS cache with an explicit TTL.
+pub fn mark_chrome_tls_host_ttl(host_or_url: &str, ttl: Duration) {
+    chrome_tls_cache().lock().mark(host_or_url, ttl);
+}
+
+/// Return true if `host_or_url` is currently active in the Chrome-TLS cache.
+pub fn is_chrome_tls_host(host_or_url: &str) -> bool {
+    chrome_tls_cache().lock().is_marked(host_or_url)
+}
+
+/// Clear all cached Chrome-TLS host entries.
+pub fn clear_chrome_tls_hosts() {
+    chrome_tls_cache().lock().clear();
+}
+
+// ── Client Builder Configuration ───────────────────────────────────────────────────────────
+
+/// Builder configuration for constructing an SSRF-safe, Chrome 136 TLS impersonating `wreq::Client`.
+#[derive(Debug, Clone)]
+pub struct HttpClientConfig {
+    pub proxy_url: Option<String>,
+    pub local_address: Option<String>,
+    pub connect_timeout: Duration,
+    pub read_timeout: Option<Duration>,
+    pub timeout: Option<Duration>,
+    pub chrome_tls: bool,
+    pub identity_encoding: bool,
+    pub pool_max_idle_per_host: usize,
+    pub trust_env_proxy: bool,
+}
+
+impl Default for HttpClientConfig {
+    fn default() -> Self {
+        Self {
+            proxy_url: None,
+            local_address: None,
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Some(Duration::from_secs(30)),
+            timeout: None,
+            chrome_tls: true,
+            identity_encoding: true,
+            pool_max_idle_per_host: 32,
+            trust_env_proxy: false,
+        }
+    }
+}
+
+impl HttpClientConfig {
+    /// Configure for a given target URL, automatically bypassing proxy/local_address for loopback targets.
+    pub fn for_target(
+        target_url: &str,
+        proxy_url: Option<&str>,
+        local_address: Option<&str>,
+    ) -> Self {
+        let loopback = !target_url.is_empty() && is_loopback_url(target_url);
+        let raw_proxy = proxy_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            proxy_url: if loopback { None } else { raw_proxy.clone() },
+            local_address: if loopback || raw_proxy.is_some() {
+                None
+            } else {
+                local_address
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            },
+            ..Self::default()
+        }
+    }
+}
+
+/// Custom `wreq::dns::Resolve` implementation that eliminates DNS-rebinding TOCTOU by
+/// validating every resolved IP address at connection time and failing closed on lookup
+/// errors, empty results, or internal/private IPs for non-loopback hostnames.
+#[derive(Debug, Clone, Default)]
+pub struct SsrfSafeResolver;
+
+fn validate_resolved_addrs(host: &str, addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, String> {
+    if addrs.is_empty() {
+        return Err(format!("DNS lookup returned no addresses for {host}"));
+    }
+    let allow_loopback = is_loopback_host(host);
+    for addr in &addrs {
+        if allow_loopback {
+            if !is_loopback_ip(addr.ip()) {
+                return Err(format!(
+                    "SSRF blocked: loopback host {host} resolved to non-loopback IP {}",
+                    addr.ip()
+                ));
+            }
+        } else if is_internal_ip(addr.ip()) {
+            return Err(format!(
+                "SSRF blocked: remote host {host} resolved to internal IP {}",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(addrs)
+}
+
+impl wreq::dns::Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::new(
+                        e.kind(),
+                        format!("DNS lookup failed for {host}: {e}"),
+                    ))
+                })?
+                .collect();
+            let validated = validate_resolved_addrs(&host, addrs).map_err(
+                |msg| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        msg,
+                    ))
+                },
+            )?;
+            let iter: wreq::dns::Addrs = Box::new(validated.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Build a `wreq::Client` with Chrome 136 TLS + HTTP/2 impersonation, `redirect::Policy::none()`,
+/// optional proxy (`wreq::Proxy::all`), optional IPv4/IPv6 `local_address`, SSRF-hardened DNS
+/// resolution for direct connections, and clean streaming defaults.
+pub fn build_http_client(cfg: &HttpClientConfig) -> NetResult<wreq::Client> {
+    let mut builder = wreq::Client::builder();
+
+    // Apply Chrome 136 TLS + HTTP/2 impersonation FIRST (before fine-tuning options).
+    // Disable built-in default navigation headers so we manage headers coherently per request.
+    if cfg.chrome_tls {
+        let platform = if cfg!(windows) {
+            Platform::Windows
+        } else if cfg!(target_os = "macos") {
+            Platform::MacOS
+        } else {
+            Platform::Linux
+        };
+        let emu = Emulation::builder()
+            .profile(Profile::Chrome136)
+            .platform(platform)
+            .http2(true)
+            .headers(false)
+            .build();
+        builder = builder.emulation(emu);
+    }
+
+    // Always disable automatic redirects: we follow manually with SSRF & cookie guards.
+    builder = builder
+        .redirect(wreq::redirect::Policy::none())
+        .referer(false)
+        .connect_timeout(cfg.connect_timeout)
+        .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(15)))
+        .tcp_keepalive_interval(Some(Duration::from_secs(5)))
+        .tcp_keepalive_retries(Some(3));
+
+    #[cfg(windows)]
+    {
+        builder = builder.tcp_recv_buffer_size(Some(2 * 1024 * 1024));
+    }
+
+    if let Some(rt) = cfg.read_timeout {
+        builder = builder.read_timeout(rt);
+    }
+    if let Some(tot) = cfg.timeout {
+        builder = builder.timeout(tot);
+    }
+    if cfg.identity_encoding {
+        builder = builder.no_gzip().no_brotli().no_zstd().no_deflate();
+    }
+
+    let mut proxy_configured = false;
+    if let Some(raw_proxy) = cfg
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(norm) = normalize_proxy_url(raw_proxy) else {
+            return Err(NetError::ProxyTransport(
+                "Invalid proxy URL configured (refusing fail-open direct fallback)".into(),
+            ));
+        };
+        let proxy = wreq::Proxy::all(&norm).map_err(|e| {
+            NetError::ProxyTransport(redact_proxy_secrets(&e.to_string(), &[]))
+        })?;
+        builder = builder.no_proxy().proxy(proxy);
+        proxy_configured = true;
+    } else {
+        if !cfg.trust_env_proxy {
+            builder = builder.no_proxy();
+        }
+        if let Some(local_str) = cfg.local_address.as_deref() {
+            let clean = local_str.trim().trim_matches(|c| c == '[' || c == ']');
+            if let Ok(ip) = clean.parse::<IpAddr>() {
+                builder = builder.local_address(ip);
+            }
+        }
+    }
+
+    if !proxy_configured {
+        builder = builder.dns_resolver(SsrfSafeResolver);
+    }
+
+    builder.build().map_err(|e| {
+        let msg = redact_proxy_secrets(&e.to_string(), &[]);
+        if proxy_configured {
+            NetError::ProxyTransport(msg)
+        } else {
+            NetError::Other(format!("Failed to build HTTP client: {msg}"))
+        }
+    })
+}
+
+// ── RFC 6265 Cookie Jar ────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct StoredCookie {
+    name: String,
+    value: String,
+    /// Leading dot indicates subdomain matching (`.example.com`); no dot = host-only.
+    domain: String,
+    path: String,
+    secure: bool,
+    /// True if this cookie was received over HTTPS (never downgraded to plaintext HTTP).
+    from_https: bool,
+}
+
+/// Manual RFC 6265 cookie jar used across manual redirect hops so `Set-Cookie` headers
+/// propagate cleanly on same-site hops without leaking cross-site or over HTTPS->HTTP downgrades.
+#[derive(Debug, Clone, Default)]
+pub struct ManagedCookieJar {
+    cookies: Vec<StoredCookie>,
+}
+
+impl ManagedCookieJar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seed cookies from an explicit `Cookie: a=1; b=2` header scoped safely to `origin_url`.
+    pub fn absorb_cookie_header(&mut self, raw_cookie: &str, origin_url: &str) {
+        let Ok(parsed) = Url::parse(origin_url) else {
+            return;
+        };
+        let Some(host) = parsed.host_str() else {
+            return;
+        };
+        let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+        let norm_host = normalize_host_dots(host);
+        let reg = registrable_domain(host);
+        let is_ip = norm_host.parse::<IpAddr>().is_ok()
+            || parse_legacy_ipv4(&norm_host).is_some()
+            || reg.parse::<IpAddr>().is_ok()
+            || parse_legacy_ipv4(&reg).is_some();
+        let scope_domain = if is_ip || is_public_suffix(&reg) {
+            norm_host
+        } else {
+            format!(".{reg}")
+        };
+        for pair in raw_cookie.split(';') {
+            let piece = pair.trim();
+            let Some((k, v)) = piece.split_once('=') else {
+                continue;
+            };
+            let name = k.trim();
+            let val = v.trim();
+            if name.is_empty() {
+                continue;
+            }
+            self.upsert(StoredCookie {
+                name: name.to_string(),
+                value: val.to_string(),
+                domain: scope_domain.clone(),
+                path: "/".to_string(),
+                secure: is_https,
+                from_https: is_https,
+            });
+        }
+    }
+
+    /// Parse a single `Set-Cookie` response header and store it if domain/security rules allow.
+    pub fn absorb_set_cookie(&mut self, header_val: &str, response_url: &str) {
+        let Ok(parsed) = Url::parse(response_url) else {
+            return;
+        };
+        let Some(req_host) = parsed.host_str() else {
+            return;
+        };
+        let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+        let mut parts = header_val.split(';');
+        let Some(first) = parts.next() else {
+            return;
+        };
+        let Some((k, v)) = first.split_once('=') else {
+            return;
+        };
+        let name = k.trim().to_string();
+        let value = v.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+
+        let mut domain = normalize_host_dots(req_host);
+        let mut path = "/".to_string();
+        let mut secure = false;
+        let mut expired = false;
+
+        for attr in parts {
+            let a = attr.trim();
+            if a.is_empty() {
+                continue;
+            }
+            if let Some((ak, av)) = a.split_once('=') {
+                let akl = ak.trim().to_ascii_lowercase();
+                let avt = av.trim();
+                match akl.as_str() {
+                    "domain" => {
+                        let clean = normalize_host_dots(avt.trim_start_matches('.'));
+                        if !clean.is_empty() {
+                            let dot_dom = format!(".{clean}");
+                            if cookie_domain_matches(&dot_dom, req_host) {
+                                domain = dot_dom;
+                            } else {
+                                // Reject cross-site or public-suffix Set-Cookie Domain!
+                                return;
+                            }
+                        }
+                    }
+                    "path" => {
+                        if avt.starts_with('/') {
+                            path = avt.to_string();
+                        }
+                    }
+                    "max-age" => {
+                        if let Ok(n) = avt.parse::<i64>()
+                            && n <= 0 {
+                                expired = true;
+                            }
+                    }
+                    _ => {}
+                }
+            } else if a.eq_ignore_ascii_case("secure") {
+                secure = true;
+            }
+        }
+
+        if expired {
+            self.cookies.retain(|c| {
+                !(c.name == name && c.domain == domain && c.path == path)
+            });
+            return;
+        }
+
+        self.upsert(StoredCookie {
+            name,
+            value,
+            domain,
+            path,
+            secure,
+            from_https: is_https,
+        });
+    }
+
+    fn upsert(&mut self, ck: StoredCookie) {
+        if let Some(existing) = self
+            .cookies
+            .iter_mut()
+            .find(|c| c.name == ck.name && c.domain == ck.domain && c.path == ck.path)
+        {
+            existing.value = ck.value;
+            existing.secure = ck.secure;
+            existing.from_https = ck.from_https;
+        } else {
+            self.cookies.push(ck);
+        }
+    }
+
+    /// Format a `Cookie` header value containing all matching cookies for `target_url`.
+    pub fn cookie_header_for_url(&self, target_url: &str) -> String {
+        let Ok(parsed) = Url::parse(target_url) else {
+            return String::new();
+        };
+        let Some(host) = parsed.host_str() else {
+            return String::new();
+        };
+        let path = parsed.path();
+        let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+        let mut seen = HashMap::<&str, &str>::new();
+        let mut order = Vec::new();
+        for ck in &self.cookies {
+            if (ck.secure || ck.from_https) && !is_https {
+                continue;
+            }
+            if !cookie_domain_matches(&ck.domain, host) {
+                continue;
+            }
+            if !cookie_path_matches(&ck.path, path) {
+                continue;
+            }
+            if !seen.contains_key(ck.name.as_str()) {
+                order.push(ck.name.as_str());
+            }
+            seen.insert(ck.name.as_str(), ck.value.as_str());
+        }
+        order
+            .into_iter()
+            .filter_map(|k| seen.get(k).map(|v| format!("{k}={v}")))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+// ── Header / Referer / Content-Disposition / Content-Range Helpers ─────────────────────────
+
+/// Compute a polite origin `Referer` header without ever leaking embedded `user:pass@` credentials.
+pub fn origin_referer(url: &str) -> String {
+    let Ok(parsed) = Url::parse(url) else {
+        return String::new();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return String::new();
+    }
+    let Some(host) = parsed.host_str() else {
+        return String::new();
+    };
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}/", parsed.scheme()),
+        None => format!("{}://{host}/", parsed.scheme()),
+    }
+}
+
+pub(crate) fn normalized_origin_tuple(url: &str) -> Option<(String, String, u16)> {
+    let parsed = Url::parse(url).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = normalize_host_dots(parsed.host_str()?);
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    Some((scheme, host, port))
+}
+
+pub(crate) fn same_normalized_origin(a: &str, b: &str) -> bool {
+    match (normalized_origin_tuple(a), normalized_origin_tuple(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => false,
+    }
+}
+
+fn url_origin_tuple(url: &str) -> (String, String, u16) {
+    normalized_origin_tuple(url).unwrap_or_else(|| (String::new(), String::new(), 0))
+}
+
+/// Compute Chromium-coherent `Sec-Fetch-Site` (`"same-origin"`, `"same-site"`, `"cross-site"`, or `"none"`).
+pub fn compute_sec_fetch_site(target_url: &str, referer: &str) -> &'static str {
+    let ref_clean = referer.trim();
+    if ref_clean.is_empty() {
+        return "none";
+    }
+    let t = url_origin_tuple(target_url);
+    let r = url_origin_tuple(ref_clean);
+    if t.1.is_empty() || r.1.is_empty() {
+        return "none";
+    }
+    if t == r {
+        return "same-origin";
+    }
+    let td = registrable_domain(&t.1);
+    let rd = registrable_domain(&r.1);
+    if !td.is_empty() && td == rd && (t.0 == r.0 || t.0 == "https") {
+        return "same-site";
+    }
+    "cross-site"
+}
+
+/// Parse RFC 5987 `filename*=charset'lang'value`, quoted `filename="..."`, or unquoted `filename=...`.
+pub fn parse_content_disposition(header_val: &str) -> Option<String> {
+    static RFC5987_RE: OnceLock<Regex> = OnceLock::new();
+    static QUOTED_RE: OnceLock<Regex> = OnceLock::new();
+    static UNQUOTED_RE: OnceLock<Regex> = OnceLock::new();
+
+    if header_val.trim().is_empty() {
+        return None;
+    }
+
+    let rfc5987 = RFC5987_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[;\s])filename\*\s*=\s*([^']*)'[^']*'([^;]+)").unwrap()
+    });
+    if let Some(caps) = rfc5987.captures(header_val) {
+        let charset = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("utf-8");
+        let raw_val = caps
+            .get(2)
+            .map(|m| m.as_str().trim().trim_matches('"'))
+            .unwrap_or("");
+        let decoded_bytes: Vec<u8> = percent_decode_str(raw_val).collect();
+        let decoded = if let Some(enc) = encoding_rs::Encoding::for_label(charset.as_bytes()) {
+            enc.decode(&decoded_bytes).0.into_owned()
+        } else {
+            String::from_utf8_lossy(&decoded_bytes).into_owned()
+        };
+        let cleaned = sanitize_filename(&decoded);
+        if !cleaned.is_empty() && cleaned != "download" {
+            return Some(cleaned);
+        }
+    }
+
+    let quoted = QUOTED_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[;\s])filename\s*=\s*"((?:\\.|[^"\\])*)""#).unwrap()
+    });
+    if let Some(caps) = quoted.captures(header_val) {
+        let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let mut unescaped = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    unescaped.push(next);
+                }
+            } else {
+                unescaped.push(c);
+            }
+        }
+        let trimmed = unescaped.trim();
+        if !trimmed.is_empty() {
+            return Some(sanitize_filename(trimmed));
+        }
+    }
+
+    let unquoted = UNQUOTED_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:^|[;\s])filename\s*=\s*([^;]+)").unwrap());
+    if let Some(caps) = unquoted.captures(header_val) {
+        let raw_val = caps
+            .get(1)
+            .map(|m| m.as_str().trim().trim_matches('"').trim_matches('\''))
+            .unwrap_or("");
+        if !raw_val.is_empty() {
+            return Some(sanitize_filename(raw_val));
+        }
+    }
+    None
+}
+
+/// Parse an HTTP `Content-Range` header (`bytes <start>-<end>/<total|*>`) into `(start, end, total)`.
+pub fn parse_content_range(header_val: &str) -> Option<(u64, Option<u64>, Option<u64>)> {
+    static CR_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CR_RE.get_or_init(|| {
+        Regex::new(r"(?i)^bytes\s+(\d+)-(\d+)?\s*/\s*(\d+|\*)$").unwrap()
+    });
+    let caps = re.captures(header_val.trim())?;
+    let start: u64 = caps.get(1)?.as_str().parse().ok()?;
+    let end: Option<u64> = match caps.get(2) {
+        Some(m) => Some(m.as_str().parse().ok()?),
+        None => None,
+    };
+    let total: Option<u64> = match caps.get(3)? {
+        m if m.as_str() == "*" => None,
+        m => Some(m.as_str().parse().ok()?),
+    };
+    if let Some(e) = end
+        && e < start
+    {
+        return None;
+    }
+    if let Some(t) = total
+        && t <= end.unwrap_or(start)
+    {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+/// Parse a `Content-Range: bytes */<total>` 416 unsatisfied range header into `total`.
+pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, tail) = header_val.rsplit_once('/')?;
+    tail.trim().parse::<u64>().ok()
+}
+
+/// Return a strong `ETag` (ignoring weak `W/...` tags per RFC 9110 `If-Range`).
+pub fn parse_strong_etag(header_val: &str) -> Option<String> {
+    let trimmed = header_val.trim();
+    if trimmed.is_empty() || trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Derive a safe fallback filename from a URL path and optional MIME type.
+pub fn filename_from_url(raw_url: &str, content_type: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return "download".into();
+    };
+    let raw_path = percent_decode_str(parsed.path())
+        .decode_utf8_lossy()
+        .into_owned();
+    let leaf = raw_path
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let candidate = if leaf.is_empty() || leaf.eq_ignore_ascii_case("download") || leaf.eq_ignore_ascii_case("uc") {
+        let host = parsed
+            .host_str()
+            .unwrap_or("download")
+            .trim_matches(|c| c == '[' || c == ']')
+            .replace(':', "-");
+        let ext = guess_ext_from_mime(content_type);
+        format!("{host}{ext}")
+    } else if !leaf.contains('.') && !content_type.is_empty() {
+        let ext = guess_ext_from_mime(content_type);
+        format!("{leaf}{ext}")
+    } else {
+        leaf.to_string()
+    };
+    sanitize_filename(&candidate)
+}
+
+fn guess_ext_from_mime(content_type: &str) -> &'static str {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "application/zip" => ".zip",
+        "application/x-7z-compressed" => ".7z",
+        "application/vnd.rar" | "application/x-rar-compressed" => ".rar",
+        "application/gzip" => ".gz",
+        "application/x-tar" => ".tar",
+        "application/pdf" => ".pdf",
+        "video/mp4" => ".mp4",
+        "video/webm" => ".webm",
+        "video/x-matroska" => ".mkv",
+        "audio/mpeg" => ".mp3",
+        "audio/flac" => ".flac",
+        "audio/ogg" => ".ogg",
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/webp" => ".webp",
+        "image/gif" => ".gif",
+        "application/json" => ".json",
+        "text/plain" => ".txt",
+        _ => "",
+    }
+}
+
+/// Detect Cloudflare Turnstile, human verification gates, or CAPTCHA challenges in HTML.
+pub fn detect_captcha_or_challenge(html_text: &str, status_code: u16) -> Option<String> {
+    let lower = html_text.to_ascii_lowercase();
+    if matches!(status_code, 403 | 429 | 503)
+        && (lower.contains("cf-turnstile")
+            || lower.contains("challenge-platform")
+            || lower.contains("just a moment...")
+            || lower.contains("<title>just a moment"))
+    {
+        return Some(
+            "Blocked by Cloudflare anti-bot challenge — open the link in your browser to download."
+                .into(),
+        );
+    }
+    const HUMAN_MARKERS: &[&str] = &[
+        "are you a human",
+        "human verification",
+        "verify you are human",
+        "bot verification",
+        "please verify that you are human",
+    ];
+    if HUMAN_MARKERS.iter().any(|m| lower.contains(m)) {
+        return Some(
+            "Blocked by anti-bot verification ('Are you a human?') — open in your browser or refresh browser cookies after solving."
+                .into(),
+        );
+    }
+    if (lower.contains("cf-turnstile")
+        || lower.contains("g-recaptcha")
+        || lower.contains("h-captcha"))
+        && !lower.contains("downloadbutton")
+    {
+        return Some("Requires CAPTCHA verification in a web browser.".into());
+    }
+    None
+}
+
+/// Map a `wreq::Error` into our typed `NetError`, redacting any proxy credentials.
+pub fn map_wreq_error(err: wreq::Error, proxy_url: Option<&str>) -> NetError {
+    let mut extra_secrets = Vec::new();
+    if let Some(pu) = proxy_url
+        && let Ok(parsed) = Url::parse(pu)
+            && let Some(pw) = parsed.password() {
+                extra_secrets.push(pw.to_string());
+            }
+    // Check nested source chain for SSRF DNS resolver rejections (fail immediately as HTTP 403)
+    {
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+        while let Some(e) = cur {
+            let s = e.to_string();
+            if s.contains("SSRF blocked:") {
+                return NetError::permanent_http(
+                    403,
+                    redact_proxy_secrets(&s, &extra_secrets),
+                );
+            }
+            cur = e.source();
+        }
+    }
+    let msg = redact_proxy_secrets(&err.to_string(), &extra_secrets);
+    let low = msg.to_ascii_lowercase();
+    if err.is_proxy_connect()
+        || err.is_proxy_auth()
+        || (proxy_url.is_some()
+            && (err.is_connect()
+                || low.contains("proxy")
+                || low.contains("socks")
+                || low.contains("407")))
+    {
+        return NetError::ProxyTransport(msg);
+    }
+    NetError::Other(msg)
+}
+
+/// Build coherent request headers (normalizing `HeadlessChrome`, suppressing nav headers on
+/// `HEAD`/`Range`, setting `Sec-Fetch-Site`, and enforcing `Accept-Encoding: identity` on streams).
+pub fn prepare_request_headers(
+    method: &Method,
+    url: &str,
+    extra_headers: &HashMap<String, String>,
+    stream: bool,
+    cookie_jar: &ManagedCookieJar,
+) -> HeaderMap {
+    let mut map: HashMap<String, (String, String)> = HashMap::new();
+    map.insert(
+        "user-agent".into(),
+        ("User-Agent".into(), DEFAULT_USER_AGENT.into()),
+    );
+    if stream {
+        map.insert(
+            "accept-encoding".into(),
+            ("Accept-Encoding".into(), "identity".into()),
+        );
+    }
+
+    for (k, v) in extra_headers {
+        let kl = k.trim().to_ascii_lowercase();
+        if kl.is_empty() || kl == "cookie" {
+            continue;
+        }
+        let mut clean_v = v.clone();
+        if kl == "user-agent" && clean_v.contains("HeadlessChrome/") {
+            clean_v = clean_v.replace("HeadlessChrome/", "Chrome/");
+        } else if kl == "sec-ch-ua" && clean_v.contains("HeadlessChrome") {
+            clean_v = clean_v.replace("HeadlessChrome", "Google Chrome");
+        }
+        map.insert(kl, (k.trim().to_string(), clean_v));
+    }
+
+    let is_head_or_range = *method == Method::HEAD || map.contains_key("range");
+    if is_head_or_range {
+        for nav_k in NAV_ONLY_HEADER_KEYS {
+            map.remove(*nav_k);
+        }
+    }
+    if stream {
+        map.insert(
+            "accept-encoding".into(),
+            ("Accept-Encoding".into(), "identity".into()),
+        );
+    }
+
+    if let Some((_, ref_val)) = map.get("referer").cloned()
+        && !map.contains_key("sec-fetch-site") {
+            let sfs = compute_sec_fetch_site(url, &ref_val);
+            map.insert(
+                "sec-fetch-site".into(),
+                ("Sec-Fetch-Site".into(), sfs.into()),
+            );
+        }
+
+    let cookie_val = cookie_jar.cookie_header_for_url(url);
+    if !cookie_val.is_empty() {
+        map.insert("cookie".into(), ("Cookie".into(), cookie_val));
+    }
+
+    let mut out = HeaderMap::new();
+    for (_, (orig_k, val)) in map {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(orig_k.as_bytes()),
+            HeaderValue::from_str(&val),
+        ) {
+            out.insert(hn, hv);
+        }
+    }
+    out
+}
+
+/// DNS-rebinding SSRF check for direct connections targeting public hosts (fails closed).
+async fn verify_dns_not_internal(url: &Url) -> NetResult<()> {
+    let Some(host) = url.host_str() else {
+        return Err(NetError::permanent_http(400, "URL missing hostname"));
+    };
+    let clean_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_internal_ip(ip) {
+            return Err(NetError::permanent_http(
+                403,
+                format!("Blocked direct connection to internal IP {ip}"),
+            ));
+        }
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|e| NetError::Other(format!("DNS lookup failed for {host}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(NetError::Other(format!(
+            "DNS lookup returned no addresses for {host}"
+        )));
+    }
+    for addr in addrs {
+        if is_internal_ip(addr.ip()) {
+            return Err(NetError::permanent_http(
+                403,
+                format!(
+                    "Blocked DNS resolution from remote host {host} to internal IP {}",
+                    addr.ip()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Response returned after manual SSRF-validated redirect resolution.
+pub struct RedirectResponse {
+    pub response: wreq::Response,
+    pub final_url: String,
+    pub resolved_cookie_header: String,
+    pub redirect_hops: usize,
+}
+
+/// Optional per-hop policy guard invoked BEFORE issuing the initial request and every 3xx redirect hop.
+pub type RedirectHopGuard<'a> = &'a (dyn Fn(&str) -> Result<(), String> + Send + Sync);
+
+/// Execute an HTTP request following up to `MAX_REDIRECT_HOPS` (10) redirects manually:
+/// - Validates every hop with `validate_http_redirect` and DNS-rebinding SSRF guard
+/// - Strips `Authorization` on origin change and `Cookie` on cross-site or HTTPS->HTTP downgrade
+/// - Propagates `Set-Cookie` safely through `ManagedCookieJar`
+/// - Recomputes `Sec-Fetch-Site` coherently across hops
+pub async fn send_with_redirects(
+    client: &wreq::Client,
+    method: Method,
+    url: &str,
+    extra_headers: &HashMap<String, String>,
+    stream: bool,
+    proxy_url: Option<&str>,
+    initial_jar: Option<ManagedCookieJar>,
+) -> NetResult<RedirectResponse> {
+    send_with_redirects_guarded(
+        client,
+        method,
+        url,
+        extra_headers,
+        stream,
+        proxy_url,
+        initial_jar,
+        None,
+    )
+    .await
+}
+
+/// Execute an HTTP request following up to `MAX_REDIRECT_HOPS` (10) redirects manually,
+/// invoking an optional `hop_guard` BEFORE DNS lookup and BEFORE sending the initial request
+/// and every 3xx redirect hop.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_with_redirects_guarded(
+    client: &wreq::Client,
+    method: Method,
+    url: &str,
+    extra_headers: &HashMap<String, String>,
+    stream: bool,
+    proxy_url: Option<&str>,
+    initial_jar: Option<ManagedCookieJar>,
+    hop_guard: Option<RedirectHopGuard<'_>>,
+) -> NetResult<RedirectResponse> {
+    let parsed_origin = Url::parse(url)
+        .map_err(|e| NetError::permanent_http(400, format!("Invalid URL: {e}")))?;
+    if !matches!(parsed_origin.scheme(), "http" | "https") {
+        return Err(NetError::permanent_http(
+            400,
+            format!("Unsupported URL scheme: {}", parsed_origin.scheme()),
+        ));
+    }
+
+    let origin_remote = !parsed_origin.host_str().is_some_and(is_internal_host);
+    let mut jar = initial_jar.unwrap_or_default();
+    for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("cookie") && !v.trim().is_empty() {
+            jar.absorb_cookie_header(v, url);
+        }
+    }
+
+    let mut cur_url = url.to_string();
+    let mut cur_method = method;
+    let mut cur_headers = extra_headers.clone();
+    let mut seen_remote_hop = origin_remote;
+
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        let parsed_cur = validate_http_redirect(url, &cur_url)
+            .map_err(|msg| NetError::permanent_http(403, msg))?;
+        seen_remote_hop |= !parsed_cur.host_str().is_some_and(is_internal_host);
+        if let Some(guard) = hop_guard {
+            guard(&cur_url).map_err(NetError::ProxyRequired)?;
+        }
+        if seen_remote_hop && proxy_url.is_none() {
+            verify_dns_not_internal(&parsed_cur).await?;
+        }
+
+        let hdr_map = prepare_request_headers(&cur_method, &cur_url, &cur_headers, stream, &jar);
+        let resp = client
+            .request(cur_method.clone(), &cur_url)
+            .headers(hdr_map)
+            .send()
+            .await
+            .map_err(|e| map_wreq_error(e, proxy_url))?;
+
+        if resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED && proxy_url.is_some() {
+            return Err(NetError::ProxyTransport(
+                "HTTP 407 Proxy Authentication Required".into(),
+            ));
+        }
+
+        for sc_val in resp.headers().get_all(http::header::SET_COOKIE) {
+            if let Ok(s) = sc_val.to_str() {
+                jar.absorb_set_cookie(s, &cur_url);
+            }
+        }
+
+        let status = resp.status();
+        let is_redirect = matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        );
+        if is_redirect
+            && let Some(loc_hdr) = resp.headers().get(http::header::LOCATION)
+                && let Ok(loc_str) = loc_hdr.to_str() {
+                    if hop == MAX_REDIRECT_HOPS {
+                        return Err(NetError::Other(format!(
+                            "Exceeded maximum redirect hops ({MAX_REDIRECT_HOPS}) for {url}"
+                        )));
+                    }
+                    let next_parsed = parsed_cur
+                        .join(loc_str.trim())
+                        .map_err(|e| NetError::permanent_http(400, format!("Invalid redirect URL: {e}")))?;
+                    let next_url = next_parsed.to_string();
+                    validate_http_redirect(url, &next_url)
+                        .map_err(|msg| NetError::permanent_http(403, msg))?;
+                    validate_http_redirect(&cur_url, &next_url)
+                        .map_err(|msg| NetError::permanent_http(403, msg))?;
+                    if seen_remote_hop && next_parsed.host_str().is_none_or(is_internal_host) {
+                        return Err(NetError::permanent_http(
+                            403,
+                            format!(
+                                "Blocked redirect from remote hop to internal address ({})",
+                                next_parsed.host_str().unwrap_or("")
+                            ),
+                        ));
+                    }
+                    if let Some(guard) = hop_guard {
+                        guard(&next_url).map_err(NetError::ProxyRequired)?;
+                    }
+
+                    // Strip Authorization and Proxy-Authorization on any origin change
+                    if !same_normalized_origin(&cur_url, &next_url) {
+                        cur_headers.retain(|k, _| {
+                            !k.eq_ignore_ascii_case("authorization")
+                                && !k.eq_ignore_ascii_case("proxy-authorization")
+                        });
+                    }
+                    // Strip explicit Cookie headers and drop any cookies on cross-site or HTTPS->HTTP downgrade
+                    if !can_forward_cookies(&cur_url, &next_url) {
+                        cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+                        let next_https = next_parsed.scheme().eq_ignore_ascii_case("https");
+                        let next_host = next_parsed.host_str().unwrap_or("");
+                        jar.cookies.retain(|c| {
+                            (!(c.secure || c.from_https) || next_https)
+                                && cookie_domain_matches(&c.domain, next_host)
+                        });
+                    }
+                    // Refresh Sec-Fetch-Site coherently if Referer is present
+                    if let Some(ref_val) = cur_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                        .map(|(_, v)| v.clone())
+                    {
+                        cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("sec-fetch-site"));
+                        cur_headers.insert(
+                            "Sec-Fetch-Site".into(),
+                            compute_sec_fetch_site(&next_url, &ref_val).into(),
+                        );
+                    }
+                    if status == StatusCode::SEE_OTHER && cur_method != Method::HEAD {
+                        cur_method = Method::GET;
+                    }
+                    cur_url = next_url;
+                    continue;
+                }
+
+        let resolved_cookie_header = jar.cookie_header_for_url(&cur_url);
+        return Ok(RedirectResponse {
+            response: resp,
+            final_url: cur_url,
+            resolved_cookie_header,
+            redirect_hops: hop,
+        });
+    }
+
+    Err(NetError::Other(format!(
+        "Exceeded maximum redirect hops ({MAX_REDIRECT_HOPS}) for {url}"
+    )))
+}
+
+// ── HTTP Probing (HEAD -> Range: bytes=0-0 -> GET fallback) ────────────────────────────────
+
+/// Metadata extracted from probing an HTTP/HTTPS target URL.
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub status_code: u16,
+    pub final_url: String,
+    pub filename: String,
+    pub has_content_disposition: bool,
+    pub is_attachment: bool,
+    pub content_length: u64,
+    pub supports_range: bool,
+    pub etag: String,
+    pub last_modified: String,
+    pub content_type: String,
+    pub is_html: bool,
+    pub challenge_detected: Option<String>,
+    pub resolved_cookie_header: String,
+    pub used_chrome_tls: bool,
+}
+
+fn extract_probe_from_response(
+    resp: &wreq::Response,
+    final_url: &str,
+    resolved_cookie_header: String,
+    used_chrome_tls: bool,
+) -> ProbeResult {
+    let status = resp.status().as_u16();
+    let hdrs = resp.headers();
+    let ctype = hdrs
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let cdisp = hdrs
+        .get(http::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let content_range = hdrs
+        .get(http::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let accept_ranges = hdrs
+        .get(http::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let parsed_cr = parse_content_range(content_range);
+    let mut clen = parsed_cr.and_then(|(_, _, tot)| tot).unwrap_or(0);
+    if clen == 0 && status != 206 && content_range.is_empty() {
+        clen = hdrs
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+    }
+
+    let supports_range =
+        (status == 200 && accept_ranges.contains("bytes")) || (status == 206 && parsed_cr.is_some());
+    let cd_name = parse_content_disposition(cdisp);
+    let has_cd = cd_name.is_some();
+    let filename = cd_name.unwrap_or_else(|| filename_from_url(final_url, &ctype));
+    let is_attachment = cdisp.to_ascii_lowercase().contains("attachment");
+    let is_html = ctype == "text/html" || ctype == "application/xhtml+xml";
+    let etag = hdrs
+        .get(http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_strong_etag)
+        .unwrap_or_default();
+    let last_modified = hdrs
+        .get(http::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    ProbeResult {
+        status_code: status,
+        final_url: final_url.to_string(),
+        filename,
+        has_content_disposition: has_cd,
+        is_attachment,
+        content_length: clen,
+        supports_range,
+        etag,
+        last_modified,
+        content_type: ctype,
+        is_html,
+        challenge_detected: None,
+        resolved_cookie_header,
+        used_chrome_tls,
+    }
+}
+
+async fn read_body_prefix(resp: wreq::Response, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let mut stream = resp.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let take = (max_bytes - out.len()).min(chunk.len());
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    out
+}
+
+/// Probe an HTTP/HTTPS URL using `HEAD` -> `Range: bytes=0-0` (draining 1 byte on 206) -> `GET` fallback.
+pub async fn probe_http(
+    url: &str,
+    extra_headers: &HashMap<String, String>,
+    proxy_url: Option<&str>,
+    local_address: Option<&str>,
+) -> NetResult<ProbeResult> {
+    let mut cfg = HttpClientConfig::for_target(url, proxy_url, local_address);
+    cfg.connect_timeout = Duration::from_secs(8);
+    cfg.read_timeout = Some(Duration::from_secs(12));
+    cfg.chrome_tls = true;
+    let client = build_http_client(&cfg)?;
+    probe_http_with_client(&client, url, extra_headers, cfg.proxy_url.as_deref(), true).await
+}
+
+/// Probe an HTTP/HTTPS URL reusing an existing `wreq::Client`.
+pub async fn probe_http_with_client(
+    client: &wreq::Client,
+    url: &str,
+    extra_headers: &HashMap<String, String>,
+    proxy_url: Option<&str>,
+    used_chrome_tls: bool,
+) -> NetResult<ProbeResult> {
+    probe_http_with_client_guarded(client, url, extra_headers, proxy_url, used_chrome_tls, None)
+        .await
+}
+
+/// Probe an HTTP/HTTPS URL reusing an existing `wreq::Client`, enforcing an optional
+/// per-hop `hop_guard` across both the initial `HEAD`/`GET` probe and any secondary
+/// `Range: bytes=0-0` probe.
+pub async fn probe_http_with_client_guarded(
+    client: &wreq::Client,
+    url: &str,
+    extra_headers: &HashMap<String, String>,
+    proxy_url: Option<&str>,
+    used_chrome_tls: bool,
+    hop_guard: Option<RedirectHopGuard<'_>>,
+) -> NetResult<ProbeResult> {
+    let has_referer = extra_headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("referer"));
+
+    // 1. Try HEAD first
+    let mut head_resp: Option<RedirectResponse> = None;
+    match send_with_redirects_guarded(
+        client,
+        Method::HEAD,
+        url,
+        extra_headers,
+        true,
+        proxy_url,
+        None,
+        hop_guard,
+    )
+    .await
+    {
+        Ok(mut r) => {
+            if r.response.status() == StatusCode::FORBIDDEN && !has_referer {
+                let mut ref_hdrs = extra_headers.clone();
+                let rf = origin_referer(url);
+                if !rf.is_empty() {
+                    ref_hdrs.insert("Referer".into(), rf);
+                }
+                match send_with_redirects_guarded(
+                    client,
+                    Method::HEAD,
+                    url,
+                    &ref_hdrs,
+                    true,
+                    proxy_url,
+                    None,
+                    hop_guard,
+                )
+                .await
+                {
+                    Ok(r2) => r = r2,
+                    Err(e) if e.is_permanent() || e.is_proxy_transport() => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            let sc = r.response.status().as_u16();
+            if !matches!(sc, 400 | 403 | 404 | 405 | 500 | 501 | 502 | 503) {
+                head_resp = Some(r);
+            }
+        }
+        Err(e) if e.is_permanent() || e.is_proxy_transport() => return Err(e),
+        Err(_) => {}
+    }
+
+    // 2. If HEAD failed or returned an unhelpful status, fall back to Range: bytes=0-0 -> GET
+    if head_resp.is_none() {
+        let mut range_hdrs = extra_headers.clone();
+        range_hdrs.insert("Range".into(), "bytes=0-0".into());
+        if !has_referer {
+            let rf = origin_referer(url);
+            if !rf.is_empty() {
+                range_hdrs.insert("Referer".into(), rf);
+            }
+        }
+        match send_with_redirects_guarded(
+            client,
+            Method::GET,
+            url,
+            &range_hdrs,
+            true,
+            proxy_url,
+            None,
+            hop_guard,
+        )
+        .await
+        {
+            Ok(rr) => {
+                let sc = rr.response.status().as_u16();
+                if !matches!(sc, 400 | 403 | 405 | 416 | 501 | 503) {
+                    let mut info = extract_probe_from_response(
+                        &rr.response,
+                        &rr.final_url,
+                        rr.resolved_cookie_header,
+                        used_chrome_tls,
+                    );
+                    if sc == 206 {
+                        // Drain the 1 byte so the warm keep-alive socket returns to the pool
+                        let _ = read_body_prefix(rr.response, 64).await;
+                    } else {
+                        if sc == 200 {
+                            info.supports_range = false;
+                        }
+                        if info.is_html || matches!(sc, 403 | 429 | 503) {
+                            let body = read_body_prefix(rr.response, 8192).await;
+                            let html = String::from_utf8_lossy(&body);
+                            info.challenge_detected = detect_captcha_or_challenge(&html, sc);
+                        }
+                    }
+                    return Ok(info);
+                }
+            }
+            Err(e) if e.is_permanent() || e.is_proxy_transport() => return Err(e),
+            Err(_) => {}
+        }
+
+        // Plain GET fallback
+        let mut plain_hdrs = extra_headers.clone();
+        if !has_referer {
+            let rf = origin_referer(url);
+            if !rf.is_empty() {
+                plain_hdrs.insert("Referer".into(), rf);
+            }
+        }
+        let mut rr = send_with_redirects_guarded(
+            client,
+            Method::GET,
+            url,
+            &plain_hdrs,
+            true,
+            proxy_url,
+            None,
+            hop_guard,
+        )
+        .await?;
+        if rr.response.status() == StatusCode::FORBIDDEN && !has_referer {
+            match send_with_redirects_guarded(
+                client,
+                Method::GET,
+                url,
+                extra_headers,
+                true,
+                proxy_url,
+                None,
+                hop_guard,
+            )
+            .await
+            {
+                Ok(rr_noref) => rr = rr_noref,
+                Err(e) if e.is_permanent() || e.is_proxy_transport() => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let sc = rr.response.status().as_u16();
+        let mut info = extract_probe_from_response(
+            &rr.response,
+            &rr.final_url,
+            rr.resolved_cookie_header,
+            used_chrome_tls,
+        );
+        if info.is_html || matches!(sc, 403 | 429 | 503) {
+            let body = read_body_prefix(rr.response, 8192).await;
+            let html = String::from_utf8_lossy(&body);
+            info.challenge_detected = detect_captcha_or_challenge(&html, sc);
+        }
+        return Ok(info);
+    }
+
+    let head = head_resp.unwrap();
+    let head_ar = head
+        .response
+        .headers()
+        .get(http::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut head_info = extract_probe_from_response(
+        &head.response,
+        &head.final_url,
+        head.resolved_cookie_header,
+        used_chrome_tls,
+    );
+
+    let need_range_check = (200..300).contains(&head_info.status_code)
+        && !head_info.is_html
+        && !head_ar.contains("none")
+        && (!head_ar.contains("bytes") || head_info.content_length == 0);
+
+    if need_range_check {
+        let same_safe_origin = same_normalized_origin(url, &head_info.final_url);
+        let mut range_hdrs: HashMap<String, String> = extra_headers
+            .iter()
+            .filter(|(k, _)| {
+                if k.eq_ignore_ascii_case("cookie") {
+                    return false;
+                }
+                if !same_safe_origin
+                    && (k.eq_ignore_ascii_case("authorization")
+                        || k.eq_ignore_ascii_case("proxy-authorization")
+                        || k.eq_ignore_ascii_case("sec-fetch-site"))
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !head_info.resolved_cookie_header.is_empty() {
+            range_hdrs.insert("Cookie".into(), head_info.resolved_cookie_header.clone());
+        }
+        range_hdrs.insert("Range".into(), "bytes=0-0".into());
+        if !has_referer {
+            let rf = origin_referer(&head_info.final_url);
+            if !rf.is_empty() {
+                range_hdrs.insert("Referer".into(), rf);
+            }
+        }
+        match send_with_redirects_guarded(
+            client,
+            Method::GET,
+            &head_info.final_url,
+            &range_hdrs,
+            true,
+            proxy_url,
+            None,
+            hop_guard,
+        )
+        .await
+        {
+            Ok(rr) => {
+                let sc = rr.response.status().as_u16();
+                if (200..300).contains(&sc) {
+                    let range_info = extract_probe_from_response(
+                        &rr.response,
+                        &rr.final_url,
+                        rr.resolved_cookie_header,
+                        used_chrome_tls,
+                    );
+                    if sc == 206 {
+                        let _ = read_body_prefix(rr.response, 64).await;
+                    }
+                    if !range_info.is_html {
+                        if sc == 206 && range_info.supports_range {
+                            head_info.supports_range = true;
+                            head_info.status_code = 206;
+                        } else if sc == 200 || sc == 206 {
+                            head_info.supports_range = false;
+                        }
+                        if range_info.content_length > 0 {
+                            head_info.content_length = range_info.content_length;
+                        }
+                        if !range_info.final_url.is_empty() {
+                            head_info.final_url = range_info.final_url;
+                        }
+                        if !range_info.etag.is_empty() && head_info.etag.is_empty() {
+                            head_info.etag = range_info.etag;
+                        }
+                        if !range_info.last_modified.is_empty()
+                            && head_info.last_modified.is_empty()
+                        {
+                            head_info.last_modified = range_info.last_modified;
+                        }
+                        if range_info.has_content_disposition || range_info.is_attachment {
+                            head_info.has_content_disposition = head_info.has_content_disposition
+                                || range_info.has_content_disposition;
+                            head_info.is_attachment =
+                                head_info.is_attachment || range_info.is_attachment;
+                            if !range_info.filename.is_empty() {
+                                head_info.filename = range_info.filename;
+                            }
+                        }
+                        if !range_info.resolved_cookie_header.is_empty() {
+                            head_info.resolved_cookie_header = range_info.resolved_cookie_header;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.is_permanent() || e.is_proxy_transport() => return Err(e),
+            Err(_) => {}
+        }
+    }
+
+    Ok(head_info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_disposition_rfc5987_and_quoted() {
+        assert_eq!(
+            parse_content_disposition("attachment; filename*=UTF-8''my%20file%20%E2%9C%93.zip")
+                .as_deref(),
+            Some("my file ✓.zip")
+        );
+        assert_eq!(
+            parse_content_disposition(r#"attachment; filename="archive \"v2\".tar.gz""#).as_deref(),
+            Some("archive _v2_.tar.gz")
+        );
+        assert_eq!(
+            parse_content_disposition("inline; filename=report.pdf").as_deref(),
+            Some("report.pdf")
+        );
+    }
+
+    #[test]
+    fn etag_and_content_range_parsing() {
+        assert_eq!(parse_strong_etag(r#""abc123""#).as_deref(), Some(r#""abc123""#));
+        assert!(parse_strong_etag(r#"W/"abc123""#).is_none());
+        assert_eq!(
+            parse_content_range("bytes 0-0/1048576"),
+            Some((0, Some(0), Some(1048576)))
+        );
+        assert_eq!(parse_content_range("bytes 100-199/*"), Some((100, Some(199), None)));
+    }
+
+    #[test]
+    fn parse_content_range_enforces_overflow_and_rfc9110_invariants() {
+        // Valid ranges (closed, single-byte, open-ended, unknown total `*`, u64::MAX boundary)
+        assert_eq!(parse_content_range("bytes 0-9/10"), Some((0, Some(9), Some(10))));
+        assert_eq!(parse_content_range("bytes 0-0/1"), Some((0, Some(0), Some(1))));
+        assert_eq!(parse_content_range("bytes 0-99/*"), Some((0, Some(99), None)));
+        assert_eq!(parse_content_range("bytes 0-/10"), Some((0, None, Some(10))));
+        assert_eq!(parse_content_range("bytes 50-/*"), Some((50, None, None)));
+        assert_eq!(
+            parse_content_range(&format!("bytes 0-{}/{}", u64::MAX - 1, u64::MAX)),
+            Some((0, Some(u64::MAX - 1), Some(u64::MAX)))
+        );
+
+        // u64 overflows in start, end, and total must all return None (never silently become `*`!)
+        assert_eq!(
+            parse_content_range("bytes 18446744073709551616-18446744073709551617/18446744073709551618"),
+            None
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-18446744073709551616/*"),
+            None
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-99999999999999999999/100"),
+            None
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-99/18446744073709551616"),
+            None
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-99/99999999999999999999"),
+            None
+        );
+
+        // Inverted ranges (end < start)
+        assert_eq!(parse_content_range("bytes 100-50/500"), None);
+        assert_eq!(parse_content_range("bytes 100-50/*"), None);
+
+        // Impossible totals (total <= end or total <= start)
+        assert_eq!(parse_content_range("bytes 0-999/50"), None);
+        assert_eq!(parse_content_range("bytes 100-199/50"), None);
+        assert_eq!(parse_content_range("bytes 0-0/0"), None);
+        assert_eq!(parse_content_range("bytes 0-10/10"), None);
+        assert_eq!(parse_content_range("bytes 10-/10"), None);
+        assert_eq!(
+            parse_content_range(&format!("bytes 0-{}/{}", u64::MAX, u64::MAX)),
+            None
+        );
+    }
+
+    #[test]
+    fn sec_fetch_site_and_cookie_jar_scoping() {
+        assert_eq!(
+            compute_sec_fetch_site("https://cdn.example.com/a", "https://www.example.com/p"),
+            "same-site"
+        );
+        assert_eq!(
+            compute_sec_fetch_site("https://example.com/a", "https://example.com/b"),
+            "same-origin"
+        );
+        assert_eq!(
+            compute_sec_fetch_site("https://other.net/a", "https://example.com/b"),
+            "cross-site"
+        );
+
+        let mut jar = ManagedCookieJar::new();
+        jar.absorb_set_cookie("sid=abc123; Domain=.example.com; Path=/; Secure", "https://dl.example.com/1");
+        assert_eq!(jar.cookie_header_for_url("https://cdn.example.com/file.bin"), "sid=abc123");
+        // Secure cookie must not be sent over plain HTTP
+        assert_eq!(jar.cookie_header_for_url("http://cdn.example.com/file.bin"), "");
+        // Non-Secure cookie received over HTTPS MUST ALSO never downgrade to plain HTTP!
+        jar.absorb_set_cookie("plain_from_https=secret; Domain=.example.com; Path=/", "https://dl.example.com/1");
+        assert!(jar.cookie_header_for_url("https://cdn.example.com/file.bin").contains("plain_from_https=secret"));
+        assert_eq!(jar.cookie_header_for_url("http://cdn.example.com/file.bin"), "");
+        // Cross-site host must not receive cookie
+        assert_eq!(jar.cookie_header_for_url("https://evil.org/file.bin"), "");
+
+        // absorb_cookie_header on a public suffix (e.g. s3.amazonaws.com, github.io, onrender.com)
+        // MUST fall back to host-only and NEVER leak to sibling/child tenants!
+        let mut suffix_jar = ManagedCookieJar::new();
+        suffix_jar.absorb_cookie_header("tok=secret", "https://s3.amazonaws.com/root");
+        assert_eq!(
+            suffix_jar.cookie_header_for_url("https://s3.amazonaws.com/other"),
+            "tok=secret"
+        );
+        assert_eq!(
+            suffix_jar.cookie_header_for_url("https://bucket.s3.amazonaws.com/other"),
+            ""
+        );
+
+        let mut bucket_jar = ManagedCookieJar::new();
+        bucket_jar.absorb_cookie_header("b=1", "https://bucket1.s3.amazonaws.com/a");
+        assert_eq!(
+            bucket_jar.cookie_header_for_url("https://bucket1.s3.amazonaws.com/b"),
+            "b=1"
+        );
+        assert_eq!(
+            bucket_jar.cookie_header_for_url("https://bucket2.s3.amazonaws.com/b"),
+            ""
+        );
+
+        // IPv4-mapped IPv6 literal must stay host-only
+        let mut ip_jar = ManagedCookieJar::new();
+        ip_jar.absorb_cookie_header("ipk=9", "https://[::ffff:93.184.216.34]/a");
+        assert_eq!(
+            ip_jar.cookie_header_for_url("https://[::ffff:93.184.216.34]/b"),
+            "ipk=9"
+        );
+        assert_eq!(
+            ip_jar.cookie_header_for_url("https://other.example.com/b"),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn ssrf_safe_resolver_blocks_internal_ips_and_fails_closed() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use wreq::dns::{Name, Resolve};
+
+        // Mixed public + internal IP -> rejected!
+        let mixed = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443),
+        ];
+        assert!(validate_resolved_addrs("rebind.example.com", mixed).is_err());
+
+        // 6to4 and cloud metadata -> rejected!
+        let meta = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80)];
+        assert!(validate_resolved_addrs("rebind.example.com", meta).is_err());
+        let sixto4 = vec![SocketAddr::new(
+            IpAddr::V6("2002:7f00:0001::1".parse::<Ipv6Addr>().unwrap()),
+            443,
+        )];
+        assert!(validate_resolved_addrs("rebind.example.com", sixto4).is_err());
+
+        // Public IP only -> allowed
+        let pub_only = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443)];
+        assert!(validate_resolved_addrs("example.com", pub_only).is_ok());
+
+        // Empty -> fail closed
+        assert!(validate_resolved_addrs("example.com", vec![]).is_err());
+
+        // Explicit loopback host allowed for loopback IP
+        let lo = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)];
+        assert!(validate_resolved_addrs("localhost", lo).is_ok());
+
+        // Live resolver resolves localhost and fails closed on invalid domain
+        let resolver = SsrfSafeResolver;
+        let lo_res = resolver.resolve(Name::from("localhost")).await;
+        assert!(lo_res.is_ok(), "localhost must resolve: {:?}", lo_res.err());
+        let bad_res = resolver
+            .resolve(Name::from("definitely-nonexistent-host.invalid"))
+            .await;
+        assert!(bad_res.is_err(), "DNS lookup failure must fail closed");
+
+        // verify_dns_not_internal also fails closed on unresolvable host
+        let bad_url = Url::parse("https://definitely-nonexistent-host.invalid/file.bin").unwrap();
+        assert!(verify_dns_not_internal(&bad_url).await.is_err());
+    }
+
+    #[test]
+    fn chrome_tls_host_cache_eviction_and_lookup() {
+        clear_chrome_tls_hosts();
+        mark_chrome_tls_host("https://cdn.filehost.example/dl/1");
+        assert!(is_chrome_tls_host("cdn.filehost.example"));
+        assert!(!is_chrome_tls_host("other.example"));
+
+        for i in 0..140 {
+            mark_chrome_tls_host(&format!("host{i}.example.com"));
+        }
+        assert!(chrome_tls_cache().lock().entries.len() <= CHROME_TLS_CACHE_CAP);
+        clear_chrome_tls_hosts();
+    }
+
+    #[test]
+    fn challenge_detector_identifies_cloudflare_and_captcha() {
+        assert!(detect_captcha_or_challenge("<title>Just a moment...</title>", 403).is_some());
+        assert!(detect_captcha_or_challenge("<div>Please verify that you are human</div>", 200).is_some());
+        assert!(detect_captcha_or_challenge("<html><body>Hello file</body></html>", 200).is_none());
+    }
+
+    #[test]
+    fn invalid_proxy_url_fails_closed_while_loopback_and_empty_succeed() {
+        // 1. Non-loopback target with invalid non-empty proxy_url MUST preserve it and fail closed!
+        for bad_proxy in [
+            "ftp://bad-scheme.example:21",
+            "not a valid proxy url",
+            "http://",
+        ] {
+            let cfg = HttpClientConfig::for_target(
+                "https://example.com/file.bin",
+                Some(bad_proxy),
+                Some("127.0.0.1"),
+            );
+            assert_eq!(cfg.proxy_url.as_deref(), Some(bad_proxy));
+            assert!(cfg.local_address.is_none());
+            let res = build_http_client(&cfg);
+            assert!(
+                matches!(res, Err(NetError::ProxyTransport(_))),
+                "expected NetError::ProxyTransport for '{bad_proxy}', got: {:?}",
+                res.err()
+            );
+        }
+
+        // 2. Direct build_http_client with manually constructed invalid proxy_url MUST fail closed!
+        let direct_bad = HttpClientConfig {
+            proxy_url: Some("ftp://invalid:21".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_http_client(&direct_bad),
+            Err(NetError::ProxyTransport(_))
+        ));
+
+        // 3. Loopback target bypasses proxy_url even if configured proxy_url is invalid
+        let lb_cfg = HttpClientConfig::for_target(
+            "http://127.0.0.1:8080/local.bin",
+            Some("ftp://bad-scheme.example:21"),
+            Some("127.0.0.1"),
+        );
+        assert!(lb_cfg.proxy_url.is_none());
+        assert!(lb_cfg.local_address.is_none());
+        assert!(build_http_client(&lb_cfg).is_ok());
+
+        // 4. None or whitespace-only proxy_url succeeds cleanly (and keeps local_address)
+        let ws_cfg = HttpClientConfig::for_target(
+            "https://example.com/file.bin",
+            Some("   \t "),
+            Some("127.0.0.1"),
+        );
+        assert!(ws_cfg.proxy_url.is_none());
+        assert_eq!(ws_cfg.local_address.as_deref(), Some("127.0.0.1"));
+        assert!(build_http_client(&ws_cfg).is_ok());
+
+        let none_cfg = HttpClientConfig::for_target("https://example.com/file.bin", None, None);
+        assert!(none_cfg.proxy_url.is_none());
+        assert!(build_http_client(&none_cfg).is_ok());
+    }
+
+    #[tokio::test]
+    async fn send_with_redirects_strips_authorization_and_proxy_authorization_on_origin_change() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let hdrs_b = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let hdrs_b_srv = hdrs_b.clone();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_b.accept().await {
+                let mut reader = BufReader::new(&mut sock);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        hdrs_b_srv
+                            .lock()
+                            .insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                drop(reader);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                    .await;
+            }
+        });
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let hdrs_a = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let hdrs_a_srv = hdrs_a.clone();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_a.accept().await {
+                let mut reader = BufReader::new(&mut sock);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        hdrs_a_srv
+                            .lock()
+                            .insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                drop(reader);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port_b}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = build_http_client(&HttpClientConfig::for_target(
+            &format!("http://127.0.0.1:{port_a}/start"),
+            None,
+            None,
+        ))
+        .unwrap();
+        let mut extra = HashMap::new();
+        extra.insert("Authorization".into(), "Bearer origin-secret".into());
+        extra.insert("Proxy-Authorization".into(), "Basic cHJveHk6c2VjcmV0".into());
+        extra.insert("X-Keep".into(), "preserved".into());
+
+        let rr = send_with_redirects(
+            &client,
+            Method::GET,
+            &format!("http://127.0.0.1:{port_a}/start"),
+            &extra,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rr.response.status().as_u16(), 200);
+        assert_eq!(rr.redirect_hops, 1);
+
+        let seen_a = hdrs_a.lock().clone();
+        assert_eq!(
+            seen_a.get("authorization").map(String::as_str),
+            Some("Bearer origin-secret")
+        );
+        assert_eq!(
+            seen_a.get("proxy-authorization").map(String::as_str),
+            Some("Basic cHJveHk6c2VjcmV0")
+        );
+
+        let seen_b = hdrs_b.lock().clone();
+        assert_eq!(seen_b.get("x-keep").map(String::as_str), Some("preserved"));
+        assert!(
+            !seen_b.contains_key("authorization"),
+            "Authorization must be stripped on cross-origin redirect: {seen_b:?}"
+        );
+        assert!(
+            !seen_b.contains_key("proxy-authorization"),
+            "Proxy-Authorization must be stripped on cross-origin redirect: {seen_b:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_supports_range_rejects_non_200_206_and_malformed_206_content_range() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    drop(reader);
+
+                    let resp = match path.as_str() {
+                        "/s204" => {
+                            "HTTP/1.1 204 No Content\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                        }
+                        "/s302" => {
+                            "HTTP/1.1 302 Found\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "/bad206_no_ar" => {
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes invalid\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX"
+                        }
+                        "/bad206_with_ar" => {
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 10-5/100\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX"
+                        }
+                        "/head_then_bad206" if method == "HEAD" => {
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "/head_then_bad206" => {
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes garbage\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX"
+                        }
+                        "/head_then_good206" if method == "HEAD" => {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+                        }
+                        "/head_then_good206" => {
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX"
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let client = build_http_client(&HttpClientConfig::for_target(&base, None, None)).unwrap();
+        let empty = HashMap::new();
+
+        for path in ["/s204", "/s302", "/bad206_no_ar", "/bad206_with_ar"] {
+            let u = format!("{base}{path}");
+            let rr = send_with_redirects(&client, Method::GET, &u, &empty, true, None, None)
+                .await
+                .unwrap();
+            let info = extract_probe_from_response(&rr.response, &rr.final_url, String::new(), false);
+            assert!(
+                !info.supports_range,
+                "{path} must yield supports_range == false, got true (status={})",
+                info.status_code
+            );
+        }
+
+        // probe_http_with_client: HEAD 200 (Accept-Ranges: bytes, len=0) -> Range 206 malformed CR => supports_range == false
+        let bad_probe = probe_http_with_client(
+            &client,
+            &format!("{base}/head_then_bad206"),
+            &empty,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !bad_probe.supports_range,
+            "HEAD followed by malformed 206 Content-Range must yield supports_range == false"
+        );
+
+        // probe_http_with_client: HEAD 200 (no Accept-Ranges) -> valid 206 CR => supports_range == true
+        let good_probe = probe_http_with_client(
+            &client,
+            &format!("{base}/head_then_good206"),
+            &empty,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(good_probe.supports_range);
+        assert_eq!(good_probe.status_code, 206);
+        assert_eq!(good_probe.content_length, 100);
+    }
+
+    #[tokio::test]
+    async fn guarded_redirects_and_probes_block_3xx_hops_before_requesting_target() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    drop(reader);
+
+                    let resp = match path.as_str() {
+                        "/redir" => {
+                            "HTTP/1.1 302 Found\r\nLocation: https://third-party.example/file.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "/head_ok_range_redir" if method == "HEAD" => {
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+                        }
+                        "/head_ok_range_redir" => {
+                            "HTTP/1.1 302 Found\r\nLocation: https://third-party.example/range.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let checked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let checked_cb = Arc::clone(&checked);
+        let guard = move |u: &str| -> Result<(), String> {
+            checked_cb.lock().push(u.to_string());
+            if is_loopback_url(u) {
+                Ok(())
+            } else {
+                Err("Always-Proxy blocked non-loopback hop".into())
+            }
+        };
+
+        let base = format!("http://127.0.0.1:{port}");
+        let client = build_http_client(&HttpClientConfig::for_target(&base, None, None)).unwrap();
+        let empty = HashMap::new();
+
+        // 1. Direct send_with_redirects_guarded blocks the 302 hop before contacting third-party.example
+        let res = send_with_redirects_guarded(
+            &client,
+            Method::GET,
+            &format!("{base}/redir"),
+            &empty,
+            false,
+            None,
+            None,
+            Some(&guard),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(NetError::ProxyRequired(_))),
+            "expected ProxyRequired on 302 hop, got: {:?}",
+            res.err()
+        );
+        assert!(checked
+            .lock()
+            .iter()
+            .any(|u| u == "https://third-party.example/file.bin"));
+
+        // 2. probe_http_with_client_guarded blocks 302 on HEAD immediately (no fallback GET!)
+        let res_probe = probe_http_with_client_guarded(
+            &client,
+            &format!("{base}/redir"),
+            &empty,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert!(
+            matches!(res_probe, Err(NetError::ProxyRequired(_))),
+            "expected ProxyRequired on HEAD 302 probe, got: {res_probe:?}"
+        );
+
+        // 3. probe_http_with_client_guarded ALSO enforces hop_guard on secondary Range: bytes=0-0 probe!
+        let res_range = probe_http_with_client_guarded(
+            &client,
+            &format!("{base}/head_ok_range_redir"),
+            &empty,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert!(
+            matches!(res_range, Err(NetError::ProxyRequired(_))),
+            "expected ProxyRequired on secondary Range 302 probe, got: {res_range:?}"
+        );
+        assert!(checked
+            .lock()
+            .iter()
+            .any(|u| u == "https://third-party.example/range.bin"));
+    }
+
+    #[tokio::test]
+    async fn send_with_redirects_guarded_blocks_internal_to_remote_to_internal_ssrf_and_runs_dns_guard()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // 1. Secret internal listener that must NEVER be reached after traversing a remote hop
+        let secret_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secret_port = secret_listener.local_addr().unwrap().port();
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let secret_hits_srv = Arc::clone(&secret_hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = secret_listener.accept().await {
+                secret_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET",
+                    )
+                    .await;
+            }
+        });
+
+        // 2. Local origin listener (in case loopback bypasses proxy) AND mock HTTP proxy
+        // simulating internal -> remote -> internal AND legitimate internal -> internal chains
+        // completely offline without external DNS.
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let origin_port_copy = origin_port;
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    drop(reader);
+
+                    let resp = match path.as_str() {
+                        "/to_meta" => "HTTP/1.1 302 Found\r\nLocation: http://remote.example/hop_meta\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/to_loopback" => "HTTP/1.1 302 Found\r\nLocation: http://remote.example/hop_loopback\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/to_chain_meta" => "HTTP/1.1 302 Found\r\nLocation: http://remote1.example/step2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/local1" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{origin_port_copy}/local2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/local2" => "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nLOCAL_OK".to_string(),
+                        "/to_invalid_dns" => "HTTP/1.1 302 Found\r\nLocation: http://aether-ssrf-test-nonexistent.invalid/payload\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let seen_proxy_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_proxy_srv = Arc::clone(&seen_proxy_targets);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let seen_srv = Arc::clone(&seen_proxy_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let target = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen_srv.lock().push(target.clone());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    drop(reader);
+
+                    let resp = if target.ends_with("/to_meta") {
+                        "HTTP/1.1 302 Found\r\nLocation: http://remote.example/hop_meta\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if target.ends_with("/to_loopback") {
+                        "HTTP/1.1 302 Found\r\nLocation: http://remote.example/hop_loopback\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if target.ends_with("/to_chain_meta") {
+                        "HTTP/1.1 302 Found\r\nLocation: http://remote1.example/step2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if target == "http://remote1.example/step2" {
+                        "HTTP/1.1 302 Found\r\nLocation: http://remote2.example/step3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if target == "http://remote2.example/step3" || target == "http://remote.example/hop_meta" {
+                        "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if target == "http://remote.example/hop_loopback" {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if target.ends_with("/local1") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{origin_port}/local2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if target.ends_with("/local2") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nLOCAL_OK".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        let proxied_client = build_http_client(&HttpClientConfig {
+            proxy_url: Some(proxy_url.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let empty = HashMap::new();
+
+        // A. internal -> remote -> metadata IP (169.254.169.254) MUST be blocked with HTTP 403
+        for path in ["/to_meta", "/to_loopback", "/to_chain_meta"] {
+            let start = format!("http://127.0.0.1:{origin_port}{path}");
+            let res = send_with_redirects_guarded(
+                &proxied_client,
+                Method::GET,
+                &start,
+                &empty,
+                false,
+                Some(proxy_url.as_str()),
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(NetError::PermanentHttp { status: 403, .. })),
+                "{path}: expected PermanentHttp 403 on internal->remote->internal chain, got: {:?}",
+                res.err()
+            );
+        }
+
+        // B. Legitimate internal -> internal redirect MUST still succeed
+        let ok_rr = send_with_redirects_guarded(
+            &proxied_client,
+            Method::GET,
+            &format!("http://127.0.0.1:{origin_port}/local1"),
+            &empty,
+            false,
+            Some(proxy_url.as_str()),
+            None,
+            None,
+        )
+        .await
+        .expect("internal -> internal redirect should remain allowed");
+        assert_eq!(ok_rr.response.status().as_u16(), 200);
+        assert_eq!(ok_rr.redirect_hops, 1);
+
+        assert_eq!(
+            secret_hits.load(Ordering::SeqCst),
+            0,
+            "secret internal listener must never receive a request"
+        );
+        let seen = seen_proxy_targets.lock().clone();
+        assert!(
+            !seen.iter().any(|t| t.contains("169.254.169.254") || t.contains("/secret")),
+            "blocked internal targets must never be requested through proxy: {seen:?}"
+        );
+
+        // C. Direct (proxy_url = None) internal -> remote hop MUST run verify_dns_not_internal
+        // on the remote hop (previously skipped whenever origin was internal!)
+        let direct_client = build_http_client(&HttpClientConfig::for_target(
+            &format!("http://127.0.0.1:{origin_port}/to_invalid_dns"),
+            None,
+            None,
+        ))
+        .unwrap();
+        let dns_err = send_with_redirects_guarded(
+            &direct_client,
+            Method::GET,
+            &format!("http://127.0.0.1:{origin_port}/to_invalid_dns"),
+            &empty,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("internal -> unresolvable remote hop must fail closed in verify_dns_not_internal");
+        assert!(
+            dns_err
+                .to_string()
+                .contains("DNS lookup failed for aether-ssrf-test-nonexistent.invalid")
+                || dns_err
+                    .to_string()
+                    .contains("DNS lookup returned no addresses for aether-ssrf-test-nonexistent.invalid"),
+            "expected verify_dns_not_internal error on remote hop from internal origin, got: {dns_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_with_redirects_407_and_probe_propagates_permanent_and_proxy_transport_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // Direct loopback server testing direct 407 + all probe fallback/secondary branches
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_port = direct_listener.local_addr().unwrap().port();
+        let plain_get_hits = Arc::new(AtomicUsize::new(0));
+        let pg_srv = Arc::clone(&plain_get_hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = direct_listener.accept().await {
+                let pg_srv = Arc::clone(&pg_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    let mut has_referer = false;
+                    let mut has_range = false;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        let low = line.to_ascii_lowercase();
+                        if low.starts_with("referer:") {
+                            has_referer = true;
+                        } else if low.starts_with("range:") {
+                            has_range = true;
+                        }
+                    }
+                    drop(reader);
+
+                    let resp = match path.as_str() {
+                        "/direct_407" => {
+                            "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        // Branch 1: HEAD 403 -> Referer HEAD retry redirects to file:// (PermanentHttp 403)
+                        "/head_403_ref_ssrf" if method == "HEAD" && !has_referer => {
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "/head_403_ref_ssrf" if method == "HEAD" && has_referer => {
+                            "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        // Branch 2: HEAD 405 -> Range: bytes=0-0 fallback redirects to file:// (PermanentHttp 403)
+                        "/head_405_range_ssrf" if method == "HEAD" => {
+                            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "/head_405_range_ssrf" if has_range => {
+                            "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "/head_405_range_ssrf" => {
+                            pg_srv.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nFAIL"
+                        }
+                        // Branch 3: HEAD 405 -> Range 405 -> Plain GET 403 (with Referer) -> no-Referer GET retry redirects to file://
+                        "/get_403_noref_ssrf" if method == "HEAD" || has_range => {
+                            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "/get_403_noref_ssrf" if has_referer => {
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "/get_403_noref_ssrf" => {
+                            "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        // Branch 4: HEAD 200 (no Accept-Ranges) -> secondary Range: bytes=0-0 redirects to file://
+                        "/head_ok_range_ssrf" if method == "HEAD" => {
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n"
+                        }
+                        "/head_ok_range_ssrf" => {
+                            "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Mock HTTP proxy testing proxied 407 + SSRF redirect to 169.254.169.254 on secondary Range probe
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let target = parts.next().unwrap_or("").to_string();
+                    let mut has_range = false;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if line.to_ascii_lowercase().starts_with("range:") {
+                            has_range = true;
+                        }
+                    }
+                    drop(reader);
+
+                    let resp = if target.ends_with("/proxied_407") {
+                        "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nSet-Cookie: leaked=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if target.ends_with("/head_ok_range_meta_ssrf") && method == "HEAD" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n"
+                    } else if target.ends_with("/head_ok_range_meta_ssrf") && has_range {
+                        "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if target.ends_with("/head_ok_range_407") && method == "HEAD" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n"
+                    } else if target.ends_with("/head_ok_range_407") && has_range {
+                        "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if target.ends_with("/head_405_range_407") && method == "HEAD" {
+                        "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if target.ends_with("/head_405_range_407") && has_range {
+                        "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{direct_port}");
+        let direct_client =
+            build_http_client(&HttpClientConfig::for_target(&base, None, None)).unwrap();
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        let proxied_client = build_http_client(&HttpClientConfig {
+            proxy_url: Some(proxy_url.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let empty = HashMap::new();
+
+        // 1. Proxied 407 -> NetError::ProxyTransport; Direct 407 -> Ok(RedirectResponse)
+        let proxied_407 = send_with_redirects_guarded(
+            &proxied_client,
+            Method::GET,
+            "http://remote.example/proxied_407",
+            &empty,
+            false,
+            Some(proxy_url.as_str()),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(proxied_407, Err(NetError::ProxyTransport(ref m)) if m.contains("407")),
+            "expected ProxyTransport(407) for proxied 407, got: {:?}",
+            proxied_407.err()
+        );
+
+        let direct_407 = send_with_redirects_guarded(
+            &direct_client,
+            Method::GET,
+            &format!("{base}/direct_407"),
+            &empty,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("direct 407 with proxy_url=None must still return Ok");
+        assert_eq!(
+            direct_407.response.status(),
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        );
+
+        // 2. probe_http_with_client_guarded propagates PermanentHttp across all 4 secondary/fallback branches
+        for path in [
+            "/head_403_ref_ssrf",
+            "/head_405_range_ssrf",
+            "/get_403_noref_ssrf",
+            "/head_ok_range_ssrf",
+        ] {
+            let res = probe_http_with_client_guarded(
+                &direct_client,
+                &format!("{base}{path}"),
+                &empty,
+                None,
+                false,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(NetError::PermanentHttp { status: 403, .. })),
+                "{path}: expected PermanentHttp(403) instead of swallowing, got: {res:?}"
+            );
+        }
+        assert_eq!(
+            plain_get_hits.load(Ordering::SeqCst),
+            0,
+            "HEAD 405 -> Range SSRF failure must NOT fall through to Plain GET"
+        );
+
+        // 3. Secondary Range: bytes=0-0 redirecting to internal metadata IP (169.254.169.254)
+        //    must return PermanentHttp(403) instead of swallowing into Ok(head_info)!
+        let meta_ssrf = probe_http_with_client_guarded(
+            &proxied_client,
+            "http://remote.example/head_ok_range_meta_ssrf",
+            &empty,
+            Some(proxy_url.as_str()),
+            false,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(meta_ssrf, Err(NetError::PermanentHttp { status: 403, .. })),
+            "secondary Range redirect to 169.254.169.254 must return PermanentHttp(403), got: {meta_ssrf:?}"
+        );
+
+        // 4. Secondary/fallback Range returning proxied 407 must propagate ProxyTransport (not swallow!)
+        for url in [
+            "http://remote.example/head_ok_range_407",
+            "http://remote.example/head_405_range_407",
+        ] {
+            let res = probe_http_with_client_guarded(
+                &proxied_client,
+                url,
+                &empty,
+                Some(proxy_url.as_str()),
+                false,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(NetError::ProxyTransport(ref m)) if m.contains("407")),
+                "{url}: expected ProxyTransport(407) instead of swallowing, got: {res:?}"
+            );
+        }
+    }
+}

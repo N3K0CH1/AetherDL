@@ -615,6 +615,19 @@ impl TorrentSession {
         }
     }
 
+    /// Create a `TorrentSession` whose native `librqbit` fast-resume persistence lives under `root`.
+    pub fn with_persistence_root(root: PathBuf) -> Self {
+        Self {
+            native: NativeTorrentManager::with_persistence_root(root),
+            qb: QBittorrentRpc::new(),
+            tr: TransmissionRpc::new(),
+            aria2: Aria2Rpc::new(),
+            #[cfg(unix)]
+            rt: RtorrentScgi::new(),
+            active_engines: SyncMutex::new(HashMap::new()),
+        }
+    }
+
     /// Resolve the preferred engine, honoring `torrent_require_encryption` when an RPC engine
     /// is available (for fail-closed error reporting, use [`Self::select_engine_checked`]).
     pub fn select_engine(settings: &AppSettings) -> TorrentEngineKind {

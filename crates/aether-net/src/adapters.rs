@@ -3812,8 +3812,37 @@ mod tests {
     fn ytdlp_cookies_browser_maps_librewolf_and_waterfox_to_firefox_profile_root() {
         let dir = tempdir().unwrap();
         let home = dir.path();
-        let lw_prof = home.join(".librewolf").join("abc123.default-release");
-        let wf_prof = home.join(".waterfox").join("Profiles").join("xyz789.default");
+        #[cfg(windows)]
+        let (lw_prof, wf_prof) = (
+            home.join("AppData")
+                .join("Roaming")
+                .join("librewolf")
+                .join("Profiles")
+                .join("abc123.default-release"),
+            home.join("AppData")
+                .join("Roaming")
+                .join("Waterfox")
+                .join("Profiles")
+                .join("xyz789.default"),
+        );
+        #[cfg(target_os = "macos")]
+        let (lw_prof, wf_prof) = (
+            home.join("Library")
+                .join("Application Support")
+                .join("librewolf")
+                .join("Profiles")
+                .join("abc123.default-release"),
+            home.join("Library")
+                .join("Application Support")
+                .join("Waterfox")
+                .join("Profiles")
+                .join("xyz789.default"),
+        );
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let (lw_prof, wf_prof) = (
+            home.join(".librewolf").join("abc123.default-release"),
+            home.join(".waterfox").join("Profiles").join("xyz789.default"),
+        );
 
         // When no profile with cookies.sqlite exists, MUST return None (never nonexistent fallback!)
         assert_eq!(

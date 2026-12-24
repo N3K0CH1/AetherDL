@@ -303,7 +303,12 @@ impl AetherEngine {
         let limiter = Arc::new(TokenBucketLimiter::new(settings.speed_limit_kbps));
         let quotas = Arc::new(QuotaTracker::new(Arc::clone(&db)));
         let proxies = Arc::new(ProxyManager::new(Arc::clone(&db)));
-        let torrents = Arc::new(TorrentSession::new());
+        let torrents = db
+            .path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| Arc::new(TorrentSession::with_persistence_root(p.join("torrents"))))
+            .unwrap_or_else(|| Arc::new(TorrentSession::new()));
         let capture = Arc::new(CaptureSessionManager::new());
         let reconnect = Arc::new(ReconnectCoordinator::new());
 

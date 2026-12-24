@@ -10,13 +10,33 @@
 
   // Lock __aetherUnwrapMode to one-way downgrade (true -> false) so untrusted page scripts
   // cannot set window.__aetherUnwrapMode = true to weaken the JS window.open popup guard.
+  const _initNumber = Number;
   let _unwrapModeFlag = window.__aetherUnwrapMode === true;
+  let _popupBlockedAt = _initNumber(window.__aetherPopupBlockedAt || 0) || 0;
+  let _popupBlockedCount = _initNumber(window.__aetherPopupBlockedCount || 0) || 0;
   try {
     Object.defineProperty(window, '__aetherUnwrapMode', {
+      __proto__: null,
       configurable: false,
       enumerable: false,
       get() { return _unwrapModeFlag; },
       set(v) { if (!v) _unwrapModeFlag = false; }
+    });
+  } catch (_) {}
+  try {
+    Object.defineProperty(window, '__aetherPopupBlockedAt', {
+      __proto__: null,
+      configurable: true,
+      enumerable: false,
+      get() { return _popupBlockedAt; },
+      set(v) { _popupBlockedAt = _initNumber(v || 0) || 0; }
+    });
+    Object.defineProperty(window, '__aetherPopupBlockedCount', {
+      __proto__: null,
+      configurable: true,
+      enumerable: false,
+      get() { return _popupBlockedCount; },
+      set(v) { _popupBlockedCount = _initNumber(v || 0) || 0; }
     });
   } catch (_) {}
 
@@ -75,10 +95,8 @@
     } catch (_) {
       now = 0;
     }
-    try {
-      window.__aetherPopupBlockedAt = now;
-      window.__aetherPopupBlockedCount = (_nativeNumber(window.__aetherPopupBlockedCount || 0) || 0) + 1;
-    } catch (_) {}
+    _popupBlockedAt = now;
+    _popupBlockedCount += 1;
     try {
       const docEl = _safeDocElement(document);
       if (docEl) {

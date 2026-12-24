@@ -5,7 +5,7 @@
 //! Post-download archive auto-extraction, multi-part concurrent finish barrier,
 //! password learning & priority lookup, and manual re-extraction via `set_archive_password`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -20,9 +20,10 @@ use aether_net::archives::{
     SplitArchiveKind,
 };
 use aether_net::{CancelToken, NetError, NetResult};
+use tokio::sync::Notify;
 use tracing::warn;
 
-use crate::manager::{ActiveTaskGuard, AetherEngine};
+use crate::manager::{safe_delete_contained_path, ActiveTaskGuard, AetherEngine};
 use crate::ArchivePasswordOutcome;
 
 const MAX_MID_EXTRACT_PW_RETRIES: usize = 3;
@@ -69,6 +70,7 @@ pub(crate) struct ExtractOutcome {
     pub password_prompt_filename: Option<String>,
     pub set_guard: ExtractingSetGuard,
     pub(crate) remaining_targets: Vec<PathBuf>,
+    pub(crate) succeeded_targets: Vec<(PathBuf, PathBuf)>,
     pub(crate) split_base_for_siblings: Option<(PathBuf, String)>,
     pub(crate) tried_passwords: HashSet<String>,
     pub(crate) password_retries: usize,
@@ -85,6 +87,7 @@ impl ExtractOutcome {
             password_prompt_filename: None,
             set_guard: ExtractingSetGuard::empty(sets),
             remaining_targets: Vec::new(),
+            succeeded_targets: Vec::new(),
             split_base_for_siblings: None,
             tried_passwords: HashSet::new(),
             password_retries: 0,
@@ -125,12 +128,44 @@ pub(crate) fn canonical_dir_string(dir: &Path) -> String {
         .into_owned()
 }
 
+pub(crate) fn canonical_dir_string_cached(
+    cache: &mut HashMap<String, String>,
+    raw_dir: &str,
+) -> String {
+    if let Some(hit) = cache.get(raw_dir) {
+        return hit.clone();
+    }
+    let canon = canonical_dir_string(Path::new(raw_dir));
+    cache.insert(raw_dir.to_string(), canon.clone());
+    canon
+}
+
+fn list_dir_entry_names(dir: &Path) -> Vec<String> {
+    fs::read_dir(win_long_fs_path(dir))
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Determine whether `filename` belongs to a split/multi-part archive set in `parent_dir`,
 /// returning `Some((base_key, volume_number))` when split, or `None` for single-file archives.
 pub(crate) fn split_set_info_for_name(
     filename: &str,
     parent_dir: &Path,
     sibling_names_in_queue: &HashSet<String>,
+) -> Option<(String, u32)> {
+    split_set_info_for_name_with_entries(filename, parent_dir, sibling_names_in_queue, None)
+}
+
+fn split_set_info_for_name_with_entries(
+    filename: &str,
+    parent_dir: &Path,
+    sibling_names_in_queue: &HashSet<String>,
+    pre_scanned_entries: Option<&[String]>,
 ) -> Option<(String, u32)> {
     if let Some(info) = split_archive_info(filename) {
         return Some((info.base_key, info.volume_number));
@@ -144,19 +179,30 @@ pub(crate) fn split_set_info_for_name(
                 .map(|i| i.kind == SplitArchiveKind::OldRar && i.base_key == stem)
                 .unwrap_or(false)
         });
-        let has_disk_sib = fs::read_dir(win_long_fs_path(parent_dir))
-            .ok()
-            .map(|rd| {
-                rd.flatten().any(|e| {
-                    let en = e.file_name().to_string_lossy().into_owned();
-                    let en_clean = en.strip_suffix(".aetherpart").unwrap_or(&en);
-                    split_archive_info(en_clean)
-                        .map(|i| i.kind == SplitArchiveKind::OldRar && i.base_key == stem)
-                        .unwrap_or(false)
+        if has_queue_sib {
+            return Some((stem, 1));
+        }
+        let has_disk_sib = match pre_scanned_entries {
+            Some(entries) => entries.iter().any(|en| {
+                let en_clean = en.strip_suffix(".aetherpart").unwrap_or(en);
+                split_archive_info(en_clean)
+                    .map(|i| i.kind == SplitArchiveKind::OldRar && i.base_key == stem)
+                    .unwrap_or(false)
+            }),
+            None => fs::read_dir(win_long_fs_path(parent_dir))
+                .ok()
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        let en = e.file_name().to_string_lossy().into_owned();
+                        let en_clean = en.strip_suffix(".aetherpart").unwrap_or(&en);
+                        split_archive_info(en_clean)
+                            .map(|i| i.kind == SplitArchiveKind::OldRar && i.base_key == stem)
+                            .unwrap_or(false)
+                    })
                 })
-            })
-            .unwrap_or(false);
-        if has_queue_sib || has_disk_sib {
+                .unwrap_or(false),
+        };
+        if has_disk_sib {
             return Some((stem, 1));
         }
     }
@@ -167,19 +213,30 @@ pub(crate) fn split_set_info_for_name(
                 .map(|i| i.kind == SplitArchiveKind::WinZip && i.base_key == stem)
                 .unwrap_or(false)
         });
-        let has_disk_sib = fs::read_dir(win_long_fs_path(parent_dir))
-            .ok()
-            .map(|rd| {
-                rd.flatten().any(|e| {
-                    let en = e.file_name().to_string_lossy().into_owned();
-                    let en_clean = en.strip_suffix(".aetherpart").unwrap_or(&en);
-                    split_archive_info(en_clean)
-                        .map(|i| i.kind == SplitArchiveKind::WinZip && i.base_key == stem)
-                        .unwrap_or(false)
+        if has_queue_sib {
+            return Some((stem, 1));
+        }
+        let has_disk_sib = match pre_scanned_entries {
+            Some(entries) => entries.iter().any(|en| {
+                let en_clean = en.strip_suffix(".aetherpart").unwrap_or(en);
+                split_archive_info(en_clean)
+                    .map(|i| i.kind == SplitArchiveKind::WinZip && i.base_key == stem)
+                    .unwrap_or(false)
+            }),
+            None => fs::read_dir(win_long_fs_path(parent_dir))
+                .ok()
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        let en = e.file_name().to_string_lossy().into_owned();
+                        let en_clean = en.strip_suffix(".aetherpart").unwrap_or(&en);
+                        split_archive_info(en_clean)
+                            .map(|i| i.kind == SplitArchiveKind::WinZip && i.base_key == stem)
+                            .unwrap_or(false)
+                    })
                 })
-            })
-            .unwrap_or(false);
-        if has_queue_sib || has_disk_sib {
+                .unwrap_or(false),
+        };
+        if has_disk_sib {
             return Some((stem, 1));
         }
     }
@@ -301,7 +358,7 @@ impl AetherEngine {
             it.status = DownloadStatus::Completed;
             it.completed_at = Some(unix_now_f64());
         }
-        let _ = self.db.upsert_download(it, false);
+        self.persist_download(it, false);
     }
 
     /// Atomically finalize post-extraction state in memory & SQLite with `set_guard.release()`,
@@ -363,7 +420,7 @@ impl AetherEngine {
                     it.error.clear();
                 }
             }
-            let _ = self.db.upsert_download(it, false);
+            self.persist_download(it, false);
             return PostExtractDecision::DoneSilent;
         }
         if extract_outcome.skipped_disabled && it.auto_extract {
@@ -390,7 +447,7 @@ impl AetherEngine {
         } else {
             it.error.clear();
         }
-        let _ = self.db.upsert_download(it, false);
+        self.persist_download(it, false);
         PostExtractDecision::Completed(it.filename.clone())
     }
 
@@ -421,8 +478,85 @@ impl AetherEngine {
         out
     }
 
+    /// Safely delete verified extracted source archive file(s) — including ALL sibling volumes
+    /// of a multi-part set — strictly contained inside `save_dir` when
+    /// `settings.delete_archive_after_extract == true`.
+    /// Never dereferences symlinks and never deletes anything unless `extracted_dir` exists.
+    pub(crate) fn delete_extracted_source_archives(
+        &self,
+        save_dir: &Path,
+        succeeded_targets: &[(PathBuf, PathBuf)],
+    ) {
+        if succeeded_targets.is_empty() || !self.settings.read().delete_archive_after_extract {
+            return;
+        }
+        let Ok(canon_root) = fs::canonicalize(win_long_fs_path(save_dir)) else {
+            return;
+        };
+        let mut to_delete: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let vol_num_of = |p: &Path| -> u32 {
+            let vn = p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            split_archive_info(&vn)
+                .map(|info| info.volume_number)
+                .unwrap_or(1)
+        };
+        for (src, ext_dir) in succeeded_targets {
+            if ext_dir.as_os_str().is_empty() || !win_long_fs_path(ext_dir).exists() {
+                continue;
+            }
+            let src_name = src
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let src_is_explicit_split = split_archive_info(&src_name).is_some();
+            let group = find_multipart_group(src);
+            let has_continuation = group.iter().any(|p| vol_num_of(p) > 1);
+            let candidates = if src_is_explicit_split || has_continuation {
+                let src_vol = vol_num_of(src);
+                let mut kept = Vec::new();
+                let mut saw_vol1 = false;
+                for vol in group {
+                    if vol_num_of(&vol) == 1 {
+                        if src_vol == 1 {
+                            if vol.file_name() != src.file_name() {
+                                continue;
+                            }
+                        } else if saw_vol1 {
+                            continue;
+                        }
+                        saw_vol1 = true;
+                    }
+                    kept.push(vol);
+                }
+                if kept.is_empty() {
+                    vec![src.clone()]
+                } else {
+                    kept
+                }
+            } else {
+                vec![src.clone()]
+            };
+            for vol in candidates {
+                if vol == *ext_dir {
+                    continue;
+                }
+                if seen.insert(vol.clone()) {
+                    to_delete.push(vol);
+                }
+            }
+        }
+        for vol in to_delete {
+            safe_delete_contained_path(&vol, &canon_root, false);
+        }
+    }
+
     /// Find volume 1 of a multi-part archive ONLY when ALL sibling volumes in the same
     /// directory/set have finished downloading (both in queue state and on disk).
+    #[allow(dead_code)]
     pub(crate) fn find_ready_multipart_volume1_locked(
         &self,
         completed_path: &Path,
@@ -431,11 +565,37 @@ impl AetherEngine {
         downloads: &std::collections::HashMap<String, aether_core::models::DownloadItem>,
         ready_ids: &HashSet<String>,
     ) -> Option<PathBuf> {
+        let mut dir_cache = HashMap::new();
+        self.find_ready_multipart_volume1_locked_cached(
+            completed_path,
+            base_key,
+            exclude_download_id,
+            downloads,
+            ready_ids,
+            &mut dir_cache,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_ready_multipart_volume1_locked_cached(
+        &self,
+        completed_path: &Path,
+        base_key: &str,
+        exclude_download_id: &str,
+        downloads: &std::collections::HashMap<String, aether_core::models::DownloadItem>,
+        ready_ids: &HashSet<String>,
+        dir_cache: &mut HashMap<String, String>,
+        pre_scanned_entries: Option<&[String]>,
+        pre_multipart_group: Option<&[PathBuf]>,
+    ) -> Option<PathBuf> {
         let parent = completed_path.parent()?;
-        let parent_canon = canonical_dir_string(parent);
+        let parent_key = parent.to_string_lossy().into_owned();
+        let parent_canon = canonical_dir_string_cached(dir_cache, &parent_key);
         let sibling_names: HashSet<String> = downloads
             .values()
-            .filter(|d| canonical_dir_string(Path::new(&d.save_dir)) == parent_canon)
+            .filter(|d| canonical_dir_string_cached(dir_cache, &d.save_dir) == parent_canon)
             .map(|d| d.filename.clone())
             .collect();
 
@@ -444,38 +604,61 @@ impl AetherEngine {
             if other.id == exclude_download_id {
                 continue;
             }
-            if canonical_dir_string(Path::new(&other.save_dir)) != parent_canon {
+            if canonical_dir_string_cached(dir_cache, &other.save_dir) != parent_canon {
                 continue;
             }
-            if let Some((other_base, _)) =
-                split_set_info_for_name(&other.filename, parent, &sibling_names)
-                && other_base == base_key {
-                    let is_ready = other.status == DownloadStatus::Completed
-                        || ready_ids.contains(&other.id);
-                    if !is_ready {
-                        return None;
-                    }
-                    let other_part = part_path(&parent.join(sanitize_filename(&other.filename)));
-                    if win_long_fs_path(&other_part).exists() {
-                        return None;
-                    }
+            if let Some((other_base, _)) = split_set_info_for_name_with_entries(
+                &other.filename,
+                parent,
+                &sibling_names,
+                pre_scanned_entries,
+            ) && other_base == base_key
+            {
+                let is_ready =
+                    other.status == DownloadStatus::Completed || ready_ids.contains(&other.id);
+                if !is_ready {
+                    return None;
                 }
+                let other_part = part_path(&parent.join(sanitize_filename(&other.filename)));
+                if win_long_fs_path(&other_part).exists() {
+                    return None;
+                }
+            }
         }
 
         // 2. Also ensure no active `.aetherpart` file matching this split set exists on disk
-        if let Ok(rd) = fs::read_dir(win_long_fs_path(parent)) {
-            for entry in rd.flatten() {
-                let en = entry.file_name().to_string_lossy().into_owned();
-                if let Some(stripped) = en.strip_suffix(".aetherpart")
-                    && let Some((b, _)) = split_set_info_for_name(stripped, parent, &sibling_names)
-                        && b == base_key {
-                            return None;
-                        }
+        let disk_entries_owned;
+        let disk_entries: &[String] = match pre_scanned_entries {
+            Some(entries) => entries,
+            None => {
+                disk_entries_owned = list_dir_entry_names(parent);
+                &disk_entries_owned
+            }
+        };
+        for en in disk_entries {
+            if let Some(stripped) = en.strip_suffix(".aetherpart")
+                && let Some((b, _)) = split_set_info_for_name_with_entries(
+                    stripped,
+                    parent,
+                    &sibling_names,
+                    Some(disk_entries),
+                )
+                && b == base_key
+                && win_long_fs_path(&parent.join(en)).exists()
+            {
+                return None;
             }
         }
 
         // 3. Locate volume 1 on disk
-        let group = find_multipart_group(completed_path);
+        let group_owned;
+        let group: &[PathBuf] = match pre_multipart_group {
+            Some(g) => g,
+            None => {
+                group_owned = find_multipart_group(completed_path);
+                &group_owned
+            }
+        };
         for vol in group {
             let vname = vol
                 .file_name()
@@ -483,13 +666,13 @@ impl AetherEngine {
                 .unwrap_or_default();
             if let Some(info) = split_archive_info(&vname) {
                 if info.volume_number == 1 {
-                    return Some(vol);
+                    return Some(vol.clone());
                 }
             } else {
                 // Base `.rar` / `.zip` is volume 1 for old-style `.r00` / `.z01` sets
                 let low = vname.to_ascii_lowercase();
                 if low.ends_with(".rar") || low.ends_with(".zip") {
-                    return Some(vol);
+                    return Some(vol.clone());
                 }
             }
         }
@@ -503,23 +686,37 @@ impl AetherEngine {
         exclude_id: &str,
         extracted_dir: &str,
     ) {
+        // Pre-canonicalize distinct directories and scan `parent_dir` OUTSIDE `downloads.write()`.
         let parent_canon = canonical_dir_string(parent_dir);
+        let parent_entries = list_dir_entry_names(parent_dir);
+        let distinct_dirs: HashSet<String> = {
+            let map = self.downloads.read();
+            map.values().map(|d| d.save_dir.clone()).collect()
+        };
+        let mut dir_cache: HashMap<String, String> = HashMap::with_capacity(distinct_dirs.len());
+        for sd in distinct_dirs {
+            dir_cache.insert(sd.clone(), canonical_dir_string(Path::new(&sd)));
+        }
+
         let mut map = self.downloads.write();
         let sib_names: HashSet<String> = map
             .values()
-            .filter(|d| canonical_dir_string(Path::new(&d.save_dir)) == parent_canon)
+            .filter(|d| canonical_dir_string_cached(&mut dir_cache, &d.save_dir) == parent_canon)
             .map(|d| d.filename.clone())
             .collect();
         for item in map.values_mut() {
             if item.id == exclude_id {
                 continue;
             }
-            if canonical_dir_string(Path::new(&item.save_dir)) != parent_canon {
+            if canonical_dir_string_cached(&mut dir_cache, &item.save_dir) != parent_canon {
                 continue;
             }
-            if let Some((bk, _)) =
-                split_set_info_for_name(&item.filename, parent_dir, &sib_names)
-                && bk == base_key
+            if let Some((bk, _)) = split_set_info_for_name_with_entries(
+                &item.filename,
+                parent_dir,
+                &sib_names,
+                Some(&parent_entries),
+            ) && bk == base_key
             {
                 if !extracted_dir.is_empty() {
                     item.extracted_dir = extracted_dir.to_string();
@@ -527,7 +724,7 @@ impl AetherEngine {
                 if item.error.starts_with("Download saved, but extraction failed") {
                     item.error.clear();
                 }
-                let _ = self.db.upsert_download(item, false);
+                self.persist_download(item, false);
             }
         }
     }
@@ -607,6 +804,63 @@ impl AetherEngine {
         final_path: &Path,
         cancel_token: &CancelToken,
     ) -> NetResult<ExtractOutcome> {
+        // Pre-canonicalize distinct save_dir paths & pre-inspect `final_path` OUTSIDE locks
+        // so neither `downloads.read()` nor `extracting_sets.lock()` ever runs O(N) canonicalize
+        // or repeated directory scans.
+        let mut dir_cache: HashMap<String, String> = {
+            let distinct: HashSet<String> = {
+                let downloads = self.downloads.read();
+                downloads.values().map(|d| d.save_dir.clone()).collect()
+            };
+            let mut cache = HashMap::with_capacity(distinct.len() + 2);
+            for sd in distinct {
+                cache.insert(sd.clone(), canonical_dir_string(Path::new(&sd)));
+            }
+            cache
+        };
+        let parent_dir = final_path.parent().unwrap_or_else(|| Path::new("."));
+        let parent_key = parent_dir.to_string_lossy().into_owned();
+        let parent_canon = canonical_dir_string_cached(&mut dir_cache, &parent_key);
+        let parent_entries = list_dir_entry_names(parent_dir);
+
+        let fp_long = win_long_fs_path(final_path);
+        let meta = fs::symlink_metadata(&fp_long).ok();
+        let is_file = meta
+            .as_ref()
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false);
+        let is_dir = meta
+            .as_ref()
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false);
+        let fname = final_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let single_file_set_k = if is_file && is_extractable_archive_name(&fname) {
+            fs::canonicalize(&fp_long)
+                .unwrap_or_else(|_| final_path.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
+        let pre_multipart_group = if is_file && is_extractable_archive_name(&fname) {
+            find_multipart_group(final_path)
+        } else {
+            Vec::new()
+        };
+        let pre_dir_targets = if is_dir {
+            find_top_level_archives_in_dir(final_path)
+        } else {
+            Vec::new()
+        };
+        let pre_dir_set_k = if is_dir {
+            format!("dir::{}", canonical_dir_string(final_path))
+        } else {
+            String::new()
+        };
+
         let mut extract_targets: Vec<PathBuf> = Vec::new();
         let mut claimed_set_key = String::new();
         let mut split_base_for_siblings: Option<(PathBuf, String)> = None;
@@ -626,78 +880,69 @@ impl AetherEngine {
             let do_extract = want_extract && !shutting_down;
 
             if let Some(it) = item {
-                let save_canon = canonical_dir_string(Path::new(&it.save_dir));
+                let save_canon = canonical_dir_string_cached(&mut dir_cache, &it.save_dir);
                 let sibling_names: HashSet<String> = downloads
                     .values()
-                    .filter(|d| canonical_dir_string(Path::new(&d.save_dir)) == save_canon)
+                    .filter(|d| canonical_dir_string_cached(&mut dir_cache, &d.save_dir) == save_canon)
                     .map(|d| d.filename.clone())
                     .collect();
 
-                let fp_long = win_long_fs_path(final_path);
-                let is_file = fs::symlink_metadata(&fp_long)
-                    .map(|m| !m.file_type().is_symlink() && m.is_file())
-                    .unwrap_or(false);
-                let is_dir = fs::symlink_metadata(&fp_long)
-                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                    .unwrap_or(false);
-                let fname = final_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-
                 if do_extract && is_file && is_extractable_archive_name(&fname) {
-                    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
                     let mut sets = self.extracting_sets.lock();
-                    if let Some((base_key, _vol)) =
-                        split_set_info_for_name(&fname, parent, &sibling_names)
-                    {
-                        let set_k = format!("{}::{base_key}", canonical_dir_string(parent));
+                    if let Some((base_key, _vol)) = split_set_info_for_name_with_entries(
+                        &fname,
+                        parent_dir,
+                        &sibling_names,
+                        Some(&parent_entries),
+                    ) {
+                        let set_k = format!("{parent_canon}::{base_key}");
                         if !sets.contains(&set_k)
-                            && let Some(vol1) = self.find_ready_multipart_volume1_locked(
+                            && let Some(vol1) = self.find_ready_multipart_volume1_locked_cached(
                                 final_path,
                                 &base_key,
                                 download_id,
                                 &downloads,
                                 &ready_ids,
-                            ) {
-                                sets.insert(set_k.clone());
-                                claimed_set_key = set_k;
-                                split_base_for_siblings = Some((parent.to_path_buf(), base_key));
-                                extract_targets.push(vol1);
-                            }
-                    } else {
-                        let set_k = fs::canonicalize(&fp_long)
-                            .unwrap_or_else(|_| final_path.to_path_buf())
-                            .to_string_lossy()
-                            .into_owned();
-                        if sets.insert(set_k.clone()) {
+                                &mut dir_cache,
+                                Some(&parent_entries),
+                                Some(&pre_multipart_group),
+                            )
+                        {
+                            sets.insert(set_k.clone());
                             claimed_set_key = set_k;
-                            extract_targets.push(final_path.to_path_buf());
+                            split_base_for_siblings = Some((parent_dir.to_path_buf(), base_key));
+                            extract_targets.push(vol1);
                         }
+                    } else if sets.insert(single_file_set_k.clone()) {
+                        claimed_set_key = single_file_set_k;
+                        extract_targets.push(final_path.to_path_buf());
                     }
                 } else if do_extract && is_dir {
-                    let dir_targets = find_top_level_archives_in_dir(final_path);
-                    if !dir_targets.is_empty() {
-                        let set_k = format!("dir::{}", canonical_dir_string(final_path));
+                    if !pre_dir_targets.is_empty() {
                         let mut sets = self.extracting_sets.lock();
-                        if sets.insert(set_k.clone()) {
-                            claimed_set_key = set_k;
-                            extract_targets = dir_targets;
+                        if sets.insert(pre_dir_set_k.clone()) {
+                            claimed_set_key = pre_dir_set_k;
+                            extract_targets = pre_dir_targets;
                         }
                     }
                 } else if shutting_down && want_extract {
                     if is_file && is_extractable_archive_name(&fname) {
-                        let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
-                        if let Some((base_key, _vol)) =
-                            split_set_info_for_name(&fname, parent, &sibling_names)
-                        {
+                        if let Some((base_key, _vol)) = split_set_info_for_name_with_entries(
+                            &fname,
+                            parent_dir,
+                            &sibling_names,
+                            Some(&parent_entries),
+                        ) {
                             if self
-                                .find_ready_multipart_volume1_locked(
+                                .find_ready_multipart_volume1_locked_cached(
                                     final_path,
                                     &base_key,
                                     download_id,
                                     &downloads,
                                     &ready_ids,
+                                    &mut dir_cache,
+                                    Some(&parent_entries),
+                                    Some(&pre_multipart_group),
                                 )
                                 .is_some()
                             {
@@ -706,7 +951,7 @@ impl AetherEngine {
                         } else {
                             skipped_for_shutdown = true;
                         }
-                    } else if is_dir && !find_top_level_archives_in_dir(final_path).is_empty() {
+                    } else if is_dir && !pre_dir_targets.is_empty() {
                         skipped_for_shutdown = true;
                     }
                 } else if !want_extract && !shutting_down {
@@ -715,7 +960,7 @@ impl AetherEngine {
                         if !it.password_protected {
                             check_enc_only = Some(final_path.to_path_buf());
                         }
-                    } else if is_dir && !find_top_level_archives_in_dir(final_path).is_empty() {
+                    } else if is_dir && !pre_dir_targets.is_empty() {
                         skipped_disabled = true;
                     }
                 }
@@ -744,7 +989,7 @@ impl AetherEngine {
                     && let Some(it) = map.get_mut(download_id)
                 {
                     it.password_protected = true;
-                    let _ = self.db.upsert_download(it, false);
+                    self.persist_download(it, false);
                     password_prompt_filename = Some(it.filename.clone());
                 }
             }
@@ -754,6 +999,7 @@ impl AetherEngine {
                 password_prompt_filename,
                 set_guard,
                 remaining_targets: Vec::new(),
+                succeeded_targets: Vec::new(),
                 split_base_for_siblings: None,
                 tried_passwords: HashSet::new(),
                 password_retries: 0,
@@ -770,6 +1016,7 @@ impl AetherEngine {
                 password_prompt_filename: None,
                 set_guard,
                 remaining_targets: Vec::new(),
+                succeeded_targets: Vec::new(),
                 split_base_for_siblings: None,
                 tried_passwords: HashSet::new(),
                 password_retries: 0,
@@ -790,6 +1037,7 @@ impl AetherEngine {
                 password_prompt_filename: None,
                 set_guard,
                 remaining_targets: Vec::new(),
+                succeeded_targets: Vec::new(),
                 split_base_for_siblings: None,
                 tried_passwords: HashSet::new(),
                 password_retries: 0,
@@ -808,7 +1056,7 @@ impl AetherEngine {
                 it.status = DownloadStatus::Extracting;
                 it.speed_bps = 0.0;
                 it.eta_seconds = 0;
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
             }
         }
         self.emit_downloads_updated(true);
@@ -819,6 +1067,7 @@ impl AetherEngine {
             password_prompt_filename: None,
             set_guard,
             remaining_targets: extract_targets,
+            succeeded_targets: Vec::new(),
             split_base_for_siblings,
             tried_passwords: HashSet::new(),
             password_retries: 0,
@@ -844,6 +1093,8 @@ impl AetherEngine {
             outcome.remaining_targets.clear();
             return Ok(());
         };
+        let cancel_notify: Option<Arc<Notify>> =
+            self.cancel_notifiers.lock().get(download_id).cloned();
 
         outcome.warning.clear();
         outcome.password_prompt_filename = None;
@@ -878,7 +1129,7 @@ impl AetherEngine {
                     && !it.password_protected
                 {
                     it.password_protected = true;
-                    let _ = self.db.upsert_download(it, false);
+                    self.persist_download(it, false);
                 }
             }
 
@@ -889,10 +1140,12 @@ impl AetherEngine {
             };
             let combined_cancel = Arc::clone(cancel_token);
             let shutdown_ref = Arc::clone(&self.shutting_down);
+            let cn_ref = cancel_notify.clone();
             let rt_for_extract = rt.clone();
             let run_extract = |pwds: Vec<String>, arc_path: PathBuf| {
                 let cc = Arc::clone(&combined_cancel);
                 let sd = Arc::clone(&shutdown_ref);
+                let cn = cn_ref.clone();
                 let rt_run = rt_for_extract.clone();
                 async move {
                     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -901,13 +1154,28 @@ impl AetherEngine {
                     let watcher_out = Arc::clone(&cancel_flag);
                     let watcher = rt_run.spawn(async move {
                         while !watcher_out.load(Ordering::Relaxed) {
-                            if watcher_cc.load(Ordering::Relaxed)
-                                || watcher_sd.load(Ordering::Relaxed)
+                            let notified = cn.as_ref().map(|n| n.notified());
+                            tokio::pin!(notified);
+                            if let Some(n) = notified.as_mut().as_pin_mut() {
+                                n.enable();
+                            }
+                            if watcher_cc.load(Ordering::Acquire)
+                                || watcher_sd.load(Ordering::Acquire)
                             {
                                 watcher_out.store(true, Ordering::Release);
                                 break;
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            tokio::select! {
+                                biased;
+                                _ = async {
+                                    if let Some(n) = notified.as_pin_mut() {
+                                        n.await;
+                                    } else {
+                                        std::future::pending::<()>().await;
+                                    }
+                                } => {}
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                            }
                         }
                     });
                     let opts = ExtractOptions {
@@ -920,6 +1188,7 @@ impl AetherEngine {
                         .await
                         .map_err(|e| ArchiveError::Failed(format!("Extraction panicked: {e}")))?;
                     cancel_flag.store(true, Ordering::Release);
+                    watcher.abort();
                     let _ = watcher.await;
                     res
                 }
@@ -960,6 +1229,7 @@ impl AetherEngine {
             match res {
                 Ok(Some(dir)) => {
                     outcome.extracted_dir = dir.to_string_lossy().into_owned();
+                    outcome.succeeded_targets.push((target, dir));
                     idx += 1;
                 }
                 Ok(None) => {
@@ -983,7 +1253,7 @@ impl AetherEngine {
                             && let Some(it) = map.get_mut(download_id)
                         {
                             it.password_protected = true;
-                            let _ = self.db.upsert_download(it, false);
+                            self.persist_download(it, false);
                             outcome.password_prompt_filename = Some(it.filename.clone());
                         }
                     }
@@ -1014,14 +1284,35 @@ impl AetherEngine {
             && !outcome.extracted_dir.is_empty()
             && (!cancelled || shutting_down)
             && self.is_current_worker(download_id, run_id)
-            && let Some((ref parent, ref base_key)) = outcome.split_base_for_siblings
         {
-            self.clear_sibling_archive_flags(
-                parent,
-                base_key,
-                download_id,
-                &outcome.extracted_dir,
-            );
+            if let Some((ref parent, ref base_key)) = outcome.split_base_for_siblings {
+                self.clear_sibling_archive_flags(
+                    parent,
+                    base_key,
+                    download_id,
+                    &outcome.extracted_dir,
+                );
+            }
+            if !cancelled
+                && !shutting_down
+                && !outcome.succeeded_targets.is_empty()
+                && self.settings.read().delete_archive_after_extract
+            {
+                let save_dir_opt = self
+                    .downloads
+                    .read()
+                    .get(download_id)
+                    .map(|it| PathBuf::from(&it.save_dir));
+                if let Some(save_dir) = save_dir_opt {
+                    let eng = Arc::clone(self);
+                    let sources = std::mem::take(&mut outcome.succeeded_targets);
+                    let _ = rt
+                        .spawn_blocking(move || {
+                            eng.delete_extracted_source_archives(&save_dir, &sources);
+                        })
+                        .await;
+                }
+            }
         }
 
         Ok(())
@@ -1060,183 +1351,268 @@ impl AetherEngine {
         let mut split_base: Option<(PathBuf, String)> = None;
         let mut already_extracting = false;
         let mut extract_task_reg = None;
+        let mut save_root_for_cleanup = PathBuf::new();
 
-        {
-            let mut downloads = self.downloads.write();
-            let (item_filename, item_save_dir, item_status) = match downloads.get(id) {
-                Some(it) => (it.filename.clone(), it.save_dir.clone(), it.status),
-                None => {
+        // Pre-canonicalize distinct save_dir paths & inspect archive filesystem state OUTSIDE
+        // `downloads.write()` so nested locks are never held across disk or SQLite settings I/O.
+        for _attempt in 0..3 {
+            let (snap_filename, snap_save_dir, distinct_dirs) = {
+                let downloads = self.downloads.read();
+                let Some(it) = downloads.get(id) else {
                     return ArchivePasswordOutcome {
                         ok: false,
                         settings_updated: false,
                         extracting: false,
                         error: Some(format!("Download not found: {id}")),
                     };
-                }
+                };
+                let dirs: HashSet<String> =
+                    downloads.values().map(|d| d.save_dir.clone()).collect();
+                (it.filename.clone(), it.save_dir.clone(), dirs)
             };
-            let save_root = PathBuf::from(&item_save_dir);
-            let cand_path = save_root.join(sanitize_filename(&item_filename));
-            let save_canon = canonical_dir_string(&save_root);
-            let sibling_names: HashSet<String> = downloads
-                .values()
-                .filter(|d| canonical_dir_string(Path::new(&d.save_dir)) == save_canon)
-                .map(|d| d.filename.clone())
-                .collect();
 
-            let split_info = split_set_info_for_name(&item_filename, &save_root, &sibling_names);
-            let split_key_opt = split_info
+            let mut dir_cache: HashMap<String, String> =
+                HashMap::with_capacity(distinct_dirs.len() + 2);
+            for sd in distinct_dirs {
+                dir_cache.insert(sd.clone(), canonical_dir_string(Path::new(&sd)));
+            }
+            let save_root = PathBuf::from(&snap_save_dir);
+            let save_canon = canonical_dir_string_cached(&mut dir_cache, &snap_save_dir);
+            let cand_path = save_root.join(sanitize_filename(&snap_filename));
+            let fp_long = win_long_fs_path(&cand_path);
+            let meta = fs::symlink_metadata(&fp_long).ok();
+            let is_file = meta
                 .as_ref()
-                .map(|(bk, _)| format!("{save_canon}::{bk}"));
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false);
+            let is_dir = meta
+                .as_ref()
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false);
+            let single_file_set_k = if is_file && is_extractable_archive_name(&snap_filename) {
+                fs::canonicalize(&fp_long)
+                    .unwrap_or_else(|_| cand_path.clone())
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                String::new()
+            };
+            let pre_entries = list_dir_entry_names(&save_root);
+            let pre_multipart_group = if is_file && is_extractable_archive_name(&snap_filename) {
+                find_multipart_group(&cand_path)
+            } else {
+                Vec::new()
+            };
+            let pre_dir_targets = if is_dir {
+                find_top_level_archives_in_dir(&cand_path)
+            } else {
+                Vec::new()
+            };
+            let pre_dir_set_k = if is_dir {
+                format!("dir::{}", canonical_dir_string(&cand_path))
+            } else {
+                String::new()
+            };
 
-            // Global lock order:
-            // `downloads -> downloaded_ready_ids -> extracting_sets -> item_passwords -> set_passwords`
-            // Holding `downloads.write()` + `extracting_sets` across both password writes and the
-            // set-membership check guarantees atomic handoff with active extractors.
+            let mut need_retry = false;
             {
-                let ready_ids = self.downloaded_ready_ids.lock();
-                let mut sets = self.extracting_sets.lock();
-
-                self.item_passwords
-                    .lock()
-                    .insert(id.to_string(), clean_pw.clone());
-                if let Some(ref sk) = split_key_opt {
-                    self.set_passwords.lock().insert(sk.clone(), clean_pw.clone());
-                }
-                if let Some(item) = downloads.get_mut(id) {
-                    item.password_protected = true;
-                }
-
-                // Never spawn a competing manual extraction while the primary worker is still in
-                // `Downloading` (even if `downloaded_ready_ids` already contains `id`).
-                let want_extract_now = item_status == DownloadStatus::Completed
-                    || (item_status == DownloadStatus::Extracting && ready_ids.contains(id));
-
-                if want_extract_now {
-                    if rt_opt.is_none() {
-                        warn!(
-                            download_id = %id,
-                            "set_archive_password called without a Tokio runtime handle; password saved without launching extraction"
-                        );
-                        if let Some(it2) = downloads.get_mut(id) {
-                            let _ = self.db.upsert_download(it2, false);
-                        }
-                    } else {
-                        let fp_long = win_long_fs_path(&cand_path);
-                        let is_file = fs::symlink_metadata(&fp_long)
-                            .map(|m| !m.file_type().is_symlink() && m.is_file())
-                            .unwrap_or(false);
-                        let is_dir = fs::symlink_metadata(&fp_long)
-                            .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                            .unwrap_or(false);
-
-                        if is_file && is_extractable_archive_name(&item_filename) {
-                            if let Some((ref base_key, _)) = split_info {
-                                let set_k = format!("{save_canon}::{base_key}");
-                                if sets.contains(&set_k) {
-                                    already_extracting = true;
-                                } else if let Some(vol1) = self.find_ready_multipart_volume1_locked(
-                                    &cand_path,
-                                    base_key,
-                                    id,
-                                    &downloads,
-                                    &ready_ids,
-                                ) {
-                                    sets.insert(set_k.clone());
-                                    extract_set_key = set_k;
-                                    split_base = Some((save_root.clone(), base_key.clone()));
-                                    extract_targets.push(vol1);
-                                }
-                            } else {
-                                let set_k = fs::canonicalize(&fp_long)
-                                    .unwrap_or_else(|_| cand_path.clone())
-                                    .to_string_lossy()
-                                    .into_owned();
-                                if sets.contains(&set_k) {
-                                    already_extracting = true;
-                                } else {
-                                    sets.insert(set_k.clone());
-                                    extract_set_key = set_k;
-                                    extract_targets.push(cand_path.clone());
-                                }
-                            }
-                        } else if is_dir {
-                            let dir_targets = find_top_level_archives_in_dir(&cand_path);
-                            if !dir_targets.is_empty() {
-                                let set_k = format!("dir::{}", canonical_dir_string(&cand_path));
-                                if sets.contains(&set_k) {
-                                    already_extracting = true;
-                                } else {
-                                    sets.insert(set_k.clone());
-                                    extract_set_key = set_k;
-                                    extract_targets = dir_targets;
-                                }
-                            }
-                        }
-
-                        if !extract_targets.is_empty() {
-                            if let Some(it2) = downloads.get_mut(id) {
-                                it2.status = DownloadStatus::Extracting;
-                                it2.error.clear();
-                                let _ = self.db.upsert_download(it2, false);
-                            }
-                            extract_task_reg = Some(self.register_auxiliary_task(id));
-                        } else if let Some(it2) = downloads.get_mut(id) {
-                            let _ = self.db.upsert_download(it2, false);
+                let mut downloads = self.downloads.write();
+                let item_status = match downloads.get(id) {
+                    Some(it) => {
+                        if it.filename != snap_filename || it.save_dir != snap_save_dir {
+                            need_retry = true;
+                            DownloadStatus::Queued
+                        } else {
+                            it.status
                         }
                     }
-                } else if let Some(item) = downloads.get_mut(id) {
-                    item.auto_extract = true;
-                    let _ = self.db.upsert_download(item, false);
-                }
+                    None => {
+                        return ArchivePasswordOutcome {
+                            ok: false,
+                            settings_updated: false,
+                            extracting: false,
+                            error: Some(format!("Download not found: {id}")),
+                        };
+                    }
+                };
+                if !need_retry {
+                    save_root_for_cleanup = save_root.clone();
+                    let sibling_names: HashSet<String> = downloads
+                        .values()
+                        .filter(|d| {
+                            canonical_dir_string_cached(&mut dir_cache, &d.save_dir) == save_canon
+                        })
+                        .map(|d| d.filename.clone())
+                        .collect();
 
-                // When extraction could not launch immediately (either because this volume is
-                // still unfinished or because sibling multi-part volumes are still unfinished),
-                // propagate `auto_extract = true` to every unfinished sibling in the same split
-                // set so whichever volume finishes last triggers automatic extraction even when
-                // global `settings.auto_extract` is `false`.
-                if extract_targets.is_empty()
-                    && !already_extracting
-                    && let Some((ref base_key, _)) = split_info
-                {
-                    for sib in downloads.values_mut() {
-                        if matches!(
-                            sib.status,
-                            DownloadStatus::Completed | DownloadStatus::Extracting
-                        ) {
-                            continue;
+                    let split_info = split_set_info_for_name_with_entries(
+                        &snap_filename,
+                        &save_root,
+                        &sibling_names,
+                        Some(&pre_entries),
+                    );
+                    let split_key_opt = split_info
+                        .as_ref()
+                        .map(|(bk, _)| format!("{save_canon}::{bk}"));
+
+                    // Global lock order:
+                    // `downloads -> downloaded_ready_ids -> extracting_sets -> item_passwords -> set_passwords`
+                    // Holding `downloads.write()` + `extracting_sets` across both password writes
+                    // and the set-membership check guarantees atomic handoff with active extractors.
+                    // Disk inspection, `settings.write()`, and `db.save_settings()` happen OUTSIDE!
+                    {
+                        let ready_ids = self.downloaded_ready_ids.lock();
+                        let mut sets = self.extracting_sets.lock();
+
+                        self.item_passwords
+                            .lock()
+                            .insert(id.to_string(), clean_pw.clone());
+                        if let Some(ref sk) = split_key_opt {
+                            self.set_passwords.lock().insert(sk.clone(), clean_pw.clone());
                         }
-                        if sib.id == id && !want_extract_now {
-                            continue;
+                        if let Some(item) = downloads.get_mut(id) {
+                            item.password_protected = true;
                         }
-                        if canonical_dir_string(Path::new(&sib.save_dir)) != save_canon {
-                            continue;
+
+                        // Never spawn a competing manual extraction while the primary worker is still in
+                        // `Downloading` (even if `downloaded_ready_ids` already contains `id`).
+                        let want_extract_now = item_status == DownloadStatus::Completed
+                            || (item_status == DownloadStatus::Extracting
+                                && ready_ids.contains(id));
+
+                        if want_extract_now {
+                            if rt_opt.is_none() {
+                                warn!(
+                                    download_id = %id,
+                                    "set_archive_password called without a Tokio runtime handle; password saved without launching extraction"
+                                );
+                                if let Some(it2) = downloads.get_mut(id) {
+                                    self.persist_download(it2, false);
+                                }
+                            } else {
+                                if is_file && is_extractable_archive_name(&snap_filename) {
+                                    if let Some((ref base_key, _)) = split_info {
+                                        let set_k = format!("{save_canon}::{base_key}");
+                                        if sets.contains(&set_k) {
+                                            already_extracting = true;
+                                        } else if let Some(vol1) =
+                                            self.find_ready_multipart_volume1_locked_cached(
+                                                &cand_path,
+                                                base_key,
+                                                id,
+                                                &downloads,
+                                                &ready_ids,
+                                                &mut dir_cache,
+                                                Some(&pre_entries),
+                                                Some(&pre_multipart_group),
+                                            )
+                                        {
+                                            sets.insert(set_k.clone());
+                                            extract_set_key = set_k;
+                                            split_base = Some((save_root.clone(), base_key.clone()));
+                                            extract_targets.push(vol1);
+                                        }
+                                    } else if sets.contains(&single_file_set_k) {
+                                        already_extracting = true;
+                                    } else {
+                                        sets.insert(single_file_set_k.clone());
+                                        extract_set_key = single_file_set_k;
+                                        extract_targets.push(cand_path.clone());
+                                    }
+                                } else if is_dir && !pre_dir_targets.is_empty() {
+                                    if sets.contains(&pre_dir_set_k) {
+                                        already_extracting = true;
+                                    } else {
+                                        sets.insert(pre_dir_set_k.clone());
+                                        extract_set_key = pre_dir_set_k;
+                                        extract_targets = pre_dir_targets;
+                                    }
+                                }
+
+                                if !extract_targets.is_empty() {
+                                    if let Some(it2) = downloads.get_mut(id) {
+                                        it2.status = DownloadStatus::Extracting;
+                                        it2.error.clear();
+                                        self.persist_download(it2, false);
+                                    }
+                                    extract_task_reg = Some(self.register_auxiliary_task(id));
+                                } else if let Some(it2) = downloads.get_mut(id) {
+                                    self.persist_download(it2, false);
+                                }
+                            }
+                        } else if let Some(item) = downloads.get_mut(id) {
+                            item.auto_extract = true;
+                            self.persist_download(item, false);
                         }
-                        if let Some((bk, _)) =
-                            split_set_info_for_name(&sib.filename, &save_root, &sibling_names)
-                            && bk == *base_key
+
+                        // When extraction could not launch immediately (either because this volume is
+                        // still unfinished or because sibling multi-part volumes are still unfinished),
+                        // propagate `auto_extract = true` to every unfinished sibling in the same split
+                        // set so whichever volume finishes last triggers automatic extraction even when
+                        // global `settings.auto_extract` is `false`.
+                        if extract_targets.is_empty()
+                            && !already_extracting
+                            && let Some((ref base_key, _)) = split_info
                         {
-                            sib.auto_extract = true;
-                            let _ = self.db.upsert_download(sib, false);
+                            for sib in downloads.values_mut() {
+                                if matches!(
+                                    sib.status,
+                                    DownloadStatus::Completed | DownloadStatus::Extracting
+                                ) {
+                                    continue;
+                                }
+                                if sib.id == id && !want_extract_now {
+                                    continue;
+                                }
+                                if canonical_dir_string_cached(&mut dir_cache, &sib.save_dir)
+                                    != save_canon
+                                {
+                                    continue;
+                                }
+                                if let Some((bk, _)) = split_set_info_for_name_with_entries(
+                                    &sib.filename,
+                                    &save_root,
+                                    &sibling_names,
+                                    Some(&pre_entries),
+                                ) && bk == *base_key
+                                {
+                                    sib.auto_extract = true;
+                                    self.persist_download(sib, false);
+                                }
+                            }
                         }
                     }
                 }
             }
+            if !need_retry {
+                break;
+            }
+        }
 
-            if save_to_list {
+        // Persist newly saved archive password to settings strictly OUTSIDE `downloads.write()`,
+        // serialized with concurrent `update_settings` calls via `settings_persist_lock`.
+        if save_to_list {
+            let _persist_guard = self.settings_persist_lock.lock();
+            let to_save = {
                 let mut s = self.settings.write();
                 if !s.archive_passwords.contains(&clean_pw) {
                     s.archive_passwords.push(clean_pw.clone());
                     s.sanitize();
-                    let _ = self.db.save_settings(&s);
-                    settings_updated = true;
+                    Some(s.clone())
+                } else {
+                    None
                 }
+            };
+            if let Some(new_s) = to_save {
+                let _ = self.persist_settings(&new_s);
+                settings_updated = true;
             }
         }
 
         self.emit_downloads_updated(true);
 
         let spawned_extract = !extract_targets.is_empty();
-        if let (Some(rt), Some((run_id, _pause_tok, cancel_tok, exit_guard))) =
+        if let (Some(rt), Some((run_id, _pause_tok, cancel_tok, cancel_notify, exit_guard))) =
             (rt_opt, extract_task_reg)
         {
             let eng = Arc::clone(self);
@@ -1249,6 +1625,7 @@ impl AetherEngine {
                 let mut set_guard =
                     ExtractingSetGuard::new(Arc::clone(&eng.extracting_sets), set_k.clone());
                 let mut extracted_dir = String::new();
+                let mut succeeded_targets: Vec<(PathBuf, PathBuf)> = Vec::new();
                 let mut tried_pwds: HashSet<String> = HashSet::new();
                 let mut retries = 0usize;
                 let mut idx = 0usize;
@@ -1256,6 +1633,7 @@ impl AetherEngine {
                 let run_extract = |pwds: Vec<String>, arc_path: PathBuf| {
                     let rt_run = rt_inner.clone();
                     let cc = Arc::clone(&cancel_tok);
+                    let cn = Arc::clone(&cancel_notify);
                     let sd = Arc::clone(&eng.shutting_down);
                     async move {
                         let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1264,13 +1642,20 @@ impl AetherEngine {
                         let watcher_out = Arc::clone(&cancel_flag);
                         let watcher = rt_run.spawn(async move {
                             while !watcher_out.load(Ordering::Relaxed) {
-                                if watcher_cc.load(Ordering::Relaxed)
-                                    || watcher_sd.load(Ordering::Relaxed)
+                                let notified = cn.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if watcher_cc.load(Ordering::Acquire)
+                                    || watcher_sd.load(Ordering::Acquire)
                                 {
                                     watcher_out.store(true, Ordering::Release);
                                     break;
                                 }
-                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                tokio::select! {
+                                    biased;
+                                    _ = notified => {}
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                                }
                             }
                         });
                         let opts = ExtractOptions {
@@ -1283,6 +1668,7 @@ impl AetherEngine {
                             .await
                             .map_err(|e| ArchiveError::Failed(format!("Extraction panicked: {e}")))?;
                         cancel_flag.store(true, Ordering::Release);
+                        watcher.abort();
                         let _ = watcher.await;
                         res
                     }
@@ -1346,6 +1732,7 @@ impl AetherEngine {
                         match res {
                             Ok(Some(dir)) => {
                                 extracted_dir = dir.to_string_lossy().into_owned();
+                                succeeded_targets.push((arc, dir));
                                 idx += 1;
                             }
                             Ok(None) => {
@@ -1374,6 +1761,31 @@ impl AetherEngine {
                         }
                     }
 
+                    let still_extracting = !cancel_tok.load(Ordering::Acquire)
+                        && !eng.shutting_down.load(Ordering::Acquire)
+                        && eng
+                            .downloads
+                            .read()
+                            .get(&did)
+                            .is_some_and(|it| it.status == DownloadStatus::Extracting);
+                    if err_out.is_none()
+                        && !extracted_dir.is_empty()
+                        && !succeeded_targets.is_empty()
+                        && still_extracting
+                        && eng.settings.read().delete_archive_after_extract
+                    {
+                        let eng_del = Arc::clone(&eng);
+                        let save_root_del = save_root_for_cleanup.clone();
+                        let sources = std::mem::take(&mut succeeded_targets);
+                        let _ = rt_inner
+                            .spawn_blocking(move || {
+                                eng_del.delete_extracted_source_archives(
+                                    &save_root_del,
+                                    &sources,
+                                );
+                            })
+                            .await;
+                    }
                     match eng.finalize_manual_archive_extraction(
                         &did,
                         &cancel_tok,
@@ -1478,7 +1890,7 @@ impl AetherEngine {
                         "Download saved, but extraction failed: {}",
                         err_msg.chars().take(220).collect::<String>()
                     );
-                    let _ = self.db.upsert_download(it, false);
+                    self.persist_download(it, false);
                     (
                         ManualFinalizeOutcome::Finalized,
                         Some(it.filename.clone()),
@@ -1492,7 +1904,7 @@ impl AetherEngine {
                     if !extracted_dir.is_empty() {
                         it.extracted_dir = extracted_dir.to_string();
                     }
-                    let _ = self.db.upsert_download(it, false);
+                    self.persist_download(it, false);
                     (
                         ManualFinalizeOutcome::Finalized,
                         Some(it.filename.clone()),
@@ -2539,6 +2951,304 @@ mod tests {
         assert!(db_sib.error.is_empty());
 
         drop(guard);
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn delete_archive_after_extract_handles_single_multipart_failure_and_disabled() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let make_plain_zip = |inner_name: &str, data: &[u8]| -> Vec<u8> {
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zw = ZipWriter::new(&mut cursor);
+                let opts =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                zw.start_file(inner_name, opts).unwrap();
+                zw.write_all(data).unwrap();
+                zw.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+
+        let make_enc_zip = |inner_name: &str, data: &[u8], pw: &str| -> Vec<u8> {
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zw = ZipWriter::new(&mut cursor);
+                let opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .with_aes_encryption(zip::AesMode::Aes256, pw);
+                zw.start_file(inner_name, opts).unwrap();
+                zw.write_all(data).unwrap();
+                zw.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+
+        let dir = tempdir().unwrap();
+        let save_dir = dir.path().join("downloads");
+        fs::create_dir_all(&save_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("aether.db")).unwrap();
+        engine.set_runtime_handle(tokio::runtime::Handle::current());
+
+        // 1. Disabled (`delete_archive_after_extract = false`): single-file ZIP is preserved.
+        engine
+            .update_settings(|s| {
+                s.download_dir = save_dir.to_string_lossy().into_owned();
+                s.auto_extract = true;
+                s.delete_archive_after_extract = false;
+                s.notifications = false;
+            })
+            .unwrap();
+        let keep_zip = save_dir.join("keep_me.zip");
+        fs::write(&keep_zip, make_plain_zip("keep.txt", b"keep-bytes")).unwrap();
+        let mut keep_item = DownloadItem::new(
+            "https://example.com/keep_me.zip".into(),
+            "keep_me.zip".into(),
+            save_dir.to_string_lossy().into_owned(),
+        );
+        keep_item.status = DownloadStatus::Downloading;
+        keep_item.auto_extract = true;
+        let keep_id = keep_item.id.clone();
+        engine.db.upsert_download(&keep_item, true).unwrap();
+        engine.downloads.write().insert(keep_id.clone(), keep_item);
+        let reg_k = engine.register_worker_task(&keep_id);
+        let guard_k = ActiveTaskGuard::worker(
+            Arc::clone(&engine),
+            keep_id.clone(),
+            reg_k.run_id,
+            reg_k.exit_guard,
+        );
+        let out_k = engine
+            .maybe_extract_completed(&keep_id, reg_k.run_id, &keep_zip, &reg_k.cancel_token)
+            .await
+            .unwrap();
+        assert!(!out_k.extracted_dir.is_empty());
+        assert!(Path::new(&out_k.extracted_dir).join("keep.txt").is_file());
+        assert!(
+            keep_zip.exists(),
+            "source archive MUST be preserved when delete_archive_after_extract == false"
+        );
+        drop(guard_k);
+
+        // 2. Enabled (`delete_archive_after_extract = true`): single-file ZIP is deleted after success.
+        engine
+            .update_settings(|s| {
+                s.delete_archive_after_extract = true;
+            })
+            .unwrap();
+        let del_zip = save_dir.join("delete_me.zip");
+        fs::write(&del_zip, make_plain_zip("gone.txt", b"deleted-source")).unwrap();
+        let mut del_item = DownloadItem::new(
+            "https://example.com/delete_me.zip".into(),
+            "delete_me.zip".into(),
+            save_dir.to_string_lossy().into_owned(),
+        );
+        del_item.status = DownloadStatus::Downloading;
+        del_item.auto_extract = true;
+        let del_id = del_item.id.clone();
+        engine.db.upsert_download(&del_item, true).unwrap();
+        engine.downloads.write().insert(del_id.clone(), del_item);
+        let reg_d = engine.register_worker_task(&del_id);
+        let guard_d = ActiveTaskGuard::worker(
+            Arc::clone(&engine),
+            del_id.clone(),
+            reg_d.run_id,
+            reg_d.exit_guard,
+        );
+        let out_d = engine
+            .maybe_extract_completed(&del_id, reg_d.run_id, &del_zip, &reg_d.cancel_token)
+            .await
+            .unwrap();
+        assert!(!out_d.extracted_dir.is_empty());
+        assert!(Path::new(&out_d.extracted_dir).join("gone.txt").is_file());
+        assert!(
+            !del_zip.exists(),
+            "source single-file archive MUST be deleted when delete_archive_after_extract == true"
+        );
+        drop(guard_d);
+
+        // 3. Enabled: multi-part `.001` + `.002` split ZIP -> ALL sibling volumes deleted after success!
+        let split_bytes = make_plain_zip("split.txt", &vec![b'M'; 4096]);
+        let mid = split_bytes.len() / 2;
+        let p001 = save_dir.join("multi_del.zip.001");
+        let p002 = save_dir.join("multi_del.zip.002");
+        fs::write(&p001, &split_bytes[..mid]).unwrap();
+        fs::write(&p002, &split_bytes[mid..]).unwrap();
+
+        let mut m1 = DownloadItem::new(
+            "https://example.com/multi_del.zip.001".into(),
+            "multi_del.zip.001".into(),
+            save_dir.to_string_lossy().into_owned(),
+        );
+        m1.status = DownloadStatus::Completed;
+        m1.auto_extract = true;
+        let m1_id = m1.id.clone();
+        let mut m2 = DownloadItem::new(
+            "https://example.com/multi_del.zip.002".into(),
+            "multi_del.zip.002".into(),
+            save_dir.to_string_lossy().into_owned(),
+        );
+        m2.status = DownloadStatus::Downloading;
+        m2.auto_extract = true;
+        let m2_id = m2.id.clone();
+        engine.db.upsert_download(&m1, true).unwrap();
+        engine.db.upsert_download(&m2, true).unwrap();
+        {
+            let mut map = engine.downloads.write();
+            map.insert(m1_id.clone(), m1);
+            map.insert(m2_id.clone(), m2);
+        }
+        engine.downloaded_ready_ids.lock().insert(m1_id);
+        let reg_m = engine.register_worker_task(&m2_id);
+        let guard_m = ActiveTaskGuard::worker(
+            Arc::clone(&engine),
+            m2_id.clone(),
+            reg_m.run_id,
+            reg_m.exit_guard,
+        );
+        let out_m = engine
+            .maybe_extract_completed(&m2_id, reg_m.run_id, &p002, &reg_m.cancel_token)
+            .await
+            .unwrap();
+        assert!(!out_m.extracted_dir.is_empty());
+        assert!(Path::new(&out_m.extracted_dir).join("split.txt").is_file());
+        assert!(!p001.exists(), ".001 volume must be deleted after verified extraction");
+        assert!(!p002.exists(), ".002 volume must be deleted after verified extraction");
+        drop(guard_m);
+
+        // 4. Multi-part `.part1.rar` + `.part2.rar` sibling cleanup (enabled vs disabled)
+        let rar1 = save_dir.join("game.part1.rar");
+        let rar2 = save_dir.join("game.part2.rar");
+        let rar_out = save_dir.join("game");
+        fs::create_dir_all(&rar_out).unwrap();
+        fs::write(&rar1, b"part1").unwrap();
+        fs::write(&rar2, b"part2").unwrap();
+        engine
+            .update_settings(|s| {
+                s.delete_archive_after_extract = false;
+            })
+            .unwrap();
+        engine.delete_extracted_source_archives(&save_dir, &[(rar1.clone(), rar_out.clone())]);
+        assert!(rar1.exists() && rar2.exists(), ".partN.rar preserved when disabled");
+
+        engine
+            .update_settings(|s| {
+                s.delete_archive_after_extract = true;
+            })
+            .unwrap();
+        engine.delete_extracted_source_archives(&save_dir, &[(rar1.clone(), rar_out.clone())]);
+        assert!(!rar1.exists() && !rar2.exists(), "all .partN.rar sibling volumes deleted when enabled");
+        assert!(rar_out.is_dir(), "extracted output directory must remain intact");
+
+        // 5. Failed extraction (encrypted ZIP with no password) MUST NOT delete source archive!
+        let enc_zip = save_dir.join("locked_keep.zip");
+        fs::write(&enc_zip, make_enc_zip("secret.txt", b"top-secret", "hunter2")).unwrap();
+        let mut enc_item = DownloadItem::new(
+            "https://example.com/locked_keep.zip".into(),
+            "locked_keep.zip".into(),
+            save_dir.to_string_lossy().into_owned(),
+        );
+        enc_item.status = DownloadStatus::Downloading;
+        enc_item.auto_extract = true;
+        let enc_id = enc_item.id.clone();
+        engine.db.upsert_download(&enc_item, true).unwrap();
+        engine.downloads.write().insert(enc_id.clone(), enc_item);
+        let reg_e = engine.register_worker_task(&enc_id);
+        let guard_e = ActiveTaskGuard::worker(
+            Arc::clone(&engine),
+            enc_id.clone(),
+            reg_e.run_id,
+            reg_e.exit_guard,
+        );
+        let mut out_e = engine
+            .maybe_extract_completed(&enc_id, reg_e.run_id, &enc_zip, &reg_e.cancel_token)
+            .await
+            .unwrap();
+        assert!(out_e.password_failed);
+        assert!(out_e.extracted_dir.is_empty());
+        assert!(
+            enc_zip.exists(),
+            "failed/wrong-password extraction MUST NEVER delete source archive!"
+        );
+        let _ = engine.finalize_post_extract_step(
+            &enc_id,
+            reg_e.run_id,
+            &reg_e.cancel_token,
+            &mut out_e,
+        );
+        drop(guard_e);
+
+        // 6. Now supply the right password via `set_archive_password` -> succeeds AND deletes source!
+        let pw_out = engine.set_archive_password(&enc_id, "hunter2", false).await;
+        assert!(pw_out.ok && pw_out.extracting);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if !enc_zip.exists()
+                && engine
+                    .downloads
+                    .read()
+                    .get(&enc_id)
+                    .is_some_and(|d| d.status == DownloadStatus::Completed && !d.extracted_dir.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !enc_zip.exists(),
+            "verified manual password extraction must delete source archive when enabled"
+        );
+        let extracted_enc = engine.downloads.read().get(&enc_id).unwrap().extracted_dir.clone();
+        assert!(Path::new(&extracted_enc).join("secret.txt").is_file());
+
+        // 7. Case-sensitive Linux check: extracting `archive.zip` with unrelated `Archive.zip`
+        //    (both single-file AND split WinZip `archive.zip` + `archive.z01`) MUST NOT delete `Archive.zip`!
+        #[cfg(target_os = "linux")]
+        {
+            let lower_zip = save_dir.join("archive.zip");
+            let upper_zip = save_dir.join("Archive.zip");
+            let ext_lower = save_dir.join("archive_out");
+            fs::create_dir_all(&ext_lower).unwrap();
+            fs::write(&lower_zip, b"lower").unwrap();
+            fs::write(&upper_zip, b"upper-unrelated").unwrap();
+
+            engine.delete_extracted_source_archives(
+                &save_dir,
+                &[(lower_zip.clone(), ext_lower.clone())],
+            );
+            assert!(!lower_zip.exists(), "extracted archive.zip must be deleted");
+            assert!(
+                upper_zip.exists(),
+                "unrelated case-variant Archive.zip MUST NOT be deleted!"
+            );
+
+            // Also verify multi-part WinZip (`splitcase.zip` + `splitcase.z01`) ignores duplicate vol1 `Splitcase.zip`
+            let sp_lower = save_dir.join("splitcase.zip");
+            let sp_z01 = save_dir.join("splitcase.z01");
+            let sp_upper = save_dir.join("Splitcase.zip");
+            let sp_ext = save_dir.join("splitcase_out");
+            fs::create_dir_all(&sp_ext).unwrap();
+            fs::write(&sp_lower, b"v1").unwrap();
+            fs::write(&sp_z01, b"v2").unwrap();
+            fs::write(&sp_upper, b"unrelated-v1").unwrap();
+
+            engine.delete_extracted_source_archives(
+                &save_dir,
+                &[(sp_lower.clone(), sp_ext.clone())],
+            );
+            assert!(
+                !sp_lower.exists() && !sp_z01.exists(),
+                "real multipart volumes splitcase.zip + splitcase.z01 must be deleted"
+            );
+            assert!(
+                sp_upper.exists(),
+                "duplicate volume 1 Splitcase.zip with different exact filename MUST NOT be deleted"
+            );
+        }
+
         engine.shutdown().await;
     }
 }

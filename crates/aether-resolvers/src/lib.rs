@@ -52,18 +52,23 @@ pub use bencode::{
     analyze_torrent_source, bdecode, bencode, enrich_magnet_trackers, fetch_magnet_torrent_bytes,
     inject_trackers_into_torrent, is_raw_torrent_private, load_torrent_b64_from_resolved,
     looks_like_private_magnet, normalize_infohash_hex, parse_magnet_url, parse_torrent_bytes,
-    save_torrent_bytes_to_disk, validate_magnet_uri, BencodeValue, MagnetInfo, TorrentFileEntry,
-    TorrentMetadataInfo, DEFAULT_PUBLIC_TRACKERS, MAX_BENCODE_DEPTH, MAX_MAGNET_TORRENT_BYTES,
+    save_torrent_bytes_to_disk, scrape_torrent_trackers, validate_magnet_uri, BencodeValue,
+    MagnetInfo, TorrentFileEntry, TorrentMetadataInfo, DEFAULT_PUBLIC_TRACKERS, MAX_BENCODE_DEPTH,
+    MAX_MAGNET_TORRENT_BYTES,
 };
 pub use debrid::{
-    get_provider_domains, invalidate_domain_cache, is_debrid_only_host, is_debrid_supported_host,
-    redact_debrid_secret, test_account, unrestrict_link, DebridAccountStatus,
+    get_provider_domains, get_provider_domains_with_local_address, invalidate_domain_cache,
+    is_debrid_only_host, is_debrid_supported_host, is_debrid_supported_host_with_local_address,
+    redact_debrid_secret, test_account, test_account_with_local_address, unrestrict_link,
+    unrestrict_link_with_local_address, DebridAccountStatus,
 };
 pub use direct_code::resolve_file_host;
-pub use torrent_native::{NativeTorrentConfig, NativeTorrentManager, TorrentLiveStats};
+pub use torrent_native::{
+    NativeTorrentConfig, NativeTorrentManager, TorrentLiveStats, NATIVE_ENCRYPTION_UNSUPPORTED_ERR,
+};
 pub use torrent_rpc::{
     detect_torrent_engines, Aria2Rpc, QBittorrentRpc, TorrentEngineKind, TorrentManager,
-    TorrentSession, TransmissionRpc,
+    TorrentSession, TorrentSessionManager, TransmissionRpc,
 };
 #[cfg(unix)]
 pub use torrent_rpc::RtorrentScgi;

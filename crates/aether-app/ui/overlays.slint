@@ -124,6 +124,9 @@ export component CommandPaletteOverlay inherits Rectangle {
                         }
 
                         key-pressed(ev) => {
+                            if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                                return accept;
+                            }
                             if (ev.text == Key.Escape) {
                                 root.dismiss();
                                 return accept;
@@ -218,6 +221,9 @@ export component CommandPaletteOverlay inherits Rectangle {
                         Rectangle {
                             height: 35px;
                             border-radius: 9px;
+                            accessible-role: list-item;
+                            accessible-label: item.title;
+                            accessible-item-selected: idx == root.selected-index;
                             property <bool> is-hi: idx == root.selected-index || row-ta.has-hover;
                             background: idx == root.selected-index
                                 ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.17 : 0.12)
@@ -311,12 +317,17 @@ export component CommandPaletteOverlay inherits Rectangle {
     }
 }
 
+component AutoFocusTextInput inherits GlassTextInput {
+    in-overlay: true;
+    init => { self.focus-input(); }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 2. MODAL DIALOG CONTAINER (ALL 7 MODALS + FULL LEGAL VIEWER)
 // ═══════════════════════════════════════════════════════════════════════════
 export component ModalOverlay inherits Rectangle {
     in property <string> active-modal: "none"; // shortcuts|batch|capture|updater|engines|archive-password|about
-    in property <string> app-version: "2.0.0";
+    in property <string> app-version: "2.1.0";
 
     // 1. Shortcuts
     in property <[ShortcutRow]> shortcuts: [];
@@ -336,6 +347,7 @@ export component ModalOverlay inherits Rectangle {
     // 4. Updater
     in property <[UpdateRow]> updates: [];
     in property <bool> updater-checking: false;
+    in property <bool> updater-busy: false;
     in property <string> updater-status-text: "";
 
     // 5. Active Engines
@@ -383,9 +395,12 @@ export component ModalOverlay inherits Rectangle {
             : (active-modal == "engines" || active-modal == "updater" || active-modal == "shortcuts"
                 ? min(620px, parent.width - 48px)
                 : min(520px, parent.width - 48px));
-        height: active-modal == "about" && legal-doc-mode != ""
-            ? min(580px, parent.height - 80px)
-            : min(560px, modal-col.preferred-height + 2px);
+        height: min(
+            max(180px, parent.height - 48px),
+            active-modal == "about" && legal-doc-mode != ""
+                ? 580px
+                : min(560px, modal-col.preferred-height + 2px)
+        );
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         corner-radius: 16px;
@@ -426,7 +441,9 @@ export component ModalOverlay inherits Rectangle {
                 }
 
                 IconButton {
+                    in-overlay: true;
                     btn-size: 28px;
+                    tooltip: Tr.win-close;
                     icon-commands: "M18 6L6 18 M6 6l12 12";
                     clicked => { root.dismiss(); }
                 }
@@ -436,11 +453,11 @@ export component ModalOverlay inherits Rectangle {
 
             // ── 1. KEYBOARD SHORTCUTS ─────────────────────────────────────
             if active-modal == "shortcuts": GlassScrollView {
-                height: 390px;
+                height: min(390px, max(160px, root.height - 150px));
                 content-height: sc-list.preferred-height + 8px;
 
                 sc-list := VerticalLayout {
-                    width: parent.width - 8px;
+                    width: parent.width - 14px;
                     spacing: 5px;
 
                     for row in root.shortcuts: Rectangle {
@@ -481,7 +498,7 @@ export component ModalOverlay inherits Rectangle {
                     wrap: word-wrap;
                 }
 
-                GlassTextInput {
+                AutoFocusTextInput {
                     monospace: true;
                     text <=> root.batch-pattern;
                     placeholder: "https://example.com/archive.part[01-10].rar";
@@ -517,7 +534,7 @@ export component ModalOverlay inherits Rectangle {
                             overflow: elide;
                         }
                         if root.batch-total-count > root.batch-preview.length: Text {
-                            text: "… (" + root.batch-total-count + " total URLs)";
+                            text: "… (" + root.batch-total-count + ")";
                             font-size: 11px;
                             font-weight: 600;
                             color: Theme.text-muted;
@@ -529,16 +546,20 @@ export component ModalOverlay inherits Rectangle {
                     spacing: 8px;
                     alignment: end;
                     GlassButton {
+                        in-overlay: true;
                         text: Tr.common-cancel;
                         clicked => { root.dismiss(); }
                     }
                     GlassButton {
+                        in-overlay: true;
                         text: Tr.modal-batch-send;
                         enabled: root.batch-total-count > 0;
                         clicked => { root.batch-send-grabber(root.batch-pattern); }
                     }
                     GlowButton {
-                        text: "⚡ " + Tr.modal-batch-dl-now;
+                        in-overlay: true;
+                        text: Tr.modal-batch-dl-now;
+                        icon-commands: "M13 2L3 14h9l-1 8 10-12h-9l1-8z";
                         enabled: root.batch-total-count > 0;
                         clicked => { root.batch-download-now(root.batch-pattern); }
                     }
@@ -553,21 +574,19 @@ export component ModalOverlay inherits Rectangle {
                     spacing: 7px;
                     alignment: start;
                     GlassChip {
-                        text: "Active Browser: " + root.capture-browser-label;
+                        text: Tr.settings-capture-active-browser-prefix + root.capture-browser-label;
                         tone: "indigo";
                     }
                 }
 
                 Text {
-                    text: root.capture-desc != ""
-                        ? root.capture-desc
-                        : "Open any Cloudflare Turnstile, member-gated, or timer host page. Complete any human check and click Download — AetherDL intercepts the transfer automatically:";
+                    text: root.capture-desc;
                     font-size: 12.5px;
                     color: Theme.text-secondary;
                     wrap: word-wrap;
                 }
 
-                GlassTextInput {
+                AutoFocusTextInput {
                     monospace: true;
                     text <=> root.capture-url;
                     placeholder: "https://…";
@@ -584,8 +603,9 @@ export component ModalOverlay inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
-                    GlassButton { text: Tr.common-cancel; clicked => { root.dismiss(); } }
+                    GlassButton { in-overlay: true; text: Tr.common-cancel; clicked => { root.dismiss(); } }
                     GlowButton {
+                        in-overlay: true;
                         text: Tr.modal-capture-open;
                         clicked => { root.capture-submit(root.capture-url); }
                     }
@@ -608,19 +628,20 @@ export component ModalOverlay inherits Rectangle {
                         wrap: word-wrap;
                     }
                     GlassButton {
+                        in-overlay: true;
                         compact: true;
                         text: root.updater-checking ? Tr.modal-updater-checking : Tr.modal-updater-check-again;
-                        enabled: !root.updater-checking;
+                        enabled: !root.updater-checking && !root.updater-busy;
                         clicked => { root.updater-check-again(); }
                     }
                 }
 
                 GlassScrollView {
-                    height: 290px;
+                    height: min(290px, max(130px, root.height - 220px));
                     content-height: upd-list.preferred-height + 8px;
 
                     upd-list := VerticalLayout {
-                        width: parent.width - 8px;
+                        width: parent.width - 14px;
                         spacing: 7px;
 
                         for u in root.updates: GlassCard {
@@ -634,8 +655,8 @@ export component ModalOverlay inherits Rectangle {
                                     Text { text: u.name; font-size: 13px; font-weight: 700; color: Theme.text-primary; }
                                     Text { text: u.role; font-size: 11.5px; color: Theme.text-muted; wrap: word-wrap; }
                                     Text {
-                                        text: "Current: " + u.current-version
-                                            + (u.latest-version != "" ? ("   →   Latest: " + u.latest-version) : "");
+                                        text: u.current-version
+                                            + (u.latest-version != "" ? ("   →   " + u.latest-version) : "");
                                         font-size: 11px;
                                         font-family: Theme.font-mono;
                                         color: Theme.text-secondary;
@@ -653,11 +674,13 @@ export component ModalOverlay inherits Rectangle {
                                     alignment: center;
                                     GlassChip {
                                         text: u.status;
-                                        tone: u.update-available ? "amber" : (u.error != "" ? "rose" : "emerald");
+                                        tone: u.status-tone != "" ? u.status-tone : (u.update-available ? "amber" : (u.error != "" ? "rose" : "emerald"));
                                     }
                                     if u.update-available: GlowButton {
+                                        in-overlay: true;
                                         compact: true;
-                                        text: Tr.modal-updater-update-btn;
+                                        enabled: !root.updater-busy;
+                                        text: u.action-label != "" ? u.action-label : Tr.modal-updater-update-btn;
                                         clicked => { root.updater-install-item(u.name); }
                                     }
                                 }
@@ -670,11 +693,12 @@ export component ModalOverlay inherits Rectangle {
                     spacing: 8px;
                     alignment: space-between;
                     GlassButton {
+                        in-overlay: true;
                         text: Tr.modal-updater-releases;
                         tone: "cyan";
                         clicked => { root.updater-open-releases(); }
                     }
-                    GlassButton { text: Tr.common-close; clicked => { root.dismiss(); } }
+                    GlassButton { in-overlay: true; text: Tr.common-close; clicked => { root.dismiss(); } }
                 }
             }
 
@@ -683,11 +707,11 @@ export component ModalOverlay inherits Rectangle {
                 spacing: 10px;
 
                 GlassScrollView {
-                    height: 330px;
+                    height: min(330px, max(140px, root.height - 190px));
                     content-height: eng-list.preferred-height + 8px;
 
                     eng-list := VerticalLayout {
-                        width: parent.width - 8px;
+                        width: parent.width - 14px;
                         spacing: 7px;
 
                         for eng in root.engines: GlassCard {
@@ -732,10 +756,11 @@ export component ModalOverlay inherits Rectangle {
                     spacing: 8px;
                     alignment: space-between;
                     GlowButton {
+                        in-overlay: true;
                         text: Tr.settings-updater-check;
                         clicked => { root.engines-open-updater(); }
                     }
-                    GlassButton { text: Tr.common-close; clicked => { root.dismiss(); } }
+                    GlassButton { in-overlay: true; text: Tr.common-close; clicked => { root.dismiss(); } }
                 }
             }
 
@@ -746,7 +771,7 @@ export component ModalOverlay inherits Rectangle {
                 Text {
                     text: root.pw-modal-desc != ""
                         ? root.pw-modal-desc
-                        : (root.pw-modal-filename + " is password-protected.");
+                        : root.pw-modal-filename;
                     font-size: 12.5px;
                     color: Theme.text-secondary;
                     wrap: word-wrap;
@@ -754,7 +779,7 @@ export component ModalOverlay inherits Rectangle {
 
                 HorizontalLayout {
                     spacing: 7px;
-                    GlassTextInput {
+                    AutoFocusTextInput {
                         horizontal-stretch: 1;
                         is-password: !root.pw-modal-reveal;
                         text <=> root.pw-modal-input;
@@ -766,6 +791,7 @@ export component ModalOverlay inherits Rectangle {
                         }
                     }
                     GlassButton {
+                        in-overlay: true;
                         text: root.pw-modal-reveal ? Tr.common-hide : Tr.common-show;
                         clicked => { root.pw-modal-reveal = !root.pw-modal-reveal; }
                     }
@@ -782,6 +808,7 @@ export component ModalOverlay inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         GlassSwitch {
+                            in-overlay: true;
                             checked: root.pw-modal-save-to-list;
                             toggled(v) => { root.pw-modal-save-to-list = v; }
                         }
@@ -792,14 +819,17 @@ export component ModalOverlay inherits Rectangle {
                     spacing: 8px;
                     alignment: end;
                     GlassButton {
+                        in-overlay: true;
                         text: Tr.modal-pw-skip;
                         clicked => { root.dismiss(); }
                     }
                     if root.pw-modal-can-pause: DangerButton {
+                        in-overlay: true;
                         text: Tr.modal-pw-pause-dl;
                         clicked => { root.pw-modal-pause(root.pw-modal-download-id); }
                     }
                     GlowButton {
+                        in-overlay: true;
                         text: root.pw-modal-is-completed ? Tr.modal-pw-extract-now : Tr.modal-pw-save-auto;
                         enabled: root.pw-modal-input != "";
                         clicked => {
@@ -813,103 +843,114 @@ export component ModalOverlay inherits Rectangle {
             if active-modal == "about" && legal-doc-mode == "": VerticalLayout {
                 spacing: 12px;
 
-                HorizontalLayout {
-                    spacing: 14px;
-                    alignment: start;
+                GlassScrollView {
+                    height: min(about-body.preferred-height + 4px, min(410px, max(120px, root.height - 190px)));
+                    content-height: about-body.preferred-height + 4px;
 
-                    Rectangle {
-                        width: 72px;
-                        height: 72px;
-                        border-radius: 18px;
-                        background: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.16 : 0.10);
-                        border-width: 1px;
-                        border-color: Theme.accent-cyan.with-alpha(0.38);
-                        drop-shadow-blur: 18px * Theme.glow-strength;
-                        drop-shadow-color: Theme.glow-cyan;
-
-                        Image {
-                            width: 56px;
-                            height: 56px;
-                            source: @image-url("../../../assets/icons/128.png");
-                            image-fit: contain;
-                        }
-                    }
-
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 5px;
-                        alignment: center;
+                    about-body := VerticalLayout {
+                        width: parent.width - 14px;
+                        spacing: 12px;
 
                         HorizontalLayout {
-                            spacing: 7px;
+                            spacing: 14px;
                             alignment: start;
-                            Text {
-                                text: "AetherDL";
-                                font-size: 20px;
-                                font-weight: 800;
-                                color: Theme.text-primary;
-                                vertical-alignment: center;
+
+                            Rectangle {
+                                width: 72px;
+                                height: 72px;
+                                border-radius: 18px;
+                                background: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.16 : 0.10);
+                                border-width: 1px;
+                                border-color: Theme.accent-cyan.with-alpha(0.38);
+                                drop-shadow-blur: 18px * Theme.glow-strength;
+                                drop-shadow-color: Theme.glow-cyan;
+
+                                Image {
+                                    width: 56px;
+                                    height: 56px;
+                                    source: @image-url("../../../assets/icons/128.png");
+                                    image-fit: contain;
+                                }
                             }
-                            GlassChip { text: "v" + root.app-version; tone: "cyan"; monospace: true; }
-                        }
 
-                        HorizontalLayout {
-                            spacing: 6px;
-                            alignment: start;
-                            GlassChip {
-                                text: Tr.about-original-author + ": N3K0CH1";
-                                tone: "indigo";
-                                monospace: true;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                alignment: center;
+
+                                HorizontalLayout {
+                                    spacing: 7px;
+                                    alignment: start;
+                                    Text {
+                                        text: "AetherDL";
+                                        font-size: 20px;
+                                        font-weight: 800;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+                                    GlassChip { text: "v" + root.app-version; tone: "cyan"; monospace: true; }
+                                }
+
+                                FlexboxLayout {
+                                    spacing-horizontal: 6px;
+                                    spacing-vertical: 5px;
+                                    alignment: start;
+                                    GlassChip {
+                                        text: Tr.about-original-author + ": N3K0CH1";
+                                        tone: "indigo";
+                                        monospace: true;
+                                    }
+                                    GlassChip {
+                                        text: "GPL-3.0-or-later";
+                                        tone: "emerald";
+                                        monospace: true;
+                                    }
+                                }
                             }
-                            GlassChip {
-                                text: "GPL-3.0-or-later";
-                                tone: "emerald";
-                                monospace: true;
+                        }
+
+                        GlassCard {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+                                Text {
+                                    text: Tr.about-features;
+                                    font-size: 12px;
+                                    font-weight: 650;
+                                    color: Theme.accent-cyan;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: Tr.about-desc;
+                                    font-size: 12px;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
-                    }
-                }
 
-                GlassCard {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 6px;
-                        Text {
-                            text: "Native Rust • Slint 1.19 Liquid Glass • BoringSSL / Chrome-TLS • librqbit • Multi-Chunk HTTP/MEGA/Debrid";
-                            font-size: 12px;
-                            font-weight: 650;
-                            color: Theme.accent-cyan;
-                            wrap: word-wrap;
-                        }
-                        Text {
-                            text: "Universal flagship desktop download manager engineered in pure Rust for ultra-low memory footprint, stealth Chrome-TLS impersonation, adaptive 32× multi-chunk segmentation, native MEGA AES-CTR decryption, BitTorrent swarming, automatic proxy rotation, and in-app Cloudflare verification capture.";
-                            font-size: 12px;
-                            color: Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
+                        Rectangle {
+                            border-radius: 10px;
+                            background: Theme.input-bg;
+                            border-width: 1px;
+                            border-color: Theme.border-card;
 
-                Rectangle {
-                    border-radius: 10px;
-                    background: Theme.input-bg;
-                    border-width: 1px;
-                    border-color: Theme.border-card;
-
-                    VerticalLayout {
-                        padding: 11px;
-                        spacing: 4px;
-                        Text {
-                            text: "Copyright (C) 2026 N3K0CH1";
-                            font-size: 11.5px;
-                            font-weight: 700;
-                            color: Theme.text-primary;
-                        }
-                        Text {
-                            text: "This program comes with ABSOLUTELY NO WARRANTY; you may redistribute it under the terms of GNU GPL v3.0 or later (combined binaries built with Slint are governed by GNU GPL v3.0), subject to GPL-3.0 §5(d) and §7(b)/(c) attribution and modified-version marking terms. Use the buttons below to view LICENSE and NOTICE.";
-                            font-size: 11px;
-                            color: Theme.text-muted;
-                            wrap: word-wrap;
+                            VerticalLayout {
+                                padding: 11px;
+                                spacing: 4px;
+                                Text {
+                                    text: "Copyright (C) 2026 N3K0CH1";
+                                    font-size: 11.5px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                }
+                                Text {
+                                    text: Tr.about-license-notice;
+                                    font-size: 11px;
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
                     }
                 }
@@ -921,12 +962,14 @@ export component ModalOverlay inherits Rectangle {
                     HorizontalLayout {
                         spacing: 7px;
                         GlassButton {
+                            in-overlay: true;
                             text: Tr.about-view-license;
                             tone: "cyan";
                             compact: true;
                             clicked => { root.about-open-legal("license"); }
                         }
                         GlassButton {
+                            in-overlay: true;
                             text: Tr.about-view-notice;
                             tone: "indigo";
                             compact: true;
@@ -935,6 +978,7 @@ export component ModalOverlay inherits Rectangle {
                     }
 
                     GlowButton {
+                        in-overlay: true;
                         text: Tr.common-close;
                         compact: true;
                         clicked => { root.dismiss(); }
@@ -980,6 +1024,7 @@ export component ModalOverlay inherits Rectangle {
                 HorizontalLayout {
                     alignment: space-between;
                     GlassButton {
+                        in-overlay: true;
                         text: Tr.legal-back-about;
                         clicked => {
                             root.legal-doc-mode = "";
@@ -987,6 +1032,7 @@ export component ModalOverlay inherits Rectangle {
                         }
                     }
                     GlowButton {
+                        in-overlay: true;
                         text: Tr.common-close;
                         clicked => { root.dismiss(); }
                     }
@@ -1001,6 +1047,7 @@ export component ModalOverlay inherits Rectangle {
 // ═══════════════════════════════════════════════════════════════════════════
 export component TelemetryPopoverOverlay inherits Rectangle {
     in property <string> active-popover: "none"; // "none" | "speed" | "slots"
+    in property <length> anchor-x: 320px;
     in property <int> current-speed-limit-kbps: 0;
     in property <int> current-max-slots: 4;
     in-out property <string> custom-speed-input: "";
@@ -1021,12 +1068,12 @@ export component TelemetryPopoverOverlay inherits Rectangle {
         clicked => { root.dismiss(); }
     }
 
-    // Speed Limit Popover
+    // Speed Limit Popover (anchored dynamically to clicked telemetry pill & clamped to window bounds)
     if active-popover == "speed": GlassSurface {
-        width: 312px;
+        width: min(312px, parent.width - 32px);
         height: spd-pop-col.preferred-height + 2px;
-        x: min(parent.width - self.width - 16px, max(246px, 420px));
-        y: parent.height - self.height - 46px;
+        x: clamp(root.anchor-x, 16px, max(16px, parent.width - self.width - 16px));
+        y: max(56px, parent.height - self.height - 46px);
         corner-radius: 14px;
         surface-bg: Theme.dropdown-bg;
         surface-border: Theme.border-strong;
@@ -1094,12 +1141,12 @@ export component TelemetryPopoverOverlay inherits Rectangle {
         }
     }
 
-    // Max Concurrent Slots Popover (1..10)
+    // Max Concurrent Slots Popover (1..10, dynamically anchored)
     if active-popover == "slots": GlassSurface {
-        width: 286px;
+        width: min(286px, parent.width - 32px);
         height: slt-pop-col.preferred-height + 2px;
-        x: min(parent.width - self.width - 16px, max(246px, 320px));
-        y: parent.height - self.height - 46px;
+        x: clamp(root.anchor-x, 16px, max(16px, parent.width - self.width - 16px));
+        y: max(56px, parent.height - self.height - 46px);
         corner-radius: 14px;
         surface-bg: Theme.dropdown-bg;
         surface-border: Theme.border-strong;
@@ -1185,6 +1232,8 @@ export component ContextMenuOverlay inherits Rectangle {
             for item in root.items: Rectangle {
                 height: item.is-separator ? 9px : 30px;
                 border-radius: 7px;
+                accessible-role: button;
+                accessible-label: item.label;
                 background: !item.is-separator && cta.has-hover
                     ? (item.is-danger ? Theme.accent-rose.with-alpha(0.18) : Theme.pill-hover)
                     : transparent;
@@ -1313,6 +1362,9 @@ export component ToastStackOverlay inherits Rectangle {
                         height: 22px;
                         border-radius: 11px;
                         background: dta.has-hover ? Theme.pill-hover : transparent;
+                        accessible-role: button;
+                        accessible-label: Tr.toast-dismiss;
+                        accessible-action-default => { root.toast-dismissed(t.id); }
                         Text {
                             text: "×";
                             font-size: 14px;

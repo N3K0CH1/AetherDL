@@ -3,7 +3,7 @@
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
 //! Core data models, security hardening, cross-platform I/O, SQLite persistence,
-//! host quota tracking, and proxy routing for AetherDL 2.0.
+//! host quota tracking, and proxy routing for AetherDL 2.1.
 
 pub mod database;
 pub mod fs_io;
@@ -15,7 +15,7 @@ pub mod security;
 
 pub const APP_NAME: &str = "AetherDL";
 pub const APP_ID: &str = "dev.n3k0ch1.AetherDL";
-pub const APP_VERSION: &str = "2.0.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEVELOPER: &str = "N3K0CH1";
 pub const TAGLINE: &str = "Universal Download Manager";
 pub const APP_LICENSE: &str = "GPL-3.0-or-later";

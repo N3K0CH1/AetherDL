@@ -8,26 +8,33 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aether_capture::{
-    detect_capture_browsers as capture_detect_browsers,
+    clear_browser_cookie_cache, detect_capture_browsers as capture_detect_browsers,
     detect_cookie_browsers as capture_detect_cookie_browsers, load_browser_cookies,
     CaptureBrowserDetection, CaptureSessionManager, CookieBrowserInfo,
     PreInterceptVerdict as CapturePreInterceptVerdict,
 };
 use aether_core::database::Database;
 use aether_core::fs_io::{
-    compute_file_sha256, disk_usage, lexical_normalize_path, part_path, safe_rmtree, safe_unlink,
-    strip_win_long_prefix, win_long_fs_path,
+    compute_file_sha256, disk_usage, enforce_private_permissions, lexical_normalize_path,
+    part_path, safe_rmtree, safe_unlink, strip_win_long_prefix, win_long_fs_path,
 };
 use aether_core::models::{
     new_short_id, sanitize_route_label, unix_now_f64, AppSettings, DownloadItem, DownloadStatus,
     EngineStatusRow, GrabbedItem, ProxyEntry, ProxySummary, ProxyUiStatus,
 };
-use aether_core::platform::{app_data_dir, send_desktop_notification};
+use aether_core::platform::{
+    app_cache_dir, app_data_dir, send_desktop_notification, SleepInhibitor,
+};
+#[cfg(not(windows))]
+use aether_core::platform::{is_executable_file, spawn_command_retry_busy};
+#[cfg(windows)]
+use aether_core::platform::open_path;
 use aether_core::proxy::{
     base_proxy_id, build_entry_proxy_url, is_debrid_cdn_url, ProxyManager, DUAL_STACK_DIRECT_IDS,
 };
@@ -41,13 +48,17 @@ use aether_net::limiter::TokenBucketLimiter;
 use aether_net::reconnect::{
     parse_strict_ip_response, ReconnectCoordinator, ReconnectHooks, ReconnectResult,
 };
-use aether_net::updater::{check_for_updates, detect_local_tools, UpdateCheckReport};
+use aether_net::updater::{
+    check_for_updates, detect_local_tools, download_and_verify_app_update as net_download_app_update,
+    update_ytdlp as net_update_ytdlp, UpdateCheckReport, UpdateProgressCallback,
+    GITHUB_LATEST_RELEASE_API, YTDLP_LATEST_RELEASE_API,
+};
 use aether_net::CancelToken;
 use aether_resolvers::bencode::{resolve_local_torrent_path, torrents_store_dir};
 use aether_resolvers::debrid::{
     invalidate_domain_cache, test_account as test_debrid_account, DebridAccountStatus,
 };
-use aether_resolvers::{detect_torrent_engines, TorrentSession};
+use aether_resolvers::{detect_torrent_engines, TorrentEngineKind, TorrentSession};
 use anyhow::{anyhow, Result};
 use futures::future::join_all;
 use futures::stream::{self, StreamExt};
@@ -66,6 +77,7 @@ pub(crate) const MAX_GRAB_CONCURRENCY: usize = 8;
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 const TASK_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const GRABBER_COALESCE_INTERVAL: Duration = Duration::from_millis(75);
+const DISK_USAGE_CACHE_TTL: Duration = Duration::from_secs(5);
 const PROXY_TEST_IP_PROBES: &[&str] = &[
     "https://api.ipify.org?format=json",
     "https://icanhazip.com",
@@ -116,6 +128,8 @@ pub(crate) struct ActiveTaskHandle {
     pub run_id: u64,
     pub cancel_token: CancelToken,
     pub pause_token: CancelToken,
+    pub pause_notify: Arc<Notify>,
+    pub cancel_notify: Arc<Notify>,
     pub exit: ExitSignal,
 }
 
@@ -124,6 +138,8 @@ pub(crate) struct WorkerRegistration {
     pub run_id: u64,
     pub pause_token: CancelToken,
     pub cancel_token: CancelToken,
+    pub pause_notify: Arc<Notify>,
+    pub cancel_notify: Arc<Notify>,
     pub exit_guard: ExitGuard,
     pub prior_exits: Vec<ExitSignal>,
 }
@@ -195,6 +211,7 @@ pub(crate) struct CaptureSessionMeta {
 
 pub(crate) type CaptureRotStateMap = HashMap<String, (HashSet<String>, u32)>;
 pub(crate) type GrabTaskEntry = (u64, CancelToken, tokio::task::JoinHandle<()>);
+pub(crate) type DiskUsageCacheEntry = (String, u64, u64, Instant);
 
 /// Central thread-safe backend orchestrator for AetherDL 2.0.
 pub struct AetherEngine {
@@ -216,13 +233,16 @@ pub struct AetherEngine {
     pub grab_generation: Arc<AtomicU64>,
     pub analyzing_count: Arc<AtomicUsize>,
     pub speed_history: Arc<Mutex<VecDeque<f64>>>,
-    pub peak_speed_bps: Arc<Mutex<f64>>,
+    /// Peak observed aggregate download speed in bytes/sec (stored lock-free via `f64::to_bits`).
+    pub peak_speed_bps: Arc<AtomicU64>,
     pub event_tx: broadcast::Sender<EngineEvent>,
     pub shutting_down: Arc<AtomicBool>,
 
     // Internal coordination state
     pub(crate) imperative_tx: RwLock<Vec<mpsc::UnboundedSender<EngineEvent>>>,
     pub(crate) pause_tokens: Arc<Mutex<HashMap<String, CancelToken>>>,
+    pub(crate) pause_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
+    pub(crate) cancel_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     pub(crate) worker_run_ids: Arc<Mutex<HashMap<String, u64>>>,
     pub(crate) io_owner_run_ids: Arc<Mutex<HashMap<String, u64>>>,
     pub(crate) active_tasks: Arc<Mutex<HashMap<String, Vec<ActiveTaskHandle>>>>,
@@ -238,6 +258,7 @@ pub struct AetherEngine {
     pub(crate) capture_bridge_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     pub(crate) capture_bridge_gen: AtomicU64,
     pub(crate) active_torrent_infohashes: Arc<Mutex<HashMap<String, String>>>,
+    pub(crate) torrent_gid_engines: Arc<Mutex<HashMap<String, TorrentEngineKind>>>,
     pub(crate) auto_capture_launching: Arc<AtomicBool>,
     pub(crate) grabber_emit_dirty: Arc<AtomicBool>,
     pub(crate) grabber_emit_scheduled: Arc<AtomicBool>,
@@ -246,10 +267,18 @@ pub struct AetherEngine {
     pub(crate) preintercept_txs:
         Arc<Mutex<HashMap<String, oneshot::Sender<CapturePreInterceptVerdict>>>>,
     pub(crate) browser_stream_ids: Arc<Mutex<HashMap<String, String>>>,
+    pub(crate) download_stream_guids: Arc<Mutex<HashMap<String, String>>>,
     pub(crate) capture_rot_state: Arc<Mutex<CaptureRotStateMap>>,
     pub(crate) capture_cooled_routes: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     pub(crate) capture_meta: Arc<Mutex<Option<CaptureSessionMeta>>>,
     pub(crate) last_emitted_sig: Arc<Mutex<Option<u64>>>,
+    pub(crate) settings_persist_lock: Arc<Mutex<()>>,
+    /// Cached `(download_dir, free_bytes, total_bytes, refreshed_at)` refreshed async on a 5s TTL.
+    pub(crate) disk_usage_cache: Arc<Mutex<Option<DiskUsageCacheEntry>>>,
+    pub(crate) disk_usage_refreshing: Arc<AtomicBool>,
+    /// OS idle-sleep inhibitor held while `active_count > 0`, released at `0` or on `shutdown()`.
+    pub(crate) sleep_inhibitor: Arc<Mutex<Option<SleepInhibitor>>>,
+    pub(crate) sleep_inhibitor_acquiring: Arc<AtomicBool>,
     pub(crate) rt_handle: RwLock<Option<tokio::runtime::Handle>>,
 }
 
@@ -294,8 +323,14 @@ impl AetherEngine {
         }
 
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let init_disk_cache = {
+            let dl_dir = settings.download_dir.clone();
+            disk_usage(Path::new(&dl_dir))
+                .ok()
+                .map(|(free, total)| (dl_dir, free, total, Instant::now()))
+        };
 
-        Ok(Arc::new(Self {
+        let engine = Arc::new(Self {
             db,
             settings: Arc::new(RwLock::new(settings)),
             quotas,
@@ -313,11 +348,13 @@ impl AetherEngine {
             grab_generation: Arc::new(AtomicU64::new(1)),
             analyzing_count: Arc::new(AtomicUsize::new(0)),
             speed_history: Arc::new(Mutex::new(hist)),
-            peak_speed_bps: Arc::new(Mutex::new(0.0)),
+            peak_speed_bps: Arc::new(AtomicU64::new(0.0f64.to_bits())),
             event_tx,
             shutting_down: Arc::new(AtomicBool::new(false)),
             imperative_tx: RwLock::new(Vec::new()),
             pause_tokens: Arc::new(Mutex::new(HashMap::new())),
+            pause_notifiers: Arc::new(Mutex::new(HashMap::new())),
+            cancel_notifiers: Arc::new(Mutex::new(HashMap::new())),
             worker_run_ids: Arc::new(Mutex::new(HashMap::new())),
             io_owner_run_ids: Arc::new(Mutex::new(HashMap::new())),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -333,6 +370,7 @@ impl AetherEngine {
             capture_bridge_handles: Arc::new(Mutex::new(Vec::new())),
             capture_bridge_gen: AtomicU64::new(0),
             active_torrent_infohashes: Arc::new(Mutex::new(HashMap::new())),
+            torrent_gid_engines: Arc::new(Mutex::new(HashMap::new())),
             auto_capture_launching: Arc::new(AtomicBool::new(false)),
             grabber_emit_dirty: Arc::new(AtomicBool::new(false)),
             grabber_emit_scheduled: Arc::new(AtomicBool::new(false)),
@@ -340,12 +378,251 @@ impl AetherEngine {
             had_active_cooldowns: Arc::new(AtomicBool::new(false)),
             preintercept_txs: Arc::new(Mutex::new(HashMap::new())),
             browser_stream_ids: Arc::new(Mutex::new(HashMap::new())),
+            download_stream_guids: Arc::new(Mutex::new(HashMap::new())),
             capture_rot_state: Arc::new(Mutex::new(HashMap::new())),
             capture_cooled_routes: Arc::new(Mutex::new(HashMap::new())),
             capture_meta: Arc::new(Mutex::new(None)),
             last_emitted_sig: Arc::new(Mutex::new(None)),
+            settings_persist_lock: Arc::new(Mutex::new(())),
+            disk_usage_cache: Arc::new(Mutex::new(init_disk_cache)),
+            disk_usage_refreshing: Arc::new(AtomicBool::new(false)),
+            sleep_inhibitor: Arc::new(Mutex::new(None)),
+            sleep_inhibitor_acquiring: Arc::new(AtomicBool::new(false)),
             rt_handle: RwLock::new(tokio::runtime::Handle::try_current().ok()),
-        }))
+        });
+        engine.install_capture_download_handoff_callback();
+        Ok(engine)
+    }
+
+    /// Return the peak observed aggregate download speed in bytes/sec (lock-free).
+    pub fn peak_speed_bps(&self) -> f64 {
+        f64::from_bits(self.peak_speed_bps.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn record_peak_speed_bps(&self, speed_bps: f64) {
+        if !speed_bps.is_finite() || speed_bps <= 0.0 {
+            return;
+        }
+        let mut cur_bits = self.peak_speed_bps.load(Ordering::Relaxed);
+        loop {
+            let cur = f64::from_bits(cur_bits);
+            if speed_bps <= cur {
+                break;
+            }
+            match self.peak_speed_bps.compare_exchange_weak(
+                cur_bits,
+                speed_bps.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next_bits) => cur_bits = next_bits,
+            }
+        }
+    }
+
+    pub(crate) fn persist_download(&self, item: &DownloadItem, allow_resurrect: bool) {
+        if let Err(err) = self.db.upsert_download(item, allow_resurrect) {
+            warn!(
+                download_id = %item.id,
+                error = %err,
+                "Failed to persist download state to SQLite"
+            );
+        }
+    }
+
+    pub(crate) fn persist_download_progress(&self, item: &DownloadItem) {
+        if let Err(err) = self.db.update_download_progress(item) {
+            warn!(
+                download_id = %item.id,
+                error = %err,
+                "Failed to persist download progress to SQLite"
+            );
+        }
+    }
+
+    pub(crate) fn persist_delete_download(&self, id: &str) {
+        if let Err(err) = self.db.delete_download(id) {
+            warn!(
+                download_id = %id,
+                error = %err,
+                "Failed to delete download row from SQLite"
+            );
+        }
+    }
+
+    pub(crate) fn persist_settings(&self, settings: &AppSettings) -> Result<()> {
+        if let Err(err) = self.db.save_settings(settings) {
+            warn!(error = %err, "Failed to persist settings to SQLite");
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Return cached `(free_bytes, total_bytes)` for `dl_dir` in O(1), asynchronously
+    /// scheduling a `spawn_blocking` refresh at most once every [`DISK_USAGE_CACHE_TTL`] (5s)
+    /// or immediately when `download_dir` changes.
+    pub(crate) fn cached_disk_usage(&self, dl_dir: &str) -> (u64, u64) {
+        let mut needs_refresh = false;
+        let cached = {
+            let guard = self.disk_usage_cache.lock();
+            match guard.as_ref() {
+                Some((dir, free, total, updated_at)) if dir == dl_dir => {
+                    if updated_at.elapsed() >= DISK_USAGE_CACHE_TTL {
+                        needs_refresh = true;
+                    }
+                    (*free, *total)
+                }
+                _ => {
+                    needs_refresh = true;
+                    (0, 0)
+                }
+            }
+        };
+        if needs_refresh {
+            self.trigger_disk_usage_refresh(dl_dir);
+        }
+        cached
+    }
+
+    pub(crate) fn trigger_disk_usage_refresh(&self, dl_dir: &str) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(rt) = self.runtime_handle() else {
+            // No Tokio runtime attached (sync-only caller/test): refresh once directly.
+            if !self.disk_usage_refreshing.swap(true, Ordering::AcqRel) {
+                let (free, total) = disk_usage(Path::new(dl_dir)).unwrap_or((0, 0));
+                if self.settings.read().download_dir == dl_dir {
+                    *self.disk_usage_cache.lock() =
+                        Some((dl_dir.to_string(), free, total, Instant::now()));
+                }
+                self.disk_usage_refreshing.store(false, Ordering::Release);
+            }
+            return;
+        };
+        if self.disk_usage_refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let initial_dir = dl_dir.to_string();
+        let cache = Arc::clone(&self.disk_usage_cache);
+        let refreshing = Arc::clone(&self.disk_usage_refreshing);
+        let settings = Arc::clone(&self.settings);
+        let shutting_down = Arc::clone(&self.shutting_down);
+        rt.spawn_blocking(move || {
+            struct Reset(Arc<AtomicBool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = Reset(refreshing);
+            let mut target_dir = initial_dir;
+            for _ in 0..4 {
+                if shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                let (free, total) = disk_usage(Path::new(&target_dir)).unwrap_or((0, 0));
+                let cur_dir = settings.read().download_dir.clone();
+                if cur_dir == target_dir {
+                    *cache.lock() = Some((target_dir, free, total, Instant::now()));
+                    break;
+                }
+                target_dir = cur_dir;
+            }
+        });
+    }
+
+    /// Synchronize the OS idle-sleep inhibitor with `active_count` (`Downloading | Extracting | Seeding`):
+    /// acquires on `0 -> >0` (off-Tokio via `spawn_blocking`) and releases immediately on `>0 -> 0`
+    /// or during shutdown.
+    pub(crate) fn sync_sleep_inhibitor(&self, active_count: usize) {
+        if active_count == 0 || self.shutting_down.load(Ordering::Acquire) {
+            let prev = self.sleep_inhibitor.lock().take();
+            drop(prev);
+            return;
+        }
+        if self.sleep_inhibitor.lock().is_some() {
+            return;
+        }
+        if self.sleep_inhibitor_acquiring.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(rt) = self.runtime_handle() {
+            let slot = Arc::clone(&self.sleep_inhibitor);
+            let acquiring = Arc::clone(&self.sleep_inhibitor_acquiring);
+            let downloads = Arc::clone(&self.downloads);
+            let shutting_down = Arc::clone(&self.shutting_down);
+            rt.spawn_blocking(move || {
+                struct Reset(Arc<AtomicBool>);
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = Reset(acquiring);
+                if shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut guard_opt = Some(SleepInhibitor::acquire("AetherDL active downloads"));
+                {
+                    let mut lock = slot.lock();
+                    if lock.is_none()
+                        && !shutting_down.load(Ordering::Acquire)
+                        && downloads.read().values().any(|d| d.status.is_active())
+                    {
+                        *lock = guard_opt.take();
+                    }
+                }
+                drop(guard_opt);
+            });
+        } else {
+            let mut guard_opt = Some(SleepInhibitor::acquire("AetherDL active downloads"));
+            {
+                let mut lock = self.sleep_inhibitor.lock();
+                if lock.is_none()
+                    && !self.shutting_down.load(Ordering::Acquire)
+                    && self.downloads.read().values().any(|d| d.status.is_active())
+                {
+                    *lock = guard_opt.take();
+                }
+            }
+            drop(guard_opt);
+            self.sleep_inhibitor_acquiring.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn refresh_sleep_inhibitor(&self) {
+        let active = self
+            .downloads
+            .read()
+            .values()
+            .filter(|d| d.status.is_active())
+            .count();
+        self.sync_sleep_inhibitor(active);
+    }
+
+    /// Detach all tracked Chromium browser-stream GUIDs associated with `download_id`
+    /// without disturbing sibling active browser streams.
+    pub(crate) fn detach_browser_stream_guids_for(&self, download_id: &str) -> Vec<String> {
+        let mut guids = Vec::new();
+        if let Some(g) = self.download_stream_guids.lock().remove(download_id) {
+            guids.push(g);
+        }
+        {
+            let mut bs = self.browser_stream_ids.lock();
+            bs.retain(|guid, dl_id| {
+                if dl_id == download_id {
+                    if !guids.contains(guid) {
+                        guids.push(guid.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        guids
     }
 
     /// Attach the Tokio runtime handle used when synchronous UI callbacks invoke engine methods
@@ -494,6 +771,7 @@ impl AetherEngine {
 
         // 1. Decay stalled live speeds and aggregate total speed
         let mut total_speed = 0.0f64;
+        let mut active_count = 0usize;
         let mut any_active_or_cooling = false;
         {
             let mut map = self.downloads.write();
@@ -501,6 +779,7 @@ impl AetherEngine {
             for item in map.values_mut() {
                 match item.status {
                     DownloadStatus::Downloading => {
+                        active_count += 1;
                         any_active_or_cooling = true;
                         let stalled = last_prog
                             .get(&item.id)
@@ -514,6 +793,7 @@ impl AetherEngine {
                         }
                     }
                     DownloadStatus::Seeding => {
+                        active_count += 1;
                         any_active_or_cooling = true;
                         let stalled = last_prog
                             .get(&item.id)
@@ -524,6 +804,7 @@ impl AetherEngine {
                         }
                     }
                     DownloadStatus::Extracting => {
+                        active_count += 1;
                         any_active_or_cooling = true;
                     }
                     DownloadStatus::Paused if item.quota_reset_at > 0.0 => {
@@ -534,7 +815,7 @@ impl AetherEngine {
             }
         }
 
-        // 2. Update 60-sample speed history & peak speed
+        // 2. Update 60-sample speed history & lock-free peak speed
         let speed_history_nonzero = {
             let mut hist = self.speed_history.lock();
             let had_nonzero = hist.iter().any(|&v| v > 0.0);
@@ -544,35 +825,39 @@ impl AetherEngine {
             hist.push_back(total_speed);
             had_nonzero || hist.iter().any(|&v| v > 0.0)
         };
-        {
-            let mut peak = self.peak_speed_bps.lock();
-            if total_speed > *peak {
-                *peak = total_speed;
-            }
-        }
+        self.record_peak_speed_bps(total_speed);
 
-        // 3. Reconcile quota cooldowns & auto-resume eligible items
+        // 3. Pop expired quota cooldowns in O(active) (0 SQLite queries unless any expired)
+        //    and auto-resume eligible items
+        let expired_any = self.quotas.pop_expired_cooldowns_if_any();
         let woke_any = self.reconcile_quota_auto_resume();
 
         // 4. Schedule queued downloads up to `max_concurrent` (excluding `seeding`)
         let started_any = self.schedule_queued_downloads();
+        if started_any {
+            self.refresh_sleep_inhibitor();
+        } else {
+            self.sync_sleep_inhibitor(active_count);
+        }
 
-        // 5. Emit DownloadsUpdated cleanly:
+        // 5. Emit DownloadsUpdated cleanly (O(active), 0 SQLite queries when idle):
         //    - on state transitions
         //    - while any download is active or cooling
         //    - while speed_history still has non-zero samples (so sparkline decays cleanly to 0)
-        //    - while any host quota is cooling down (or just expired) so countdown timers tick
+        //    - while any host quota is cooling down (or just transitioned off cooldown)
         let quota_cooling_or_transitioned = self.event_tx.receiver_count() > 0
-            && (self.had_active_cooldowns.load(Ordering::Acquire)
-                || self.quotas.get_snapshot().active_route_cooldowns > 0);
+            && (expired_any
+                || self.had_active_cooldowns.load(Ordering::Acquire)
+                || self.quotas.has_active_cooldowns());
         if woke_any
             || started_any
+            || expired_any
             || any_active_or_cooling
             || total_speed > 0.0
             || speed_history_nonzero
             || quota_cooling_or_transitioned
         {
-            self.emit_downloads_updated(woke_any || started_any);
+            self.emit_downloads_updated(woke_any || started_any || expired_any);
         }
     }
 
@@ -622,6 +907,15 @@ impl AetherEngine {
     /// Wake quota-paused downloads whose earliest effective candidate route cooldown has expired.
     /// Under `always_proxy`, keeps non-bypassed items paused whenever 0 healthy proxies exist (fail-closed).
     pub fn reconcile_quota_auto_resume(&self) -> bool {
+        let has_cooling_items = {
+            let map = self.downloads.read();
+            map.values()
+                .any(|item| item.status == DownloadStatus::Paused && item.quota_reset_at > 0.0)
+        };
+        if !has_cooling_items {
+            return false;
+        }
+
         let settings = self.settings.read().clone();
         let now = unix_now_f64();
         let all_candidates = self.proxies.candidate_route_ids(&settings);
@@ -676,15 +970,15 @@ impl AetherEngine {
                         item.status = DownloadStatus::Queued;
                         item.quota_reset_at = 0.0;
                         item.error.clear();
-                        let _ = self.db.upsert_download(item, false);
+                        self.persist_download(item, false);
                         woke_any = true;
                     } else if item.quota_reset_at <= now {
                         item.quota_reset_at = 0.0;
-                        let _ = self.db.upsert_download(item, false);
+                        self.persist_download(item, false);
                     }
                 } else if (item.quota_reset_at - earliest).abs() >= 1.0 {
                     item.quota_reset_at = earliest;
-                    let _ = self.db.upsert_download(item, false);
+                    self.persist_download(item, false);
                 }
             }
         }
@@ -724,10 +1018,11 @@ impl AetherEngine {
                 .filter(|d| d.status == DownloadStatus::Queued)
                 .map(|d| (d.priority, d.created_at, d.id.clone()))
                 .collect();
-            // Highest priority first, FIFO within equal priority
+            // Highest priority first, FIFO within equal priority (tie-break by id ASC)
             queued.sort_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| a.2.cmp(&b.2))
             });
 
             for (_, _, id) in queued.into_iter().take(avail) {
@@ -735,7 +1030,7 @@ impl AetherEngine {
                     item.status = DownloadStatus::Downloading;
                     item.error.clear();
                     item.quota_reset_at = 0.0;
-                    let _ = self.db.upsert_download(item, false);
+                    self.persist_download(item, false);
                     let reg = self.register_worker_task(&id);
                     to_launch.push((id, reg));
                 }
@@ -743,6 +1038,9 @@ impl AetherEngine {
         }
 
         let launched = !to_launch.is_empty();
+        if launched {
+            self.sync_sleep_inhibitor(to_launch.len());
+        }
         for (id, reg) in to_launch {
             let eng = Arc::clone(self);
             rt.spawn(async move {
@@ -753,11 +1051,14 @@ impl AetherEngine {
     }
 
     /// Register a new primary download worker for `id`, returning its generation ID,
-    /// tokens, exit guard, and exit signals of any prior still-exiting tasks for `id`.
+    /// tokens, instant wakeup notifiers, exit guard, and exit signals of any prior
+    /// still-exiting tasks for `id`.
     pub(crate) fn register_worker_task(&self, id: &str) -> WorkerRegistration {
         let run_id = self.next_run_id.fetch_add(1, Ordering::SeqCst);
         let pause_token = Arc::new(AtomicBool::new(false));
         let cancel_token = Arc::new(AtomicBool::new(false));
+        let pause_notify = Arc::new(Notify::new());
+        let cancel_notify = Arc::new(Notify::new());
         let (exit_guard, exit_signal) = ExitSignal::pair();
 
         let prior_exits = {
@@ -767,12 +1068,15 @@ impl AetherEngine {
             let mut priors = Vec::with_capacity(entry.len());
             for existing in entry.iter() {
                 existing.pause_token.store(true, Ordering::Release);
+                existing.pause_notify.notify_waiters();
                 priors.push(existing.exit.clone());
             }
             entry.push(ActiveTaskHandle {
                 run_id,
                 cancel_token: Arc::clone(&cancel_token),
                 pause_token: Arc::clone(&pause_token),
+                pause_notify: Arc::clone(&pause_notify),
+                cancel_notify: Arc::clone(&cancel_notify),
                 exit: exit_signal,
             });
             priors
@@ -784,6 +1088,12 @@ impl AetherEngine {
         self.pause_tokens
             .lock()
             .insert(id.to_string(), Arc::clone(&pause_token));
+        self.pause_notifiers
+            .lock()
+            .insert(id.to_string(), Arc::clone(&pause_notify));
+        self.cancel_notifiers
+            .lock()
+            .insert(id.to_string(), Arc::clone(&cancel_notify));
         self.worker_run_ids.lock().insert(id.to_string(), run_id);
         self.last_progress_at
             .lock()
@@ -793,6 +1103,8 @@ impl AetherEngine {
             run_id,
             pause_token,
             cancel_token,
+            pause_notify,
+            cancel_notify,
             exit_guard,
             prior_exits,
         }
@@ -803,10 +1115,12 @@ impl AetherEngine {
     pub(crate) fn register_auxiliary_task(
         &self,
         id: &str,
-    ) -> (u64, CancelToken, CancelToken, ExitGuard) {
+    ) -> (u64, CancelToken, CancelToken, Arc<Notify>, ExitGuard) {
         let run_id = self.next_run_id.fetch_add(1, Ordering::SeqCst);
         let pause_token = Arc::new(AtomicBool::new(false));
         let cancel_token = Arc::new(AtomicBool::new(false));
+        let pause_notify = Arc::new(Notify::new());
+        let cancel_notify = Arc::new(Notify::new());
         let (exit_guard, exit_signal) = ExitSignal::pair();
 
         {
@@ -817,10 +1131,12 @@ impl AetherEngine {
                 run_id,
                 cancel_token: Arc::clone(&cancel_token),
                 pause_token: Arc::clone(&pause_token),
+                pause_notify,
+                cancel_notify: Arc::clone(&cancel_notify),
                 exit: exit_signal,
             });
         }
-        (run_id, pause_token, cancel_token, exit_guard)
+        (run_id, pause_token, cancel_token, cancel_notify, exit_guard)
     }
 
     /// Register cooperative pause/cancel tokens for a live `webkit` browser-stream download
@@ -832,12 +1148,20 @@ impl AetherEngine {
         let run_id = self.next_run_id.fetch_add(1, Ordering::SeqCst);
         let pause_token = Arc::new(AtomicBool::new(false));
         let cancel_token = Arc::new(AtomicBool::new(false));
+        let pause_notify = Arc::new(Notify::new());
+        let cancel_notify = Arc::new(Notify::new());
         self.workers
             .lock()
             .insert(id.to_string(), Arc::clone(&cancel_token));
         self.pause_tokens
             .lock()
             .insert(id.to_string(), Arc::clone(&pause_token));
+        self.pause_notifiers
+            .lock()
+            .insert(id.to_string(), pause_notify);
+        self.cancel_notifiers
+            .lock()
+            .insert(id.to_string(), cancel_notify);
         self.worker_run_ids.lock().insert(id.to_string(), run_id);
         self.last_progress_at
             .lock()
@@ -855,15 +1179,22 @@ impl AetherEngine {
         }
     }
 
-    /// Signal cancel & pause on every live task belonging to `id` and return their exit barriers.
-    /// Unfinished handles remain registered in `active_tasks` until their `ActiveTaskGuard` drops
-    /// so `shutdown`, `is_transfer_running`, and subsequent cancel/register calls keep visibility.
+    /// Signal cancel & pause on every live task belonging to `id` (with instant `Notify`
+    /// wakeups) and return their exit barriers. Unfinished handles remain registered in
+    /// `active_tasks` until their `ActiveTaskGuard` drops so `shutdown`, `is_transfer_running`,
+    /// and subsequent cancel/register calls keep visibility.
     pub(crate) fn cancel_all_tasks_for(&self, id: &str) -> Vec<ExitSignal> {
         if let Some(ct) = self.workers.lock().remove(id) {
             ct.store(true, Ordering::Release);
         }
+        if let Some(cn) = self.cancel_notifiers.lock().remove(id) {
+            cn.notify_waiters();
+        }
         if let Some(pt) = self.pause_tokens.lock().remove(id) {
             pt.store(true, Ordering::Release);
+        }
+        if let Some(pn) = self.pause_notifiers.lock().remove(id) {
+            pn.notify_waiters();
         }
         self.worker_run_ids.lock().remove(id);
         self.last_progress_at.lock().remove(id);
@@ -875,6 +1206,8 @@ impl AetherEngine {
             for handle in list.iter() {
                 handle.cancel_token.store(true, Ordering::Release);
                 handle.pause_token.store(true, Ordering::Release);
+                handle.cancel_notify.notify_waiters();
+                handle.pause_notify.notify_waiters();
                 exits.push(handle.exit.clone());
             }
             if list.is_empty() {
@@ -921,6 +1254,8 @@ impl AetherEngine {
             runs.remove(id);
             self.workers.lock().remove(id);
             self.pause_tokens.lock().remove(id);
+            self.pause_notifiers.lock().remove(id);
+            self.cancel_notifiers.lock().remove(id);
             self.last_progress_at.lock().remove(id);
         }
     }
@@ -934,11 +1269,14 @@ impl AetherEngine {
             map.values().map(DownloadItem::sanitized_for_ui).collect()
         };
         items.sort_by(|a, b| {
-            b.priority.cmp(&a.priority).then_with(|| {
-                b.created_at
-                    .partial_cmp(&a.created_at)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| {
+                    b.created_at
+                        .partial_cmp(&a.created_at)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.id.cmp(&b.id))
         });
 
         let mut total_speed_bps = 0.0f64;
@@ -956,12 +1294,11 @@ impl AetherEngine {
         }
 
         let speed_history: Vec<f64> = self.speed_history.lock().iter().copied().collect();
-        let peak_speed_bps = *self.peak_speed_bps.lock();
+        let peak_speed_bps = self.peak_speed_bps();
         let quotas = self.quotas.get_snapshot();
 
         let dl_dir = self.settings.read().download_dir.clone();
-        let (disk_free_bytes, disk_total_bytes) =
-            disk_usage(Path::new(&dl_dir)).unwrap_or((0, 0));
+        let (disk_free_bytes, disk_total_bytes) = self.cached_disk_usage(&dl_dir);
 
         EngineSnapshot {
             downloads: items,
@@ -1012,9 +1349,11 @@ impl AetherEngine {
 
     pub(crate) fn emit_downloads_updated(&self, force: bool) {
         if self.event_tx.receiver_count() == 0 {
+            self.refresh_sleep_inhibitor();
             return;
         }
         let snap = self.snapshot();
+        self.sync_sleep_inhibitor(snap.active_count);
         let sig = compute_snapshot_fingerprint(&snap);
         {
             let mut last = self.last_emitted_sig.lock();
@@ -1140,7 +1479,7 @@ impl AetherEngine {
     // ── Queue & Item Controls ──────────────────────────────────────────────
 
     /// Enqueue one or more [`DownloadItem`]s into memory & SQLite and wake the scheduler.
-    pub fn enqueue_items(self: &Arc<Self>, items: Vec<DownloadItem>) -> Result<Vec<String>> {
+    pub fn enqueue_items(self: &Arc<Self>, mut items: Vec<DownloadItem>) -> Result<Vec<String>> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(anyhow!("AetherEngine is shutting down"));
         }
@@ -1148,6 +1487,29 @@ impl AetherEngine {
             return Ok(Vec::new());
         }
         let settings = self.settings.read().clone();
+
+        // Pre-canonicalize all distinct `save_dir` paths OUTSIDE `downloads.write()` so
+        // collision checks perform O(1) lookups with zero `fs::canonicalize()` syscalls under lock.
+        let mut distinct_dirs: HashSet<String> = {
+            let map = self.downloads.read();
+            map.values().map(|d| d.save_dir.clone()).collect()
+        };
+        for item in &mut items {
+            if item.id.trim().is_empty() {
+                item.id = new_short_id();
+            }
+            if item.save_dir.trim().is_empty() {
+                item.save_dir = settings.download_dir.clone();
+            }
+            item.filename = sanitize_filename(&item.filename);
+            distinct_dirs.insert(item.save_dir.clone());
+        }
+        let mut dir_cache: HashMap<String, String> = HashMap::with_capacity(distinct_dirs.len());
+        for raw_dir in distinct_dirs {
+            let norm = normalized_save_dir_key(Path::new(&raw_dir));
+            dir_cache.insert(raw_dir, norm);
+        }
+
         let mut ids = Vec::with_capacity(items.len());
         let mut err_out: Option<anyhow::Error> = None;
         {
@@ -1155,34 +1517,41 @@ impl AetherEngine {
             if self.shutting_down.load(Ordering::Acquire) {
                 return Err(anyhow!("AetherEngine is shutting down"));
             }
+
+            // Build per-directory normalized filename occupancy index once in O(N).
+            let mut occupied_by_dir: HashMap<String, HashMap<String, HashSet<String>>> =
+                HashMap::new();
+            for existing in map.values() {
+                let dk = normalized_save_dir_key_cached(&mut dir_cache, &existing.save_dir);
+                let nk = normalized_filename_key(&existing.filename);
+                occupied_by_dir
+                    .entry(dk)
+                    .or_default()
+                    .entry(nk)
+                    .or_default()
+                    .insert(existing.id.clone());
+            }
+
             for mut item in items {
-                if item.id.trim().is_empty() {
-                    item.id = new_short_id();
-                }
-                if item.save_dir.trim().is_empty() {
-                    item.save_dir = settings.download_dir.clone();
-                }
-                item.filename = sanitize_filename(&item.filename);
-                // Deduplicate colliding (save_dir, filename) against ALL tracked downloads
-                // in `self.downloads` (including Completed items and earlier items in this batch).
                 let item_dir_path = PathBuf::from(&item.save_dir);
-                let item_dir_key = normalized_save_dir_key(&item_dir_path);
+                let item_dir_key = normalized_save_dir_key_cached(&mut dir_cache, &item.save_dir);
                 let item_name_key = normalized_filename_key(&item.filename);
-                let has_collision = map.values().any(|other| {
-                    other.id != item.id
-                        && normalized_save_dir_key(Path::new(&other.save_dir)) == item_dir_key
-                        && normalized_filename_key(&other.filename) == item_name_key
-                });
+                let has_collision = occupied_by_dir
+                    .get(&item_dir_key)
+                    .and_then(|names| names.get(&item_name_key))
+                    .map(|owners| owners.iter().any(|oid| oid != &item.id))
+                    .unwrap_or(false);
                 if has_collision {
-                    let occupied: HashSet<String> = map
-                        .values()
-                        .filter(|other| {
-                            other.id != item.id
-                                && normalized_save_dir_key(Path::new(&other.save_dir))
-                                    == item_dir_key
+                    let occupied: HashSet<String> = occupied_by_dir
+                        .get(&item_dir_key)
+                        .map(|names| {
+                            names
+                                .iter()
+                                .filter(|(_, owners)| owners.iter().any(|oid| oid != &item.id))
+                                .map(|(name_k, _)| name_k.clone())
+                                .collect()
                         })
-                        .map(|other| normalized_filename_key(&other.filename))
-                        .collect();
+                        .unwrap_or_default();
                     item.filename =
                         unique_filename_avoiding_set(&item_dir_path, &item.filename, &occupied);
                 }
@@ -1207,11 +1576,34 @@ impl AetherEngine {
                             }
                     }
                 if let Err(e) = self.db.upsert_download(&item, true) {
+                    warn!(
+                        download_id = %item.id,
+                        error = %e,
+                        "Failed to persist enqueued download to SQLite"
+                    );
                     err_out = Some(e);
                     break;
                 }
-                ids.push(item.id.clone());
-                map.insert(item.id.clone(), item);
+                let final_name_key = normalized_filename_key(&item.filename);
+                if let Some(prev) = map.insert(item.id.clone(), item.clone()) {
+                    let prev_dk = normalized_save_dir_key_cached(&mut dir_cache, &prev.save_dir);
+                    let prev_nk = normalized_filename_key(&prev.filename);
+                    if let Some(dir_names) = occupied_by_dir.get_mut(&prev_dk)
+                        && let Some(owners) = dir_names.get_mut(&prev_nk)
+                    {
+                        owners.remove(&prev.id);
+                        if owners.is_empty() {
+                            dir_names.remove(&prev_nk);
+                        }
+                    }
+                }
+                occupied_by_dir
+                    .entry(item_dir_key)
+                    .or_default()
+                    .entry(final_name_key)
+                    .or_default()
+                    .insert(item.id.clone());
+                ids.push(item.id);
             }
         }
         if !ids.is_empty() {
@@ -1234,30 +1626,27 @@ impl AetherEngine {
         self.grab_links_from_text(text, Some(download_immediately))
     }
 
-    /// Pause an active or queued download cleanly.
+    /// Pause an active or queued download cleanly (instant `Notify` wakeup + per-GUID
+    /// Chromium stream cancellation without disturbing sibling browser streams).
     pub fn pause_download(&self, id: &str) -> bool {
         let mut updated = false;
-        let mut cancel_capture_seq: Option<u64> = None;
+        let cancelled_guids: Vec<String>;
         {
             let mut map = self.downloads.write();
             if let Some(pt) = self.pause_tokens.lock().get(id) {
                 pt.store(true, Ordering::Release);
             }
+            if let Some(pn) = self.pause_notifiers.lock().get(id) {
+                pn.notify_waiters();
+            }
             if let Some(list) = self.active_tasks.lock().get(id) {
                 for handle in list {
                     handle.pause_token.store(true, Ordering::Release);
+                    handle.pause_notify.notify_waiters();
                 }
             }
-            let (detached_stream, detached_sole_stream) = {
-                let mut bs = self.browser_stream_ids.lock();
-                let before = bs.len();
-                bs.retain(|_, v| v != id);
-                let detached = bs.len() < before;
-                (detached, detached && bs.is_empty())
-            };
-            if detached_sole_stream && self.capture.has_active_stream() {
-                cancel_capture_seq = Some(self.capture.session_seq());
-            }
+            cancelled_guids = self.detach_browser_stream_guids_for(id);
+            let detached_stream = !cancelled_guids.is_empty();
             let is_webkit = map
                 .get(id)
                 .map(|it| it.engine.eq_ignore_ascii_case("webkit"))
@@ -1272,7 +1661,11 @@ impl AetherEngine {
                 if let Some(pt) = self.pause_tokens.lock().remove(id) {
                     pt.store(true, Ordering::Release);
                 }
+                if let Some(pn) = self.pause_notifiers.lock().remove(id) {
+                    pn.notify_waiters();
+                }
                 self.workers.lock().remove(id);
+                self.cancel_notifiers.lock().remove(id);
                 self.worker_run_ids.lock().remove(id);
                 self.last_progress_at.lock().remove(id);
             }
@@ -1285,30 +1678,115 @@ impl AetherEngine {
                     item.speed_bps = 0.0;
                     item.upload_bps = 0.0;
                     item.eta_seconds = 0;
-                    let _ = self.db.upsert_download(item, false);
+                    self.persist_download(item, false);
                     updated = true;
                 }
         }
-        if let Some(seq_snap) = cancel_capture_seq
+        if !cancelled_guids.is_empty()
             && let Some(rt) = self.runtime_handle()
         {
             let capture = Arc::clone(&self.capture);
-            let browser_stream_ids = Arc::clone(&self.browser_stream_ids);
             rt.spawn(async move {
-                if capture.session_seq() == seq_snap
-                    && browser_stream_ids.lock().is_empty()
-                    && capture.has_active_stream()
-                {
-                    let _ = capture.cancel().await;
+                for guid in cancelled_guids {
+                    let _ = capture.cancel_download(&guid).await;
                 }
             });
         }
         if updated {
+            self.refresh_sleep_inhibitor();
             self.emit_downloads_updated(true);
             self.scheduler_notify.notify_one();
             return true;
         }
         false
+    }
+
+    /// Pause multiple downloads in a single batched lock & UI update pass.
+    /// Returns the number of downloads transitioned to `Paused`.
+    pub fn pause_downloads(&self, ids: &[String]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut count = 0usize;
+        let mut cancelled_guids = Vec::new();
+        {
+            let mut map = self.downloads.write();
+            for raw_id in ids {
+                let id = raw_id.as_str();
+                if !seen.insert(id) {
+                    continue;
+                }
+                if let Some(pt) = self.pause_tokens.lock().get(id) {
+                    pt.store(true, Ordering::Release);
+                }
+                if let Some(pn) = self.pause_notifiers.lock().get(id) {
+                    pn.notify_waiters();
+                }
+                if let Some(list) = self.active_tasks.lock().get(id) {
+                    for handle in list {
+                        handle.pause_token.store(true, Ordering::Release);
+                        handle.pause_notify.notify_waiters();
+                    }
+                }
+                let item_guids = self.detach_browser_stream_guids_for(id);
+                let detached_stream = !item_guids.is_empty();
+                cancelled_guids.extend(item_guids);
+                let is_webkit = map
+                    .get(id)
+                    .map(|it| it.engine.eq_ignore_ascii_case("webkit"))
+                    .unwrap_or(false);
+                let has_live_active_task = self
+                    .active_tasks
+                    .lock()
+                    .get(id)
+                    .map(|list| list.iter().any(|t| !t.exit.is_done()))
+                    .unwrap_or(false);
+                if (detached_stream || is_webkit) && !has_live_active_task {
+                    if let Some(pt) = self.pause_tokens.lock().remove(id) {
+                        pt.store(true, Ordering::Release);
+                    }
+                    if let Some(pn) = self.pause_notifiers.lock().remove(id) {
+                        pn.notify_waiters();
+                    }
+                    self.workers.lock().remove(id);
+                    self.cancel_notifiers.lock().remove(id);
+                    self.worker_run_ids.lock().remove(id);
+                    self.last_progress_at.lock().remove(id);
+                }
+                if let Some(item) = map.get_mut(id)
+                    && matches!(
+                        item.status,
+                        DownloadStatus::Queued
+                            | DownloadStatus::Downloading
+                            | DownloadStatus::Seeding
+                    )
+                {
+                    item.status = DownloadStatus::Paused;
+                    item.speed_bps = 0.0;
+                    item.upload_bps = 0.0;
+                    item.eta_seconds = 0;
+                    self.persist_download(item, false);
+                    count += 1;
+                }
+            }
+        }
+        if !cancelled_guids.is_empty()
+            && let Some(rt) = self.runtime_handle()
+        {
+            let capture = Arc::clone(&self.capture);
+            rt.spawn(async move {
+                for guid in cancelled_guids {
+                    let _ = capture.cancel_download(&guid).await;
+                }
+            });
+        }
+        if count > 0 {
+            self.refresh_sleep_inhibitor();
+            self.emit_downloads_updated(true);
+            self.scheduler_notify.notify_one();
+        }
+        count
     }
 
     /// Resume a paused or failed download by re-queuing it.
@@ -1324,7 +1802,7 @@ impl AetherEngine {
                     item.status = DownloadStatus::Queued;
                     item.error.clear();
                     item.quota_reset_at = 0.0;
-                    let _ = self.db.upsert_download(item, false);
+                    self.persist_download(item, false);
                     true
                 } else {
                     false
@@ -1337,6 +1815,42 @@ impl AetherEngine {
             return true;
         }
         false
+    }
+
+    /// Resume multiple paused or failed downloads in a single batched pass.
+    /// Returns the number of downloads transitioned to `Queued`.
+    pub fn resume_downloads(self: &Arc<Self>, ids: &[String]) -> usize {
+        if self.shutting_down.load(Ordering::Acquire) || ids.is_empty() {
+            return 0;
+        }
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut count = 0usize;
+        {
+            let mut map = self.downloads.write();
+            let mut stop_flags = self.stop_seed_flags.lock();
+            for raw_id in ids {
+                let id = raw_id.as_str();
+                if !seen.insert(id) {
+                    continue;
+                }
+                if let Some(item) = map.get_mut(id)
+                    && matches!(item.status, DownloadStatus::Paused | DownloadStatus::Failed)
+                {
+                    stop_flags.remove(id);
+                    item.status = DownloadStatus::Queued;
+                    item.error.clear();
+                    item.quota_reset_at = 0.0;
+                    self.persist_download(item, false);
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            self.schedule_queued_downloads();
+            self.emit_downloads_updated(true);
+            self.scheduler_notify.notify_one();
+        }
+        count
     }
 
     /// Retry a failed or paused download cleanly.
@@ -1374,10 +1888,11 @@ impl AetherEngine {
             item.status = DownloadStatus::Downloading;
             item.error.clear();
             item.quota_reset_at = 0.0;
-            let _ = self.db.upsert_download(item, false);
+            self.persist_download(item, false);
             self.register_worker_task(id)
         };
 
+        self.sync_sleep_inhibitor(1);
         self.emit_downloads_updated(true);
         let eng = Arc::clone(self);
         let dl_id = id.to_string();
@@ -1394,7 +1909,7 @@ impl AetherEngine {
             let max_prio = map.values().map(|d| d.priority).max().unwrap_or(0);
             if let Some(item) = map.get_mut(id) {
                 item.priority = max_prio.saturating_add(1).max(1);
-                let _ = self.db.upsert_download(item, false);
+                self.persist_download(item, false);
                 true
             } else {
                 false
@@ -1406,6 +1921,108 @@ impl AetherEngine {
             return true;
         }
         false
+    }
+
+    /// Move a download one position up in queue/display order, persisting priority changes
+    /// cleanly to SQLite and emitting `DownloadsUpdated`.
+    pub fn move_download_up(&self, id: &str) -> bool {
+        self.swap_download_order(id, true)
+    }
+
+    /// Move a download one position down in queue/display order, persisting priority changes
+    /// cleanly to SQLite and emitting `DownloadsUpdated`.
+    pub fn move_download_down(&self, id: &str) -> bool {
+        self.swap_download_order(id, false)
+    }
+
+    fn swap_download_order(&self, id: &str, move_up: bool) -> bool {
+        let changed = {
+            let mut map = self.downloads.write();
+            let is_reorderable = |status: DownloadStatus| {
+                matches!(status, DownloadStatus::Queued | DownloadStatus::Paused)
+            };
+            if !map.get(id).is_some_and(|d| is_reorderable(d.status)) {
+                return false;
+            }
+            let mut order: Vec<(String, i32, f64)> = map
+                .values()
+                .filter(|d| is_reorderable(d.status))
+                .map(|d| (d.id.clone(), d.priority, d.created_at))
+                .collect();
+            if order.len() < 2 {
+                return false;
+            }
+            // Match `schedule_queued_downloads` & UI `queue_ranks`:
+            // `(priority DESC, created_at ASC, id ASC)`.
+            order.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let Some(pos) = order.iter().position(|(oid, _, _)| oid == id) else {
+                return false;
+            };
+            let target_pos = if move_up {
+                if pos == 0 {
+                    return false;
+                }
+                pos - 1
+            } else {
+                if pos + 1 >= order.len() {
+                    return false;
+                }
+                pos + 1
+            };
+
+            // Swap the two entries and exchange their priority slots first so swapping two items
+            // with distinct priorities does not inflate priority values on repeated up/down moves.
+            let prio_pos = order[pos].1;
+            let prio_target = order[target_pos].1;
+            order.swap(pos, target_pos);
+            order[pos].1 = prio_pos;
+            order[target_pos].1 = prio_target;
+
+            // Minimal bottom-up pass: bump only conflicting priorities so every adjacent pair
+            // satisfies `(priority DESC, created_at ASC, id ASC)` without touching non-reorderable
+            // items or renumbering history to `1..=N`.
+            for i in (0..order.len() - 1).rev() {
+                let next_prio = order[i + 1].1;
+                let nat_before = match order[i]
+                    .2
+                    .partial_cmp(&order[i + 1].2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Greater => false,
+                    std::cmp::Ordering::Equal => order[i].0 < order[i + 1].0,
+                };
+                let min_req = if nat_before {
+                    next_prio
+                } else {
+                    next_prio.saturating_add(1)
+                };
+                if order[i].1 < min_req {
+                    order[i].1 = min_req;
+                }
+            }
+
+            let mut any_updated = false;
+            for (oid, new_prio, _) in &order {
+                if let Some(it) = map.get_mut(oid)
+                    && it.priority != *new_prio
+                {
+                    it.priority = *new_prio;
+                    self.persist_download(it, false);
+                    any_updated = true;
+                }
+            }
+            any_updated
+        };
+        if changed {
+            self.emit_downloads_updated(true);
+            self.scheduler_notify.notify_one();
+        }
+        changed
     }
 
     /// Gracefully stop seeding a completed BitTorrent transfer and finalize it as `Completed`.
@@ -1482,7 +2099,7 @@ impl AetherEngine {
                 item.status = DownloadStatus::Queued;
                 item.error.clear();
                 item.quota_reset_at = 0.0;
-                let _ = self.db.upsert_download(item, false);
+                self.persist_download(item, false);
                 count += 1;
             }
         }
@@ -1497,183 +2114,275 @@ impl AetherEngine {
 
     /// Pause all active, queued, and seeding downloads.
     pub fn pause_all(&self) -> usize {
-        let mut ids = Vec::new();
-        {
+        let ids: Vec<String> = {
             let map = self.downloads.read();
-            for d in map.values() {
-                if matches!(
-                    d.status,
-                    DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Seeding
-                ) {
-                    ids.push(d.id.clone());
-                }
-            }
-        }
-        let mut count = 0usize;
-        for id in ids {
-            if self.pause_download(&id) {
-                count += 1;
-            }
-        }
-        count
+            map.values()
+                .filter(|d| {
+                    matches!(
+                        d.status,
+                        DownloadStatus::Queued
+                            | DownloadStatus::Downloading
+                            | DownloadStatus::Seeding
+                    )
+                })
+                .map(|d| d.id.clone())
+                .collect()
+        };
+        self.pause_downloads(&ids)
     }
 
     /// Remove a download item: cancels any active worker or extraction and awaits its exit,
+    /// cancels only its Chromium browser-stream GUID (without disturbing sibling streams),
     /// deletes from DB with tombstone, removes `.aetherpart`, optionally deletes the target
     /// file & extracted folder, and cleans up any orphaned cached `torrent-file://`.
     pub async fn remove_download(&self, id: &str, delete_file: bool) -> bool {
+        let removed_count = self
+            .remove_downloads_internal(&[id.to_string()], delete_file)
+            .await;
+        removed_count > 0
+    }
+
+    /// Remove multiple download items in a single batched pass, cancelling active workers/streams
+    /// cleanly, awaiting all exit barriers before touching files on disk, and emitting one
+    /// `DownloadsUpdated` event. Returns the number of items removed.
+    pub async fn remove_downloads(&self, ids: &[String], delete_files: bool) -> usize {
+        self.remove_downloads_internal(ids, delete_files).await
+    }
+
+    async fn remove_downloads_internal(&self, ids: &[String], delete_file: bool) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for raw in ids {
+            if seen.insert(raw.as_str()) {
+                unique_ids.push(raw.clone());
+            }
+        }
+
+        // Pre-canonicalize distinct save_dir & extracted_dir paths OUTSIDE `downloads.write()`.
+        let mut norm_dir_cache: HashMap<String, String> = HashMap::new();
+        let mut canon_dir_cache: HashMap<String, String> = HashMap::new();
+        {
+            let distinct: (HashSet<String>, HashSet<String>) = {
+                let map = self.downloads.read();
+                let mut save_dirs = HashSet::new();
+                let mut ext_dirs = HashSet::new();
+                for d in map.values() {
+                    save_dirs.insert(d.save_dir.clone());
+                    let ext = d.extracted_dir.trim();
+                    if !ext.is_empty() {
+                        ext_dirs.insert(ext.to_string());
+                    }
+                }
+                (save_dirs, ext_dirs)
+            };
+            let need_set_prune = !self.set_passwords.lock().is_empty();
+            for sd in distinct.0 {
+                norm_dir_cache.insert(sd.clone(), normalized_save_dir_key(Path::new(&sd)));
+                if need_set_prune {
+                    canon_dir_cache.insert(
+                        sd.clone(),
+                        crate::archives_ctrl::canonical_dir_string(Path::new(&sd)),
+                    );
+                }
+            }
+            for ed in distinct.1 {
+                if !norm_dir_cache.contains_key(&ed) {
+                    norm_dir_cache.insert(ed.clone(), normalized_save_dir_key(Path::new(&ed)));
+                }
+            }
+        }
+
+        struct RemovedEntry {
+            item: DownloadItem,
+            other_owns_path: bool,
+            other_owns_extracted: bool,
+        }
+
         // 1. Remove from memory under `downloads.write()` FIRST (consistent lock ordering),
-        //    check sibling path/extracted_dir ownership, record SQLite tombstone atomically
-        //    (`downloads -> db -> tombstones` is strictly acyclic), signal cancellation on all
-        //    active workers/extractions, and clean auxiliary maps.
-        let (removed, exits, cancel_capture_seq, mut other_owns_path, mut other_owns_extracted) = {
+        //    check sibling path/extracted_dir ownership, record SQLite tombstones atomically,
+        //    signal cancellation on all active workers/extractions, and collect per-GUID
+        //    browser stream IDs to cancel.
+        let (removed_entries, all_exits, cancelled_guids) = {
             let mut map = self.downloads.write();
-            let removed = map.remove(id);
-            let (owns_path, owns_extracted) = if let Some(ref item) = removed {
-                let item_dir_key = normalized_save_dir_key(Path::new(&item.save_dir));
+            let mut raw_removed: Vec<DownloadItem> = Vec::with_capacity(unique_ids.len());
+            let mut exits: Vec<ExitSignal> = Vec::new();
+            let mut guids: Vec<String> = Vec::new();
+
+            for id in &unique_ids {
+                if let Some(item) = map.remove(id) {
+                    raw_removed.push(item);
+                }
+                exits.extend(self.cancel_all_tasks_for(id));
+                self.stop_seed_flags.lock().remove(id);
+                self.item_passwords.lock().remove(id);
+                self.downloaded_ready_ids.lock().remove(id);
+                if let Some(tx) = self.preintercept_txs.lock().remove(id) {
+                    let _ = tx.send(CapturePreInterceptVerdict::Rejected {
+                        reason: "Download cancelled by user".into(),
+                    });
+                }
+                guids.extend(self.detach_browser_stream_guids_for(id));
+                self.persist_delete_download(id);
+            }
+
+            // Build ownership sets for remaining downloads using cached dir keys (0 syscalls).
+            let mut remaining_paths: HashSet<(String, String)> = HashSet::new();
+            let mut remaining_ext_dirs: HashSet<String> = HashSet::new();
+            if !raw_removed.is_empty() {
+                for other in map.values() {
+                    let dk = normalized_save_dir_key_cached(&mut norm_dir_cache, &other.save_dir);
+                    let nk = normalized_filename_key(&other.filename);
+                    remaining_paths.insert((dk, nk));
+                    let o_ext = other.extracted_dir.trim();
+                    if !o_ext.is_empty() {
+                        remaining_ext_dirs
+                            .insert(normalized_save_dir_key_cached(&mut norm_dir_cache, o_ext));
+                    }
+                }
+            }
+
+            let mut entries = Vec::with_capacity(raw_removed.len());
+            for item in raw_removed {
+                let item_dir_key =
+                    normalized_save_dir_key_cached(&mut norm_dir_cache, &item.save_dir);
                 let item_name_key = normalized_filename_key(&item.filename);
-                let owns_path = map.values().any(|other| {
-                    normalized_save_dir_key(Path::new(&other.save_dir)) == item_dir_key
-                        && normalized_filename_key(&other.filename) == item_name_key
-                });
+                let owns_path = remaining_paths.contains(&(item_dir_key, item_name_key));
                 let ext_trimmed = item.extracted_dir.trim();
                 let owns_extracted = if ext_trimmed.is_empty() {
                     false
                 } else {
-                    let ext_key = normalized_save_dir_key(Path::new(ext_trimmed));
-                    map.values().any(|other| {
-                        let o_ext = other.extracted_dir.trim();
-                        !o_ext.is_empty()
-                            && normalized_save_dir_key(Path::new(o_ext)) == ext_key
-                    })
+                    let ext_key =
+                        normalized_save_dir_key_cached(&mut norm_dir_cache, ext_trimmed);
+                    remaining_ext_dirs.contains(&ext_key)
                 };
-                (owns_path, owns_extracted)
-            } else {
-                (false, false)
-            };
-            let exits = self.cancel_all_tasks_for(id);
-            self.stop_seed_flags.lock().remove(id);
-            self.item_passwords.lock().remove(id);
-            self.downloaded_ready_ids.lock().remove(id);
-            if let Some(tx) = self.preintercept_txs.lock().remove(id) {
-                let _ = tx.send(CapturePreInterceptVerdict::Rejected {
-                    reason: "Download cancelled by user".into(),
+                entries.push(RemovedEntry {
+                    item,
+                    other_owns_path: owns_path,
+                    other_owns_extracted: owns_extracted,
                 });
             }
-            let cancel_stream = {
-                let mut bs = self.browser_stream_ids.lock();
-                let before = bs.len();
-                bs.retain(|_, v| v != id);
-                bs.len() < before && bs.is_empty()
-            };
-            let cancel_capture_seq = if cancel_stream && self.capture.has_active_stream() {
-                Some(self.capture.session_seq())
-            } else {
-                None
-            };
-            self.prune_orphaned_set_passwords_locked(&map);
-            let _ = self.db.delete_download(id);
-            (removed, exits, cancel_capture_seq, owns_path, owns_extracted)
+
+            self.prune_orphaned_set_passwords_locked_with_cache(&map, &mut canon_dir_cache);
+            (entries, exits, guids)
         };
 
-        // 2. Cancel active browser stream if this was the sole active stream in the same capture session
-        if let Some(seq_snap) = cancel_capture_seq
-            && self.capture.session_seq() == seq_snap
-            && self.browser_stream_ids.lock().is_empty()
-            && self.capture.has_active_stream()
-        {
-            let _ = self.capture.cancel().await;
+        // 2. Cancel each removed webkit download stream individually by Chromium GUID
+        //    without disturbing sibling active browser streams!
+        for guid in cancelled_guids {
+            let _ = self.capture.cancel_download(&guid).await;
         }
 
-        // 4. Await exit of all active workers & extractions for `id` BEFORE touching files on disk
-        if !exits.is_empty() {
+        // 3. Await exit of all active workers & extractions BEFORE touching files on disk
+        if !all_exits.is_empty() {
             let _ = tokio::time::timeout(
                 TASK_EXIT_WAIT_TIMEOUT,
-                join_all(exits.iter().map(ExitSignal::wait)),
+                join_all(all_exits.iter().map(ExitSignal::wait)),
             )
             .await;
         }
 
-        let Some(item) = removed else {
+        if removed_entries.is_empty() {
             self.emit_downloads_updated(true);
-            return false;
-        };
-
-        let refresh_sibling_ownership =
-            |other_owns_path: &mut bool, other_owns_extracted: &mut bool| {
-                let need_ext = !*other_owns_extracted && !item.extracted_dir.trim().is_empty();
-                if *other_owns_path && !need_ext {
-                    return;
-                }
-                let map = self.downloads.read();
-                if !*other_owns_path {
-                    let item_dir_key = normalized_save_dir_key(Path::new(&item.save_dir));
-                    let item_name_key = normalized_filename_key(&item.filename);
-                    *other_owns_path = map.values().any(|other| {
-                        normalized_save_dir_key(Path::new(&other.save_dir)) == item_dir_key
-                            && normalized_filename_key(&other.filename) == item_name_key
-                    });
-                }
-                if need_ext {
-                    let ext_key = normalized_save_dir_key(Path::new(item.extracted_dir.trim()));
-                    *other_owns_extracted = map.values().any(|other| {
-                        let o_ext = other.extracted_dir.trim();
-                        !o_ext.is_empty()
-                            && normalized_save_dir_key(Path::new(o_ext)) == ext_key
-                    });
-                }
-            };
-
-        // Unconditionally re-check sibling ownership before deleting backend state or files
-        // in case a new download claiming the same path or extracted directory was enqueued
-        // concurrently after Step 1 released `downloads.write()`.
-        refresh_sibling_ownership(&mut other_owns_path, &mut other_owns_extracted);
-
-        // 5. Remove from BitTorrent backend if active
-        if !item.torrent_gid.is_empty() {
-            let _ = self
-                .torrents
-                .remove(&item.torrent_gid, delete_file && !other_owns_path)
-                .await;
-            // Re-check sibling ownership again after yielding across torrent backend removal.
-            refresh_sibling_ownership(&mut other_owns_path, &mut other_owns_extracted);
+            return 0;
         }
 
-        // 6. Clean up `.aetherpart` and (when delete_file=true) target file & extracted_dir safely
-        //    without ever dereferencing leaf symlinks or NTFS junctions.
-        let save_root = PathBuf::from(&item.save_dir);
-        let safe_leaf = sanitize_filename(&item.filename);
-        let target_path = save_root.join(&safe_leaf);
-        let part_p = part_path(&target_path);
+        let removed_count = removed_entries.len();
 
-        if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&save_root)) {
-            if !other_owns_path {
-                safe_delete_contained_path(&part_p, &canon_root, false);
+        for mut entry in removed_entries {
+            let item = &entry.item;
+            let refresh_sibling_ownership =
+                |other_owns_path: &mut bool, other_owns_extracted: &mut bool| {
+                    let need_ext =
+                        !*other_owns_extracted && !item.extracted_dir.trim().is_empty();
+                    if *other_owns_path && !need_ext {
+                        return;
+                    }
+                    let map = self.downloads.read();
+                    if !*other_owns_path {
+                        let item_dir_key = normalized_save_dir_key(Path::new(&item.save_dir));
+                        let item_name_key = normalized_filename_key(&item.filename);
+                        *other_owns_path = map.values().any(|other| {
+                            normalized_save_dir_key(Path::new(&other.save_dir)) == item_dir_key
+                                && normalized_filename_key(&other.filename) == item_name_key
+                        });
+                    }
+                    if need_ext {
+                        let ext_key = normalized_save_dir_key(Path::new(item.extracted_dir.trim()));
+                        *other_owns_extracted = map.values().any(|other| {
+                            let o_ext = other.extracted_dir.trim();
+                            !o_ext.is_empty()
+                                && normalized_save_dir_key(Path::new(o_ext)) == ext_key
+                        });
+                    }
+                };
+
+            refresh_sibling_ownership(&mut entry.other_owns_path, &mut entry.other_owns_extracted);
+
+            // Remove from BitTorrent backend if active
+            if !item.torrent_gid.is_empty() {
+                self.torrent_gid_engines.lock().remove(&item.torrent_gid);
+                let _ = self
+                    .torrents
+                    .remove(&item.torrent_gid, delete_file && !entry.other_owns_path)
+                    .await;
+                refresh_sibling_ownership(
+                    &mut entry.other_owns_path,
+                    &mut entry.other_owns_extracted,
+                );
             }
-            if delete_file {
-                if !other_owns_path {
-                    safe_delete_contained_path(&target_path, &canon_root, true);
+
+            // Clean up `.aetherpart` and (when delete_file=true) target file & extracted_dir safely
+            // without ever dereferencing leaf symlinks or NTFS junctions.
+            let save_root = PathBuf::from(&item.save_dir);
+            let safe_leaf = sanitize_filename(&item.filename);
+            let target_path = save_root.join(&safe_leaf);
+            let part_p = part_path(&target_path);
+
+            if let Ok(canon_root) = fs::canonicalize(win_long_fs_path(&save_root)) {
+                if !entry.other_owns_path {
+                    safe_delete_contained_path(&part_p, &canon_root, false);
                 }
-                if !other_owns_extracted && !item.extracted_dir.trim().is_empty() {
-                    let ext_p = PathBuf::from(item.extracted_dir.trim());
-                    safe_delete_contained_path(&ext_p, &canon_root, true);
+                if delete_file {
+                    if !entry.other_owns_path {
+                        safe_delete_contained_path(&target_path, &canon_root, true);
+                    }
+                    if !entry.other_owns_extracted && !item.extracted_dir.trim().is_empty() {
+                        let ext_p = PathBuf::from(item.extracted_dir.trim());
+                        safe_delete_contained_path(&ext_p, &canon_root, true);
+                    }
                 }
             }
+
+            self.cleanup_orphan_torrent_file(&item.resolved_url);
         }
 
-        // 7. Clean up orphaned cached `torrent-file://`
-        self.cleanup_orphan_torrent_file(&item.resolved_url);
-
+        self.refresh_sleep_inhibitor();
         self.emit_downloads_updated(true);
         self.scheduler_notify.notify_one();
-        true
+        removed_count
     }
 
     /// Prune any `set_passwords` entries whose multi-part archive set no longer has any
     /// remaining download items in `downloads`. Caller must hold `self.downloads` lock.
+    #[allow(dead_code)]
     pub(crate) fn prune_orphaned_set_passwords_locked(
         &self,
         downloads: &HashMap<String, DownloadItem>,
+    ) {
+        let mut dir_cache = HashMap::new();
+        self.prune_orphaned_set_passwords_locked_with_cache(downloads, &mut dir_cache);
+    }
+
+    /// Cached variant of [`Self::prune_orphaned_set_passwords_locked`] that avoids repeated
+    /// `fs::canonicalize()` syscalls under `downloads.write()` by consulting `dir_cache`
+    /// (pre-populated outside `downloads.write()` by callers).
+    pub(crate) fn prune_orphaned_set_passwords_locked_with_cache(
+        &self,
+        downloads: &HashMap<String, DownloadItem>,
+        dir_cache: &mut HashMap<String, String>,
     ) {
         let mut sp = self.set_passwords.lock();
         if sp.is_empty() {
@@ -1684,19 +2393,18 @@ impl AetherEngine {
             return;
         }
         let mut dirs_to_names: HashMap<String, (PathBuf, HashSet<String>)> = HashMap::new();
+        let mut item_canons: Vec<(&DownloadItem, String)> = Vec::with_capacity(downloads.len());
         for d in downloads.values() {
-            let p = PathBuf::from(&d.save_dir);
-            let canon = crate::archives_ctrl::canonical_dir_string(&p);
+            let canon = crate::archives_ctrl::canonical_dir_string_cached(dir_cache, &d.save_dir);
             dirs_to_names
-                .entry(canon)
-                .or_insert_with(|| (p, HashSet::new()))
+                .entry(canon.clone())
+                .or_insert_with(|| (PathBuf::from(&d.save_dir), HashSet::new()))
                 .1
                 .insert(d.filename.clone());
+            item_canons.push((d, canon));
         }
         let mut live_keys = HashSet::new();
-        for d in downloads.values() {
-            let p = PathBuf::from(&d.save_dir);
-            let canon = crate::archives_ctrl::canonical_dir_string(&p);
+        for (d, canon) in item_canons {
             if let Some((parent, sibs)) = dirs_to_names.get(&canon)
                 && let Some((bk, _)) =
                     crate::archives_ctrl::split_set_info_for_name(&d.filename, parent, sibs)
@@ -1736,6 +2444,20 @@ impl AetherEngine {
     /// Clear all `Completed` entries from memory & SQLite (with tombstones, full auxiliary map
     /// cleanup, consistent lock ordering, and orphan torrent cleanup).
     pub fn clear_completed(&self) -> Result<usize> {
+        let mut dir_cache: HashMap<String, String> = HashMap::new();
+        if !self.set_passwords.lock().is_empty() {
+            let distinct: HashSet<String> = {
+                let map = self.downloads.read();
+                map.values().map(|d| d.save_dir.clone()).collect()
+            };
+            for sd in distinct {
+                dir_cache.insert(
+                    sd.clone(),
+                    crate::archives_ctrl::canonical_dir_string(Path::new(&sd)),
+                );
+            }
+        }
+
         let mut removed_resolved = Vec::new();
         let cleared_count = {
             // Acquire `downloads.write()` FIRST for consistent lock ordering with DB & aux maps.
@@ -1750,7 +2472,7 @@ impl AetherEngine {
                 .collect();
             for id in mem_completed {
                 if all_ids.insert(id.clone()) {
-                    let _ = self.db.delete_download(&id);
+                    self.persist_delete_download(&id);
                 }
             }
 
@@ -1763,9 +2485,9 @@ impl AetherEngine {
                 self.item_passwords.lock().remove(id);
                 self.stop_seed_flags.lock().remove(id);
                 self.preintercept_txs.lock().remove(id);
-                self.browser_stream_ids.lock().retain(|_, v| v != id);
+                let _ = self.detach_browser_stream_guids_for(id);
             }
-            self.prune_orphaned_set_passwords_locked(&map);
+            self.prune_orphaned_set_passwords_locked_with_cache(&map, &mut dir_cache);
             all_ids.len()
         };
 
@@ -1794,7 +2516,18 @@ impl AetherEngine {
             if self.shutting_down.load(Ordering::Acquire) {
                 return false;
             }
-            let pending_cleanup: Option<(Vec<ExitSignal>, String, Option<u64>)> = {
+            let mut dir_cache: HashMap<String, String> = {
+                let distinct: HashSet<String> = {
+                    let map = self.downloads.read();
+                    map.values().map(|d| d.save_dir.clone()).collect()
+                };
+                let mut c = HashMap::with_capacity(distinct.len());
+                for sd in distinct {
+                    c.insert(sd.clone(), normalized_save_dir_key(Path::new(&sd)));
+                }
+                c
+            };
+            let pending_cleanup: Option<(Vec<ExitSignal>, String, Vec<String>)> = {
                 let mut map = self.downloads.write();
                 if !map.contains_key(id) {
                     return false;
@@ -1807,25 +2540,14 @@ impl AetherEngine {
                         reason: "Download restarted by user".into(),
                     });
                 }
-                let detached_sole_stream = {
-                    let mut bs = self.browser_stream_ids.lock();
-                    let before = bs.len();
-                    bs.retain(|_, v| v != id);
-                    bs.len() < before && bs.is_empty()
-                };
-                let cancel_capture_seq =
-                    if detached_sole_stream && self.capture.has_active_stream() {
-                        Some(self.capture.session_seq())
-                    } else {
-                        None
-                    };
+                let cancelled_guids = self.detach_browser_stream_guids_for(id);
 
                 let old_gid = map
                     .get_mut(id)
                     .map(|item| std::mem::take(&mut item.torrent_gid))
                     .unwrap_or_default();
 
-                if !exits.is_empty() || !old_gid.is_empty() || cancel_capture_seq.is_some() {
+                if !exits.is_empty() || !old_gid.is_empty() || !cancelled_guids.is_empty() {
                     // Park the item in `Paused` (with cleared quota timer and torrent GID) and
                     // persist while still holding `downloads.write()` so neither the scheduler,
                     // quota auto-resume, nor an early abort/crash can leave stale active state.
@@ -1835,19 +2557,21 @@ impl AetherEngine {
                         item.upload_bps = 0.0;
                         item.eta_seconds = 0;
                         item.quota_reset_at = 0.0;
-                        let _ = self.db.upsert_download(item, false);
+                        self.persist_download(item, false);
                     }
-                    Some((exits, old_gid, cancel_capture_seq))
+                    Some((exits, old_gid, cancelled_guids))
                 } else {
                     // We hold `downloads.write()` with `id` present, zero active tasks, and no
                     // pending `torrent_gid`. Check sibling path ownership and unlink `.aetherpart`
                     // BEFORE transitioning to `Queued` so no newly started worker can race with it.
                     let item_snap = map.get(id).expect("checked contains_key above");
-                    let item_dir_key = normalized_save_dir_key(Path::new(&item_snap.save_dir));
+                    let item_dir_key =
+                        normalized_save_dir_key_cached(&mut dir_cache, &item_snap.save_dir);
                     let item_name_key = normalized_filename_key(&item_snap.filename);
                     let other_owns_path = map.values().any(|other| {
                         other.id != id
-                            && normalized_save_dir_key(Path::new(&other.save_dir)) == item_dir_key
+                            && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
+                                == item_dir_key
                             && normalized_filename_key(&other.filename) == item_name_key
                     });
                     let save_root = PathBuf::from(&item_snap.save_dir);
@@ -1888,24 +2612,20 @@ impl AetherEngine {
                     // Persist while still holding `downloads.write()` with `allow_resurrect = false`
                     // so a concurrently tombstoned row can never be resurrected and a newly launched
                     // worker's DB state can never be rolled back.
-                    let _ = self.db.upsert_download(item, false);
+                    self.persist_download(item, false);
                     None
                 }
             };
 
-            let Some((exits, old_gid, cancel_capture_seq)) = pending_cleanup else {
+            let Some((exits, old_gid, cancelled_guids)) = pending_cleanup else {
                 ready = true;
                 break;
             };
 
-            // Cancel sole active capture stream, wait for any active worker/extraction to exit,
-            // and remove old torrent GID outside lock.
-            if let Some(seq_snap) = cancel_capture_seq
-                && self.capture.session_seq() == seq_snap
-                && self.browser_stream_ids.lock().is_empty()
-                && self.capture.has_active_stream()
-            {
-                let _ = self.capture.cancel().await;
+            // Cancel ONLY this download's browser-stream GUID(s), wait for any active
+            // worker/extraction to exit, and remove old torrent GID outside lock.
+            for guid in cancelled_guids {
+                let _ = self.capture.cancel_download(&guid).await;
             }
             let timed_out = if !exits.is_empty() {
                 tokio::time::timeout(
@@ -1918,6 +2638,7 @@ impl AetherEngine {
                 false
             };
             if !old_gid.is_empty() {
+                self.torrent_gid_engines.lock().remove(&old_gid);
                 let _ = self.torrents.remove(&old_gid, false).await;
             }
 
@@ -1990,7 +2711,7 @@ impl AetherEngine {
                 return Err(anyhow!("Download changed while computing SHA-256"));
             }
             item.sha256 = digest.clone();
-            let _ = self.db.upsert_download(item, false);
+            self.persist_download(item, false);
         }
         self.emit_downloads_updated(true);
         Ok(digest)
@@ -2003,22 +2724,30 @@ impl AetherEngine {
         self.settings.read().clone()
     }
 
-    /// Atomically mutate settings via `patch_fn`, sanitize, persist to SQLite,
-    /// update `TokenBucketLimiter`, propagate `auto_extract` to unfinished items,
-    /// invalidate Debrid domain cache when Debrid/proxy config changes, and wake scheduler.
+    /// Atomically mutate settings via `patch_fn`, sanitize, persist to SQLite (serialized by
+    /// `settings_persist_lock` without holding `settings.write()` across disk I/O), update
+    /// `TokenBucketLimiter`, batch-propagate `auto_extract` to unfinished items, invalidate
+    /// Debrid/browser-cookie caches when config changes, refresh `disk_usage` when
+    /// `download_dir` changes, and wake the scheduler.
     pub fn update_settings<F>(self: &Arc<Self>, patch_fn: F) -> Result<AppSettings>
     where
         F: FnOnce(&mut AppSettings),
     {
         let (old_s, new_s) = {
-            let mut guard = self.settings.write();
-            let prev = guard.clone();
-            patch_fn(&mut guard);
-            guard.sanitize();
-            (prev, guard.clone())
+            let _persist_guard = self.settings_persist_lock.lock();
+            let (prev, next) = {
+                let mut guard = self.settings.write();
+                let prev = guard.clone();
+                patch_fn(&mut guard);
+                guard.sanitize();
+                (prev, guard.clone())
+            };
+            if let Err(err) = self.persist_settings(&next) {
+                *self.settings.write() = prev;
+                return Err(err);
+            }
+            (prev, next)
         };
-
-        self.db.save_settings(&new_s)?;
 
         // Live global bandwidth limiter update
         if old_s.speed_limit_kbps != new_s.speed_limit_kbps {
@@ -2049,18 +2778,44 @@ impl AetherEngine {
             }
         }
 
-        // Propagate `auto_extract` to unfinished items
+        // Batch-propagate `auto_extract` to unfinished items without holding `downloads.write()`
+        // across SQLite writes (persisting each changed row under `downloads.read()` preserves
+        // strict `downloads -> db` serialization with writers while letting UI reads proceed).
         if old_s.auto_extract != new_s.auto_extract {
-            let mut map = self.downloads.write();
-            for item in map.values_mut() {
-                if !matches!(
-                    item.status,
-                    DownloadStatus::Completed | DownloadStatus::Extracting
-                ) {
-                    item.auto_extract = new_s.auto_extract;
-                    let _ = self.db.upsert_download(item, false);
+            let changed_ids: Vec<String> = {
+                let mut map = self.downloads.write();
+                let mut ids = Vec::new();
+                for item in map.values_mut() {
+                    if !matches!(
+                        item.status,
+                        DownloadStatus::Completed | DownloadStatus::Extracting
+                    ) && item.auto_extract != new_s.auto_extract
+                    {
+                        item.auto_extract = new_s.auto_extract;
+                        ids.push(item.id.clone());
+                    }
+                }
+                ids
+            };
+            for id in changed_ids {
+                let map = self.downloads.read();
+                if let Some(item) = map.get(&id) {
+                    self.persist_download(item, false);
                 }
             }
+        }
+
+        // Invalidate browser cookie extraction cache immediately when cookie source changes
+        if old_s.cookies_browser != new_s.cookies_browser
+            || old_s.cookies_file != new_s.cookies_file
+        {
+            clear_browser_cookie_cache();
+        }
+
+        // Invalidate & immediately refresh async disk-usage cache when `download_dir` changes
+        if old_s.download_dir != new_s.download_dir {
+            *self.disk_usage_cache.lock() = None;
+            self.trigger_disk_usage_refresh(&new_s.download_dir);
         }
 
         // Invalidate Debrid provider domain cache if Debrid or proxy routing changed
@@ -2207,6 +2962,8 @@ impl AetherEngine {
             identity_encoding: false,
             pool_max_idle_per_host: 2,
             trust_env_proxy: false,
+            force_http1: false,
+            user_agent: None,
         };
 
         let client = match build_http_client(&cfg) {
@@ -2443,11 +3200,137 @@ impl AetherEngine {
         check_for_updates(&settings, &self.proxies, &self.quotas, api_url_override).await
     }
 
+    /// Self-update the installed `yt-dlp` binary via `yt-dlp -U`, strictly respecting
+    /// `proxy_mode` / `always_proxy` route selection and shutdown cancellation.
+    pub async fn run_ytdlp_update(&self) -> Result<String, String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("Application is shutting down".into());
+        }
+        let settings = self.settings.read().clone();
+        let route = self
+            .proxies
+            .pick_route(
+                &settings,
+                &self.quotas,
+                YTDLP_LATEST_RELEASE_API,
+                "",
+                "",
+                &HashSet::new(),
+                None,
+            )
+            .map_err(|e| self.redact_error(&e.to_string(), None))?;
+        net_update_ytdlp(&route, &self.shutting_down)
+            .await
+            .map_err(|e| self.redact_error(&e.to_string(), Some(&route.password)))
+    }
+
+    /// Download and SHA-256 verify the platform-appropriate AetherDL installer for `release_tag`
+    /// into a private per-user updates cache directory, strictly respecting `proxy_mode` /
+    /// `always_proxy` route selection.
+    pub async fn download_and_verify_app_update(
+        &self,
+        release_tag: &str,
+        on_progress: Option<UpdateProgressCallback>,
+    ) -> Result<PathBuf, String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("Application is shutting down".into());
+        }
+        let settings = self.settings.read().clone();
+        let route = self
+            .proxies
+            .pick_route(
+                &settings,
+                &self.quotas,
+                GITHUB_LATEST_RELEASE_API,
+                "",
+                "",
+                &HashSet::new(),
+                None,
+            )
+            .map_err(|e| self.redact_error(&e.to_string(), None))?;
+        let dest_dir = app_cache_dir().join("updates");
+        fs::create_dir_all(win_long_fs_path(&dest_dir))
+            .map_err(|e| format!("Failed creating updates directory: {e}"))?;
+        enforce_private_permissions(&dest_dir, true);
+
+        net_download_app_update(
+            release_tag,
+            &route,
+            &dest_dir,
+            &self.shutting_down,
+            on_progress,
+        )
+        .await
+        .map_err(|e| self.redact_error(&e.to_string(), Some(&route.password)))
+    }
+
+    /// Launch a previously SHA-256 verified AetherDL installer detached from the current process.
+    /// Rejects missing files, symlinks, non-regular files, and unexpected installer extensions.
+    pub fn launch_verified_updater(path: &Path) -> Result<(), String> {
+        if path.as_os_str().is_empty() {
+            return Err("Updater path cannot be empty".into());
+        }
+        let long_p = win_long_fs_path(path);
+        let meta = fs::symlink_metadata(&long_p)
+            .map_err(|e| format!("Verified updater file not found: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to launch symlinked updater path".into());
+        }
+        if !meta.is_file() {
+            return Err("Updater path is not a regular file".into());
+        }
+        let canon = fs::canonicalize(&long_p)
+            .map_err(|e| format!("Failed canonicalizing updater path: {e}"))?;
+        let clean = strip_win_long_prefix(&canon);
+        let ext_low = clean
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        #[cfg(windows)]
+        {
+            if ext_low != "exe" {
+                return Err("Windows updater must be a verified .exe installer".into());
+            }
+            if open_path(&clean) {
+                Ok(())
+            } else {
+                let mut cmd = Command::new(&clean);
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                cmd.spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("Failed launching verified installer: {e}"))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if ext_low != "run" {
+                return Err("Linux updater must be a verified .run installer".into());
+            }
+            if !is_executable_file(&clean) {
+                return Err("Verified updater file is not executable".into());
+            }
+            use std::os::unix::process::CommandExt;
+            let mut cmd = Command::new(&clean);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            spawn_command_retry_busy(&mut cmd)
+                .map(|_| ())
+                .map_err(|e| format!("Failed launching verified installer: {e}"))
+        }
+    }
+
     pub(crate) fn build_reconnect_hooks(self: &Arc<Self>) -> ReconnectHooks {
         let eng_list = Arc::clone(self);
         let eng_pause = Arc::clone(self);
         let eng_running = Arc::clone(self);
         let eng_resume = Arc::clone(self);
+        let eng_always_proxy = Arc::clone(self);
 
         ReconnectHooks {
             list_active_transfers: Arc::new(move |trigger_id, waiters| {
@@ -2489,6 +3372,12 @@ impl AetherEngine {
                     eng_resume.resume_download(id);
                 }
             }),
+            is_always_proxy: Some(Arc::new(move || {
+                eng_always_proxy
+                    .get_settings()
+                    .proxy_mode
+                    .eq_ignore_ascii_case("always_proxy")
+            })),
         }
     }
 
@@ -2557,16 +3446,21 @@ impl AetherEngine {
     }
 
     /// Idempotent clean shutdown: cancels all workers, extractions, grabber analyzers, and
-    /// capture browser, awaits active background tasks with a bounded timeout, stops BitTorrent
-    /// sessions, and checkpoints SQLite cleanly.
+    /// capture browser, releases any OS sleep inhibitor, awaits active background tasks with a
+    /// bounded timeout, stops BitTorrent sessions, and checkpoints SQLite cleanly.
     pub async fn shutdown(&self) {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
         info!("Shutting down AetherEngine...");
         self.scheduler_notify.notify_waiters();
+        // Release OS sleep inhibitor immediately on shutdown
+        let _ = self.sleep_inhibitor.lock().take();
+        // Clear capture handoff callback to avoid triggering new probes during teardown
+        self.capture.set_download_handoff_callback(None);
 
-        // Pause & cancel all active workers and tracked extraction tasks, collecting exit barriers
+        // Pause & cancel all active workers and tracked extraction tasks (with instant Notify
+        // wakeups), collecting exit barriers
         {
             let pts = self.pause_tokens.lock();
             for pt in pts.values() {
@@ -2574,9 +3468,21 @@ impl AetherEngine {
             }
         }
         {
+            let pns = self.pause_notifiers.lock();
+            for pn in pns.values() {
+                pn.notify_waiters();
+            }
+        }
+        {
             let cts = self.workers.lock();
             for ct in cts.values() {
                 ct.store(true, Ordering::Release);
+            }
+        }
+        {
+            let cns = self.cancel_notifiers.lock();
+            for cn in cns.values() {
+                cn.notify_waiters();
             }
         }
         let task_exits: Vec<ExitSignal> = {
@@ -2586,6 +3492,8 @@ impl AetherEngine {
                 for handle in list {
                     handle.pause_token.store(true, Ordering::Release);
                     handle.cancel_token.store(true, Ordering::Release);
+                    handle.pause_notify.notify_waiters();
+                    handle.cancel_notify.notify_waiters();
                     if !handle.exit.is_done() {
                         exits.push(handle.exit.clone());
                     }
@@ -2773,7 +3681,7 @@ pub(crate) fn clean_route_label(route_id: &str, label: &str) -> String {
 ///   without ever canonicalizing or touching its target.
 /// - Otherwise canonicalizes the leaf, verifies `canon != canon_root && canon.starts_with(canon_root)`,
 ///   and deletes via `safe_rmtree` (only when `meta.is_dir() && allow_dir_rmtree`) or `safe_unlink`.
-fn safe_delete_contained_path(path: &Path, canon_root: &Path, allow_dir_rmtree: bool) {
+pub(crate) fn safe_delete_contained_path(path: &Path, canon_root: &Path, allow_dir_rmtree: bool) {
     let Some(leaf_name) = path.file_name() else {
         return;
     };
@@ -2830,6 +3738,19 @@ pub(crate) fn normalized_save_dir_key(dir: &Path) -> String {
     {
         s
     }
+}
+
+/// Cached variant of [`normalized_save_dir_key`] avoiding repeated `fs::canonicalize()` syscalls.
+pub(crate) fn normalized_save_dir_key_cached(
+    cache: &mut HashMap<String, String>,
+    raw_dir: &str,
+) -> String {
+    if let Some(hit) = cache.get(raw_dir) {
+        return hit.clone();
+    }
+    let norm = normalized_save_dir_key(Path::new(raw_dir));
+    cache.insert(raw_dir.to_string(), norm.clone());
+    norm
 }
 
 /// Normalize a sanitized filename for cross-platform collision checks
@@ -3461,7 +4382,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
             engine.downloads.read().get(&id).unwrap().status,
@@ -3684,7 +4605,7 @@ mod tests {
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let finished = engine.downloads.read().get(&data_id).unwrap().clone();
         assert_eq!(finished.status, DownloadStatus::Completed);
@@ -3990,7 +4911,7 @@ mod tests {
             reg_worker.run_id,
             reg_worker.exit_guard,
         );
-        let (aux_run_id, aux_pause, aux_cancel, aux_exit_guard) =
+        let (aux_run_id, aux_pause, aux_cancel, _aux_cn, aux_exit_guard) =
             engine.register_auxiliary_task(&id);
         let aux_guard =
             ActiveTaskGuard::auxiliary(Arc::clone(&engine), id.clone(), aux_run_id, aux_exit_guard);
@@ -4032,7 +4953,7 @@ mod tests {
         assert!(engine.cancel_all_tasks_for(&id).is_empty());
 
         // Even if a raw ExitGuard drops without ActiveTaskGuard, `cancel_all_tasks_for` prunes it.
-        let (_raw_aux_id, _raw_aux_pt, _raw_aux_ct, raw_aux_exit) =
+        let (_raw_aux_id, _raw_aux_pt, _raw_aux_ct, _raw_aux_cn, raw_aux_exit) =
             engine.register_auxiliary_task(&id);
         drop(raw_aux_exit);
         assert!(!(hooks.is_transfer_running)(&id));
@@ -4802,6 +5723,427 @@ mod tests {
             let map = engine.downloads.read();
             assert_eq!(map.get(&dl_debrid_label).unwrap().status, DownloadStatus::Queued);
             assert_eq!(map.get(&dl_normal).unwrap().status, DownloadStatus::Paused);
+        }
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn queue_reordering_move_up_down_and_batch_operations_work_cleanly() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("aether.db")).unwrap();
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+
+        // Seed 3 paused items with equal priority=0 and ascending timestamps (display order: C, B, A)
+        let mut a = DownloadItem::new(
+            "https://example.com/a.bin".into(),
+            "a.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        a.status = DownloadStatus::Paused;
+        a.created_at = 100.0;
+        let mut b = DownloadItem::new(
+            "https://example.com/b.bin".into(),
+            "b.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        b.status = DownloadStatus::Paused;
+        b.created_at = 200.0;
+        let mut c = DownloadItem::new(
+            "https://example.com/c.bin".into(),
+            "c.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        c.status = DownloadStatus::Paused;
+        c.created_at = 300.0;
+        let (id_a, id_b, id_c) = (a.id.clone(), b.id.clone(), c.id.clone());
+        fs::write(dl_dir.join("a.bin"), b"A").unwrap();
+        fs::write(dl_dir.join("b.bin"), b"B").unwrap();
+        fs::write(dl_dir.join("c.bin"), b"C").unwrap();
+        for it in [&a, &b, &c] {
+            engine.db.upsert_download(it, true).unwrap();
+            engine.downloads.write().insert(it.id.clone(), it.clone());
+        }
+
+        let queue_order_ids = |eng: &AetherEngine| -> Vec<String> {
+            let mut items: Vec<(String, i32, f64)> = eng
+                .downloads
+                .read()
+                .values()
+                .filter(|d| matches!(d.status, DownloadStatus::Queued | DownloadStatus::Paused))
+                .map(|d| (d.id.clone(), d.priority, d.created_at))
+                .collect();
+            items.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            items.into_iter().map(|(id, _, _)| id).collect()
+        };
+        // FIFO queue order (priority DESC, created_at ASC, id ASC): [A, B, C]
+        assert_eq!(
+            queue_order_ids(&engine),
+            vec![id_a.clone(), id_b.clone(), id_c.clone()]
+        );
+
+        // Top cannot move up, bottom cannot move down
+        assert!(!engine.move_download_up(&id_a));
+        assert!(!engine.move_download_down(&id_c));
+
+        // Move bottom item C up by exactly 1 slot -> [A, C, B]
+        assert!(engine.move_download_up(&id_c));
+        assert_eq!(
+            queue_order_ids(&engine),
+            vec![id_a.clone(), id_c.clone(), id_b.clone()]
+        );
+
+        // Move C up once more -> [C, A, B]
+        assert!(engine.move_download_up(&id_c));
+        assert_eq!(
+            queue_order_ids(&engine),
+            vec![id_c.clone(), id_a.clone(), id_b.clone()]
+        );
+
+        // Move C down -> [A, C, B]
+        assert!(engine.move_download_down(&id_c));
+        assert_eq!(
+            queue_order_ids(&engine),
+            vec![id_a.clone(), id_c.clone(), id_b.clone()]
+        );
+
+        // Verify persisted order in SQLite matches [A, C, B]
+        let db_rows = engine.db.load_downloads().unwrap();
+        let prio_of = |id: &str| db_rows.iter().find(|d| d.id == id).unwrap().priority;
+        assert!(prio_of(&id_a) >= prio_of(&id_c) && prio_of(&id_c) > prio_of(&id_b));
+
+        // Batch resume (with duplicate ID) -> transitions A & B to Queued (engine has no started
+        // scheduler ticker, and let's mark C Completed to verify it's skipped by pause/resume)
+        {
+            let mut map = engine.downloads.write();
+            map.get_mut(&id_c).unwrap().status = DownloadStatus::Completed;
+            map.get_mut(&id_a).unwrap().status = DownloadStatus::Failed;
+            map.get_mut(&id_b).unwrap().status = DownloadStatus::Paused;
+        }
+        // Detach runtime handle briefly so resume_downloads leaves items Queued for batch pause check
+        *engine.rt_handle.write() = None;
+        // Wait: current thread IS Tokio runtime, so test batch pause directly on Queued items
+        {
+            let mut map = engine.downloads.write();
+            map.get_mut(&id_a).unwrap().status = DownloadStatus::Queued;
+            map.get_mut(&id_b).unwrap().status = DownloadStatus::Queued;
+        }
+        let paused_cnt = engine.pause_downloads(&[
+            id_a.clone(),
+            id_a.clone(),
+            id_b.clone(),
+            id_c.clone(),
+            "missing".into(),
+        ]);
+        assert_eq!(paused_cnt, 2, "pause_downloads must deduplicate and skip Completed/missing");
+        assert_eq!(engine.downloads.read().get(&id_a).unwrap().status, DownloadStatus::Paused);
+        assert_eq!(engine.downloads.read().get(&id_b).unwrap().status, DownloadStatus::Paused);
+        assert_eq!(engine.downloads.read().get(&id_c).unwrap().status, DownloadStatus::Completed);
+
+        // Batch remove with delete_files = true
+        let removed_cnt = engine
+            .remove_downloads(&[id_a.clone(), id_b.clone(), id_a.clone(), "missing".into()], true)
+            .await;
+        assert_eq!(removed_cnt, 2);
+        assert!(!engine.downloads.read().contains_key(&id_a));
+        assert!(!engine.downloads.read().contains_key(&id_b));
+        assert!(engine.downloads.read().contains_key(&id_c));
+        assert!(!dl_dir.join("a.bin").exists());
+        assert!(!dl_dir.join("b.bin").exists());
+        assert!(dl_dir.join("c.bin").exists());
+
+        engine.shutdown().await;
+    }
+
+    #[test]
+    fn update_settings_serializes_concurrent_writes_and_batches_auto_extract() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("aether.db")).unwrap();
+
+        // Seed queued and completed downloads
+        let mut q1 = DownloadItem::new(
+            "https://example.com/q1.zip".into(),
+            "q1.zip".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        q1.status = DownloadStatus::Paused;
+        q1.auto_extract = true;
+        let mut done1 = DownloadItem::new(
+            "https://example.com/done1.zip".into(),
+            "done1.zip".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        done1.status = DownloadStatus::Completed;
+        done1.auto_extract = true;
+        let (qid, did) = (q1.id.clone(), done1.id.clone());
+        engine.db.upsert_download(&q1, true).unwrap();
+        engine.db.upsert_download(&done1, true).unwrap();
+        {
+            let mut map = engine.downloads.write();
+            map.insert(qid.clone(), q1);
+            map.insert(did.clone(), done1);
+        }
+
+        // Concurrent disjoint `update_settings` calls must NEVER lose an update in SQLite
+        let mut handles = Vec::new();
+        {
+            let e = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                e.update_settings(|s| s.max_concurrent = 7).unwrap();
+            }));
+        }
+        {
+            let e = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                e.update_settings(|s| s.chunks_per_download = 16).unwrap();
+            }));
+        }
+        {
+            let e = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                e.update_settings(|s| s.delete_archive_after_extract = true)
+                    .unwrap();
+            }));
+        }
+        {
+            let e = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                e.update_settings(|s| s.auto_extract = false).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let mem_s = engine.get_settings();
+        let db_s = engine.db.load_settings().unwrap();
+        assert_eq!(mem_s.max_concurrent, 7);
+        assert_eq!(db_s.max_concurrent, 7);
+        assert_eq!(mem_s.chunks_per_download, 16);
+        assert_eq!(db_s.chunks_per_download, 16);
+        assert!(mem_s.delete_archive_after_extract);
+        assert!(db_s.delete_archive_after_extract);
+        assert!(!mem_s.auto_extract);
+        assert!(!db_s.auto_extract);
+
+        // Unfinished item got auto_extract=false; Completed item stayed true
+        assert!(!engine.downloads.read().get(&qid).unwrap().auto_extract);
+        assert!(engine.downloads.read().get(&did).unwrap().auto_extract);
+        let db_dls = engine.db.load_downloads().unwrap();
+        assert!(!db_dls.iter().find(|d| d.id == qid).unwrap().auto_extract);
+        assert!(db_dls.iter().find(|d| d.id == did).unwrap().auto_extract);
+    }
+
+    #[tokio::test]
+    async fn peak_speed_atomic_cached_disk_usage_sleep_inhibitor_and_updater_guards() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("aether.db")).unwrap();
+
+        // 1. Lock-free AtomicU64 peak_speed_bps
+        assert_eq!(engine.peak_speed_bps(), 0.0);
+        engine.record_peak_speed_bps(12_345.5);
+        engine.record_peak_speed_bps(5_000.0);
+        engine.record_peak_speed_bps(f64::NAN);
+        engine.record_peak_speed_bps(-100.0);
+        assert_eq!(engine.peak_speed_bps(), 12_345.5);
+        engine.record_peak_speed_bps(99_999.25);
+        assert_eq!(engine.peak_speed_bps(), 99_999.25);
+        assert_eq!(engine.snapshot().peak_speed_bps, 99_999.25);
+
+        // 2. Cached disk_usage updates cleanly when download_dir changes
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+        let dl_dir_str = dl_dir.to_string_lossy().into_owned();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if engine
+                .disk_usage_cache
+                .lock()
+                .as_ref()
+                .is_some_and(|(d, _, tot, _)| d == &dl_dir_str && *tot > 0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snap = engine.snapshot();
+        assert!(snap.disk_total_bytes > 0);
+
+        // 3. ReconnectHooks::is_always_proxy tracks live proxy_mode changes
+        let hooks = engine.build_reconnect_hooks();
+        let check_ap = hooks.is_always_proxy.expect("is_always_proxy must be wired");
+        assert!(!check_ap());
+        engine
+            .update_settings(|s| s.proxy_mode = "always_proxy".into())
+            .unwrap();
+        assert!(check_ap());
+
+        // 4. Updater actions fail closed under always_proxy with empty proxy pool
+        let ytdlp_err = engine.run_ytdlp_update().await.unwrap_err();
+        assert!(
+            ytdlp_err.to_ascii_lowercase().contains("proxy"),
+            "run_ytdlp_update must fail closed under always_proxy: {ytdlp_err}"
+        );
+        let app_upd_err = engine
+            .download_and_verify_app_update("v2.1.0", None)
+            .await
+            .unwrap_err();
+        assert!(
+            app_upd_err.to_ascii_lowercase().contains("proxy"),
+            "download_and_verify_app_update must fail closed under always_proxy: {app_upd_err}"
+        );
+
+        // launch_verified_updater rejects invalid / non-installer paths
+        assert!(AetherEngine::launch_verified_updater(Path::new("")).is_err());
+        assert!(AetherEngine::launch_verified_updater(&dir.path().join("missing.run")).is_err());
+        let txt = dir.path().join("not_an_installer.txt");
+        fs::write(&txt, b"hello").unwrap();
+        assert!(AetherEngine::launch_verified_updater(&txt).is_err());
+
+        // 5. SleepInhibitor acquires on active > 0 and drops on 0 & shutdown
+        assert!(engine.sleep_inhibitor.lock().is_none());
+        let mut active_dl = DownloadItem::new(
+            "https://example.com/active.bin".into(),
+            "active.bin".into(),
+            dl_dir_str,
+        );
+        active_dl.status = DownloadStatus::Downloading;
+        let aid = active_dl.id.clone();
+        engine.downloads.write().insert(aid.clone(), active_dl);
+        engine.sync_sleep_inhibitor(1);
+        let wait_acq = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_acq && engine.sleep_inhibitor.lock().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            engine.sleep_inhibitor.lock().is_some(),
+            "sleep_inhibitor must be acquired while active_count > 0"
+        );
+        engine.downloads.write().get_mut(&aid).unwrap().status = DownloadStatus::Paused;
+        engine.sync_sleep_inhibitor(0);
+        assert!(
+            engine.sleep_inhibitor.lock().is_none(),
+            "sleep_inhibitor must be released when active_count returns to 0"
+        );
+
+        engine.shutdown().await;
+        assert!(engine.sleep_inhibitor.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn reorder_queue_preserves_completed_history_priority_and_fifo_order() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("aether.db")).unwrap();
+
+        // Seed 5 old Completed history items at priority = 0
+        let mut hist_ids = Vec::new();
+        for idx in 0..5 {
+            let mut done = DownloadItem::new(
+                format!("https://example.com/old_{idx}.bin"),
+                format!("old_{idx}.bin"),
+                dl_dir.to_string_lossy().into_owned(),
+            );
+            done.status = DownloadStatus::Completed;
+            done.priority = 0;
+            done.created_at = 10.0 + idx as f64;
+            hist_ids.push(done.id.clone());
+            engine.db.upsert_download(&done, true).unwrap();
+            engine.downloads.write().insert(done.id.clone(), done);
+        }
+
+        // Seed 2 queued/paused items at priority = 0
+        let mut q1 = DownloadItem::new(
+            "https://example.com/q1.bin".into(),
+            "q1.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        q1.status = DownloadStatus::Queued;
+        q1.created_at = 100.0;
+        let mut q2 = DownloadItem::new(
+            "https://example.com/q2.bin".into(),
+            "q2.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        q2.status = DownloadStatus::Paused;
+        q2.created_at = 200.0;
+        let (id1, id2) = (q1.id.clone(), q2.id.clone());
+        for it in [&q1, &q2] {
+            engine.db.upsert_download(it, true).unwrap();
+            engine.downloads.write().insert(it.id.clone(), it.clone());
+        }
+
+        // Completed items cannot be reordered
+        assert!(!engine.move_download_up(&hist_ids[0]));
+        assert!(!engine.move_download_down(&hist_ids[0]));
+
+        // Move q2 above q1
+        assert!(engine.move_download_up(&id2));
+
+        // All old Completed items MUST remain at priority = 0 (never inflated to 1..=N)
+        for hid in &hist_ids {
+            assert_eq!(
+                engine.downloads.read().get(hid).unwrap().priority,
+                0,
+                "old Completed history item must remain at priority 0"
+            );
+        }
+        // Only q2 needed a minimal bump to priority = 1 (q1 stays at priority = 0)
+        assert_eq!(engine.downloads.read().get(&id2).unwrap().priority, 1);
+        assert_eq!(engine.downloads.read().get(&id1).unwrap().priority, 0);
+
+        // Moving q2 back down swaps priorities cleanly without inflating max priority
+        assert!(engine.move_download_down(&id2));
+        assert_eq!(engine.downloads.read().get(&id1).unwrap().priority, 1);
+        assert_eq!(engine.downloads.read().get(&id2).unwrap().priority, 0);
+
+        // A brand-new download added at priority = 0 MUST NOT sink below old Completed history
+        let mut fresh = DownloadItem::new(
+            "https://example.com/fresh.bin".into(),
+            "fresh.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        fresh.status = DownloadStatus::Queued;
+        fresh.created_at = 300.0;
+        let fresh_id = fresh.id.clone();
+        engine.db.upsert_download(&fresh, true).unwrap();
+        engine.downloads.write().insert(fresh_id.clone(), fresh);
+
+        let snap_ids: Vec<String> = engine
+            .snapshot()
+            .downloads
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        let fresh_pos = snap_ids.iter().position(|id| id == &fresh_id).unwrap();
+        for hid in &hist_ids {
+            let hist_pos = snap_ids.iter().position(|id| id == hid).unwrap();
+            assert!(
+                fresh_pos < hist_pos,
+                "new download must stay above old Completed history items (fresh={fresh_pos}, hist={hist_pos})"
+            );
         }
 
         engine.shutdown().await;

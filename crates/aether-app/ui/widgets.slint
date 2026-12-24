@@ -1,10 +1,82 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 N3K0CH1
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
-// Reusable Liquid Glass Primitives & Vector Icons
+// Reusable Liquid Glass Primitives, Tooltips, Accessible Controls & Draggable Scrollbars
 
 import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
 import { ChunkBarData } from "types.slint";
+
+// ── Global Overlay Focus Isolation State ──────────────────────────────────
+export global UiFocusState {
+    in-out property <bool> overlay-active: false;
+}
+
+// ── Global Hover Tooltip Controller ───────────────────────────────────────
+export global TooltipState {
+    in-out property <bool> visible: false;
+    in-out property <string> text: "";
+    in-out property <length> anchor-x: 0px;
+    in-out property <length> anchor-y: 0px;
+    in-out property <length> anchor-height: 28px;
+
+    public function show(txt: string, ax: length, ay: length, ah: length) {
+        if (txt != "") {
+            text = txt;
+            anchor-x = ax;
+            anchor-y = ay;
+            anchor-height = ah;
+            visible = true;
+        }
+    }
+
+    public function hide() {
+        visible = false;
+    }
+
+    public function hide-if(owner: string) {
+        if (text == owner) {
+            visible = false;
+        }
+    }
+}
+
+// ── Floating Window-Level Liquid Glass Tooltip Overlay ────────────────────
+export component GlassTooltipOverlay inherits Rectangle {
+    // Non-interactive overlay: zero TouchArea so hover/clicks pass right through
+    background: transparent;
+
+    if TooltipState.visible && TooltipState.text != "": Rectangle {
+        property <length> box-w: min(320px, tip-txt.preferred-width + 20px);
+        property <length> box-h: tip-txt.preferred-height + 12px;
+        property <bool> flip-below: TooltipState.anchor-y < box-h + 14px;
+
+        x: clamp(TooltipState.anchor-x - box-w / 2, 10px, max(10px, parent.width - box-w - 10px));
+        y: flip-below
+            ? min(parent.height - box-h - 8px, TooltipState.anchor-y + TooltipState.anchor-height + 6px)
+            : max(8px, TooltipState.anchor-y - box-h - 6px);
+        width: box-w;
+        height: box-h;
+        border-radius: 8px;
+        background: Theme.dropdown-bg;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: Theme.shadow-deep;
+
+        tip-txt := Text {
+            x: 10px;
+            y: 6px;
+            width: parent.width - 20px;
+            text: TooltipState.text;
+            font-size: 11.5px;
+            font-weight: 520;
+            color: Theme.text-primary;
+            wrap: word-wrap;
+        }
+    }
+}
 
 // ── Crisp Vector Icon Wrapper (24x24 viewBox) ─────────────────────────────
 export component VectorIcon inherits Path {
@@ -90,7 +162,7 @@ export component CategoryIcon inherits Rectangle {
     }
 }
 
-// ── Frosted Liquid Glass Surface ──────────────────────────────────────────
+// ── Frosted Liquid Glass Surface (Chrome, Sidebar, Inspector, Overlays) ───
 export component GlassSurface inherits Rectangle {
     in property <length> corner-radius: Theme.radius-lg;
     in property <color> surface-bg: Theme.glass-bg;
@@ -117,23 +189,27 @@ export component GlassSurface inherits Rectangle {
     @children
 }
 
-// ── Elevated Interactive Liquid Glass Card ────────────────────────────────
+// ── Elevated Interactive Liquid Glass Card (GPU-Optimized: No Per-Card Blur) ──
 export component GlassCard inherits Rectangle {
     in property <bool> hovered: false;
     in property <bool> selected: false;
+    in property <bool> kb-focused: false;
     in property <bool> show-accent: false;
     in property <color> accent-color: Theme.accent-cyan;
     in property <length> corner-radius: Theme.radius-md;
-    in property <length> blur-amount: Theme.blur-card;
+    // Kept for API compatibility on callers; per-card backdrop-blur is intentionally omitted
+    // to eliminate ~80% of FemtoVG GPU blur passes per frame!
+    in property <length> blur-amount: 0px;
 
     border-radius: corner-radius;
     background: selected ? Theme.card-selected : (hovered ? Theme.card-hover : Theme.card-bg);
-    border-width: 1px;
-    border-color: selected
-        ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.68 : 0.55)
-        : (hovered ? Theme.border-strong : Theme.border-card);
-    backdrop-blur: blur-amount;
-    drop-shadow-blur: selected ? (16px * Theme.glow-strength) : (hovered ? 12px : 6px);
+    border-width: kb-focused ? 1.5px : 1px;
+    border-color: kb-focused
+        ? Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.85 : 0.72)
+        : (selected
+            ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.68 : 0.55)
+            : (hovered ? Theme.border-strong : Theme.border-card));
+    drop-shadow-blur: selected ? (14px * Theme.glow-strength) : (hovered ? 10px : 5px);
     drop-shadow-offset-y: 3px;
     drop-shadow-color: selected ? Theme.glow-cyan : Theme.shadow-soft;
     clip: true;
@@ -166,12 +242,23 @@ export component GlassCard inherits Rectangle {
 export component GlassChip inherits Rectangle {
     in property <string> text;
     in property <string> tone: "neutral"; // cyan|indigo|emerald|amber|rose|purple|pink|neutral
+    in property <string> icon-commands: "";
+    in property <string> tooltip: "";
     in property <bool> clickable: false;
     in property <bool> dismissible: false;
     in property <bool> monospace: false;
     in property <bool> elide-text: false;
     callback clicked;
     callback dismissed;
+
+    property <string> last-shown-tooltip: "";
+
+    changed tooltip => {
+        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
 
     horizontal-stretch: 0;
     height: 22px;
@@ -183,9 +270,24 @@ export component GlassChip inherits Rectangle {
     border-color: Theme.chip-border(tone);
 
     ta := TouchArea {
-        enabled: root.clickable && !root.dismissible;
+        enabled: (root.clickable && !root.dismissible) || root.tooltip != "";
         mouse-cursor: root.clickable ? pointer : default;
-        clicked => { root.clicked(); }
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        clicked => {
+            if (root.clickable && !root.dismissible) {
+                TooltipState.hide();
+                root.last-shown-tooltip = "";
+                root.clicked();
+            }
+        }
     }
 
     HorizontalLayout {
@@ -193,6 +295,18 @@ export component GlassChip inherits Rectangle {
         padding-right: dismissible ? 4px : 8px;
         spacing: 4px;
         alignment: center;
+
+        if icon-commands != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            VectorIcon {
+                width: 11px;
+                height: 11px;
+                icon-stroke: 2.0px;
+                icon-color: Theme.chip-fg(tone);
+                commands: root.icon-commands;
+            }
+        }
 
         Text {
             text: root.text;
@@ -212,6 +326,9 @@ export component GlassChip inherits Rectangle {
                 height: 15px;
                 border-radius: 8px;
                 background: dta.has-hover ? Theme.chip-fg(tone).with-alpha(0.22) : transparent;
+                accessible-role: button;
+                accessible-label: root.text;
+                accessible-action-default => { root.dismissed(); }
 
                 Text {
                     text: "×";
@@ -223,7 +340,10 @@ export component GlassChip inherits Rectangle {
                 }
                 dta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.dismissed(); }
+                    clicked => {
+                        TooltipState.hide();
+                        root.dismissed();
+                    }
                 }
             }
         }
@@ -260,35 +380,81 @@ export component KeyCap inherits Rectangle {
 export component GlassButton inherits Rectangle {
     in property <string> text;
     in property <string> badge: "";
+    in property <string> icon-commands: "";
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
     in property <bool> active: false;
     in property <bool> compact: false;
     in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
     in property <string> tone: "neutral"; // neutral | cyan | amber | emerald | rose
     callback clicked;
+
+    property <string> last-shown-tooltip: "";
+
+    changed tooltip => {
+        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : (root.tooltip != "" ? root.tooltip : root.text);
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) { root.clicked(); }
+    }
 
     horizontal-stretch: 0;
     height: compact ? 27px : 32px;
     border-radius: 9px;
-    opacity: enabled ? 1.0 : 0.48;
+    opacity: enabled ? (ta.pressed ? 0.88 : 1.0) : 0.48;
     background: active
         ? Theme.cta-gradient
         : (tone != "neutral"
-            ? (ta.has-hover
-                ? (Theme.dark-mode ? Theme.chip-bg(tone).brighter(0.16) : Theme.chip-bg(tone).darker(0.08))
-                : Theme.chip-bg(tone))
-            : (ta.pressed ? Theme.pill-hover : (ta.has-hover ? Theme.pill-hover : Theme.pill-bg)));
-    border-width: 1px;
-    border-color: active
-        ? Theme.accent-cyan.with-alpha(0.55)
-        : (tone != "neutral" ? Theme.chip-border(tone) : (ta.has-hover ? Theme.border-strong : Theme.border-card));
+            ? (ta.pressed
+                ? (Theme.dark-mode ? Theme.chip-bg(tone).darker(0.10) : Theme.chip-bg(tone).darker(0.16))
+                : (ta.has-hover
+                    ? (Theme.dark-mode ? Theme.chip-bg(tone).brighter(0.16) : Theme.chip-bg(tone).darker(0.08))
+                    : Theme.chip-bg(tone)))
+            : (ta.pressed ? Theme.pill-hover.darker(0.12) : (ta.has-hover ? Theme.pill-hover : Theme.pill-bg)));
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus
+        ? Theme.accent-cyan
+        : (active
+            ? Theme.accent-cyan.with-alpha(0.55)
+            : (tone != "neutral" ? Theme.chip-border(tone) : (ta.has-hover ? Theme.border-strong : Theme.border-card)));
 
-    animate background, border-color { duration: 120ms; }
+    animate background, border-color { duration: 110ms; }
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     HorizontalLayout {
         padding-left: compact ? 8px : 12px;
         padding-right: compact ? 8px : 12px;
         spacing: 5px;
         alignment: center;
+
+        if icon-commands != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            VectorIcon {
+                width: compact ? 12px : 13px;
+                height: compact ? 12px : 13px;
+                icon-color: active ? Theme.text-on-accent : (tone != "neutral" ? Theme.chip-fg(tone) : Theme.text-primary);
+                commands: root.icon-commands;
+            }
+        }
 
         Text {
             text: root.text;
@@ -325,44 +491,105 @@ export component GlassButton inherits Rectangle {
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : not-allowed;
-        clicked => { root.clicked(); }
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
+            root.clicked();
+        }
     }
 }
 
 // ── Glowing Primary CTA Button (Cyan -> Indigo) ───────────────────────────
 export component GlowButton inherits Rectangle {
     in property <string> text;
+    in property <string> icon-commands: "";
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
     in property <bool> compact: false;
     in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
     in property <bool> warning-mode: false;
     callback clicked;
+
+    property <string> last-shown-tooltip: "";
+
+    changed tooltip => {
+        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : (root.tooltip != "" ? root.tooltip : root.text);
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) { root.clicked(); }
+    }
 
     horizontal-stretch: 0;
     height: compact ? 28px : 33px;
     border-radius: 9px;
-    opacity: enabled ? 1.0 : 0.48;
+    opacity: enabled ? (ta.pressed ? 0.86 : 1.0) : 0.48;
     background: warning-mode
-        ? (ta.has-hover
-            ? @linear-gradient(135deg, #9a3412 0%, #b45309 100%)
-            : @linear-gradient(135deg, #92400e 0%, #78350f 100%))
-        : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient);
-    border-width: 1px;
-    border-color: warning-mode
-        ? Theme.accent-amber.with-alpha(0.65)
-        : rgba(255, 255, 255, 0.24);
-    drop-shadow-blur: (ta.has-hover ? 18px : 12px) * Theme.glow-strength;
-    drop-shadow-offset-y: 2px;
+        ? (ta.pressed
+            ? @linear-gradient(135deg, #78350f 0%, #92400e 100%)
+            : (ta.has-hover
+                ? @linear-gradient(135deg, #9a3412 0%, #b45309 100%)
+                : @linear-gradient(135deg, #92400e 0%, #78350f 100%)))
+        : (ta.pressed
+            ? @linear-gradient(135deg, #075985 0%, #3730a3 100%)
+            : (ta.has-hover ? Theme.cta-hover-grad : Theme.cta-gradient));
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus
+        ? #ffffff
+        : (warning-mode
+            ? Theme.accent-amber.with-alpha(0.65)
+            : rgba(255, 255, 255, 0.24));
+    drop-shadow-blur: (ta.pressed ? 6px : (ta.has-hover ? 18px : 12px)) * Theme.glow-strength;
+    drop-shadow-offset-y: ta.pressed ? 1px : 2px;
     drop-shadow-color: warning-mode
         ? Theme.accent-amber.with-alpha(0.38)
         : Theme.glow-cyan;
 
-    animate drop-shadow-blur { duration: 140ms; }
+    animate drop-shadow-blur { duration: 120ms; }
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     HorizontalLayout {
         padding-left: compact ? 10px : 14px;
         padding-right: compact ? 10px : 14px;
         spacing: 6px;
         alignment: center;
+
+        if icon-commands != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            VectorIcon {
+                width: compact ? 12px : 14px;
+                height: compact ? 12px : 14px;
+                icon-color: #ffffff;
+                commands: root.icon-commands;
+            }
+        }
 
         Text {
             text: root.text;
@@ -376,27 +603,74 @@ export component GlowButton inherits Rectangle {
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : not-allowed;
-        clicked => { root.clicked(); }
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
+            root.clicked();
+        }
     }
 }
 
 // ── Danger / Destructive Confirm Button ───────────────────────────────────
 export component DangerButton inherits Rectangle {
     in property <string> text;
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
     in property <bool> armed: false;
     in property <bool> compact: false;
     in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
     callback clicked;
+
+    property <string> last-shown-tooltip: "";
+
+    changed tooltip => {
+        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : (root.tooltip != "" ? root.tooltip : root.text);
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) { root.clicked(); }
+    }
 
     horizontal-stretch: 0;
     height: compact ? 27px : 32px;
     border-radius: 9px;
-    opacity: enabled ? 1.0 : 0.48;
+    opacity: enabled ? (ta.pressed ? 0.86 : 1.0) : 0.48;
     background: armed
-        ? #be123c
-        : (ta.has-hover ? Theme.accent-rose.with-alpha(0.24) : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.14 : 0.09));
-    border-width: 1px;
-    border-color: armed ? #fb7185 : Theme.accent-rose.with-alpha(0.42);
+        ? (ta.pressed ? #9f1239 : #be123c)
+        : (ta.pressed
+            ? Theme.accent-rose.with-alpha(0.32)
+            : (ta.has-hover ? Theme.accent-rose.with-alpha(0.24) : Theme.accent-rose.with-alpha(Theme.dark-mode ? 0.14 : 0.09)));
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus
+        ? Theme.accent-rose
+        : (armed ? #fb7185 : Theme.accent-rose.with-alpha(0.42));
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     HorizontalLayout {
         padding-left: compact ? 8px : 12px;
@@ -413,8 +687,21 @@ export component DangerButton inherits Rectangle {
 
     ta := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
+        clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
+            root.clicked();
+        }
     }
 }
 
@@ -422,32 +709,63 @@ export component DangerButton inherits Rectangle {
 export component IconButton inherits Rectangle {
     in property <string> glyph: "";
     in property <string> icon-commands: "";
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
     in property <bool> active: false;
     in property <bool> danger: false;
     in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
     in property <bool> split-shift-click: false;
     in property <length> btn-size: 29px;
     callback clicked;
     callback shift-clicked;
 
     property <bool> pressed-with-shift: false;
+    property <string> last-shown-tooltip: "";
+
+    changed tooltip => {
+        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : root.tooltip;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) { root.clicked(); }
+    }
 
     horizontal-stretch: 0;
     width: btn-size;
     height: btn-size;
     border-radius: 8px;
-    opacity: enabled ? 1.0 : 0.45;
-    background: danger && ta.has-hover
-        ? Theme.accent-rose.with-alpha(0.22)
+    opacity: enabled ? (ta.pressed ? 0.82 : 1.0) : 0.45;
+    background: danger && (ta.has-hover || ta.pressed)
+        ? Theme.accent-rose.with-alpha(ta.pressed ? 0.34 : 0.22)
         : (active
-            ? Theme.accent-cyan.with-alpha(0.20)
-            : (ta.has-hover ? Theme.pill-hover : Theme.pill-bg));
-    border-width: 1px;
-    border-color: danger && ta.has-hover
-        ? Theme.accent-rose.with-alpha(0.48)
-        : (active ? Theme.accent-cyan.with-alpha(0.45) : (ta.has-hover ? Theme.border-strong : Theme.border-card));
+            ? Theme.accent-cyan.with-alpha(ta.pressed ? 0.30 : 0.20)
+            : (ta.pressed ? Theme.pill-hover.darker(0.10) : (ta.has-hover ? Theme.pill-hover : Theme.pill-bg)));
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus
+        ? Theme.accent-cyan
+        : (danger && ta.has-hover
+            ? Theme.accent-rose.with-alpha(0.48)
+            : (active ? Theme.accent-cyan.with-alpha(0.45) : (ta.has-hover ? Theme.border-strong : Theme.border-card)));
 
     animate background, border-color { duration: 110ms; }
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     if icon-commands != "": VectorIcon {
         width: btn-size * 0.50;
@@ -472,12 +790,23 @@ export component IconButton inherits Rectangle {
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : not-allowed;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                 root.pressed-with-shift = ev.modifiers.shift;
             }
         }
         clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
             if (root.split-shift-click && root.pressed-with-shift) {
                 root.shift-clicked();
             } else {
@@ -491,7 +820,28 @@ export component IconButton inherits Rectangle {
 export component GlassSwitch inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
+    in property <string> a11y-label: "";
+    in property <string> tooltip: "";
     callback toggled(bool);
+
+    property <string> last-shown-tooltip: "";
+
+    changed tooltip => {
+        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : root.tooltip;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) { root.toggled(!root.checked); }
+    }
 
     width: 38px;
     height: 21px;
@@ -500,10 +850,23 @@ export component GlassSwitch inherits Rectangle {
     background: checked
         ? @linear-gradient(90deg, #0ea5e9 0%, #2dd4bf 100%)
         : Theme.track-bg;
-    border-width: 1px;
-    border-color: checked ? Theme.accent-cyan.with-alpha(0.55) : Theme.border-card;
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus
+        ? Theme.accent-cyan
+        : (checked ? Theme.accent-cyan.with-alpha(0.55) : Theme.border-card);
 
     animate background { duration: 150ms; }
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     Rectangle {
         x: root.checked ? (parent.width - self.width - 3px) : 3px;
@@ -521,25 +884,67 @@ export component GlassSwitch inherits Rectangle {
     TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : not-allowed;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
         clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
             root.toggled(!root.checked);
         }
     }
 }
 
-// ── Glass Checkbox ────────────────────────────────────────────────────────
+// ── Glass Checkbox (with Shift+Click Range Support) ───────────────────────
 export component GlassCheckbox inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> enabled: true;
+    in property <bool> in-overlay: false;
+    in property <string> a11y-label: "";
     callback toggled(bool);
+    callback toggled-with-shift(bool, bool);
+
+    property <bool> pressed-with-shift: false;
+
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-label: root.a11y-label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.toggled(!root.checked);
+            root.toggled-with-shift(!root.checked, false);
+        }
+    }
 
     width: 18px;
     height: 18px;
     border-radius: 5px;
     opacity: enabled ? 1.0 : 0.48;
     background: checked ? Theme.cta-gradient : Theme.input-bg;
-    border-width: 1px;
-    border-color: checked ? Theme.accent-cyan : Theme.border-strong;
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus
+        ? Theme.accent-cyan
+        : (checked ? Theme.accent-cyan : Theme.border-strong);
+
+    fs := FocusScope {
+        enabled: root.enabled && (!UiFocusState.overlay-active || root.in-overlay);
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.toggled(!root.checked);
+                root.toggled-with-shift(!root.checked, false);
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     if checked: VectorIcon {
         width: 12px;
@@ -552,8 +957,14 @@ export component GlassCheckbox inherits Rectangle {
     TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.pressed-with-shift = ev.modifiers.shift;
+            }
+        }
         clicked => {
             root.toggled(!root.checked);
+            root.toggled-with-shift(!root.checked, root.pressed-with-shift);
         }
     }
 }
@@ -563,6 +974,8 @@ export component GlassSlider inherits Rectangle {
     in property <int> minimum: 1;
     in property <int> maximum: 10;
     in property <int> value: 4;
+    in property <bool> in-overlay: false;
+    in property <string> a11y-label: "";
     callback changed(int);
 
     property <float> ratio: clamp(
@@ -570,8 +983,36 @@ export component GlassSlider inherits Rectangle {
         0.0, 1.0
     );
 
+    accessible-role: slider;
+    accessible-label: root.a11y-label;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: 1;
+    accessible-action-increment => {
+        if (root.value < root.maximum) { root.changed(root.value + 1); }
+    }
+    accessible-action-decrement => {
+        if (root.value > root.minimum) { root.changed(root.value - 1); }
+    }
+
     height: 24px;
     min-width: 110px;
+
+    fs := FocusScope {
+        enabled: !UiFocusState.overlay-active || root.in-overlay;
+        key-pressed(ev) => {
+            if (ev.text == Key.RightArrow || ev.text == Key.UpArrow) {
+                if (root.value < root.maximum) { root.changed(root.value + 1); }
+                return accept;
+            }
+            if (ev.text == Key.LeftArrow || ev.text == Key.DownArrow) {
+                if (root.value > root.minimum) { root.changed(root.value - 1); }
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     // Background track
     Rectangle {
@@ -600,7 +1041,7 @@ export component GlassSlider inherits Rectangle {
         height: 16px;
         border-radius: 8px;
         background: #ffffff;
-        border-width: 2px;
+        border-width: fs.has-focus ? 2.5px : 2px;
         border-color: Theme.accent-cyan;
         drop-shadow-blur: 8px * Theme.glow-strength;
         drop-shadow-color: Theme.glow-cyan;
@@ -644,11 +1085,14 @@ export component GlassTextInput inherits Rectangle {
     in property <bool> monospace: false;
     in property <bool> clearable: true;
     in property <bool> compact: false;
+    in property <bool> invalid: false;
+    in property <bool> in-overlay: false;
     in property <string> leading-icon-commands: "";
     out property <bool> has-focus: inp.has-focus;
     callback edited(string);
     callback accepted(string);
     callback cleared;
+    callback focus-changed(bool);
 
     public function focus-input() {
         inp.focus();
@@ -657,10 +1101,14 @@ export component GlassTextInput inherits Rectangle {
     height: compact ? 30px : 34px;
     border-radius: 9px;
     background: Theme.input-bg;
-    border-width: 1px;
-    border-color: inp.has-focus ? Theme.accent-cyan : Theme.border-card;
-    drop-shadow-blur: inp.has-focus ? (10px * Theme.glow-strength) : 0px;
-    drop-shadow-color: Theme.glow-cyan;
+    border-width: root.invalid ? 1.5px : 1px;
+    border-color: root.invalid
+        ? Theme.accent-rose
+        : (inp.has-focus ? Theme.accent-cyan : Theme.border-card);
+    drop-shadow-blur: root.invalid
+        ? (8px * Theme.glow-strength)
+        : (inp.has-focus ? (10px * Theme.glow-strength) : 0px);
+    drop-shadow-color: root.invalid ? Theme.accent-rose.with-alpha(0.35) : Theme.glow-cyan;
 
     animate border-color { duration: 120ms; }
 
@@ -675,7 +1123,7 @@ export component GlassTextInput inherits Rectangle {
             VectorIcon {
                 width: 14px;
                 height: 14px;
-                icon-color: inp.has-focus ? Theme.accent-cyan : Theme.text-muted;
+                icon-color: root.invalid ? Theme.accent-rose : (inp.has-focus ? Theme.accent-cyan : Theme.text-muted);
                 commands: root.leading-icon-commands;
             }
         }
@@ -700,6 +1148,7 @@ export component GlassTextInput inherits Rectangle {
                 x: 0px;
                 width: parent.width;
                 height: parent.height;
+                enabled: !UiFocusState.overlay-active || root.in-overlay;
                 text <=> root.text;
                 font-size: compact ? 12px : 12.5px;
                 font-family: root.monospace ? Theme.font-mono : "";
@@ -709,9 +1158,11 @@ export component GlassTextInput inherits Rectangle {
                 vertical-alignment: center;
                 single-line: true;
                 input-type: root.is-password ? InputType.password : InputType.text;
+                accessible-placeholder-text: root.placeholder;
 
                 edited => { root.edited(self.text); }
                 accepted => { root.accepted(self.text); }
+                changed has-focus => { root.focus-changed(self.has-focus); }
             }
         }
 
@@ -722,6 +1173,13 @@ export component GlassTextInput inherits Rectangle {
                 height: 20px;
                 border-radius: 10px;
                 background: cta.has-hover ? Theme.pill-hover : transparent;
+                accessible-role: button;
+                accessible-label: Tr.omnibar-clear-title;
+                accessible-action-default => {
+                    root.text = "";
+                    root.edited("");
+                    root.cleared();
+                }
                 Text {
                     text: "×";
                     font-size: 14px;
@@ -748,7 +1206,10 @@ export component GlassTextArea inherits Rectangle {
     in-out property <string> text: "";
     in property <string> placeholder: "";
     in property <bool> monospace: true;
+    in property <bool> in-overlay: false;
+    out property <bool> has-focus: area.has-focus;
     callback edited(string);
+    callback focus-changed(bool);
 
     min-height: 76px;
     border-radius: 10px;
@@ -779,6 +1240,7 @@ export component GlassTextArea inherits Rectangle {
         area := TextInput {
             width: parent.width;
             height: max(parent.height, self.preferred-height + 4px);
+            enabled: !UiFocusState.overlay-active || root.in-overlay;
             text <=> root.text;
             font-size: 11.5px;
             font-family: root.monospace ? Theme.font-mono : "";
@@ -787,7 +1249,9 @@ export component GlassTextArea inherits Rectangle {
             selection-foreground-color: Theme.text-primary;
             single-line: false;
             wrap: word-wrap;
+            accessible-placeholder-text: root.placeholder;
             edited => { root.edited(self.text); }
+            changed has-focus => { root.focus-changed(self.has-focus); }
         }
     }
 }
@@ -802,6 +1266,9 @@ export component ProgressTrack inherits Rectangle {
 
     property <float> clamped: clamp(progress, 0.0, 1.0);
     property <float> pulse-phase: indeterminate ? mod(animation-tick() / 1600ms, 1.0) : 0.0;
+
+    accessible-role: progress-indicator;
+    accessible-value: round(root.clamped * 100) + "%";
 
     height: track-height;
     border-radius: track-height / 2;
@@ -875,23 +1342,148 @@ export component ChunkStrip inherits Rectangle {
     }
 }
 
-// ── Inline Glass Dropdown Selector (PopupWindow + Checkmark Rows) ─────────
+// ── Custom Liquid Glass Vertical Scroll Container (Draggable & Clickable) ─
+export component GlassScrollView inherits Rectangle {
+    in property <length> content-height: 0px;
+    in-out property <length> scroll-y <=> flick.content-y;
+    out property <length> visible-width: flick.width;
+    out property <length> view-height: flick.height;
+
+    changed scroll-y => {
+        TooltipState.hide();
+    }
+
+    property <bool> needs-scroll: content-height > self.height + 2px;
+    property <length> max-scroll: max(1px, content-height - self.height);
+    property <float> scroll-ratio: needs-scroll
+        ? clamp(-flick.content-y / max-scroll, 0.0, 1.0)
+        : 0.0;
+    property <length> thumb-h: needs-scroll
+        ? max(28px, self.height * (self.height / max(self.height, content-height)))
+        : 0px;
+    property <length> travel-h: max(1px, self.height - 8px - thumb-h);
+    property <length> thumb-y: 4px + travel-h * scroll-ratio;
+    property <length> drag-offset: 0px;
+
+    clip: true;
+
+    flick := Flickable {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: max(self.height, root.content-height);
+        interactive: true;
+
+        @children
+    }
+
+    // Interactive scrollbar track & draggable thumb
+    if needs-scroll: Rectangle {
+        x: parent.width - 12px;
+        y: 0px;
+        width: 12px;
+        height: parent.height;
+        background: track-ta.has-hover || track-ta.pressed
+            ? (Theme.dark-mode ? rgba(255, 255, 255, 0.04) : rgba(15, 23, 42, 0.04))
+            : transparent;
+        border-radius: 6px;
+
+        // Visual thumb pill (widens & brightens smoothly on hover/drag)
+        Rectangle {
+            x: parent.width - self.width - 2px;
+            y: root.thumb-y;
+            width: track-ta.has-hover || track-ta.pressed ? 6px : 4px;
+            height: root.thumb-h;
+            border-radius: self.width / 2;
+            background: track-ta.pressed
+                ? Theme.accent-cyan.with-alpha(0.75)
+                : (track-ta.has-hover
+                    ? (Theme.dark-mode ? rgba(255, 255, 255, 0.44) : rgba(15, 23, 42, 0.42))
+                    : (Theme.dark-mode ? rgba(255, 255, 255, 0.24) : rgba(15, 23, 42, 0.24)));
+
+            animate width, background { duration: 110ms; }
+        }
+
+        track-ta := TouchArea {
+            mouse-cursor: pointer;
+
+            function scroll-to-thumb-top(top-y: length) {
+                let r = clamp((top-y - 4px) / root.travel-h, 0.0, 1.0);
+                flick.content-y = -(root.max-scroll * r);
+            }
+
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    if (self.mouse-y >= root.thumb-y && self.mouse-y <= root.thumb-y + root.thumb-h) {
+                        root.drag-offset = self.mouse-y - root.thumb-y;
+                    } else {
+                        root.drag-offset = root.thumb-h / 2;
+                        scroll-to-thumb-top(self.mouse-y - root.drag-offset);
+                    }
+                }
+            }
+
+            moved => {
+                if (self.pressed) {
+                    scroll-to-thumb-top(self.mouse-y - root.drag-offset);
+                }
+            }
+        }
+    }
+}
+
+// ── Inline Glass Dropdown Selector (PopupWindow + Scrollable Checkmark Rows) ─
 export component DropdownCycleButton inherits Rectangle {
     in property <string> current-value: "";
     in property <string> display-label: "";
+    in property <string> tooltip: "";
+    in property <string> a11y-label: "";
     in property <[string]> options: [];
     in property <[string]> option-labels: [];
     in property <bool> compact: false;
+    in property <bool> in-overlay: false;
     in property <length> popup-min-width: 190px;
     callback selected(string);
 
     property <string> shown-text: display-label != "" ? display-label : current-value;
+    property <string> last-shown-tooltip: "";
+
+    changed tooltip => {
+        if (root.last-shown-tooltip != "" && root.tooltip != root.last-shown-tooltip) {
+            TooltipState.hide-if(root.last-shown-tooltip);
+            root.last-shown-tooltip = "";
+        }
+    }
+
+    accessible-role: combobox;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : (root.tooltip != "" ? root.tooltip : root.shown-text);
+    accessible-value: root.shown-text;
+    accessible-expandable: true;
+    accessible-expanded: popup.is-open;
+    accessible-action-expand => {
+        if (root.options.length > 0) { popup.show(); }
+    }
 
     height: compact ? 27px : 32px;
     border-radius: 9px;
     background: popup.is-open ? Theme.pill-hover : (ta.has-hover ? Theme.pill-hover : Theme.input-bg);
-    border-width: 1px;
-    border-color: popup.is-open ? Theme.accent-cyan : (ta.has-hover ? Theme.border-strong : Theme.border-card);
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus
+        ? Theme.accent-cyan
+        : (popup.is-open ? Theme.accent-cyan : (ta.has-hover ? Theme.border-strong : Theme.border-card));
+
+    fs := FocusScope {
+        enabled: !UiFocusState.overlay-active || root.in-overlay;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " " || ev.text == Key.DownArrow) {
+                if (root.options.length > 0) { popup.show(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     HorizontalLayout {
         padding-left: compact ? 9px : 11px;
@@ -923,7 +1515,18 @@ export component DropdownCycleButton inherits Rectangle {
 
     ta := TouchArea {
         mouse-cursor: pointer;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.last-shown-tooltip = root.tooltip;
+                TooltipState.show(root.tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+            } else if (!self.has-hover) {
+                TooltipState.hide-if(root.last-shown-tooltip);
+                root.last-shown-tooltip = "";
+            }
+        }
         clicked => {
+            TooltipState.hide();
+            root.last-shown-tooltip = "";
             if (root.options.length > 0) {
                 popup.show();
             }
@@ -950,16 +1553,15 @@ export component DropdownCycleButton inherits Rectangle {
             drop-shadow-color: Theme.shadow-deep;
             clip: true;
 
-            Flickable {
+            GlassScrollView {
                 x: 5px;
                 y: 5px;
                 width: parent.width - 10px;
                 height: parent.height - 10px;
-                content-width: self.width;
                 content-height: opts-col.preferred-height;
 
                 opts-col := VerticalLayout {
-                    width: parent.width;
+                    width: parent.width - 8px;
                     spacing: 2px;
 
                     for opt[idx] in root.options: Rectangle {
@@ -967,6 +1569,10 @@ export component DropdownCycleButton inherits Rectangle {
                         border-radius: 7px;
                         property <bool> is-cur: opt == root.current-value;
                         property <string> lbl: idx < root.option-labels.length ? root.option-labels[idx] : opt;
+
+                        accessible-role: list-item;
+                        accessible-label: lbl;
+                        accessible-item-selected: is-cur;
 
                         background: is-cur
                             ? Theme.accent-cyan.with-alpha(Theme.dark-mode ? 0.18 : 0.12)
@@ -1011,45 +1617,5 @@ export component DropdownCycleButton inherits Rectangle {
                 }
             }
         }
-    }
-}
-
-// ── Custom Liquid Glass Vertical Scroll Container ─────────────────────────
-export component GlassScrollView inherits Rectangle {
-    in property <length> content-height: 0px;
-    in-out property <length> scroll-y <=> flick.content-y;
-    out property <length> visible-width: flick.width;
-    out property <length> view-height: flick.height;
-
-    property <bool> needs-scroll: content-height > self.height + 2px;
-    property <float> scroll-ratio: needs-scroll
-        ? clamp(-flick.content-y / max(1px, content-height - self.height), 0.0, 1.0)
-        : 0.0;
-    property <length> thumb-h: needs-scroll
-        ? max(28px, self.height * (self.height / max(self.height, content-height)))
-        : 0px;
-
-    clip: true;
-
-    flick := Flickable {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: parent.height;
-        content-width: self.width;
-        content-height: max(self.height, root.content-height);
-        interactive: true;
-
-        @children
-    }
-
-    // Subtle floating translucent scrollbar thumb
-    if needs-scroll: Rectangle {
-        x: parent.width - 6px;
-        y: 4px + (parent.height - 8px - root.thumb-h) * root.scroll-ratio;
-        width: 4px;
-        height: root.thumb-h;
-        border-radius: 2px;
-        background: Theme.dark-mode ? rgba(255, 255, 255, 0.22) : rgba(15, 23, 42, 0.22);
     }
 }

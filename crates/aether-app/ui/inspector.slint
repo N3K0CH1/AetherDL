@@ -8,7 +8,7 @@ import { Tr } from "i18n.slint";
 import { DownloadRow } from "types.slint";
 import {
     GlassSurface, GlassButton, GlowButton, DangerButton, IconButton,
-    GlassTextInput, GlassChip, ProgressTrack, GlassScrollView
+    GlassTextInput, GlassChip, ProgressTrack, GlassScrollView, VectorIcon, UiFocusState
 } from "widgets.slint";
 
 component InspectorBlock inherits Rectangle {
@@ -97,6 +97,7 @@ export component TransferInspector inherits GlassSurface {
         root.input-focus-changed(self.has-input-focus);
     }
 
+    accessible-role: complementary;
     width: 320px;
     corner-radius: Theme.radius-lg;
     surface-bg: Theme.chrome-bg;
@@ -136,6 +137,7 @@ export component TransferInspector inherits GlassSurface {
                 alignment: start;
                 IconButton {
                     btn-size: 28px;
+                    tooltip: Tr.win-close;
                     icon-commands: "M18 6L6 18 M6 6l12 12";
                     clicked => { root.close-inspector(); }
                 }
@@ -259,6 +261,7 @@ export component TransferInspector inherits GlassSurface {
                 if item.error != "": InspectorBlock {
                     label: Tr.inspector-error;
                     error-input := TextInput {
+                        enabled: !UiFocusState.overlay-active;
                         text: item.error;
                         read-only: true;
                         single-line: false;
@@ -273,11 +276,26 @@ export component TransferInspector inherits GlassSurface {
                 // 6. Conditional Archive Encryption
                 if item.password-protected: InspectorBlock {
                     label: Tr.inspector-enc-title;
-                    Text {
-                        text: Tr.inspector-enc-protected;
-                        font-size: 12px;
-                        font-weight: 600;
-                        color: Theme.accent-amber;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            VectorIcon {
+                                width: 13px;
+                                height: 13px;
+                                icon-color: Theme.accent-amber;
+                                commands: "M19 11H5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2z M7 11V7a5 5 0 0 1 10 0v4";
+                            }
+                        }
+                        Text {
+                            text: Tr.inspector-enc-protected;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.accent-amber;
+                            vertical-alignment: center;
+                        }
                     }
                     GlassButton {
                         text: Tr.inspector-enc-set;
@@ -315,6 +333,7 @@ export component TransferInspector inherits GlassSurface {
                 InspectorBlock {
                     label: Tr.inspector-source-url;
                     url-input := TextInput {
+                        enabled: !UiFocusState.overlay-active;
                         text: item.url;
                         read-only: true;
                         single-line: false;
@@ -336,6 +355,7 @@ export component TransferInspector inherits GlassSurface {
                 InspectorBlock {
                     label: Tr.inspector-destination;
                     dest-input := TextInput {
+                        enabled: !UiFocusState.overlay-active;
                         text: item.dest-path != "" ? item.dest-path : (item.save-dir + "/" + item.filename);
                         read-only: true;
                         single-line: false;
@@ -374,6 +394,7 @@ export component TransferInspector inherits GlassSurface {
                             VerticalLayout {
                                 padding: 7px;
                                 sha256-input := TextInput {
+                                    enabled: !UiFocusState.overlay-active;
                                     text: item.sha256;
                                     read-only: true;
                                     single-line: false;
@@ -420,11 +441,11 @@ export component TransferInspector inherits GlassSurface {
                             alignment: stretch;
 
                             Text {
-                                text: "Chunk " + (chunk.id + 1);
+                                text: Tr.inspector-chunk-prefix + " " + (chunk.id + 1);
                                 font-size: 11px;
                                 font-family: Theme.font-mono;
                                 color: Theme.text-secondary;
-                                width: 58px;
+                                width: 64px;
                                 vertical-alignment: center;
                             }
 

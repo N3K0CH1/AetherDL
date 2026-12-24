@@ -44,6 +44,9 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
@@ -55,11 +58,11 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run cargo test (workspace)
+      - name: Run cargo nextest (workspace)
         env:
           AETHER_DISABLE_STARTUP_PROXY_SCAN: "1"
         run: |
-          cargo test --workspace --no-fail-fast
+          cargo nextest run --workspace --no-fail-fast
 
       - name: Verify CLI flags (--version & --help)
         run: |
@@ -79,6 +82,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Install NASM for BoringSSL assembly
         uses: ilammy/setup-nasm@v1
@@ -125,13 +131,13 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "clippy failed" }
 
-      - name: Run cargo test (workspace)
+      - name: Run cargo nextest (workspace)
         shell: pwsh
         env:
           AETHER_DISABLE_STARTUP_PROXY_SCAN: "1"
         run: |
-          cargo test --workspace --no-fail-fast
-          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+          cargo nextest run --workspace --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { throw "cargo nextest failed" }
 
       - name: Verify CLI flags (--version & --help)
         shell: pwsh
@@ -144,12 +150,26 @@ jobs:
           $Ver = $Matches[1]
           cargo build -p aether-app
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-          $VerOut = (& .\target\debug\aether-dl.exe --version 2>&1 | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or $VerOut -notmatch [regex]::Escape($Ver)) {
-            throw "--version failed: '$VerOut' (exit $LASTEXITCODE)"
+          $PrevEap = $ErrorActionPreference
+          try {
+            $ErrorActionPreference = "Continue"
+            $VerOut = (& .\target\debug\aether-dl.exe --version 2>&1 | Out-String).Trim()
+            $VerExit = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $PrevEap
+          }
+          if ($VerExit -ne 0 -or $VerOut -notmatch [regex]::Escape($Ver)) {
+            throw "--version failed: '$VerOut' (exit $VerExit)"
           }
           Write-Host "Verified CLI version: $VerOut"
-          $HelpOut = (& .\target\debug\aether-dl.exe --help 2>&1 | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or -not $HelpOut) {
-            throw "--help failed: '$HelpOut' (exit $LASTEXITCODE)"
+          $PrevEap = $ErrorActionPreference
+          try {
+            $ErrorActionPreference = "Continue"
+            $HelpOut = (& .\target\debug\aether-dl.exe --help 2>&1 | Out-String).Trim()
+            $HelpExit = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $PrevEap
+          }
+          if ($HelpExit -ne 0 -or -not $HelpOut) {
+            throw "--help failed: '$HelpOut' (exit $HelpExit)"
           }

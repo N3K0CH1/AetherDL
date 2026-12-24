@@ -1,0 +1,894 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Portions contributed by flychscake under the MIT License — see LICENSE and NOTICE.
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply to N3K0CH1's work — see NOTICE.
+
+//! Mode C: Single-stream HTTP downloader with Range resume, HTTP 416 handling, transparent
+//! `Content-Encoding` decompression, `Content-Disposition` rename at byte 0, HTML/anti-bot
+//! challenge detection, instant pause/cancel wake, async offloaded disk I/O, and live head/tail
+//! archive encryption inspection.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aether_core::fs_io::{
+    ensure_disk_space, fast_preallocate_async, is_enospc, safe_unlink_async,
+    unique_target_filename, win_long_fs_path,
+};
+use aether_core::quotas::parse_retry_after_header;
+use aether_core::security::is_loopback_url;
+use futures::StreamExt;
+use http::Method;
+use parking_lot::Mutex;
+
+use crate::client::{
+    is_chrome_tls_host, map_wreq_error, parse_content_disposition, parse_content_encoding,
+    parse_content_range, parse_content_range_total, parse_strong_etag,
+    send_with_redirects_guarded, ManagedCookieJar, StreamDecompressor,
+};
+use crate::limiter::SpeedMeter;
+use crate::{NetError, NetResult, HTTP_SLICE_MAX, MAX_CHUNK_RETRIES};
+
+use super::{
+    build_request_headers, check_archive_encryption_and_notify, check_file_tail_encryption_async,
+    extract_user_agent, fire_verdict, make_pooled_client_for_url, read_html_snippet,
+    sleep_interruptible_notify, validate_refreshed_http_url, wait_or_cancel, HttpDownloadOptions,
+    ProgressUpdate, SharedTransferState, StopOrTimeout, SOLO_STALL_TIMEOUT,
+};
+
+const MAX_CAPPED_RANGE_SLICES: u32 = 4096;
+
+pub(super) fn compute_single_stream_range_len(
+    cr_start: u64,
+    cr_end_opt: Option<u64>,
+) -> NetResult<Option<u64>> {
+    if let Some(cr_end) = cr_end_opt
+        && let Some(diff) = cr_end.checked_sub(cr_start)
+    {
+        let len = diff.checked_add(1).ok_or_else(|| {
+            NetError::Other("Invalid Content-Range/Content-Length overflow".into())
+        })?;
+        return Ok(Some(len));
+    }
+    Ok(None)
+}
+
+pub(super) fn compute_single_stream_expected_total(
+    append_mode: bool,
+    written_start: u64,
+    stream_len: u64,
+    cr_total_opt: Option<u64>,
+    cr_range_len: Option<u64>,
+) -> NetResult<u64> {
+    if append_mode && stream_len > 0 {
+        let sum = written_start.checked_add(stream_len).ok_or_else(|| {
+            NetError::Other("Invalid Content-Range/Content-Length overflow".into())
+        })?;
+        Ok(cr_total_opt
+            .filter(|&t| t > 0)
+            .map_or(sum, |cr_tot| cr_tot.max(sum)))
+    } else if let Some(cr_tot) = cr_total_opt.filter(|&t| t > 0) {
+        Ok(cr_tot)
+    } else if append_mode {
+        match cr_range_len {
+            Some(rl) => written_start.checked_add(rl).ok_or_else(|| {
+                NetError::Other("Invalid Content-Range/Content-Length overflow".into())
+            }),
+            None => Ok(0),
+        }
+    } else if stream_len > 0 {
+        Ok(stream_len)
+    } else {
+        Ok(cr_range_len.unwrap_or(0))
+    }
+}
+
+/// Offload `fp.write_all(&wbuf)` to Tokio's blocking pool without reallocating `wbuf`.
+async fn write_buf_blocking(
+    fp_slot: &mut Option<File>,
+    wbuf: &mut Vec<u8>,
+    flush_after: bool,
+) -> NetResult<u64> {
+    if wbuf.is_empty() && !flush_after {
+        return Ok(0);
+    }
+    let mut fp = fp_slot
+        .take()
+        .ok_or_else(|| NetError::Other("Part file handle unavailable".into()))?;
+    let mut owned_buf = std::mem::take(wbuf);
+    let n = owned_buf.len() as u64;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let io_res = if !owned_buf.is_empty() {
+            fp.write_all(&owned_buf)
+                .and_then(|()| if flush_after { fp.flush() } else { Ok(()) })
+        } else if flush_after {
+            fp.flush()
+        } else {
+            Ok(())
+        };
+        owned_buf.clear();
+        (fp, owned_buf, io_res)
+    })
+    .await
+    .map_err(|e| NetError::Other(format!("Disk write join error: {e}")))?;
+
+    let (returned_fp, returned_buf, io_res) = res;
+    *fp_slot = Some(returned_fp);
+    *wbuf = returned_buf;
+
+    if let Err(io_e) = io_res {
+        if is_enospc(&io_e) {
+            return Err(NetError::InsufficientDiskSpace(
+                "Disk became full while writing download".into(),
+            ));
+        }
+        return Err(NetError::Other(format!("Disk write failed: {io_e}")));
+    }
+    Ok(n)
+}
+
+pub(super) async fn run_single_stream_http(
+    opts: &HttpDownloadOptions,
+    state: &Arc<Mutex<SharedTransferState>>,
+    mut url: String,
+    mut extra_headers: HashMap<String, String>,
+    mut part_path: PathBuf,
+    mut supports_range: bool,
+) -> NetResult<()> {
+    let has_verdict = opts.on_preintercept.is_some();
+    let conn_timeout = if has_verdict {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(10)
+    };
+    let use_chrome =
+        opts.prefer_chrome_tls || is_chrome_tls_host(&url) || is_chrome_tls_host(&opts.orig_url);
+    let mut client = make_pooled_client_for_url(
+        &url,
+        &opts.route,
+        conn_timeout,
+        use_chrome,
+        4,
+        extract_user_agent(&extra_headers),
+    )?;
+    let should_stop = || {
+        opts.pause_token.load(Ordering::Relaxed) || opts.cancel_token.load(Ordering::Relaxed)
+    };
+
+    let mut attempt = 0u32;
+    let mut capped_range_slices = 0u32;
+    let mut burst_429 = 0u32;
+    let mut url_refreshed = false;
+    let mut force_no_range = false;
+    let mut caller_no_range = !supports_range && win_long_fs_path(&part_path).exists();
+    let mut range_resets = 0u32;
+    let mut cd_applied = false;
+    // Allocate reusable write buffer ONCE across all single-stream retries/slices
+    let mut wbuf = Vec::with_capacity(HTTP_SLICE_MAX);
+    let mut decoded_scratch = Vec::new();
+
+    loop {
+        if opts.cancel_token.load(Ordering::Relaxed) {
+            return Err(NetError::Cancelled);
+        }
+        if opts.pause_token.load(Ordering::Relaxed) {
+            return Err(NetError::Paused);
+        }
+
+        let (known_total, if_range_val, has_chunks_meta) = {
+            let st = state.lock();
+            if st.supports_range && !caller_no_range {
+                supports_range = true;
+            }
+            let ir = if !st.etag.is_empty() {
+                st.etag.clone()
+            } else {
+                st.last_modified.clone()
+            };
+            (st.total_bytes, ir, !st.chunks.is_empty())
+        };
+
+        let mut existing = if force_no_range || caller_no_range || !supports_range || has_chunks_meta
+        {
+            0
+        } else {
+            fs::metadata(win_long_fs_path(&part_path))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        if known_total > 0 && existing == known_total && !has_chunks_meta {
+            fire_verdict(state, &opts.on_preintercept, true, "ok");
+            return Ok(());
+        }
+        if known_total > 0 && existing > known_total {
+            existing = 0;
+        }
+
+        let mut req_hdrs = build_request_headers(&url, &extra_headers);
+        if existing > 0 {
+            req_hdrs.insert("Range".into(), format!("bytes={existing}-"));
+            if !if_range_val.is_empty() {
+                req_hdrs.insert("If-Range".into(), if_range_val);
+            }
+        }
+        let proxy_url = if is_loopback_url(&url) {
+            None
+        } else {
+            opts.route.proxy_url.clone()
+        };
+
+        let send_res = match wait_or_cancel(
+            send_with_redirects_guarded(
+                &client,
+                Method::GET,
+                &url,
+                &req_hdrs,
+                true,
+                proxy_url.as_deref(),
+                Some(ManagedCookieJar::new()),
+                opts.redirect_hop_guard.as_deref(),
+            ),
+            None,
+            &opts.pause_token,
+            &opts.cancel_token,
+            opts.pause_notify.as_ref(),
+            opts.cancel_notify.as_ref(),
+            None,
+        )
+        .await
+        {
+            StopOrTimeout::Ready(r) => r,
+            StopOrTimeout::Stopped | StopOrTimeout::TimedOut => {
+                return Err(if opts.cancel_token.load(Ordering::Relaxed) {
+                    NetError::Cancelled
+                } else {
+                    NetError::Paused
+                });
+            }
+        };
+
+        let rr = match send_res {
+            Ok(r) => r,
+            Err(e) => {
+                if opts.cancel_token.load(Ordering::Relaxed) {
+                    return Err(NetError::Cancelled);
+                }
+                if opts.pause_token.load(Ordering::Relaxed)
+                    && !e.is_permanent()
+                    && !e.is_proxy_transport()
+                {
+                    return Err(NetError::Paused);
+                }
+                if e.is_permanent() || e.is_proxy_transport() || has_verdict {
+                    return Err(e);
+                }
+                attempt += 1;
+                if attempt > MAX_CHUNK_RETRIES {
+                    return Err(e);
+                }
+                sleep_interruptible_notify(
+                    Duration::from_secs(attempt as u64),
+                    &opts.pause_token,
+                    &opts.cancel_token,
+                    opts.pause_notify.as_ref(),
+                    opts.cancel_notify.as_ref(),
+                    None,
+                )
+                .await;
+                continue;
+            }
+        };
+        if opts.cancel_token.load(Ordering::Relaxed) {
+            return Err(NetError::Cancelled);
+        }
+        if opts.pause_token.load(Ordering::Relaxed) {
+            return Err(NetError::Paused);
+        }
+
+        let status = rr.response.status().as_u16();
+        let hdrs = rr.response.headers();
+
+        // HTTP 416 Range Not Satisfiable
+        if status == 416 && existing > 0 {
+            let tot416 = hdrs
+                .get(http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+                .unwrap_or(known_total);
+            if tot416 > 0 && existing == tot416 {
+                fire_verdict(state, &opts.on_preintercept, true, "ok");
+                return Ok(());
+            }
+            if tot416 > 0 && existing > tot416 {
+                range_resets += 1;
+                if range_resets > 3 {
+                    return Err(NetError::Other(
+                        "Server repeatedly rejected resume range (HTTP 416)".into(),
+                    ));
+                }
+                if safe_unlink_async(&part_path).await.is_err() {
+                    force_no_range = true;
+                }
+                let mut st = state.lock();
+                st.downloaded_bytes = 0;
+                st.total_bytes = tot416;
+                st.etag.clear();
+                st.last_modified.clear();
+                continue;
+            }
+        }
+
+        if status == 509 {
+            let mtl = hdrs.get("x-mega-time-left").and_then(|v| v.to_str().ok());
+            let ra = hdrs
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok());
+            let (wait_s, exact) = parse_retry_after_header(mtl, ra);
+            return Err(NetError::QuotaCooldown {
+                wait_seconds: wait_s,
+                exact,
+                reason: "Host quota / rate limit reached (HTTP 509)".into(),
+            });
+        }
+        if status == 429 {
+            if has_verdict {
+                return Err(NetError::permanent_http(
+                    429,
+                    "HTTP 429 slot busy during pre-intercept",
+                ));
+            }
+            let mtl = hdrs.get("x-mega-time-left").and_then(|v| v.to_str().ok());
+            let ra = hdrs
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok());
+            let (wait_s, exact) = parse_retry_after_header(mtl, ra);
+            if exact && wait_s < 60.0 && burst_429 < 2 {
+                burst_429 += 1;
+                sleep_interruptible_notify(
+                    Duration::from_secs_f64(wait_s),
+                    &opts.pause_token,
+                    &opts.cancel_token,
+                    opts.pause_notify.as_ref(),
+                    opts.cancel_notify.as_ref(),
+                    None,
+                )
+                .await;
+                continue;
+            }
+            return Err(NetError::QuotaCooldown {
+                wait_seconds: if exact { wait_s } else { 300.0 },
+                exact,
+                reason: "Host rate limit reached (HTTP 429)".into(),
+            });
+        }
+
+        if matches!(status, 403 | 410)
+            && !url_refreshed
+            && !has_verdict
+            && let Some(ref refresh_cb) = opts.on_refresh_url
+            && let Some((nu, nh)) = refresh_cb().await
+        {
+            validate_refreshed_http_url(&opts.orig_url, &url, &nu)?;
+            if let Some(ref guard) = opts.redirect_hop_guard {
+                guard(&nu).map_err(NetError::ProxyRequired)?;
+            }
+            let prev_url = std::mem::replace(&mut url, nu);
+            if is_loopback_url(&prev_url) != is_loopback_url(&url) {
+                let use_chrome_next = opts.prefer_chrome_tls
+                    || is_chrome_tls_host(&url)
+                    || is_chrome_tls_host(&opts.orig_url);
+                client = make_pooled_client_for_url(
+                    &url,
+                    &opts.route,
+                    conn_timeout,
+                    use_chrome_next,
+                    4,
+                    extract_user_agent(&nh),
+                )?;
+            }
+            extra_headers = nh;
+            url_refreshed = true;
+            continue;
+        }
+
+        if existing > 0
+            && req_hdrs.contains_key("Range")
+            && !force_no_range
+            && !should_stop()
+            && (matches!(status, 403 | 416) || (status == 503 && attempt >= 2))
+        {
+            force_no_range = true;
+            continue;
+        }
+
+        if status == 407 && proxy_url.is_some() {
+            return Err(NetError::ProxyTransport(
+                "HTTP 407 Proxy Authentication Required".into(),
+            ));
+        }
+        if matches!(status, 400 | 401 | 403 | 404 | 410 | 451) {
+            return Err(NetError::permanent_http(
+                status,
+                format!("HTTP {status} while downloading"),
+            ));
+        }
+        if status >= 400 {
+            if status == 503 && has_verdict {
+                return Err(NetError::permanent_http(
+                    503,
+                    "HTTP 503 slot busy during pre-intercept",
+                ));
+            }
+            attempt += 1;
+            if attempt > MAX_CHUNK_RETRIES {
+                return Err(NetError::Other(format!("HTTP {status} while downloading")));
+            }
+            sleep_interruptible_notify(
+                Duration::from_secs(attempt as u64),
+                &opts.pause_token,
+                &opts.cancel_token,
+                opts.pause_notify.as_ref(),
+                opts.cancel_notify.as_ref(),
+                None,
+            )
+            .await;
+            continue;
+        }
+        if status != 200 && status != 206 {
+            return Err(NetError::Other(format!(
+                "Unexpected HTTP {status} while downloading"
+            )));
+        }
+
+        let raw_cdisp = hdrs
+            .get(http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if opts.expect_file {
+            let ctype = hdrs
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ctype.contains("text/html") && !raw_cdisp.to_ascii_lowercase().contains("attachment")
+            {
+                let (snippet, challenge) = read_html_snippet(rr.response, 4096).await;
+                return Err(NetError::HtmlResponse {
+                    status,
+                    challenge_detected: challenge,
+                    snippet,
+                });
+            }
+        }
+
+        let mut append_mode = false;
+        let mut cr_total_opt: Option<u64> = None;
+        let mut cr_range_len: Option<u64> = None;
+        if status == 206 {
+            let cr = hdrs
+                .get(http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if let Some((cr_start, cr_end_opt, tot_opt)) = parse_content_range(cr) {
+                if existing == 0 && cr_start != 0 {
+                    return Err(NetError::Other(format!(
+                        "Invalid HTTP 206 Content-Range start {cr_start} for fresh transfer"
+                    )));
+                }
+                cr_total_opt = tot_opt;
+                cr_range_len = compute_single_stream_range_len(cr_start, cr_end_opt)?;
+                if existing > 0 {
+                    if let Some(cr_tot) = tot_opt {
+                        if known_total > 0 && cr_tot != known_total {
+                            // Mismatched total below -> reset
+                        } else if cr_start == existing {
+                            append_mode = true;
+                        }
+                    } else if cr_start == existing {
+                        append_mode = true;
+                    }
+                }
+            } else if existing == 0 {
+                return Err(NetError::Other(
+                    "Missing or malformed Content-Range header on HTTP 206 response".into(),
+                ));
+            }
+            if existing > 0 && !append_mode {
+                let cr_mismatch_total = cr_total_opt.unwrap_or(0);
+                range_resets += 1;
+                if range_resets > 3 {
+                    return Err(NetError::Other(
+                        "Server repeatedly returned mismatched Content-Range (HTTP 206)".into(),
+                    ));
+                }
+                if safe_unlink_async(&part_path).await.is_err() {
+                    force_no_range = true;
+                }
+                let mut st = state.lock();
+                st.downloaded_bytes = 0;
+                st.total_bytes = cr_mismatch_total;
+                st.etag.clear();
+                st.last_modified.clear();
+                continue;
+            }
+        }
+
+        let resp_enc = parse_content_encoding(hdrs);
+        let written_start = if append_mode { existing } else { 0 };
+        if append_mode
+            && written_start > 0
+            && resp_enc != crate::client::ContentEncodingKind::Identity
+        {
+            // Cannot feed a mid-stream byte offset into a fresh StreamDecompressor:
+            // treat as non-resumable and restart cleanly from byte 0!
+            range_resets += 1;
+            if range_resets > 3 {
+                return Err(NetError::Other(
+                    "Server repeatedly returned encoded Content-Encoding on resumed Range request"
+                        .into(),
+                ));
+            }
+            let _ = safe_unlink_async(&part_path).await;
+            force_no_range = true;
+            supports_range = false;
+            let mut st = state.lock();
+            st.downloaded_bytes = 0;
+            st.total_bytes = 0;
+            st.supports_range = false;
+            st.etag.clear();
+            st.last_modified.clear();
+            continue;
+        }
+        let mut decompressor = StreamDecompressor::new(resp_enc)?;
+        let is_encoded_stream = decompressor.is_active();
+        let stream_len = if is_encoded_stream {
+            0
+        } else {
+            hdrs.get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let expected_total = if is_encoded_stream {
+            0
+        } else {
+            compute_single_stream_expected_total(
+                append_mode,
+                written_start,
+                stream_len,
+                cr_total_opt,
+                cr_range_len,
+            )?
+        };
+
+        fire_verdict(state, &opts.on_preintercept, true, "ok");
+
+        // Unlink stale .aetherpart BEFORE updating validators, renaming, or checking disk space!
+        let had_stale = !append_mode && win_long_fs_path(&part_path).exists();
+        if had_stale {
+            safe_unlink_async(&part_path)
+                .await
+                .map_err(|e| NetError::Other(format!("Failed to unlink stale part: {e}")))?;
+        }
+        if !append_mode && !win_long_fs_path(&part_path).exists() {
+            caller_no_range = false;
+            force_no_range = false;
+        }
+
+        let resp_etag = hdrs
+            .get(http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_strong_etag)
+            .unwrap_or_default();
+        let resp_lm = hdrs
+            .get(http::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let ar_ok = !is_encoded_stream
+            && (hdrs
+                .get(http::header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_ascii_lowercase().contains("bytes"))
+                .unwrap_or(false)
+                || status == 206);
+
+        {
+            let mut st = state.lock();
+            st.final_url = rr.final_url.clone();
+            if ar_ok {
+                st.supports_range = true;
+                supports_range = true;
+            }
+            if !append_mode && (existing > 0 || had_stale) {
+                st.downloaded_bytes = 0;
+                st.total_bytes = expected_total;
+                st.etag = resp_etag;
+                st.last_modified = resp_lm;
+            } else {
+                if expected_total > 0 && st.total_bytes == 0 {
+                    st.total_bytes = expected_total;
+                }
+                if !resp_etag.is_empty() {
+                    st.etag = resp_etag;
+                }
+                if !resp_lm.is_empty() {
+                    st.last_modified = resp_lm;
+                }
+            }
+        }
+
+        // Dynamic Content-Disposition rename at byte 0
+        if !append_mode
+            && !raw_cdisp.is_empty()
+            && !cd_applied
+            && let Some(cd_name) = parse_content_disposition(&raw_cdisp)
+        {
+            cd_applied = true;
+            let mut st = state.lock();
+            if st.filename != cd_name {
+                let uniq = unique_target_filename(&opts.save_dir, &cd_name);
+                let new_part = aether_core::fs_io::part_path(&opts.save_dir.join(&uniq));
+                st.filename = uniq;
+                st.part_path = new_part.clone();
+                part_path = new_part;
+            }
+        }
+
+        if expected_total > 0 {
+            ensure_disk_space(
+                &opts.save_dir,
+                expected_total,
+                if append_mode { Some(&part_path) } else { None },
+            )
+            .map_err(NetError::InsufficientDiskSpace)?;
+        }
+
+        let mut open_opts = OpenOptions::new();
+        open_opts.create(true).write(true);
+        if append_mode {
+            open_opts.append(true);
+        } else {
+            open_opts.truncate(true);
+        }
+        let fp = open_opts
+            .open(win_long_fs_path(&part_path))
+            .map_err(|e| NetError::Other(format!("Failed to open part file: {e}")))?;
+        if !append_mode && expected_total > 0 {
+            let _ = fast_preallocate_async(&fp, expected_total, true).await;
+        }
+        let mut fp_slot = Some(fp);
+
+        let mut written = written_start;
+        let mut meter = SpeedMeter::new();
+        wbuf.clear();
+        let mut head_buf = Vec::new();
+        let mut enc_checked = written_start > 0;
+        let mut last_flush = Instant::now();
+        let mut last_ui = Instant::now();
+        let mut stream = rr.response.bytes_stream();
+        let mut stream_err: Option<NetError> = None;
+
+        while !should_stop() {
+            let next_item = match wait_or_cancel(
+                stream.next(),
+                Some(SOLO_STALL_TIMEOUT),
+                &opts.pause_token,
+                &opts.cancel_token,
+                opts.pause_notify.as_ref(),
+                opts.cancel_notify.as_ref(),
+                None,
+            )
+            .await
+            {
+                StopOrTimeout::Ready(it) => it,
+                StopOrTimeout::Stopped => break,
+                StopOrTimeout::TimedOut => {
+                    stream_err = Some(NetError::Other(format!(
+                        "HTTP stream stalled ({}s timeout)",
+                        SOLO_STALL_TIMEOUT.as_secs()
+                    )));
+                    break;
+                }
+            };
+            let Some(item) = next_item else {
+                if is_encoded_stream
+                    && let Err(e) = decompressor.finish(&mut wbuf)
+                {
+                    stream_err = Some(e);
+                }
+                break;
+            };
+            if should_stop() {
+                break;
+            }
+            let chunk = match item {
+                Ok(b) => b,
+                Err(e) => {
+                    stream_err = Some(map_wreq_error(e, proxy_url.as_deref()));
+                    break;
+                }
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let data_slice: &[u8] = if is_encoded_stream {
+                decoded_scratch.clear();
+                if let Err(e) = decompressor.push(&chunk, &mut decoded_scratch) {
+                    stream_err = Some(e);
+                    break;
+                }
+                if decoded_scratch.is_empty() {
+                    continue;
+                }
+                &decoded_scratch
+            } else {
+                &chunk
+            };
+
+            opts.limiter
+                .consume_async(data_slice.len() as u64, should_stop)
+                .await;
+            if should_stop() {
+                break;
+            }
+            wbuf.extend_from_slice(data_slice);
+            let thresh = opts
+                .limiter
+                .effective_flush_bytes(written + wbuf.len() as u64);
+            if wbuf.len() >= thresh || last_flush.elapsed() >= Duration::from_millis(100) {
+                if !enc_checked {
+                    let need = 8192usize.saturating_sub(head_buf.len());
+                    head_buf.extend_from_slice(&wbuf[..wbuf.len().min(need)]);
+                }
+                let n = write_buf_blocking(&mut fp_slot, &mut wbuf, false).await?;
+                written += n;
+                last_flush = Instant::now();
+                meter.record(n);
+
+                if !enc_checked && head_buf.len() >= 64 {
+                    let det = check_archive_encryption_and_notify(
+                        state,
+                        &opts.on_encryption_detected,
+                        &head_buf,
+                        &[],
+                        expected_total,
+                    );
+                    if det.is_some() || head_buf.len() >= 8192 {
+                        enc_checked = true;
+                    }
+                }
+                if last_ui.elapsed() >= Duration::from_millis(100) {
+                    last_ui = Instant::now();
+                    let bps = meter.sample();
+                    let eta = if expected_total > written && bps > 1.0 {
+                        ((expected_total - written) as f64 / bps) as u64
+                    } else {
+                        0
+                    };
+                    if let Some(ref cb) = opts.on_progress {
+                        cb(ProgressUpdate {
+                            downloaded_bytes: written,
+                            total_bytes: expected_total,
+                            speed_bps: bps,
+                            eta_seconds: eta,
+                            chunks: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if !wbuf.is_empty() {
+            if !enc_checked {
+                let need = 8192usize.saturating_sub(head_buf.len());
+                head_buf.extend_from_slice(&wbuf[..wbuf.len().min(need)]);
+            }
+            let n = write_buf_blocking(&mut fp_slot, &mut wbuf, true).await?;
+            written += n;
+            meter.record(n);
+            if !enc_checked && head_buf.len() >= 64 {
+                let _ = check_archive_encryption_and_notify(
+                    state,
+                    &opts.on_encryption_detected,
+                    &head_buf,
+                    &[],
+                    expected_total,
+                );
+            }
+        } else {
+            let _ = write_buf_blocking(&mut fp_slot, &mut wbuf, true).await;
+        }
+        drop(fp_slot);
+
+        // Final tail encryption check once transfer finishes (offloaded to spawn_blocking)
+        if !should_stop()
+            && written >= 64
+            && let Ok(rf) = File::open(win_long_fs_path(&part_path))
+        {
+            check_file_tail_encryption_async(
+                Arc::new(rf),
+                written,
+                state,
+                &opts.on_encryption_detected,
+            )
+            .await;
+        }
+
+        {
+            let mut st = state.lock();
+            st.downloaded_bytes = written;
+            if expected_total > 0 {
+                st.total_bytes = expected_total;
+            }
+        }
+
+        if let Some(e) = stream_err {
+            if opts.cancel_token.load(Ordering::Relaxed) {
+                return Err(NetError::Cancelled);
+            }
+            if opts.pause_token.load(Ordering::Relaxed)
+                && !e.is_permanent()
+                && !e.is_proxy_transport()
+            {
+                return Err(NetError::Paused);
+            }
+            if e.is_permanent() || e.is_proxy_transport() {
+                return Err(e);
+            }
+            attempt += 1;
+            if attempt > MAX_CHUNK_RETRIES {
+                return Err(e);
+            }
+            sleep_interruptible_notify(
+                Duration::from_secs(attempt as u64),
+                &opts.pause_token,
+                &opts.cancel_token,
+                opts.pause_notify.as_ref(),
+                opts.cancel_notify.as_ref(),
+                None,
+            )
+            .await;
+            continue;
+        }
+        if should_stop() {
+            return Ok(());
+        }
+        if expected_total > 0 && written < expected_total {
+            if status == 206 && written > written_start {
+                capped_range_slices += 1;
+                if capped_range_slices > MAX_CAPPED_RANGE_SLICES {
+                    return Err(NetError::Other(format!(
+                        "Exceeded maximum capped HTTP 206 range slices ({MAX_CAPPED_RANGE_SLICES}) at {written} / {expected_total} bytes"
+                    )));
+                }
+                attempt = 0;
+                continue;
+            }
+            attempt += 1;
+            if attempt > MAX_CHUNK_RETRIES {
+                return Err(NetError::Other(format!(
+                    "Incomplete HTTP stream ({written} / {expected_total} bytes)"
+                )));
+            }
+            sleep_interruptible_notify(
+                Duration::from_secs(attempt as u64),
+                &opts.pause_token,
+                &opts.cancel_token,
+                opts.pause_notify.as_ref(),
+                opts.cancel_notify.as_ref(),
+                None,
+            )
+            .await;
+            continue;
+        }
+        return Ok(());
+    }
+}

@@ -10,7 +10,7 @@ import {
     UpdateRow, CommandRow, ToastRow, ContextMenuItem, ShortcutRow,
     CapturePillState, SettingsState
 } from "types.slint";
-import { GlassSurface, GlassChip } from "widgets.slint";
+import { GlassSurface, GlassChip, GlassTooltipOverlay, TooltipState, UiFocusState, VectorIcon } from "widgets.slint";
 import { TitleBar } from "titlebar.slint";
 import { Sidebar } from "sidebar.slint";
 import { Omnibar } from "omnibar.slint";
@@ -25,7 +25,7 @@ import {
 } from "overlays.slint";
 
 export {
-    Theme, Tr,
+    Theme, Tr, TooltipState,
     ChunkBarData, DownloadRow, GrabbedRow, QuotaRow, ProxyRow, EngineRow,
     UpdateRow, CommandRow, ToastRow, ContextMenuItem, ShortcutRow,
     CapturePillState, SettingsState
@@ -49,7 +49,7 @@ export component AppWindow inherits Window {
     in-out property <string> active-view: "downloads"; // downloads|grabber|history|quotas|settings
     in-out property <string> active-category: "all";
     in property <string> active-category-label: "";
-    in property <string> app-version: "2.0.0";
+    in property <string> app-version: "2.1.0";
 
     // ── Titlebar & Live Throughput State ──────────────────────────────────
     in property <string> speed-text: "0 B/s";
@@ -93,6 +93,8 @@ export component AppWindow inherits Window {
     in property <int> completed-count: 0;
     in property <int> failed-count: 0;
     in property <bool> clear-done-armed: false;
+    in property <int> downloads-multi-selected-count: 0;
+    in property <string> downloads-multi-selected-label: "";
 
     // ── History View State ────────────────────────────────────────────────
     in property <[DownloadRow]> history-items: [];
@@ -100,6 +102,8 @@ export component AppWindow inherits Window {
     in-out property <string> history-search-query: "";
     in property <string> history-sort-mode: "newest";
     in property <bool> clear-history-armed: false;
+    in property <int> history-multi-selected-count: 0;
+    in property <string> history-multi-selected-label: "";
 
     // ── LinkGrabber State ─────────────────────────────────────────────────
     in property <[GrabbedRow]> grabbed-items: [];
@@ -111,9 +115,11 @@ export component AppWindow inherits Window {
     in property <string> grabber-summary-text: "";
     in property <string> grabber-analyzing-chip: "";
     in property <string> grabber-analyzing-title: "";
+    in property <string> grabber-no-match-desc: "";
     in property <bool> grabber-exceeds-disk: false;
     in property <string> grabber-disk-warning: "";
     in property <bool> grabber-all-selected: false;
+    in property <bool> grabber-filter-active: false;
     in property <bool> grabber-clear-armed: false;
     in-out property <string> grabber-search-query: "";
     in property <string> grabber-batch-quality: "";
@@ -201,6 +207,7 @@ export component AppWindow inherits Window {
     in property <string> capture-modal-hint: "";
     in property <[UpdateRow]> update-rows: [];
     in property <bool> updater-checking: false;
+    in property <bool> updater-busy: false;
     in property <string> updater-status-text: "";
     in property <[EngineRow]> engine-rows: [];
     in property <string> pw-modal-download-id: "";
@@ -214,6 +221,7 @@ export component AppWindow inherits Window {
     in property <string> legal-doc-text: "";
 
     in-out property <string> telemetry-popover: "none"; // none | speed | slots
+    in-out property <length> telemetry-popover-x: 320px;
     in-out property <bool> context-menu-open: false;
     in property <[ContextMenuItem]> context-menu-items: [];
     in property <length> context-menu-x: 0px;
@@ -263,12 +271,20 @@ export component AppWindow inherits Window {
     callback retry-failed-downloads;
     callback reset-download-filters;
     callback select-download(string);
+    callback select-download-modified(string, bool, bool);
+    callback batch-pause-selected;
+    callback batch-resume-selected;
+    callback batch-remove-selected;
+    callback clear-multi-selection;
+    callback list-key-nav(string, bool);
     callback pause-download(string);
     callback resume-download(string);
     callback retry-download(string);
     callback stop-seeding(string);
     callback cancel-download(string, bool);
     callback move-download-to-top(string);
+    callback move-download-up(string);
+    callback move-download-down(string);
     callback force-start-download(string);
     callback open-download-file(string);
     callback open-download-extracted(string);
@@ -305,7 +321,7 @@ export component AppWindow inherits Window {
     callback grabber-set-package-folder(string);
     callback grabber-remove-package(string);
     callback grabber-package-context-menu(string, length, length);
-    callback grabber-toggle-item-select(string, bool);
+    callback grabber-toggle-item-select(string, bool, bool);
     callback grabber-rename-item(string, string);
     callback grabber-select-format(string, string);
     callback grabber-select-container(string, string);
@@ -335,9 +351,12 @@ export component AppWindow inherits Window {
     callback set-card-density(string);
     callback set-notifications(bool);
     callback set-show-speed-graph(bool);
+    callback set-close-to-tray(bool);
+    callback set-minimize-to-tray(bool);
     callback browse-download-dir;
     callback set-download-dir(string);
     callback set-auto-extract(bool);
+    callback set-delete-archive-after-extract(bool);
     callback set-max-concurrent(int);
     callback set-chunks-per-download(int);
     callback set-speed-limit-kbps(int);
@@ -433,10 +452,19 @@ export component AppWindow inherits Window {
             || settings-view.search-has-focus;
     }
 
+    pure function any-text-input-focused() -> bool {
+        return root.any-non-inspector-search-focused()
+            || (root.inspector-open && root.inspector-had-focus)
+            || root.focused-card-error-id != ""
+            || root.focused-grabber-item-id != ""
+            || (root.active-view == "settings" && settings-view.any-input-focused);
+    }
+
     public function restore-key-focus() {
         root.inspector-had-focus = false;
         root.focused-card-error-id = "";
         root.focused-grabber-item-id = "";
+        settings-view.reset-input-focus();
         key-scope.focus();
     }
 
@@ -481,7 +509,21 @@ export component AppWindow inherits Window {
         else if (root.active-view == "settings") { settings-view.focus-search(); }
     }
 
-    property <bool> is-narrow: root.width < 1060px;
+    // Docked Inspector requires >= 1220px so card metadata is never crushed on narrower windows
+    property <bool> is-narrow: root.width < 1220px;
+    property <bool> any-modal-or-palette-open: root.active-modal != "none" || root.command-palette-open;
+
+    changed any-modal-or-palette-open => {
+        UiFocusState.overlay-active = self.any-modal-or-palette-open;
+        TooltipState.hide();
+    }
+    changed active-view => { TooltipState.hide(); }
+    changed active-category => { TooltipState.hide(); }
+    changed active-modal => { TooltipState.hide(); }
+    changed command-palette-open => { TooltipState.hide(); }
+    changed telemetry-popover => { TooltipState.hide(); }
+    changed context-menu-open => { TooltipState.hide(); }
+    changed inspector-open => { TooltipState.hide(); }
 
     changed is-narrow => {
         if (root.inspector-open) {
@@ -494,12 +536,14 @@ export component AppWindow inherits Window {
         - 30px);
 
     // ═══════════════════════════════════════════════════════════════════════
-    // AURORA AMBIENT BACKDROP LAYER (4 Soft Radial Glow Orbs)
+    // AURORA AMBIENT BACKDROP LAYER (4 Soft Radial Glow Orbs + Subtle Outer Frame)
     // ═══════════════════════════════════════════════════════════════════════
     Rectangle {
         width: 100%;
         height: 100%;
         background: Theme.bg-base;
+        border-width: Theme.is-maximized ? 0px : 1px;
+        border-color: Theme.border-chrome;
         clip: true;
 
         // Orb 1: Cyan top-left halo
@@ -576,6 +620,15 @@ export component AppWindow inherits Window {
         capture-key-pressed(ev) => {
             // Complete 6-step Escape priority stack
             if (ev.text == Key.Escape) {
+                TooltipState.hide();
+                // 0. If user is editing an inline LinkGrabber filename, let TextInput cancel & revert it!
+                if (root.focused-grabber-item-id != ""
+                    && root.active-modal == "none"
+                    && !root.command-palette-open
+                    && !root.context-menu-open
+                    && root.telemetry-popover == "none") {
+                    return reject;
+                }
                 // 1. Dismiss drag-and-drop overlay
                 if (root.is-dragging-files) {
                     root.is-dragging-files = false;
@@ -631,6 +684,11 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // Keep Tab focus trapped inside Command Palette when open
+            if (root.command-palette-open && (ev.text == Key.Tab || ev.text == Key.Backtab)) {
+                return accept;
+            }
+
             // Ctrl+Q always quits cleanly
             if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "q" || ev.text == "Q")) {
                 root.quit-app();
@@ -676,8 +734,19 @@ export component AppWindow inherits Window {
                         return accept;
                     }
                     if ((ev.text == "v" || ev.text == "V") && ev.modifiers.shift) {
-                        root.paste-and-grab();
-                        return accept;
+                        if (!root.any-text-input-focused()) {
+                            root.paste-and-grab();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    if ((ev.text == "a" || ev.text == "A") && !ev.modifiers.shift) {
+                        if (!root.any-text-input-focused()
+                            && (root.active-view == "downloads" || root.active-view == "history" || root.active-view == "grabber")) {
+                            root.list-key-nav("select_all", false);
+                            return accept;
+                        }
+                        return reject;
                     }
                     if (ev.text == "b" || ev.text == "B") { root.open-modal("batch"); return accept; }
                     if (ev.text == "i" || ev.text == "I") { root.open-import-dialog(); return accept; }
@@ -700,8 +769,9 @@ export component AppWindow inherits Window {
         }
 
         key-pressed(ev) => {
-            // `?` and `/` shortcuts when no text input has consumed them and no overlay is open
+            // Unmodified shortcuts & list keyboard navigation when no text input (including read-only) is focused
             if (!ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta
+                && !root.any-text-input-focused()
                 && root.active-modal == "none"
                 && !root.command-palette-open
                 && root.telemetry-popover == "none"
@@ -713,6 +783,28 @@ export component AppWindow inherits Window {
                 if (ev.text == "/") {
                     root.focus-active-search();
                     return accept;
+                }
+                if (root.active-view == "downloads" || root.active-view == "history" || root.active-view == "grabber") {
+                    if (ev.text == Key.UpArrow) {
+                        root.list-key-nav("up", ev.modifiers.shift);
+                        return accept;
+                    }
+                    if (ev.text == Key.DownArrow) {
+                        root.list-key-nav("down", ev.modifiers.shift);
+                        return accept;
+                    }
+                    if (ev.text == Key.Return) {
+                        root.list-key-nav("enter", ev.modifiers.shift);
+                        return accept;
+                    }
+                    if (ev.text == " ") {
+                        root.list-key-nav("space", ev.modifiers.shift);
+                        return accept;
+                    }
+                    if (ev.text == Key.Delete) {
+                        root.list-key-nav("delete", ev.modifiers.shift);
+                        return accept;
+                    }
                 }
             }
             return reject;
@@ -884,6 +976,8 @@ export component AppWindow inherits Window {
                             completed-count: root.completed-count;
                             failed-count: root.failed-count;
                             clear-done-armed: root.clear-done-armed;
+                            multi-selected-count: root.downloads-multi-selected-count;
+                            multi-selected-label: root.downloads-multi-selected-label;
 
                             set-status-filter(s)    => { root.set-downloads-status-filter(s); }
                             clear-category-filter   => { root.select-category("all"); }
@@ -901,13 +995,19 @@ export component AppWindow inherits Window {
                                 root.open-command-palette();
                                 cmd-overlay.focus-search();
                             }
-                            select-download(id)        => { root.select-download(id); }
+                            batch-pause-selected       => { root.batch-pause-selected(); }
+                            batch-resume-selected      => { root.batch-resume-selected(); }
+                            batch-remove-selected      => { root.batch-remove-selected(); }
+                            clear-multi-selection      => { root.clear-multi-selection(); }
+                            select-download(id, c, s)  => { root.select-download-modified(id, c, s); }
                             pause-download(id)         => { root.pause-download(id); }
                             resume-download(id)        => { root.resume-download(id); }
                             retry-download(id)         => { root.retry-download(id); }
                             stop-seeding(id)           => { root.stop-seeding(id); }
                             cancel-download(id, skip)  => { root.cancel-download(id, skip); }
                             move-to-top(id)            => { root.move-download-to-top(id); }
+                            move-up(id)                => { root.move-download-up(id); }
+                            move-down(id)              => { root.move-download-down(id); }
                             open-file(id)              => { root.open-download-file(id); }
                             open-extracted(id)         => { root.open-download-extracted(id); }
                             open-folder(id)            => { root.open-download-folder(id); }
@@ -941,9 +1041,11 @@ export component AppWindow inherits Window {
                             summary-text: root.grabber-summary-text;
                             analyzing-chip-text: root.grabber-analyzing-chip;
                             analyzing-empty-title: root.grabber-analyzing-title;
+                            no-match-desc: root.grabber-no-match-desc;
                             exceeds-disk-space: root.grabber-exceeds-disk;
                             disk-warning-text: root.grabber-disk-warning;
                             all-selected: root.grabber-all-selected;
+                            filter-active: root.grabber-filter-active;
                             clear-armed: root.grabber-clear-armed;
                             search-query <=> root.grabber-search-query;
                             batch-quality: root.grabber-batch-quality;
@@ -967,7 +1069,7 @@ export component AppWindow inherits Window {
                             remove-package(p)                => { root.grabber-remove-package(p); }
                             open-package-context-menu(p,x,y) => { root.grabber-package-context-menu(p, x, y); }
 
-                            toggle-item-select(id, v)         => { root.grabber-toggle-item-select(id, v); }
+                            toggle-item-select(id, v, sh)     => { root.grabber-toggle-item-select(id, v, sh); }
                             rename-item(id, n)                => { root.grabber-rename-item(id, n); }
                             select-item-format(id, f)         => { root.grabber-select-format(id, f); }
                             select-item-container(id, c)      => { root.grabber-select-container(id, c); }
@@ -1010,6 +1112,8 @@ export component AppWindow inherits Window {
                             search-query <=> root.history-search-query;
                             sort-mode: root.history-sort-mode;
                             clear-history-armed: root.clear-history-armed;
+                            multi-selected-count: root.history-multi-selected-count;
+                            multi-selected-label: root.history-multi-selected-label;
 
                             clear-category-filter      => { root.select-category("all"); }
                             search-changed(q)          => { root.history-search-changed(q); }
@@ -1017,7 +1121,9 @@ export component AppWindow inherits Window {
                             open-download-dir          => { root.open-download-dir(); }
                             clear-history              => { root.clear-history(); }
                             reset-filters              => { root.select-category("all"); root.history-search-query = ""; root.history-search-changed(""); }
-                            select-item(id)            => { root.select-download(id); }
+                            batch-remove-selected      => { root.batch-remove-selected(); }
+                            clear-multi-selection      => { root.clear-multi-selection(); }
+                            select-item(id, c, s)      => { root.select-download-modified(id, c, s); }
                             open-file(id)              => { root.open-download-file(id); }
                             open-folder(id)            => { root.open-download-folder(id); }
                             open-extracted(id)         => { root.open-download-extracted(id); }
@@ -1058,6 +1164,7 @@ export component AppWindow inherits Window {
                             width: parent.width;
                             height: parent.height;
                             pane-width: root.pane-width;
+                            app-version: root.app-version;
                             settings <=> root.settings;
                             active-category <=> root.settings-category;
                             search-query <=> root.settings-search-query;
@@ -1103,9 +1210,12 @@ export component AppWindow inherits Window {
                             set-card-density(d)           => { root.set-card-density(d); }
                             set-notifications(v)          => { root.set-notifications(v); }
                             set-show-speed-graph(v)       => { root.set-show-speed-graph(v); }
+                            set-close-to-tray(v)          => { root.set-close-to-tray(v); }
+                            set-minimize-to-tray(v)       => { root.set-minimize-to-tray(v); }
                             browse-download-dir           => { root.browse-download-dir(); }
                             set-download-dir(d)           => { root.set-download-dir(d); }
                             set-auto-extract(v)           => { root.set-auto-extract(v); }
+                            set-delete-archive-after-extract(v) => { root.set-delete-archive-after-extract(v); }
                             set-max-concurrent(n)         => { root.set-max-concurrent(n); }
                             set-chunks-per-download(n)    => { root.set-chunks-per-download(n); }
                             set-speed-limit-text(s)       => { root.set-speed-limit-text(s); }
@@ -1170,7 +1280,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // ── Bottom Glass Telemetry Bar (responsive at 860px) ──
+                    // ── Bottom Glass Telemetry Bar (responsive at 860px & docked inspector) ──
                     GlassSurface {
                         height: 32px;
                         corner-radius: 10px;
@@ -1178,29 +1288,31 @@ export component AppWindow inherits Window {
                         surface-border: Theme.border-chrome;
                         show-specular: false;
 
+                        property <bool> compact-bar: root.pane-width < 760px;
+
                         HorizontalLayout {
-                            padding-left: root.width < 920px ? 8px : 12px;
-                            padding-right: root.width < 920px ? 8px : 12px;
-                            spacing: root.width < 920px ? 5px : 8px;
+                            padding-left: compact-bar ? 8px : 12px;
+                            padding-right: compact-bar ? 8px : 12px;
+                            spacing: compact-bar ? 4px : 8px;
                             alignment: stretch;
 
                             // Left telemetry segments
                             HorizontalLayout {
                                 min-width: 0px;
                                 horizontal-stretch: 1;
-                                spacing: root.width < 920px ? 5px : 8px;
+                                spacing: compact-bar ? 4px : 8px;
                                 alignment: start;
 
                                 // Free Disk
                                 if root.width >= 920px: Text {
                                     text: root.telemetry-disk-text;
-                                    font-size: 11px;
+                                    font-size: compact-bar ? 10px : 11px;
                                     font-family: Theme.font-mono;
                                     color: Theme.text-secondary;
                                     vertical-alignment: center;
                                 }
 
-                                if root.width >= 920px: Text { text: "•"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                                if root.width >= 920px: Text { text: "•"; font-size: compact-bar ? 10px : 11px; color: Theme.text-muted; vertical-alignment: center; }
 
                                 // Slots (clickable popover)
                                 Rectangle {
@@ -1209,11 +1321,11 @@ export component AppWindow inherits Window {
                                     border-radius: 6px;
                                     background: slt-ta.has-hover ? Theme.pill-hover : transparent;
                                     HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
+                                        padding-left: 3px;
+                                        padding-right: 3px;
                                         Text {
                                             text: root.telemetry-slots-text;
-                                            font-size: 11px;
+                                            font-size: compact-bar ? 10px : 11px;
                                             font-weight: 600;
                                             font-family: Theme.font-mono;
                                             color: Theme.accent-cyan;
@@ -1222,16 +1334,25 @@ export component AppWindow inherits Window {
                                     }
                                     slt-ta := TouchArea {
                                         mouse-cursor: pointer;
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                TooltipState.show(Tr.telemetry-slots-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                            } else {
+                                                TooltipState.hide-if(Tr.telemetry-slots-title);
+                                            }
+                                        }
                                         clicked => {
+                                            TooltipState.hide();
                                             titlebar.close-all-menus();
                                             root.context-menu-open = false;
+                                            root.telemetry-popover-x = self.absolute-position.x;
                                             root.telemetry-popover = root.telemetry-popover == "slots" ? "none" : "slots";
                                             root.restore-key-focus();
                                         }
                                     }
                                 }
 
-                                Text { text: "•"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                                Text { text: "•"; font-size: compact-bar ? 10px : 11px; color: Theme.text-muted; vertical-alignment: center; }
 
                                 // Speed Limit (clickable popover)
                                 Rectangle {
@@ -1240,11 +1361,11 @@ export component AppWindow inherits Window {
                                     border-radius: 6px;
                                     background: lim-ta.has-hover ? Theme.pill-hover : transparent;
                                     HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
+                                        padding-left: 3px;
+                                        padding-right: 3px;
                                         Text {
                                             text: root.telemetry-limit-text;
-                                            font-size: 11px;
+                                            font-size: compact-bar ? 10px : 11px;
                                             font-weight: 600;
                                             font-family: Theme.font-mono;
                                             color: Theme.accent-cyan;
@@ -1253,16 +1374,25 @@ export component AppWindow inherits Window {
                                     }
                                     lim-ta := TouchArea {
                                         mouse-cursor: pointer;
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                TooltipState.show(Tr.telemetry-speed-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                            } else {
+                                                TooltipState.hide-if(Tr.telemetry-speed-title);
+                                            }
+                                        }
                                         clicked => {
+                                            TooltipState.hide();
                                             titlebar.close-all-menus();
                                             root.context-menu-open = false;
+                                            root.telemetry-popover-x = self.absolute-position.x;
                                             root.telemetry-popover = root.telemetry-popover == "speed" ? "none" : "speed";
                                             root.restore-key-focus();
                                         }
                                     }
                                 }
 
-                                if root.telemetry-proxy-text != "": Text { text: "•"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                                if root.telemetry-proxy-text != "": Text { text: "•"; font-size: compact-bar ? 10px : 11px; color: Theme.text-muted; vertical-alignment: center; }
 
                                 if root.telemetry-proxy-text != "": Rectangle {
                                     horizontal-stretch: 0;
@@ -1270,11 +1400,11 @@ export component AppWindow inherits Window {
                                     border-radius: 6px;
                                     background: px-ta.has-hover ? Theme.pill-hover : transparent;
                                     HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
+                                        padding-left: 3px;
+                                        padding-right: 3px;
                                         Text {
                                             text: root.telemetry-proxy-text;
-                                            font-size: 11px;
+                                            font-size: compact-bar ? 10px : 11px;
                                             font-weight: 600;
                                             font-family: Theme.font-mono;
                                             color: Theme.accent-emerald;
@@ -1284,14 +1414,22 @@ export component AppWindow inherits Window {
                                     }
                                     px-ta := TouchArea {
                                         mouse-cursor: pointer;
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                TooltipState.show(Tr.telemetry-proxy-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                            } else {
+                                                TooltipState.hide-if(Tr.telemetry-proxy-title);
+                                            }
+                                        }
                                         clicked => {
+                                            TooltipState.hide();
                                             root.settings-category = "network";
                                             root.select-view("settings");
                                         }
                                     }
                                 }
 
-                                if root.telemetry-debrid-text != "" && root.width >= 960px: Text { text: "•"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                                if root.telemetry-debrid-text != "" && root.width >= 960px: Text { text: "•"; font-size: compact-bar ? 10px : 11px; color: Theme.text-muted; vertical-alignment: center; }
 
                                 if root.telemetry-debrid-text != "" && root.width >= 960px: Rectangle {
                                     horizontal-stretch: 0;
@@ -1299,11 +1437,22 @@ export component AppWindow inherits Window {
                                     border-radius: 6px;
                                     background: deb-ta.has-hover ? Theme.pill-hover : transparent;
                                     HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
+                                        padding-left: 3px;
+                                        padding-right: 3px;
+                                        spacing: 4px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            VectorIcon {
+                                                width: 11px;
+                                                height: 11px;
+                                                icon-color: Theme.accent-purple;
+                                                commands: "M13 2L3 14h9l-1 8 10-12h-9l1-8z";
+                                            }
+                                        }
                                         Text {
                                             text: root.telemetry-debrid-text;
-                                            font-size: 11px;
+                                            font-size: compact-bar ? 10px : 11px;
                                             font-weight: 600;
                                             font-family: Theme.font-mono;
                                             color: Theme.accent-purple;
@@ -1312,7 +1461,15 @@ export component AppWindow inherits Window {
                                     }
                                     deb-ta := TouchArea {
                                         mouse-cursor: pointer;
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                TooltipState.show(Tr.telemetry-debrid-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                            } else {
+                                                TooltipState.hide-if(Tr.telemetry-debrid-title);
+                                            }
+                                        }
                                         clicked => {
+                                            TooltipState.hide();
                                             root.settings-category = "integrations";
                                             root.select-view("settings");
                                         }
@@ -1323,7 +1480,7 @@ export component AppWindow inherits Window {
                             // Right telemetry segments (cooldowns + app version)
                             HorizontalLayout {
                                 horizontal-stretch: 0;
-                                spacing: 8px;
+                                spacing: compact-bar ? 5px : 8px;
                                 alignment: end;
 
                                 if root.telemetry-cooldown-text != "": Rectangle {
@@ -1332,11 +1489,11 @@ export component AppWindow inherits Window {
                                     border-radius: 6px;
                                     background: cd-ta.has-hover ? Theme.accent-amber.with-alpha(0.16) : transparent;
                                     HorizontalLayout {
-                                        padding-left: 5px;
-                                        padding-right: 5px;
+                                        padding-left: compact-bar ? 3px : 5px;
+                                        padding-right: compact-bar ? 3px : 5px;
                                         Text {
                                             text: root.telemetry-cooldown-text;
-                                            font-size: 11px;
+                                            font-size: compact-bar ? 10px : 11px;
                                             font-weight: 700;
                                             font-family: Theme.font-mono;
                                             color: Theme.accent-amber;
@@ -1345,7 +1502,14 @@ export component AppWindow inherits Window {
                                     }
                                     cd-ta := TouchArea {
                                         mouse-cursor: pointer;
-                                        clicked => { root.select-view("quotas"); }
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                TooltipState.show(Tr.telemetry-quota-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                            } else {
+                                                TooltipState.hide-if(Tr.telemetry-quota-title);
+                                            }
+                                        }
+                                        clicked => { TooltipState.hide(); root.select-view("quotas"); }
                                     }
                                 }
 
@@ -1355,11 +1519,11 @@ export component AppWindow inherits Window {
                                     border-radius: 6px;
                                     background: ver-ta.has-hover ? Theme.pill-hover : transparent;
                                     HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
+                                        padding-left: compact-bar ? 3px : 4px;
+                                        padding-right: compact-bar ? 3px : 4px;
                                         Text {
                                             text: "AetherDL v" + root.app-version;
-                                            font-size: 11px;
+                                            font-size: compact-bar ? 10px : 11px;
                                             font-family: Theme.font-mono;
                                             color: Theme.text-muted;
                                             vertical-alignment: center;
@@ -1477,6 +1641,7 @@ export component AppWindow inherits Window {
             width: 100%;
             height: 100%;
             active-popover: root.telemetry-popover;
+            anchor-x: root.telemetry-popover-x;
             current-speed-limit-kbps: root.settings.speed-limit-kbps;
             current-max-slots: root.settings.max-concurrent;
 
@@ -1552,6 +1717,7 @@ export component AppWindow inherits Window {
             capture-hint: root.capture-modal-hint;
             updates: root.update-rows;
             updater-checking: root.updater-checking;
+            updater-busy: root.updater-busy;
             updater-status-text: root.updater-status-text;
             engines: root.engine-rows;
             pw-modal-download-id: root.pw-modal-download-id;
@@ -1581,6 +1747,12 @@ export component AppWindow inherits Window {
 
         // 7. Full-Window Drag-and-Drop Overlay
         if root.is-dragging-files: DragDropOverlay {
+            width: 100%;
+            height: 100%;
+        }
+
+        // 8. Window-Level Hover Tooltip Overlay (Non-Interactive)
+        GlassTooltipOverlay {
             width: 100%;
             height: 100%;
         }
@@ -1683,8 +1855,9 @@ export component AppWindow inherits Window {
 // NATIVE SYSTEM TRAY ICON COMPONENT (Slint 1.19 SystemTrayIcon)
 // ═══════════════════════════════════════════════════════════════════════════
 export component AppTray inherits SystemTrayIcon {
+    in-out property <string> tray-tooltip: "AetherDL";
     icon: @image-url("../../../assets/icons/64.png");
-    tooltip: "AetherDL";
+    tooltip: root.tray-tooltip;
     title: "AetherDL";
 
     callback show-window;

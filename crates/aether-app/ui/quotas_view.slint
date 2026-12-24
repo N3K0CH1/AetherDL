@@ -86,6 +86,7 @@ component QuotaHostCard inherits GlassCard {
                     alignment: center;
                     GlassChip {
                         text: Tr.quotas-global-cap;
+                        tooltip: Tr.quotas-global-cap-tip;
                         tone: "neutral";
                     }
                 }
@@ -270,6 +271,8 @@ export component QuotasView inherits VerticalLayout {
                     horizontal-stretch: 0;
                     GlassSwitch {
                         checked: root.auto-resume;
+                        a11y-label: Tr.quotas-auto-resume;
+                        tooltip: Tr.quotas-auto-resume-title;
                         toggled(v) => { root.toggle-auto-resume(v); }
                     }
                 }

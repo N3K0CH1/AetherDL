@@ -26,7 +26,7 @@ pub use aether_core::models::{
 };
 pub use aether_core::quotas::{HostQuotaCard, QuotaSnapshot, RouteCooldownEntry};
 pub use aether_net::reconnect::ReconnectResult;
-pub use aether_net::updater::UpdateCheckReport;
+pub use aether_net::updater::{UpdateCheckReport, UpdateProgressCallback};
 pub use aether_resolvers::debrid::DebridAccountStatus;
 pub use manager::AetherEngine;
 pub use worker::{MAX_ROTATING_PROXY_CIRCUITS, MAX_ROUTE_FAILOVER_HOPS};

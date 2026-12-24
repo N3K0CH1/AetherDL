@@ -1,0 +1,2747 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+//! Reactive UI Controller bridging `AetherEngine` with Slint's `AppWindow` and `AppTray`.
+//! Organized into modular submodules for window/tray/geometry, downloads/history/multi-select,
+//! LinkGrabber/thumbnails, settings, overlays/updater/context-menus, and unit tests.
+
+mod downloads;
+mod grabber;
+mod overlays;
+mod settings;
+mod window;
+
+pub use window::restore_window_geometry;
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aether_capture::CaptureActivity;
+use aether_core::models::{
+    new_short_id, AppSettings, DownloadItem, DownloadStatus, EngineStatusRow, ProxySummary,
+    ProxyUiStatus,
+};
+use aether_core::platform::{open_external_url, open_path};
+use aether_core::APP_VERSION;
+use aether_engine::{AetherEngine, EngineEvent, EngineSnapshot, GrabberSnapshot};
+use aether_i18n::Translator;
+use parking_lot::Mutex;
+use slint::winit_030::WinitWindowAccessor;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use tokio::runtime::Handle as TokioHandle;
+use tokio::sync::{mpsc, oneshot, Semaphore};
+use tracing::{debug, warn};
+
+use crate::clipboard::ClipboardHandle;
+use crate::i18n_sync::{apply_translations, apply_tray_translations};
+use crate::models_bridge::{
+    build_command_palette_items, build_context_menu_for_stage, build_shortcuts_rows,
+    capture_activity_to_pill, compute_settings_search_matches, format_bytes, format_limit_kbps,
+    format_speed, proxy_ui_to_row, quota_snapshot_to_rows, settings_to_slint,
+};
+use crate::sparkline::render_sparkline;
+use crate::{
+    AppTray, AppWindow, ChunkBarData, DownloadRow, GrabbedRow, QuotaRow, Theme, ToastRow, Tr,
+};
+
+pub(super) const CONFIRM_DISARM_SECS: u64 = 4;
+pub(super) const TOAST_AUTO_DISMISS_SECS: u64 = 5;
+pub(super) const MAX_EPHEMERAL_TOASTS: usize = 4;
+pub(super) const MAX_ACTIVE_TOASTS: usize = 6;
+
+pub(super) type DbJob = Box<dyn FnOnce(&Arc<AetherEngine>) + Send>;
+
+thread_local! {
+    /// Holds the live `AppTray` instance on the main UI thread so tray menu i18n updates,
+    /// dynamic throughput tooltips, and clean hide-on-quit work without cross-thread `Rc` issues.
+    pub(super) static ACTIVE_TRAY: RefCell<Option<AppTray>> = const { RefCell::new(None) };
+
+    /// Persistent `VecModel<GrabbedRow>` bound once to `AppWindow.grabbed-items` and mutated
+    /// in place on `GrabberUpdated` so active inline edits and format popups are preserved.
+    pub(super) static GRABBER_MODEL: RefCell<Option<Rc<VecModel<GrabbedRow>>>> = const { RefCell::new(None) };
+
+    /// Persistent `VecModel<DownloadRow>` bound once to `AppWindow.downloads` and mutated
+    /// in place on `DownloadsUpdated` so progress animations, hover/click states, and error
+    /// text selection are preserved across 500ms telemetry ticks.
+    pub(super) static DOWNLOADS_MODEL: RefCell<Option<Rc<VecModel<DownloadRow>>>> = const { RefCell::new(None) };
+
+    /// Persistent `VecModel<DownloadRow>` bound once to `AppWindow.history-items` and mutated
+    /// in place so completed history cards preserve stable widget identity across updates.
+    pub(super) static HISTORY_MODEL: RefCell<Option<Rc<VecModel<DownloadRow>>>> = const { RefCell::new(None) };
+
+    /// Persistent `VecModel<QuotaRow>` bound once to `AppWindow.quotas` and mutated in place
+    /// so quota cards preserve hover/click states across 500ms updates.
+    pub(super) static QUOTAS_MODEL: RefCell<Option<Rc<VecModel<QuotaRow>>>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum CtxTarget {
+    Download { id: String, is_history: bool },
+    GrabberItem(String),
+    GrabberPackage(String),
+    Stage,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct UiToast {
+    pub(super) id: String,
+    pub(super) kind: String,
+    pub(super) title: String,
+    pub(super) message: String,
+    pub(super) persistent: bool,
+    pub(super) action_hint: String,
+    pub(super) action_route: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum ConfirmKey {
+    ClearDone,
+    ClearHistory,
+    ClearGrabber,
+    ClearPasswords,
+    ClearProxies,
+    ActiveCancel,
+    InspectorDelete,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ArmedEntry {
+    pub(super) armed: bool,
+    pub(super) target_id: Option<String>,
+    pub(super) token: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SparklineKey {
+    pub(super) samples_bits: Vec<u64>,
+    pub(super) dark_mode: bool,
+    pub(super) glow_bits: u32,
+}
+
+impl SparklineKey {
+    pub(super) fn from_inputs(samples: &[f64], dark_mode: bool, glow_strength: f32) -> Self {
+        Self {
+            samples_bits: samples.iter().map(|v| v.to_bits()).collect(),
+            dark_mode,
+            glow_bits: glow_strength.to_bits(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingWindowGeometry {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) x: Option<i32>,
+    pub(super) y: Option<i32>,
+    pub(super) maximized: bool,
+}
+
+pub(super) struct UiState {
+    pub(super) cached_translator: Translator,
+    pub(super) active_view: String,
+    pub(super) active_category: String,
+    pub(super) dl_status_filter: String,
+    pub(super) dl_search: String,
+    pub(super) dl_sort: String,
+    pub(super) hist_search: String,
+    pub(super) hist_sort: String,
+    pub(super) grab_search: String,
+    pub(super) collapsed_pkgs: HashSet<String>,
+    pub(super) quota_filter: String,
+    pub(super) quota_search: String,
+    pub(super) settings_cat: String,
+    pub(super) settings_search: String,
+    pub(super) inspected_id: Option<String>,
+    pub(super) multi_selected_dl_ids: HashSet<String>,
+    pub(super) dl_anchor_id: Option<String>,
+    pub(super) dl_kb_focus_id: Option<String>,
+    pub(super) grabber_anchor_id: Option<String>,
+    pub(super) grabber_kb_focus_id: Option<String>,
+    pub(super) thumb_inflight: HashSet<String>,
+    pub(super) thumb_failed: HashMap<String, Instant>,
+    pub(super) expected_sha256: String,
+    pub(super) next_sha_job_id: u64,
+    pub(super) active_sha_jobs: HashMap<String, u64>,
+    pub(super) toasts: Vec<UiToast>,
+    pub(super) ctx_target: Option<CtxTarget>,
+    pub(super) armed: HashMap<ConfirmKey, ArmedEntry>,
+    pub(super) next_arm_token: u64,
+    pub(super) last_snapshot: EngineSnapshot,
+    pub(super) last_grabber: GrabberSnapshot,
+    pub(super) last_proxies: Vec<ProxyUiStatus>,
+    pub(super) last_proxy_summary: ProxySummary,
+    pub(super) testing_proxy_ids: HashSet<String>,
+    pub(super) capture_activity: CaptureActivity,
+    pub(super) last_sparkline_key: Option<SparklineKey>,
+    pub(super) last_tray_tooltip: String,
+    pub(super) last_history_completed_count: Option<usize>,
+    pub(super) history_dirty: bool,
+    pub(super) quotas_dirty: bool,
+    pub(super) latest_app_update_tag: Option<String>,
+    pub(super) pending_geometry: Option<PendingWindowGeometry>,
+    pub(super) has_tray: bool,
+    pub(super) quitting: bool,
+}
+
+impl UiState {
+    pub(super) fn new(
+        language: &str,
+        snapshot: EngineSnapshot,
+        grabber: GrabberSnapshot,
+        proxies: Vec<ProxyUiStatus>,
+        proxy_summary: ProxySummary,
+    ) -> Self {
+        Self {
+            cached_translator: Translator::new(language),
+            active_view: "downloads".into(),
+            active_category: "all".into(),
+            dl_status_filter: "all".into(),
+            dl_search: String::new(),
+            dl_sort: "queue".into(),
+            hist_search: String::new(),
+            hist_sort: "newest".into(),
+            grab_search: String::new(),
+            collapsed_pkgs: HashSet::new(),
+            quota_filter: "all".into(),
+            quota_search: String::new(),
+            settings_cat: "all".into(),
+            settings_search: String::new(),
+            inspected_id: None,
+            multi_selected_dl_ids: HashSet::new(),
+            dl_anchor_id: None,
+            dl_kb_focus_id: None,
+            grabber_anchor_id: None,
+            grabber_kb_focus_id: None,
+            thumb_inflight: HashSet::new(),
+            thumb_failed: HashMap::new(),
+            expected_sha256: String::new(),
+            next_sha_job_id: 1,
+            active_sha_jobs: HashMap::new(),
+            toasts: Vec::new(),
+            ctx_target: None,
+            armed: HashMap::new(),
+            next_arm_token: 1,
+            last_snapshot: snapshot,
+            last_grabber: grabber,
+            last_proxies: proxies,
+            last_proxy_summary: proxy_summary,
+            testing_proxy_ids: HashSet::new(),
+            capture_activity: CaptureActivity::default(),
+            last_sparkline_key: None,
+            last_tray_tooltip: String::new(),
+            last_history_completed_count: None,
+            history_dirty: true,
+            quotas_dirty: true,
+            latest_app_update_tag: None,
+            pending_geometry: None,
+            has_tray: false,
+            quitting: false,
+        }
+    }
+
+    pub(super) fn is_armed(&self, key: ConfirmKey, expected_target: Option<&str>) -> bool {
+        self.armed
+            .get(&key)
+            .map(|e| {
+                e.armed
+                    && (expected_target.is_none() || e.target_id.as_deref() == expected_target)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(super) fn armed_target(&self, key: ConfirmKey) -> Option<String> {
+        self.armed
+            .get(&key)
+            .filter(|e| e.armed)
+            .and_then(|e| e.target_id.clone())
+    }
+
+    pub(super) fn arm(&mut self, key: ConfirmKey, target_id: Option<String>) -> u64 {
+        let tok = self.next_arm_token;
+        self.next_arm_token = self.next_arm_token.wrapping_add(1).max(1);
+        self.armed.insert(
+            key,
+            ArmedEntry {
+                armed: true,
+                target_id,
+                token: tok,
+            },
+        );
+        tok
+    }
+
+    pub(super) fn disarm(&mut self, key: ConfirmKey) {
+        self.armed.remove(&key);
+    }
+
+    pub(super) fn disarm_all(&mut self) -> bool {
+        let had = !self.armed.is_empty();
+        self.armed.clear();
+        had
+    }
+
+    pub(super) fn disarm_if_token(&mut self, key: ConfirmKey, token: u64) -> bool {
+        if let Some(e) = self.armed.get(&key)
+            && e.token == token
+        {
+            self.armed.remove(&key);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn begin_sha_job(&mut self, id: &str) -> Option<u64> {
+        if self.active_sha_jobs.contains_key(id) {
+            return None;
+        }
+        let job_id = self.next_sha_job_id;
+        self.next_sha_job_id = self.next_sha_job_id.wrapping_add(1).max(1);
+        self.active_sha_jobs.insert(id.to_string(), job_id);
+        Some(job_id)
+    }
+
+    pub(super) fn finish_sha_job(&mut self, id: &str, job_id: u64) -> bool {
+        if self.active_sha_jobs.get(id).copied() == Some(job_id) {
+            self.active_sha_jobs.remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn invalidate_sha_job(&mut self, id: &str) {
+        self.active_sha_jobs.remove(id);
+    }
+
+    pub(super) fn invalidate_all_sha_jobs(&mut self) {
+        self.active_sha_jobs.clear();
+    }
+
+    pub(super) fn is_sha_computing(&self, id: &str) -> bool {
+        self.active_sha_jobs.contains_key(id)
+    }
+
+    pub(super) fn is_inspected_sha_computing(&self) -> bool {
+        self.inspected_id
+            .as_deref()
+            .is_some_and(|id| self.is_sha_computing(id))
+    }
+}
+
+/// Central desktop UI controller shared between Slint callbacks and Tokio tasks.
+pub struct UiController {
+    pub engine: Arc<AetherEngine>,
+    pub rt: TokioHandle,
+    pub clipboard: ClipboardHandle,
+    pub(super) window_weak: Weak<AppWindow>,
+    pub(super) state: Mutex<UiState>,
+    pub(super) shutdown_requested: AtomicBool,
+    pub(crate) window_visible: Arc<AtomicBool>,
+    pub(crate) window_minimized: AtomicBool,
+    pub(super) downloads_dirty: Arc<AtomicBool>,
+    pub(super) torrent_status_gen: Arc<AtomicU64>,
+    pub(super) capture_status_gen: Arc<AtomicU64>,
+    pub(super) geometry_save_gen: Arc<AtomicU64>,
+    pub(super) db_tx: mpsc::UnboundedSender<DbJob>,
+    pub(super) thumb_sem: Arc<Semaphore>,
+}
+
+/// Build an `rfd::AsyncFileDialog` parented to the live `AppWindow` (when available) so
+/// native OS file pickers stay properly stacked above the main window.
+pub(super) fn new_file_dialog(
+    window: Option<&AppWindow>,
+    title: impl Into<String>,
+) -> rfd::AsyncFileDialog {
+    let mut dlg = rfd::AsyncFileDialog::new().set_title(title);
+    if let Some(w) = window {
+        let mut parented: Option<rfd::AsyncFileDialog> = None;
+        let base = std::mem::replace(&mut dlg, rfd::AsyncFileDialog::new());
+        let slot = RefCell::new(Some(base));
+        w.window().with_winit_window(|ww| {
+            if let Some(d) = slot.borrow_mut().take() {
+                parented = Some(d.set_parent(ww));
+            }
+        });
+        dlg = parented.unwrap_or_else(|| slot.into_inner().unwrap_or_default());
+    }
+    dlg
+}
+
+impl UiController {
+    /// Construct and wire `UiController` to `AppWindow` (and optional `AppTray`).
+    pub fn attach(
+        engine: Arc<AetherEngine>,
+        rt: TokioHandle,
+        clipboard: ClipboardHandle,
+        window: &AppWindow,
+        tray: Option<AppTray>,
+    ) -> Arc<Self> {
+        let settings = engine.get_settings();
+        let snap = engine.snapshot();
+        let grab = engine.grabber_snapshot();
+        let (proxies, proxy_summary) = engine.proxies_snapshot();
+        let capture_activity = engine.capture_status();
+
+        let mut ui_state = UiState::new(&settings.language, snap, grab, proxies, proxy_summary);
+        ui_state.capture_activity = capture_activity;
+        ui_state.has_tray = tray.is_some();
+
+        let grabber_model = Rc::new(VecModel::<GrabbedRow>::default());
+        window.set_grabbed_items(ModelRc::from(grabber_model.clone()));
+        GRABBER_MODEL.with(|cell| {
+            *cell.borrow_mut() = Some(grabber_model);
+        });
+
+        let downloads_model = Rc::new(VecModel::<DownloadRow>::default());
+        window.set_downloads(ModelRc::from(downloads_model.clone()));
+        DOWNLOADS_MODEL.with(|cell| {
+            *cell.borrow_mut() = Some(downloads_model);
+        });
+
+        let history_model = Rc::new(VecModel::<DownloadRow>::default());
+        window.set_history_items(ModelRc::from(history_model.clone()));
+        HISTORY_MODEL.with(|cell| {
+            *cell.borrow_mut() = Some(history_model);
+        });
+
+        let quotas_model = Rc::new(VecModel::<QuotaRow>::default());
+        window.set_quotas(ModelRc::from(quotas_model.clone()));
+        QUOTAS_MODEL.with(|cell| {
+            *cell.borrow_mut() = Some(quotas_model);
+        });
+
+        // Serialized FIFO background DB/settings worker so UI frames never block on SQLite.
+        let (db_tx, mut db_rx) = mpsc::unbounded_channel::<DbJob>();
+        let db_engine = Arc::clone(&engine);
+        rt.spawn(async move {
+            while let Some(job) = db_rx.recv().await {
+                let eng = Arc::clone(&db_engine);
+                let _ = tokio::task::spawn_blocking(move || job(&eng)).await;
+            }
+        });
+
+        let ctrl = Arc::new(Self {
+            engine,
+            rt,
+            clipboard,
+            window_weak: window.as_weak(),
+            state: Mutex::new(ui_state),
+            shutdown_requested: AtomicBool::new(false),
+            window_visible: Arc::new(AtomicBool::new(true)),
+            window_minimized: AtomicBool::new(false),
+            downloads_dirty: Arc::new(AtomicBool::new(false)),
+            torrent_status_gen: Arc::new(AtomicU64::new(0)),
+            capture_status_gen: Arc::new(AtomicU64::new(0)),
+            geometry_save_gen: Arc::new(AtomicU64::new(0)),
+            db_tx,
+            thumb_sem: Arc::new(Semaphore::new(grabber::THUMB_MAX_CONCURRENT)),
+        });
+
+        // Apply initial i18n, Theme, Settings, and projections before wiring callbacks
+        let tr = ctrl.translator();
+        apply_translations(window, tr);
+        if let Some(ref t) = tray {
+            apply_tray_translations(t, tr);
+            t.set_tray_tooltip(SharedString::from("AetherDL"));
+        }
+        window.set_app_version(SharedString::from(APP_VERSION));
+        ctrl.apply_theme_to_window(window, &settings);
+        ctrl.sync_settings_to_window(window, &settings, true);
+        ctrl.refresh_capture_browser_status(window);
+        ctrl.refresh_torrent_status(window);
+        ctrl.refresh_all_views(window);
+
+        // Wire every AppWindow callback
+        ctrl.wire_window_management(window);
+        ctrl.wire_navigation_and_global(window);
+        ctrl.wire_downloads_and_history(window);
+        ctrl.wire_grabber(window);
+        ctrl.wire_quotas(window);
+        ctrl.wire_settings(window);
+        ctrl.wire_overlays_and_modals(window);
+
+        // Wire optional AppTray and keep it alive on the UI thread
+        if let Some(t) = tray {
+            ctrl.wire_tray(&t);
+            if let Err(e) = t.show() {
+                warn!("System tray could not be shown (continuing without tray): {e}");
+                ctrl.state.lock().has_tray = false;
+            } else {
+                ACTIVE_TRAY.with(|cell| {
+                    *cell.borrow_mut() = Some(t);
+                });
+            }
+        }
+
+        // Subscribe to live AetherEngine event broadcast stream
+        ctrl.spawn_engine_event_pump();
+
+        ctrl
+    }
+
+    /// Return the cached [`Translator`] without cloning `AppSettings` or querying `sys_locale`.
+    pub fn translator(&self) -> Translator {
+        self.state.lock().cached_translator
+    }
+
+    /// Return whether an active system tray icon is available for hide/minimize-to-tray.
+    pub(crate) fn has_tray(&self) -> bool {
+        self.state.lock().has_tray
+    }
+
+    /// Enqueue a serialized blocking engine/DB task off the Slint UI thread.
+    pub(super) fn run_bg_db<F>(&self, work: F)
+    where
+        F: FnOnce(&Arc<AetherEngine>) + Send + 'static,
+    {
+        let _ = self.db_tx.send(Box::new(work));
+    }
+
+    /// Wait until every previously enqueued FIFO DB/settings write on `db_tx` has finished
+    /// committing to SQLite (used before shutdown WAL checkpointing and Settings Test actions).
+    pub async fn flush_db_worker(&self) {
+        flush_db_channel(&self.db_tx).await;
+    }
+
+    /// Update `AppSettings` asynchronously off the UI thread (strict FIFO order) and run
+    /// `on_ui` back on the Slint event loop with the sanitized, committed settings.
+    pub(super) fn update_settings_async<F, U>(self: &Arc<Self>, patch: F, on_ui: U)
+    where
+        F: FnOnce(&mut AppSettings) + Send + 'static,
+        U: FnOnce(&Arc<Self>, &AppWindow, AppSettings) + Send + 'static,
+    {
+        let ctrl = Arc::clone(self);
+        self.run_bg_db(move |eng| {
+            if let Ok(new_s) = eng.update_settings(patch) {
+                let c2 = Arc::clone(&ctrl);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = c2.window_weak.upgrade() {
+                        on_ui(&c2, &w, new_s);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Open an external URL off the Slint UI thread so OS browser launch never stutters frames.
+    pub(super) fn open_external_url_async(&self, url: impl Into<String>) {
+        let u = url.into();
+        self.rt.spawn_blocking(move || {
+            open_external_url(&u);
+        });
+    }
+
+    /// Push a toast notification safely from any thread.
+    pub fn push_toast(
+        self: &Arc<Self>,
+        kind: impl Into<String>,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        persistent: bool,
+        action_hint: impl Into<String>,
+        action_route: impl Into<String>,
+    ) {
+        let id = new_short_id();
+        let toast = UiToast {
+            id: id.clone(),
+            kind: kind.into(),
+            title: title.into(),
+            message: message.into(),
+            persistent,
+            action_hint: action_hint.into(),
+            action_route: action_route.into(),
+        };
+        let inserted = {
+            let mut st = self.state.lock();
+            enqueue_toast(&mut st.toasts, toast)
+        };
+
+        let ctrl = Arc::clone(self);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = ctrl.window_weak.upgrade() {
+                ctrl.refresh_toasts(&w);
+            }
+        });
+
+        if inserted && !persistent {
+            let ctrl_dismiss = Arc::clone(self);
+            self.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(TOAST_AUTO_DISMISS_SECS)).await;
+                let removed = {
+                    let mut st = ctrl_dismiss.state.lock();
+                    let before = st.toasts.len();
+                    st.toasts.retain(|t| t.id != id);
+                    st.toasts.len() != before
+                };
+                if removed {
+                    let c = Arc::clone(&ctrl_dismiss);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = c.window_weak.upgrade() {
+                            c.refresh_toasts(&w);
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// Arm a 2-click destructive action with an automatic 4-second disarm timer.
+    pub(super) fn arm_confirmation(
+        self: &Arc<Self>,
+        key: ConfirmKey,
+        target_id: Option<String>,
+    ) {
+        let tok = self.state.lock().arm(key.clone(), target_id);
+        let ctrl = Arc::clone(self);
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(CONFIRM_DISARM_SECS)).await;
+            let disarmed = ctrl.state.lock().disarm_if_token(key, tok);
+            if disarmed {
+                let c = Arc::clone(&ctrl);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = c.window_weak.upgrade() {
+                        c.sync_armed_flags(&w);
+                        c.refresh_downloads_and_history(&w);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Copy text to the OS clipboard cleanly via the persistent clipboard actor thread,
+    /// suppressing Clipboard Monitor self-triggers atomically.
+    pub fn copy_to_clipboard(self: &Arc<Self>, text: String, toast_msg: String) {
+        if text.is_empty() {
+            return;
+        }
+        let ctrl = Arc::clone(self);
+        let tr = self.translator();
+        let copied_title = tr.t_or("toast.copied", "Copied");
+        let err_title = tr.t_or("toast.clipboard_error", "Clipboard Error");
+        let err_msg = tr.t_or(
+            "toast.clipboard_write_failed",
+            "Could not write to system clipboard.",
+        );
+        self.rt.spawn(async move {
+            let ok = ctrl.clipboard.copy_text(text).await.is_ok();
+            if ok {
+                ctrl.push_toast("info", copied_title, toast_msg, false, "", "");
+            } else {
+                ctrl.push_toast("error", err_title, err_msg, false, "", "");
+            }
+        });
+    }
+
+    // ── Live Engine Event Pump ─────────────────────────────────────────────
+
+    fn spawn_engine_event_pump(self: &Arc<Self>) {
+        let ctrl = Arc::clone(self);
+        let mut rx = self.engine.subscribe();
+        let mut imp_rx = self.engine.subscribe_imperative();
+        self.rt.spawn(async move {
+            let mut broadcast_open = true;
+            let mut imperative_open = true;
+
+            while broadcast_open || imperative_open {
+                tokio::select! {
+                    res = rx.recv(), if broadcast_open => {
+                        match res {
+                            Ok(ev) => match ev {
+                                // Imperative events are consumed exclusively from `imp_rx` so
+                                // they are never dropped on broadcast lag and never duplicated.
+                                EngineEvent::Toast { .. }
+                                | EngineEvent::ArchivePasswordDetected { .. }
+                                | EngineEvent::Notification { .. } => {}
+                                other => ctrl.handle_engine_event(other),
+                            },
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                debug!("UI event pump lagged by {skipped} events; resyncing full state");
+                                let snap = ctrl.engine.snapshot();
+                                let grab = ctrl.engine.grabber_snapshot();
+                                let (proxies, proxy_summary) = ctrl.engine.proxies_snapshot();
+                                let capture_activity = ctrl.engine.capture_status();
+                                {
+                                    let mut st = ctrl.state.lock();
+                                    st.last_snapshot = snap;
+                                    st.last_grabber = grab;
+                                    st.last_proxies = proxies;
+                                    st.last_proxy_summary = proxy_summary;
+                                    st.capture_activity = capture_activity;
+                                    st.history_dirty = true;
+                                    st.quotas_dirty = true;
+                                }
+                                let c = Arc::clone(&ctrl);
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(w) = c.window_weak.upgrade() {
+                                        if c.window_visible.load(Ordering::Acquire) {
+                                            c.refresh_all_views(&w);
+                                        } else {
+                                            c.refresh_tray_tooltip_only();
+                                        }
+                                    }
+                                });
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                broadcast_open = false;
+                            }
+                        }
+                    }
+                    ev_opt = imp_rx.recv(), if imperative_open => {
+                        match ev_opt {
+                            Some(ev) => match ev {
+                                EngineEvent::Toast { .. }
+                                | EngineEvent::ArchivePasswordDetected { .. }
+                                | EngineEvent::Notification { .. } => {
+                                    ctrl.handle_engine_event(ev);
+                                }
+                                _ => {}
+                            },
+                            None => {
+                                imperative_open = false;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn handle_engine_event(self: &Arc<Self>, ev: EngineEvent) {
+        match ev {
+            EngineEvent::DownloadsUpdated(snap) => {
+                {
+                    let mut st = self.state.lock();
+                    st.last_snapshot = snap;
+                    st.history_dirty = true;
+                    st.quotas_dirty = true;
+                }
+                // Coalesce bursty DownloadsUpdated dispatches into a single Slint event-loop turn.
+                if self.downloads_dirty.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let c = Arc::clone(self);
+                let _ = slint::invoke_from_event_loop(move || {
+                    c.downloads_dirty.store(false, Ordering::Release);
+                    if !c.window_visible.load(Ordering::Acquire) {
+                        c.refresh_tray_tooltip_only();
+                        return;
+                    }
+                    if let Some(w) = c.window_weak.upgrade() {
+                        c.refresh_downloads_and_history(&w);
+                        c.refresh_quotas_view(&w);
+                        c.refresh_telemetry_and_sparkline(&w);
+                        c.refresh_grabber_disk_warning(&w);
+                    }
+                });
+            }
+            EngineEvent::GrabberUpdated(grab) => {
+                {
+                    let mut st = self.state.lock();
+                    st.last_grabber = grab;
+                }
+                if !self.window_visible.load(Ordering::Acquire) {
+                    return;
+                }
+                let c = Arc::clone(self);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = c.window_weak.upgrade() {
+                        c.refresh_grabber_view(&w);
+                    }
+                });
+            }
+            EngineEvent::CaptureUpdated(act) => {
+                {
+                    let mut st = self.state.lock();
+                    st.capture_activity = act;
+                }
+                if !self.window_visible.load(Ordering::Acquire) {
+                    return;
+                }
+                let c = Arc::clone(self);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = c.window_weak.upgrade() {
+                        c.refresh_capture_pill(&w);
+                    }
+                });
+            }
+            EngineEvent::ProxiesUpdated { proxies, summary } => {
+                {
+                    let mut st = self.state.lock();
+                    st.last_proxies = proxies;
+                    st.last_proxy_summary = summary;
+                    st.quotas_dirty = true;
+                }
+                if !self.window_visible.load(Ordering::Acquire) {
+                    return;
+                }
+                let c = Arc::clone(self);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = c.window_weak.upgrade() {
+                        c.refresh_proxies_view(&w);
+                        c.refresh_quotas_view(&w);
+                        c.refresh_telemetry_and_sparkline(&w);
+                    }
+                });
+            }
+            EngineEvent::Toast {
+                kind,
+                title,
+                message,
+                persistent,
+                action_hint,
+            } => {
+                let tr = self.translator();
+                let (display_hint, route) = match action_hint.as_str() {
+                    "reveal_capture" => (
+                        tr.t_or("capture.click_to_show", "Click to show Capture Browser →"),
+                        "reveal_capture".to_string(),
+                    ),
+                    "grabber" => (
+                        tr.t_or("toast.hint_open_grabber", "Click to open LinkGrabber →"),
+                        "grabber".to_string(),
+                    ),
+                    "downloads" => (
+                        tr.t_or("toast.hint_view_downloads", "Click to view Downloads →"),
+                        "downloads".to_string(),
+                    ),
+                    "quotas" => (
+                        tr.t_or("toast.hint_open_quotas", "Click to inspect Host Quotas →"),
+                        "quotas".to_string(),
+                    ),
+                    other => (other.to_string(), other.to_string()),
+                };
+                self.push_toast(kind, title, message, persistent, display_hint, route);
+            }
+            EngineEvent::ArchivePasswordDetected {
+                download_id,
+                filename,
+                is_completed,
+            } => {
+                let tr = self.translator();
+                let has_saved = !self.engine.get_settings().archive_passwords.is_empty();
+                let msg = if has_saved {
+                    tr.fmt_or(
+                        "toast.pw_has_saved",
+                        "{name} is encrypted — will try your saved Archive Passwords on extract.",
+                        &[("name", &filename)],
+                    )
+                } else {
+                    tr.fmt_or(
+                        "toast.pw_none_saved",
+                        "{name} is encrypted and no Archive Passwords are saved yet.",
+                        &[("name", &filename)],
+                    )
+                };
+                let hint = tr.t_or("toast.pw_click_hint", "Click to enter password →");
+                self.push_toast(
+                    "warning",
+                    tr.t_or("modal.pw.title", "Password-Protected Archive"),
+                    msg,
+                    true,
+                    hint,
+                    format!("archive_pw:{download_id}"),
+                );
+
+                // Automatically present the Archive Password modal when no other modal or Command Palette is open
+                let c = Arc::clone(self);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = c.window_weak.upgrade()
+                        && w.get_active_modal().as_str() == "none"
+                        && !w.get_command_palette_open()
+                    {
+                        c.present_archive_password_modal(&w, &download_id, &filename, is_completed);
+                    }
+                });
+            }
+            EngineEvent::Notification { .. } => {
+                // Native desktop notifications are dispatched directly by AetherEngine when enabled
+            }
+        }
+    }
+
+    // ── Shared View Synchronization & Projections ──────────────────────────
+
+    pub(super) fn apply_theme_to_window(&self, window: &AppWindow, settings: &AppSettings) {
+        let theme = window.global::<Theme>();
+        theme.set_dark_mode(settings.theme != "light");
+        theme.set_glow_intensity(SharedString::from(&settings.glow_intensity));
+        theme.set_compact_density(settings.card_density == "compact");
+    }
+
+    pub(super) fn sync_settings_to_window(
+        &self,
+        window: &AppWindow,
+        settings: &AppSettings,
+        sync_numeric_inputs: bool,
+    ) {
+        window.set_settings(settings_to_slint(settings));
+        let pw_vec: Vec<SharedString> = settings
+            .archive_passwords
+            .iter()
+            .map(SharedString::from)
+            .collect();
+        window.set_archive_passwords(ModelRc::new(VecModel::from(pw_vec)));
+
+        if sync_numeric_inputs {
+            window.set_speed_limit_input(SharedString::from(settings.speed_limit_kbps.to_string()));
+            window.set_torrent_upload_input(SharedString::from(
+                settings.torrent_upload_limit_kbps.to_string(),
+            ));
+            window.set_torrent_seed_time_input(SharedString::from(
+                settings.torrent_seed_time_mins.to_string(),
+            ));
+            window.set_torrent_max_peers_input(SharedString::from(
+                settings.torrent_max_peers.to_string(),
+            ));
+            window.set_torrent_listen_port_input(SharedString::from(
+                settings.torrent_listen_port.to_string(),
+            ));
+        }
+
+        let tr = self.translator();
+        let mode_lbl = if settings.proxy_mode == "off" {
+            tr.t_or("status.proxy_direct", "Proxy: Direct")
+        } else {
+            tr.t_or("status.proxy_auto", "Proxy: Auto")
+        };
+        let summary = format!(
+            "AetherDL v{APP_VERSION} • {mode_lbl} • Rust Core + yt-dlp / FFmpeg"
+        );
+        window.set_updater_summary_text(SharedString::from(summary));
+    }
+
+    pub(super) fn sync_armed_flags(&self, window: &AppWindow) {
+        let tr = self.translator();
+        let (
+            clear_done,
+            clear_hist,
+            clear_grab,
+            clear_pw,
+            clear_px,
+            insp_armed,
+            completed_cnt,
+            grab_cnt,
+        ) = {
+            let st = self.state.lock();
+            let comp = st
+                .last_snapshot
+                .downloads
+                .iter()
+                .filter(|d| d.status == DownloadStatus::Completed)
+                .count();
+            let grab = st.last_grabber.items.len();
+            let insp = st
+                .inspected_id
+                .as_deref()
+                .map(|id| st.is_armed(ConfirmKey::InspectorDelete, Some(id)))
+                .unwrap_or(false);
+            (
+                st.is_armed(ConfirmKey::ClearDone, None),
+                st.is_armed(ConfirmKey::ClearHistory, None),
+                st.is_armed(ConfirmKey::ClearGrabber, None),
+                st.is_armed(ConfirmKey::ClearPasswords, None),
+                st.is_armed(ConfirmKey::ClearProxies, None),
+                insp,
+                comp,
+                grab,
+            )
+        };
+
+        let g = window.global::<Tr>();
+        let confirm_done = tr.fmt_or(
+            "dl.confirm_remove_done",
+            "Remove {count} from list?",
+            &[("count", &completed_cnt.to_string())],
+        );
+        g.set_dl_confirm_clear_done(SharedString::from(&confirm_done));
+        g.set_history_confirm_clear(SharedString::from(&confirm_done));
+        g.set_grabber_confirm_clear(SharedString::from(tr.fmt_or(
+            "grabber.confirm_clear",
+            "Confirm Clear ({count})?",
+            &[("count", &grab_cnt.to_string())],
+        )));
+
+        window.set_clear_done_armed(clear_done);
+        window.set_clear_history_armed(clear_hist);
+        window.set_grabber_clear_armed(clear_grab);
+        window.set_clear_passwords_armed(clear_pw);
+        window.set_clear_proxies_armed(clear_px);
+        window.set_inspector_delete_armed(insp_armed);
+    }
+
+    pub(super) fn refresh_all_views(self: &Arc<Self>, window: &AppWindow) {
+        self.sync_armed_flags(window);
+        self.refresh_downloads_and_history(window);
+        self.refresh_grabber_view(window);
+        self.refresh_quotas_view(window);
+        self.refresh_proxies_view(window);
+        self.refresh_telemetry_and_sparkline(window);
+        self.refresh_capture_pill(window);
+        self.refresh_toasts(window);
+        let tr = self.translator();
+        window.set_shortcuts_list(ModelRc::new(VecModel::from(build_shortcuts_rows(tr))));
+    }
+
+    /// Offload `detect_capture_browsers()` off the Slint UI thread so settings / startup
+    /// never block on filesystem PATH probes.
+    pub(super) fn refresh_capture_browser_status(self: &Arc<Self>, window: &AppWindow) {
+        let tr = self.translator();
+        let generation = self.capture_status_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if window.get_capture_browser_status().is_empty() {
+            window.set_capture_browser_status(SharedString::from(tr.t_or(
+                "settings.browser.selecting_sub",
+                "Auto-selecting best available verification browser…",
+            )));
+        }
+
+        let ctrl = Arc::clone(self);
+        let gen_counter = Arc::clone(&self.capture_status_gen);
+        self.rt.spawn(async move {
+            let eng = Arc::clone(&ctrl.engine);
+            let active_label = tokio::task::spawn_blocking(move || {
+                let det = eng.detect_capture_browsers();
+                if det.active_browser.is_empty() {
+                    return None;
+                }
+                det.browsers
+                    .iter()
+                    .find(|b| b.available && (b.active || b.id == det.active_browser))
+                    .map(|b| b.name.clone())
+                    .or(Some(det.active_browser))
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if gen_counter.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let tr_now = ctrl.translator();
+            let status = if let Some(ref active) = active_label {
+                tr_now.fmt_or(
+                    "settings.browser.active_chromium_sub",
+                    "Active: {name} • Full Cloudflare Turnstile support; closes automatically once download starts",
+                    &[("name", active)],
+                )
+            } else {
+                tr_now.t_or(
+                    "settings.browser.none_sub",
+                    "No verification browser found — install Google Chrome, Microsoft Edge, or Brave to verify protected links in-app",
+                )
+            };
+            let weak = ctrl.window_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if gen_counter.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                if let Some(w) = weak.upgrade() {
+                    w.set_capture_browser_status(SharedString::from(status));
+                }
+            });
+        });
+    }
+
+    pub(super) fn refresh_torrent_status(&self, window: &AppWindow) {
+        let settings = self.engine.get_settings();
+        let selected = settings.torrent_engine;
+        let lang = settings.language;
+        let tr = self.translator();
+
+        let generation = self.torrent_status_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        window.set_torrent_status_badge(SharedString::from(
+            tr.t_or("settings.torrent.checking", "Checking…"),
+        ));
+        window.set_torrent_status_badge_tone(SharedString::from("neutral"));
+
+        let generation_counter = Arc::clone(&self.torrent_status_gen);
+        let weak = self.window_weak.clone();
+        self.rt.spawn(async move {
+            let engines = tokio::task::spawn_blocking(aether_resolvers::detect_torrent_engines)
+                .await
+                .unwrap_or_default();
+            if generation_counter.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let tr_bg = Translator::new(&lang);
+            let (badge, sub, available) = format_torrent_engine_status(&selected, &engines, tr_bg);
+            let _ = slint::invoke_from_event_loop(move || {
+                if generation_counter.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                if let Some(w) = weak.upgrade() {
+                    w.set_torrent_status_badge(SharedString::from(badge));
+                    w.set_torrent_status_sub(SharedString::from(sub));
+                    w.set_torrent_status_badge_tone(SharedString::from(if available {
+                        "emerald"
+                    } else {
+                        "amber"
+                    }));
+                }
+            });
+        });
+    }
+
+    pub(super) fn refresh_capture_pill(&self, window: &AppWindow) {
+        let tr = self.translator();
+        let act = self.state.lock().capture_activity.clone();
+        window.set_capture_pill(capture_activity_to_pill(&act, tr));
+    }
+
+    pub(super) fn refresh_toasts(&self, window: &AppWindow) {
+        let rows: Vec<ToastRow> = self
+            .state
+            .lock()
+            .toasts
+            .iter()
+            .map(|t| ToastRow {
+                id: SharedString::from(&t.id),
+                kind: SharedString::from(&t.kind),
+                title: SharedString::from(&t.title),
+                message: SharedString::from(&t.message),
+                persistent: t.persistent,
+                action_hint: SharedString::from(&t.action_hint),
+            })
+            .collect();
+        window.set_toasts(ModelRc::new(VecModel::from(rows)));
+    }
+
+    pub(super) fn refresh_proxies_view(&self, window: &AppWindow) {
+        let settings = self.engine.get_settings();
+        let tr = self.translator();
+        let (proxies, summary, testing_ids) = {
+            let st = self.state.lock();
+            (
+                st.last_proxies.clone(),
+                st.last_proxy_summary.clone(),
+                st.testing_proxy_ids.clone(),
+            )
+        };
+
+        let rows: Vec<_> = proxies
+            .iter()
+            .map(|p| proxy_ui_to_row(p, &testing_ids, tr))
+            .collect();
+        window.set_proxies(ModelRc::new(VecModel::from(rows)));
+
+        let (badge, tone) = if settings.proxy_mode == "off" || summary.total_proxies == 0 {
+            (tr.t_or("proxy.badge.direct_only", "Direct Only"), "neutral")
+        } else if summary.healthy_proxies > 0 {
+            (
+                tr.fmt_or(
+                    "proxy.badge.healthy_count",
+                    "{healthy}/{total} ready",
+                    &[
+                        ("healthy", &summary.healthy_proxies.to_string()),
+                        ("total", &summary.total_proxies.to_string()),
+                    ],
+                ),
+                "emerald",
+            )
+        } else {
+            (
+                tr.fmt_or(
+                    "proxy.badge.healthy_count",
+                    "{healthy}/{total} ready",
+                    &[
+                        ("healthy", "0"),
+                        ("total", &summary.total_proxies.to_string()),
+                    ],
+                ),
+                "amber",
+            )
+        };
+        window.set_proxy_pool_badge(SharedString::from(badge));
+        window.set_proxy_pool_badge_tone(SharedString::from(tone));
+    }
+
+    pub(super) fn refresh_quotas_view(&self, window: &AppWindow) {
+        let tr = self.translator();
+        // Always update sidebar cooldown badge cheaply; only rebuild/diff QUOTAS_MODEL when active!
+        let (active_view, cooling_badge, quotas_dirty) = {
+            let st = self.state.lock();
+            let cooling = st
+                .last_snapshot
+                .quotas
+                .hosts
+                .iter()
+                .filter(|h| h.remaining_seconds > 0 || h.route_cooling_count > 0)
+                .count() as i32;
+            (st.active_view.clone(), cooling, st.quotas_dirty)
+        };
+        window.set_quota_cooldown_count(cooling_badge);
+
+        if active_view != "quotas" && !quotas_dirty {
+            return;
+        }
+        if active_view != "quotas" {
+            return;
+        }
+
+        let (snap, proxy_summary, filter, search) = {
+            let mut st = self.state.lock();
+            st.quotas_dirty = false;
+            (
+                st.last_snapshot.quotas.clone(),
+                st.last_proxy_summary.clone(),
+                st.quota_filter.clone(),
+                st.quota_search.clone(),
+            )
+        };
+        let proj = quota_snapshot_to_rows(&snap, &proxy_summary, &filter, &search, tr);
+        QUOTAS_MODEL.with(|cell| {
+            if let Some(ref model) = *cell.borrow() {
+                sync_quota_rows_in_place(model, proj.rows);
+            } else {
+                let model = Rc::new(VecModel::from(proj.rows));
+                window.set_quotas(ModelRc::from(model.clone()));
+                *cell.borrow_mut() = Some(model);
+            }
+        });
+        window.set_quotas_filter_mode(SharedString::from(&filter));
+        window.set_quotas_cooling_count(proj.cooling_count);
+        window.set_quotas_with_usage_count(proj.with_usage_count);
+        window.set_quotas_kpi_cooldowns(proj.kpi_cooldowns);
+        window.set_quotas_kpi_usage(proj.kpi_usage);
+        window.set_quotas_kpi_proxies(proj.kpi_proxies);
+        window.set_quota_cooldown_count(proj.cooling_count);
+    }
+
+    /// Lightweight tray tooltip update used when the main window is hidden in the system tray.
+    pub(super) fn refresh_tray_tooltip_only(&self) {
+        let tr = self.translator();
+        let (active_count, total_speed_bps) = {
+            let st = self.state.lock();
+            (
+                st.last_snapshot.active_count,
+                st.last_snapshot.total_speed_bps,
+            )
+        };
+        self.update_tray_tooltip(active_count, total_speed_bps, tr);
+    }
+
+    pub(super) fn update_tray_tooltip(
+        &self,
+        active_count: usize,
+        total_speed_bps: f64,
+        tr: Translator,
+    ) {
+        let next_tip = if active_count > 0 {
+            let speed_txt = format_speed(total_speed_bps);
+            let active_txt = tr.fmt_or(
+                "top.active_count",
+                "{count} active",
+                &[("count", &active_count.to_string())],
+            );
+            format!("AetherDL — {speed_txt} ({active_txt})")
+        } else {
+            "AetherDL".to_string()
+        };
+
+        let changed = {
+            let mut st = self.state.lock();
+            if st.last_tray_tooltip == next_tip {
+                false
+            } else {
+                st.last_tray_tooltip = next_tip.clone();
+                true
+            }
+        };
+        if changed {
+            ACTIVE_TRAY.with(|cell| {
+                if let Some(ref tray) = *cell.borrow() {
+                    tray.set_tray_tooltip(SharedString::from(&next_tip));
+                }
+            });
+        }
+    }
+
+    pub(super) fn refresh_telemetry_and_sparkline(&self, window: &AppWindow) {
+        let settings = self.engine.get_settings();
+        let tr = self.translator();
+        let dark_mode = settings.theme != "light";
+        let glow_strength = match settings.glow_intensity.as_str() {
+            "none" => 0.0f32,
+            "subtle" => 0.45,
+            "ultra" => 1.6,
+            _ => 1.0,
+        };
+
+        // Extract scalars directly without cloning `last_snapshot` (zero Vec<DownloadItem> clone!).
+        let (
+            total_speed_bps,
+            peak_speed_bps,
+            active_count,
+            queued_count,
+            disk_free_bytes,
+            active_dl_slots,
+            active_cooldowns,
+            proxy_summary,
+            sparkline_samples_opt,
+        ) = {
+            let mut st = self.state.lock();
+            let snap = &st.last_snapshot;
+            let total_speed_bps = snap.total_speed_bps;
+            let peak_speed_bps = snap.peak_speed_bps;
+            let active_count = snap.active_count;
+            let queued_count = snap.queued_count;
+            let disk_free_bytes = snap.disk_free_bytes;
+            let active_dl_slots = snap
+                .downloads
+                .iter()
+                .filter(|d| d.status == DownloadStatus::Downloading)
+                .count();
+            let active_cooldowns = snap.quotas.active_cooldowns;
+            let proxy_summary = st.last_proxy_summary.clone();
+
+            let spark_opt = if settings.show_speed_graph {
+                let key = SparklineKey::from_inputs(&snap.speed_history, dark_mode, glow_strength);
+                if st.last_sparkline_key.as_ref() != Some(&key) {
+                    let samples = snap.speed_history.clone();
+                    st.last_sparkline_key = Some(key);
+                    Some(samples)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            (
+                total_speed_bps,
+                peak_speed_bps,
+                active_count,
+                queued_count,
+                disk_free_bytes,
+                active_dl_slots,
+                active_cooldowns,
+                proxy_summary,
+                spark_opt,
+            )
+        };
+
+        self.update_tray_tooltip(active_count, total_speed_bps, tr);
+
+        let speed_txt = format_speed(total_speed_bps);
+        let peak_txt = tr.fmt_or(
+            "widget.peak",
+            "Peak: {speed}",
+            &[("speed", &format_speed(peak_speed_bps))],
+        );
+        let has_active = active_count > 0;
+        let active_status = if active_count > 0 {
+            tr.fmt_or(
+                "top.active_count",
+                "{count} active",
+                &[("count", &active_count.to_string())],
+            )
+        } else if queued_count > 0 {
+            tr.fmt_or(
+                "top.queued_count",
+                "{count} queued",
+                &[("count", &queued_count.to_string())],
+            )
+        } else {
+            tr.t_or("top.idle", "Idle")
+        };
+
+        let active_queued = tr.fmt_or(
+            "widget.active_queued",
+            "{active} active • {queued} queued",
+            &[
+                ("active", &active_count.to_string()),
+                ("queued", &queued_count.to_string()),
+            ],
+        );
+
+        window.set_speed_text(SharedString::from(speed_txt));
+        window.set_active_status_text(SharedString::from(active_status));
+        window.set_has_active_downloads(has_active);
+        window.set_active_queued_text(SharedString::from(active_queued));
+        window.set_peak_speed_text(SharedString::from(peak_txt));
+        window.global::<Theme>().set_is_downloading(has_active);
+
+        if let Some(samples) = sparkline_samples_opt {
+            let img = render_sparkline(&samples, dark_mode, glow_strength);
+            window.set_sparkline_image(img);
+        }
+
+        // Bottom Telemetry Bar
+        let disk_txt = if disk_free_bytes > 0 {
+            tr.fmt_or(
+                "telemetry.disk_free",
+                "Free: {size}",
+                &[("size", &format_bytes(disk_free_bytes))],
+            )
+        } else {
+            tr.t_or("telemetry.disk_unknown", "Disk: --")
+        };
+        let slots_txt = tr.fmt_or(
+            "telemetry.slots",
+            "Slots: {active} / {max}",
+            &[
+                ("active", &active_dl_slots.to_string()),
+                ("max", &settings.max_concurrent.to_string()),
+            ],
+        );
+        let limit_txt = if settings.speed_limit_kbps == 0 {
+            tr.t_or("telemetry.limit_unlimited", "Limit: Unlimited")
+        } else {
+            tr.fmt_or(
+                "telemetry.limit_val",
+                "Limit: {speed}",
+                &[("speed", &format_limit_kbps(settings.speed_limit_kbps, tr))],
+            )
+        };
+
+        let proxy_txt = match settings.proxy_mode.as_str() {
+            "auto_rotate" => {
+                if proxy_summary.total_proxies > 0 {
+                    tr.fmt_or(
+                        "telemetry.proxy_auto",
+                        "Proxy: Auto ({ready} ready)",
+                        &[("ready", &proxy_summary.healthy_proxies.to_string())],
+                    )
+                } else {
+                    tr.t_or("status.proxy_auto", "Proxy: Auto")
+                }
+            }
+            "always_proxy" => tr.fmt_or(
+                "telemetry.proxy_pool",
+                "Proxy: Pool ({ready} ready)",
+                &[("ready", &proxy_summary.healthy_proxies.to_string())],
+            ),
+            _ => {
+                if proxy_summary.total_proxies > 0 {
+                    tr.fmt_or(
+                        "telemetry.proxy_off_saved",
+                        "Proxy: Off ({total} saved)",
+                        &[("total", &proxy_summary.total_proxies.to_string())],
+                    )
+                } else {
+                    tr.t_or("status.proxy_direct", "Proxy: Direct")
+                }
+            }
+        };
+
+        // Plain provider name — `app.slint` renders a crisp bolt VectorIcon next to it.
+        let debrid_txt = if settings.debrid_provider != "none"
+            && !settings.debrid_api_key.trim().is_empty()
+        {
+            match settings.debrid_provider.as_str() {
+                "alldebrid" => "AllDebrid".to_string(),
+                "realdebrid" => "Real-Debrid".to_string(),
+                "torbox" => "TorBox".to_string(),
+                "debridlink" => "Debrid-Link".to_string(),
+                "premiumize" => "Premiumize".to_string(),
+                other => other.to_string(),
+            }
+        } else {
+            String::new()
+        };
+
+        let cooldown_txt = if active_cooldowns > 0 {
+            tr.fmt_or(
+                "telemetry.cooldowns",
+                "{count} host cooldown(s)",
+                &[("count", &active_cooldowns.to_string())],
+            )
+        } else {
+            String::new()
+        };
+
+        window.set_telemetry_disk_text(SharedString::from(disk_txt));
+        window.set_telemetry_slots_text(SharedString::from(slots_txt));
+        window.set_telemetry_limit_text(SharedString::from(limit_txt));
+        window.set_telemetry_proxy_text(SharedString::from(proxy_txt));
+        window.set_telemetry_debrid_text(SharedString::from(debrid_txt));
+        window.set_telemetry_cooldown_text(SharedString::from(cooldown_txt));
+    }
+
+    pub(super) fn switch_view(self: &Arc<Self>, window: &AppWindow, view: &str) {
+        {
+            let mut st = self.state.lock();
+            if st.active_view != view {
+                st.multi_selected_dl_ids.clear();
+                st.dl_anchor_id = None;
+                st.dl_kb_focus_id = None;
+            }
+            st.active_view = view.to_string();
+        }
+        window.set_active_view(SharedString::from(view));
+        window.invoke_close_titlebar_menus();
+        window.set_context_menu_open(false);
+        window.set_telemetry_popover(SharedString::from("none"));
+        if view == "downloads" || view == "history" {
+            self.refresh_downloads_and_history(window);
+        } else if view == "grabber" {
+            self.refresh_grabber_view(window);
+        } else if view == "quotas" {
+            self.refresh_quotas_view(window);
+        } else if view == "settings" {
+            let s = self.engine.get_settings();
+            self.sync_settings_to_window(window, &s, true);
+            self.refresh_proxies_view(window);
+            self.refresh_capture_browser_status(window);
+            self.refresh_torrent_status(window);
+        }
+        window.invoke_restore_key_focus();
+    }
+
+    pub(super) fn apply_language_change(self: &Arc<Self>, window: &AppWindow, lang_code: &str) {
+        let code = lang_code.to_string();
+        let tr_preview = Translator::new(&code);
+        {
+            let mut st = self.state.lock();
+            st.cached_translator = tr_preview;
+            st.history_dirty = true;
+            st.quotas_dirty = true;
+            st.last_tray_tooltip.clear();
+        }
+        apply_translations(window, tr_preview);
+        ACTIVE_TRAY.with(|cell| {
+            if let Some(ref tray) = *cell.borrow() {
+                apply_tray_translations(tray, tr_preview);
+            }
+        });
+
+        self.update_settings_async(
+            move |s| s.language = code,
+            |ctrl, w, new_s| {
+                let tr = Translator::new(&new_s.language);
+                ctrl.state.lock().cached_translator = tr;
+                apply_translations(w, tr);
+                ACTIVE_TRAY.with(|cell| {
+                    if let Some(ref tray) = *cell.borrow() {
+                        apply_tray_translations(tray, tr);
+                    }
+                });
+                ctrl.sync_settings_to_window(w, &new_s, false);
+                ctrl.refresh_capture_browser_status(w);
+                ctrl.refresh_torrent_status(w);
+                ctrl.refresh_all_views(w);
+                let (active_view, settings_q) = {
+                    let st = ctrl.state.lock();
+                    (st.active_view.clone(), st.settings_search.clone())
+                };
+                let m = compute_settings_search_matches(&settings_q, tr);
+                w.set_settings_match_appearance(m.appearance);
+                w.set_settings_match_storage(m.storage);
+                w.set_settings_match_speed(m.speed);
+                w.set_settings_match_passwords(m.passwords);
+                w.set_settings_match_proxies(m.proxies);
+                w.set_settings_match_browser(m.browser);
+                w.set_settings_match_media(m.media);
+                w.set_settings_match_torrent(m.torrent);
+                w.set_settings_match_debrid(m.debrid);
+                w.set_settings_match_updater(m.updater);
+                let q = w.get_command_query();
+                let cmds = build_command_palette_items(q.as_str(), &new_s, &active_view, tr);
+                w.set_command_items(ModelRc::new(VecModel::from(cmds)));
+            },
+        );
+    }
+
+    pub(super) fn apply_theme_change(self: &Arc<Self>, window: &AppWindow, theme_name: &str) {
+        let next = theme_name.to_string();
+        window.global::<Theme>().set_dark_mode(next != "light");
+        self.update_settings_async(
+            move |s| s.theme = next,
+            |ctrl, w, new_s| {
+                ctrl.apply_theme_to_window(w, &new_s);
+                ctrl.sync_settings_to_window(w, &new_s, false);
+                ctrl.refresh_telemetry_and_sparkline(w);
+            },
+        );
+    }
+
+    // ── Callback Wiring: Navigation & Global Actions ───────────────────────
+
+    fn wire_navigation_and_global(self: &Arc<Self>, window: &AppWindow) {
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_select_view(move |view| {
+            if let Some(w) = weak.upgrade() {
+                ctrl.switch_view(&w, view.as_str());
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_select_category(move |cat| {
+            {
+                let mut st = ctrl.state.lock();
+                st.active_category = cat.to_string();
+                st.history_dirty = true;
+            }
+            if let Some(w) = weak.upgrade() {
+                w.set_active_category(cat);
+                ctrl.refresh_downloads_and_history(&w);
+                w.invoke_restore_key_focus();
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_toggle_theme(move || {
+            if let Some(w) = weak.upgrade() {
+                let next = if ctrl.engine.get_settings().theme == "light" {
+                    "dark"
+                } else {
+                    "light"
+                };
+                ctrl.apply_theme_change(&w, next);
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_open_command_palette(move || {
+            if let Some(w) = weak.upgrade() {
+                w.invoke_close_titlebar_menus();
+                w.set_context_menu_open(false);
+                w.set_telemetry_popover(SharedString::from("none"));
+                let s = ctrl.engine.get_settings();
+                let tr = ctrl.translator();
+                let active_view = ctrl.state.lock().active_view.clone();
+                w.set_command_query(SharedString::default());
+                w.set_command_selected_index(0);
+                let cmds = build_command_palette_items("", &s, &active_view, tr);
+                w.set_command_items(ModelRc::new(VecModel::from(cmds)));
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        window.on_open_import_dialog(move || {
+            ctrl.perform_import_dialog();
+        });
+
+        let ctrl = Arc::clone(self);
+        window.on_open_download_dir(move || {
+            let dir = PathBuf::from(ctrl.engine.get_settings().download_dir);
+            let c = Arc::clone(&ctrl);
+            ctrl.rt.spawn_blocking(move || {
+                if !open_path(&dir) {
+                    let tr = c.translator();
+                    let p = dir.display().to_string();
+                    c.push_toast(
+                        "warning",
+                        tr.t_or("common.unavailable", "Unavailable"),
+                        tr.fmt_or("toast.folder_unavailable", "Could not open {path}", &[("path", &p)]),
+                        false,
+                        "",
+                        "",
+                    );
+                }
+            });
+        });
+
+        let ctrl = Arc::clone(self);
+        window.on_paste_and_grab(move || {
+            ctrl.perform_paste_and_grab();
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_grab_links(move |text| {
+            let count = ctrl.engine.grab_links_from_text(text.as_str(), Some(false));
+            let tr = ctrl.translator();
+            if count > 0 {
+                if let Some(w) = weak.upgrade() {
+                    w.set_omnibar_text(SharedString::default());
+                    ctrl.switch_view(&w, "grabber");
+                }
+            } else {
+                ctrl.push_toast(
+                    "warning",
+                    tr.t_or("toast.no_valid_urls_title", "No Valid URLs Found"),
+                    tr.t_or(
+                        "toast.no_valid_urls_msg",
+                        "Input did not contain any supported links.",
+                    ),
+                    false,
+                    "",
+                    "",
+                );
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_download_now(move |text| {
+            let count = ctrl.engine.add_direct_urls(text.as_str(), true);
+            let tr = ctrl.translator();
+            if count > 0 {
+                if let Some(w) = weak.upgrade() {
+                    w.set_omnibar_text(SharedString::default());
+                    ctrl.switch_view(&w, "downloads");
+                }
+            } else {
+                ctrl.push_toast(
+                    "warning",
+                    tr.t_or("toast.no_valid_urls_title", "No Valid URLs Found"),
+                    tr.t_or(
+                        "toast.no_valid_urls_msg",
+                        "Input did not contain any supported links.",
+                    ),
+                    false,
+                    "",
+                    "",
+                );
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_start_all(move || {
+            let started = ctrl.engine.start_all();
+            if started > 0 {
+                let tr = ctrl.translator();
+                ctrl.push_toast(
+                    "info",
+                    tr.t_or("dl.start_all", "Start All"),
+                    tr.fmt_or(
+                        "toast.queued_transfers",
+                        "Queued {count} transfer(s).",
+                        &[("count", &started.to_string())],
+                    ),
+                    false,
+                    "",
+                    "",
+                );
+            }
+            if let Some(w) = weak.upgrade() {
+                w.invoke_restore_key_focus();
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_pause_all(move || {
+            let paused = ctrl.engine.pause_all();
+            if paused > 0 {
+                let tr = ctrl.translator();
+                ctrl.push_toast(
+                    "info",
+                    tr.t_or("dl.pause_all", "Pause All"),
+                    tr.fmt_or(
+                        "toast.paused_transfers",
+                        "Paused {count} transfer(s).",
+                        &[("count", &paused.to_string())],
+                    ),
+                    false,
+                    "",
+                    "",
+                );
+            }
+            if let Some(w) = weak.upgrade() {
+                w.invoke_restore_key_focus();
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_clear_done(move || {
+            let armed = ctrl.state.lock().is_armed(ConfirmKey::ClearDone, None);
+            if !armed {
+                ctrl.arm_confirmation(ConfirmKey::ClearDone, None);
+                if let Some(w) = weak.upgrade() {
+                    ctrl.sync_armed_flags(&w);
+                }
+            } else {
+                let inspected_computing = {
+                    let mut st = ctrl.state.lock();
+                    st.disarm(ConfirmKey::ClearDone);
+                    st.invalidate_all_sha_jobs();
+                    st.is_inspected_sha_computing()
+                };
+                ctrl.run_bg_db(|eng| {
+                    let _ = eng.clear_completed();
+                });
+                if let Some(w) = weak.upgrade() {
+                    w.set_inspector_sha_computing(inspected_computing);
+                    ctrl.sync_armed_flags(&w);
+                    w.invoke_restore_key_focus();
+                }
+            }
+        });
+
+        // Direct menu bar Clear Completed (executes immediately off UI thread)
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_menu_clear_completed(move || {
+            let inspected_computing = {
+                let mut st = ctrl.state.lock();
+                st.disarm(ConfirmKey::ClearDone);
+                st.disarm(ConfirmKey::ClearHistory);
+                st.invalidate_all_sha_jobs();
+                st.is_inspected_sha_computing()
+            };
+            ctrl.run_bg_db(|eng| {
+                let _ = eng.clear_completed();
+            });
+            if let Some(w) = weak.upgrade() {
+                w.set_inspector_sha_computing(inspected_computing);
+                ctrl.sync_armed_flags(&w);
+                w.invoke_restore_key_focus();
+            }
+        });
+
+        // Direct menu bar Clear LinkGrabber
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_menu_clear_grabber(move || {
+            {
+                let mut st = ctrl.state.lock();
+                st.disarm(ConfirmKey::ClearGrabber);
+                st.collapsed_pkgs.clear();
+                st.grabber_anchor_id = None;
+                st.grabber_kb_focus_id = None;
+                st.thumb_failed.clear();
+            }
+            ctrl.engine.grabber_clear();
+            if let Some(w) = weak.upgrade() {
+                ctrl.sync_armed_flags(&w);
+                w.invoke_restore_key_focus();
+            }
+        });
+
+        // Escape priority step 5: disarm 2-click confirmations, clear multi-select, or clear active search
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_escape_pressed(move || {
+            let had_armed = ctrl.state.lock().disarm_all();
+            if had_armed {
+                if let Some(w) = weak.upgrade() {
+                    ctrl.sync_armed_flags(&w);
+                    ctrl.refresh_downloads_and_history(&w);
+                }
+                return true;
+            }
+            let cleared_multi = {
+                let mut st = ctrl.state.lock();
+                if !st.multi_selected_dl_ids.is_empty() {
+                    st.multi_selected_dl_ids.clear();
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared_multi {
+                if let Some(w) = weak.upgrade() {
+                    ctrl.refresh_downloads_and_history(&w);
+                }
+                return true;
+            }
+            let cleared_view = {
+                let mut st = ctrl.state.lock();
+                match st.active_view.as_str() {
+                    "downloads" if !st.dl_search.is_empty() => {
+                        st.dl_search.clear();
+                        Some("downloads")
+                    }
+                    "grabber" if !st.grab_search.is_empty() => {
+                        st.grab_search.clear();
+                        Some("grabber")
+                    }
+                    "history" if !st.hist_search.is_empty() => {
+                        st.hist_search.clear();
+                        st.history_dirty = true;
+                        Some("history")
+                    }
+                    "quotas" if !st.quota_search.is_empty() => {
+                        st.quota_search.clear();
+                        st.quotas_dirty = true;
+                        Some("quotas")
+                    }
+                    "settings" if !st.settings_search.is_empty() => {
+                        st.settings_search.clear();
+                        Some("settings")
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(view) = cleared_view {
+                if let Some(w) = weak.upgrade() {
+                    match view {
+                        "downloads" => {
+                            w.set_downloads_search_query(SharedString::default());
+                            ctrl.refresh_downloads_and_history(&w);
+                        }
+                        "grabber" => {
+                            w.set_grabber_search_query(SharedString::default());
+                            ctrl.refresh_grabber_view(&w);
+                        }
+                        "history" => {
+                            w.set_history_search_query(SharedString::default());
+                            ctrl.refresh_downloads_and_history(&w);
+                        }
+                        "quotas" => {
+                            w.set_quotas_search_query(SharedString::default());
+                            ctrl.refresh_quotas_view(&w);
+                        }
+                        "settings" => {
+                            w.set_settings_search_query(SharedString::default());
+                            w.set_settings_match_appearance(true);
+                            w.set_settings_match_storage(true);
+                            w.set_settings_match_speed(true);
+                            w.set_settings_match_passwords(true);
+                            w.set_settings_match_proxies(true);
+                            w.set_settings_match_browser(true);
+                            w.set_settings_match_media(true);
+                            w.set_settings_match_torrent(true);
+                            w.set_settings_match_debrid(true);
+                            w.set_settings_match_updater(true);
+                        }
+                        _ => {}
+                    }
+                }
+                return true;
+            }
+            false
+        });
+
+        // Escape step 6 / Inspector close button: clear inspected_id and un-highlight card
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_close_inspector(move || {
+            {
+                let mut st = ctrl.state.lock();
+                st.inspected_id = None;
+                st.expected_sha256.clear();
+                st.disarm(ConfirmKey::InspectorDelete);
+            }
+            if let Some(w) = weak.upgrade() {
+                w.set_inspector_open(false);
+                w.set_inspector_sha_computing(false);
+                w.set_inspector_expected_sha256(SharedString::default());
+                w.set_inspector_sha_verify_state(SharedString::default());
+                w.set_inspector_delete_armed(false);
+                w.invoke_restore_key_focus();
+                ctrl.refresh_downloads_and_history(&w);
+            }
+        });
+
+        // Stage background right-click context menu
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_open_stage_context_menu(move |x, y| {
+            if let Some(w) = weak.upgrade() {
+                let tr = ctrl.translator();
+                let menu = build_context_menu_for_stage(tr);
+                ctrl.state.lock().ctx_target = Some(CtxTarget::Stage);
+                w.invoke_close_titlebar_menus();
+                w.set_telemetry_popover(SharedString::from("none"));
+                w.set_context_menu_items(ModelRc::new(VecModel::from(menu)));
+                w.set_context_menu_x(x);
+                w.set_context_menu_y(y);
+                w.set_context_menu_open(true);
+                w.invoke_restore_key_focus();
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_open_modal(move |modal| {
+            if let Some(w) = weak.upgrade() {
+                ctrl.open_modal_by_name(&w, modal.as_str());
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        window.on_capture_show_browser(move || {
+            let eng = Arc::clone(&ctrl.engine);
+            ctrl.rt.spawn(async move {
+                eng.capture_reveal_browser().await;
+            });
+        });
+
+        let ctrl = Arc::clone(self);
+        window.on_capture_cancel(move || {
+            let eng = Arc::clone(&ctrl.engine);
+            ctrl.rt.spawn(async move {
+                eng.capture_cancel().await;
+            });
+        });
+    }
+
+    fn wire_quotas(self: &Arc<Self>, window: &AppWindow) {
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_set_quotas_filter(move |mode| {
+            {
+                let mut st = ctrl.state.lock();
+                st.quota_filter = mode.to_string();
+                st.quotas_dirty = true;
+            }
+            if let Some(w) = weak.upgrade() {
+                ctrl.refresh_quotas_view(&w);
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_quotas_search_changed(move |q| {
+            {
+                let mut st = ctrl.state.lock();
+                st.quota_search = q.to_string();
+                st.quotas_dirty = true;
+            }
+            if let Some(w) = weak.upgrade() {
+                ctrl.refresh_quotas_view(&w);
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_refresh_quotas(move || {
+            let snap = ctrl.engine.snapshot();
+            {
+                let mut st = ctrl.state.lock();
+                st.last_snapshot = snap;
+                st.quotas_dirty = true;
+            }
+            if let Some(w) = weak.upgrade() {
+                ctrl.refresh_quotas_view(&w);
+                ctrl.refresh_telemetry_and_sparkline(&w);
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        window.on_reset_host_quota_counter(move |host| {
+            ctrl.engine.reset_host_quota(host.as_str());
+        });
+
+        let ctrl = Arc::clone(self);
+        window.on_clear_host_quota_cooldown(move |host| {
+            ctrl.engine.clear_host_cooldown(host.as_str(), None);
+        });
+    }
+
+    pub(super) fn perform_paste_and_grab(self: &Arc<Self>) {
+        let ctrl = Arc::clone(self);
+        self.rt.spawn(async move {
+            let clip_res = ctrl.clipboard.get_text().await;
+            let tr = ctrl.translator();
+            let text = match clip_res {
+                Ok(s) if !s.trim().is_empty() => s,
+                _ => {
+                    ctrl.push_toast(
+                        "warning",
+                        tr.t_or("toast.clipboard_empty_title", "Clipboard Empty"),
+                        tr.t_or(
+                            "toast.clipboard_empty_msg",
+                            "No URLs found in your clipboard.",
+                        ),
+                        false,
+                        "",
+                        "",
+                    );
+                    return;
+                }
+            };
+            let count = ctrl.engine.grab_links_from_text(&text, Some(false));
+            if count > 0 {
+                let c = Arc::clone(&ctrl);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = c.window_weak.upgrade() {
+                        c.switch_view(&w, "grabber");
+                    }
+                });
+            } else {
+                ctrl.push_toast(
+                    "warning",
+                    tr.t_or("toast.no_valid_urls_title", "No Valid URLs Found"),
+                    tr.t_or(
+                        "toast.no_valid_urls_msg",
+                        "Clipboard did not contain any supported links.",
+                    ),
+                    false,
+                    "",
+                    "",
+                );
+            }
+        });
+    }
+
+    pub(super) fn perform_paste_and_download_now(self: &Arc<Self>) {
+        let ctrl = Arc::clone(self);
+        self.rt.spawn(async move {
+            let clip_res = ctrl.clipboard.get_text().await;
+            let tr = ctrl.translator();
+            let text = match clip_res {
+                Ok(s) if !s.trim().is_empty() => s,
+                _ => {
+                    ctrl.push_toast(
+                        "warning",
+                        tr.t_or("toast.clipboard_empty_title", "Clipboard Empty"),
+                        tr.t_or(
+                            "toast.clipboard_empty_msg",
+                            "No URLs found in your clipboard.",
+                        ),
+                        false,
+                        "",
+                        "",
+                    );
+                    return;
+                }
+            };
+            let count = ctrl.engine.add_direct_urls(&text, true);
+            if count > 0 {
+                let c = Arc::clone(&ctrl);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = c.window_weak.upgrade() {
+                        c.switch_view(&w, "downloads");
+                    }
+                });
+            } else {
+                ctrl.push_toast(
+                    "warning",
+                    tr.t_or("toast.no_valid_urls_title", "No Valid URLs Found"),
+                    tr.t_or(
+                        "toast.no_valid_urls_msg",
+                        "Clipboard did not contain any supported links.",
+                    ),
+                    false,
+                    "",
+                    "",
+                );
+            }
+        });
+    }
+
+    pub(super) fn perform_import_dialog(self: &Arc<Self>) {
+        let tr = self.translator();
+        let title = tr.t_or("dialog.import_links_title", "Import Links or .torrent");
+        let win_opt = self.window_weak.upgrade();
+        let dlg = new_file_dialog(win_opt.as_ref(), title)
+            .add_filter("Links & Torrents", &["txt", "urls", "list", "torrent"]);
+
+        let ctrl = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Some(handles) = dlg.pick_files().await else {
+                return;
+            };
+            let tr_now = ctrl.translator();
+            let mut total_accepted = 0usize;
+            for h in handles {
+                let fname = h.file_name();
+                let path = h.path().to_path_buf();
+                let bytes = match tokio::task::spawn_blocking(move || {
+                    crate::read_bounded_import_file(&path)
+                })
+                .await
+                {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(e)) => {
+                        ctrl.push_toast(
+                            "error",
+                            tr_now.t_or("toast.file_read_failed", "File Read Failed"),
+                            format!("{fname}: {e}"),
+                            false,
+                            "",
+                            "",
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!("Import dialog file read worker panicked: {e}");
+                        continue;
+                    }
+                };
+                let outcome = ctrl.engine.import_file_bytes(&fname, &bytes);
+                if let Some(reason) = outcome.rejected_reason {
+                    ctrl.push_toast(
+                        "error",
+                        tr_now.t_or("toast.import_failed", "Import Failed"),
+                        reason,
+                        false,
+                        "",
+                        "",
+                    );
+                } else {
+                    total_accepted += outcome.accepted_urls;
+                }
+            }
+            if total_accepted > 0 {
+                let c = Arc::clone(&ctrl);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = c.window_weak.upgrade() {
+                        c.switch_view(&w, "grabber");
+                    }
+                });
+            }
+        });
+    }
+}
+
+// ── Shared Pure Projection / Diff Helpers ──────────────────────────────────
+
+/// Send a fence job onto a serialized FIFO `db_tx` channel and await its completion.
+pub(super) async fn flush_db_channel(db_tx: &mpsc::UnboundedSender<DbJob>) {
+    let (tx, rx) = oneshot::channel::<()>();
+    if db_tx
+        .send(Box::new(move |_| {
+            let _ = tx.send(());
+        }))
+        .is_ok()
+    {
+        let _ = rx.await;
+    }
+}
+
+pub(super) fn enqueue_toast(toasts: &mut Vec<UiToast>, toast: UiToast) -> bool {
+    if toast.persistent
+        && let Some(existing) = toasts
+            .iter_mut()
+            .find(|t| t.persistent && t.kind == toast.kind && t.message == toast.message)
+    {
+        existing.title = toast.title;
+        existing.action_hint = toast.action_hint;
+        existing.action_route = toast.action_route;
+        return false;
+    }
+
+    toasts.push(toast);
+
+    let mut ephem_count = toasts.iter().filter(|t| !t.persistent).count();
+    while ephem_count > MAX_EPHEMERAL_TOASTS {
+        if let Some(drop_idx) = toasts.iter().position(|t| !t.persistent) {
+            toasts.remove(drop_idx);
+            ephem_count -= 1;
+        } else {
+            break;
+        }
+    }
+
+    while toasts.len() > MAX_ACTIVE_TOASTS {
+        let older_len = toasts.len().saturating_sub(1);
+        if let Some(drop_idx) = toasts[..older_len].iter().position(|t| !t.persistent) {
+            toasts.remove(drop_idx);
+        } else {
+            toasts.remove(0);
+        }
+    }
+
+    true
+}
+
+/// Resolve and format the BitTorrent backend status badge, subtitle, and availability
+/// against the user's configured `settings.torrent_engine` selection.
+pub(super) fn format_torrent_engine_status(
+    selected: &str,
+    engines: &[EngineStatusRow],
+    tr: Translator,
+) -> (String, String, bool) {
+    let avail: Vec<&EngineStatusRow> = engines.iter().filter(|e| e.available).collect();
+    let avail_count = avail.len();
+
+    let lowered = selected.trim().to_ascii_lowercase();
+    let normalized = match lowered.as_str() {
+        "" | "auto" => "auto",
+        "native" | "librqbit" | "libtorrent" => "native",
+        "aria2" | "aria2c" => "aria2c",
+        "qbittorrent" => "qbittorrent",
+        "transmission" => "transmission",
+        "rtorrent" => "rtorrent",
+        other => other,
+    };
+
+    let builtin_lbl = tr.t_or("settings.torrent.builtin", "built-in");
+    let format_ready = |eng: &EngineStatusRow| {
+        let ver = if eng.version.is_empty() {
+            builtin_lbl.as_str()
+        } else {
+            eng.version.as_str()
+        };
+        let badge = tr.fmt_or(
+            "settings.torrent.ready_badge",
+            "{name} ready",
+            &[("name", &eng.name)],
+        );
+        let sub = tr.fmt_or(
+            "settings.torrent.active_sub",
+            "Active: {name} ({ver}) • {count} engine(s) installed",
+            &[
+                ("name", &eng.name),
+                ("ver", ver),
+                ("count", &avail_count.to_string()),
+            ],
+        );
+        (badge, sub, true)
+    };
+
+    if normalized == "auto" {
+        if let Some(first) = avail.first() {
+            return format_ready(first);
+        }
+        let badge = tr.t_or("settings.torrent.missing_badge", "Engine missing");
+        let sub = if cfg!(windows) {
+            tr.t_or(
+                "settings.torrent.none_sub_win",
+                "No BitTorrent engine found — install qBittorrent, Transmission, or aria2 (winget install Aria2.Aria2)",
+            )
+        } else {
+            tr.t_or(
+                "settings.torrent.none_sub",
+                "No BitTorrent engine found — install libtorrent, qBittorrent, Transmission, rTorrent, or aria2",
+            )
+        };
+        return (badge, sub, false);
+    }
+
+    if let Some(eng) = engines
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case(normalized))
+    {
+        if eng.available {
+            return format_ready(eng);
+        }
+        let missing_badge = tr.t_or("settings.torrent.missing_badge", "Engine missing");
+        let not_installed = tr.t_or("updater.not_installed", "Not installed");
+        let sub = if !eng.install_hint.trim().is_empty() {
+            format!("{} ({}) • {}", eng.name, not_installed, eng.install_hint)
+        } else {
+            format!("{} ({})", eng.name, not_installed)
+        };
+        return (missing_badge, sub, false);
+    }
+
+    let missing_badge = tr.t_or("settings.torrent.missing_badge", "Engine missing");
+    let unavailable = tr.t_or("common.unavailable", "Unavailable");
+    let sub = format!("{normalized} ({unavailable})");
+    (missing_badge, sub, false)
+}
+
+pub(super) fn f32_eq(a: f32, b: f32) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+pub(super) fn model_strings_eq(a: &ModelRc<SharedString>, b: &ModelRc<SharedString>) -> bool {
+    let n = a.row_count();
+    if n != b.row_count() {
+        return false;
+    }
+    for i in 0..n {
+        if a.row_data(i) != b.row_data(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn chunk_bar_eq(a: &ChunkBarData, b: &ChunkBarData) -> bool {
+    let ChunkBarData {
+        id,
+        start_ratio,
+        width_ratio,
+        fill_ratio,
+        percent,
+    } = a;
+    *id == b.id
+        && f32_eq(*start_ratio, b.start_ratio)
+        && f32_eq(*width_ratio, b.width_ratio)
+        && f32_eq(*fill_ratio, b.fill_ratio)
+        && *percent == b.percent
+}
+
+pub(super) fn model_chunks_eq(a: &ModelRc<ChunkBarData>, b: &ModelRc<ChunkBarData>) -> bool {
+    let n = a.row_count();
+    if n != b.row_count() {
+        return false;
+    }
+    for i in 0..n {
+        match (a.row_data(i), b.row_data(i)) {
+            (Some(ca), Some(cb)) if chunk_bar_eq(&ca, &cb) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub(super) fn download_row_eq(a: &DownloadRow, b: &DownloadRow) -> bool {
+    let DownloadRow {
+        id,
+        filename,
+        package_name,
+        url,
+        save_dir,
+        dest_path,
+        engine,
+        engine_label,
+        quality_label,
+        category,
+        status,
+        status_label,
+        total_text,
+        downloaded_text,
+        size_summary,
+        speed_text,
+        eta_text,
+        progress,
+        percent_text,
+        error,
+        route_label,
+        is_live,
+        password_protected,
+        has_extracted_dir,
+        extracted_dir,
+        can_verify,
+        quota_countdown_text,
+        active_chunks,
+        bitrate_text,
+        torrent_meta,
+        sha256,
+        media_profile,
+        completed_at_text,
+        chunks,
+        is_selected,
+        is_multi_selected,
+        is_kb_focused,
+        confirm_cancel,
+    } = a;
+    *id == b.id
+        && *filename == b.filename
+        && *package_name == b.package_name
+        && *url == b.url
+        && *save_dir == b.save_dir
+        && *dest_path == b.dest_path
+        && *engine == b.engine
+        && *engine_label == b.engine_label
+        && *quality_label == b.quality_label
+        && *category == b.category
+        && *status == b.status
+        && *status_label == b.status_label
+        && *total_text == b.total_text
+        && *downloaded_text == b.downloaded_text
+        && *size_summary == b.size_summary
+        && *speed_text == b.speed_text
+        && *eta_text == b.eta_text
+        && f32_eq(*progress, b.progress)
+        && *percent_text == b.percent_text
+        && *error == b.error
+        && *route_label == b.route_label
+        && *is_live == b.is_live
+        && *password_protected == b.password_protected
+        && *has_extracted_dir == b.has_extracted_dir
+        && *extracted_dir == b.extracted_dir
+        && *can_verify == b.can_verify
+        && *quota_countdown_text == b.quota_countdown_text
+        && *active_chunks == b.active_chunks
+        && *bitrate_text == b.bitrate_text
+        && *torrent_meta == b.torrent_meta
+        && *sha256 == b.sha256
+        && *media_profile == b.media_profile
+        && *completed_at_text == b.completed_at_text
+        && *is_selected == b.is_selected
+        && *is_multi_selected == b.is_multi_selected
+        && *is_kb_focused == b.is_kb_focused
+        && *confirm_cancel == b.confirm_cancel
+        && model_chunks_eq(chunks, &b.chunks)
+}
+
+pub(super) fn quota_row_eq(a: &QuotaRow, b: &QuotaRow) -> bool {
+    let QuotaRow {
+        host,
+        label,
+        used_text,
+        limit_text,
+        window_text,
+        percent_used,
+        is_global_cap,
+        is_cooling,
+        status_badge,
+        direct_badge,
+        proxy_badge,
+        reason,
+        note,
+        tracked_text,
+    } = a;
+    *host == b.host
+        && *label == b.label
+        && *used_text == b.used_text
+        && *limit_text == b.limit_text
+        && *window_text == b.window_text
+        && f32_eq(*percent_used, b.percent_used)
+        && *is_global_cap == b.is_global_cap
+        && *is_cooling == b.is_cooling
+        && *status_badge == b.status_badge
+        && *direct_badge == b.direct_badge
+        && *proxy_badge == b.proxy_badge
+        && *reason == b.reason
+        && *note == b.note
+        && *tracked_text == b.tracked_text
+}
+
+pub(super) fn grabbed_row_eq(a: &GrabbedRow, b: &GrabbedRow) -> bool {
+    a.id == b.id
+        && a.url == b.url
+        && a.filename == b.filename
+        && a.package_name == b.package_name
+        && a.size_text == b.size_text
+        && a.engine == b.engine
+        && a.category == b.category
+        && a.status == b.status
+        && a.error == b.error
+        && a.selected == b.selected
+        && a.is_kb_focused == b.is_kb_focused
+        && a.has_thumbnail == b.has_thumbnail
+        && a.thumbnail == b.thumbnail
+        && a.is_pkg_header == b.is_pkg_header
+        && a.pkg_collapsed == b.pkg_collapsed
+        && a.pkg_count == b.pkg_count
+        && a.pkg_selected_count == b.pkg_selected_count
+        && a.pkg_size_text == b.pkg_size_text
+        && a.pkg_summary_text == b.pkg_summary_text
+        && a.speed_tier == b.speed_tier
+        && a.route_label == b.route_label
+        && a.is_live == b.is_live
+        && a.live_from_start == b.live_from_start
+        && a.meta_text == b.meta_text
+        && a.custom_dir == b.custom_dir
+        && a.can_open_browser == b.can_open_browser
+        && a.selected_format == b.selected_format
+        && a.selected_container == b.selected_container
+        && a.selected_codec == b.selected_codec
+        && a.has_media_options == b.has_media_options
+        && model_strings_eq(&a.formats, &b.formats)
+        && model_strings_eq(&a.containers, &b.containers)
+        && model_strings_eq(&a.codecs, &b.codecs)
+}
+
+/// Diff and mutate a persistent `VecModel<T>` in place without replacing its `ModelRc`.
+pub(super) fn sync_rows_in_place<T, K, FKey, FEq, FPrep>(
+    model: &VecModel<T>,
+    new_rows: Vec<T>,
+    key_of: FKey,
+    eq: FEq,
+    prepare_update: FPrep,
+) -> bool
+where
+    T: Clone + 'static,
+    K: Eq + std::hash::Hash,
+    FKey: Fn(&T) -> K,
+    FEq: Fn(&T, &T) -> bool,
+    FPrep: Fn(&T, &mut T),
+{
+    let mut new_index_by_key: HashMap<K, usize> = HashMap::with_capacity(new_rows.len());
+    let mut unique_new_keys = true;
+    for (idx, row) in new_rows.iter().enumerate() {
+        if new_index_by_key.insert(key_of(row), idx).is_some() {
+            unique_new_keys = false;
+            break;
+        }
+    }
+
+    if unique_new_keys {
+        let mut surviving_in_order = true;
+        let mut last_new_pos: Option<usize> = None;
+        for i in 0..model.row_count() {
+            if let Some(old_row) = model.row_data(i)
+                && let Some(&new_pos) = new_index_by_key.get(&key_of(&old_row))
+            {
+                if last_new_pos.is_some_and(|prev| new_pos <= prev) {
+                    surviving_in_order = false;
+                    break;
+                }
+                last_new_pos = Some(new_pos);
+            }
+        }
+
+        if surviving_in_order {
+            for i in (0..model.row_count()).rev() {
+                let keep = model
+                    .row_data(i)
+                    .is_some_and(|r| new_index_by_key.contains_key(&key_of(&r)));
+                if !keep {
+                    model.remove(i);
+                }
+            }
+
+            for (i, mut row) in new_rows.into_iter().enumerate() {
+                if let Some(existing) = model.row_data(i)
+                    && key_of(&existing) == key_of(&row)
+                {
+                    if !eq(&existing, &row) {
+                        prepare_update(&existing, &mut row);
+                        model.set_row_data(i, row);
+                    }
+                } else {
+                    model.insert(i, row);
+                }
+            }
+            return false;
+        }
+    }
+
+    let new_len = new_rows.len();
+    for (i, mut row) in new_rows.into_iter().enumerate() {
+        if i < model.row_count() {
+            if let Some(existing) = model.row_data(i) {
+                if !eq(&existing, &row) {
+                    prepare_update(&existing, &mut row);
+                    model.set_row_data(i, row);
+                }
+            } else {
+                model.set_row_data(i, row);
+            }
+        } else {
+            model.push(row);
+        }
+    }
+    while model.row_count() > new_len {
+        model.remove(model.row_count() - 1);
+    }
+    true
+}
+
+pub(super) fn sync_grabbed_rows_in_place(
+    model: &VecModel<GrabbedRow>,
+    new_rows: Vec<GrabbedRow>,
+) -> bool {
+    sync_rows_in_place(
+        model,
+        new_rows,
+        |r| (r.id.clone(), r.is_pkg_header),
+        grabbed_row_eq,
+        |_, _| {},
+    )
+}
+
+pub(super) fn sync_download_rows_in_place(
+    model: &VecModel<DownloadRow>,
+    new_rows: Vec<DownloadRow>,
+) -> bool {
+    sync_rows_in_place(
+        model,
+        new_rows,
+        |r| r.id.clone(),
+        download_row_eq,
+        |existing, next| {
+            if model_chunks_eq(&existing.chunks, &next.chunks) {
+                next.chunks = existing.chunks.clone();
+            }
+        },
+    )
+}
+
+pub(super) fn sync_quota_rows_in_place(
+    model: &VecModel<QuotaRow>,
+    new_rows: Vec<QuotaRow>,
+) -> bool {
+    sync_rows_in_place(
+        model,
+        new_rows,
+        |r| r.host.clone(),
+        quota_row_eq,
+        |_, _| {},
+    )
+}
+
+/// Inclusive range of IDs between `anchor` and `target` in `ordered_ids`.
+pub(super) fn compute_shift_range(
+    ordered_ids: &[String],
+    anchor: Option<&str>,
+    target: &str,
+) -> Vec<String> {
+    let Some(t_idx) = ordered_ids.iter().position(|id| id == target) else {
+        return Vec::new();
+    };
+    let a_idx = anchor
+        .and_then(|a| ordered_ids.iter().position(|id| id == a))
+        .unwrap_or(t_idx);
+    let (lo, hi) = if a_idx <= t_idx {
+        (a_idx, t_idx)
+    } else {
+        (t_idx, a_idx)
+    };
+    ordered_ids[lo..=hi].to_vec()
+}
+
+pub(super) fn compute_sha_verify_state(actual: &str, expected: &str) -> &'static str {
+    let exp = expected.trim().to_ascii_lowercase();
+    let act = actual.trim().to_ascii_lowercase();
+    if exp.is_empty() || act.is_empty() {
+        ""
+    } else if exp == act {
+        "match"
+    } else {
+        "mismatch"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Sha256JobSnapshot {
+    pub(super) completed_at: Option<f64>,
+    pub(super) save_dir: String,
+    pub(super) filename: String,
+}
+
+impl Sha256JobSnapshot {
+    pub(super) fn from_item(item: &DownloadItem) -> Self {
+        Self {
+            completed_at: item.completed_at,
+            save_dir: item.save_dir.clone(),
+            filename: item.filename.clone(),
+        }
+    }
+
+    pub(super) fn matches_completed(&self, item: &DownloadItem) -> bool {
+        item.status == DownloadStatus::Completed
+            && item.completed_at == self.completed_at
+            && item.save_dir == self.save_dir
+            && item.filename == self.filename
+    }
+}
+
+pub(super) fn resolve_sha256_completion_ui(
+    is_current_job: bool,
+    still_selected: bool,
+    orig: &Sha256JobSnapshot,
+    current_item: Option<&DownloadItem>,
+    expected_sha256: &str,
+    digest_ok: Option<&str>,
+) -> (Option<&'static str>, bool) {
+    if !is_current_job {
+        return (None, false);
+    }
+    let Some(item) = current_item else {
+        return (None, false);
+    };
+    if !orig.matches_completed(item) {
+        return (None, false);
+    }
+    if let Some(digest) = digest_ok {
+        if still_selected && !digest.is_empty() && item.sha256 == digest {
+            (Some(compute_sha_verify_state(digest, expected_sha256)), false)
+        } else {
+            (None, false)
+        }
+    } else {
+        (None, true)
+    }
+}
+
+pub(super) fn resolve_pw_modal_state(
+    live_status: Option<DownloadStatus>,
+    is_completed_hint: bool,
+) -> (bool, bool, bool) {
+    match live_status {
+        Some(DownloadStatus::Completed) => (true, false, false),
+        Some(DownloadStatus::Extracting) => (false, true, false),
+        Some(DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Seeding) => {
+            (false, false, true)
+        }
+        Some(DownloadStatus::Paused | DownloadStatus::Failed) => (false, false, false),
+        None => (is_completed_hint, false, false),
+    }
+}

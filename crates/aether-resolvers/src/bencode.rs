@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -19,20 +19,21 @@ use aether_core::fs_io::{enforce_private_permissions, safe_replace, win_long_fs_
 use aether_core::models::{infer_category, GrabbedItem};
 use aether_core::platform::app_data_dir;
 use aether_core::security::{
-    is_internal_host, is_internal_ip, is_valid_remote_api_host, is_valid_remote_http_url,
-    sanitize_filename,
+    is_internal_host, is_internal_ip, is_internal_url, is_valid_remote_api_host,
+    is_valid_remote_http_url, sanitize_filename,
 };
 use aether_net::client::{build_http_client, send_with_redirects, HttpClientConfig};
 use aether_net::DEFAULT_USER_AGENT;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
-use futures::StreamExt;
+use futures::stream::{FuturesUnordered, StreamExt};
 use http::Method;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
+use tokio::net::UdpSocket;
 use url::Url;
 
 use crate::{ResolverContext, ResolverError};
@@ -1609,6 +1610,473 @@ fn should_allow_magnet_net_cache(norm_hash: &str, ctx: &ResolverContext) -> bool
     ctx.allow_magnet_cache && !ctx.check_proxy_required(&cache_url)
 }
 
+// ── BEP-15 UDP & HTTP(S) Tracker Scrape ────────────────────────────────────────────────────
+
+const BEP15_PROTOCOL_ID: u64 = 0x0000_0417_2710_1980;
+const MAX_SCRAPE_RESPONSE_BYTES: usize = 256 * 1024;
+const SCRAPE_TOTAL_TIMEOUT: Duration = Duration::from_millis(2500);
+const SCRAPE_ANALYZE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn percent_encode_raw_bytes(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len() * 3);
+    for &b in raw {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Convert a BEP-48 HTTP(S) tracker `/announce*` URL into its corresponding `/scrape*` URL
+/// with the raw 20-byte `info_hash` percent-encoded in the query string.
+fn derive_http_scrape_url(announce_url: &str, ih_raw: &[u8; 20]) -> Option<String> {
+    let mut parsed = Url::parse(announce_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let path = parsed.path().to_string();
+    let last_slash = path.rfind('/')?;
+    let tail = &path[last_slash + 1..];
+    let suffix = tail.strip_prefix("announce")?;
+    let new_path = format!("{}/scrape{suffix}", &path[..last_slash]);
+    parsed.set_path(&new_path);
+
+    let encoded_ih = percent_encode_raw_bytes(ih_raw);
+    let new_query = match parsed.query() {
+        Some(existing) if !existing.is_empty() => format!("{existing}&info_hash={encoded_ih}"),
+        _ => format!("info_hash={encoded_ih}"),
+    };
+    parsed.set_query(Some(&new_query));
+    Some(parsed.to_string())
+}
+
+async fn scrape_http_tracker(
+    tracker_url: &str,
+    ih_raw: &[u8; 20],
+    proxy_url: Option<&str>,
+    local_address: Option<&str>,
+    allow_loopback_for_test: bool,
+) -> Option<(u32, u32)> {
+    let scrape_url = derive_http_scrape_url(tracker_url, ih_raw)?;
+
+    if !allow_loopback_for_test {
+        if is_internal_url(tracker_url)
+            || is_internal_url(&scrape_url)
+            || !is_valid_remote_http_url(&scrape_url)
+        {
+            return None;
+        }
+    } else if !cfg!(test) {
+        return None;
+    }
+
+    let validated_proxy = crate::resolve_validated_proxy("", proxy_url).ok()?;
+    let eff_local = if validated_proxy.is_some() {
+        None
+    } else {
+        local_address
+            .map(str::trim)
+            .map(|s| s.trim_matches(|c| c == '[' || c == ']'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    // `get_or_build_http_client` enforces `SsrfSafeResolver` (when direct) and `redirect::Policy::none()`.
+    let cfg = HttpClientConfig {
+        proxy_url: validated_proxy,
+        local_address: eff_local,
+        connect_timeout: Duration::from_millis(1500),
+        read_timeout: Some(Duration::from_millis(2000)),
+        timeout: Some(Duration::from_millis(2200)),
+        chrome_tls: false,
+        identity_encoding: false,
+        trust_env_proxy: false,
+        pool_max_idle_per_host: 2,
+        ..HttpClientConfig::default()
+    };
+    let client = aether_net::client::get_or_build_http_client(&cfg).ok()?;
+    let resp = client
+        .get(&scrape_url)
+        .header(http::header::USER_AGENT, DEFAULT_USER_AGENT)
+        .send()
+        .await
+        .ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+
+    let body = crate::read_bounded_bytes(resp, MAX_SCRAPE_RESPONSE_BYTES).await;
+    if body.is_empty() {
+        return None;
+    }
+    let root = bdecode(&body).ok()?;
+    let files = root.get(b"files")?.as_dict()?;
+    let entry = files.get(ih_raw.as_slice())?.as_dict()?;
+    let complete_opt = entry.get(b"complete".as_slice()).and_then(BencodeValue::as_int);
+    let incomplete_opt = entry.get(b"incomplete".as_slice()).and_then(BencodeValue::as_int);
+    if complete_opt.is_none() && incomplete_opt.is_none() {
+        return None;
+    }
+    let seeders = complete_opt.unwrap_or(0).clamp(0, u32::MAX as i64) as u32;
+    let leechers = incomplete_opt.unwrap_or(0).clamp(0, u32::MAX as i64) as u32;
+    Some((seeders, leechers))
+}
+
+async fn scrape_udp_single_addr(
+    remote_addr: SocketAddr,
+    ih_raw: &[u8; 20],
+    local_ip: Option<IpAddr>,
+    io_timeout: Duration,
+) -> Option<(u32, u32)> {
+    let bind_addr: SocketAddr = match local_ip {
+        Some(lip) => {
+            if lip.is_ipv4() != remote_addr.is_ipv4() {
+                return None;
+            }
+            SocketAddr::new(lip, 0)
+        }
+        None => {
+            if remote_addr.is_ipv4() {
+                SocketAddr::from(([0, 0, 0, 0], 0))
+            } else {
+                SocketAddr::from(([0u16; 8], 0))
+            }
+        }
+    };
+    let sock = UdpSocket::bind(bind_addr).await.ok()?;
+    sock.connect(remote_addr).await.ok()?;
+
+    // Step 1: BEP-15 Connect request (protocol_id = 0x41727101980, action = 0, transaction_id)
+    let tx_connect: u32 = rand::random();
+    let mut connect_req = [0u8; 16];
+    connect_req[0..8].copy_from_slice(&BEP15_PROTOCOL_ID.to_be_bytes());
+    connect_req[8..12].copy_from_slice(&0u32.to_be_bytes());
+    connect_req[12..16].copy_from_slice(&tx_connect.to_be_bytes());
+    sock.send(&connect_req).await.ok()?;
+
+    let mut connect_resp = [0u8; 64];
+    let n1 = tokio::time::timeout(io_timeout, sock.recv(&mut connect_resp))
+        .await
+        .ok()?
+        .ok()?;
+    if n1 < 16 {
+        return None;
+    }
+    let action1 = u32::from_be_bytes(connect_resp[0..4].try_into().ok()?);
+    let resp_tx1 = u32::from_be_bytes(connect_resp[4..8].try_into().ok()?);
+    if action1 != 0 || resp_tx1 != tx_connect {
+        return None;
+    }
+    let conn_id = u64::from_be_bytes(connect_resp[8..16].try_into().ok()?);
+
+    // Step 2: BEP-15 Scrape request (connection_id, action = 2, transaction_id, 20-byte info_hash)
+    let tx_scrape: u32 = rand::random();
+    let mut scrape_req = [0u8; 36];
+    scrape_req[0..8].copy_from_slice(&conn_id.to_be_bytes());
+    scrape_req[8..12].copy_from_slice(&2u32.to_be_bytes());
+    scrape_req[12..16].copy_from_slice(&tx_scrape.to_be_bytes());
+    scrape_req[16..36].copy_from_slice(ih_raw);
+    sock.send(&scrape_req).await.ok()?;
+
+    let mut scrape_resp = [0u8; 128];
+    let n2 = tokio::time::timeout(io_timeout, sock.recv(&mut scrape_resp))
+        .await
+        .ok()?
+        .ok()?;
+    if n2 < 20 {
+        return None;
+    }
+    let action2 = u32::from_be_bytes(scrape_resp[0..4].try_into().ok()?);
+    let resp_tx2 = u32::from_be_bytes(scrape_resp[4..8].try_into().ok()?);
+    if action2 != 2 || resp_tx2 != tx_scrape {
+        return None;
+    }
+    let seeders = u32::from_be_bytes(scrape_resp[8..12].try_into().ok()?);
+    let leechers = u32::from_be_bytes(scrape_resp[16..20].try_into().ok()?);
+    Some((seeders, leechers))
+}
+
+async fn scrape_udp_addrs(
+    addrs: &[SocketAddr],
+    ih_raw: &[u8; 20],
+    local_ip: Option<IpAddr>,
+    per_addr_timeout: Duration,
+) -> Option<(u32, u32)> {
+    for &remote_addr in addrs.iter().take(6) {
+        if let Some(res) = scrape_udp_single_addr(remote_addr, ih_raw, local_ip, per_addr_timeout).await {
+            return Some(res);
+        }
+    }
+    None
+}
+
+async fn scrape_udp_tracker(
+    tracker_url: &str,
+    ih_raw: &[u8; 20],
+    local_address: Option<&str>,
+    allow_loopback_for_test: bool,
+) -> Option<(u32, u32)> {
+    let parsed = Url::parse(tracker_url.trim()).ok()?;
+    if parsed.scheme() != "udp" {
+        return None;
+    }
+    let raw_host = parsed.host_str()?;
+    let host = raw_host.trim_matches(|c| c == '[' || c == ']');
+    let port = parsed.port().filter(|&p| p > 0)?;
+
+    if !allow_loopback_for_test {
+        if !is_valid_remote_tracker_url(tracker_url) || is_internal_host(host) {
+            return None;
+        }
+    } else if !cfg!(test) {
+        return None;
+    }
+
+    let raw_addrs: Vec<SocketAddr> = tokio::time::timeout(
+        Duration::from_millis(1000),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .collect();
+    if raw_addrs.is_empty() {
+        return None;
+    }
+
+    // Strictly reject any internal/private/loopback/link-local IP BEFORE sending any UDP packet!
+    let mut validated_addrs = Vec::with_capacity(raw_addrs.len());
+    if !allow_loopback_for_test {
+        if raw_addrs.iter().any(|a| is_internal_ip(a.ip())) {
+            return None;
+        }
+        for addr in raw_addrs {
+            if !validated_addrs.contains(&addr) {
+                validated_addrs.push(addr);
+            }
+        }
+    } else {
+        for addr in raw_addrs {
+            if addr.ip().is_loopback() && !validated_addrs.contains(&addr) {
+                validated_addrs.push(addr);
+            }
+        }
+    }
+    if validated_addrs.is_empty() {
+        return None;
+    }
+
+    let local_ip = local_address
+        .map(str::trim)
+        .map(|s| s.trim_matches(|c| c == '[' || c == ']'))
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<IpAddr>().ok());
+
+    let per_addr_timeout = if validated_addrs.len() > 1 {
+        Duration::from_millis(700)
+    } else {
+        Duration::from_millis(1000)
+    };
+    scrape_udp_addrs(&validated_addrs, ih_raw, local_ip, per_addr_timeout).await
+}
+
+async fn scrape_torrent_trackers_inner(
+    info_hash_hex: &str,
+    trackers: &[String],
+    is_private: bool,
+    proxy_mode: &str,
+    proxy_url: Option<&str>,
+    local_address: Option<&str>,
+    allow_loopback_for_test: bool,
+) -> Option<(u32, u32)> {
+    // STRICT fail-closed privacy guard: never scrape private/passkey torrents!
+    if is_private || trackers.is_empty() || looks_like_private_magnet(trackers) {
+        return None;
+    }
+
+    // Validate optional proxy URL (fail closed if non-empty & invalid).
+    let eff_proxy = match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match aether_core::proxy::normalize_proxy_url(raw) {
+            Some(norm) => Some(norm),
+            None => return None,
+        },
+        None => None,
+    };
+
+    // Never leak real IP in Always-Proxy mode without an active proxy!
+    if eff_proxy.is_none() && proxy_mode.trim().eq_ignore_ascii_case("always_proxy") {
+        return None;
+    }
+
+    let norm_hex = normalize_infohash_hex(info_hash_hex)?;
+    if norm_hex.len() != 40 {
+        return None;
+    }
+    let ih_vec = hex::decode(&norm_hex).ok()?;
+    let ih_raw: [u8; 20] = ih_vec.try_into().ok()?;
+
+    let is_proxied = eff_proxy.is_some();
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for raw_tr in trackers {
+        let tr = raw_tr.trim();
+        if tr.is_empty() || !seen.insert(tr.to_string()) {
+            continue;
+        }
+        let Ok(parsed) = Url::parse(tr) else {
+            continue;
+        };
+        let scheme = parsed.scheme();
+        // When a proxy is active, NEVER send direct UDP packets (skip udp:// trackers);
+        // route HTTP(S) tracker scrapes through the configured proxy.
+        let allowed = if is_proxied {
+            matches!(scheme, "http" | "https")
+        } else {
+            matches!(scheme, "http" | "https" | "udp")
+        };
+        if allowed {
+            candidates.push((scheme.to_string(), tr.to_string()));
+            if candidates.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let eff_local = if is_proxied {
+        None
+    } else {
+        local_address.map(str::to_string)
+    };
+
+    let scrape_fut = async move {
+        let mut futs = FuturesUnordered::new();
+        for (scheme, tr_url) in candidates {
+            let p_clone = eff_proxy.clone();
+            let l_clone = eff_local.clone();
+            futs.push(async move {
+                if scheme == "udp" {
+                    scrape_udp_tracker(&tr_url, &ih_raw, l_clone.as_deref(), allow_loopback_for_test)
+                        .await
+                } else {
+                    scrape_http_tracker(
+                        &tr_url,
+                        &ih_raw,
+                        p_clone.as_deref(),
+                        l_clone.as_deref(),
+                        allow_loopback_for_test,
+                    )
+                    .await
+                }
+            });
+        }
+        let mut best: Option<(u32, u32)> = None;
+        while let Some(res) = futs.next().await {
+            if let Some((s, l)) = res {
+                best = Some(match best {
+                    Some(prev) if prev >= (s, l) => prev,
+                    _ => (s, l),
+                });
+                if s > 0 || l > 0 {
+                    return best;
+                }
+            }
+        }
+        best
+    };
+
+    tokio::time::timeout(SCRAPE_TOTAL_TIMEOUT, scrape_fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Perform a bounded (2.5s), SSRF-safe BEP-15 UDP and BEP-48 HTTP(S) tracker scrape to
+/// fetch `(seeders, leechers)` for a public torrent.
+///
+/// Strictly fails closed and returns `None` without network contact when `is_private == true`
+/// or `proxy_mode == "always_proxy"`.
+pub async fn scrape_torrent_trackers(
+    info_hash_hex: &str,
+    trackers: &[String],
+    is_private: bool,
+    proxy_mode: &str,
+) -> Option<(u32, u32)> {
+    scrape_torrent_trackers_inner(
+        info_hash_hex,
+        trackers,
+        is_private,
+        proxy_mode,
+        None,
+        None,
+        false,
+    )
+    .await
+}
+
+async fn apply_best_effort_tracker_scrape(
+    item: &mut GrabbedItem,
+    info_hash: &str,
+    trackers: &[String],
+    is_private: bool,
+    ctx: &ResolverContext,
+) {
+    if is_private
+        || looks_like_private_magnet(trackers)
+        || info_hash.len() != 40
+        || trackers.is_empty()
+    {
+        return;
+    }
+
+    let raw_proxy = ctx
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let eff_proxy = match raw_proxy {
+        Some(p) => match aether_core::proxy::normalize_proxy_url(p) {
+            Some(norm) => Some(norm),
+            None => return, // fail closed on invalid proxy URL
+        },
+        None => None,
+    };
+
+    if eff_proxy.is_none()
+        && (ctx
+            .settings
+            .proxy_mode
+            .trim()
+            .eq_ignore_ascii_case("always_proxy")
+            || ctx.proxy_required_check.is_some())
+    {
+        return;
+    }
+
+    if let Ok(Some((seeders, leechers))) = tokio::time::timeout(
+        SCRAPE_ANALYZE_TIMEOUT,
+        scrape_torrent_trackers_inner(
+            info_hash,
+            trackers,
+            is_private,
+            &ctx.settings.proxy_mode,
+            eff_proxy.as_deref(),
+            ctx.local_address.as_deref(),
+            false,
+        ),
+    )
+    .await
+        && (seeders > 0 || leechers > 0)
+    {
+        let peers = seeders.saturating_add(leechers);
+        item.uploader = format!("{seeders} seeders • {peers} peers");
+    }
+}
+
 /// Analyze a `magnet:?` URI or `.torrent` file/bytes into a staged `GrabbedItem`.
 /// Built-in `librqbit` is always available, so torrents are always ready!
 pub async fn analyze_torrent_source(
@@ -1651,6 +2119,8 @@ pub async fn analyze_torrent_source(
         };
 
         let is_priv_magnet = looks_like_private_magnet(&meta.trackers);
+        let mut is_priv_effective = is_priv_magnet;
+        let mut scrape_trackers = meta.trackers.clone();
         if !is_priv_magnet {
             let allow_net_cache = should_allow_magnet_net_cache(&norm_hash, ctx);
             if let Some(mut cached_raw) = fetch_magnet_torrent_bytes(
@@ -1662,6 +2132,7 @@ pub async fn analyze_torrent_source(
                 && let Ok(t_pre) = parse_torrent_bytes(&cached_raw) {
                     let mut use_cached = true;
                     if t_pre.is_private {
+                        is_priv_effective = true;
                         if !meta.trackers.is_empty() {
                             cached_raw = inject_trackers_into_torrent(&cached_raw, &meta.trackers);
                         } else if t_pre.trackers.is_empty() {
@@ -1677,6 +2148,13 @@ pub async fn analyze_torrent_source(
                             }
                             if t_meta.total_size > 0 {
                                 sz = t_meta.total_size;
+                            }
+                            if !t_meta.is_private {
+                                for tr in t_meta.trackers {
+                                    if !scrape_trackers.contains(&tr) {
+                                        scrape_trackers.push(tr);
+                                    }
+                                }
                             }
                             resolved = format!("torrent-b64://{}", B64_STD.encode(&cached_raw));
                             cat = if t_meta.files.len() == 1 {
@@ -1698,6 +2176,14 @@ pub async fn analyze_torrent_source(
         item.selected_format = "best".into();
         item.supports_range = true;
         item.speed_tier = "fast".into();
+        apply_best_effort_tracker_scrape(
+            &mut item,
+            &norm_hash,
+            &scrape_trackers,
+            is_priv_effective || looks_like_private_magnet(&scrape_trackers),
+            ctx,
+        )
+        .await;
         return vec![item];
     }
 
@@ -1748,6 +2234,14 @@ pub async fn analyze_torrent_source(
             item.selected_format = "best".into();
             item.supports_range = true;
             item.speed_tier = "fast".into();
+            apply_best_effort_tracker_scrape(
+                &mut item,
+                &meta.info_hash,
+                &meta.trackers,
+                meta.is_private || looks_like_private_magnet(&meta.trackers),
+                ctx,
+            )
+            .await;
             vec![item]
         }
         Err(e) => {
@@ -2997,5 +3491,370 @@ mod tests {
             );
             assert!(parse_torrent_bytes(&make_v2_leaf(leaf_ok)).is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn tracker_scrape_http_and_bep15_udp_validate_responses_ssrf_and_privacy_guards() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ih_hex = "0123456789abcdef0123456789abcdef01234567";
+        let ih_raw = hex::decode(ih_hex).unwrap();
+
+        // 1. Mock local HTTP tracker serving BEP-48 /scrape bencode
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_srv = Arc::clone(&http_hits);
+        let ih_http = ih_raw.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = http_listener.accept().await {
+                http_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                assert!(
+                    first_line.starts_with("GET /scrape?info_hash="),
+                    "expected BEP-48 /scrape request, got: {first_line}"
+                );
+
+                let mut entry = BTreeMap::new();
+                entry.insert(b"complete".to_vec(), BencodeValue::Int(42));
+                entry.insert(b"downloaded".to_vec(), BencodeValue::Int(1000));
+                entry.insert(b"incomplete".to_vec(), BencodeValue::Int(7));
+                let mut files = BTreeMap::new();
+                files.insert(ih_http.clone(), BencodeValue::Dict(entry));
+                let mut root = BTreeMap::new();
+                root.insert(b"files".to_vec(), BencodeValue::Dict(files));
+                let body = bencode(&BencodeValue::Dict(root));
+
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        // 2. Mock local BEP-15 UDP tracker server
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_srv.local_addr().unwrap().port();
+        let udp_hits = Arc::new(AtomicUsize::new(0));
+        let udp_hits_srv = Arc::clone(&udp_hits);
+        let ih_udp = ih_raw.clone();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let conn_id: u64 = 0x1122_3344_5566_7788;
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                udp_hits_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 16 {
+                    let proto = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+                    let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                    let tx = &buf[12..16];
+                    if proto == BEP15_PROTOCOL_ID && action == 0 {
+                        let mut resp = [0u8; 16];
+                        resp[0..4].copy_from_slice(&0u32.to_be_bytes());
+                        resp[4..8].copy_from_slice(tx);
+                        resp[8..16].copy_from_slice(&conn_id.to_be_bytes());
+                        let _ = udp_srv.send_to(&resp, peer).await;
+                    }
+                } else if n == 36 {
+                    let cid = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+                    let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                    let tx = &buf[12..16];
+                    if cid == conn_id && action == 2 && buf[16..36] == ih_udp[..] {
+                        let mut resp = [0u8; 20];
+                        resp[0..4].copy_from_slice(&2u32.to_be_bytes());
+                        resp[4..8].copy_from_slice(tx);
+                        resp[8..12].copy_from_slice(&128u32.to_be_bytes()); // seeders
+                        resp[12..16].copy_from_slice(&999u32.to_be_bytes()); // completed
+                        resp[16..20].copy_from_slice(&19u32.to_be_bytes()); // leechers
+                        let _ = udp_srv.send_to(&resp, peer).await;
+                    }
+                }
+            }
+        });
+
+        // 3. Mock BEP-15 UDP tracker that returns a MISMATCHED transaction ID (must be rejected!)
+        let bad_udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bad_udp_port = bad_udp_srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, peer)) = bad_udp_srv.recv_from(&mut buf).await {
+                if n >= 16 {
+                    let tx = u32::from_be_bytes(buf[12..16].try_into().unwrap());
+                    let mut resp = [0u8; 16];
+                    resp[0..4].copy_from_slice(&0u32.to_be_bytes());
+                    resp[4..8].copy_from_slice(&tx.wrapping_add(1).to_be_bytes());
+                    resp[8..16].copy_from_slice(&0xDEAD_BEEFu64.to_be_bytes());
+                    let _ = bad_udp_srv.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let http_tracker = format!("http://127.0.0.1:{http_port}/announce");
+        let udp_tracker = format!("udp://127.0.0.1:{udp_port}/announce");
+        let bad_udp_tracker = format!("udp://127.0.0.1:{bad_udp_port}/announce");
+
+        // A. Private torrents and Always-Proxy mode MUST fail closed with ZERO packets!
+        assert_eq!(
+            scrape_torrent_trackers_inner(
+                ih_hex,
+                &[http_tracker.clone(), udp_tracker.clone()],
+                true,
+                "auto_rotate",
+                None,
+                None,
+                true,
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            scrape_torrent_trackers_inner(
+                ih_hex,
+                &[http_tracker.clone(), udp_tracker.clone()],
+                false,
+                "always_proxy",
+                None,
+                None,
+                true,
+            )
+            .await,
+            None
+        );
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(udp_hits.load(Ordering::SeqCst), 0);
+
+        // B. Public API SSRF guard MUST block loopback HTTP and UDP trackers with ZERO packets!
+        assert_eq!(
+            scrape_torrent_trackers(
+                ih_hex,
+                &[http_tracker.clone(), udp_tracker.clone()],
+                false,
+                "off",
+            )
+            .await,
+            None
+        );
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(udp_hits.load(Ordering::SeqCst), 0);
+
+        // C. HTTP /announce -> /scrape succeeds and parses bencode complete/incomplete
+        assert_eq!(
+            scrape_torrent_trackers_inner(
+                ih_hex,
+                &[http_tracker],
+                false,
+                "off",
+                None,
+                None,
+                true,
+            )
+            .await,
+            Some((42, 7))
+        );
+        assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+
+        // D. BEP-15 UDP connect + scrape succeeds with transaction-ID validation
+        assert_eq!(
+            scrape_torrent_trackers_inner(
+                ih_hex,
+                &[udp_tracker],
+                false,
+                "off",
+                None,
+                None,
+                true,
+            )
+            .await,
+            Some((128, 19))
+        );
+        assert_eq!(udp_hits.load(Ordering::SeqCst), 2);
+
+        // E. Mismatched BEP-15 UDP transaction ID is rejected
+        assert_eq!(
+            scrape_torrent_trackers_inner(
+                ih_hex,
+                &[bad_udp_tracker],
+                false,
+                "off",
+                None,
+                None,
+                true,
+            )
+            .await,
+            None
+        );
+
+        // F. analyze_torrent_source skips scraping for private torrents and always_proxy mode
+        let priv_raw = build_sample_v1_torrent(true);
+        let pub_raw = build_sample_v1_torrent(false);
+        let mut ctx_always = ResolverContext {
+            allow_magnet_cache: false,
+            ..Default::default()
+        };
+        ctx_always.settings.proxy_mode = "always_proxy".into();
+        let items_priv = analyze_torrent_source("priv.torrent", Some(&priv_raw), &ResolverContext {
+            allow_magnet_cache: false,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(items_priv.len(), 1);
+        assert!(items_priv[0].uploader.is_empty());
+
+        let items_always =
+            analyze_torrent_source("pub.torrent", Some(&pub_raw), &ctx_always).await;
+        assert_eq!(items_always.len(), 1);
+        assert!(items_always[0].uploader.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tracker_scrape_blocks_passkey_torrents_skips_udp_when_proxied_and_falls_back_across_udp_addrs()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ih_hex = "0123456789abcdef0123456789abcdef01234567";
+        let ih_raw: [u8; 20] = hex::decode(ih_hex).unwrap().try_into().unwrap();
+
+        // 1. Mock HTTP proxy server returning BEP-48 scrape bencode
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let ih_proxy = ih_raw.to_vec();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+
+                let mut entry = BTreeMap::new();
+                entry.insert(b"complete".to_vec(), BencodeValue::Int(77));
+                entry.insert(b"incomplete".to_vec(), BencodeValue::Int(5));
+                let mut files = BTreeMap::new();
+                files.insert(ih_proxy.clone(), BencodeValue::Dict(entry));
+                let mut root = BTreeMap::new();
+                root.insert(b"files".to_vec(), BencodeValue::Dict(files));
+                let body = bencode(&BencodeValue::Dict(root));
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        // 2. Mock local BEP-15 UDP tracker
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_srv.local_addr().unwrap();
+        let udp_hits = Arc::new(AtomicUsize::new(0));
+        let udp_hits_srv = Arc::clone(&udp_hits);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let conn_id: u64 = 0x2233_4455_6677_8899;
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                udp_hits_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 16 {
+                    let tx = &buf[12..16];
+                    let mut resp = [0u8; 16];
+                    resp[0..4].copy_from_slice(&0u32.to_be_bytes());
+                    resp[4..8].copy_from_slice(tx);
+                    resp[8..16].copy_from_slice(&conn_id.to_be_bytes());
+                    let _ = udp_srv.send_to(&resp, peer).await;
+                } else if n == 36 {
+                    let tx = &buf[12..16];
+                    let mut resp = [0u8; 20];
+                    resp[0..4].copy_from_slice(&2u32.to_be_bytes());
+                    resp[4..8].copy_from_slice(tx);
+                    resp[8..12].copy_from_slice(&99u32.to_be_bytes());
+                    resp[12..16].copy_from_slice(&100u32.to_be_bytes());
+                    resp[16..20].copy_from_slice(&11u32.to_be_bytes());
+                    let _ = udp_srv.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        // A. Passkey tracker WITHOUT private=1 flag MUST skip scrape with ZERO network hits
+        let passkey_tracker =
+            format!("http://127.0.0.1:{proxy_port}/0123456789abcdef0123456789abcdef/announce");
+        assert_eq!(
+            scrape_torrent_trackers_inner(
+                ih_hex,
+                &[passkey_tracker],
+                false,
+                "off",
+                None,
+                None,
+                true,
+            )
+            .await,
+            None
+        );
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+        // B. When proxy_url is configured, UDP trackers MUST be skipped (0 UDP hits) while HTTP routes via proxy!
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        let udp_tracker = format!("udp://127.0.0.1:{}/announce", udp_addr.port());
+        assert_eq!(
+            scrape_torrent_trackers_inner(
+                ih_hex,
+                std::slice::from_ref(&udp_tracker),
+                false,
+                "auto_rotate",
+                Some(&proxy_url),
+                None,
+                true,
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            udp_hits.load(Ordering::SeqCst),
+            0,
+            "proxied scrape must NEVER send direct UDP packets"
+        );
+
+        let proxied_http_res = scrape_torrent_trackers_inner(
+            ih_hex,
+            &[
+                udp_tracker,
+                "http://tracker.example.org/announce".to_string(),
+            ],
+            false,
+            "always_proxy",
+            Some(&proxy_url),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(proxied_http_res, Some((77, 5)));
+        assert_eq!(udp_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // C. scrape_udp_addrs falls back from dead/unresponsive first address to working IPv4 address!
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        // Keep `dead_sock` open without reading so packets time out / fail, forcing fallback to `udp_addr`
+        let res = scrape_udp_addrs(
+            &[dead_addr, udp_addr],
+            &ih_raw,
+            None,
+            Duration::from_millis(120),
+        )
+        .await;
+        drop(dead_sock);
+        assert_eq!(res, Some((99, 11)));
     }
 }

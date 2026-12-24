@@ -2,7 +2,7 @@
 // Copyright (C) 2026 N3K0CH1
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
-//! Internationalization catalog for AetherDL (12 complete languages, 641 keys each).
+//! Internationalization catalog for AetherDL (12 complete languages, lazily parsed per locale).
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -27,33 +27,89 @@ pub const VALID_LANGUAGE_SETTINGS: &[&str] = &[
     "auto", "en", "de", "es", "fr", "pt", "it", "ru", "pl", "tr", "ja", "zh", "ko",
 ];
 
-static CATALOG: OnceLock<HashMap<&'static str, HashMap<String, String>>> = OnceLock::new();
+const LOCALE_COUNT: usize = 12;
 
-fn catalog() -> &'static HashMap<&'static str, HashMap<String, String>> {
-    CATALOG.get_or_init(|| {
-        let raw: &[(&'static str, &'static str)] = &[
-            ("en", include_str!("../locales/en.json")),
-            ("de", include_str!("../locales/de.json")),
-            ("es", include_str!("../locales/es.json")),
-            ("fr", include_str!("../locales/fr.json")),
-            ("pt", include_str!("../locales/pt.json")),
-            ("it", include_str!("../locales/it.json")),
-            ("ru", include_str!("../locales/ru.json")),
-            ("pl", include_str!("../locales/pl.json")),
-            ("tr", include_str!("../locales/tr.json")),
-            ("ja", include_str!("../locales/ja.json")),
-            ("zh", include_str!("../locales/zh.json")),
-            ("ko", include_str!("../locales/ko.json")),
-        ];
-        let mut map = HashMap::with_capacity(raw.len());
-        for (code, json_str) in raw {
-            let parsed: HashMap<String, String> =
-                serde_json::from_str(json_str).expect("embedded locale json must be valid");
-            map.insert(*code, parsed);
-        }
-        map
-    })
+const LOCALE_SOURCES: [(&str, &str); LOCALE_COUNT] = [
+    ("en", include_str!("../locales/en.json")),
+    ("de", include_str!("../locales/de.json")),
+    ("es", include_str!("../locales/es.json")),
+    ("fr", include_str!("../locales/fr.json")),
+    ("pt", include_str!("../locales/pt.json")),
+    ("it", include_str!("../locales/it.json")),
+    ("ru", include_str!("../locales/ru.json")),
+    ("pl", include_str!("../locales/pl.json")),
+    ("tr", include_str!("../locales/tr.json")),
+    ("ja", include_str!("../locales/ja.json")),
+    ("zh", include_str!("../locales/zh.json")),
+    ("ko", include_str!("../locales/ko.json")),
+];
+
+struct LocaleCatalog {
+    slots: [OnceLock<HashMap<String, String>>; LOCALE_COUNT],
 }
+
+impl LocaleCatalog {
+    const fn new() -> Self {
+        Self {
+            slots: [const { OnceLock::new() }; LOCALE_COUNT],
+        }
+    }
+
+    fn index_of(code: &str) -> Option<usize> {
+        match code {
+            "en" => Some(0),
+            "de" => Some(1),
+            "es" => Some(2),
+            "fr" => Some(3),
+            "pt" => Some(4),
+            "it" => Some(5),
+            "ru" => Some(6),
+            "pl" => Some(7),
+            "tr" => Some(8),
+            "ja" => Some(9),
+            "zh" => Some(10),
+            "ko" => Some(11),
+            _ => None,
+        }
+    }
+
+    fn get_table(&self, code: &str) -> Option<&HashMap<String, String>> {
+        let idx = Self::index_of(code)?;
+        let (_, raw) = LOCALE_SOURCES[idx];
+        Some(self.slots[idx].get_or_init(|| {
+            serde_json::from_str(raw).expect("embedded locale json must be valid")
+        }))
+    }
+
+    fn lookup(&self, lang: &str, key: &str) -> Option<&str> {
+        if let Some(table) = self.get_table(lang)
+            && let Some(val) = table.get(key)
+        {
+            return Some(val.as_str());
+        }
+        if lang != "en"
+            && let Some(en) = self.get_table("en")
+            && let Some(val) = en.get(key)
+        {
+            return Some(val.as_str());
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn is_loaded(&self, code: &str) -> bool {
+        Self::index_of(code)
+            .map(|idx| self.slots[idx].get().is_some())
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    fn loaded_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.get().is_some()).count()
+    }
+}
+
+static CATALOG: LocaleCatalog = LocaleCatalog::new();
 
 /// Normalize a BCP-47 locale tag (e.g. `"de-DE"`, `"zh_CN"`) into a supported AetherDL code.
 pub fn normalize_language_tag(tag: &str) -> &'static str {
@@ -119,64 +175,58 @@ impl Translator {
     where
         'static: 'a,
     {
-        let cat = catalog();
-        if let Some(table) = cat.get(self.lang)
-            && let Some(val) = table.get(key)
-        {
-            return val.as_str();
-        }
-        if let Some(en) = cat.get("en")
-            && let Some(val) = en.get(key)
-        {
-            return val.as_str();
-        }
-        key
+        CATALOG.lookup(self.lang, key).unwrap_or(key)
     }
 
     /// Look up a translation key and return an owned `String`, falling back to `fallback`.
     pub fn t_or(&self, key: &str, fallback: &str) -> String {
-        let cat = catalog();
-        if let Some(table) = cat.get(self.lang)
-            && let Some(val) = table.get(key)
-        {
-            return val.clone();
-        }
-        if let Some(en) = cat.get("en")
-            && let Some(val) = en.get(key)
-        {
-            return val.clone();
-        }
-        fallback.to_string()
+        CATALOG
+            .lookup(self.lang, key)
+            .map(str::to_owned)
+            .unwrap_or_else(|| fallback.to_string())
     }
 
-    /// Look up a translation key and substitute `{token}` placeholders.
+    /// Look up a translation key and substitute `{token}` placeholders in a single pass.
     pub fn fmt(&self, key: &str, vars: &[(&str, &str)]) -> String {
-        let mut out = self.get(key).to_string();
-        for (k, v) in vars {
-            let needle = format!("{{{k}}}");
-            if out.contains(&needle) {
-                out = out.replace(&needle, v);
-            }
-        }
-        out
+        interpolate_single_pass(self.get(key), vars)
     }
 
-    /// Look up a translation key with a custom fallback and substitute `{token}` placeholders.
+    /// Look up a translation key with a custom fallback and substitute `{token}` placeholders in a single pass.
     pub fn fmt_or(&self, key: &str, fallback: &str, vars: &[(&str, &str)]) -> String {
-        let mut out = self.t_or(key, fallback);
-        for (k, v) in vars {
-            let needle = format!("{{{k}}}");
-            if out.contains(&needle) {
-                out = out.replace(&needle, v);
+        let template = CATALOG.lookup(self.lang, key).unwrap_or(fallback);
+        interpolate_single_pass(template, vars)
+    }
+}
+
+/// Perform a single-pass `{token}` substitution so replacement values containing
+/// other `{placeholder}` markers are never double-expanded.
+fn interpolate_single_pass(template: &str, vars: &[(&str, &str)]) -> String {
+    if vars.is_empty() || !template.contains('{') {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let token = &after_open[..close];
+            if let Some((_, val)) = vars.iter().find(|(k, _)| *k == token) {
+                out.push_str(val);
+                rest = &after_open[close + 1..];
+                continue;
             }
         }
-        out
+        out.push('{');
+        rest = after_open;
     }
+    out.push_str(rest);
+    out
 }
 
 /// Return the raw translation dictionary for a given language code.
 pub fn locale_map(code: &str) -> Option<&'static HashMap<String, String>> {
-    catalog().get(normalize_language_tag(code))
+    CATALOG.get_table(normalize_language_tag(code))
 }
 
 #[cfg(test)]
@@ -209,15 +259,42 @@ mod tests {
     }
 
     #[test]
+    fn lazy_loading_parses_only_requested_locales() {
+        let cat = LocaleCatalog::new();
+        assert_eq!(cat.loaded_count(), 0);
+
+        // Existing key in Japanese parses ONLY `ja.json` (not even `en.json`).
+        let title = cat.lookup("ja", "about.title");
+        assert!(title.is_some());
+        assert!(cat.is_loaded("ja"));
+        assert!(!cat.is_loaded("en"));
+        assert_eq!(cat.loaded_count(), 1);
+
+        // Missing key in Japanese checks `en.json` as fallback, leaving the other 10 unloaded.
+        let missing = cat.lookup("ja", "__nonexistent_test_key__");
+        assert!(missing.is_none());
+        assert!(cat.is_loaded("ja"));
+        assert!(cat.is_loaded("en"));
+        assert!(!cat.is_loaded("de"));
+        assert!(!cat.is_loaded("fr"));
+        assert_eq!(cat.loaded_count(), 2);
+
+        // Looking up English directly doesn't parse anything else.
+        assert!(cat.lookup("en", "about.title").is_some());
+        assert_eq!(cat.loaded_count(), 2);
+    }
+
+    #[test]
     fn all_12_locales_have_exact_key_and_placeholder_parity() {
-        let cat = catalog();
-        assert_eq!(cat.len(), 12);
-        let en = cat.get("en").expect("en locale missing");
-        assert!(en.len() >= 640, "expected >=640 keys, got {}", en.len());
+        assert_eq!(SUPPORTED_LANGUAGES.len(), LOCALE_COUNT);
+        assert_eq!(LOCALE_SOURCES.len(), LOCALE_COUNT);
+
+        let en = locale_map("en").expect("en locale missing");
+        assert!(en.len() >= 700, "expected >=700 keys, got {}", en.len());
         let en_keys: BTreeSet<&String> = en.keys().collect();
 
         for (code, _) in SUPPORTED_LANGUAGES {
-            let tbl = cat.get(code).unwrap_or_else(|| panic!("missing {code}"));
+            let tbl = locale_map(code).unwrap_or_else(|| panic!("missing {code}"));
             let keys: BTreeSet<&String> = tbl.keys().collect();
             assert_eq!(keys, en_keys, "key mismatch for locale {code}");
             for (k, en_val) in en {
@@ -243,8 +320,52 @@ mod tests {
         assert_eq!(normalize_language_tag("xx-YY"), "en");
         let tr = Translator::new("de");
         assert_eq!(tr.lang(), "de");
-        let formatted = tr.fmt("cap.pill.countdown_continue", &[("time", "12s"), ("host", "fileq.net")]);
+        let formatted = tr.fmt(
+            "cap.pill.countdown_continue",
+            &[("time", "12s"), ("host", "fileq.net")],
+        );
         assert!(formatted.contains("12s"));
         assert!(formatted.contains("fileq.net"));
+    }
+
+    #[test]
+    fn single_pass_interpolation_never_double_expands_substituted_values() {
+        let tr = Translator::from_resolved("en");
+
+        // `fmt` with `{host}` appearing inside the value of `time` (and vice versa)
+        let s1 = tr.fmt(
+            "cap.pill.countdown_continue",
+            &[("time", "{host}"), ("host", "evil.example")],
+        );
+        assert_eq!(s1, "Continuing in {host} • evil.example");
+
+        let s2 = tr.fmt(
+            "cap.pill.countdown_continue",
+            &[("host", "{time}"), ("time", "99s")],
+        );
+        assert_eq!(s2, "Continuing in 99s • {time}");
+
+        // `fmt_or` with custom fallback, self-reference, unknown placeholder, and nested/unclosed braces
+        let s3 = tr.fmt_or(
+            "__missing_single_pass_key__",
+            "Hello {a} and {b} ({unknown}) {{a}} {unclosed {b}",
+            &[("a", "{b}-{a}"), ("b", "SAFE")],
+        );
+        assert_eq!(s3, "Hello {b}-{a} and SAFE ({unknown}) {{b}-{a}} {unclosed SAFE");
+
+        // Verify the 4 newly added keys resolve cleanly in `en` and another locale
+        assert_eq!(
+            tr.get("toast.start_downloads_failed"),
+            "Failed to Start Downloads"
+        );
+        assert_eq!(
+            tr.fmt("modal.batch.ready_count", &[("count", "10")]),
+            "Ready to generate 10 URL(s)."
+        );
+        assert_eq!(
+            tr.fmt("proxy.cooldown_prefix", &[("time", "30s")]),
+            "Cooldown 30s"
+        );
+        assert_eq!(tr.get("settings.torrent.builtin"), "built-in");
     }
 }

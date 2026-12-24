@@ -10,8 +10,12 @@ pub mod chromium;
 pub mod cookies;
 pub mod policy;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -21,9 +25,9 @@ pub use aether_core::models::{CaptureActivity, CaptureBrowserOption, RouteSpec};
 pub use cdp::{validate_cdp_ws_url, CdpClient, CdpEvent};
 pub use chromium::{CaptureSessionManager, CaptureSessionRequest};
 pub use cookies::{
-    capture_cookies_path, clear_capture_cookies, cookie_header_for_url, detect_cookie_browsers,
-    load_browser_cookies, load_capture_cookies, parse_netscape_cookies, save_capture_cookies,
-    write_netscape_cookies_file, CookieBrowserInfo, StoredCookie,
+    capture_cookies_path, clear_browser_cookie_cache, clear_capture_cookies, cookie_header_for_url,
+    detect_cookie_browsers, load_browser_cookies, load_capture_cookies, parse_netscape_cookies,
+    save_capture_cookies, write_netscape_cookies_file, CookieBrowserInfo, StoredCookie,
 };
 pub use policy::{
     detect_capture_browsers, is_ad_or_tracker_url, is_allowed_subframe_download,
@@ -67,8 +71,94 @@ impl From<anyhow::Error> for CaptureError {
     }
 }
 
+pub(crate) fn redact_headers_for_debug(
+    headers: &HashMap<String, String>,
+) -> BTreeMap<&str, &'static str> {
+    headers
+        .keys()
+        .map(|k| (k.as_str(), "<redacted>"))
+        .collect()
+}
+
+pub(crate) fn redact_secret_str(raw: &str) -> &'static str {
+    if raw.is_empty() {
+        ""
+    } else {
+        "<redacted>"
+    }
+}
+
+pub(crate) fn redact_proxy_url_for_debug(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let has_creds = !parsed.username().is_empty() || parsed.password().is_some();
+        let scheme = parsed.scheme();
+        if let Some(host) = parsed.host_str() {
+            let host_fmt = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            let port_part = parsed
+                .port()
+                .map(|p| format!(":{p}"))
+                .unwrap_or_default();
+            if has_creds {
+                return format!("{scheme}://<redacted>@{host_fmt}{port_part}");
+            }
+            return format!("{scheme}://{host_fmt}{port_part}");
+        }
+    }
+    "<redacted>".to_string()
+}
+
+/// Metadata passed to a `Browser.downloadWillBegin` HTTP probe-and-handoff callback.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PreInterceptInfo {
+    pub guid: String,
+    #[serde(default)]
+    pub session_seq: u64,
+    pub orig_url: String,
+    pub url: String,
+    pub filename: String,
+    pub referer: String,
+    pub user_agent: String,
+    pub cookie_header: String,
+    pub headers: HashMap<String, String>,
+    pub host_key: String,
+    pub route_id: String,
+    pub premium_multi_chunk: bool,
+}
+
+impl fmt::Debug for PreInterceptInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreInterceptInfo")
+            .field("guid", &self.guid)
+            .field("session_seq", &self.session_seq)
+            .field("orig_url", &self.orig_url)
+            .field("url", &self.url)
+            .field("filename", &self.filename)
+            .field("referer", &self.referer)
+            .field("user_agent", &self.user_agent)
+            .field("cookie_header", &redact_secret_str(&self.cookie_header))
+            .field("headers", &redact_headers_for_debug(&self.headers))
+            .field("host_key", &self.host_key)
+            .field("route_id", &self.route_id)
+            .field("premium_multi_chunk", &self.premium_multi_chunk)
+            .finish()
+    }
+}
+
+/// Optional async callback invoked on `Browser.downloadWillBegin` so the native HTTP engine can
+/// probe Range support and return `true` to cancel Chromium's single-stream download and take over.
+pub type DownloadHandoffCallback =
+    Arc<dyn Fn(PreInterceptInfo) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
 /// Final metadata produced when a capture session resolves or downloads a file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CaptureResult {
     pub orig_url: String,
     pub final_url: String,
@@ -84,6 +174,25 @@ pub struct CaptureResult {
     pub downloaded_file: Option<PathBuf>,
 }
 
+impl fmt::Debug for CaptureResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CaptureResult")
+            .field("orig_url", &self.orig_url)
+            .field("final_url", &self.final_url)
+            .field("filename", &self.filename)
+            .field("referer", &self.referer)
+            .field("user_agent", &self.user_agent)
+            .field("cookie_header", &redact_secret_str(&self.cookie_header))
+            .field("headers", &redact_headers_for_debug(&self.headers))
+            .field("host_key", &self.host_key)
+            .field("route_id", &self.route_id)
+            .field("content_length", &self.content_length)
+            .field("supports_range", &self.supports_range)
+            .field("downloaded_file", &self.downloaded_file)
+            .finish()
+    }
+}
+
 /// Live verdict sent back by the native HTTP download engine during a paused CDP Fetch pre-intercept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreInterceptVerdict {
@@ -97,7 +206,6 @@ pub enum PreInterceptVerdict {
 }
 
 /// Asynchronous lifecycle and interception events emitted by `CaptureSessionManager`.
-#[derive(Debug)]
 pub enum CaptureEvent {
     /// Live capture UI status (probing, advancing, countdown, human_gate, streaming, idle).
     Activity(CaptureActivity),
@@ -172,6 +280,129 @@ pub enum CaptureEvent {
     Cancelled,
     /// Terminal session error.
     Error(String),
+}
+
+impl fmt::Debug for CaptureEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Activity(act) => f.debug_tuple("Activity").field(act).finish(),
+            Self::PreInterceptDownload {
+                url,
+                filename,
+                referer,
+                user_agent,
+                cookie_header,
+                headers,
+                host_key,
+                route_id,
+                verdict_tx: _,
+            } => f
+                .debug_struct("PreInterceptDownload")
+                .field("url", url)
+                .field("filename", filename)
+                .field("referer", referer)
+                .field("user_agent", user_agent)
+                .field("cookie_header", &redact_secret_str(cookie_header))
+                .field("headers", &redact_headers_for_debug(headers))
+                .field("host_key", host_key)
+                .field("route_id", route_id)
+                .field("verdict_tx", &"<oneshot::Sender>")
+                .finish(),
+            Self::PreInterceptRetry {
+                url,
+                filename,
+                referer,
+                user_agent,
+                cookie_header,
+                headers,
+                host_key,
+                route_id,
+            } => f
+                .debug_struct("PreInterceptRetry")
+                .field("url", url)
+                .field("filename", filename)
+                .field("referer", referer)
+                .field("user_agent", user_agent)
+                .field("cookie_header", &redact_secret_str(cookie_header))
+                .field("headers", &redact_headers_for_debug(headers))
+                .field("host_key", host_key)
+                .field("route_id", route_id)
+                .finish(),
+            Self::BrowserStreamStarted {
+                guid,
+                url,
+                filename,
+                total_bytes,
+                headers,
+                host_key,
+                route_id,
+            } => f
+                .debug_struct("BrowserStreamStarted")
+                .field("guid", guid)
+                .field("url", url)
+                .field("filename", filename)
+                .field("total_bytes", total_bytes)
+                .field("headers", &redact_headers_for_debug(headers))
+                .field("host_key", host_key)
+                .field("route_id", route_id)
+                .finish(),
+            Self::BrowserStreamProgress {
+                guid,
+                received_bytes,
+                total_bytes,
+                speed_bps,
+            } => f
+                .debug_struct("BrowserStreamProgress")
+                .field("guid", guid)
+                .field("received_bytes", received_bytes)
+                .field("total_bytes", total_bytes)
+                .field("speed_bps", speed_bps)
+                .finish(),
+            Self::BrowserStreamFinished {
+                guid,
+                staging_path,
+                filename,
+                total_bytes,
+            } => f
+                .debug_struct("BrowserStreamFinished")
+                .field("guid", guid)
+                .field("staging_path", staging_path)
+                .field("filename", filename)
+                .field("total_bytes", total_bytes)
+                .finish(),
+            Self::BrowserStreamFailed { guid, error } => f
+                .debug_struct("BrowserStreamFailed")
+                .field("guid", guid)
+                .field("error", error)
+                .finish(),
+            Self::CaptchaRequired { url, host, message } => f
+                .debug_struct("CaptchaRequired")
+                .field("url", url)
+                .field("host", host)
+                .field("message", message)
+                .finish(),
+            Self::CooldownDetected {
+                orig_url,
+                current_url,
+                host_key,
+                wait_seconds,
+                message,
+            } => f
+                .debug_struct("CooldownDetected")
+                .field("orig_url", orig_url)
+                .field("current_url", current_url)
+                .field("host_key", host_key)
+                .field("wait_seconds", wait_seconds)
+                .field("message", message)
+                .finish(),
+            Self::UnwrappedUrl { url } => {
+                f.debug_struct("UnwrappedUrl").field("url", url).finish()
+            }
+            Self::Completed(res) => f.debug_tuple("Completed").field(res).finish(),
+            Self::Cancelled => f.write_str("Cancelled"),
+            Self::Error(e) => f.debug_tuple("Error").field(e).finish(),
+        }
+    }
 }
 
 /// Compile-time embedded v1.8.14 hardened browser capture JavaScript & CSS assets.
@@ -595,6 +826,105 @@ mod tests {
             "Node.js security suite failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn redacting_debug_on_capture_result_event_and_preintercept_info() {
+        use super::*;
+        let mut headers = HashMap::new();
+        headers.insert("Cookie".into(), "auth=SECRET_HDR_COOKIE_999".into());
+        headers.insert("Authorization".into(), "Bearer SECRET_BEARER_777".into());
+
+        let res = CaptureResult {
+            orig_url: "https://host.example/dl".into(),
+            final_url: "https://cdn.host.example/file.zip".into(),
+            filename: "file.zip".into(),
+            referer: "https://host.example/dl".into(),
+            user_agent: "Chrome/131".into(),
+            cookie_header: "sid=SECRET_COOKIE_HDR_111".into(),
+            headers: headers.clone(),
+            host_key: "host".into(),
+            route_id: "direct".into(),
+            content_length: 1234,
+            supports_range: true,
+            downloaded_file: None,
+        };
+        let res_dbg = format!("{res:?}");
+        assert!(res_dbg.contains("<redacted>"));
+        assert!(!res_dbg.contains("SECRET_COOKIE_HDR_111"));
+        assert!(!res_dbg.contains("SECRET_HDR_COOKIE_999"));
+        assert!(!res_dbg.contains("SECRET_BEARER_777"));
+
+        let info = PreInterceptInfo {
+            guid: "G-1".into(),
+            session_seq: 1,
+            orig_url: "https://host.example/dl".into(),
+            url: "https://cdn.host.example/file.zip".into(),
+            filename: "file.zip".into(),
+            referer: "https://host.example/dl".into(),
+            user_agent: "Chrome/131".into(),
+            cookie_header: "sid=SECRET_INFO_COOKIE_222".into(),
+            headers: headers.clone(),
+            host_key: "host".into(),
+            route_id: "direct".into(),
+            premium_multi_chunk: false,
+        };
+        let info_dbg = format!("{info:?}");
+        assert!(info_dbg.contains("<redacted>"));
+        assert!(!info_dbg.contains("SECRET_INFO_COOKIE_222"));
+        assert!(!info_dbg.contains("SECRET_BEARER_777"));
+
+        let (vtx, _vrx) = oneshot::channel();
+        let evs = [
+            CaptureEvent::PreInterceptDownload {
+                url: "https://cdn.host.example/file.zip".into(),
+                filename: "file.zip".into(),
+                referer: "https://host.example/".into(),
+                user_agent: "Chrome/131".into(),
+                cookie_header: "sid=SECRET_EV_COOKIE_333".into(),
+                headers: headers.clone(),
+                host_key: "host".into(),
+                route_id: "direct".into(),
+                verdict_tx: vtx,
+            },
+            CaptureEvent::PreInterceptRetry {
+                url: "https://cdn.host.example/file.zip".into(),
+                filename: "file.zip".into(),
+                referer: "https://host.example/".into(),
+                user_agent: "Chrome/131".into(),
+                cookie_header: "sid=SECRET_EV_COOKIE_333".into(),
+                headers: headers.clone(),
+                host_key: "host".into(),
+                route_id: "direct".into(),
+            },
+            CaptureEvent::BrowserStreamStarted {
+                guid: "G-2".into(),
+                url: "https://cdn.host.example/file.zip".into(),
+                filename: "file.zip".into(),
+                total_bytes: 99,
+                headers,
+                host_key: "host".into(),
+                route_id: "direct".into(),
+            },
+            CaptureEvent::Completed(res),
+        ];
+        for ev in evs {
+            let dbg = format!("{ev:?}");
+            assert!(dbg.contains("<redacted>"), "expected redaction in {dbg}");
+            assert!(!dbg.contains("SECRET_EV_COOKIE_333"));
+            assert!(!dbg.contains("SECRET_COOKIE_HDR_111"));
+            assert!(!dbg.contains("SECRET_HDR_COOKIE_999"));
+            assert!(!dbg.contains("SECRET_BEARER_777"));
+        }
+
+        assert_eq!(
+            redact_proxy_url_for_debug("socks5h://alice:s3cr3tPass!@proxy.example:1080"),
+            "socks5h://<redacted>@proxy.example:1080"
+        );
+        assert_eq!(
+            redact_proxy_url_for_debug("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080"
         );
     }
 }

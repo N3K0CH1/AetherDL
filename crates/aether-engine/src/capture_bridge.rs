@@ -12,14 +12,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aether_capture::policy::{
-    is_ad_shortener_url, mark_preintercept_bypass, should_use_hidden_first,
+    is_ad_shortener_url, mark_preintercept_bypass, should_keep_browser_stream,
+    should_use_hidden_first,
 };
 use aether_capture::{
-    clear_capture_cookies, validate_capture_target_url, CaptureActivity, CaptureEvent,
-    CaptureSessionRequest, PreInterceptVerdict as CapturePreInterceptVerdict,
+    clear_browser_cookie_cache, clear_capture_cookies, validate_capture_target_url,
+    CaptureActivity, CaptureEvent, CaptureSessionRequest, DownloadHandoffCallback,
+    PreInterceptInfo, PreInterceptVerdict as CapturePreInterceptVerdict,
 };
 use aether_core::fs_io::{safe_replace, safe_unlink, win_long_fs_path};
 use aether_core::models::{
@@ -27,8 +29,12 @@ use aether_core::models::{
 };
 use aether_core::proxy::{is_debrid_cdn_url, DUAL_STACK_DIRECT_IDS};
 use aether_core::quotas::host_key_from_url;
-use aether_core::security::sanitize_filename;
+use aether_core::security::{is_internal_url, is_loopback_url, sanitize_filename};
 use aether_net::archives::is_extractable_archive_name;
+use aether_net::client::{
+    get_or_build_http_client, probe_http, probe_http_with_client_guarded, HttpClientConfig,
+    ProbeResult, RedirectHopGuard,
+};
 use aether_net::{CancelToken, NetError};
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
@@ -36,12 +42,14 @@ use tracing::{debug, info, warn};
 
 use crate::archives_ctrl::{ExtractOutcome, PostExtractDecision};
 use crate::manager::{
-    clean_route_label, normalized_filename_key, normalized_save_dir_key, scrub_url_for_log,
-    unique_filename_avoiding_set, ActiveTaskGuard, AetherEngine, CaptureSessionMeta, ExitSignal,
+    clean_route_label, normalized_filename_key, normalized_save_dir_key,
+    normalized_save_dir_key_cached, scrub_url_for_log, unique_filename_avoiding_set,
+    ActiveTaskGuard, AetherEngine, CaptureSessionMeta, ExitSignal,
 };
 use crate::{CaptureOpenOutcome, EngineEvent};
 
 const MAX_CAPTURE_PROXY_ROTATIONS: u32 = 3;
+const DOWNLOAD_HANDOFF_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct ClaimedBrowserStreamFinish {
     dl_id: String,
@@ -56,6 +64,268 @@ pub(crate) struct ClaimedBrowserStreamFinish {
 }
 
 impl AetherEngine {
+    /// Register the `Browser.downloadWillBegin` HTTP probe-and-handoff callback on
+    /// [`CaptureSessionManager`] using a `Weak` self-reference (zero `Arc` cycle).
+    pub(crate) fn install_capture_download_handoff_callback(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let cb: DownloadHandoffCallback = Arc::new(move |info: PreInterceptInfo| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let Some(eng) = weak.upgrade() else {
+                    return false;
+                };
+                eng.handle_download_will_begin_handoff(info).await
+            })
+        });
+        self.capture.set_download_handoff_callback(Some(cb));
+    }
+
+    /// Probe a download that bypassed `Fetch` pre-intercept and reached `Browser.downloadWillBegin`.
+    /// Respects the transfer's assigned `RouteSpec`, `always_proxy`, SSRF rules, and captured
+    /// cookies; if the server responds with `status < 400`, `!is_html`, and `supports_range`,
+    /// enqueues/upgrades the transfer onto the native multi-chunk HTTP engine and returns `true`
+    /// so Chromium cancels its single-stream download.
+    pub(crate) async fn handle_download_will_begin_handoff(
+        self: &Arc<Self>,
+        info: PreInterceptInfo,
+    ) -> bool {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        let target_url = info.url.trim();
+        let low = target_url.to_ascii_lowercase();
+        if !(low.starts_with("http://") || low.starts_with("https://")) {
+            return false;
+        }
+        // Single-connection hosters with strict single-use tokens must remain in Chromium's
+        // browser stream unless premium multi-chunk or Debrid CDN overrides it.
+        if should_keep_browser_stream(&info.orig_url, target_url, info.premium_multi_chunk) {
+            return false;
+        }
+        // SSRF defense: remote pages must never probe internal/loopback targets
+        if is_internal_url(target_url) && !is_loopback_url(&info.orig_url) {
+            warn!(
+                url = %scrub_url_for_log(target_url),
+                "Blocked internal/loopback Browser.downloadWillBegin probe target"
+            );
+            return false;
+        }
+
+        // Snapshot `capture_meta` and verify session freshness BEFORE awaiting `probe_http`
+        // so cancelled or superseded sessions abort immediately without probing.
+        if info.session_seq != self.capture.session_seq() {
+            return false;
+        }
+        let Some(meta) = self.capture_meta.lock().clone() else {
+            return false;
+        };
+        if meta.orig_url != info.orig_url {
+            return false;
+        }
+
+        let settings = self.settings.read().clone();
+        let always_proxy = settings.proxy_mode.eq_ignore_ascii_case("always_proxy");
+        let bypass_debrid = settings.proxy_bypass_debrid;
+        let allow_unproxied_always =
+            is_loopback_url(target_url) || (bypass_debrid && is_debrid_cdn_url(target_url));
+
+        let route = if !info.route_id.trim().is_empty() && info.route_id != "direct" {
+            match self.select_capture_route(&settings, target_url, &info.route_id, None) {
+                Ok(r) => r,
+                Err(_) => return false,
+            }
+        } else if always_proxy && !allow_unproxied_always {
+            match self.select_capture_route(&settings, target_url, "", None) {
+                Ok(r) => r,
+                Err(_) => return false,
+            }
+        } else {
+            RouteSpec::direct()
+        };
+
+        if always_proxy && route.proxy_url.is_none() && !allow_unproxied_always {
+            return false;
+        }
+
+        // Build headers carrying Referer, User-Agent, and captured cookies
+        let mut probe_headers = info.headers.clone();
+        if !info.referer.trim().is_empty()
+            && !probe_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("referer"))
+        {
+            probe_headers.insert("Referer".into(), info.referer.clone());
+        }
+        if !info.user_agent.trim().is_empty()
+            && !probe_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("user-agent"))
+        {
+            probe_headers.insert("User-Agent".into(), info.user_agent.clone());
+        }
+        if !info.cookie_header.trim().is_empty() {
+            probe_headers.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+            probe_headers.insert("Cookie".into(), info.cookie_header.clone());
+        } else if !probe_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("cookie"))
+            && let Some(ck) = self
+                .load_cookie_header_for_url(target_url, true, &settings)
+                .await
+        {
+            probe_headers.insert("Cookie".into(), ck);
+        }
+
+        let probe_res = if always_proxy && route.proxy_url.is_none() {
+            let mut cfg = HttpClientConfig::for_target(
+                target_url,
+                route.proxy_url.as_deref(),
+                route.local_address.as_deref(),
+            );
+            cfg.connect_timeout = Duration::from_secs(8);
+            cfg.read_timeout = Some(Duration::from_secs(10));
+            cfg.chrome_tls = true;
+            cfg.user_agent = probe_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.clone());
+            let Ok(client) = get_or_build_http_client(&cfg) else {
+                return false;
+            };
+            let hop_guard_fn = move |hop: &str| -> std::result::Result<(), String> {
+                if is_loopback_url(hop) || (bypass_debrid && is_debrid_cdn_url(hop)) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Always Use Proxy Pool blocked unproxied redirect hop to {hop}"
+                    ))
+                }
+            };
+            let hop_guard: Option<RedirectHopGuard<'_>> =
+                Some(&hop_guard_fn as RedirectHopGuard<'_>);
+            match tokio::time::timeout(
+                DOWNLOAD_HANDOFF_PROBE_TIMEOUT,
+                probe_http_with_client_guarded(
+                    &client,
+                    target_url,
+                    &probe_headers,
+                    cfg.proxy_url.as_deref(),
+                    true,
+                    hop_guard,
+                ),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => return false,
+            }
+        } else {
+            match tokio::time::timeout(
+                DOWNLOAD_HANDOFF_PROBE_TIMEOUT,
+                probe_http(
+                    target_url,
+                    &probe_headers,
+                    route.proxy_url.as_deref(),
+                    route.local_address.as_deref(),
+                ),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => return false,
+            }
+        };
+
+        let Ok(probe) = probe_res else {
+            return false;
+        };
+
+        if !(200..400).contains(&probe.status_code)
+            || !probe.supports_range
+            || probe.is_html
+            || probe.challenge_detected.is_some()
+        {
+            return false;
+        }
+        if self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+
+        let final_url = if !probe.final_url.trim().is_empty() {
+            probe.final_url.clone()
+        } else {
+            target_url.to_string()
+        };
+        if should_keep_browser_stream(&info.orig_url, &final_url, info.premium_multi_chunk) {
+            return false;
+        }
+        if is_internal_url(&final_url) && !is_loopback_url(&info.orig_url) {
+            return false;
+        }
+        if !probe.resolved_cookie_header.trim().is_empty() {
+            probe_headers.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+            probe_headers.insert("Cookie".into(), probe.resolved_cookie_header.clone());
+        }
+
+        let best_filename = if !info.filename.trim().is_empty()
+            && !info.filename.trim().eq_ignore_ascii_case("download")
+        {
+            info.filename.clone()
+        } else if !probe.filename.trim().is_empty() {
+            probe.filename.clone()
+        } else {
+            "download".into()
+        };
+
+        // Re-verify session freshness & active capture metadata right before handing off so
+        // cancellation or supersession during `probe_http` never starts a stale native download.
+        let session_fresh = !self.shutting_down.load(Ordering::Acquire)
+            && info.session_seq == self.capture.session_seq()
+            && self
+                .capture_meta
+                .lock()
+                .as_ref()
+                .is_some_and(|cur| cur.orig_url == info.orig_url);
+        if !session_fresh {
+            return false;
+        }
+
+        // Cancel Chromium's browser download socket BEFORE spawning native HTTP workers so
+        // single-slot / strict connection-limit hosters do not collide.
+        if !self
+            .capture
+            .cancel_browser_download_for_handoff(&info.guid, info.session_seq)
+            .await
+        {
+            return false;
+        }
+        let still_fresh = !self.shutting_down.load(Ordering::Acquire)
+            && info.session_seq == self.capture.session_seq()
+            && self
+                .capture_meta
+                .lock()
+                .as_ref()
+                .is_some_and(|cur| cur.orig_url == info.orig_url);
+        if !still_fresh {
+            return false;
+        }
+
+        let launched = self
+            .enqueue_captured_http_download(
+                &meta,
+                final_url,
+                best_filename,
+                probe_headers,
+                info.host_key,
+                route.route_id,
+                Some(&probe),
+                None,
+            )
+            .await;
+
+        launched.is_some()
+    }
+
     /// Open a guided browser capture session for `url` (optionally replacing an existing
     /// `download_id` or resolving a staged `grabbed_id`), honoring sticky proxy affinity
     /// and `always_proxy` fail-closed rules.
@@ -571,6 +841,7 @@ impl AetherEngine {
         {
             let mut map = self.downloads.write();
             let drained: Vec<(String, String)> = self.browser_stream_ids.lock().drain().collect();
+            self.download_stream_guids.lock().clear();
             if drained.is_empty() {
                 return;
             }
@@ -588,7 +859,7 @@ impl AetherEngine {
                         it.speed_bps = 0.0;
                         it.eta_seconds = 0;
                         it.error = reason.to_string();
-                        let _ = self.db.upsert_download(it, false);
+                        self.persist_download(it, false);
                         changed = true;
                     }
                 } else if let Some(rid) = self.worker_run_ids.lock().get(&dl_id).copied() {
@@ -636,6 +907,31 @@ impl AetherEngine {
             headers.insert("Cookie".into(), cookie_header);
         }
 
+        self.enqueue_captured_http_download(
+            meta,
+            resolved_url,
+            filename,
+            headers,
+            host_key,
+            route_id,
+            None,
+            verdict_tx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_captured_http_download(
+        self: &Arc<Self>,
+        meta: &CaptureSessionMeta,
+        resolved_url: String,
+        filename: String,
+        headers: HashMap<String, String>,
+        host_key: String,
+        route_id: String,
+        probe_hint: Option<&ProbeResult>,
+        verdict_tx: Option<oneshot::Sender<CapturePreInterceptVerdict>>,
+    ) -> Option<String> {
         let settings = self.settings.read().clone();
         let eff_hk = if !host_key.is_empty() {
             host_key
@@ -659,7 +955,20 @@ impl AetherEngine {
             filename.trim()
         });
 
-        let (dl_id, old_torrent_gid, old_resolved_url) = {
+        let mut dir_cache: HashMap<String, String> = {
+            let mut distinct: HashSet<String> = {
+                let map = self.downloads.read();
+                map.values().map(|d| d.save_dir.clone()).collect()
+            };
+            distinct.insert(meta.save_dir.to_string_lossy().into_owned());
+            let mut c = HashMap::with_capacity(distinct.len());
+            for sd in distinct {
+                c.insert(sd.clone(), normalized_save_dir_key(Path::new(&sd)));
+            }
+            c
+        };
+
+        let (dl_id, old_torrent_gid, old_resolved_url, created_new) = {
             let mut map = self.downloads.write();
             if self.shutting_down.load(Ordering::Acquire) {
                 drop(map);
@@ -680,12 +989,14 @@ impl AetherEngine {
             });
             if can_replace && let Some(ref replace_id) = meta.replace_download_id {
                 let replace_name = if !safe_name.is_empty() && safe_name != "download" {
-                    let existing_dir = PathBuf::from(&map[replace_id].save_dir);
-                    let dir_key = normalized_save_dir_key(&existing_dir);
+                    let existing_dir_str = map[replace_id].save_dir.clone();
+                    let existing_dir = PathBuf::from(&existing_dir_str);
+                    let dir_key = normalized_save_dir_key_cached(&mut dir_cache, &existing_dir_str);
                     let name_key = normalized_filename_key(&safe_name);
                     let collides = map.values().any(|other| {
                         other.id != *replace_id
-                            && normalized_save_dir_key(Path::new(&other.save_dir)) == dir_key
+                            && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
+                                == dir_key
                             && normalized_filename_key(&other.filename) == name_key
                     });
                     if collides {
@@ -693,8 +1004,10 @@ impl AetherEngine {
                             .values()
                             .filter(|other| {
                                 other.id != *replace_id
-                                    && normalized_save_dir_key(Path::new(&other.save_dir))
-                                        == dir_key
+                                    && normalized_save_dir_key_cached(
+                                        &mut dir_cache,
+                                        &other.save_dir,
+                                    ) == dir_key
                             })
                             .map(|other| normalized_filename_key(&other.filename))
                             .collect();
@@ -746,6 +1059,18 @@ impl AetherEngine {
                         // Preserves global `downloads -> item_passwords` lock order.
                         self.item_passwords.lock().remove(replace_id);
                     }
+                    if let Some(p) = probe_hint {
+                        existing.supports_range = p.supports_range;
+                        if p.content_length > 0 {
+                            existing.total_bytes = p.content_length;
+                        }
+                        if !p.etag.is_empty() {
+                            existing.etag = p.etag.clone();
+                        }
+                        if !p.last_modified.is_empty() {
+                            existing.last_modified = p.last_modified.clone();
+                        }
+                    }
                     existing.completed_at = None;
                     existing.sha256.clear();
                     existing.extracted_dir.clear();
@@ -774,15 +1099,16 @@ impl AetherEngine {
                         });
                     }
                     existing.status = DownloadStatus::Queued;
-                    let _ = self.db.upsert_download(existing, false);
+                    self.persist_download(existing, false);
                 }
-                (replace_id.clone(), old_torrent_gid, old_resolved_url)
+                (replace_id.clone(), old_torrent_gid, old_resolved_url, false)
             } else {
-                let dir_key = normalized_save_dir_key(&meta.save_dir);
+                let meta_dir_str = meta.save_dir.to_string_lossy().into_owned();
+                let dir_key = normalized_save_dir_key_cached(&mut dir_cache, &meta_dir_str);
                 let occupied: HashSet<String> = map
                     .values()
                     .filter(|other| {
-                        normalized_save_dir_key(Path::new(&other.save_dir)) == dir_key
+                        normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir) == dir_key
                     })
                     .map(|other| normalized_filename_key(&other.filename))
                     .collect();
@@ -791,13 +1117,19 @@ impl AetherEngine {
                 let mut item = DownloadItem::new(
                     meta.orig_url.clone(),
                     unique_name,
-                    meta.save_dir.to_string_lossy().into_owned(),
+                    meta_dir_str,
                 );
                 item.resolved_url = resolved_url;
                 item.engine = "http".into();
                 item.quality_label = "Captured".into();
                 item.package_name = "Captured Downloads".into();
                 item.extra_headers = headers;
+                if let Some(p) = probe_hint {
+                    item.supports_range = p.supports_range;
+                    item.total_bytes = p.content_length;
+                    item.etag = p.etag.clone();
+                    item.last_modified = p.last_modified.clone();
+                }
                 item.host_key = eff_hk;
                 item.route_id = eff_route_id;
                 item.route_label = eff_route_label;
@@ -808,9 +1140,9 @@ impl AetherEngine {
                     self.preintercept_txs.lock().insert(id.clone(), tx);
                 }
                 item.status = DownloadStatus::Queued;
-                let _ = self.db.upsert_download(&item, true);
+                self.persist_download(&item, true);
                 map.insert(id.clone(), item);
-                (id, String::new(), String::new())
+                (id, String::new(), String::new(), true)
             }
         };
 
@@ -818,6 +1150,7 @@ impl AetherEngine {
             self.cleanup_orphan_torrent_file(&old_resolved_url);
         }
         if !old_torrent_gid.is_empty() {
+            self.torrent_gid_engines.lock().remove(&old_torrent_gid);
             let _ = self.torrents.remove(&old_torrent_gid, false).await;
         }
 
@@ -825,15 +1158,22 @@ impl AetherEngine {
             self.grabber_remove_item(gid);
         }
 
-        // Launch native HTTP transfer immediately so pre-intercept verdict fires without queue delay!
-        // If force-start fails (e.g. engine shutting down), immediately reject the pre-intercept
-        // channel so Chromium's paused Fetch request never hangs.
-        if !self.force_start_download(&dl_id)
-            && let Some(tx) = self.preintercept_txs.lock().remove(&dl_id)
-        {
-            let _ = tx.send(CapturePreInterceptVerdict::Rejected {
-                reason: "engine shutting down".into(),
-            });
+        // Launch native HTTP transfer immediately so pre-intercept verdict / handoff starts
+        // without queue delay! If force-start fails (e.g. engine shutting down or no runtime
+        // handle), immediately reject any pre-intercept channel and report None so handoff
+        // callers return `false` and keep Chromium's stream alive.
+        if !self.force_start_download(&dl_id) {
+            if let Some(tx) = self.preintercept_txs.lock().remove(&dl_id) {
+                let _ = tx.send(CapturePreInterceptVerdict::Rejected {
+                    reason: "engine shutting down".into(),
+                });
+            }
+            if probe_hint.is_some() {
+                if created_new {
+                    let _ = self.remove_download(&dl_id, false).await;
+                }
+                return None;
+            }
         }
         Some(dl_id)
     }
@@ -867,15 +1207,31 @@ impl AetherEngine {
             route_id
         };
 
+        let meta_dir_str = meta.save_dir.to_string_lossy().into_owned();
+        let mut dir_cache: HashMap<String, String> = {
+            let mut distinct: HashSet<String> = {
+                let map = self.downloads.read();
+                map.values().map(|d| d.save_dir.clone()).collect()
+            };
+            distinct.insert(meta_dir_str.clone());
+            let mut c = HashMap::with_capacity(distinct.len());
+            for sd in distinct {
+                c.insert(sd.clone(), normalized_save_dir_key(Path::new(&sd)));
+            }
+            c
+        };
+
         {
             let mut map = self.downloads.write();
             if self.shutting_down.load(Ordering::Acquire) {
                 return;
             }
-            let dir_key = normalized_save_dir_key(&meta.save_dir);
+            let dir_key = normalized_save_dir_key_cached(&mut dir_cache, &meta_dir_str);
             let occupied: HashSet<String> = map
                 .values()
-                .filter(|other| normalized_save_dir_key(Path::new(&other.save_dir)) == dir_key)
+                .filter(|other| {
+                    normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir) == dir_key
+                })
                 .map(|other| normalized_filename_key(&other.filename))
                 .collect();
             let unique_name = unique_filename_avoiding_set(&meta.save_dir, &safe_name, &occupied);
@@ -887,7 +1243,7 @@ impl AetherEngine {
                     meta.orig_url.clone()
                 },
                 unique_name,
-                meta.save_dir.to_string_lossy().into_owned(),
+                meta_dir_str,
             );
             item.resolved_url = url;
             item.engine = "webkit".into();
@@ -902,9 +1258,14 @@ impl AetherEngine {
             item.route_label = clean_route_label(&eff_route, &meta.route_label);
 
             let dl_id = item.id.clone();
-            let _ = self.db.upsert_download(&item, true);
+            self.persist_download(&item, true);
             map.insert(dl_id.clone(), item);
-            self.browser_stream_ids.lock().insert(guid, dl_id.clone());
+            self.browser_stream_ids
+                .lock()
+                .insert(guid.clone(), dl_id.clone());
+            self.download_stream_guids
+                .lock()
+                .insert(dl_id.clone(), guid);
             // Register cooperative pause/cancel tokens so Pause and Remove work on webkit streams
             let _ = self.register_browser_stream_tokens(&dl_id);
         }
@@ -912,6 +1273,7 @@ impl AetherEngine {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
+        self.sync_sleep_inhibitor(1);
         if let Some(ref gid) = meta.grabbed_id {
             self.grabber_remove_item(gid);
         }
@@ -1004,6 +1366,7 @@ impl AetherEngine {
                 unlink_staging();
                 return None;
             };
+            self.download_stream_guids.lock().remove(&dl_id);
             let cancelled = self
                 .workers
                 .lock()
@@ -1032,7 +1395,7 @@ impl AetherEngine {
                     it.speed_bps = 0.0;
                     it.eta_seconds = 0;
                     it.error = "Browser capture interrupted by shutdown.".into();
-                    let _ = self.db.upsert_download(it, false);
+                    self.persist_download(it, false);
                 }
                 let has_live_active_task = self.has_live_active_task(&dl_id);
                 let cur_run = if !has_live_active_task {
@@ -1365,7 +1728,7 @@ impl AetherEngine {
                     it.completed_at = Some(unix_now_f64());
                     it.status = DownloadStatus::Completed;
                 }
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
                 Some(false)
             } else if !shutting_down
                 && !cancelled
@@ -1376,15 +1739,16 @@ impl AetherEngine {
                 it.total_bytes = final_sz.max(it.total_bytes);
                 it.downloaded_bytes = final_sz;
                 it.strip_sensitive_headers();
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
                 None
             } else {
                 // Removed, non-shutdown cancel, or superseded worker: unlink `final_dest` only if
                 // no other live item (and not a Completed/Extracting `dl_id`) owns `(save_dir, final_name)`.
                 let save_dir_key = normalized_save_dir_key(save_dir);
                 let final_name_key = normalized_filename_key(final_name);
+                let mut dir_cache = HashMap::new();
                 let other_owns_final = map.iter().any(|(oid, o)| {
-                    normalized_save_dir_key(Path::new(&o.save_dir)) == save_dir_key
+                    normalized_save_dir_key_cached(&mut dir_cache, &o.save_dir) == save_dir_key
                         && normalized_filename_key(&o.filename) == final_name_key
                         && (oid != dl_id
                             || matches!(
@@ -1417,7 +1781,7 @@ impl AetherEngine {
             it.speed_bps = 0.0;
             it.eta_seconds = 0;
             it.error = "Browser capture interrupted by shutdown.".into();
-            let _ = self.db.upsert_download(it, false);
+            self.persist_download(it, false);
         }
     }
 
@@ -1429,6 +1793,7 @@ impl AetherEngine {
             let Some(dl_id) = self.browser_stream_ids.lock().remove(guid) else {
                 return;
             };
+            self.download_stream_guids.lock().remove(&dl_id);
             let (cur_run, updated) = if let Some(it) = map.get_mut(&dl_id) {
                 if it.status == DownloadStatus::Downloading {
                     let rid = self.worker_run_ids.lock().get(&dl_id).copied();
@@ -1444,7 +1809,7 @@ impl AetherEngine {
                     } else {
                         clean
                     };
-                    let _ = self.db.upsert_download(it, false);
+                    self.persist_download(it, false);
                     (rid, true)
                 } else {
                     (None, false)
@@ -1483,7 +1848,7 @@ impl AetherEngine {
                 } else {
                     clean
                 };
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
                 (true, shutting_down)
             } else {
                 (false, shutting_down)
@@ -1607,6 +1972,7 @@ impl AetherEngine {
 
     /// Cancel any active capture session and reset the capture UI pill to idle.
     pub async fn capture_cancel(&self) -> u64 {
+        *self.capture_meta.lock() = None;
         let seq = self.capture.cancel().await;
         let shutting_down = self.shutting_down.load(Ordering::Acquire);
         self.drain_abandoned_browser_streams(
@@ -1623,8 +1989,10 @@ impl AetherEngine {
         seq
     }
 
-    /// Close capture browser, wipe Chromium capture profiles/staging, and delete capture cookies.
+    /// Close capture browser, wipe Chromium capture profiles/staging, delete capture cookies,
+    /// and invalidate the in-memory browser cookie extraction cache.
     pub async fn capture_clear_session(&self) -> Result<()> {
+        *self.capture_meta.lock() = None;
         self.capture.clear_session().await?;
         let shutting_down = self.shutting_down.load(Ordering::Acquire);
         self.drain_abandoned_browser_streams(
@@ -1636,6 +2004,7 @@ impl AetherEngine {
             shutting_down,
         );
         let _ = clear_capture_cookies();
+        clear_browser_cookie_cache();
         if !shutting_down {
             self.emit(EngineEvent::CaptureUpdated(CaptureActivity::default()));
         }
@@ -1671,7 +2040,7 @@ mod tests {
             if f() {
                 return true;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         f()
     }
@@ -2040,7 +2409,7 @@ mod tests {
         assert_eq!(engine.capture_bridge_gen.load(Ordering::Acquire), 3);
         drop(tx2);
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
         assert!(
             engine.browser_stream_ids.lock().contains_key("guid-s2-live"),
             "superseded bridge EOF must NOT drain live browser_stream_ids"
@@ -3982,7 +4351,7 @@ mod tests {
         let busy_id = busy_item.id.clone();
         engine.db.upsert_download(&busy_item, true).unwrap();
         engine.downloads.write().insert(busy_id.clone(), busy_item);
-        let (aux_run_id, _aux_pt, _aux_ct, aux_exit_guard) =
+        let (aux_run_id, _aux_pt, _aux_ct, _aux_cn, aux_exit_guard) =
             engine.register_auxiliary_task(&busy_id);
         let aux_guard =
             ActiveTaskGuard::auxiliary(Arc::clone(&engine), busy_id.clone(), aux_run_id, aux_exit_guard);
@@ -4593,6 +4962,363 @@ mod tests {
             !retry_dir.join("slot_file (1).bin").exists(),
             "must not create slot_file (1).bin on in-place retry"
         );
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn download_will_begin_handoff_probes_upgrades_range_binary_and_enforces_guards() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("aether.db")).unwrap();
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+                s.auto_extract = false;
+            })
+            .unwrap();
+
+        let payload = Arc::new(vec![0x5Au8; 64 * 1024]);
+        let saw_cookie = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv_payload = Arc::clone(&payload);
+        let srv_cookie = Arc::clone(&saw_cookie);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&srv_payload);
+                let ck_flag = Arc::clone(&srv_cookie);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut lines = req.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let mut range_hdr: Option<String> = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("cookie") && v.contains("cf_clearance=handoff123")
+                            {
+                                ck_flag.store(true, Ordering::Release);
+                            }
+                            if k.eq_ignore_ascii_case("range") {
+                                range_hdr = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+
+                    match path {
+                        "/range.bin" => {
+                            let total = data.len();
+                            if method.eq_ignore_ascii_case("HEAD") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"h1\"\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                return;
+                            }
+                            if let Some(ref rh) = range_hdr
+                                && let Some(spec) = rh.strip_prefix("bytes=")
+                                && let Some((s, e)) = spec.split_once('-')
+                            {
+                                let start: usize = s.parse().unwrap_or(0);
+                                let end: usize = if e.is_empty() {
+                                    total - 1
+                                } else {
+                                    e.parse().unwrap_or(total - 1).min(total - 1)
+                                };
+                                let slice = &data[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nETag: \"h1\"\r\nConnection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(slice).await;
+                                return;
+                            }
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"h1\"\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        }
+                        "/no_range.bin" => {
+                            let body = b"no-range-payload";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            if !method.eq_ignore_ascii_case("HEAD") {
+                                let _ = sock.write_all(body).await;
+                            }
+                        }
+                        "/page.html" => {
+                            let body = b"<html><body>Not a file</body></html>";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            if !method.eq_ignore_ascii_case("HEAD") {
+                                let _ = sock.write_all(body).await;
+                            }
+                        }
+                        _ => {
+                            let hdr = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let set_active_meta = |orig: &str| {
+            *engine.capture_meta.lock() = Some(CaptureSessionMeta {
+                orig_url: orig.into(),
+                save_dir: dl_dir.clone(),
+                replace_download_id: None,
+                grabbed_id: None,
+                route_id: "direct".into(),
+                route_label: String::new(),
+                unwrap_mode: false,
+                skip_preintercept: false,
+            });
+        };
+        let mk_info = |orig: &str, url: &str, fname: &str| PreInterceptInfo {
+            guid: "guid-handoff".into(),
+            session_seq: engine.capture.session_seq(),
+            orig_url: orig.into(),
+            url: url.into(),
+            filename: fname.into(),
+            referer: orig.into(),
+            user_agent: "Mozilla/5.0 Chrome/136.0.0.0".into(),
+            cookie_header: "cf_clearance=handoff123".into(),
+            headers: HashMap::new(),
+            host_key: String::new(),
+            route_id: "direct".into(),
+            premium_multi_chunk: false,
+        };
+
+        // 0. Single-connection host (e.g. 1fichier without premium_multi_chunk) MUST keep browser stream
+        set_active_meta("https://1fichier.com/?abc123");
+        assert!(
+            !engine
+                .handle_download_will_begin_handoff(mk_info(
+                    "https://1fichier.com/?abc123",
+                    "https://a-12.1fichier.com/c123",
+                    "single.bin",
+                ))
+                .await,
+            "single-connection host must skip native handoff and keep browser stream"
+        );
+
+        // 0b. Stale session_seq or mismatched/cleared capture_meta MUST abort handoff
+        set_active_meta(&format!("{base}/page"));
+        let mut stale_seq_info = mk_info(
+            &format!("{base}/page"),
+            &format!("{base}/range.bin"),
+            "stale_seq.bin",
+        );
+        stale_seq_info.session_seq = engine.capture.session_seq().wrapping_add(99);
+        assert!(
+            !engine.handle_download_will_begin_handoff(stale_seq_info).await,
+            "mismatched session_seq must abort handoff"
+        );
+        set_active_meta("https://other-session.example/page");
+        assert!(
+            !engine
+                .handle_download_will_begin_handoff(mk_info(
+                    &format!("{base}/page"),
+                    &format!("{base}/range.bin"),
+                    "mismatched_meta.bin",
+                ))
+                .await,
+            "superseded capture_meta.orig_url must abort handoff"
+        );
+        let _ = engine.capture_cancel().await;
+        assert!(
+            engine.capture_meta.lock().is_none(),
+            "capture_cancel must clear capture_meta"
+        );
+        assert!(
+            !engine
+                .handle_download_will_begin_handoff(mk_info(
+                    &format!("{base}/page"),
+                    &format!("{base}/range.bin"),
+                    "cleared_meta.bin",
+                ))
+                .await,
+            "cleared capture_meta must abort handoff"
+        );
+
+        set_active_meta(&format!("{base}/page"));
+        // 1. Non-Range, HTML, and 403 must return `false` (let Chromium keep single-stream)
+        assert!(!engine
+            .handle_download_will_begin_handoff(mk_info(
+                &format!("{base}/page"),
+                &format!("{base}/no_range.bin"),
+                "no_range.bin",
+            ))
+            .await);
+        assert!(!engine
+            .handle_download_will_begin_handoff(mk_info(
+                &format!("{base}/page"),
+                &format!("{base}/page.html"),
+                "page.html",
+            ))
+            .await);
+        assert!(!engine
+            .handle_download_will_begin_handoff(mk_info(
+                &format!("{base}/page"),
+                &format!("{base}/forbidden.bin"),
+                "forbidden.bin",
+            ))
+            .await);
+
+        // 2. SSRF guard: remote orig_url probing loopback target MUST return `false`
+        set_active_meta("https://untrusted.example/dl");
+        assert!(!engine
+            .handle_download_will_begin_handoff(mk_info(
+                "https://untrusted.example/dl",
+                &format!("{base}/range.bin"),
+                "ssrf.bin",
+            ))
+            .await);
+
+        // 3. always_proxy with 0 healthy proxies on remote URL MUST return `false`
+        set_active_meta("https://remote.example/dl");
+        engine
+            .update_settings(|s| s.proxy_mode = "always_proxy".into())
+            .unwrap();
+        assert!(!engine
+            .handle_download_will_begin_handoff(mk_info(
+                "https://remote.example/dl",
+                "https://remote.example/file.bin",
+                "file.bin",
+            ))
+            .await);
+        engine
+            .update_settings(|s| s.proxy_mode = "off".into())
+            .unwrap();
+        assert!(engine.downloads.read().is_empty());
+
+        // 4. Range-capable binary succeeds -> returns `true`, enqueues native HTTP, completes file!
+        set_active_meta(&format!("{base}/page"));
+        let handed_off = engine
+            .handle_download_will_begin_handoff(mk_info(
+                &format!("{base}/page"),
+                &format!("{base}/range.bin"),
+                "handoff_ok.bin",
+            ))
+            .await;
+        assert!(handed_off, "range-capable binary must hand off to native HTTP engine");
+        assert!(
+            saw_cookie.load(Ordering::Acquire),
+            "captured cookies must be forwarded on the handoff probe"
+        );
+        assert!(
+            wait_cond(Duration::from_secs(5), || {
+                engine
+                    .downloads
+                    .read()
+                    .values()
+                    .any(|d| d.filename == "handoff_ok.bin" && d.status == DownloadStatus::Completed)
+            })
+            .await,
+            "handed-off native HTTP download must complete cleanly"
+        );
+        let completed = engine
+            .downloads
+            .read()
+            .values()
+            .find(|d| d.filename == "handoff_ok.bin")
+            .unwrap()
+            .clone();
+        assert_eq!(completed.engine, "http");
+        assert!(completed.supports_range);
+        assert_eq!(fs::read(dl_dir.join("handoff_ok.bin")).unwrap(), *payload);
+
+        server.abort();
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn per_guid_browser_stream_pause_and_remove_preserve_sibling_streams() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("aether.db")).unwrap();
+        let meta = test_meta(dl_dir);
+
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-sib-a".into(),
+            "https://cdn.example.com/a.bin".into(),
+            "a.bin".into(),
+            1000,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+        engine.handle_browser_stream_started(
+            &meta,
+            "guid-sib-b".into(),
+            "https://cdn.example.com/b.bin".into(),
+            "b.bin".into(),
+            2000,
+            HashMap::new(),
+            "example".into(),
+            "direct".into(),
+        );
+
+        let dl_a = engine.browser_stream_ids.lock().get("guid-sib-a").cloned().unwrap();
+        let dl_b = engine.browser_stream_ids.lock().get("guid-sib-b").cloned().unwrap();
+        assert_eq!(
+            engine.download_stream_guids.lock().get(&dl_a).map(String::as_str),
+            Some("guid-sib-a")
+        );
+        assert_eq!(
+            engine.download_stream_guids.lock().get(&dl_b).map(String::as_str),
+            Some("guid-sib-b")
+        );
+
+        // Pause ONLY `dl_a` -> `guid-sib-a` detached while sibling `guid-sib-b` continues untouched!
+        assert!(engine.pause_download(&dl_a));
+        assert!(!engine.browser_stream_ids.lock().contains_key("guid-sib-a"));
+        assert!(!engine.download_stream_guids.lock().contains_key(&dl_a));
+        assert!(engine.browser_stream_ids.lock().contains_key("guid-sib-b"));
+        assert_eq!(
+            engine.download_stream_guids.lock().get(&dl_b).map(String::as_str),
+            Some("guid-sib-b")
+        );
+        engine.handle_browser_stream_progress("guid-sib-b", 1234, 2000, 500.0);
+        {
+            let map = engine.downloads.read();
+            assert_eq!(map.get(&dl_a).unwrap().status, DownloadStatus::Paused);
+            let b = map.get(&dl_b).unwrap();
+            assert_eq!(b.status, DownloadStatus::Downloading);
+            assert_eq!(b.downloaded_bytes, 1234);
+        }
+
+        // Remove `dl_b` -> cleans up `guid-sib-b`
+        assert!(engine.remove_download(&dl_b, false).await);
+        assert!(engine.browser_stream_ids.lock().is_empty());
+        assert!(engine.download_stream_guids.lock().is_empty());
 
         engine.shutdown().await;
     }

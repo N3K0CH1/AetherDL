@@ -62,6 +62,50 @@ export global Tr {
     in-out property <string> common-close: "Close";
     in-out property <string> via-prefix: "Via: ";
     in-out property <string> cap-pill-show: "Show";
+    in-out property <string> cap-pill-show-title: "Show Capture Browser";
+    in-out property <string> cap-pill-cancel-title: "Cancel Capture";
+    in-out property <string> toast-dismiss: "Dismiss";
+
+    // ── Tooltips & Window Chrome ──────────────────────────────────────────
+    in-out property <string> app-brand-tooltip: "AetherDL — Universal Download Manager";
+    in-out property <string> win-minimize: "Minimize";
+    in-out property <string> win-maximize: "Maximize";
+    in-out property <string> win-restore: "Restore";
+    in-out property <string> win-close: "Close";
+    in-out property <string> top-theme-toggle-title: "Toggle Dark / Light Theme (Ctrl+T)";
+    in-out property <string> top-speed-pill-title: "Aggregate active download speed — click to jump to active downloads";
+    in-out property <string> cmd-trigger-title: "Open Command Palette — search actions, views, proxies & languages (Ctrl+K)";
+    in-out property <string> sidebar-clip-watch-title: "Toggle Automatic Clipboard URL Capture (Ctrl+M)";
+    in-out property <string> omnibar-import-title: "Import .txt link list or .torrent (Ctrl+I)";
+    in-out property <string> omnibar-batch-title: "Batch Link Pattern Generator (Ctrl+B)";
+    in-out property <string> omnibar-clear-title: "Clear input";
+    in-out property <string> omnibar-paste-grab-title: "Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)";
+    in-out property <string> omnibar-grab-links-title: "Inspect & pick formats in LinkGrabber (Enter)";
+    in-out property <string> omnibar-download-now-title: "Start downloading immediately (Ctrl+Shift+Enter)";
+    in-out property <string> dl-start-all-title: "Start or resume all transfers (F5)";
+    in-out property <string> dl-pause-all-title: "Pause all active transfers (F6)";
+    in-out property <string> dl-retry-failed-title: "Re-queue all failed transfers";
+    in-out property <string> dl-sort-title: "Sort transfers";
+    in-out property <string> dl-queue-summary-title: "Total remaining queue size and estimated completion time";
+    in-out property <string> ctx-move-top: "Move to Top of Queue";
+    in-out property <string> ctx-remove-list: "Remove from List";
+    in-out property <string> ctx-remove-grabber: "Remove from LinkGrabber";
+    in-out property <string> ctx-set-save-folder: "Set Save Folder…";
+    in-out property <string> ctx-copy-url: "Copy URL";
+    in-out property <string> grabber-fastest-first-title: "Move Debrid & fast uncapped mirrors to the top";
+    in-out property <string> grabber-folder-all-title: "Set destination folder for all staged items";
+    in-out property <string> grabber-retry-failed-title: "Re-analyze all failed extraction cards";
+    in-out property <string> grabber-clear-errors-title: "Remove all failed extraction cards";
+    in-out property <string> grabber-batch-fmt-title: "Set quality for all media links";
+    in-out property <string> quotas-auto-resume-title: "Automatically resume quota-paused downloads once timer expires";
+    in-out property <string> quotas-global-cap-tip: "Account or link-wide quota enforced by host — IP rotation cannot reset this cap";
+    in-out property <string> telemetry-slots-title: "Click to configure Max Concurrent Downloads";
+    in-out property <string> telemetry-speed-title: "Click to configure Speed Limit";
+    in-out property <string> telemetry-proxy-title: "Proxy routing active — click to configure Proxies & Capture";
+    in-out property <string> telemetry-debrid-title: "Debrid active — click to configure";
+    in-out property <string> telemetry-quota-title: "View active host cooldowns";
+    in-out property <string> settings-debrid-toggle-key-title: "Show or hide API key";
+    in-out property <string> settings-pw-mask-title: "Reveal or mask saved passwords";
 
     in-out property <string> glow-none: "None";
     in-out property <string> glow-subtle: "Subtle";
@@ -121,10 +165,17 @@ export global Tr {
     in-out property <string> dl-confirm-clear-done: "Confirm Clear Done?";
     in-out property <string> dl-card-stop-seeding: "Stop Seeding";
     in-out property <string> dl-card-verify-in-app: "Verify in App";
-    in-out property <string> dl-card-password-chip: "🔒 Password";
+    in-out property <string> dl-card-password-chip: "Password";
     in-out property <string> dl-card-cancel-confirm: "Cancel?";
     in-out property <string> dl-card-open: "Open";
     in-out property <string> dl-card-extracted: "Extracted";
+    in-out property <string> dl-badge-live: "LIVE";
+    in-out property <string> dl-badge-auto-extract: "Auto-Extract";
+    in-out property <string> dl-batch-pause: "Pause Selected";
+    in-out property <string> dl-batch-resume: "Resume Selected";
+    in-out property <string> dl-batch-remove: "Remove Selected";
+    in-out property <string> dl-move-up: "Move Up";
+    in-out property <string> dl-move-down: "Move Down";
     in-out property <string> dl-empty-ready-title: "Ready for Any Download Link";
     in-out property <string> dl-empty-ready-desc: "Paste direct HTTP/FTP links, YouTube/streaming playlists, MEGA, BitTorrent magnets, or [01-10] sequences above — or copy any URL and Clipboard Watch will catch it.";
     in-out property <string> dl-empty-filtered-title: "No Matching Transfers";
@@ -155,16 +206,20 @@ export global Tr {
     in-out property <string> grabber-batch-360p: "All: 360p";
     in-out property <string> grabber-batch-mp3: "All: MP3 320k";
     in-out property <string> grabber-batch-flac: "All: FLAC Lossless";
-    in-out property <string> grabber-card-debrid: "⚡ Debrid";
+    in-out property <string> grabber-card-debrid: "Debrid";
     in-out property <string> grabber-card-fast-mirror: "Fast Mirror";
     in-out property <string> grabber-card-slow-tier: "Slow Free Tier";
     in-out property <string> grabber-clear-search: "Clear Search";
+    in-out property <string> grabber-no-match-title: "No Matching Staged Links";
     in-out property <string> grabber-start-selected-prefix: "Start Selected (";
+    in-out property <string> grabber-start-visible-prefix: "Start Visible (";
     in-out property <string> grabber-fastest-first: "Fastest First";
     in-out property <string> grabber-folder-all: "Folder for All…";
     in-out property <string> grabber-clear-errors: "Clear Errors";
     in-out property <string> grabber-select-all: "Select All";
     in-out property <string> grabber-deselect-all: "Deselect All";
+    in-out property <string> grabber-select-visible: "Select Visible";
+    in-out property <string> grabber-deselect-visible: "Deselect Visible";
     in-out property <string> grabber-clear: "Clear";
     in-out property <string> grabber-confirm-clear: "Confirm Clear?";
     in-out property <string> grabber-from-start: "From Start";
@@ -215,10 +270,18 @@ export global Tr {
     in-out property <string> settings-notifications-sub: "Notify on completed or failed downloads";
     in-out property <string> settings-sparkline-title: "Live Speed Sparkline";
     in-out property <string> settings-sparkline-sub: "Show real-time throughput graph in sidebar";
+    in-out property <string> settings-tray-close-to-tray: "Close to System Tray";
+    in-out property <string> settings-tray-close-to-tray-sub: "Keep AetherDL running in the background when closing the window";
+    in-out property <string> settings-tray-minimize-to-tray: "Minimize to System Tray";
+    in-out property <string> settings-tray-minimize-to-tray-sub: "Hide the window to the system tray instead of the taskbar when minimized";
+    in-out property <string> settings-slots-unit: "slots";
 
     in-out property <string> settings-storage-title: "Storage & Extraction";
     in-out property <string> settings-storage-dir-label: "Default Download Directory";
     in-out property <string> settings-storage-extract-sub: "Automatically unpack .zip, .tar.*, .7z, and .rar files";
+    in-out property <string> settings-extract-delete-after: "Delete Archive After Extraction";
+    in-out property <string> settings-extract-delete-after-sub: "Remove source archive files (including multi-part volumes) after successful extraction";
+    in-out property <string> settings-capture-active-browser-prefix: "Active Browser: ";
 
     in-out property <string> settings-speed-title: "Speed & Multi-Chunk Engine";
     in-out property <string> settings-speed-max-concurrent: "Max Concurrent Downloads";
@@ -313,6 +376,7 @@ export global Tr {
     in-out property <string> settings-media-quality-sub: "Preferred preset for media streams";
 
     in-out property <string> settings-torrent-title: "BitTorrent Engine";
+    in-out property <string> engine-torrent-native: "Native BitTorrent (librqbit)";
     in-out property <string> settings-torrent-backend: "BitTorrent Backend";
     in-out property <string> settings-torrent-upload-limit: "Upload Speed Limit (KB/s)";
     in-out property <string> settings-torrent-upload-limit-sub: "0 = Unlimited seeding bandwidth";
@@ -353,8 +417,9 @@ export global Tr {
     in-out property <string> inspector-transferred: "TRANSFERRED";
     in-out property <string> inspector-error: "ERROR DETAILS";
     in-out property <string> inspector-enc-title: "ARCHIVE ENCRYPTION";
-    in-out property <string> inspector-enc-protected: "🔒 Password-protected archive";
+    in-out property <string> inspector-enc-protected: "Password-protected archive";
     in-out property <string> inspector-enc-set: "Set Archive Password…";
+    in-out property <string> inspector-chunk-prefix: "Chunk";
     in-out property <string> inspector-swarm: "BITTORRENT SWARM";
     in-out property <string> inspector-media: "MEDIA STREAM PROFILE";
     in-out property <string> inspector-source-url: "SOURCE URL";
@@ -399,6 +464,8 @@ export global Tr {
     in-out property <string> modal-updater-check-again: "Check Again";
     in-out property <string> modal-updater-checking: "Checking…";
     in-out property <string> modal-updater-update-btn: "Update";
+    in-out property <string> modal-updater-btn-download-app: "Download Update";
+    in-out property <string> modal-updater-btn-update-ytdlp: "Update yt-dlp";
     in-out property <string> modal-updater-not-installed: "Not installed";
     in-out property <string> modal-updater-releases: "Open GitHub Releases";
     in-out property <string> modal-engines-title: "Inspect Active Engines";
@@ -412,6 +479,9 @@ export global Tr {
     in-out property <string> modal-pw-extract-now: "Extract Now";
 
     in-out property <string> about-title: "About AetherDL";
+    in-out property <string> about-features: "Native Rust • Slint 1.19 Liquid Glass • BoringSSL / Chrome-TLS • librqbit • Multi-Chunk HTTP/MEGA/Debrid";
+    in-out property <string> about-desc: "Universal flagship desktop download manager engineered in pure Rust for ultra-low memory footprint, stealth Chrome-TLS impersonation, adaptive 32× multi-chunk segmentation, native MEGA AES-CTR decryption, BitTorrent swarming, automatic proxy rotation, and in-app Cloudflare verification capture.";
+    in-out property <string> about-license-notice: "This program comes with ABSOLUTELY NO WARRANTY; you may redistribute it under the terms of GNU GPL v3.0 or later (combined binaries built with Slint are governed by GNU GPL v3.0), subject to GPL-3.0 §5(d) and §7(b)/(c) attribution and modified-version marking terms. Use the buttons below to view LICENSE and NOTICE.";
     in-out property <string> about-original-author: "Original Author";
     in-out property <string> about-view-license: "View License (GPL-3.0)";
     in-out property <string> about-view-notice: "View Notice & Terms";

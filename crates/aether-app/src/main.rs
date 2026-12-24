@@ -7,7 +7,7 @@
     windows_subsystem = "windows"
 )]
 
-//! AetherDL 2.0 native Rust desktop shell built on Slint 1.19 Liquid Glass & `AetherEngine`.
+//! AetherDL 2.1 native Rust desktop shell built on Slint 1.19 Liquid Glass & `AetherEngine`.
 
 mod clipboard;
 mod controller;
@@ -22,7 +22,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aether_core::platform::SingleInstanceGuard;
+use aether_core::platform::{
+    detect_system_monospace_font, normalize_cli_target, register_windows_aumid, SingleInstanceGuard,
+};
 use aether_core::{APP_ID, APP_NAME, APP_VERSION};
 use aether_engine::AetherEngine;
 use aether_i18n::Translator;
@@ -34,7 +36,7 @@ use slint::ComponentHandle;
 use tracing::{error, info, warn};
 
 use crate::clipboard::{ClipboardActor, ClipboardRunner};
-use crate::controller::UiController;
+use crate::controller::{restore_window_geometry, UiController};
 
 slint::include_modules!();
 
@@ -44,7 +46,7 @@ pub(crate) const MAX_IMPORT_READ_BYTES: u64 = 32 * 1024 * 1024 + 1;
 #[derive(Debug, Parser)]
 #[command(
     name = "aether-dl",
-    about = "AetherDL 2.0.0 — Universal Download Manager (GNU GPL v3.0; source GPL-3.0-or-later, N3K0CH1)",
+    about = "AetherDL 2.1.0 — Universal Download Manager (GNU GPL v3.0; source GPL-3.0-or-later, N3K0CH1)",
     disable_version_flag = true
 )]
 struct CliOpts {
@@ -173,7 +175,7 @@ pub(crate) fn read_bounded_import_file(path: &Path) -> std::io::Result<Vec<u8>> 
     read_bounded_file_with_limit(path, MAX_IMPORT_READ_BYTES)
 }
 
-/// Ingest a list of CLI arguments (URLs, magnet links, or `.torrent`/`.txt` file paths)
+/// Ingest a list of CLI arguments (URLs, magnet links, `file://` URIs, or `.torrent`/`.txt` paths)
 /// into `AetherEngine` and update the UI cleanly.
 fn ingest_targets(ctrl: &Arc<UiController>, targets: Vec<String>) {
     if targets.is_empty() {
@@ -183,9 +185,11 @@ fn ingest_targets(ctrl: &Arc<UiController>, targets: Vec<String>) {
     ctrl.rt.spawn(async move {
         let mut accepted_total = 0usize;
         let mut url_lines = Vec::new();
+        let tr = c.translator();
 
         for raw in targets {
-            let trimmed = raw.trim();
+            let normalized = normalize_cli_target(&raw);
+            let trimmed = normalized.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -213,7 +217,14 @@ fn ingest_targets(ctrl: &Arc<UiController>, targets: Vec<String>) {
                         Ok(Ok(bytes)) => {
                             let outcome = c.engine.import_file_bytes(&fname, &bytes);
                             if let Some(reason) = outcome.rejected_reason {
-                                c.push_toast("error", "Import Failed", reason, false, "", "");
+                                c.push_toast(
+                                    "error",
+                                    tr.t_or("toast.import_failed", "Import Failed"),
+                                    reason,
+                                    false,
+                                    "",
+                                    "",
+                                );
                             } else {
                                 accepted_total += outcome.accepted_urls;
                             }
@@ -221,7 +232,7 @@ fn ingest_targets(ctrl: &Arc<UiController>, targets: Vec<String>) {
                         Ok(Err(e)) => {
                             c.push_toast(
                                 "error",
-                                "File Read Failed",
+                                tr.t_or("toast.file_read_failed", "File Read Failed"),
                                 format!("{fname}: {e}"),
                                 false,
                                 "",
@@ -244,13 +255,17 @@ fn ingest_targets(ctrl: &Arc<UiController>, targets: Vec<String>) {
         }
 
         if accepted_total > 0 {
-            let tr = c.translator();
+            let tr_now = c.translator();
             c.push_toast(
                 "info",
-                "Links Staged",
-                format!("Analyzing {accepted_total} link(s) in LinkGrabber…"),
+                tr_now.t_or("toast.links_staged", "Links Staged"),
+                tr_now.fmt_or(
+                    "grabber.analyzing_count",
+                    "Analyzing {count} link(s)…",
+                    &[("count", &accepted_total.to_string())],
+                ),
                 false,
-                tr.t_or("toast.hint_open_grabber", "Click to open LinkGrabber →"),
+                tr_now.t_or("toast.hint_open_grabber", "Click to open LinkGrabber →"),
                 "grabber",
             );
         }
@@ -258,14 +273,15 @@ fn ingest_targets(ctrl: &Arc<UiController>, targets: Vec<String>) {
 }
 
 /// Spawn the dedicated persistent clipboard actor thread owning ONE long-lived
-/// `arboard::Clipboard` instance, handling serialized copies, reads, and 750ms polling.
+/// `arboard::Clipboard` instance, handling serialized copies, reads, zero-idle-wakeup pause,
+/// and 750ms polling when enabled.
 fn spawn_clipboard_monitor(ctrl: Arc<UiController>, runner: ClipboardRunner) {
-    let ctrl_en = Arc::clone(&ctrl);
+    let initial_enabled = ctrl.engine.get_settings().clipboard_monitor;
     let ctrl_sd = Arc::clone(&ctrl);
     let ctrl_cb = Arc::clone(&ctrl);
 
     runner.spawn(
-        move || ctrl_en.engine.get_settings().clipboard_monitor,
+        initial_enabled,
         move || ctrl_sd.engine.shutting_down.load(Ordering::Acquire),
         move |text| {
             let urls = extract_urls(&text);
@@ -279,8 +295,12 @@ fn spawn_clipboard_monitor(ctrl: Arc<UiController>, runner: ClipboardRunner) {
                     let tr: Translator = c.translator();
                     c.push_toast(
                         "info",
-                        "Clipboard Link Captured",
-                        format!("Staged {accepted} link(s) from clipboard."),
+                        tr.t_or("toast.clipboard_captured", "Clipboard Link Captured"),
+                        tr.fmt_or(
+                            "toast.clipboard_captured_msg",
+                            "Staged {count} link(s) from clipboard.",
+                            &[("count", &accepted.to_string())],
+                        ),
                         false,
                         tr.t_or("toast.hint_open_grabber", "Click to open LinkGrabber →"),
                         "grabber",
@@ -291,19 +311,51 @@ fn spawn_clipboard_monitor(ctrl: Arc<UiController>, runner: ClipboardRunner) {
     );
 }
 
+fn capture_window_geometry(slint_win: &slint::Window, ctrl: &Arc<UiController>, weak: &slint::Weak<AppWindow>) {
+    let geom_opt = slint_win.with_winit_window(|ww| {
+        let is_max = ww.is_maximized();
+        let is_min = ww.is_minimized().unwrap_or(false);
+        let scale = ww.scale_factor().max(0.25);
+        let phys = ww.inner_size();
+        let logical_w = (phys.width as f64 / scale).round() as u32;
+        let logical_h = (phys.height as f64 / scale).round() as u32;
+        let pos = ww.outer_position().ok().map(|p| (p.x, p.y));
+        (is_max, is_min, logical_w, logical_h, pos)
+    });
+    if let Some((is_max, is_min, lw, lh, pos)) = geom_opt {
+        if let Some(w) = weak.upgrade()
+            && w.global::<Theme>().get_is_maximized() != is_max
+        {
+            w.global::<Theme>().set_is_maximized(is_max);
+        }
+        let was_min = ctrl.window_minimized.swap(is_min, Ordering::AcqRel);
+        if is_min {
+            if !was_min
+                && ctrl.window_visible.load(Ordering::Acquire)
+                && ctrl.has_tray()
+                && ctrl.engine.get_settings().minimize_to_tray
+                && let Some(w) = weak.upgrade()
+            {
+                ctrl.hide_to_tray(&w);
+            }
+        } else if lw > 0 && lh > 0 {
+            let (px, py) = match pos {
+                Some((x, y)) => (Some(x), Some(y)),
+                None => (None, None),
+            };
+            ctrl.schedule_geometry_save(lw, lh, px, py, is_max);
+        }
+    }
+}
+
 fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
     let weak = window.as_weak();
-    let c_drop = Arc::clone(ctrl);
+    let c_ev = Arc::clone(ctrl);
 
     window.window().on_winit_window_event(move |slint_win, event| {
         match event {
-            WindowEvent::Resized(_) => {
-                if let Some(is_max) = slint_win.with_winit_window(|ww| ww.is_maximized())
-                    && let Some(w) = weak.upgrade()
-                    && w.global::<Theme>().get_is_maximized() != is_max
-                {
-                    w.global::<Theme>().set_is_maximized(is_max);
-                }
+            WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::Occluded(true) => {
+                capture_window_geometry(slint_win, &c_ev, &weak);
             }
             WindowEvent::HoveredFile(_) => {
                 if let Some(w) = weak.upgrade() {
@@ -320,9 +372,9 @@ fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
                     w.set_is_dragging_files(false);
                 }
                 let path_buf = path.clone();
-                let c = Arc::clone(&c_drop);
+                let c = Arc::clone(&c_ev);
                 let w_weak = weak.clone();
-                c_drop.rt.spawn(async move {
+                c_ev.rt.spawn(async move {
                     let fname = path_buf
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -331,8 +383,8 @@ fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
                     match tokio::task::spawn_blocking(move || read_bounded_import_file(&pb)).await {
                         Ok(Ok(bytes)) => {
                             let outcome = c.engine.import_file_bytes(&fname, &bytes);
+                            let tr = c.translator();
                             if let Some(reason) = outcome.rejected_reason {
-                                let tr = c.translator();
                                 c.push_toast(
                                     "error",
                                     tr.t_or("drop.unsupported_title", "Unsupported File Drop"),
@@ -342,13 +394,16 @@ fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
                                     "",
                                 );
                             } else if outcome.accepted_urls > 0 {
-                                let tr = c.translator();
                                 c.push_toast(
                                     "success",
-                                    "Dropped File Imported",
-                                    format!(
-                                        "Queued {} link(s) from {fname} for LinkGrabber analysis.",
-                                        outcome.accepted_urls
+                                    tr.t_or("toast.dropped_file_imported", "Dropped File Imported"),
+                                    tr.fmt_or(
+                                        "toast.dropped_file_imported_msg",
+                                        "Queued {count} link(s) from {name} for LinkGrabber analysis.",
+                                        &[
+                                            ("count", &outcome.accepted_urls.to_string()),
+                                            ("name", &fname),
+                                        ],
                                     ),
                                     false,
                                     tr.t_or("toast.hint_open_grabber", "Click to open LinkGrabber →"),
@@ -360,7 +415,6 @@ fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
                                     }
                                 });
                             } else {
-                                let tr = c.translator();
                                 c.push_toast(
                                     "warning",
                                     tr.t_or("drop.no_links_title", "No Links Found"),
@@ -375,9 +429,10 @@ fn register_winit_window_events(window: &AppWindow, ctrl: &Arc<UiController>) {
                             }
                         }
                         Ok(Err(e)) => {
+                            let tr = c.translator();
                             c.push_toast(
                                 "error",
-                                "Drop Read Failed",
+                                tr.t_or("toast.drop_read_failed", "Drop Read Failed"),
                                 format!("{fname}: {e}"),
                                 false,
                                 "",
@@ -412,6 +467,9 @@ fn main() {
         Ok(CliAction::Launch(args)) => args,
         Err(err) => err.exit(),
     };
+
+    // Register Windows Application User Model ID for taskbar pinning & toast notifications
+    register_windows_aumid();
 
     // Initialize structured logging (honors RUST_LOG; defaults to info for aether crates)
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -499,12 +557,34 @@ fn main() {
         let _ = slint::set_xdg_app_id(APP_ID);
     }
 
-    // Best-effort native SystemTrayIcon (continues cleanly on headless/D-Bus-free environments)
-    let tray = match AppTray::new() {
-        Ok(t) => Some(t),
-        Err(err) => {
-            warn!("Native SystemTrayIcon unavailable ({err}); continuing without tray");
+    // Configure true platform monospace font family (replaces CSS fallback lists that Slint/parley ignores)
+    window
+        .global::<Theme>()
+        .set_font_mono(detect_system_monospace_font().into());
+
+    // Restore persisted window geometry (size, position, maximized state)
+    restore_window_geometry(&window, &engine.get_settings());
+
+    // Best-effort native SystemTrayIcon:
+    // On Linux, probe D-Bus StatusNotifierWatcher first so trayless desktops (e.g. vanilla GNOME)
+    // NEVER trap users by hiding the window on Close with no visible tray icon!
+    let tray = {
+        #[cfg(target_os = "linux")]
+        let tray_supported = aether_core::platform::has_linux_status_notifier_tray();
+        #[cfg(not(target_os = "linux"))]
+        let tray_supported = true;
+
+        if !tray_supported {
+            info!("No Linux StatusNotifierWatcher tray detected; disabling hide-to-tray safely");
             None
+        } else {
+            match AppTray::new() {
+                Ok(t) => Some(t),
+                Err(err) => {
+                    warn!("Native SystemTrayIcon unavailable ({err}); continuing without tray");
+                    None
+                }
+            }
         }
     };
 
@@ -517,7 +597,7 @@ fn main() {
         tray,
     );
 
-    // Wire native winit window events (maximize sync + drag-and-drop file import)
+    // Wire native winit window events (maximize/geometry persistence + drag-and-drop file import)
     register_winit_window_events(&window, &controller);
 
     // Connect single-instance IPC receiver to live UiController & drain any early forwarded args
@@ -533,7 +613,7 @@ fn main() {
         ingest_targets(&controller, batch);
     }
 
-    // Start dedicated persistent clipboard actor (serialized copies/reads + 750ms polling)
+    // Start dedicated persistent clipboard actor (zero-idle-wakeup when disabled + 750ms polling)
     spawn_clipboard_monitor(Arc::clone(&controller), clipboard_runner);
 
     info!("{APP_NAME} {APP_VERSION} UI ready.");
@@ -543,10 +623,13 @@ fn main() {
 
     // Clean shutdown sequence:
     // 1. Stop and join persistent clipboard actor thread cleanly before engine/runtime teardown
-    // 2. Shut down AetherEngine (workers, capture browser, BitTorrent, SQLite WAL checkpoint)
-    // 3. Shut down Tokio runtime cleanly
-    // 4. Drop SingleInstanceGuard ONLY AFTER engine.shutdown().await completes!
+    // 2. Flush any pending window geometry and await every queued FIFO DB/settings job on `db_tx`
+    // 3. Shut down AetherEngine (workers, capture browser, BitTorrent, SQLite WAL checkpoint)
+    // 4. Shut down Tokio runtime cleanly
+    // 5. Drop SingleInstanceGuard ONLY AFTER engine.shutdown().await completes!
     clipboard_handle.shutdown_and_join();
+    controller.flush_pending_geometry();
+    rt.block_on(controller.flush_db_worker());
     rt.block_on(engine.shutdown());
     rt.shutdown_timeout(Duration::from_secs(3));
     drop(instance_guard);
@@ -560,8 +643,14 @@ mod tests {
     fn cli_parser_handles_version_help_and_end_of_options() {
         assert_eq!(parse_cli_args(["--version"]).unwrap(), CliAction::ShowVersion);
         assert_eq!(parse_cli_args(["-V"]).unwrap(), CliAction::ShowVersion);
-        assert!(matches!(parse_cli_args(["--help"]).unwrap(), CliAction::ShowHelp(_)));
-        assert!(matches!(parse_cli_args(["-h"]).unwrap(), CliAction::ShowHelp(_)));
+        assert!(matches!(
+            parse_cli_args(["--help"]).unwrap(),
+            CliAction::ShowHelp(_)
+        ));
+        assert!(matches!(
+            parse_cli_args(["-h"]).unwrap(),
+            CliAction::ShowHelp(_)
+        ));
 
         // `--` stops option parsing so `--version` after `--` is treated as a positional file/arg
         assert_eq!(

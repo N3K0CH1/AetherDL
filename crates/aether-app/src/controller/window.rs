@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+//! Window lifecycle, frameless drag/resize, persisted geometry restore/debounce,
+//! system tray integration, and OS bring-to-front handling.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aether_core::models::AppSettings;
+use slint::winit_030::{winit::window::ResizeDirection, WinitWindowAccessor};
+use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, PhysicalPosition};
+
+use super::{PendingWindowGeometry, UiController, ACTIVE_TRAY};
+use crate::{AppTray, AppWindow, Theme};
+
+const MIN_WINDOW_WIDTH: u32 = 760;
+const MIN_WINDOW_HEIGHT: u32 = 520;
+const MAX_WINDOW_WIDTH: u32 = 7680;
+const MAX_WINDOW_HEIGHT: u32 = 4320;
+const MAX_WINDOW_COORD: i32 = 16384;
+const GEOMETRY_SAVE_DEBOUNCE_MS: u64 = 500;
+
+/// Validated window geometry restored from persisted `AppSettings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoredGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub position: Option<(i32, i32)>,
+    pub maximized: bool,
+}
+
+/// Clamp and validate persisted window dimensions/position from `AppSettings`.
+/// Returns `None` when no valid size (`0×0`) has been persisted yet.
+pub fn clamp_restored_geometry(
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    maximized: bool,
+) -> Option<RestoredGeometry> {
+    if width == 0 || height == 0 {
+        if maximized {
+            return Some(RestoredGeometry {
+                width: 1280,
+                height: 820,
+                position: None,
+                maximized: true,
+            });
+        }
+        return None;
+    }
+    let w = width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+    let h = height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+    let position = if x != i32::MIN && y != i32::MIN {
+        Some((
+            x.clamp(-MAX_WINDOW_COORD, MAX_WINDOW_COORD),
+            y.clamp(-MAX_WINDOW_COORD, MAX_WINDOW_COORD),
+        ))
+    } else {
+        None
+    };
+    Some(RestoredGeometry {
+        width: w,
+        height: h,
+        position,
+        maximized,
+    })
+}
+
+/// Apply persisted window geometry to `AppWindow` before entering the event loop.
+pub fn restore_window_geometry(window: &AppWindow, settings: &AppSettings) {
+    let Some(geom) = clamp_restored_geometry(
+        settings.window_width,
+        settings.window_height,
+        settings.window_x,
+        settings.window_y,
+        settings.window_maximized,
+    ) else {
+        return;
+    };
+
+    window
+        .window()
+        .set_size(LogicalSize::new(geom.width as f32, geom.height as f32));
+
+    if let Some((px, py)) = geom.position {
+        window.window().set_position(PhysicalPosition::new(px, py));
+    }
+
+    if geom.maximized {
+        window.window().set_maximized(true);
+        window.global::<Theme>().set_is_maximized(true);
+    }
+}
+
+impl UiController {
+    /// Record latest window geometry from winit resize/move events and schedule a
+    /// 500ms debounced persistence write off the UI thread.
+    pub fn schedule_geometry_save(
+        self: &Arc<Self>,
+        logical_w: u32,
+        logical_h: u32,
+        pos_x: Option<i32>,
+        pos_y: Option<i32>,
+        maximized: bool,
+    ) {
+        if !self.window_visible.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut st = self.state.lock();
+            let prev = st.pending_geometry;
+            // When maximized, preserve the previous unmaximized size/position if known so
+            // un-maximizing later restores the user's normal window bounds.
+            let next = if maximized {
+                if let Some(p) = prev {
+                    PendingWindowGeometry {
+                        width: p.width,
+                        height: p.height,
+                        x: p.x,
+                        y: p.y,
+                        maximized: true,
+                    }
+                } else {
+                    PendingWindowGeometry {
+                        width: logical_w.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+                        height: logical_h.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+                        x: pos_x,
+                        y: pos_y,
+                        maximized: true,
+                    }
+                }
+            } else {
+                let eff_w = logical_w.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+                let eff_h = logical_h.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+                PendingWindowGeometry {
+                    width: eff_w,
+                    height: eff_h,
+                    x: pos_x.or_else(|| prev.and_then(|p| p.x)),
+                    y: pos_y.or_else(|| prev.and_then(|p| p.y)),
+                    maximized: false,
+                }
+            };
+            if prev == Some(next) {
+                return;
+            }
+            st.pending_geometry = Some(next);
+        }
+
+        let generation = self.geometry_save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let ctrl = Arc::clone(self);
+        let gen_counter = Arc::clone(&self.geometry_save_gen);
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(GEOMETRY_SAVE_DEBOUNCE_MS)).await;
+            if gen_counter.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            ctrl.flush_pending_geometry();
+        });
+    }
+
+    pub(crate) fn flush_pending_geometry(&self) {
+        let geom_opt = self.state.lock().pending_geometry.take();
+        let Some(g) = geom_opt else {
+            return;
+        };
+        self.run_bg_db(move |eng| {
+            let _ = eng.update_settings(|s| {
+                if !g.maximized || s.window_width == 0 {
+                    s.window_width = g.width;
+                    s.window_height = g.height;
+                    if let (Some(x), Some(y)) = (g.x, g.y) {
+                        s.window_x = x;
+                        s.window_y = y;
+                    }
+                }
+                s.window_maximized = g.maximized;
+            });
+        });
+    }
+
+    /// Bring the main window to the foreground (e.g. from tray click or single-instance IPC).
+    pub fn show_and_focus_window(self: &Arc<Self>) {
+        let ctrl = Arc::clone(self);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = ctrl.window_weak.upgrade() {
+                w.window().with_winit_window(|ww| {
+                    ww.set_minimized(false);
+                });
+                let _ = w.show();
+                w.window().with_winit_window(|ww| {
+                    ww.set_minimized(false);
+                    ww.focus_window();
+                    #[cfg(windows)]
+                    {
+                        use slint::winit_030::winit::raw_window_handle::{
+                            HasWindowHandle, RawWindowHandle,
+                        };
+                        if let Ok(handle) = ww.window_handle()
+                            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+                        {
+                            aether_core::platform::bring_hwnd_to_foreground(win32.hwnd.get());
+                        }
+                    }
+                });
+                ctrl.window_minimized.store(false, Ordering::Release);
+                let was_hidden = !ctrl.window_visible.swap(true, Ordering::AcqRel);
+                if was_hidden {
+                    ctrl.refresh_all_views(&w);
+                }
+            }
+        });
+    }
+
+    /// Hide the main window cleanly into the system tray.
+    pub(crate) fn hide_to_tray(&self, window: &AppWindow) {
+        self.flush_pending_geometry();
+        self.window_visible.store(false, Ordering::Release);
+        let _ = window.hide();
+    }
+
+    /// Trigger clean quit from any thread (flushes geometry, hides tray & exits Slint event loop).
+    pub fn request_quit(self: &Arc<Self>) {
+        if self.shutdown_requested.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.state.lock().quitting = true;
+        self.window_visible.store(false, Ordering::Release);
+
+        // Route any buffered window geometry through the serialized FIFO `db_tx` worker so
+        // `flush_db_worker()` during shutdown waits for it before SQLite WAL checkpointing.
+        self.flush_pending_geometry();
+
+        let weak = self.window_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            ACTIVE_TRAY.with(|cell| {
+                if let Some(t) = cell.borrow_mut().take() {
+                    let _ = t.hide();
+                }
+            });
+            if let Some(w) = weak.upgrade() {
+                let _ = w.hide();
+            }
+            let _ = slint::quit_event_loop();
+        });
+    }
+
+    // ── Callback Wiring: Window Controls & System Tray ─────────────────────
+
+    pub(super) fn wire_window_management(self: &Arc<Self>, window: &AppWindow) {
+        let weak = window.as_weak();
+        window.on_start_window_drag(move || {
+            if let Some(w) = weak.upgrade() {
+                w.window().with_winit_window(|ww| {
+                    let _ = ww.drag_window();
+                });
+            }
+        });
+
+        let weak = window.as_weak();
+        window.on_start_window_resize(move |dir| {
+            let Some(resize_dir) = (match dir.as_str() {
+                "n" => Some(ResizeDirection::North),
+                "s" => Some(ResizeDirection::South),
+                "e" => Some(ResizeDirection::East),
+                "w" => Some(ResizeDirection::West),
+                "nw" => Some(ResizeDirection::NorthWest),
+                "ne" => Some(ResizeDirection::NorthEast),
+                "sw" => Some(ResizeDirection::SouthWest),
+                "se" => Some(ResizeDirection::SouthEast),
+                _ => None,
+            }) else {
+                return;
+            };
+            if let Some(w) = weak.upgrade() {
+                w.window().with_winit_window(|ww| {
+                    let _ = ww.drag_resize_window(resize_dir);
+                });
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_minimize_window(move || {
+            let has_tray = ctrl.state.lock().has_tray;
+            let minimize_to_tray = ctrl.engine.get_settings().minimize_to_tray;
+            if let Some(w) = weak.upgrade() {
+                if has_tray && minimize_to_tray {
+                    ctrl.hide_to_tray(&w);
+                } else {
+                    w.window().with_winit_window(|ww| {
+                        ww.set_minimized(true);
+                    });
+                }
+            }
+        });
+
+        let weak = window.as_weak();
+        window.on_toggle_maximize(move || {
+            if let Some(w) = weak.upgrade() {
+                let next_max = w
+                    .window()
+                    .with_winit_window(|ww| {
+                        let next = !ww.is_maximized();
+                        ww.set_maximized(next);
+                        next
+                    })
+                    .unwrap_or_else(|| {
+                        let next = !w.global::<Theme>().get_is_maximized();
+                        w.window().set_maximized(next);
+                        next
+                    });
+                w.global::<Theme>().set_is_maximized(next_max);
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.on_close_window(move || {
+            let has_tray = ctrl.state.lock().has_tray;
+            let close_to_tray = ctrl.engine.get_settings().close_to_tray;
+            if has_tray && close_to_tray {
+                if let Some(w) = weak.upgrade() {
+                    ctrl.hide_to_tray(&w);
+                }
+            } else {
+                ctrl.request_quit();
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        window.on_quit_app(move || {
+            ctrl.request_quit();
+        });
+
+        // OS-initiated close request (e.g. Alt+F4 or taskbar close)
+        let ctrl = Arc::clone(self);
+        let weak = window.as_weak();
+        window.window().on_close_requested(move || {
+            let (has_tray, quitting) = {
+                let st = ctrl.state.lock();
+                (st.has_tray, st.quitting)
+            };
+            let close_to_tray = ctrl.engine.get_settings().close_to_tray;
+            if has_tray && close_to_tray && !quitting {
+                if let Some(w) = weak.upgrade() {
+                    ctrl.hide_to_tray(&w);
+                }
+                CloseRequestResponse::KeepWindowShown
+            } else {
+                ctrl.request_quit();
+                CloseRequestResponse::HideWindow
+            }
+        });
+    }
+
+    pub(super) fn wire_tray(self: &Arc<Self>, tray: &AppTray) {
+        let ctrl = Arc::clone(self);
+        tray.on_show_window(move || {
+            ctrl.show_and_focus_window();
+        });
+
+        let ctrl = Arc::clone(self);
+        tray.on_paste_and_grab(move || {
+            ctrl.show_and_focus_window();
+            ctrl.perform_paste_and_grab();
+        });
+
+        let ctrl = Arc::clone(self);
+        tray.on_start_all(move || {
+            ctrl.engine.start_all();
+        });
+
+        let ctrl = Arc::clone(self);
+        tray.on_pause_all(move || {
+            ctrl.engine.pause_all();
+        });
+
+        let ctrl = Arc::clone(self);
+        tray.on_quit_app(move || {
+            ctrl.request_quit();
+        });
+    }
+}

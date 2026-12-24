@@ -27,7 +27,10 @@ use crate::cloud_shares::{
     resolve_box_or_mailru_or_viking, resolve_dropbox, resolve_gdrive, resolve_nextcloud,
     resolve_onedrive, resolve_pcloud, resolve_swisstransfer, resolve_yandex_disk,
 };
-use crate::debrid::{is_debrid_only_host, is_debrid_supported_host, unrestrict_link};
+use crate::debrid::{
+    is_debrid_only_host, is_debrid_supported_host_with_local_address,
+    unrestrict_link_with_local_address,
+};
 use crate::filehosters::{
     resolve_1fichier, resolve_buzzheavier, resolve_fuckingfast, resolve_gofile,
     resolve_krakenfiles, resolve_mediafire, resolve_pixeldrain, resolve_qiwigg,
@@ -960,8 +963,12 @@ async fn try_debrid_fallback(url: &str, ctx: &ResolverContext) -> Option<Grabbed
     let prov = &ctx.settings.debrid_provider;
     let key = &ctx.settings.debrid_api_key;
     let deb_proxy = ctx.debrid_proxy();
-    if is_debrid_supported_host(url, prov, key, deb_proxy).await != Some(false) {
-        let item = unrestrict_link(prov, key, url, deb_proxy).await?;
+    let local_addr = ctx.local_address.as_deref();
+    if is_debrid_supported_host_with_local_address(url, prov, key, deb_proxy, local_addr).await
+        != Some(false)
+    {
+        let item =
+            unrestrict_link_with_local_address(prov, key, url, deb_proxy, local_addr).await?;
         if item.status == "ready" {
             return Some(item);
         }
@@ -983,6 +990,7 @@ async fn resolve_file_host_inner(
     let has_debrid = ctx.has_debrid();
     let debrid_allowed = has_debrid && !ctx.debrid_blocked_by_proxy_policy();
     let deb_proxy = ctx.debrid_proxy();
+    let local_addr = ctx.local_address.as_deref();
 
     // 1. MEGA native engine + Debrid fallback on bandwidth quota
     if host_matches_domain(&host, "mega.nz") || host_matches_domain(&host, "mega.co.nz") {
@@ -1004,11 +1012,12 @@ async fn resolve_file_host_inner(
                         low.contains("quota") || low.contains("bandwidth")
                     });
                 if all_quota_err
-                    && let Some(deb_item) = unrestrict_link(
+                    && let Some(deb_item) = unrestrict_link_with_local_address(
                         &ctx.settings.debrid_provider,
                         &ctx.settings.debrid_api_key,
                         url,
                         deb_proxy,
+                        local_addr,
                     )
                     .await
                         && deb_item.status == "ready" {
@@ -1021,11 +1030,12 @@ async fn resolve_file_host_inner(
                 exact,
             }) => {
                 if debrid_allowed
-                    && let Some(deb_item) = unrestrict_link(
+                    && let Some(deb_item) = unrestrict_link_with_local_address(
                         &ctx.settings.debrid_provider,
                         &ctx.settings.debrid_api_key,
                         url,
                         deb_proxy,
+                        local_addr,
                     )
                     .await
                         && deb_item.status == "ready" {
@@ -1063,19 +1073,21 @@ async fn resolve_file_host_inner(
             ));
         }
         if debrid_allowed
-            && is_debrid_supported_host(
+            && is_debrid_supported_host_with_local_address(
                 url,
                 &ctx.settings.debrid_provider,
                 &ctx.settings.debrid_api_key,
                 deb_proxy,
+                local_addr,
             )
             .await
                 == Some(true)
-            && let Some(mut item) = unrestrict_link(
+            && let Some(mut item) = unrestrict_link_with_local_address(
                 &ctx.settings.debrid_provider,
                 &ctx.settings.debrid_api_key,
                 url,
                 deb_proxy,
+                local_addr,
             )
             .await
             {

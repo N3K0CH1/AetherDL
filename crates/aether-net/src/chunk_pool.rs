@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{is_enospc, pwrite_all};
@@ -407,6 +408,118 @@ impl ChunkPoolCoordinator {
         }
 
         Ok((new_pos, cur_end, new_pos > cur_end))
+    }
+
+    /// Async counterpart of [`Self::flush_coalesced_buffer`] that offloads `pwrite_all` onto
+    /// Tokio's blocking pool with zero extra buffer allocation (moving `wbuf` in and returning
+    /// its preserved capacity back to the caller), while maintaining `in_flight_end` across
+    /// the blocking write so concurrent bisection can never overlap or create a gap.
+    pub async fn flush_coalesced_buffer_async<F>(
+        self: &Arc<Self>,
+        file: &Arc<File>,
+        chunk_idx: usize,
+        pos: u64,
+        wbuf: &mut Vec<u8>,
+        meter: Option<&Mutex<SpeedMeter>>,
+        mut on_written: Option<F>,
+    ) -> NetResult<(u64, u64, bool)>
+    where
+        F: FnMut(u64, &[u8]),
+    {
+        if wbuf.is_empty() {
+            let g = self.inner.lock();
+            let cur_end = g.chunks[chunk_idx].end;
+            return Ok((pos, cur_end, pos > cur_end));
+        }
+
+        let n_write = {
+            let mut g = self.inner.lock();
+            let cur_end = g.chunks[chunk_idx].end;
+            if pos > cur_end {
+                wbuf.clear();
+                return Ok((pos, cur_end, true));
+            }
+            let rem_now = (cur_end - pos).saturating_add(1);
+            let n = (wbuf.len() as u64).min(rem_now) as usize;
+            if n == 0 {
+                wbuf.clear();
+                return Ok((pos, cur_end, true));
+            }
+            g.in_flight_end.insert(chunk_idx, pos + n as u64);
+            n
+        };
+
+        let owned_buf = std::mem::take(wbuf);
+        let file_clone = Arc::clone(file);
+        let coord_clone = Arc::clone(self);
+
+        let join_res = tokio::task::spawn_blocking(move || {
+            let write_res = pwrite_all(&file_clone, pos, &owned_buf[..n_write]);
+            match write_res {
+                Ok(()) => {
+                    let new_pos = pos + n_write as u64;
+                    let now = Instant::now();
+                    let cur_end = {
+                        let mut g = coord_clone.inner.lock();
+                        g.chunks[chunk_idx].current = new_pos;
+                        g.in_flight_end.remove(&chunk_idx);
+                        if let Some(prev_ts) = g.last_byte_ts.insert(chunk_idx, now) {
+                            let dt = now.saturating_duration_since(prev_ts).as_secs_f64();
+                            if dt >= 0.005 {
+                                let inst = n_write as f64 / dt;
+                                let entry = g.worker_speed.entry(chunk_idx).or_insert(0.0);
+                                *entry = if *entry <= 0.0 {
+                                    inst
+                                } else {
+                                    0.35 * inst + 0.65 * (*entry)
+                                };
+                            }
+                        }
+                        g.chunks[chunk_idx].end
+                    };
+                    Ok((owned_buf, new_pos, cur_end, now))
+                }
+                Err(io_err) => {
+                    {
+                        let mut g = coord_clone.inner.lock();
+                        g.in_flight_end.remove(&chunk_idx);
+                    }
+                    Err((owned_buf, io_err))
+                }
+            }
+        })
+        .await;
+
+        match join_res {
+            Ok(Ok((mut returned_buf, new_pos, cur_end, now))) => {
+                if let Some(ref mut cb) = on_written {
+                    let head_len = n_write.min(8192);
+                    cb(pos, &returned_buf[..head_len]);
+                }
+                returned_buf.clear();
+                *wbuf = returned_buf;
+                if let Some(m) = meter {
+                    m.lock().record_at(n_write as u64, now);
+                }
+                Ok((new_pos, cur_end, new_pos > cur_end))
+            }
+            Ok(Err((mut returned_buf, io_err))) => {
+                returned_buf.clear();
+                *wbuf = returned_buf;
+                if is_enospc(&io_err) {
+                    return Err(NetError::InsufficientDiskSpace(
+                        "Disk became full while writing download — free up space and retry.".into(),
+                    ));
+                }
+                Err(NetError::Other(format!("Disk write error: {io_err}")))
+            }
+            Err(je) => {
+                self.inner.lock().in_flight_end.remove(&chunk_idx);
+                Err(NetError::Other(format!(
+                    "Disk write worker join error: {je}"
+                )))
+            }
+        }
     }
 
     /// Manually record chunk speed/timestamp telemetry (primarily for tests & custom pipelines).
@@ -1004,5 +1117,57 @@ mod tests {
         assert_eq!(plan.snapshot.len(), 8);
         assert_eq!(plan.middle_ids.len(), 6);
         assert_eq!(plan.tail_id, 7);
+    }
+
+    #[tokio::test]
+    async fn flush_coalesced_buffer_async_preserves_capacity_and_respects_end() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("part_async.bin");
+        let file = Arc::new(
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&p)
+                .unwrap(),
+        );
+        let chunks = vec![ChunkState {
+            id: 0,
+            start: 0,
+            end: 9,
+            current: 0,
+        }];
+        let coord = Arc::new(ChunkPoolCoordinator::new(chunks, [0], []));
+        let mut wbuf = Vec::with_capacity(64 * 1024);
+        wbuf.extend_from_slice(b"0123456789EXTRA");
+        let cap_before = wbuf.capacity();
+
+        let mut observed = Vec::new();
+        let (new_pos, cur_end, done) = coord
+            .flush_coalesced_buffer_async(
+                &file,
+                0,
+                0,
+                &mut wbuf,
+                None,
+                Some(|pos: u64, head: &[u8]| {
+                    assert_eq!(pos, 0);
+                    observed.extend_from_slice(head);
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_pos, 10);
+        assert_eq!(cur_end, 9);
+        assert!(done);
+        assert!(wbuf.is_empty());
+        assert_eq!(
+            wbuf.capacity(),
+            cap_before,
+            "zero-copy spawn_blocking flush must return buffer capacity intact"
+        );
+        assert_eq!(observed, b"0123456789");
+        assert_eq!(std::fs::read(&p).unwrap(), b"0123456789");
     }
 }

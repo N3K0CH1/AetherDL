@@ -32,6 +32,18 @@ use crate::CaptureError;
 
 pub const CDP_MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_ISOLATED_WORLD_NAME: &str = "aether_capture_probe";
+const CDP_EVENT_BROADCAST_CAPACITY: usize = 2048;
+
+/// Fast method-prefix filter preventing noisy `Network.*` events from flooding the broadcast ring
+/// and triggering `RecvError::Lagged` drops of critical `Fetch.*`/`Target.*`/`Browser.*` events.
+fn should_broadcast_cdp_event(method: &str) -> bool {
+    method.starts_with("Fetch.")
+        || method.starts_with("Browser.")
+        || method.starts_with("Target.")
+        || method.starts_with("Page.")
+        || method.starts_with("Runtime.")
+        || method.starts_with("Security.")
+}
 
 /// Incoming asynchronous CDP event broadcast to listeners.
 #[derive(Debug, Clone)]
@@ -362,22 +374,73 @@ impl CdpClient {
         let (mut ws_sink, mut ws_read) = ws_stream.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let (events_tx, _) = broadcast::channel(1024);
+        let (events_tx, _) = broadcast::channel(CDP_EVENT_BROADCAST_CAPACITY);
         let isolated_worlds: IsolatedWorldCache = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let disconnected = Arc::new(Notify::new());
 
-        // Writer task
+        // Writer task: wakes promptly on disconnect/close so background tasks never leak.
         let closed_w = closed.clone();
         let disc_w = disconnected.clone();
+        let pending_w = pending.clone();
+        let iso_w = isolated_worlds.clone();
         tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                if ws_sink.send(msg).await.is_err() {
+            loop {
+                let notified = disc_w.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if closed_w.load(Ordering::SeqCst) {
+                    while let Ok(msg) = rx.try_recv() {
+                        if matches!(msg, Message::Close(_)) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                ws_sink.send(msg),
+                            )
+                            .await;
+                            break;
+                        }
+                    }
                     break;
                 }
+                tokio::select! {
+                    biased;
+                    _ = notified => {
+                        while let Ok(msg) = rx.try_recv() {
+                            if matches!(msg, Message::Close(_)) {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    ws_sink.send(msg),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    maybe_msg = rx.recv() => {
+                        let Some(msg) = maybe_msg else { break };
+                        let is_close = matches!(msg, Message::Close(_));
+                        if ws_sink.send(msg).await.is_err() {
+                            break;
+                        }
+                        if is_close {
+                            break;
+                        }
+                    }
+                }
             }
-            let _ = ws_sink.close().await;
-            closed_w.store(true, Ordering::SeqCst);
+            let _ = tokio::time::timeout(Duration::from_millis(250), ws_sink.close()).await;
+            let drained: Vec<_> = {
+                let mut guard = pending_w.lock();
+                closed_w.store(true, Ordering::SeqCst);
+                guard.drain().collect()
+            };
+            iso_w.lock().clear();
+            for (_, waiter) in drained {
+                let _ = waiter.send(Err(CaptureError::CdpProtocol(
+                    "CDP socket disconnected".into(),
+                )));
+            }
             disc_w.notify_waiters();
         });
 
@@ -415,6 +478,9 @@ impl CdpClient {
                                 }
                             }
                         } else if let Some(method) = obj.get("method").and_then(|v| v.as_str()) {
+                            if !should_broadcast_cdp_event(method) {
+                                continue;
+                            }
                             let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
                             let session_id = obj
                                 .get("sessionId")
@@ -446,9 +512,12 @@ impl CdpClient {
                 }
             }
 
-            closed_r.store(true, Ordering::SeqCst);
+            let drained: Vec<_> = {
+                let mut guard = pending_r.lock();
+                closed_r.store(true, Ordering::SeqCst);
+                guard.drain().collect()
+            };
             iso_r.lock().clear();
-            let drained: Vec<_> = pending_r.lock().drain().collect();
             for (_, waiter) in drained {
                 let _ = waiter.send(Err(CaptureError::CdpProtocol(
                     "CDP socket disconnected".into(),
@@ -492,9 +561,18 @@ impl CdpClient {
     }
 
     pub async fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        let drained: Vec<_> = {
+            let mut guard = self.pending.lock();
+            self.closed.store(true, Ordering::SeqCst);
+            guard.drain().collect()
+        };
         let _ = self.tx.send(Message::Close(None));
         self.isolated_worlds.lock().clear();
+        for (_, waiter) in drained {
+            let _ = waiter.send(Err(CaptureError::CdpProtocol(
+                "CDP socket closed".into(),
+            )));
+        }
         self.disconnected.notify_waiters();
     }
 
@@ -534,34 +612,37 @@ impl CdpClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, CaptureError> {
-        if self.is_closed() {
-            return Err(CaptureError::CdpProtocol("CDP socket closed".into()));
-        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.pending.lock().insert(id, resp_tx);
-
         let mut msg = json!({
             "id": id,
             "method": method,
             "params": params,
         });
         if let Some(sid) = session_id
-            && !sid.is_empty() {
-                msg["sessionId"] = Value::String(sid.to_string());
+            && !sid.is_empty()
+        {
+            msg["sessionId"] = Value::String(sid.to_string());
+        }
+        let text = serde_json::to_string(&msg)
+            .map_err(|e| CaptureError::CdpProtocol(format!("serialize CDP msg failed: {e}")))?;
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock();
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(CaptureError::CdpProtocol("CDP socket closed".into()));
             }
-        let text = match serde_json::to_string(&msg) {
-            Ok(t) => t,
-            Err(e) => {
-                self.pending.lock().remove(&id);
-                return Err(CaptureError::CdpProtocol(format!(
-                    "serialize CDP msg failed: {e}"
-                )));
-            }
-        };
+            guard.insert(id, resp_tx);
+        }
+
         if self.tx.send(Message::Text(text.into())).is_err() {
             self.pending.lock().remove(&id);
             return Err(CaptureError::CdpProtocol("CDP writer channel closed".into()));
+        }
+        if self.closed.load(Ordering::SeqCst)
+            && self.pending.lock().remove(&id).is_some()
+        {
+            return Err(CaptureError::CdpProtocol("CDP socket closed".into()));
         }
 
         match tokio::time::timeout(timeout, resp_rx).await {
@@ -664,7 +745,8 @@ impl CdpClient {
     }
 
     /// Evaluate JavaScript strictly inside a cached CDP isolated world (refreshing once on stale
-    /// context errors after navigation; NEVER downgrading to Main World!).
+    /// context errors after navigation — even when the world was just created before an immediate
+    /// navigation invalidated it; NEVER downgrading to Main World!).
     pub async fn eval_isolated(
         &self,
         session_id: &str,
@@ -679,7 +761,6 @@ impl CdpClient {
             world_name.trim()
         };
         let cache_key = (session_id.to_string(), String::new(), wname.to_string());
-        let had_cached = self.isolated_worlds.lock().contains_key(&cache_key);
         let ctx_id = self
             .get_or_create_isolated_world(session_id, None, wname, timeout)
             .await?;
@@ -695,7 +776,7 @@ impl CdpClient {
                     self.clear_isolated_world_cache(None);
                     return Err(err);
                 }
-                if !had_cached || !is_stale_context_error(&low) {
+                if !is_stale_context_error(&low) {
                     return Err(err);
                 }
                 // Evict stale entry and recreate isolated world once
@@ -1822,5 +1903,185 @@ mod extra_cdp_tests {
         );
 
         client.close().await;
+    }
+
+    #[tokio::test]
+    async fn cdp_reader_drops_network_event_flood_without_lagging_critical_events() {
+        use futures::SinkExt;
+
+        assert!(!should_broadcast_cdp_event("Network.requestWillBeSent"));
+        assert!(!should_broadcast_cdp_event("Network.responseReceived"));
+        assert!(!should_broadcast_cdp_event("Network.dataReceived"));
+        assert!(!should_broadcast_cdp_event("Network.loadingFinished"));
+        assert!(!should_broadcast_cdp_event("Network.responseReceivedExtraInfo"));
+        assert!(should_broadcast_cdp_event("Fetch.requestPaused"));
+        assert!(should_broadcast_cdp_event("Browser.downloadWillBegin"));
+        assert!(should_broadcast_cdp_event("Target.targetCreated"));
+        assert!(should_broadcast_cdp_event("Page.frameNavigated"));
+        assert!(should_broadcast_cdp_event("Runtime.executionContextsCleared"));
+        assert!(should_broadcast_cdp_event("Security.securityStateChanged"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            // Flood 3000 noisy Network.* events (exceeding the 2048 broadcast capacity!)
+            for i in 0..3000u32 {
+                let method = match i % 4 {
+                    0 => "Network.requestWillBeSent",
+                    1 => "Network.responseReceived",
+                    2 => "Network.dataReceived",
+                    _ => "Network.loadingFinished",
+                };
+                let ev = json!({ "method": method, "params": { "requestId": format!("N-{i}") } });
+                ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+            }
+            // Follow immediately with a critical Fetch.requestPaused event
+            let fetch_ev = json!({
+                "method": "Fetch.requestPaused",
+                "params": { "requestId": "CRITICAL-1" }
+            });
+            ws.send(Message::Text(fetch_ev.to_string().into())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/net-flood");
+        let client = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+        let mut rx = client.subscribe();
+
+        // Even without reading during the 3000-event Network.* flood, the very first event
+        // delivered MUST be Fetch.requestPaused with zero RecvError::Lagged!
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("must receive critical event promptly")
+            .expect("must not suffer RecvError::Lagged from dropped Network.* flood");
+        assert_eq!(ev.method, "Fetch.requestPaused");
+        assert_eq!(ev.params["requestId"], json!("CRITICAL-1"));
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn eval_isolated_recovers_from_stale_context_even_when_uncached() {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let create_calls = Arc::new(AtomicUsize::new(0));
+        let cc_srv = create_calls.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut fail_first_eval = true;
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let resp = match method {
+                    "Page.getFrameTree" => json!({
+                        "id": id,
+                        "result": { "frameTree": { "frame": { "id": "F-RACE" } } }
+                    }),
+                    "Page.createIsolatedWorld" => {
+                        let n = cc_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        json!({ "id": id, "result": { "executionContextId": 500 + n } })
+                    }
+                    "Runtime.evaluate" => {
+                        let ctx = req["params"]["contextId"].as_i64().unwrap();
+                        if fail_first_eval {
+                            fail_first_eval = false;
+                            json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "Cannot find context with specified id" }
+                            })
+                        } else {
+                            json!({ "id": id, "result": { "result": { "value": ctx } } })
+                        }
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/uncached-stale");
+        let client = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        // Cache is empty (had_cached == false), yet navigation invalidated ctx 501 immediately.
+        // eval_isolated MUST evict 501, recreate 502, and succeed on retry!
+        let res = client
+            .eval_isolated(
+                "S-NEW",
+                "probe()",
+                DEFAULT_ISOLATED_WORLD_NAME,
+                true,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.pointer("/result/value"), Some(&json!(502)));
+        assert_eq!(create_calls.load(Ordering::SeqCst), 2);
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn cdp_call_drains_promptly_on_close_or_disconnect_without_waiting_for_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Server accepts connections and never replies to commands (simulating hung browser)
+        let (hold_tx, mut hold_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    Ok((tcp, _)) = listener.accept() => {
+                        if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await {
+                            held.push(ws);
+                        }
+                    }
+                    _ = hold_rx.recv() => break,
+                }
+            }
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/pending-drain");
+        let client = CdpClient::connect(&ws_url, Some(port), Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let c_call = client.clone();
+        let call_task = tokio::spawn(async move {
+            c_call
+                .call("Target.getTargets", json!({}), None, Duration::from_secs(10))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client.close().await;
+
+        let res = tokio::time::timeout(Duration::from_millis(500), call_task)
+            .await
+            .expect("call() MUST wake immediately on close() instead of waiting 10s timeout")
+            .unwrap();
+        assert!(
+            matches!(res, Err(CaptureError::CdpProtocol(_))),
+            "expected CdpProtocol error on close, got: {res:?}"
+        );
+
+        // Subsequent call after close() must fail immediately
+        let res2 = tokio::time::timeout(
+            Duration::from_millis(200),
+            client.call("Target.getTargets", json!({}), None, Duration::from_secs(10)),
+        )
+        .await
+        .expect("call() after close() must fail immediately");
+        assert!(matches!(res2, Err(CaptureError::CdpProtocol(_))));
+
+        let _ = hold_tx.send(());
     }
 }

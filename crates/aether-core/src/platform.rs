@@ -3,30 +3,34 @@
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
 //! Cross-platform OS paths, binary lookup, shell opening, PE version reading,
-//! desktop notifications, and single-instance IPC handoff.
+//! coalesced desktop notifications, D-Bus 5 desktop integration, sleep inhibition,
+//! system monospace font detection, and hardened single-instance IPC handoff.
 
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::fs_io::{enforce_private_permissions, strip_win_long_prefix, win_long_fs_path};
-#[cfg(unix)]
-use crate::APP_NAME;
-use crate::APP_ID;
+use crate::fs_io::{
+    enforce_private_permissions, safe_replace, strip_win_long_prefix, win_long_fs_path,
+};
+#[cfg(windows)]
+use crate::{APP_ID, APP_NAME};
 
 #[cfg(windows)]
-pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CREATE_NO_WINDOW: u32 = windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 #[cfg(windows)]
-pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+pub const CREATE_NEW_PROCESS_GROUP: u32 =
+    windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
 /// Apply hidden/detached child process creation flags (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` on Windows).
 pub fn configure_background_command(cmd: &mut Command) {
@@ -270,40 +274,10 @@ pub fn is_executable_file(path: &Path) -> bool {
 pub fn read_windows_pe_file_version(path: &Path) -> Option<String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-
-    #[repr(C)]
-    struct VsFixedFileInfo {
-        dw_signature: u32,
-        dw_struc_version: u32,
-        dw_file_version_ms: u32,
-        dw_file_version_ls: u32,
-        dw_product_version_ms: u32,
-        dw_product_version_ls: u32,
-        dw_file_flags_mask: u32,
-        dw_file_flags: u32,
-        dw_file_os: u32,
-        dw_file_type: u32,
-        dw_file_subtype: u32,
-        dw_file_date_ms: u32,
-        dw_file_date_ls: u32,
-    }
-
-    #[link(name = "version")]
-    unsafe extern "system" {
-        fn GetFileVersionInfoSizeW(lptstr_filename: *const u16, lpdw_handle: *mut u32) -> u32;
-        fn GetFileVersionInfoW(
-            lptstr_filename: *const u16,
-            dw_handle: u32,
-            dw_len: u32,
-            lp_data: *mut c_void,
-        ) -> i32;
-        fn VerQueryValueW(
-            p_block: *const c_void,
-            lp_sub_block: *const u16,
-            lplp_buffer: *mut *mut c_void,
-            pu_len: *mut u32,
-        ) -> i32;
-    }
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FFI_SIGNATURE,
+        VS_FIXEDFILEINFO,
+    };
 
     let wide: Vec<u16> = win_long_fs_path(path)
         .as_os_str()
@@ -311,11 +285,13 @@ pub fn read_windows_pe_file_version(path: &Path) -> Option<String> {
         .chain(std::iter::once(0))
         .collect();
     let mut handle: u32 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `handle` is a valid out-pointer.
     let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
     if size == 0 {
         return None;
     }
     let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` is allocated with `size` bytes as reported by `GetFileVersionInfoSizeW`.
     let ok = unsafe {
         GetFileVersionInfoW(wide.as_ptr(), handle, size, buf.as_mut_ptr() as *mut c_void)
     };
@@ -325,18 +301,27 @@ pub fn read_windows_pe_file_version(path: &Path) -> Option<String> {
     let sub: [u16; 2] = [b'\\' as u16, 0];
     let mut ptr: *mut c_void = std::ptr::null_mut();
     let mut len: u32 = 0;
-    let qok = unsafe { VerQueryValueW(buf.as_ptr() as *const c_void, sub.as_ptr(), &mut ptr, &mut len) };
-    if qok == 0 || ptr.is_null() || (len as usize) < std::mem::size_of::<VsFixedFileInfo>() {
+    // SAFETY: `buf` contains the version resource block and `sub` is NUL-terminated `"\\"`.
+    let qok = unsafe {
+        VerQueryValueW(
+            buf.as_ptr() as *const c_void,
+            sub.as_ptr(),
+            &mut ptr,
+            &mut len,
+        )
+    };
+    if qok == 0 || ptr.is_null() || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
         return None;
     }
-    let info = unsafe { std::ptr::read_unaligned(ptr as *const VsFixedFileInfo) };
-    if info.dw_signature != 0xFEEF_04BD {
+    // SAFETY: `VerQueryValueW` succeeded and verified `len >= size_of::<VS_FIXEDFILEINFO>()` inside `buf`.
+    let info = unsafe { std::ptr::read_unaligned(ptr as *const VS_FIXEDFILEINFO) };
+    if info.dwSignature != VS_FFI_SIGNATURE as u32 {
         return None;
     }
-    let major = (info.dw_file_version_ms >> 16) & 0xFFFF;
-    let minor = info.dw_file_version_ms & 0xFFFF;
-    let patch = (info.dw_file_version_ls >> 16) & 0xFFFF;
-    let build = info.dw_file_version_ls & 0xFFFF;
+    let major = (info.dwFileVersionMS >> 16) & 0xFFFF;
+    let minor = info.dwFileVersionMS & 0xFFFF;
+    let patch = (info.dwFileVersionLS >> 16) & 0xFFFF;
+    let build = info.dwFileVersionLS & 0xFFFF;
     if build > 0 {
         Some(format!("{major}.{minor}.{patch}.{build}"))
     } else {
@@ -347,6 +332,491 @@ pub fn read_windows_pe_file_version(path: &Path) -> Option<String> {
 #[cfg(not(windows))]
 pub fn read_windows_pe_file_version(_path: &Path) -> Option<String> {
     None
+}
+
+// ── Linux D-Bus 5 Actor (Notifications, Tray Detection, FileManager1, Sleep Inhibit) ──────
+
+#[cfg(target_os = "linux")]
+mod linux_dbus {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::sync::{mpsc as std_mpsc, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::mpsc;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    use crate::{APP_ID, APP_NAME};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum LinuxInhibitHandle {
+        ScreenSaver(u32),
+        Portal(OwnedObjectPath),
+    }
+
+    enum DbusRequest {
+        Notify {
+            title: String,
+            body: String,
+        },
+        HasStatusNotifierTray {
+            deadline: Instant,
+            reply: std_mpsc::SyncSender<bool>,
+        },
+        ShowItems {
+            uri: String,
+            deadline: Instant,
+            reply: std_mpsc::SyncSender<bool>,
+        },
+        InhibitSleep {
+            reason: String,
+            deadline: Instant,
+            reply: std_mpsc::SyncSender<Option<LinuxInhibitHandle>>,
+        },
+        UninhibitSleep {
+            handle: LinuxInhibitHandle,
+        },
+    }
+
+    static DBUS_TX: OnceLock<Option<mpsc::UnboundedSender<DbusRequest>>> = OnceLock::new();
+
+    fn sender() -> Option<&'static mpsc::UnboundedSender<DbusRequest>> {
+        DBUS_TX
+            .get_or_init(|| {
+                let (tx, rx) = mpsc::unbounded_channel::<DbusRequest>();
+                let spawned = std::thread::Builder::new()
+                    .name("aether-dbus".into())
+                    .spawn(move || run_dbus_actor(rx));
+                if spawned.is_ok() {
+                    Some(tx)
+                } else {
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    async fn ensure_session_conn(
+        slot: &mut Option<zbus::Connection>,
+        timeout: Duration,
+    ) -> Option<zbus::Connection> {
+        if let Some(ref conn) = *slot {
+            if !conn.is_closed() {
+                return Some(conn.clone());
+            }
+            *slot = None;
+        }
+        let built = tokio::time::timeout(timeout, async {
+            let builder = zbus::connection::Builder::session().ok()?;
+            builder.build().await.ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(conn) = built {
+            *slot = Some(conn.clone());
+            Some(conn)
+        } else {
+            None
+        }
+    }
+
+    async fn uninhibit_on_conn(conn: &zbus::Connection, handle: LinuxInhibitHandle) {
+        match handle {
+            LinuxInhibitHandle::ScreenSaver(cookie) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    conn.call_method(
+                        Some("org.freedesktop.ScreenSaver"),
+                        "/org/freedesktop/ScreenSaver",
+                        Some("org.freedesktop.ScreenSaver"),
+                        "UnInhibit",
+                        &(cookie,),
+                    ),
+                )
+                .await;
+            }
+            LinuxInhibitHandle::Portal(path) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    conn.call_method(
+                        Some("org.freedesktop.portal.Desktop"),
+                        path.as_str(),
+                        Some("org.freedesktop.portal.Request"),
+                        "Close",
+                        &(),
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+
+    pub(super) async fn deliver_inhibit_reply<F, Fut>(
+        reply: std_mpsc::SyncSender<Option<LinuxInhibitHandle>>,
+        handle: Option<LinuxInhibitHandle>,
+        on_leaked: F,
+    ) where
+        F: FnOnce(LinuxInhibitHandle) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        if let Err(std_mpsc::SendError(Some(leaked))) = reply.send(handle) {
+            on_leaked(leaked).await;
+        }
+    }
+
+    fn run_dbus_actor(mut rx: mpsc::UnboundedReceiver<DbusRequest>) {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+        else {
+            return;
+        };
+
+        rt.block_on(async move {
+            let mut conn_slot: Option<zbus::Connection> = None;
+            while let Some(req) = rx.recv().await {
+                match req {
+                    DbusRequest::Notify { title, body } => {
+                        let Some(conn) =
+                            ensure_session_conn(&mut conn_slot, Duration::from_secs(2)).await
+                        else {
+                            continue;
+                        };
+                        tokio::spawn(async move {
+                            let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+                            hints.insert("desktop-entry", Value::from(APP_ID));
+                            let actions: &[&str] = &[];
+                            let res = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                conn.call_method(
+                                    Some("org.freedesktop.Notifications"),
+                                    "/org/freedesktop/Notifications",
+                                    Some("org.freedesktop.Notifications"),
+                                    "Notify",
+                                    &(
+                                        APP_NAME,
+                                        0u32,
+                                        APP_ID,
+                                        title.as_str(),
+                                        body.as_str(),
+                                        actions,
+                                        hints,
+                                        5000i32,
+                                    ),
+                                ),
+                            )
+                            .await;
+                            if matches!(res, Ok(Err(zbus::Error::InputOutput(_)))) {
+                                let _ = conn.close().await;
+                            }
+                        });
+                    }
+                    DbusRequest::HasStatusNotifierTray { deadline, reply } => {
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            let _ = reply.send(false);
+                            continue;
+                        };
+                        let Some(conn) = ensure_session_conn(
+                            &mut conn_slot,
+                            remaining.min(Duration::from_millis(450)),
+                        )
+                        .await
+                        else {
+                            let _ = reply.send(false);
+                            continue;
+                        };
+                        tokio::spawn(async move {
+                            let tokio_deadline = tokio::time::Instant::from_std(deadline);
+                            let mut io_err = false;
+                            let ok = tokio::time::timeout_at(tokio_deadline, async {
+                                let has_owner_msg = match conn
+                                    .call_method(
+                                        Some("org.freedesktop.DBus"),
+                                        "/org/freedesktop/DBus",
+                                        Some("org.freedesktop.DBus"),
+                                        "NameHasOwner",
+                                        &("org.kde.StatusNotifierWatcher",),
+                                    )
+                                    .await
+                                {
+                                    Ok(msg) => msg,
+                                    Err(zbus::Error::InputOutput(_)) => {
+                                        io_err = true;
+                                        return None;
+                                    }
+                                    Err(_) => return None,
+                                };
+                                let has_owner: bool = has_owner_msg.body().deserialize().ok()?;
+                                if !has_owner {
+                                    return Some(false);
+                                }
+                                let prop_msg = match conn
+                                    .call_method(
+                                        Some("org.kde.StatusNotifierWatcher"),
+                                        "/StatusNotifierWatcher",
+                                        Some("org.freedesktop.DBus.Properties"),
+                                        "Get",
+                                        &(
+                                            "org.kde.StatusNotifierWatcher",
+                                            "IsStatusNotifierHostRegistered",
+                                        ),
+                                    )
+                                    .await
+                                {
+                                    Ok(msg) => msg,
+                                    Err(zbus::Error::InputOutput(_)) => {
+                                        io_err = true;
+                                        return None;
+                                    }
+                                    Err(_) => return None,
+                                };
+                                let val: OwnedValue = prop_msg.body().deserialize().ok()?;
+                                bool::try_from(val).ok()
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or(false);
+                            if io_err {
+                                let _ = conn.close().await;
+                            }
+                            let _ = reply.send(ok);
+                        });
+                    }
+                    DbusRequest::ShowItems {
+                        uri,
+                        deadline,
+                        reply,
+                    } => {
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            let _ = reply.send(false);
+                            continue;
+                        };
+                        let Some(conn) = ensure_session_conn(
+                            &mut conn_slot,
+                            remaining.min(Duration::from_secs(2)),
+                        )
+                        .await
+                        else {
+                            let _ = reply.send(false);
+                            continue;
+                        };
+                        tokio::spawn(async move {
+                            let tokio_deadline = tokio::time::Instant::from_std(deadline);
+                            let res = tokio::time::timeout_at(tokio_deadline, async {
+                                let uris = [uri.as_str()];
+                                conn.call_method(
+                                    Some("org.freedesktop.FileManager1"),
+                                    "/org/freedesktop/FileManager1",
+                                    Some("org.freedesktop.FileManager1"),
+                                    "ShowItems",
+                                    &(&uris[..], ""),
+                                )
+                                .await
+                            })
+                            .await;
+                            if matches!(res, Ok(Err(zbus::Error::InputOutput(_)))) {
+                                let _ = conn.close().await;
+                            }
+                            let _ = reply.send(matches!(res, Ok(Ok(_))));
+                        });
+                    }
+                    DbusRequest::InhibitSleep {
+                        reason,
+                        deadline,
+                        reply,
+                    } => {
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            let _ = reply.send(None);
+                            continue;
+                        };
+                        let Some(conn) = ensure_session_conn(
+                            &mut conn_slot,
+                            remaining.min(Duration::from_millis(400)),
+                        )
+                        .await
+                        else {
+                            let _ = reply.send(None);
+                            continue;
+                        };
+                        if Instant::now() >= deadline {
+                            let _ = reply.send(None);
+                            continue;
+                        }
+                        tokio::spawn(async move {
+                            let mut handle: Option<LinuxInhibitHandle> = None;
+                            let mut io_err = false;
+                            // Primary: org.freedesktop.ScreenSaver.Inhibit
+                            // Allow up to 2s for an already-sent call to complete so a late
+                            // cookie is cleaned up via `uninhibit_on_conn` instead of leaking.
+                            if Instant::now() < deadline {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    conn.call_method(
+                                        Some("org.freedesktop.ScreenSaver"),
+                                        "/org/freedesktop/ScreenSaver",
+                                        Some("org.freedesktop.ScreenSaver"),
+                                        "Inhibit",
+                                        &(APP_NAME, reason.as_str()),
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(msg)) => {
+                                        if let Ok(cookie) = msg.body().deserialize::<u32>() {
+                                            handle = Some(LinuxInhibitHandle::ScreenSaver(cookie));
+                                        }
+                                    }
+                                    Ok(Err(zbus::Error::InputOutput(_))) => {
+                                        io_err = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            // Fallback: org.freedesktop.portal.Inhibit (flag 4 = Suspend)
+                            if handle.is_none() && !io_err && Instant::now() < deadline {
+                                let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+                                options.insert("reason", Value::from(reason.as_str()));
+                                match tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    conn.call_method(
+                                        Some("org.freedesktop.portal.Desktop"),
+                                        "/org/freedesktop/portal/desktop",
+                                        Some("org.freedesktop.portal.Inhibit"),
+                                        "Inhibit",
+                                        &("", 4u32, options),
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(msg)) => {
+                                        if let Ok(path) =
+                                            msg.body().deserialize::<OwnedObjectPath>()
+                                        {
+                                            handle = Some(LinuxInhibitHandle::Portal(path));
+                                        }
+                                    }
+                                    Ok(Err(zbus::Error::InputOutput(_))) => {
+                                        io_err = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if io_err {
+                                let _ = conn.close().await;
+                                let _ = reply.send(None);
+                            } else {
+                                deliver_inhibit_reply(reply, handle, |leaked| {
+                                    uninhibit_on_conn(&conn, leaked)
+                                })
+                                .await;
+                            }
+                        });
+                    }
+                    DbusRequest::UninhibitSleep { handle } => {
+                        let Some(conn) = conn_slot.as_ref().cloned() else {
+                            continue;
+                        };
+                        if conn.is_closed() {
+                            conn_slot = None;
+                            continue;
+                        }
+                        tokio::spawn(async move {
+                            uninhibit_on_conn(&conn, handle).await;
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn send_notification(title: String, body: String) {
+        if let Some(tx) = sender() {
+            let _ = tx.send(DbusRequest::Notify { title, body });
+        }
+    }
+
+    pub(super) fn has_status_notifier_tray() -> bool {
+        let Some(tx) = sender() else {
+            return false;
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        if tx
+            .send(DbusRequest::HasStatusNotifierTray {
+                deadline,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx
+            .recv_timeout(Duration::from_millis(600))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn show_items_in_file_manager(uri: String) -> bool {
+        let Some(tx) = sender() else {
+            return false;
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if tx
+            .send(DbusRequest::ShowItems {
+                uri,
+                deadline,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx
+            .recv_timeout(Duration::from_millis(5200))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn inhibit_sleep(reason: String) -> Option<LinuxInhibitHandle> {
+        let tx = sender()?;
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        tx.send(DbusRequest::InhibitSleep {
+            reason,
+            deadline,
+            reply: reply_tx,
+        })
+        .ok()?;
+        reply_rx
+            .recv_timeout(Duration::from_millis(600))
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn uninhibit_sleep(handle: LinuxInhibitHandle) {
+        if let Some(tx) = sender() {
+            let _ = tx.send(DbusRequest::UninhibitSleep { handle });
+        }
+    }
+}
+
+/// Probe `org.kde.StatusNotifierWatcher` on Linux D-Bus (`NameHasOwner` + `IsStatusNotifierHostRegistered`)
+/// with a strict 500ms timeout. Returns `false` on trayless environments (e.g. vanilla GNOME without
+/// AppIndicator) or on non-Linux platforms.
+pub fn has_linux_status_notifier_tray() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_dbus::has_status_notifier_tray()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// Open a local file or directory with the OS default handler.
@@ -361,34 +831,25 @@ pub fn reveal_in_file_manager(path: &Path) -> bool {
     let exists = win_long_fs_path(&clean).exists();
     if !exists {
         if let Some(parent) = clean.parent()
-            && win_long_fs_path(parent).exists() {
-                return open_path(parent);
-            }
+            && win_long_fs_path(parent).exists()
+        {
+            return open_path(parent);
+        }
         return false;
     }
 
     #[cfg(windows)]
     {
-        use std::ffi::c_void;
         use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
         use windows_sys::Win32::System::Com::{
             CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
-
-        #[link(name = "shell32")]
-        unsafe extern "system" {
-            fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
-            fn ILFree(pidl: *const c_void);
-            fn SHOpenFolderAndSelectItems(
-                pidl_folder: *const c_void,
-                cidl: u32,
-                apidl: *const *const c_void,
-                dw_flags: u32,
-            ) -> i32;
-        }
+        use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 
         let target = clean.to_string_lossy().replace('/', r"\");
         let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; COM is initialized and uninitialized symmetrically
+        // on this thread, and the PIDL allocated by `ILCreateFromPathW` is freed via `ILFree`.
         let selected = unsafe {
             let hr_com = CoInitializeEx(
                 std::ptr::null(),
@@ -428,30 +889,27 @@ pub fn reveal_in_file_manager(path: &Path) -> bool {
         Command::new("open").arg("-R").arg(&clean).spawn().is_ok()
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
-        // Prefer org.freedesktop.FileManager1.ShowItems via dbus-send / gdbus, then parent open
+        // Prefer org.freedesktop.FileManager1.ShowItems via zbus 5 with a strict 5s timeout,
+        // falling back to opening the folder via the desktop handler.
         if let Ok(abs) = fs::canonicalize(&clean)
-            && let Ok(file_uri) = Url::from_file_path(&abs) {
-                let mut gdbus = Command::new("gdbus");
-                gdbus.args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.FileManager1",
-                    "--object-path",
-                    "/org/freedesktop/FileManager1",
-                    "--method",
-                    "org.freedesktop.FileManager1.ShowItems",
-                    &format!("['{}']", file_uri.as_str().replace('\'', "\\'")),
-                    "",
-                ]);
-                configure_background_command(&mut gdbus);
-                gdbus.stdout(Stdio::null()).stderr(Stdio::null());
-                if gdbus.status().map(|s| s.success()).unwrap_or(false) {
-                    return true;
-                }
-            }
+            && let Ok(file_uri) = Url::from_file_path(&abs)
+            && linux_dbus::show_items_in_file_manager(file_uri.into())
+        {
+            return true;
+        }
+        if clean.is_dir() {
+            open_path(&clean)
+        } else if let Some(parent) = clean.parent() {
+            open_path(parent)
+        } else {
+            false
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+    {
         if clean.is_dir() {
             open_path(&clean)
         } else if let Some(parent) = clean.parent() {
@@ -473,6 +931,116 @@ pub fn open_external_url(raw_url: &str) -> bool {
     open::that_detached(parsed.as_str()).is_ok()
 }
 
+// ── Windows AUMID Registration & Coalesced Desktop Notifications ──────────────────────────
+
+#[cfg(any(windows, test))]
+fn find_windows_aumid_icon(exe_path: &Path) -> Option<PathBuf> {
+    exe_path.parent().and_then(|dir| {
+        ["aether-dl.ico", "aether-dl.png", "icon.ico", "icon.png"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|p| p.is_file())
+    })
+}
+
+/// Register the explicit Win32 AppUserModelID (`dev.n3k0ch1.AetherDL`) for the current process
+/// and write `HKCU\Software\Classes\AppUserModelId\dev.n3k0ch1.AetherDL` (`DisplayName`, plus
+/// `IconUri` only when a dedicated `.ico`/`.png` image exists beside the executable)
+/// so Windows Toast notifications display the AetherDL brand name and Start Menu shortcuts
+/// keep their embedded PE icon. No-op on non-Windows platforms.
+pub fn register_windows_aumid() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY,
+            HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+        use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+        let wide_aumid: Vec<u16> = APP_ID.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide_aumid` is a NUL-terminated UTF-16 AppUserModelID string.
+        let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(wide_aumid.as_ptr()) };
+
+        let subkey = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
+        let wide_subkey: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: `wide_subkey` is NUL-terminated UTF-16 and `hkey` receives the opened registry key.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                wide_subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if status == ERROR_SUCCESS && !hkey.is_null() {
+            let set_reg_sz = |name: &str, value: &str| {
+                let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                let wval: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+                let byte_len = (wval.len() * std::mem::size_of::<u16>()) as u32;
+                // SAFETY: `hkey` is open for `KEY_WRITE`, `wname` and `wval` are NUL-terminated UTF-16.
+                unsafe {
+                    let _ = RegSetValueExW(
+                        hkey,
+                        wname.as_ptr(),
+                        0,
+                        REG_SZ,
+                        wval.as_ptr() as *const u8,
+                        byte_len,
+                    );
+                }
+            };
+            set_reg_sz("DisplayName", APP_NAME);
+
+            let wicon_name: Vec<u16> = "IconUri"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let icon_candidate = env::current_exe()
+                .ok()
+                .and_then(|exe_path| find_windows_aumid_icon(&exe_path));
+            if let Some(icon_path) = icon_candidate {
+                let clean_icon = strip_win_long_prefix(&icon_path);
+                let wide_icon: Vec<u16> = clean_icon
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let byte_len = (wide_icon.len() * std::mem::size_of::<u16>()) as u32;
+                // SAFETY: `hkey` is open for `KEY_WRITE`, `wicon_name` and `wide_icon` are NUL-terminated UTF-16.
+                unsafe {
+                    let _ = RegSetValueExW(
+                        hkey,
+                        wicon_name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        wide_icon.as_ptr() as *const u8,
+                        byte_len,
+                    );
+                }
+            } else {
+                // Never point `IconUri` at `AetherDL.exe` (and clear any stale value from older
+                // releases) so Start Menu shortcuts keep their embedded PE icon.
+                // SAFETY: `hkey` is open for `KEY_WRITE` (`KEY_SET_VALUE`) and `wicon_name` is NUL-terminated UTF-16.
+                unsafe {
+                    let _ = RegDeleteValueW(hkey, wicon_name.as_ptr());
+                }
+            }
+            // SAFETY: `hkey` was successfully opened by `RegCreateKeyExW`.
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 const WINDOWS_TOAST_SCRIPT: &str = "\
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
@@ -482,60 +1050,383 @@ $txt.Item(0).AppendChild($xml.CreateTextNode($env:AETHER_TOAST_TITLE)) | Out-Nul
 $txt.Item(1).AppendChild($xml.CreateTextNode($env:AETHER_TOAST_BODY)) | Out-Null; \
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:AETHER_TOAST_APP_ID).Show([Windows.UI.Notifications.ToastNotification]::new($xml))";
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn sanitize_toast_env_value(raw: &str) -> String {
     raw.replace('\0', "")
 }
 
-/// Send a native desktop notification (best-effort, non-blocking).
-pub fn send_desktop_notification(title: &str, body: &str) {
-    let title = title.to_string();
-    let body = body.to_string();
-    std::thread::spawn(move || {
-        #[cfg(unix)]
-        {
-            let _ = notify_rust::Notification::new()
-                .appname(APP_NAME)
-                .summary(&title)
-                .body(&body)
-                .icon(APP_ID)
-                .timeout(notify_rust::Timeout::Milliseconds(5000))
-                .show();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingNotification {
+    title: String,
+    body: String,
+    extra_count: usize,
+}
+
+fn coalesce_notification(slot: &mut Option<PendingNotification>, title: String, body: String) {
+    match slot {
+        Some(existing) => {
+            existing.extra_count = existing.extra_count.saturating_add(1);
         }
+        None => {
+            *slot = Some(PendingNotification {
+                title,
+                body,
+                extra_count: 0,
+            });
+        }
+    }
+}
+
+fn format_coalesced_notification(pending: PendingNotification) -> (String, String) {
+    if pending.extra_count == 0 {
+        return (pending.title, pending.body);
+    }
+    let body = if pending.body.trim().is_empty() {
+        format!("(+{} more)", pending.extra_count)
+    } else {
+        format!("{} (+{} more)", pending.body, pending.extra_count)
+    };
+    (pending.title, body)
+}
+
+struct NotificationQueue {
+    pending: Mutex<Option<PendingNotification>>,
+    cv: Condvar,
+}
+
+static NOTIFY_QUEUE: OnceLock<Arc<NotificationQueue>> = OnceLock::new();
+const NOTIFY_COALESCE_WINDOW: Duration = Duration::from_millis(120);
+
+fn notification_queue() -> &'static Arc<NotificationQueue> {
+    NOTIFY_QUEUE.get_or_init(|| {
+        let queue = Arc::new(NotificationQueue {
+            pending: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+        let worker_q = Arc::clone(&queue);
+        let _ = std::thread::Builder::new()
+            .name("aether-notify".into())
+            .spawn(move || notification_worker_loop(&worker_q));
+        queue
+    })
+}
+
+fn notification_worker_loop(queue: &NotificationQueue) {
+    loop {
+        let pending = {
+            let mut guard = queue.pending.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.is_none() {
+                guard = queue.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            // Brief coalescing window so simultaneous bursts (e.g. 10 completed downloads)
+            // collapse into a single `(+N more)` toast instead of spamming notifications or processes.
+            let deadline = Instant::now() + NOTIFY_COALESCE_WINDOW;
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                if rem.is_zero() {
+                    break;
+                }
+                let (g, res) = queue
+                    .cv
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            guard.take()
+        };
+        if let Some(p) = pending {
+            let (title, body) = format_coalesced_notification(p);
+            deliver_desktop_notification(title, body);
+        }
+    }
+}
+
+fn deliver_desktop_notification(title: String, body: String) {
+    #[cfg(target_os = "linux")]
+    {
+        linux_dbus::send_notification(title, body);
+    }
+    #[cfg(windows)]
+    {
+        // Serialized WinRT toast via single-worker PowerShell hidden process (zero string
+        // interpolation; user-controlled title/body are passed strictly via environment variables).
+        let safe_t = sanitize_toast_env_value(&title);
+        let safe_b = sanitize_toast_env_value(&body);
+        let sysroot = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let ps = PathBuf::from(sysroot)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let mut cmd = Command::new(ps);
+        cmd.env("AETHER_TOAST_TITLE", &safe_t)
+            .env("AETHER_TOAST_BODY", &safe_b)
+            .env("AETHER_TOAST_APP_ID", APP_ID)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                WINDOWS_TOAST_SCRIPT,
+            ]);
+        configure_background_command(&mut cmd);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = cmd.status();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let safe_t = sanitize_toast_env_value(&title);
+        let safe_b = sanitize_toast_env_value(&body);
+        let mut cmd = Command::new("osascript");
+        cmd.env("AETHER_TOAST_TITLE", &safe_t)
+            .env("AETHER_TOAST_BODY", &safe_b)
+            .args([
+                "-e",
+                r#"display notification (system attribute "AETHER_TOAST_BODY") with title (system attribute "AETHER_TOAST_TITLE")"#,
+            ]);
+        configure_background_command(&mut cmd);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = cmd.status();
+    }
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        let _ = (title, body);
+    }
+}
+
+/// Send a native desktop notification (best-effort, non-blocking, burst-coalesced).
+pub fn send_desktop_notification(title: &str, body: &str) {
+    let queue = notification_queue();
+    let mut guard = queue.pending.lock().unwrap_or_else(|e| e.into_inner());
+    coalesce_notification(&mut guard, title.to_string(), body.to_string());
+    queue.cv.notify_one();
+}
+
+// ── OS Sleep / Suspend Inhibition ─────────────────────────────────────────────────────────
+
+#[cfg(windows)]
+mod win_sleep {
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+    };
+
+    struct PowerThreadState {
+        refcount: Mutex<usize>,
+        cv: Condvar,
+    }
+
+    static POWER_STATE: OnceLock<PowerThreadState> = OnceLock::new();
+
+    fn state() -> &'static PowerThreadState {
+        POWER_STATE.get_or_init(|| {
+            let st = PowerThreadState {
+                refcount: Mutex::new(0),
+                cv: Condvar::new(),
+            };
+            let _ = std::thread::Builder::new()
+                .name("aether-power".into())
+                .spawn(move || {
+                    let st = POWER_STATE.wait();
+                    let mut inhibited = false;
+                    loop {
+                        let count = {
+                            let mut guard = st.refcount.lock().unwrap_or_else(|e| e.into_inner());
+                            while (*guard > 0) == inhibited {
+                                guard = st.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            *guard
+                        };
+                        let want = count > 0;
+                        // SAFETY: `SetThreadExecutionState` is always called on this single pinned
+                        // OS thread so `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` and its clearing
+                        // `ES_CONTINUOUS` always match the exact same Win32 thread.
+                        unsafe {
+                            if want {
+                                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                            } else {
+                                SetThreadExecutionState(ES_CONTINUOUS);
+                            }
+                        }
+                        inhibited = want;
+                    }
+                });
+            st
+        })
+    }
+
+    pub(super) fn acquire() {
+        let st = state();
+        let mut guard = st.refcount.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_add(1);
+        if *guard == 1 {
+            st.cv.notify_one();
+        }
+    }
+
+    pub(super) fn release() {
+        let st = state();
+        let mut guard = st.refcount.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            st.cv.notify_one();
+        }
+    }
+}
+
+/// RAII guard preventing OS idle sleep/suspend while active downloads are running.
+/// Safe to send across threads (e.g. Tokio workers) and supports overlapping guards cleanly.
+pub struct SleepInhibitor {
+    #[cfg(target_os = "linux")]
+    handle: Option<linux_dbus::LinuxInhibitHandle>,
+    #[cfg(target_os = "macos")]
+    child: Option<std::process::Child>,
+    #[cfg(windows)]
+    _active: bool,
+}
+
+impl SleepInhibitor {
+    /// Acquire a system sleep/suspend inhibition lock for `reason`.
+    /// Best-effort: never panics or stalls if the OS power service is unavailable.
+    pub fn acquire(reason: &str) -> Self {
         #[cfg(windows)]
         {
-            // Lightweight WinRT toast via PowerShell hidden process (zero string interpolation;
-            // user-controlled title/body are passed strictly via environment variables).
-            let safe_t = sanitize_toast_env_value(&title);
-            let safe_b = sanitize_toast_env_value(&body);
-            let sysroot = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-            let ps = PathBuf::from(sysroot)
-                .join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe");
-            let mut cmd = Command::new(ps);
-            cmd.env("AETHER_TOAST_TITLE", &safe_t)
-                .env("AETHER_TOAST_BODY", &safe_b)
-                .env("AETHER_TOAST_APP_ID", APP_ID)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    WINDOWS_TOAST_SCRIPT,
-                ]);
+            let _ = reason;
+            win_sleep::acquire();
+            Self { _active: true }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let handle = linux_dbus::inhibit_sleep(reason.to_string());
+            Self { handle }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = reason;
+            let mut cmd = Command::new("caffeinate");
+            cmd.args(["-i", "-w", &std::process::id().to_string()]);
             configure_background_command(&mut cmd);
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
-            let _ = cmd.status();
+            let child = cmd.spawn().ok();
+            Self { child }
         }
-    });
+        #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+        {
+            let _ = reason;
+            Self {}
+        }
+    }
+}
+
+impl Drop for SleepInhibitor {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if self._active {
+                win_sleep::release();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(handle) = self.handle.take() {
+                linux_dbus::uninhibit_sleep(handle);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(ref mut child) = self.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+// ── System Monospace Font Detection ───────────────────────────────────────────────────────
+
+/// Detect the platform's preferred crisp monospace font family.
+/// - Windows: `"Cascadia Mono"` if `%SystemRoot%\Fonts\CascadiaMono.ttf` exists, else `"Consolas"`.
+/// - macOS: `"Menlo"`.
+/// - Linux/Unix: `fc-match -f %{family[0]} monospace` (bounded 500ms timeout), fallback `"DejaVu Sans Mono"`.
+pub fn detect_system_monospace_font() -> String {
+    #[cfg(windows)]
+    {
+        let sysroot = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let sys_cascadia = PathBuf::from(sysroot)
+            .join("Fonts")
+            .join("CascadiaMono.ttf");
+        if sys_cascadia.is_file() {
+            return "Cascadia Mono".into();
+        }
+        if let Ok(local) = env::var("LOCALAPPDATA") {
+            let user_cascadia = PathBuf::from(local)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts")
+                .join("CascadiaMono.ttf");
+            if user_cascadia.is_file() {
+                return "Cascadia Mono".into();
+            }
+        }
+        "Consolas".into()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo".into()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = Command::new("fc-match");
+        cmd.args(["-f", "%{family[0]}", "monospace"]);
+        configure_background_command(&mut cmd);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if status.success()
+                            && let Some(mut stdout) = child.stdout.take()
+                        {
+                            let mut out = String::new();
+                            if stdout.read_to_string(&mut out).is_ok() {
+                                let family = out.trim();
+                                if !family.is_empty() {
+                                    return family.to_string();
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        "DejaVu Sans Mono".into()
+    }
+}
+
+// ── Process Tree Termination ──────────────────────────────────────────────────────────────
+
+fn is_safe_kill_target_pid(pid: u32) -> bool {
+    pid > 1 && pid <= i32::MAX as u32 && pid != std::process::id()
 }
 
 /// Kill a spawned child process and its descendant process group safely across Linux & Windows.
+/// Guards against `pid <= 1`, signed overflow (`pid > i32::MAX`), and self-termination.
 pub fn kill_process_tree(pid: u32) {
-    if pid == 0 {
+    if !is_safe_kill_target_pid(pid) {
         return;
     }
     #[cfg(windows)]
@@ -550,33 +1441,168 @@ pub fn kill_process_tree(pid: u32) {
     }
     #[cfg(unix)]
     {
+        let raw_pid = pid as libc::pid_t;
+        // SAFETY: `pid` is verified to be in `2..=i32::MAX` and != current process PID,
+        // so `-raw_pid` can never be `0` or `-1`.
         unsafe {
-            let pgid = -(pid as libc::pid_t);
+            let pgid = -raw_pid;
             let _ = libc::kill(pgid, libc::SIGTERM);
-            let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            let _ = libc::kill(raw_pid, libc::SIGTERM);
         }
         std::thread::sleep(Duration::from_millis(120));
+        // SAFETY: same validated `raw_pid` / `-raw_pid` range as above.
         unsafe {
-            let pgid = -(pid as libc::pid_t);
+            let pgid = -raw_pid;
             let _ = libc::kill(pgid, libc::SIGKILL);
-            let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            let _ = libc::kill(raw_pid, libc::SIGKILL);
         }
     }
 }
 
+/// Async counterpart of [`kill_process_tree`] that never blocks Tokio worker threads.
+pub async fn kill_process_tree_async(pid: u32) {
+    if !is_safe_kill_target_pid(pid) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let sysroot = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let taskkill = PathBuf::from(sysroot).join("System32").join("taskkill.exe");
+        let mut cmd = tokio::process::Command::new(taskkill);
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+        configure_async_background_command(&mut cmd);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = cmd.status().await;
+    }
+    #[cfg(unix)]
+    {
+        let raw_pid = pid as libc::pid_t;
+        // SAFETY: `pid` is verified to be in `2..=i32::MAX` and != current process PID,
+        // so `-raw_pid` can never be `0` or `-1`.
+        unsafe {
+            let pgid = -raw_pid;
+            let _ = libc::kill(pgid, libc::SIGTERM);
+            let _ = libc::kill(raw_pid, libc::SIGTERM);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // SAFETY: same validated `raw_pid` / `-raw_pid` range as above.
+        unsafe {
+            let pgid = -raw_pid;
+            let _ = libc::kill(pgid, libc::SIGKILL);
+            let _ = libc::kill(raw_pid, libc::SIGKILL);
+        }
+    }
+}
+
+// ── Windows Foreground Window Raise ───────────────────────────────────────────────────────
+
+/// Reliably restore and bring a Windows HWND to the foreground (handling minimized state
+/// and foreground-lock thread input attachment). No-op on non-Windows platforms.
+pub fn bring_hwnd_to_foreground(hwnd: isize) {
+    #[cfg(windows)]
+    {
+        if hwnd == 0 {
+            return;
+        }
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+            SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+
+        let target = hwnd as HWND;
+        // SAFETY: Win32 window-management APIs validate HWNDs internally and return 0 if invalid.
+        unsafe {
+            if IsIconic(target) != 0 {
+                ShowWindow(target, SW_RESTORE);
+            }
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let attached =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+            if attached {
+                let _ = AttachThreadInput(fg_tid, cur_tid, 0);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+    }
+}
+
+// ── Single-Instance IPC & CLI Normalization ───────────────────────────────────────────────
+
+/// Normalize a CLI target argument: decodes `file://` URIs into local filesystem paths
+/// (e.g. from Linux desktop file managers opening `.torrent` files) while preserving
+/// `http://`, `https://`, `ftp://`, `ftps://`, `magnet:`, `data:`, and `torrent-*` URIs untouched.
+pub fn normalize_cli_target(arg: &str) -> String {
+    let trimmed = arg.trim();
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+        && let Ok(parsed) = Url::parse(trimmed)
+        && let Ok(path) = parsed.to_file_path()
+    {
+        return path.to_string_lossy().into_owned();
+    }
+    trimmed.to_string()
+}
+
 /// Single-instance IPC metadata stored at `<data_home>/aether-dl/instance.json` (0o600).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct InstanceMeta {
     pid: u32,
     port: u16,
     token: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl fmt::Debug for InstanceMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InstanceMeta")
+            .field("pid", &self.pid)
+            .field("port", &self.port)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SingleInstancePayload {
     pub token: String,
     pub args: Vec<String>,
     pub cwd: String,
+    #[serde(default)]
+    pub activation_token: Option<String>,
+}
+
+impl fmt::Debug for SingleInstancePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let act = self.activation_token.as_ref().map(|_| "<redacted>");
+        f.debug_struct("SingleInstancePayload")
+            .field("token", &"<redacted>")
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("activation_token", &act)
+            .finish()
+    }
+}
+
+static PENDING_ACTIVATION_TOKEN: parking_lot::Mutex<Option<String>> =
+    parking_lot::Mutex::new(None);
+
+/// Retrieve and clear the latest forwarded Wayland `XDG_ACTIVATION_TOKEN`, if any.
+pub fn take_pending_activation_token() -> Option<String> {
+    PENDING_ACTIVATION_TOKEN.lock().take()
 }
 
 const IPC_MAX_CONCURRENT_HANDLERS: usize = 4;
@@ -654,40 +1680,50 @@ fn read_ipc_payload_bounded(
 fn handle_ipc_connection(
     mut stream: TcpStream,
     token: &str,
+    read_deadline: Duration,
     cb: &(dyn Fn(Vec<String>) + Send + Sync),
 ) {
-    if let Ok(buf) =
-        read_ipc_payload_bounded(&mut stream, IPC_MAX_PAYLOAD_BYTES, IPC_TOTAL_READ_DEADLINE)
+    if let Ok(buf) = read_ipc_payload_bounded(&mut stream, IPC_MAX_PAYLOAD_BYTES, read_deadline)
         && let Ok(payload) = serde_json::from_slice::<SingleInstancePayload>(&buf)
         && payload.token == token
     {
         let _ = stream.write_all(b"OK");
+        if let Some(act_tok) = payload
+            .activation_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *PENDING_ACTIVATION_TOKEN.lock() = Some(act_tok.to_string());
+        }
         let resolved = resolve_forwarded_args(&payload.args, &payload.cwd);
         cb(resolved);
     }
 }
 
-fn spawn_ipc_listener<F>(
+fn spawn_ipc_listener_with_deadline<F>(
     listener: TcpListener,
     token: String,
     stop_flag: Arc<AtomicBool>,
+    read_deadline: Duration,
     on_remote_args: F,
-) -> std::io::Result<()>
+) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     F: Fn(Vec<String>) + Send + Sync + 'static,
 {
     let cb: Arc<dyn Fn(Vec<String>) + Send + Sync> = Arc::new(on_remote_args);
     let active_handlers = Arc::new(AtomicUsize::new(0));
-    let _ = listener.set_nonblocking(true);
 
     std::thread::Builder::new()
         .name("aether-ipc".into())
         .spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
+            loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        // Accepted sockets inherit non-blocking mode on Windows/macOS; restore blocking immediately.
-                        let _ = stream.set_nonblocking(false);
+                        if stop_flag.load(Ordering::Acquire) {
+                            drop(stream);
+                            break;
+                        }
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let Some(slot_guard) = try_acquire_ipc_slot(&active_handlers) else {
                             drop(stream);
@@ -699,28 +1735,113 @@ where
                             .name("aether-ipc-conn".into())
                             .spawn(move || {
                                 let _guard = slot_guard;
-                                handle_ipc_connection(stream, &tok, &*cb);
+                                handle_ipc_connection(stream, &tok, read_deadline, &*cb);
                             });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(80));
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                     }
                     Err(_) => {
-                        std::thread::sleep(Duration::from_millis(120));
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
-        })?;
+        })
+}
+
+fn wake_ipc_listener_for_shutdown(port: u16, stop_flag: &AtomicBool) {
+    stop_flag.store(true, Ordering::Release);
+    if port != 0 {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+    }
+}
+
+/// Write `instance.json` atomically with `0o600` permissions from creation (no world-readable window).
+fn write_instance_meta_atomic(
+    data_dir: &Path,
+    meta_path: &Path,
+    meta: &InstanceMeta,
+) -> std::io::Result<()> {
+    let tmp = data_dir.join(format!(".instance.{}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec(meta)
+        .map_err(|e| std::io::Error::other(format!("serialize instance meta: {e}")))?;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(win_long_fs_path(&tmp))?;
+    f.write_all(&bytes)?;
+    drop(f);
+    enforce_private_permissions(&tmp, false);
+    safe_replace(&tmp, meta_path)?;
+    enforce_private_permissions(meta_path, false);
     Ok(())
 }
 
-/// Holds the single-instance lock (including Windows named mutex `dev.n3k0ch1.AetherDL.Mutex`)
-/// and local authenticated loopback IPC listener for handing off URLs/`.torrent` args.
+/// Only remove `meta_path` if it still belongs to `(expected_pid, expected_token)`.
+fn remove_instance_meta_if_owned(meta_path: &Path, expected_pid: u32, expected_token: &str) {
+    if let Ok(raw) = fs::read_to_string(win_long_fs_path(meta_path))
+        && let Ok(meta) = serde_json::from_str::<InstanceMeta>(&raw)
+        && meta.pid == expected_pid
+        && meta.token == expected_token
+    {
+        let _ = fs::remove_file(win_long_fs_path(meta_path));
+    }
+}
+
+#[cfg(unix)]
+fn try_acquire_unix_instance_lock(lock_path: &Path) -> std::io::Result<Option<fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
+    enforce_private_permissions(lock_path, false);
+    // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(Some(file))
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+/// Holds the single-instance lock (Unix `flock` on `instance.lock` / Windows named mutex
+/// `dev.n3k0ch1.AetherDL.Mutex`) and local authenticated loopback IPC listener for handing off
+/// URLs/`.torrent` args.
 pub struct SingleInstanceGuard {
     meta_path: PathBuf,
+    pid: u32,
+    port: u16,
+    token: String,
     stop_flag: Arc<AtomicBool>,
+    #[cfg(unix)]
+    _lock_file: fs::File,
     #[cfg(windows)]
-    mutex_handle: isize,
+    _mutex_handle: WinMutexHandle,
 }
 
 impl SingleInstanceGuard {
@@ -735,74 +1856,195 @@ impl SingleInstanceGuard {
         enforce_private_permissions(&data_dir, true);
         let meta_path = data_dir.join("instance.json");
 
-        // Try handing off to an existing live instance first
-        if let Ok(raw) = fs::read_to_string(win_long_fs_path(&meta_path))
-            && let Ok(meta) = serde_json::from_str::<InstanceMeta>(&raw)
-                && try_forward_to_instance(&meta, args) {
-                    return Ok(None);
-                }
+        // Fast-path: hand off to an already-running primary instance
+        if try_forward_from_meta_file(&meta_path, args) {
+            return Ok(None);
+        }
 
-        // Acquire Win32 Inno Setup mutex (`dev.n3k0ch1.AetherDL.Mutex`) on Windows
+        // Acquire exclusive cross-process single-instance lock (closing simultaneous-launch races)
+        #[cfg(unix)]
+        let lock_file = {
+            let lock_path = data_dir.join("instance.lock");
+            let mut acquired = try_acquire_unix_instance_lock(&lock_path)?;
+            if acquired.is_none() {
+                // Another instance is racing startup or running: retry forwarding up to ~800ms
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(40));
+                    if try_forward_from_meta_file(&meta_path, args) {
+                        return Ok(None);
+                    }
+                    if let Some(f) = try_acquire_unix_instance_lock(&lock_path)? {
+                        acquired = Some(f);
+                        break;
+                    }
+                }
+            }
+            match acquired {
+                Some(f) => f,
+                None => return Ok(None),
+            }
+        };
+
         #[cfg(windows)]
-        let mutex_handle = acquire_windows_app_mutex();
+        let mutex_handle = {
+            let mut acquired = match acquire_windows_app_mutex()? {
+                WindowsMutexResult::Primary(handle) => Some(handle),
+                WindowsMutexResult::AlreadyExists => None,
+            };
+            if acquired.is_none() {
+                // Another instance holds the mutex; retry forwarding while it finishes binding IPC,
+                // and retry mutex acquisition in case the primary is shutting down.
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(40));
+                    if try_forward_from_meta_file(&meta_path, args) {
+                        return Ok(None);
+                    }
+                    if let WindowsMutexResult::Primary(handle) = acquire_windows_app_mutex()? {
+                        acquired = Some(handle);
+                        break;
+                    }
+                }
+            }
+            match acquired {
+                Some(h) => h,
+                None => return Ok(None),
+            }
+        };
 
         // Bind authenticated loopback listener on an ephemeral port
         let listener = bind_exclusive_loopback()?;
         let port = listener.local_addr()?.port();
+        let pid = std::process::id();
         let token = uuid::Uuid::new_v4().simple().to_string();
         let meta = InstanceMeta {
-            pid: std::process::id(),
+            pid,
             port,
             token: token.clone(),
         };
 
-        // Atomic write with 0o600 permissions
-        let tmp = data_dir.join(format!(".instance.{}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec(&meta).unwrap_or_default();
-        fs::write(win_long_fs_path(&tmp), &bytes)?;
-        enforce_private_permissions(&tmp, false);
-        let _ = fs::rename(win_long_fs_path(&tmp), win_long_fs_path(&meta_path));
-        enforce_private_permissions(&meta_path, false);
+        write_instance_meta_atomic(&data_dir, &meta_path, &meta)?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
-        spawn_ipc_listener(listener, token, stop_flag.clone(), on_remote_args)?;
+        let _ = spawn_ipc_listener_with_deadline(
+            listener,
+            token.clone(),
+            stop_flag.clone(),
+            IPC_TOTAL_READ_DEADLINE,
+            on_remote_args,
+        )?;
 
         Ok(Some(Self {
             meta_path,
+            pid,
+            port,
+            token,
             stop_flag,
+            #[cfg(unix)]
+            _lock_file: lock_file,
             #[cfg(windows)]
-            mutex_handle,
+            _mutex_handle: mutex_handle,
         }))
     }
 }
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        self.stop_flag
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = fs::remove_file(win_long_fs_path(&self.meta_path));
-        #[cfg(windows)]
-        if self.mutex_handle != 0 {
+        wake_ipc_listener_for_shutdown(self.port, &self.stop_flag);
+        remove_instance_meta_if_owned(&self.meta_path, self.pid, &self.token);
+        // `_lock_file` (Unix) / `_mutex_handle` (Windows RAII `WinMutexHandle`) drops right after.
+    }
+}
+
+#[cfg(windows)]
+struct WinMutexHandle(isize);
+
+#[cfg(windows)]
+impl Drop for WinMutexHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: `self.0` was created by `CreateMutexW` and is owned exclusively by this guard.
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(
-                    self.mutex_handle as windows_sys::Win32::Foundation::HANDLE,
+                    self.0 as windows_sys::Win32::Foundation::HANDLE,
                 );
             }
+            self.0 = 0;
         }
     }
 }
 
 #[cfg(windows)]
-fn acquire_windows_app_mutex() -> isize {
+const WIN_ERROR_ACCESS_DENIED: u32 = windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+#[cfg(all(not(windows), test))]
+const WIN_ERROR_ACCESS_DENIED: u32 = 5;
+
+#[cfg(windows)]
+const WIN_ERROR_ALREADY_EXISTS: u32 = windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+#[cfg(all(not(windows), test))]
+const WIN_ERROR_ALREADY_EXISTS: u32 = 183;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum MutexAcquireOutcome {
+    Primary,
+    AlreadyExists,
+    OsError(i32),
+}
+
+#[cfg(any(windows, test))]
+fn classify_win_mutex_result(handle_is_null: bool, last_err: u32) -> MutexAcquireOutcome {
+    if handle_is_null {
+        if last_err == WIN_ERROR_ACCESS_DENIED {
+            MutexAcquireOutcome::AlreadyExists
+        } else {
+            MutexAcquireOutcome::OsError(last_err as i32)
+        }
+    } else if last_err == WIN_ERROR_ALREADY_EXISTS {
+        MutexAcquireOutcome::AlreadyExists
+    } else {
+        MutexAcquireOutcome::Primary
+    }
+}
+
+#[cfg(windows)]
+enum WindowsMutexResult {
+    Primary(WinMutexHandle),
+    AlreadyExists,
+}
+
+#[cfg(windows)]
+fn acquire_windows_app_mutex() -> std::io::Result<WindowsMutexResult> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     let wide: Vec<u16> = OsStr::new(crate::WIN32_APP_MUTEX)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) as isize }
+    // SAFETY: `wide` is NUL-terminated UTF-16; immediately captures `GetLastError()` before any
+    // intervening Win32 call can clobber the thread-local error code.
+    let (handle, last_err) = unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+        let err = GetLastError();
+        (h, err)
+    };
+    match classify_win_mutex_result(handle.is_null(), last_err) {
+        MutexAcquireOutcome::Primary => Ok(WindowsMutexResult::Primary(WinMutexHandle(
+            handle as isize,
+        ))),
+        MutexAcquireOutcome::AlreadyExists => {
+            if !handle.is_null() {
+                // SAFETY: closing duplicate handle to an already-existing mutex owned by the primary instance.
+                unsafe {
+                    CloseHandle(handle);
+                }
+            }
+            Ok(WindowsMutexResult::AlreadyExists)
+        }
+        MutexAcquireOutcome::OsError(code) => Err(std::io::Error::from_raw_os_error(code)),
+    }
 }
 
 /// Bind `127.0.0.1:0` with `SO_EXCLUSIVEADDRUSE` on Windows and never `SO_REUSEADDR`.
@@ -815,16 +2057,22 @@ pub fn bind_exclusive_loopback() -> std::io::Result<TcpListener> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            setsockopt, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+        };
         let opt: i32 = 1;
-        // SO_EXCLUSIVEADDRUSE = !SO_REUSEADDR = -5
-        unsafe {
-            windows_sys::Win32::Networking::WinSock::setsockopt(
+        // SAFETY: `sock` is a valid WinSock TCP socket and `opt` points to a 4-byte `i32`.
+        let rc = unsafe {
+            setsockopt(
                 sock.as_raw_socket() as usize,
-                0xFFFF,
-                !0x0004,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
                 &opt as *const i32 as *const u8,
                 std::mem::size_of::<i32>() as i32,
-            );
+            )
+        };
+        if rc == SOCKET_ERROR {
+            return Err(std::io::Error::last_os_error());
         }
     }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -833,7 +2081,23 @@ pub fn bind_exclusive_loopback() -> std::io::Result<TcpListener> {
     Ok(sock.into())
 }
 
+fn try_forward_from_meta_file(meta_path: &Path, args: &[String]) -> bool {
+    if let Ok(raw) = fs::read_to_string(win_long_fs_path(meta_path))
+        && let Ok(meta) = serde_json::from_str::<InstanceMeta>(&raw)
+    {
+        return try_forward_to_instance(&meta, args);
+    }
+    false
+}
+
 fn try_forward_to_instance(meta: &InstanceMeta, args: &[String]) -> bool {
+    #[cfg(windows)]
+    if meta.pid > 0 {
+        // SAFETY: grants the existing primary process permission to raise its foreground window.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(meta.pid);
+        }
+    }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, meta.port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(600)) else {
         return false;
@@ -843,10 +2107,15 @@ fn try_forward_to_instance(meta: &InstanceMeta, args: &[String]) -> bool {
     let cwd = env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let activation_token = env::var("XDG_ACTIVATION_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let payload = SingleInstancePayload {
         token: meta.token.clone(),
         args: args.to_vec(),
         cwd,
+        activation_token,
     };
     let Ok(bytes) = serde_json::to_vec(&payload) else {
         return false;
@@ -863,18 +2132,21 @@ fn resolve_forwarded_args(args: &[String], caller_cwd: &str) -> Vec<String> {
     let cwd_path = PathBuf::from(caller_cwd);
     args.iter()
         .map(|a| {
-            let trimmed = a.trim();
-            if trimmed.contains("://") || trimmed.starts_with("magnet:") || trimmed.starts_with("data:") {
-                return trimmed.to_string();
+            let normalized = normalize_cli_target(a);
+            if normalized.contains("://")
+                || normalized.starts_with("magnet:")
+                || normalized.starts_with("data:")
+            {
+                return normalized;
             }
-            let p = Path::new(trimmed);
+            let p = Path::new(&normalized);
             if !p.is_absolute() && !caller_cwd.is_empty() {
                 let joined = cwd_path.join(p);
                 if win_long_fs_path(&joined).exists() {
                     return joined.to_string_lossy().into_owned();
                 }
             }
-            trimmed.to_string()
+            normalized
         })
         .collect()
 }
@@ -882,6 +2154,7 @@ fn resolve_forwarded_args(args: &[String], caller_cwd: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
 
     #[test]
     fn windows_toast_script_uses_static_env_vars_and_strips_nul() {
@@ -895,7 +2168,188 @@ mod tests {
         let malicious = "hello\0\u{2018}); calc.exe; #\u{2019}\u{201A}\u{201B}";
         let sanitized = sanitize_toast_env_value(malicious);
         assert!(!sanitized.contains('\0'));
-        assert_eq!(sanitized, "hello\u{2018}); calc.exe; #\u{2019}\u{201A}\u{201B}");
+        assert_eq!(
+            sanitized,
+            "hello\u{2018}); calc.exe; #\u{2019}\u{201A}\u{201B}"
+        );
+    }
+
+    #[test]
+    fn notification_coalescing_collapses_bursts() {
+        let mut slot = None;
+        coalesce_notification(&mut slot, "Download Complete".into(), "a.zip".into());
+        assert_eq!(
+            format_coalesced_notification(slot.clone().unwrap()),
+            ("Download Complete".into(), "a.zip".into())
+        );
+        coalesce_notification(&mut slot, "Download Complete".into(), "b.zip".into());
+        coalesce_notification(&mut slot, "Download Complete".into(), "c.zip".into());
+        assert_eq!(
+            format_coalesced_notification(slot.unwrap()),
+            ("Download Complete".into(), "a.zip (+2 more)".into())
+        );
+    }
+
+    #[test]
+    fn normalize_cli_target_decodes_file_uris_and_preserves_other_schemes() {
+        assert_eq!(
+            normalize_cli_target("https://example.com/My%20File.zip"),
+            "https://example.com/My%20File.zip"
+        );
+        assert_eq!(
+            normalize_cli_target("ftp://ftp.example.com/pub/a.iso"),
+            "ftp://ftp.example.com/pub/a.iso"
+        );
+        assert_eq!(
+            normalize_cli_target("magnet:?xt=urn:btih:0123456789abcdef"),
+            "magnet:?xt=urn:btih:0123456789abcdef"
+        );
+        assert_eq!(
+            normalize_cli_target("torrent-b64://AAAA"),
+            "torrent-b64://AAAA"
+        );
+        // Multi-byte UTF-8 paths crossing byte index 7 MUST NOT panic on char-boundary slicing
+        assert_eq!(
+            normalize_cli_target("/home/ü/test.torrent"),
+            "/home/ü/test.torrent"
+        );
+        assert_eq!(normalize_cli_target("日本語.torrent"), "日本語.torrent");
+        assert_eq!(normalize_cli_target("ü"), "ü");
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                normalize_cli_target("file:///tmp/My%20Torrent%20%5B1%5D.torrent"),
+                "/tmp/My Torrent [1].torrent"
+            );
+            assert_eq!(
+                normalize_cli_target("FILE://localhost/tmp/test%20file.torrent"),
+                "/tmp/test file.torrent"
+            );
+            let resolved = resolve_forwarded_args(
+                &[
+                    "file:///tmp/foo%20bar.torrent".into(),
+                    "https://example.com/a%20b.zip".into(),
+                ],
+                "/tmp",
+            );
+            assert_eq!(
+                resolved,
+                vec![
+                    "/tmp/foo bar.torrent".to_string(),
+                    "https://example.com/a%20b.zip".to_string()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn kill_process_tree_guards_invalid_and_self_pids() {
+        assert!(!is_safe_kill_target_pid(0));
+        assert!(!is_safe_kill_target_pid(1));
+        assert!(!is_safe_kill_target_pid(u32::MAX));
+        assert!(!is_safe_kill_target_pid((i32::MAX as u32) + 1));
+        assert!(!is_safe_kill_target_pid(std::process::id()));
+        // Calling kill_process_tree on guarded PIDs must be a safe immediate no-op
+        kill_process_tree(0);
+        kill_process_tree(1);
+        kill_process_tree(u32::MAX);
+        kill_process_tree(std::process::id());
+    }
+
+    #[tokio::test]
+    async fn kill_process_tree_async_guards_invalid_and_self_pids() {
+        kill_process_tree_async(0).await;
+        kill_process_tree_async(1).await;
+        kill_process_tree_async(u32::MAX).await;
+        kill_process_tree_async(std::process::id()).await;
+    }
+
+    #[test]
+    fn ipc_types_redact_tokens_in_debug() {
+        let meta = InstanceMeta {
+            pid: 42,
+            port: 12345,
+            token: "super-secret-ipc-token".into(),
+        };
+        let dbg_meta = format!("{meta:?}");
+        assert!(!dbg_meta.contains("super-secret-ipc-token"));
+        assert!(dbg_meta.contains("<redacted>"));
+
+        let payload = SingleInstancePayload {
+            token: "super-secret-ipc-token".into(),
+            args: vec!["https://example.com/a.zip".into()],
+            cwd: "/tmp".into(),
+            activation_token: Some("wayland-act-secret-999".into()),
+        };
+        let dbg_payload = format!("{payload:?}");
+        assert!(!dbg_payload.contains("super-secret-ipc-token"));
+        assert!(!dbg_payload.contains("wayland-act-secret-999"));
+        assert!(dbg_payload.contains("<redacted>"));
+    }
+
+    #[test]
+    fn detect_system_monospace_font_returns_non_empty() {
+        let font = detect_system_monospace_font();
+        assert!(!font.trim().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sleep_inhibitor_is_safe_inside_tokio_runtime() {
+        let guard = SleepInhibitor::acquire("unit-test");
+        drop(guard);
+    }
+
+    #[test]
+    fn instance_meta_atomic_write_and_ownership_guarded_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_path = dir.path().join("instance.json");
+        let meta = InstanceMeta {
+            pid: std::process::id(),
+            port: 54321,
+            token: "tok-owner-1".into(),
+        };
+        write_instance_meta_atomic(dir.path(), &meta_path, &meta).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "instance.json must be created with 0o600");
+        }
+
+        // Wrong token or wrong PID MUST NOT delete someone else's instance.json
+        remove_instance_meta_if_owned(&meta_path, std::process::id(), "wrong-token");
+        assert!(meta_path.exists());
+        remove_instance_meta_if_owned(&meta_path, std::process::id().wrapping_add(1), "tok-owner-1");
+        assert!(meta_path.exists());
+
+        // Matching (pid, token) removes it cleanly
+        remove_instance_meta_if_owned(&meta_path, std::process::id(), "tok-owner-1");
+        assert!(!meta_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_instance_flock_is_exclusive_across_open_fds() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("instance.lock");
+        let first = try_acquire_unix_instance_lock(&lock_path)
+            .unwrap()
+            .expect("first flock must succeed");
+        assert!(
+            try_acquire_unix_instance_lock(&lock_path)
+                .unwrap()
+                .is_none(),
+            "second flock on another fd must observe WouldBlock"
+        );
+        drop(first);
+        assert!(
+            try_acquire_unix_instance_lock(&lock_path)
+                .unwrap()
+                .is_some(),
+            "flock must succeed again after first guard drops"
+        );
     }
 
     #[test]
@@ -904,33 +2358,45 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let token = "test-ipc-token-123".to_string();
         let stop = Arc::new(AtomicBool::new(false));
-        let received = Arc::new(parking_lot::Mutex::new(Vec::<Vec<String>>::new()));
+        let received = Arc::new((Mutex::new(Vec::<Vec<String>>::new()), Condvar::new()));
         let rec_cb = received.clone();
+        let test_deadline = Duration::from_millis(120);
 
-        spawn_ipc_listener(listener, token.clone(), stop.clone(), move |args| {
-            rec_cb.lock().push(args);
-        })
+        let listener_thread = spawn_ipc_listener_with_deadline(
+            listener,
+            token.clone(),
+            stop.clone(),
+            test_deadline,
+            move |args| {
+                let (lock, cv) = &*rec_cb;
+                lock.lock().unwrap().push(args);
+                cv.notify_all();
+            },
+        )
         .unwrap();
 
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 
-        // 1. Open 2 slowloris clients that trickle 1 byte every 80ms without closing.
+        // 1. Open 2 slowloris clients that trickle 1 byte every 25ms without closing.
+        let connected_barrier = Arc::new(Barrier::new(3));
         let mut slow_handles = Vec::new();
         for _ in 0..2 {
+            let b = connected_barrier.clone();
             let h = std::thread::spawn(move || {
                 let mut s = TcpStream::connect(addr).unwrap();
-                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+                let _ = s.write_all(b"{");
+                b.wait();
                 let start = Instant::now();
                 let mut eof_or_err = false;
-                for _ in 0..20 {
-                    if s.write_all(b"{").is_err() {
+                for _ in 0..25 {
+                    if s.write_all(b" ").is_err() {
                         eof_or_err = true;
                         break;
                     }
-                    // Check if server closed its side after the 500ms wall-clock deadline
                     let _ = s.set_nonblocking(true);
-                    let mut b = [0u8; 1];
-                    match s.read(&mut b) {
+                    let mut byte = [0u8; 1];
+                    match s.read(&mut byte) {
                         Ok(0) => {
                             eof_or_err = true;
                             break;
@@ -942,14 +2408,13 @@ mod tests {
                         _ => {}
                     }
                     let _ = s.set_nonblocking(false);
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(25));
                 }
                 (eof_or_err, start.elapsed())
             });
             slow_handles.push(h);
         }
-
-        std::thread::sleep(Duration::from_millis(120));
+        connected_barrier.wait();
 
         // 2. Legitimate handoff MUST succeed immediately while slowloris connections are active!
         let meta = InstanceMeta {
@@ -967,56 +2432,184 @@ mod tests {
             "legitimate handoff took too long: {:?}",
             t0.elapsed()
         );
-        // Wait briefly for callback delivery
-        for _ in 0..20 {
-            if !received.lock().is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        {
+            let (lock, cv) = &*received;
+            let mut guard = lock.lock().unwrap();
+            let (g, _) = cv
+                .wait_timeout_while(guard, Duration::from_millis(500), |v| v.is_empty())
+                .unwrap();
+            guard = g;
+            assert_eq!(
+                guard.as_slice(),
+                &[vec!["https://example.com/file.zip".to_string()]]
+            );
         }
-        assert_eq!(
-            received.lock().as_slice(),
-            &[vec!["https://example.com/file.zip".to_string()]]
-        );
 
-        // 3. Slowloris tricklers MUST be terminated by the 500ms total wall-clock deadline!
+        // 3. Slowloris tricklers MUST be terminated by the total wall-clock deadline!
         for h in slow_handles {
             let (closed, elapsed) = h.join().unwrap();
-            assert!(closed, "slowloris connection must be closed by total wall-clock deadline");
             assert!(
-                elapsed < Duration::from_millis(1500),
+                closed,
+                "slowloris connection must be closed by total wall-clock deadline"
+            );
+            assert!(
+                elapsed < Duration::from_millis(800),
                 "slowloris connection lingered too long: {elapsed:?}"
             );
         }
 
-        // 4. Saturate all 4 handler slots, verify a 5th connection is dropped cleanly, then recover after deadline.
+        // 4. Saturate all 4 handler slots, verify a 5th connection is dropped cleanly, then recover.
         let mut saturators = Vec::new();
         for _ in 0..IPC_MAX_CONCURRENT_HANDLERS {
-            saturators.push(TcpStream::connect(addr).unwrap());
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(b"{");
+            saturators.push(s);
         }
-        std::thread::sleep(Duration::from_millis(180));
-        let mut fifth = TcpStream::connect(addr).unwrap();
-        let _ = fifth.set_read_timeout(Some(Duration::from_millis(400)));
-        let mut probe = [0u8; 4];
-        // Either closed immediately (Ok(0)) or connection reset when pool is at capacity
-        let fifth_res = fifth.read(&mut probe);
-        assert!(
-            matches!(fifth_res, Ok(0))
-                || matches!(
-                    &fifth_res,
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset
-                ),
-            "expected 5th connection dropped at capacity, got: {fifth_res:?}"
-        );
-        drop(fifth);
+        // Poll briefly until listener has accepted all 4 saturators (5th gets immediate EOF/Reset)
+        let mut fifth_dropped = false;
+        let sat_deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < sat_deadline {
+            let mut fifth = TcpStream::connect(addr).unwrap();
+            let _ = fifth.set_read_timeout(Some(Duration::from_millis(30)));
+            let mut probe = [0u8; 4];
+            let res = fifth.read(&mut probe);
+            if matches!(res, Ok(0))
+                || matches!(&res, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset)
+            {
+                fifth_dropped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fifth_dropped, "expected 5th connection dropped at capacity");
 
-        // Wait past the 500ms deadline so saturators are evicted even while still held open
-        std::thread::sleep(Duration::from_millis(600));
+        // Wait until first saturator observes server close after `test_deadline`
+        let _ = saturators[0].set_read_timeout(Some(Duration::from_millis(500)));
+        let mut eof_buf = [0u8; 1];
+        let _ = saturators[0].read(&mut eof_buf);
+        // Ensure all 4 slots have released, then verify immediate recovery
+        let rec_deadline = Instant::now() + Duration::from_millis(400);
+        let mut recovered = false;
+        while Instant::now() < rec_deadline {
+            if try_forward_to_instance(&meta, &["https://example.com/recovered.bin".into()]) {
+                recovered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(
-            try_forward_to_instance(&meta, &["https://example.com/recovered.bin".into()]),
+            recovered,
             "IPC listener must recover after slowloris slots expire"
         );
         drop(saturators);
-        stop.store(true, Ordering::Relaxed);
+
+        // Blocking accept listener MUST wake and exit cleanly via self-connect shutdown sentinel
+        wake_ipc_listener_for_shutdown(port, &stop);
+        listener_thread
+            .join()
+            .expect("IPC listener thread must exit cleanly on shutdown");
+    }
+
+    #[test]
+    fn windows_mutex_classification_handles_null_and_access_denied() {
+        // NULL handle + ERROR_ACCESS_DENIED (5) must NEVER become Primary(0)
+        assert_eq!(
+            classify_win_mutex_result(true, WIN_ERROR_ACCESS_DENIED),
+            MutexAcquireOutcome::AlreadyExists
+        );
+        // NULL handle + any other Win32 error must propagate as OsError
+        assert_eq!(
+            classify_win_mutex_result(true, 87),
+            MutexAcquireOutcome::OsError(87)
+        );
+        // Non-NULL handle + ERROR_ALREADY_EXISTS (183) -> AlreadyExists
+        assert_eq!(
+            classify_win_mutex_result(false, WIN_ERROR_ALREADY_EXISTS),
+            MutexAcquireOutcome::AlreadyExists
+        );
+        // Non-NULL handle + ERROR_SUCCESS (0) -> Primary
+        assert_eq!(
+            classify_win_mutex_result(false, 0),
+            MutexAcquireOutcome::Primary
+        );
+    }
+
+    #[test]
+    fn windows_aumid_icon_never_falls_back_to_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_exe = dir.path().join("AetherDL.exe");
+        fs::write(&fake_exe, b"MZ").unwrap();
+
+        // With only AetherDL.exe present, must return None (never write .exe to IconUri)
+        assert_eq!(find_windows_aumid_icon(&fake_exe), None);
+
+        // Once a dedicated .ico/.png exists alongside the exe, return that image
+        let icon_png = dir.path().join("icon.png");
+        fs::write(&icon_png, b"PNG").unwrap();
+        assert_eq!(find_windows_aumid_icon(&fake_exe), Some(icon_png));
+
+        let preferred_ico = dir.path().join("aether-dl.ico");
+        fs::write(&preferred_ico, b"ICO").unwrap();
+        assert_eq!(find_windows_aumid_icon(&fake_exe), Some(preferred_ico));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_inhibit_reply_cleans_up_leaked_handle_when_caller_timed_out() {
+        use std::sync::mpsc as std_mpsc;
+
+        // Happy path: receiver alive receives handle; cleanup is NOT called
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        let cleaned = Arc::new(Mutex::new(Vec::<linux_dbus::LinuxInhibitHandle>::new()));
+        let cleaned_cb = cleaned.clone();
+        linux_dbus::deliver_inhibit_reply(
+            tx,
+            Some(linux_dbus::LinuxInhibitHandle::ScreenSaver(42)),
+            move |h| {
+                let cleaned_cb = cleaned_cb.clone();
+                async move {
+                    cleaned_cb.lock().unwrap().push(h);
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            rx.recv().unwrap(),
+            Some(linux_dbus::LinuxInhibitHandle::ScreenSaver(42))
+        );
+        assert!(cleaned.lock().unwrap().is_empty());
+
+        // Timeout path: receiver dropped before reply arrives -> cleanup MUST run with leaked handle
+        let (tx2, rx2) = std_mpsc::sync_channel(1);
+        drop(rx2);
+        let cleaned_cb2 = cleaned.clone();
+        linux_dbus::deliver_inhibit_reply(
+            tx2,
+            Some(linux_dbus::LinuxInhibitHandle::ScreenSaver(99)),
+            move |h| {
+                let cleaned_cb2 = cleaned_cb2.clone();
+                async move {
+                    cleaned_cb2.lock().unwrap().push(h);
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            cleaned.lock().unwrap().as_slice(),
+            &[linux_dbus::LinuxInhibitHandle::ScreenSaver(99)]
+        );
+
+        // Dropped receiver with None handle -> cleanup NOT called
+        let (tx3, rx3) = std_mpsc::sync_channel(1);
+        drop(rx3);
+        let cleaned_cb3 = cleaned.clone();
+        linux_dbus::deliver_inhibit_reply(tx3, None, move |h| {
+            let cleaned_cb3 = cleaned_cb3.clone();
+            async move {
+                cleaned_cb3.lock().unwrap().push(h);
+            }
+        })
+        .await;
+        assert_eq!(cleaned.lock().unwrap().len(), 1);
     }
 }

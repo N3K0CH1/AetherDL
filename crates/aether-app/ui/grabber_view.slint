@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 N3K0CH1
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
-// LinkGrabber Staging View, Package Groups, Format Pickers & Floating Batch Dock
+// LinkGrabber Staging View, Video Thumbnails, Package Groups, Format Pickers & Floating Batch Dock
 
 import { Theme } from "theme.slint";
 import { Tr } from "i18n.slint";
@@ -9,7 +9,7 @@ import { GrabbedRow } from "types.slint";
 import {
     GlassSurface, GlassCard, GlassButton, GlowButton, DangerButton, IconButton,
     GlassTextInput, GlassCheckbox, GlassChip, CategoryIcon, DropdownCycleButton,
-    VectorIcon, GlassScrollView
+    VectorIcon, GlassScrollView, UiFocusState
 } from "widgets.slint";
 
 component PackageHeaderCard inherits GlassSurface {
@@ -21,6 +21,9 @@ component PackageHeaderCard inherits GlassSurface {
     callback set-package-folder(string);
     callback remove-package(string);
     callback context-menu(string, length, length);
+
+    accessible-role: list-item;
+    accessible-label: item.package-name;
 
     corner-radius: 12px;
     surface-bg: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.14 : 0.08);
@@ -49,6 +52,11 @@ component PackageHeaderCard inherits GlassSurface {
                 height: 24px;
                 border-radius: 6px;
                 background: chev-ta.has-hover ? Theme.pill-hover : transparent;
+                accessible-role: button;
+                accessible-label: item.package-name;
+                accessible-expandable: true;
+                accessible-expanded: !item.pkg-collapsed;
+                accessible-action-default => { root.toggle-collapse(item.package-name); }
                 VectorIcon {
                     width: 14px;
                     height: 14px;
@@ -67,6 +75,7 @@ component PackageHeaderCard inherits GlassSurface {
             alignment: center;
             GlassCheckbox {
                 checked: item.pkg-selected-count > 0 && item.pkg-selected-count == item.pkg-count;
+                a11y-label: item.package-name;
                 toggled(v) => { root.toggle-select(item.package-name, v); }
             }
         }
@@ -106,17 +115,20 @@ component PackageHeaderCard inherits GlassSurface {
 
                 IconButton {
                     btn-size: 27px;
+                    tooltip: Tr.omnibar-download-now;
                     active: true;
                     icon-commands: "M5 3l14 9-14 9V3z";
                     clicked => { root.start-package(item.package-name); }
                 }
                 IconButton {
                     btn-size: 27px;
+                    tooltip: Tr.ctx-set-save-folder;
                     icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
                     clicked => { root.set-package-folder(item.package-name); }
                 }
                 IconButton {
                     btn-size: 27px;
+                    tooltip: Tr.ctx-remove-grabber;
                     danger: true;
                     icon-commands: "M18 6L6 18 M6 6l12 12";
                     clicked => { root.remove-package(item.package-name); }
@@ -130,7 +142,7 @@ component StagedItemCard inherits GlassCard {
     in property <GrabbedRow> item;
     in property <length> pane-width: 1000px;
 
-    callback toggle-select(string, bool);
+    callback toggle-select(string, bool, bool); // (id, val, shift)
     callback rename-item(string, string);
     callback select-format(string, string);
     callback select-container(string, string);
@@ -151,9 +163,16 @@ component StagedItemCard inherits GlassCard {
     property <string> synced-id: item.id;
     property <string> synced-filename: item.filename;
     property <string> edit-item-id: "";
+    property <bool> edit-cancelled: false;
+
+    accessible-role: list-item;
+    accessible-label: item.filename;
+    accessible-item-selectable: !is-error;
+    accessible-item-selected: item.selected && !is-error;
 
     changed synced-id => {
         root.edit-item-id = "";
+        root.edit-cancelled = false;
         name-inp.text = item.filename;
         if (name-inp.has-focus) {
             root.restore-key-focus();
@@ -168,6 +187,7 @@ component StagedItemCard inherits GlassCard {
 
     hovered: sta.has-hover;
     selected: item.selected && !is-error;
+    kb-focused: item.is-kb-focused;
     show-accent: is-error;
     accent-color: Theme.accent-rose;
 
@@ -187,13 +207,14 @@ component StagedItemCard inherits GlassCard {
             spacing: 10px;
             alignment: stretch;
 
-            // Selection Checkbox (or error alert dot)
+            // Selection Checkbox (Shift+Click range supported; or error alert dot)
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
                 if !is-error: GlassCheckbox {
                     checked: item.selected;
-                    toggled(v) => { root.toggle-select(item.id, v); }
+                    a11y-label: item.filename;
+                    toggled-with-shift(v, shift) => { root.toggle-select(item.id, v, shift); }
                 }
                 if is-error: Rectangle {
                     width: 18px;
@@ -213,11 +234,30 @@ component StagedItemCard inherits GlassCard {
                 }
             }
 
-            // Category Icon
+            // Crisp Rounded 44x32 Video Thumbnail (falls back to CategoryIcon)
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
-                CategoryIcon {
+
+                if item.has-thumbnail: Rectangle {
+                    width: 44px;
+                    height: 32px;
+                    border-radius: 7px;
+                    background: Theme.input-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-card;
+                    clip: true;
+
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: item.thumbnail;
+                        image-fit: cover;
+                        accessible-role: none;
+                    }
+                }
+
+                if !item.has-thumbnail: CategoryIcon {
                     category: item.category;
                     box-size: Theme.compact-density ? 32px : 36px;
                 }
@@ -234,7 +274,7 @@ component StagedItemCard inherits GlassCard {
                     spacing: 6px;
                     alignment: stretch;
 
-                    // Inline-editable filename (commits ONLY on Enter or focus loss)
+                    // Inline-editable filename (Enter commits, Esc cancels & reverts cleanly)
                     Rectangle {
                         min-width: 140px;
                         horizontal-stretch: 1;
@@ -248,6 +288,7 @@ component StagedItemCard inherits GlassCard {
                             x: 4px;
                             width: parent.width - 8px;
                             height: parent.height;
+                            enabled: !UiFocusState.overlay-active;
                             text: item.filename;
                             font-size: 13px;
                             font-weight: 650;
@@ -256,22 +297,39 @@ component StagedItemCard inherits GlassCard {
                             single-line: true;
                             read-only: is-error;
                             selection-background-color: Theme.accent-cyan.with-alpha(0.35);
+
+                            key-pressed(ev) => {
+                                if (ev.text == Key.Escape) {
+                                    root.edit-cancelled = true;
+                                    self.text = item.filename;
+                                    root.edit-item-id = "";
+                                    root.grabber-item-focus-changed(item.id, false);
+                                    root.restore-key-focus();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+
                             accepted => {
                                 if (!is-error && (root.edit-item-id == "" || root.edit-item-id == item.id) && self.text != item.filename) {
                                     root.rename-item(item.id, self.text);
                                 }
+                                root.edit-cancelled = false;
                                 root.edit-item-id = "";
                                 self.text = item.filename;
                                 root.restore-key-focus();
                             }
+
                             changed has-focus => {
                                 if (self.has-focus) {
+                                    root.edit-cancelled = false;
                                     root.edit-item-id = item.id;
                                     root.grabber-item-focus-changed(item.id, true);
                                 } else {
-                                    if (!is-error && root.edit-item-id == item.id && self.text != item.filename) {
+                                    if (!root.edit-cancelled && !is-error && root.edit-item-id == item.id && self.text != item.filename) {
                                         root.rename-item(item.id, self.text);
                                     }
+                                    root.edit-cancelled = false;
                                     root.grabber-item-focus-changed(root.edit-item-id != "" ? root.edit-item-id : item.id, false);
                                     root.edit-item-id = "";
                                     self.text = item.filename;
@@ -280,9 +338,13 @@ component StagedItemCard inherits GlassCard {
                         }
                     }
 
-                    if item.is-live: GlassChip { text: "LIVE"; tone: "rose"; }
+                    if item.is-live: GlassChip { text: Tr.dl-badge-live; tone: "rose"; }
 
-                    if item.speed-tier == "debrid": GlassChip { text: Tr.grabber-card-debrid; tone: "purple"; }
+                    if item.speed-tier == "debrid": GlassChip {
+                        text: Tr.grabber-card-debrid;
+                        icon-commands: "M13 2L3 14h9l-1 8 10-12h-9l1-8z";
+                        tone: "purple";
+                    }
                     if item.speed-tier == "fast": GlassChip { text: Tr.grabber-card-fast-mirror; tone: "emerald"; }
                     if item.speed-tier == "slow": GlassChip { text: Tr.grabber-card-slow-tier; tone: "amber"; }
 
@@ -300,7 +362,7 @@ component StagedItemCard inherits GlassCard {
                     }
                 }
 
-                // Meta line (rendered cleanly once — no duplicate package/size prefix)
+                // Meta line (crisp folder VectorIcon instead of Unicode emoji)
                 if !is-error: HorizontalLayout {
                     spacing: 6px;
                     alignment: start;
@@ -314,7 +376,8 @@ component StagedItemCard inherits GlassCard {
                         overflow: elide;
                     }
                     if item.custom-dir != "": GlassChip {
-                        text: "📁 " + item.custom-dir;
+                        text: item.custom-dir;
+                        icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
                         tone: "indigo";
                     }
                 }
@@ -407,6 +470,7 @@ component StagedItemCard inherits GlassCard {
 
                         IconButton {
                             btn-size: 28px;
+                            tooltip: Tr.inspector-retry;
                             active: true;
                             icon-commands: "M1 4v6h6 M23 20v-6h-6 M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15";
                             clicked => { root.retry-item(item.id); }
@@ -415,6 +479,7 @@ component StagedItemCard inherits GlassCard {
 
                     if !is-error: IconButton {
                         btn-size: 28px;
+                        tooltip: Tr.omnibar-download-now;
                         active: true;
                         icon-commands: "M5 3l14 9-14 9V3z";
                         clicked => { root.start-item(item.id); }
@@ -422,12 +487,14 @@ component StagedItemCard inherits GlassCard {
 
                     if !is-error: IconButton {
                         btn-size: 28px;
+                        tooltip: Tr.ctx-set-save-folder;
                         icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
                         clicked => { root.set-item-folder(item.id); }
                     }
 
                     IconButton {
                         btn-size: 28px;
+                        tooltip: Tr.ctx-remove-grabber;
                         danger: true;
                         icon-commands: "M18 6L6 18 M6 6l12 12";
                         clicked => { root.remove-item(item.id); }
@@ -493,9 +560,11 @@ export component GrabberView inherits VerticalLayout {
     in property <string> summary-text: "";
     in property <string> analyzing-chip-text: "";
     in property <string> analyzing-empty-title: "";
+    in property <string> no-match-desc: "";
     in property <bool> exceeds-disk-space: false;
     in property <string> disk-warning-text: "";
     in property <bool> all-selected: false;
+    in property <bool> filter-active: false;
     in property <bool> clear-armed: false;
     in-out property <string> search-query: "";
     in property <string> batch-quality: "";
@@ -523,7 +592,7 @@ export component GrabberView inherits VerticalLayout {
     callback open-package-context-menu(string, length, length);
 
     // Item callbacks
-    callback toggle-item-select(string, bool);
+    callback toggle-item-select(string, bool, bool);
     callback rename-item(string, string);
     callback select-item-format(string, string);
     callback select-item-container(string, string);
@@ -591,6 +660,8 @@ export component GrabberView inherits VerticalLayout {
                 compact: true;
                 width: 138px;
                 popup-min-width: 178px;
+                tooltip: Tr.grabber-batch-fmt-title;
+                a11y-label: Tr.grabber-batch-fmt-title;
                 current-value: root.batch-quality;
                 display-label:
                     root.batch-quality == "best"  ? Tr.grabber-batch-best :
@@ -614,18 +685,21 @@ export component GrabberView inherits VerticalLayout {
 
             if !root.narrow-toolbar: GlassButton {
                 text: Tr.grabber-fastest-first;
+                tooltip: Tr.grabber-fastest-first-title;
                 compact: true;
                 clicked => { root.sort-fastest-first(); }
             }
 
             if !root.narrow-toolbar: GlassButton {
                 text: Tr.grabber-folder-all;
+                tooltip: Tr.grabber-folder-all-title;
                 compact: true;
                 clicked => { root.set-folder-for-all(); }
             }
 
             if !root.narrow-toolbar && root.error-count > 0: GlassButton {
                 text: Tr.dl-retry-failed + " (" + root.error-count + ")";
+                tooltip: Tr.grabber-retry-failed-title;
                 tone: "amber";
                 compact: true;
                 clicked => { root.retry-failed-all(); }
@@ -633,6 +707,7 @@ export component GrabberView inherits VerticalLayout {
 
             if !root.narrow-toolbar && root.error-count > 0: DangerButton {
                 text: Tr.grabber-clear-errors + " (" + root.error-count + ")";
+                tooltip: Tr.grabber-clear-errors-title;
                 compact: true;
                 clicked => { root.clear-errors(); }
             }
@@ -648,6 +723,8 @@ export component GrabberView inherits VerticalLayout {
                 compact: true;
                 width: 138px;
                 popup-min-width: 178px;
+                tooltip: Tr.grabber-batch-fmt-title;
+                a11y-label: Tr.grabber-batch-fmt-title;
                 current-value: root.batch-quality;
                 display-label:
                     root.batch-quality == "best"  ? Tr.grabber-batch-best :
@@ -671,18 +748,21 @@ export component GrabberView inherits VerticalLayout {
 
             GlassButton {
                 text: Tr.grabber-fastest-first;
+                tooltip: Tr.grabber-fastest-first-title;
                 compact: true;
                 clicked => { root.sort-fastest-first(); }
             }
 
             GlassButton {
                 text: Tr.grabber-folder-all;
+                tooltip: Tr.grabber-folder-all-title;
                 compact: true;
                 clicked => { root.set-folder-for-all(); }
             }
 
             if root.error-count > 0: GlassButton {
                 text: Tr.dl-retry-failed + " (" + root.error-count + ")";
+                tooltip: Tr.grabber-retry-failed-title;
                 tone: "amber";
                 compact: true;
                 clicked => { root.retry-failed-all(); }
@@ -690,6 +770,7 @@ export component GrabberView inherits VerticalLayout {
 
             if root.error-count > 0: DangerButton {
                 text: Tr.grabber-clear-errors + " (" + root.error-count + ")";
+                tooltip: Tr.grabber-clear-errors-title;
                 compact: true;
                 clicked => { root.clear-errors(); }
             }
@@ -713,7 +794,7 @@ export component GrabberView inherits VerticalLayout {
         }
 
         grab-list := VerticalLayout {
-            width: parent.width - 8px;
+            width: parent.width - 14px;
             spacing: 8px;
             padding-bottom: 6px;
 
@@ -736,7 +817,7 @@ export component GrabberView inherits VerticalLayout {
                     if !item.is-pkg-header: StagedItemCard {
                         item: item;
                         pane-width: root.pane-width;
-                        toggle-select(id, v) => { root.toggle-item-select(id, v); }
+                        toggle-select(id, v, shift) => { root.toggle-item-select(id, v, shift); }
                         rename-item(id, n) => { root.rename-item(id, n); }
                         select-format(id, f) => { root.select-item-format(id, f); }
                         select-container(id, c) => { root.select-item-container(id, c); }
@@ -757,8 +838,52 @@ export component GrabberView inherits VerticalLayout {
         }
     }
 
-    // ── Empty State ───────────────────────────────────────────────────────
-    if items.length == 0: Rectangle {
+    // ── Empty Search State (total > 0 && filtered == 0) ───────────────────
+    if items.length == 0 && total-items-count > 0: Rectangle {
+        vertical-stretch: 1;
+
+        GlassSurface {
+            width: min(440px, parent.width - 24px);
+            height: nm-col.preferred-height + 40px;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2 - 12px);
+            surface-bg: Theme.card-bg;
+
+            nm-col := VerticalLayout {
+                padding: 22px;
+                spacing: 10px;
+                alignment: center;
+
+                Text {
+                    text: Tr.grabber-no-match-title;
+                    font-size: 15.5px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.no-match-desc;
+                    font-size: 12.5px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    GlowButton {
+                        text: Tr.grabber-clear-search;
+                        clicked => {
+                            root.search-query = "";
+                            root.search-changed("");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Empty Staging State (total == 0) ──────────────────────────────────
+    if items.length == 0 && total-items-count == 0: Rectangle {
         vertical-stretch: 1;
 
         TouchArea {
@@ -834,7 +959,7 @@ export component GrabberView inherits VerticalLayout {
         }
     }
 
-    // ── Floating Bottom Batch Dock ────────────────────────────────────────
+    // ── Floating Bottom Batch Dock (Visible-Scoped when Search Active) ────
     if total-items-count > 0: GlassSurface {
         height: 52px;
         corner-radius: 14px;
@@ -855,7 +980,9 @@ export component GrabberView inherits VerticalLayout {
             VerticalLayout {
                 alignment: center;
                 GlassButton {
-                    text: root.all-selected ? Tr.grabber-deselect-all : Tr.grabber-select-all;
+                    text: root.filter-active
+                        ? (root.all-selected ? Tr.grabber-deselect-visible : Tr.grabber-select-visible)
+                        : (root.all-selected ? Tr.grabber-deselect-all : Tr.grabber-select-all);
                     compact: true;
                     clicked => { root.toggle-select-all(); }
                 }
@@ -885,7 +1012,8 @@ export component GrabberView inherits VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
                     GlassChip {
-                        text: "⚠ " + root.disk-warning-text;
+                        text: root.disk-warning-text;
+                        icon-commands: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z M12 9v4 M12 17h.01";
                         tone: "rose";
                     }
                 }
@@ -906,7 +1034,8 @@ export component GrabberView inherits VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
                 GlowButton {
-                    text: Tr.grabber-start-selected-prefix + root.selected-count
+                    text: (root.filter-active ? Tr.grabber-start-visible-prefix : Tr.grabber-start-selected-prefix)
+                        + root.selected-count
                         + (root.selected-size-text != "" ? (" • " + root.selected-size-text) : "") + ")";
                     enabled: root.selected-count > 0;
                     warning-mode: root.exceeds-disk-space;

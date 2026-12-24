@@ -1,0 +1,1081 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 N3K0CH1
+// Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
+
+//! Unit tests for `UiController` projection, diffing, multi-select, keyboard navigation,
+//! LRU thumbnail cache, geometry restoration, sparkline dirty-checking, and modal state rules.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use aether_core::models::{
+    DownloadItem, DownloadStatus, EngineStatusRow, GrabbedItem, ProxySummary,
+};
+use aether_engine::{EngineSnapshot, GrabberSnapshot};
+use aether_i18n::Translator;
+use slint::{Model, ModelRc, SharedString, VecModel};
+
+use super::downloads::{
+    apply_multi_select_click, prune_multi_selection, sort_downloads_filtered,
+    step_grabber_keyboard_nav, step_keyboard_focus,
+};
+use super::grabber::{
+    complete_thumbnail_fetch, decode_thumbnail_rgba, grabber_item_matches_search,
+    try_reserve_thumbnail_fetch, visible_grabber_ready_ids, visible_grabber_selected_ready_ids,
+    LruCache, THUMB_FAILED_TTL,
+};
+use super::window::{clamp_restored_geometry, RestoredGeometry};
+use super::{
+    compute_sha_verify_state, compute_shift_range, download_row_eq, enqueue_toast,
+    flush_db_channel, format_torrent_engine_status, grabbed_row_eq, quota_row_eq,
+    resolve_pw_modal_state, resolve_sha256_completion_ui, sync_download_rows_in_place,
+    sync_grabbed_rows_in_place, sync_quota_rows_in_place, DbJob, Sha256JobSnapshot, SparklineKey,
+    UiState, UiToast, MAX_ACTIVE_TOASTS, MAX_EPHEMERAL_TOASTS,
+};
+use crate::{ChunkBarData, DownloadRow, GrabbedRow, QuotaRow};
+
+fn mk_toast(id: &str, kind: &str, title: &str, msg: &str, persistent: bool) -> UiToast {
+    UiToast {
+        id: id.into(),
+        kind: kind.into(),
+        title: title.into(),
+        message: msg.into(),
+        persistent,
+        action_hint: String::new(),
+        action_route: String::new(),
+    }
+}
+
+fn mk_grabbed(id: &str, filename: &str, formats: &[&str]) -> GrabbedRow {
+    let fmts: Vec<SharedString> = formats.iter().map(|s| SharedString::from(*s)).collect();
+    GrabbedRow {
+        id: SharedString::from(id),
+        url: SharedString::from(format!("https://example.com/{filename}")),
+        filename: SharedString::from(filename),
+        package_name: SharedString::from("Pkg"),
+        size_text: SharedString::from("10 MB"),
+        engine: SharedString::from("http"),
+        category: SharedString::from("archive"),
+        status: SharedString::from("ready"),
+        error: SharedString::default(),
+        selected: true,
+        is_kb_focused: false,
+        thumbnail: slint::Image::default(),
+        has_thumbnail: false,
+        is_pkg_header: false,
+        pkg_collapsed: false,
+        pkg_count: 1,
+        pkg_selected_count: 1,
+        pkg_size_text: SharedString::default(),
+        pkg_summary_text: SharedString::default(),
+        speed_tier: SharedString::default(),
+        route_label: SharedString::default(),
+        is_live: false,
+        live_from_start: false,
+        meta_text: SharedString::default(),
+        custom_dir: SharedString::default(),
+        can_open_browser: false,
+        formats: ModelRc::new(VecModel::from(fmts)),
+        selected_format: SharedString::from("best"),
+        containers: ModelRc::default(),
+        selected_container: SharedString::default(),
+        codecs: ModelRc::default(),
+        selected_codec: SharedString::default(),
+        has_media_options: !formats.is_empty(),
+    }
+}
+
+#[test]
+fn persistent_toasts_deduplicate_by_kind_and_message() {
+    let mut toasts = Vec::new();
+    assert!(enqueue_toast(
+        &mut toasts,
+        mk_toast("1", "warning", "Archive Locked", "file.rar needs password", true)
+    ));
+    assert!(!enqueue_toast(
+        &mut toasts,
+        mk_toast(
+            "2",
+            "warning",
+            "Archive Locked (Updated)",
+            "file.rar needs password",
+            true
+        )
+    ));
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].id, "1");
+    assert_eq!(toasts[0].title, "Archive Locked (Updated)");
+
+    assert!(enqueue_toast(
+        &mut toasts,
+        mk_toast("3", "error", "Error", "file.rar needs password", true)
+    ));
+    assert_eq!(toasts.len(), 2);
+}
+
+#[test]
+fn toast_queue_caps_ephemeral_and_total_active_toasts() {
+    let mut toasts = Vec::new();
+    for i in 0..8 {
+        enqueue_toast(
+            &mut toasts,
+            mk_toast(&format!("e{i}"), "info", "Info", &format!("ephem {i}"), false),
+        );
+    }
+    assert_eq!(toasts.len(), MAX_EPHEMERAL_TOASTS);
+    assert_eq!(toasts[0].id, "e4");
+    assert_eq!(toasts[3].id, "e7");
+
+    for i in 0..4 {
+        enqueue_toast(
+            &mut toasts,
+            mk_toast(&format!("p{i}"), "warning", "Warn", &format!("persist {i}"), true),
+        );
+    }
+    assert_eq!(toasts.len(), MAX_ACTIVE_TOASTS);
+    assert_eq!(toasts.iter().filter(|t| t.persistent).count(), 4);
+    assert_eq!(toasts.iter().filter(|t| !t.persistent).count(), 2);
+
+    for i in 4..10 {
+        enqueue_toast(
+            &mut toasts,
+            mk_toast(&format!("p{i}"), "warning", "Warn", &format!("persist {i}"), true),
+        );
+    }
+    assert_eq!(toasts.len(), MAX_ACTIVE_TOASTS);
+    assert_eq!(toasts[0].id, "p4");
+    assert_eq!(toasts[MAX_ACTIVE_TOASTS - 1].id, "p9");
+}
+
+#[test]
+fn grabbed_row_eq_compares_nested_model_contents_by_value() {
+    let a = mk_grabbed("g1", "video.mkv", &["2160p", "1080p", "720p"]);
+    let b = mk_grabbed("g1", "video.mkv", &["2160p", "1080p", "720p"]);
+    let c = mk_grabbed("g1", "video.mkv", &["1080p", "720p"]);
+    assert!(grabbed_row_eq(&a, &b));
+    assert!(!grabbed_row_eq(&a, &c));
+}
+
+#[test]
+fn sync_grabbed_rows_in_place_handles_update_remove_insert_and_reorder() {
+    let model = VecModel::from(vec![
+        mk_grabbed("g1", "one.zip", &[]),
+        mk_grabbed("g2", "two.mkv", &["1080p", "720p"]),
+        mk_grabbed("g3", "three.iso", &[]),
+    ]);
+
+    let mut g2_mod = mk_grabbed("g2", "two.mkv", &["1080p", "720p"]);
+    g2_mod.selected = false;
+    assert!(!sync_grabbed_rows_in_place(
+        &model,
+        vec![
+            mk_grabbed("g1", "one.zip", &[]),
+            g2_mod,
+            mk_grabbed("g3", "three.iso", &[]),
+        ],
+    ));
+    assert_eq!(model.row_count(), 3);
+    assert!(model.row_data(0).unwrap().selected);
+    assert!(!model.row_data(1).unwrap().selected);
+    assert!(model.row_data(2).unwrap().selected);
+
+    assert!(!sync_grabbed_rows_in_place(
+        &model,
+        vec![
+            mk_grabbed("g2", "two.mkv", &["1080p", "720p"]),
+            mk_grabbed("g3", "three.iso", &[]),
+            mk_grabbed("g4", "four.tar.gz", &[]),
+        ],
+    ));
+    assert_eq!(model.row_count(), 3);
+    assert_eq!(model.row_data(0).unwrap().id.as_str(), "g2");
+    assert_eq!(model.row_data(2).unwrap().id.as_str(), "g4");
+
+    assert!(sync_grabbed_rows_in_place(
+        &model,
+        vec![
+            mk_grabbed("g4", "four.tar.gz", &[]),
+            mk_grabbed("g2", "two.mkv", &["1080p", "720p"]),
+        ],
+    ));
+    assert_eq!(model.row_count(), 2);
+    assert_eq!(model.row_data(0).unwrap().id.as_str(), "g4");
+    assert_eq!(model.row_data(1).unwrap().id.as_str(), "g2");
+}
+
+#[test]
+fn sha_verify_state_handles_case_whitespace_and_empty() {
+    assert_eq!(compute_sha_verify_state("", "abc"), "");
+    assert_eq!(compute_sha_verify_state("abc", ""), "");
+    assert_eq!(compute_sha_verify_state("ABCDEF", "  abcdef \n"), "match");
+    assert_eq!(compute_sha_verify_state("abcdef", "123456"), "mismatch");
+}
+
+fn sample_torrent_engines() -> Vec<EngineStatusRow> {
+    vec![
+        EngineStatusRow {
+            id: "native".into(),
+            name: "Native BitTorrent (librqbit)".into(),
+            role: "Built-in".into(),
+            available: true,
+            version: "librqbit 8.1.1".into(),
+            install_hint: "Built-in (always ready)".into(),
+        },
+        EngineStatusRow {
+            id: "qbittorrent".into(),
+            name: "qBittorrent (libtorrent-rasterbar)".into(),
+            role: "Headless daemon".into(),
+            available: false,
+            version: "Not installed".into(),
+            install_hint: "sudo pacman -S qbittorrent-nox".into(),
+        },
+        EngineStatusRow {
+            id: "transmission".into(),
+            name: "Transmission Daemon".into(),
+            role: "JSON-RPC daemon".into(),
+            available: true,
+            version: "4.0.6".into(),
+            install_hint: "sudo apt install transmission-daemon".into(),
+        },
+        EngineStatusRow {
+            id: "rtorrent".into(),
+            name: "rTorrent (libtorrent-rakshasa)".into(),
+            role: "SCGI daemon".into(),
+            available: false,
+            version: "Not installed".into(),
+            install_hint: "sudo apt install rtorrent".into(),
+        },
+        EngineStatusRow {
+            id: "aria2c".into(),
+            name: "aria2c RPC".into(),
+            role: "aria2c JSON-RPC".into(),
+            available: true,
+            version: "1.37.0".into(),
+            install_hint: "sudo apt install aria2".into(),
+        },
+    ]
+}
+
+#[test]
+fn format_torrent_engine_status_matches_selected_and_only_falls_back_in_auto() {
+    let tr = Translator::new("en");
+    let engines = sample_torrent_engines();
+
+    let (badge, sub, ok) = format_torrent_engine_status("auto", &engines, tr);
+    assert!(ok);
+    assert_eq!(badge, "Native BitTorrent (librqbit) ready");
+    assert!(sub.contains("Native BitTorrent (librqbit)"));
+    assert!(sub.contains("3 engine(s) installed"));
+
+    let (badge, sub, ok) = format_torrent_engine_status("qbittorrent", &engines, tr);
+    assert!(!ok);
+    assert_eq!(badge, "Engine missing");
+    assert!(sub.contains("qBittorrent"));
+    assert!(sub.contains("Not installed"));
+    assert!(sub.contains("qbittorrent-nox"));
+    assert!(!sub.contains("librqbit"));
+
+    let (badge, sub, ok) = format_torrent_engine_status("rtorrent", &engines, tr);
+    assert!(!ok);
+    assert_eq!(badge, "Engine missing");
+    assert!(sub.contains("rTorrent"));
+
+    let (badge, sub, ok) = format_torrent_engine_status("transmission", &engines, tr);
+    assert!(ok);
+    assert_eq!(badge, "Transmission Daemon ready");
+    assert!(sub.contains("4.0.6"));
+
+    let (badge, sub, ok) = format_torrent_engine_status("aria2", &engines, tr);
+    assert!(ok);
+    assert_eq!(badge, "aria2c RPC ready");
+    assert!(sub.contains("1.37.0"));
+
+    let (badge, _, ok) = format_torrent_engine_status("librqbit", &engines, tr);
+    assert!(ok);
+    assert_eq!(badge, "Native BitTorrent (librqbit) ready");
+
+    let none_avail: Vec<EngineStatusRow> = engines
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            e.available = false;
+            e
+        })
+        .collect();
+    let (badge, sub, ok) = format_torrent_engine_status("auto", &none_avail, tr);
+    assert!(!ok);
+    assert_eq!(badge, "Engine missing");
+    assert!(sub.contains("No BitTorrent engine found"));
+
+    let (badge, sub, ok) = format_torrent_engine_status("deluge", &engines, tr);
+    assert!(!ok);
+    assert_eq!(badge, "Engine missing");
+    assert!(sub.contains("deluge"));
+
+    let tr_de = Translator::new("de");
+    let (badge_de, _, ok_de) = format_torrent_engine_status("qbittorrent", &engines, tr_de);
+    assert!(!ok_de);
+    assert_eq!(badge_de, "Keine Engine");
+}
+
+fn mk_download_row(id: &str, progress: f32, chunks: Vec<ChunkBarData>) -> DownloadRow {
+    DownloadRow {
+        id: SharedString::from(id),
+        filename: SharedString::from(format!("{id}.iso")),
+        package_name: SharedString::from("Pkg"),
+        url: SharedString::from(format!("https://example.com/{id}.iso")),
+        save_dir: SharedString::from("/tmp"),
+        dest_path: SharedString::from(format!("/tmp/{id}.iso")),
+        engine: SharedString::from("http"),
+        engine_label: SharedString::from("Multi-Chunk HTTP"),
+        quality_label: SharedString::default(),
+        category: SharedString::from("software"),
+        status: SharedString::from("downloading"),
+        status_label: SharedString::from("Downloading"),
+        total_text: SharedString::from("1.0 GB"),
+        downloaded_text: SharedString::from("500 MB"),
+        size_summary: SharedString::from("500 MB / 1.0 GB"),
+        speed_text: SharedString::from("40.0 MB/s"),
+        eta_text: SharedString::from("ETA 12s"),
+        progress,
+        percent_text: SharedString::from(format!("{}%", (progress * 100.0) as i32)),
+        error: SharedString::default(),
+        route_label: SharedString::default(),
+        is_live: false,
+        password_protected: false,
+        has_extracted_dir: false,
+        extracted_dir: SharedString::default(),
+        can_verify: false,
+        quota_countdown_text: SharedString::default(),
+        active_chunks: chunks.len() as i32,
+        bitrate_text: SharedString::default(),
+        torrent_meta: SharedString::default(),
+        sha256: SharedString::default(),
+        media_profile: SharedString::default(),
+        completed_at_text: SharedString::default(),
+        chunks: ModelRc::new(VecModel::from(chunks)),
+        is_selected: false,
+        is_multi_selected: false,
+        is_kb_focused: false,
+        confirm_cancel: false,
+    }
+}
+
+fn mk_chunk(id: i32, fill_ratio: f32, percent: i32) -> ChunkBarData {
+    ChunkBarData {
+        id,
+        start_ratio: id as f32 * 0.5,
+        width_ratio: 0.5,
+        fill_ratio,
+        percent,
+    }
+}
+
+fn mk_quota_row(host: &str, percent_used: f32, is_cooling: bool, badge: &str) -> QuotaRow {
+    QuotaRow {
+        host: SharedString::from(host),
+        label: SharedString::from(host),
+        used_text: SharedString::from("1.0 GB"),
+        limit_text: SharedString::from("5.0 GB"),
+        window_text: SharedString::from("6h"),
+        percent_used,
+        is_global_cap: false,
+        is_cooling,
+        status_badge: SharedString::from(badge),
+        direct_badge: SharedString::from("Direct: Ready"),
+        proxy_badge: SharedString::from("2 proxies ready"),
+        reason: SharedString::default(),
+        note: SharedString::default(),
+        tracked_text: SharedString::from("Tracked: 1.0 GB"),
+    }
+}
+
+#[test]
+fn download_row_eq_compares_fields_floats_and_chunks_by_value() {
+    let a = mk_download_row("d1", 0.5, vec![mk_chunk(0, 0.5, 50), mk_chunk(1, 0.25, 25)]);
+    let b = mk_download_row("d1", 0.5, vec![mk_chunk(0, 0.5, 50), mk_chunk(1, 0.25, 25)]);
+    assert!(download_row_eq(&a, &b));
+
+    let c = mk_download_row("d1", 0.5, vec![mk_chunk(0, 0.55, 55), mk_chunk(1, 0.25, 25)]);
+    assert!(!download_row_eq(&a, &c));
+
+    let d = mk_download_row("d1", 0.5, vec![mk_chunk(0, 0.5, 50)]);
+    assert!(!download_row_eq(&a, &d));
+
+    let e = mk_download_row("d1", 0.6, vec![mk_chunk(0, 0.5, 50), mk_chunk(1, 0.25, 25)]);
+    assert!(!download_row_eq(&a, &e));
+
+    let mut f = b.clone();
+    f.is_selected = true;
+    assert!(!download_row_eq(&a, &f));
+
+    let mut g = b.clone();
+    g.is_multi_selected = true;
+    assert!(!download_row_eq(&a, &g));
+
+    let nan_a = mk_download_row("d1", f32::NAN, vec![]);
+    let nan_b = mk_download_row("d1", f32::NAN, vec![]);
+    assert!(download_row_eq(&nan_a, &nan_b));
+}
+
+#[test]
+fn sync_download_rows_in_place_updates_inserts_removes_reorders_and_preserves_unchanged() {
+    let tracked_chunks = Rc::new(VecModel::from(vec![mk_chunk(0, 0.4, 40)]));
+    let mut d1_init = mk_download_row("d1", 0.4, vec![]);
+    d1_init.chunks = ModelRc::from(tracked_chunks.clone());
+    d1_init.active_chunks = 1;
+
+    let model = VecModel::from(vec![
+        d1_init,
+        mk_download_row("d2", 0.2, vec![mk_chunk(0, 0.2, 20)]),
+        mk_download_row("d3", 1.0, vec![]),
+    ]);
+
+    let mut d1_same = mk_download_row("d1", 0.4, vec![mk_chunk(0, 0.4, 40)]);
+    d1_same.active_chunks = 1;
+    assert!(!sync_download_rows_in_place(
+        &model,
+        vec![
+            d1_same,
+            mk_download_row("d2", 0.35, vec![mk_chunk(0, 0.35, 35)]),
+            mk_download_row("d3", 1.0, vec![]),
+        ],
+    ));
+    assert_eq!(model.row_count(), 3);
+    assert!((model.row_data(1).unwrap().progress - 0.35).abs() < 1e-6);
+    assert_eq!(model.row_data(1).unwrap().chunks.row_data(0).unwrap().percent, 35);
+
+    tracked_chunks.set_row_data(0, mk_chunk(0, 0.41, 41));
+    assert_eq!(model.row_data(0).unwrap().chunks.row_data(0).unwrap().percent, 41);
+    tracked_chunks.set_row_data(0, mk_chunk(0, 0.4, 40));
+
+    let mut d1_speed_only = mk_download_row("d1", 0.4, vec![mk_chunk(0, 0.4, 40)]);
+    d1_speed_only.active_chunks = 1;
+    d1_speed_only.speed_text = SharedString::from("55.0 MB/s");
+    assert!(!sync_download_rows_in_place(
+        &model,
+        vec![
+            d1_speed_only,
+            mk_download_row("d2", 0.35, vec![mk_chunk(0, 0.35, 35)]),
+            mk_download_row("d3", 1.0, vec![]),
+        ],
+    ));
+    assert_eq!(model.row_data(0).unwrap().speed_text.as_str(), "55.0 MB/s");
+    tracked_chunks.set_row_data(0, mk_chunk(0, 0.42, 42));
+    assert_eq!(model.row_data(0).unwrap().chunks.row_data(0).unwrap().percent, 42);
+
+    assert!(!sync_download_rows_in_place(
+        &model,
+        vec![
+            mk_download_row("d0", 0.1, vec![]),
+            mk_download_row("d2", 0.5, vec![mk_chunk(0, 0.5, 50)]),
+            mk_download_row("d3", 1.0, vec![]),
+            mk_download_row("d4", 0.0, vec![]),
+        ],
+    ));
+    assert_eq!(model.row_count(), 4);
+    assert_eq!(model.row_data(0).unwrap().id.as_str(), "d0");
+    assert_eq!(model.row_data(3).unwrap().id.as_str(), "d4");
+
+    assert!(sync_download_rows_in_place(
+        &model,
+        vec![
+            mk_download_row("d3", 1.0, vec![]),
+            mk_download_row("d0", 0.1, vec![]),
+        ],
+    ));
+    assert_eq!(model.row_count(), 2);
+    assert_eq!(model.row_data(0).unwrap().id.as_str(), "d3");
+    assert_eq!(model.row_data(1).unwrap().id.as_str(), "d0");
+}
+
+#[test]
+fn quota_row_eq_compares_all_fields_including_floats() {
+    let a = mk_quota_row("mega", 0.5, true, "Resets in 10:00");
+    let b = mk_quota_row("mega", 0.5, true, "Resets in 10:00");
+    assert!(quota_row_eq(&a, &b));
+
+    let c = mk_quota_row("mega", 0.5, true, "Resets in 09:59");
+    assert!(!quota_row_eq(&a, &c));
+
+    let d = mk_quota_row("mega", 0.75, true, "Resets in 10:00");
+    assert!(!quota_row_eq(&a, &d));
+
+    let e = mk_quota_row("mega", 0.5, false, "Resets in 10:00");
+    assert!(!quota_row_eq(&a, &e));
+
+    let nan_a = mk_quota_row("mega", f32::NAN, false, "Ready");
+    let nan_b = mk_quota_row("mega", f32::NAN, false, "Ready");
+    assert!(quota_row_eq(&nan_a, &nan_b));
+}
+
+#[test]
+fn sync_quota_rows_in_place_updates_inserts_removes_and_reorders() {
+    let model = VecModel::from(vec![
+        mk_quota_row("mega", 1.0, true, "Resets in 10:00"),
+        mk_quota_row("1fichier", 0.5, false, "Ready"),
+        mk_quota_row("pixeldrain", 0.2, false, "Ready"),
+    ]);
+
+    assert!(!sync_quota_rows_in_place(
+        &model,
+        vec![
+            mk_quota_row("mega", 1.0, true, "Resets in 09:59"),
+            mk_quota_row("1fichier", 0.5, false, "Ready"),
+            mk_quota_row("pixeldrain", 0.2, false, "Ready"),
+        ],
+    ));
+    assert_eq!(model.row_data(0).unwrap().status_badge.as_str(), "Resets in 09:59");
+
+    assert!(!sync_quota_rows_in_place(
+        &model,
+        vec![mk_quota_row("mega", 1.0, true, "Resets in 09:58")],
+    ));
+    assert_eq!(model.row_count(), 1);
+
+    assert!(!sync_quota_rows_in_place(
+        &model,
+        vec![
+            mk_quota_row("gdrive", 0.3, false, "Ready"),
+            mk_quota_row("mega", 1.0, true, "Resets in 09:57"),
+            mk_quota_row("pixeldrain", 0.2, false, "Ready"),
+        ],
+    ));
+    assert_eq!(model.row_count(), 3);
+    assert_eq!(model.row_data(0).unwrap().host.as_str(), "gdrive");
+
+    assert!(sync_quota_rows_in_place(
+        &model,
+        vec![
+            mk_quota_row("pixeldrain", 0.2, false, "Ready"),
+            mk_quota_row("gdrive", 0.3, false, "Ready"),
+        ],
+    ));
+    assert_eq!(model.row_count(), 2);
+    assert_eq!(model.row_data(0).unwrap().host.as_str(), "pixeldrain");
+}
+
+#[test]
+fn resolve_sha256_completion_ui_guards_stale_digest_and_suppresses_non_completed_toast() {
+    let mut item = DownloadItem::new(
+        "https://example.com/file.iso".into(),
+        "file.iso".into(),
+        "/tmp".into(),
+    );
+    item.status = DownloadStatus::Completed;
+    item.completed_at = Some(1_700_000_001.0);
+    item.sha256 = "abcd1234".into();
+    let orig = Sha256JobSnapshot::from_item(&item);
+
+    assert_eq!(
+        resolve_sha256_completion_ui(true, true, &orig, Some(&item), "ABCD1234", Some("abcd1234")),
+        (Some("match"), false)
+    );
+    assert_eq!(
+        resolve_sha256_completion_ui(true, true, &orig, Some(&item), "ffff0000", Some("abcd1234")),
+        (Some("mismatch"), false)
+    );
+    assert_eq!(
+        resolve_sha256_completion_ui(true, false, &orig, Some(&item), "abcd1234", Some("abcd1234")),
+        (None, false)
+    );
+    assert_eq!(
+        resolve_sha256_completion_ui(false, true, &orig, Some(&item), "abcd1234", Some("abcd1234")),
+        (None, false)
+    );
+    assert_eq!(
+        resolve_sha256_completion_ui(false, true, &orig, Some(&item), "abcd1234", None),
+        (None, false)
+    );
+
+    item.sha256.clear();
+    assert_eq!(
+        resolve_sha256_completion_ui(true, true, &orig, Some(&item), "abcd1234", Some("abcd1234")),
+        (None, false)
+    );
+    item.completed_at = Some(1_700_000_099.0);
+    item.sha256 = "abcd1234".into();
+    assert_eq!(
+        resolve_sha256_completion_ui(true, true, &orig, Some(&item), "abcd1234", None),
+        (None, false)
+    );
+    item.completed_at = orig.completed_at;
+    item.filename = "file_v2.iso".into();
+    assert_eq!(
+        resolve_sha256_completion_ui(true, true, &orig, Some(&item), "abcd1234", None),
+        (None, false)
+    );
+    item.filename = orig.filename.clone();
+    item.save_dir = "/other".into();
+    assert_eq!(
+        resolve_sha256_completion_ui(true, true, &orig, Some(&item), "abcd1234", None),
+        (None, false)
+    );
+    item.save_dir = orig.save_dir.clone();
+
+    item.status = DownloadStatus::Downloading;
+    item.sha256 = "abcd1234".into();
+    assert_eq!(
+        resolve_sha256_completion_ui(true, true, &orig, Some(&item), "abcd1234", Some("abcd1234")),
+        (None, false)
+    );
+    assert_eq!(
+        resolve_sha256_completion_ui(true, true, &orig, None, "abcd1234", None),
+        (None, false)
+    );
+    item.status = DownloadStatus::Completed;
+    assert_eq!(
+        resolve_sha256_completion_ui(true, true, &orig, Some(&item), "abcd1234", None),
+        (None, true)
+    );
+}
+
+#[test]
+fn ui_state_active_sha_jobs_tracks_selection_switching_dedup_and_redownload_invalidation() {
+    let mut st = UiState::new(
+        "en",
+        EngineSnapshot::default(),
+        GrabberSnapshot::default(),
+        Vec::new(),
+        ProxySummary::default(),
+    );
+
+    st.inspected_id = Some("item-a".into());
+    assert!(!st.is_inspected_sha_computing());
+    let job1 = st.begin_sha_job("item-a").expect("first SHA job must succeed");
+    assert!(st.is_sha_computing("item-a"));
+    assert!(st.is_inspected_sha_computing());
+
+    st.inspected_id = Some("item-b".into());
+    assert!(!st.is_inspected_sha_computing());
+    st.inspected_id = Some("item-a".into());
+    assert!(st.is_inspected_sha_computing());
+    assert!(st.begin_sha_job("item-a").is_none());
+
+    st.invalidate_sha_job("item-a");
+    assert!(!st.is_sha_computing("item-a"));
+    assert!(!st.is_inspected_sha_computing());
+
+    let job2 = st.begin_sha_job("item-a").expect("second SHA job must succeed");
+    assert_ne!(job1, job2);
+    assert!(!st.finish_sha_job("item-a", job1));
+    assert!(st.is_inspected_sha_computing());
+    assert!(st.finish_sha_job("item-a", job2));
+    assert!(!st.is_inspected_sha_computing());
+
+    let _job_b = st.begin_sha_job("item-b").unwrap();
+    st.inspected_id = Some("item-b".into());
+    assert!(st.is_inspected_sha_computing());
+    st.invalidate_all_sha_jobs();
+    assert!(!st.is_inspected_sha_computing());
+}
+
+#[test]
+fn resolve_pw_modal_state_covers_all_statuses_and_completed_hint_precedence() {
+    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Completed), true), (true, false, false));
+    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Completed), false), (true, false, false));
+    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Extracting), true), (false, true, false));
+    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Extracting), false), (false, true, false));
+    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Downloading), true), (false, false, true));
+    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Queued), false), (false, false, true));
+    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Seeding), true), (false, false, true));
+    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Paused), true), (false, false, false));
+    assert_eq!(resolve_pw_modal_state(Some(DownloadStatus::Failed), true), (false, false, false));
+    assert_eq!(resolve_pw_modal_state(None, false), (false, false, false));
+    assert_eq!(resolve_pw_modal_state(None, true), (true, false, false));
+}
+
+// ── New v2.1.0 Tests ───────────────────────────────────────────────────────
+
+#[test]
+fn clamp_restored_geometry_enforces_bounds_and_handles_unset_defaults() {
+    // Unset 0x0 and not maximized -> None (use Slint default 1280x820)
+    assert_eq!(clamp_restored_geometry(0, 0, i32::MIN, i32::MIN, false), None);
+
+    // Maximized even with 0x0 restores maximized state cleanly
+    assert_eq!(
+        clamp_restored_geometry(0, 0, i32::MIN, i32::MIN, true),
+        Some(RestoredGeometry {
+            width: 1280,
+            height: 820,
+            position: None,
+            maximized: true,
+        })
+    );
+
+    // Undersized / oversized values clamp to [760..=7680] x [520..=4320] and [-16384..=16384]
+    assert_eq!(
+        clamp_restored_geometry(300, 99999, 50_000, -50_000, false),
+        Some(RestoredGeometry {
+            width: 760,
+            height: 4320,
+            position: Some((16384, -16384)),
+            maximized: false,
+        })
+    );
+}
+
+#[test]
+fn lru_cache_evicts_least_recently_used_and_promotes_hits() {
+    let mut cache = LruCache::new(3);
+    cache.insert("u1".into(), 1);
+    cache.insert("u2".into(), 2);
+    cache.insert("u3".into(), 3);
+    assert_eq!(cache.len(), 3);
+
+    // Touch u1 so u2 becomes least recently used
+    assert_eq!(cache.get("u1"), Some(1));
+    cache.insert("u4".into(), 4);
+    assert_eq!(cache.len(), 3);
+    assert!(cache.contains("u1"));
+    assert!(!cache.contains("u2"));
+    assert!(cache.contains("u3"));
+    assert!(cache.contains("u4"));
+}
+
+#[test]
+fn visible_grabber_helpers_scope_selection_to_active_search() {
+    let mut a = GrabbedItem::ready("https://example.com/alpha.mkv".into(), "alpha.mkv".into());
+    a.id = "a".into();
+    a.selected = true;
+
+    let mut b = GrabbedItem::ready("https://example.com/beta.mkv".into(), "beta.mkv".into());
+    b.id = "b".into();
+    b.selected = false;
+
+    let mut c = GrabbedItem::ready("https://example.com/alpha_2.mkv".into(), "alpha_2.mkv".into());
+    c.id = "c".into();
+    c.selected = true;
+
+    let items = vec![a, b, c];
+
+    // Searching "alpha" sees ONLY a & c (both selected -> all_selected == true!)
+    let (vis_ids, all_sel) = visible_grabber_ready_ids(&items, "alpha");
+    assert_eq!(vis_ids, vec!["a".to_string(), "c".to_string()]);
+    assert!(all_sel);
+
+    // Scoped Start Visible only returns visible selected items
+    assert_eq!(
+        visible_grabber_selected_ready_ids(&items, "alpha"),
+        vec!["a".to_string(), "c".to_string()]
+    );
+    assert!(visible_grabber_selected_ready_ids(&items, "beta").is_empty());
+
+    // Shift+Click range works forward and backward
+    let order = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+    assert_eq!(
+        compute_shift_range(&order, Some("b"), "d"),
+        vec!["b".to_string(), "c".to_string(), "d".to_string()]
+    );
+    assert_eq!(
+        compute_shift_range(&order, Some("d"), "b"),
+        vec!["b".to_string(), "c".to_string(), "d".to_string()]
+    );
+}
+
+#[test]
+fn multi_select_click_and_keyboard_focus_navigation() {
+    let ordered: Vec<String> = vec!["d1".into(), "d2".into(), "d3".into(), "d4".into()];
+    let mut selected = HashSet::new();
+    let mut anchor = None;
+
+    // Ctrl+Click d1 adds d1 and sets anchor
+    apply_multi_select_click(&mut selected, &ordered, &mut anchor, "d1", true, false);
+    assert_eq!(selected, HashSet::from(["d1".to_string()]));
+    assert_eq!(anchor.as_deref(), Some("d1"));
+
+    // Shift+Click d3 selects contiguous range d1..=d3
+    apply_multi_select_click(&mut selected, &ordered, &mut anchor, "d3", false, true);
+    assert_eq!(
+        selected,
+        HashSet::from(["d1".to_string(), "d2".to_string(), "d3".to_string()])
+    );
+
+    // Ctrl+Click d2 toggles d2 off while preserving d1 & d3
+    apply_multi_select_click(&mut selected, &ordered, &mut anchor, "d2", true, false);
+    assert_eq!(selected, HashSet::from(["d1".to_string(), "d3".to_string()]));
+
+    // Plain click clears multi-selection
+    apply_multi_select_click(&mut selected, &ordered, &mut anchor, "d4", false, false);
+    assert!(selected.is_empty());
+    assert_eq!(anchor.as_deref(), Some("d4"));
+
+    // Keyboard Up/Down stepping clamps to ends
+    assert_eq!(step_keyboard_focus(&ordered, None, "down").as_deref(), Some("d1"));
+    assert_eq!(step_keyboard_focus(&ordered, Some("d1"), "down").as_deref(), Some("d2"));
+    assert_eq!(step_keyboard_focus(&ordered, Some("d4"), "down").as_deref(), Some("d4"));
+    assert_eq!(step_keyboard_focus(&ordered, Some("d2"), "up").as_deref(), Some("d1"));
+    assert_eq!(step_keyboard_focus(&ordered, Some("d1"), "up").as_deref(), Some("d1"));
+}
+
+#[test]
+fn sparkline_dirty_key_detects_history_theme_and_glow_changes() {
+    let k1 = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 1.0);
+    let k2 = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 1.0);
+    let k_light = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], false, 1.0);
+    let k_glow = SparklineKey::from_inputs(&[0.0, 1024.0, 2048.0], true, 0.45);
+    let k_hist = SparklineKey::from_inputs(&[0.0, 1024.0, 4096.0], true, 1.0);
+
+    assert_eq!(k1, k2);
+    assert_ne!(k1, k_light);
+    assert_ne!(k1, k_glow);
+    assert_ne!(k1, k_hist);
+}
+
+#[test]
+fn flush_db_channel_waits_for_all_prior_fifo_jobs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let dir = std::env::temp_dir().join(format!(
+            "aether_app_flush_db_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test.sqlite");
+        let engine = aether_engine::AetherEngine::open(&db_path).expect("temp engine");
+        let (db_tx, mut db_rx) = mpsc::unbounded_channel::<DbJob>();
+        let db_engine = Arc::clone(&engine);
+        tokio::spawn(async move {
+            while let Some(job) = db_rx.recv().await {
+                let eng = Arc::clone(&db_engine);
+                let _ = tokio::task::spawn_blocking(move || job(&eng)).await;
+            }
+        });
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        for i in 1..=3 {
+            let c = Arc::clone(&counter);
+            let _ = db_tx.send(Box::new(move |eng| {
+                std::thread::sleep(Duration::from_millis(10));
+                if i == 3 {
+                    let _ = eng.update_settings(|s| {
+                        s.debrid_api_key = "fresh-flushed-token".into();
+                    });
+                }
+                c.store(i, Ordering::Release);
+            }));
+        }
+
+        flush_db_channel(&db_tx).await;
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            3,
+            "flush_db_channel must not return until every earlier FIFO DB job completes"
+        );
+        assert_eq!(
+            engine.get_settings().debrid_api_key,
+            "fresh-flushed-token",
+            "Queued settings write must be committed before flush_db_channel returns"
+        );
+        drop(db_tx);
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn prune_multi_selection_drops_hidden_filtered_ids() {
+    let mut selected = HashSet::from([
+        "visible-1".to_string(),
+        "hidden-by-search".to_string(),
+        "visible-2".to_string(),
+    ]);
+    let visible = HashSet::from(["visible-1", "visible-2", "visible-3"]);
+
+    assert!(prune_multi_selection(&mut selected, &visible));
+    assert_eq!(
+        selected,
+        HashSet::from(["visible-1".to_string(), "visible-2".to_string()])
+    );
+    assert!(!prune_multi_selection(&mut selected, &visible));
+}
+
+#[test]
+fn sort_downloads_filtered_orders_queued_rows_by_priority_desc_created_at_asc() {
+    let mk_dl = |id: &str, status: DownloadStatus, prio: i32, created: f64| {
+        let mut d = DownloadItem::new(
+            format!("https://example.com/{id}.bin"),
+            format!("{id}.bin"),
+            "/tmp".into(),
+        );
+        d.id = id.into();
+        d.status = status;
+        d.priority = prio;
+        d.created_at = created;
+        d
+    };
+
+    let d_done = mk_dl("done", DownloadStatus::Completed, 0, 50.0);
+    let d_dl = mk_dl("dl", DownloadStatus::Downloading, 0, 250.0);
+    let d_q1 = mk_dl("q1", DownloadStatus::Queued, 0, 100.0);
+    let d_q2 = mk_dl("q2", DownloadStatus::Queued, 0, 200.0);
+    let d_q3 = mk_dl("q3", DownloadStatus::Queued, 0, 300.0);
+    let d_q_hi = mk_dl("q_hi", DownloadStatus::Queued, 5, 400.0);
+
+    // Default "queue" view: priority DESC first (q_hi first), then Downloading, then Queued #1/#2/#3
+    // in created_at ASC order, then inactive (Completed).
+    let mut queue_list = vec![&d_q3, &d_done, &d_q2, &d_dl, &d_q1, &d_q_hi];
+    sort_downloads_filtered(&mut queue_list, "queue");
+    let queue_ids: Vec<&str> = queue_list.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(queue_ids, vec!["q_hi", "dl", "q1", "q2", "q3", "done"]);
+
+    // "active" view: Downloading first, then Queued sorted by (priority DESC, created_at ASC), then Completed
+    let mut active_list = vec![&d_q3, &d_done, &d_q2, &d_dl, &d_q1, &d_q_hi];
+    sort_downloads_filtered(&mut active_list, "active");
+    let active_ids: Vec<&str> = active_list.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(active_ids, vec!["dl", "q_hi", "q1", "q2", "q3", "done"]);
+}
+
+#[test]
+fn step_grabber_keyboard_nav_updates_anchor_and_seeds_on_shift() {
+    let ordered: Vec<String> = vec!["g1".into(), "g2".into(), "g3".into(), "g4".into()];
+    let mut focus: Option<String> = None;
+    let mut anchor: Option<String> = None;
+
+    // Plain Down moves focus and updates anchor to g1
+    assert_eq!(
+        step_grabber_keyboard_nav(&ordered, &mut focus, &mut anchor, "down", false).as_deref(),
+        Some("g1")
+    );
+    assert_eq!(focus.as_deref(), Some("g1"));
+    assert_eq!(anchor.as_deref(), Some("g1"));
+
+    // Plain Down again updates anchor to g2
+    assert_eq!(
+        step_grabber_keyboard_nav(&ordered, &mut focus, &mut anchor, "down", false).as_deref(),
+        Some("g2")
+    );
+    assert_eq!(anchor.as_deref(), Some("g2"));
+
+    // Clear anchor to simulate shift-nav starting from existing focus without prior click anchor
+    anchor = None;
+    assert_eq!(
+        step_grabber_keyboard_nav(&ordered, &mut focus, &mut anchor, "down", true).as_deref(),
+        Some("g3")
+    );
+    assert_eq!(
+        anchor.as_deref(),
+        Some("g2"),
+        "Shift+Down with unset anchor must seed anchor from previous focus"
+    );
+    assert_eq!(focus.as_deref(), Some("g3"));
+
+    // Continued Shift+Down extends range while keeping anchor fixed at g2
+    assert_eq!(
+        step_grabber_keyboard_nav(&ordered, &mut focus, &mut anchor, "down", true).as_deref(),
+        Some("g4")
+    );
+    assert_eq!(anchor.as_deref(), Some("g2"));
+    assert_eq!(focus.as_deref(), Some("g4"));
+    assert_eq!(
+        compute_shift_range(&ordered, anchor.as_deref(), focus.as_deref().unwrap()),
+        vec!["g2".to_string(), "g3".to_string(), "g4".to_string()]
+    );
+}
+
+#[test]
+fn grabber_item_matches_search_includes_error_field() {
+    let mut err_item = GrabbedItem::ready("https://example.com/locked".into(), "locked.bin".into());
+    err_item.status = "error".into();
+    err_item.error = "Cloudflare Turnstile challenge required".into();
+
+    assert!(grabber_item_matches_search(&err_item, "turnstile"));
+    assert!(!grabber_item_matches_search(&err_item, "unrelated"));
+}
+
+#[test]
+fn thumbnail_inflight_and_failed_ttl_allow_evicted_refetch_and_retry_after_ttl() {
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    let mut inflight = HashSet::new();
+    let mut failed = HashMap::new();
+    let t0 = Instant::now();
+    let url = "https://i.ytimg.com/vi/abc/hqdefault.webp";
+
+    // First reservation succeeds; duplicate inflight is deduplicated
+    assert!(try_reserve_thumbnail_fetch(&mut inflight, &mut failed, url, t0));
+    assert!(!try_reserve_thumbnail_fetch(&mut inflight, &mut failed, url, t0));
+
+    // Successful completion clears inflight (and does not mark failed), so LRU-evicted
+    // thumbnails can cleanly be re-fetched later!
+    complete_thumbnail_fetch(&mut inflight, &mut failed, url, true, t0);
+    assert!(inflight.is_empty());
+    assert!(failed.is_empty());
+    assert!(try_reserve_thumbnail_fetch(&mut inflight, &mut failed, url, t0));
+
+    // Failed fetch clears inflight and records TTL backoff
+    complete_thumbnail_fetch(&mut inflight, &mut failed, url, false, t0);
+    assert!(inflight.is_empty());
+    assert!(failed.contains_key(url));
+    assert!(!try_reserve_thumbnail_fetch(&mut inflight, &mut failed, url, t0));
+
+    // After THUMB_FAILED_TTL elapses, retry is permitted again
+    let after_ttl = t0 + THUMB_FAILED_TTL + std::time::Duration::from_secs(1);
+    assert!(try_reserve_thumbnail_fetch(&mut inflight, &mut failed, url, after_ttl));
+}
+
+#[test]
+fn decode_thumbnail_rgba_supports_png_webp_and_blocks_oversized_dimensions() {
+    // 1. Valid 2x2 PNG via tiny_skia (must not wastefully upscale)
+    let mut pixmap = tiny_skia::Pixmap::new(2, 2).unwrap();
+    pixmap.fill(tiny_skia::Color::from_rgba8(0x38, 0xbd, 0xf8, 0xff));
+    let png_bytes = pixmap.encode_png().unwrap();
+    let (w, h, rgba) = decode_thumbnail_rgba(&png_bytes).expect("valid PNG must decode");
+    assert_eq!((w, h), (2, 2));
+    assert_eq!(rgba.len(), 2 * 2 * 4);
+
+    // 2. Large 320x180 PNG must downscale cleanly to <= 176x128 preserving aspect ratio
+    let mut big_pm = tiny_skia::Pixmap::new(320, 180).unwrap();
+    big_pm.fill(tiny_skia::Color::from_rgba8(0x81, 0x8c, 0xf8, 0xff));
+    let big_png = big_pm.encode_png().unwrap();
+    let (bw, bh, brgba) = decode_thumbnail_rgba(&big_png).expect("320x180 PNG must decode");
+    assert!(bw <= 176 && bh <= 128 && bw > 0 && bh > 0);
+    assert_eq!(brgba.len(), (bw * bh * 4) as usize);
+
+    // 3. Valid minimal 1x1 lossless WebP (VP8L)
+    let webp_1x1: &[u8] = &[
+        b'R', b'I', b'F', b'F', 26, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'L',
+        13, 0, 0, 0, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xfe,
+        0x07, 0x00,
+    ];
+    let (ww, wh, wrgba) = decode_thumbnail_rgba(webp_1x1).expect("valid WebP must decode");
+    assert_eq!((ww, wh), (1, 1));
+    assert_eq!(wrgba.len(), 4);
+
+    // 4. Oversized 5000x5000 PNG IHDR bomb (> 4096 max_image_width/height) must be rejected!
+    let mut bomb_png = png_bytes.clone();
+    // IHDR width is at bytes 16..20, height at bytes 20..24 (big-endian u32)
+    bomb_png[16..20].copy_from_slice(&5000u32.to_be_bytes());
+    bomb_png[20..24].copy_from_slice(&5000u32.to_be_bytes());
+    assert!(
+        decode_thumbnail_rgba(&bomb_png).is_none(),
+        "Oversized image dimensions (>4096px) must be rejected by image::Limits"
+    );
+}
+
+#[test]
+fn format_torrent_engine_status_uses_localized_builtin_when_version_empty() {
+    let tr = Translator::new("en");
+    let engines = vec![EngineStatusRow {
+        id: "native".into(),
+        name: "Native BitTorrent (librqbit)".into(),
+        role: "Built-in".into(),
+        available: true,
+        version: String::new(),
+        install_hint: String::new(),
+    }];
+    let (_, sub, ok) = format_torrent_engine_status("native", &engines, tr);
+    assert!(ok);
+    assert!(sub.contains("built-in"));
+}

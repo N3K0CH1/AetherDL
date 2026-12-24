@@ -10,20 +10,22 @@ use tiny_skia::{
     SpreadMode, Stroke, Transform,
 };
 
+/// Exact 2× HiDPI dimensions matching the sidebar sparkline container (`212×46` logical px).
+pub const SPARKLINE_WIDTH: u32 = 424;
+pub const SPARKLINE_HEIGHT: u32 = 92;
+
 /// Render the 60-sample live speed history into a crisp HiDPI `slint::Image`.
-pub fn render_sparkline(
-    samples: &[f64],
-    dark_mode: bool,
-    glow_strength: f32,
-) -> Image {
-    let w: u32 = 400;
-    let h: u32 = 104;
+/// Passes `tiny_skia::Pixmap`'s premultiplied RGBA8 buffer straight into Slint without
+/// un-premultiplying, eliminating per-frame float conversion across all 39,008 pixels.
+pub fn render_sparkline(samples: &[f64], dark_mode: bool, glow_strength: f32) -> Image {
+    let w: u32 = SPARKLINE_WIDTH;
+    let h: u32 = SPARKLINE_HEIGHT;
     let mut pixmap = match Pixmap::new(w, h) {
         Some(p) => p,
         None => return Image::default(),
     };
 
-    let pad_x = 8.0f32;
+    let pad_x = 12.0f32;
     let pad_top = 12.0f32;
     let pad_bot = 8.0f32;
     let plot_w = w as f32 - pad_x * 2.0;
@@ -119,26 +121,19 @@ pub fn render_sparkline(
                 Point::from_xy(0.0, pad_top),
                 Point::from_xy(0.0, h as f32 - pad_bot),
                 vec![
-                    GradientStop::new(
-                        0.0,
-                        Color::from_rgba8(56, 189, 248, fill_alpha),
-                    ),
-                    GradientStop::new(
-                        0.55,
-                        Color::from_rgba8(129, 140, 248, fill_alpha / 2),
-                    ),
+                    GradientStop::new(0.0, Color::from_rgba8(56, 189, 248, fill_alpha)),
+                    GradientStop::new(0.55, Color::from_rgba8(129, 140, 248, fill_alpha / 2)),
                     GradientStop::new(1.0, Color::from_rgba8(56, 189, 248, 0)),
                 ],
                 SpreadMode::Pad,
                 Transform::identity(),
             );
             if let Some(shader) = grad {
-                let mut paint = Paint {
+                let paint = Paint {
                     shader,
                     anti_alias: true,
                     ..Paint::default()
                 };
-                paint.anti_alias = true;
                 pixmap.fill_path(
                     &fill_path,
                     &paint,
@@ -206,9 +201,9 @@ pub fn render_sparkline(
             }
         }
 
-        // Trailing active dot + halo
+        // Trailing active circular dot + halo (exact aspect ratio ensures a true circle)
         if glow_strength > 0.05
-            && let Some(halo) = PathBuilder::from_circle(last.0, last.1, 10.0)
+            && let Some(halo) = PathBuilder::from_circle(last.0, last.1, 9.5)
         {
             let mut paint = Paint {
                 anti_alias: true,
@@ -228,38 +223,25 @@ pub fn render_sparkline(
                 None,
             );
         }
-        if let Some(dot) = PathBuilder::from_circle(last.0, last.1, 4.6) {
+        if let Some(dot) = PathBuilder::from_circle(last.0, last.1, 4.5) {
             let mut paint = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
             paint.set_color(c_pink);
-            pixmap.fill_path(&dot, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
-        }
-    }
-
-    // Un-premultiply RGBA8 for Slint SharedPixelBuffer
-    let raw = pixmap.data();
-    let (chunks, _) = raw.as_chunks::<4>();
-    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-    let dst = buf.make_mut_slice();
-    for (px, chunk) in dst.iter_mut().zip(chunks) {
-        let a = chunk[3];
-        if a == 0 {
-            *px = Rgba8Pixel::new(0, 0, 0, 0);
-        } else if a == 255 {
-            *px = Rgba8Pixel::new(chunk[0], chunk[1], chunk[2], 255);
-        } else {
-            let af = a as f32 / 255.0;
-            *px = Rgba8Pixel::new(
-                ((chunk[0] as f32 / af).min(255.0)) as u8,
-                ((chunk[1] as f32 / af).min(255.0)) as u8,
-                ((chunk[2] as f32 / af).min(255.0)) as u8,
-                a,
+            pixmap.fill_path(
+                &dot,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
             );
         }
     }
-    Image::from_rgba8(buf)
+
+    // Zero-conversion handoff of tiny-skia premultiplied RGBA8 pixels straight to Slint
+    let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(pixmap.data(), w, h);
+    Image::from_rgba8_premultiplied(buf)
 }
 
 #[cfg(test)]
@@ -267,7 +249,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_sparkline_produces_non_empty_400x104_rgba_on_dark_and_light_themes() {
+    fn render_sparkline_produces_non_empty_424x92_premultiplied_rgba_on_dark_and_light_themes() {
         let samples = vec![
             0.0, 120_000.0, 850_000.0, 2_400_000.0, 5_100_000.0, 4_200_000.0, 6_800_000.0,
         ];
@@ -275,9 +257,11 @@ mod tests {
         for dark in [true, false] {
             let img = render_sparkline(&samples, dark, 1.0);
             let sz = img.size();
-            assert_eq!(sz.width, 400);
-            assert_eq!(sz.height, 104);
-            let buf = img.to_rgba8().expect("sparkline must be RGBA8 buffer");
+            assert_eq!(sz.width, SPARKLINE_WIDTH);
+            assert_eq!(sz.height, SPARKLINE_HEIGHT);
+            let buf = img
+                .to_rgba8_premultiplied()
+                .expect("sparkline must be premultiplied RGBA8 buffer");
             let non_transparent = buf.as_slice().iter().filter(|p| p.a > 0).count();
             assert!(
                 non_transparent > 500,

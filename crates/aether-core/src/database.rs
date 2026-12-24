@@ -233,6 +233,7 @@ impl Database {
             };
             conn.execute_batch(&format!(
                 "BEGIN IMMEDIATE;
+                 DROP TABLE IF EXISTS host_cooldowns_v2_mig;
                  CREATE TABLE host_cooldowns_v2_mig (
                      host_key TEXT NOT NULL,
                      route_id TEXT NOT NULL DEFAULT 'direct',
@@ -742,6 +743,29 @@ impl Database {
         Ok(total.max(0) as u64)
     }
 
+    /// Batch rolling-window sums for multiple `(host, since_ts)` pairs under a single SQLite lock.
+    pub fn sum_quota_bytes_batch(&self, queries: &[(&str, f64)]) -> Result<HashMap<String, u64>> {
+        let mut out = HashMap::with_capacity(queries.len());
+        if queries.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(SUM(bytes), 0) FROM quota_events WHERE host = ?1 AND ts >= ?2",
+        )?;
+        for &(host, since_ts) in queries {
+            let total: i64 = stmt.query_row(params![host, since_ts], |r| r.get(0))?;
+            out.insert(host.to_string(), total.max(0) as u64);
+        }
+        Ok(out)
+    }
+
+    pub fn prune_expired_cooldowns(&self, now: f64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM host_cooldowns WHERE reset_at <= ?1", params![now])?;
+        Ok(())
+    }
+
     pub fn clear_quota_events(&self, host: &str) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM quota_events WHERE host = ?1", params![host])?;
@@ -1142,5 +1166,85 @@ mod tests {
                 item.id
             );
         }
+    }
+
+    #[test]
+    fn interrupted_legacy_cooldowns_migration_recovers_cleanly() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_interrupted.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE host_cooldowns (
+                     host TEXT PRIMARY KEY,
+                     reset_at REAL NOT NULL,
+                     reason TEXT NOT NULL DEFAULT '',
+                     exact INTEGER NOT NULL DEFAULT 1
+                 );
+                 INSERT INTO host_cooldowns (host, reset_at, reason, exact)
+                 VALUES ('mega', 9999999999.0, 'HTTP 509', 1);
+                 CREATE TABLE host_cooldowns_v2_mig (
+                     host_key TEXT NOT NULL,
+                     route_id TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&db_path).unwrap();
+        let rows = db.load_active_cooldowns(1.0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "mega");
+        assert_eq!(rows[0].1, "direct");
+        assert_eq!(rows[0].3, "HTTP 509");
+    }
+
+    #[test]
+    fn settings_v21_roundtrip_and_v20_backward_compat() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("settings_v21.db");
+        let db = Database::open(&db_path).unwrap();
+
+        // Simulate legacy v2.0.0 settings row without v2.1 keys
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('max_concurrent', '6')",
+                [],
+            )
+            .unwrap();
+        }
+        let legacy = db.load_settings().unwrap();
+        assert_eq!(legacy.max_concurrent, 6);
+        assert!(legacy.close_to_tray);
+        assert!(!legacy.minimize_to_tray);
+        assert!(!legacy.delete_archive_after_extract);
+        assert_eq!(legacy.window_width, 0);
+        assert_eq!(legacy.window_height, 0);
+        assert_eq!(legacy.window_x, i32::MIN);
+        assert_eq!(legacy.window_y, i32::MIN);
+        assert!(!legacy.window_maximized);
+
+        // Save explicit v2.1 values and verify roundtrip
+        let updated = AppSettings {
+            close_to_tray: false,
+            minimize_to_tray: true,
+            delete_archive_after_extract: true,
+            window_width: 1440,
+            window_height: 900,
+            window_x: -120,
+            window_y: 80,
+            window_maximized: true,
+            ..legacy
+        };
+        db.save_settings(&updated).unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert!(!loaded.close_to_tray);
+        assert!(loaded.minimize_to_tray);
+        assert!(loaded.delete_archive_after_extract);
+        assert_eq!(loaded.window_width, 1440);
+        assert_eq!(loaded.window_height, 900);
+        assert_eq!(loaded.window_x, -120);
+        assert_eq!(loaded.window_y, 80);
+        assert!(loaded.window_maximized);
     }
 }

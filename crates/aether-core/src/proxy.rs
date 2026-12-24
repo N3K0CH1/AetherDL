@@ -2128,10 +2128,13 @@ mod tests {
         let socks_port = socks_listener.local_addr().unwrap().port();
         let captured = Arc::new(parking_lot::Mutex::new(Vec::<(u8, Vec<u8>, String)>::new()));
         let captured_srv = captured.clone();
+        let shutdown_srv = Arc::new(tokio::sync::Notify::new());
+        let shutdown_srv_task = shutdown_srv.clone();
 
         tokio::spawn(async move {
             while let Ok((mut s, _)) = socks_listener.accept().await {
                 let captured_srv = captured_srv.clone();
+                let shutdown_srv_conn = shutdown_srv_task.clone();
                 tokio::spawn(async move {
                     let mut g = [0u8; 2];
                     if s.read_exact(&mut g).await.is_err() {
@@ -2223,7 +2226,7 @@ mod tests {
                             b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=60\r\nContent-Length: 2\r\n\r\nOK",
                         )
                         .await;
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    shutdown_srv_conn.notified().await;
                 });
             }
         });
@@ -2350,6 +2353,7 @@ mod tests {
             fwd4.contains("Host: [2606:4700:4700::1111]:8080\r\n"),
             "Host header must retain IPv6 brackets: {fwd4}"
         );
+        shutdown_srv.notify_waiters();
     }
 
     #[tokio::test]
@@ -2630,7 +2634,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn relay_upstream_response_arms_timeout_only_after_upload_done_and_delivers_early_responses()
     {
         let short_timeout = Duration::from_millis(80);

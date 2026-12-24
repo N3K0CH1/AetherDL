@@ -79,7 +79,7 @@ export global Theme {
     out property <length> radius-pill:   999px;
     out property <length> card-pad:      compact-density ? 9px : 13px;
     out property <length> card-gap:      compact-density ? 7px : 10px;
-    out property <string> font-mono:     "JetBrains Mono, Cascadia Code, Consolas, monospace";
+    in-out property <string> font-mono:  "Consolas";
 
     // ── Helper Functions ──────────────────────────────────────────────────
     public pure function chip-bg(tone: string) -> color {

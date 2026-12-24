@@ -18,7 +18,9 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
 use aether_core::models::{infer_category, GrabbedItem, MediaStreamInfo};
-use aether_core::platform::{configure_async_background_command, find_binary};
+use aether_core::platform::{
+    configure_async_background_command, find_binary, kill_process_tree_async,
+};
 use aether_core::quotas::host_key_from_url;
 use aether_core::security::{
     is_internal_url, is_loopback_url, normalize_host_dots, sanitize_filename,
@@ -44,7 +46,10 @@ use crate::bencode::{
     analyze_torrent_source, read_bounded_torrent_bytes, resolve_local_torrent_path,
     MAX_MAGNET_TORRENT_BYTES,
 };
-use crate::debrid::{is_debrid_only_host, is_debrid_supported_host, unrestrict_link};
+use crate::debrid::{
+    is_debrid_only_host, is_debrid_supported_host_with_local_address,
+    unrestrict_link_with_local_address,
+};
 use crate::direct_code::resolve_file_host;
 use crate::{
     build_initial_jar, build_resolver_client, check_proxy_hop, host_matches_domain, html_unescape,
@@ -1596,22 +1601,25 @@ fn apply_media_info(item: &mut GrabbedItem, info: &Value, default_quality: &str)
 
 // ── `yt-dlp` Subprocess Analyzer (Semaphore(3), Proxy Suppression, Cookie-less Fallback) ──
 
+/// Maximum `yt-dlp` JSON stdout capture size (32 MiB).
+const MAX_YTDLP_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum `yt-dlp` stderr capture size (256 KiB).
+const MAX_YTDLP_STDERR_BYTES: usize = 256 * 1024;
+/// Maximum user `cookies.txt` size staged for `yt-dlp` (16 MiB).
+const MAX_STAGED_COOKIES_BYTES: usize = 16 * 1024 * 1024;
+
 struct TempYtdlpConfigGuard {
-    path: std::path::PathBuf,
+    path: Option<std::path::PathBuf>,
+    staged_cookies_path: Option<std::path::PathBuf>,
 }
 
 impl TempYtdlpConfigGuard {
-    fn create_proxy_config(proxy_url: &str) -> Result<Self, String> {
-        if proxy_url.contains('\n') || proxy_url.contains('\r') || proxy_url.contains('\0') {
-            return Err("Invalid control character in proxy URL".into());
-        }
+    fn write_private_temp_file(prefix: &str, ext: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
         let path = env::temp_dir().join(format!(
-            "aether-ytdlp-cfg-{}-{}.conf",
+            "{prefix}-{}-{}.{ext}",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        let escaped = proxy_url.replace('\'', "'\\''");
-        let content = format!("--proxy '{escaped}'\n");
         let write_res: std::io::Result<()> = (|| {
             use std::io::Write;
             #[cfg(unix)]
@@ -1628,30 +1636,214 @@ impl TempYtdlpConfigGuard {
                 .write(true)
                 .create_new(true)
                 .open(&path)?;
-            f.write_all(content.as_bytes())?;
+            f.write_all(bytes)?;
             f.flush()?;
             Ok(())
         })();
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&path);
-            return Err(format!("Failed writing yt-dlp proxy config: {e}"));
+            return Err(format!("Failed writing temp yt-dlp file: {e}"));
         }
         aether_core::fs_io::enforce_private_permissions(&path, false);
-        Ok(Self { path })
+        Ok(path)
+    }
+
+    fn create_proxy_config_file(proxy_url: &str) -> Result<std::path::PathBuf, String> {
+        if proxy_url.contains('\n') || proxy_url.contains('\r') || proxy_url.contains('\0') {
+            return Err("Invalid control character in proxy URL".into());
+        }
+        let escaped = proxy_url.replace('\'', "'\\''");
+        let content = format!("--proxy '{escaped}'\n");
+        Self::write_private_temp_file("aether-ytdlp-cfg", "conf", content.as_bytes())
+    }
+
+    fn stage_cookies_file(src_path: &Path) -> Result<std::path::PathBuf, String> {
+        use std::io::Read;
+        let open_path = aether_core::fs_io::win_long_fs_path(src_path);
+        let file = std::fs::File::open(&open_path)
+            .map_err(|e| format!("Failed reading cookies file: {e}"))?;
+        let mut buf = Vec::new();
+        file.take((MAX_STAGED_COOKIES_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed reading cookies file: {e}"))?;
+        if buf.len() > MAX_STAGED_COOKIES_BYTES {
+            return Err("Cookies file exceeds 16 MiB limit".into());
+        }
+        Self::write_private_temp_file("aether-ytdlp-cookies", "txt", &buf)
     }
 }
 
 impl Drop for TempYtdlpConfigGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(ref cp) = self.staged_cookies_path {
+            let _ = std::fs::remove_file(cp);
+        }
     }
 }
 
+fn firefox_fork_profile_roots(browser_id: &str) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Ok(roaming) = env::var("APPDATA") {
+            let r = PathBuf::from(roaming);
+            match browser_id {
+                "librewolf" => {
+                    out.push(r.join("librewolf"));
+                    out.push(r.join("LibreWolf"));
+                }
+                "waterfox" => out.push(r.join("Waterfox")),
+                _ => {}
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = env::var("HOME") {
+            let app_sup = PathBuf::from(home).join("Library").join("Application Support");
+            match browser_id {
+                "librewolf" => {
+                    out.push(app_sup.join("librewolf"));
+                    out.push(app_sup.join("LibreWolf"));
+                }
+                "waterfox" => out.push(app_sup.join("Waterfox")),
+                _ => {}
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(home_str) = env::var("HOME") {
+            let home = PathBuf::from(home_str);
+            let cfg = env::var("XDG_CONFIG_HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            let var = home.join(".var").join("app");
+            match browser_id {
+                "librewolf" => {
+                    out.push(cfg.join("librewolf").join("librewolf"));
+                    out.push(
+                        var.join("io.gitlab.librewolf-community")
+                            .join("config")
+                            .join("librewolf")
+                            .join("librewolf"),
+                    );
+                    out.push(home.join(".librewolf"));
+                    out.push(
+                        var.join("io.gitlab.librewolf-community")
+                            .join(".librewolf"),
+                    );
+                }
+                "waterfox" => {
+                    out.push(home.join(".waterfox"));
+                    out.push(var.join("net.waterfox.waterfox").join(".waterfox"));
+                    out.push(cfg.join("waterfox"));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn find_newest_firefox_profile_dir(roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    fn consider_dir(
+        dir: &Path,
+        best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>,
+    ) {
+        let db = dir.join("cookies.sqlite");
+        if let Ok(meta) = std::fs::metadata(&db)
+            && meta.is_file()
+        {
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+                *best = Some((mtime, dir.to_path_buf()));
+            }
+        }
+    }
+
+    fn scan_parent(
+        parent: &Path,
+        best: &mut Option<(std::time::SystemTime, std::path::PathBuf)>,
+    ) {
+        let Ok(rd) = std::fs::read_dir(parent) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if dir.is_dir() {
+                consider_dir(&dir, best);
+            }
+        }
+    }
+
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        // Handle direct profile root, child profile dirs, and `<root>/Profiles/<profile>`.
+        consider_dir(root, &mut best);
+        scan_parent(root, &mut best);
+        let profiles_sub = root.join("Profiles");
+        if profiles_sub.is_dir() {
+            scan_parent(&profiles_sub, &mut best);
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Map AetherDL's `cookies_browser` ID into a valid `yt-dlp --cookies-from-browser` value.
+///
+/// Maps Firefox forks (`librewolf`, `waterfox`) to `firefox:<profile_dir>` when a profile
+/// directory containing `cookies.sqlite` is found, or returns `None` rather than passing an
+/// unsupported browser name to `yt-dlp`.
+fn resolve_ytdlp_browser_arg_with_roots(
+    browser_id: &str,
+    fork_roots: &[std::path::PathBuf],
+) -> Option<String> {
+    let b = browser_id.trim().to_ascii_lowercase();
+    match b.as_str() {
+        "" | "none" | "file" => None,
+        "librewolf" | "waterfox" => find_newest_firefox_profile_dir(fork_roots)
+            .map(|profile_dir| format!("firefox:{}", profile_dir.to_string_lossy())),
+        _ => Some(b),
+    }
+}
+
+fn resolve_ytdlp_browser_arg(browser_id: &str) -> Option<String> {
+    let b = browser_id.trim().to_ascii_lowercase();
+    match b.as_str() {
+        "librewolf" | "waterfox" => {
+            let roots = firefox_fork_profile_roots(&b);
+            resolve_ytdlp_browser_arg_with_roots(&b, &roots)
+        }
+        _ => resolve_ytdlp_browser_arg_with_roots(&b, &[]),
+    }
+}
+
+#[cfg(test)]
 fn build_ytdlp_command(
     ytdlp_bin: &Path,
     url: &str,
     ctx: &ResolverContext,
     use_cookies: bool,
+) -> Result<(tokio::process::Command, Option<TempYtdlpConfigGuard>), String> {
+    build_ytdlp_command_with_proxy(ytdlp_bin, url, ctx, use_cookies, None)
+}
+
+fn build_ytdlp_command_with_proxy(
+    ytdlp_bin: &Path,
+    url: &str,
+    ctx: &ResolverContext,
+    use_cookies: bool,
+    proxy_override: Option<&str>,
 ) -> Result<(tokio::process::Command, Option<TempYtdlpConfigGuard>), String> {
     let mut cmd = tokio::process::Command::new(ytdlp_bin);
     configure_async_background_command(&mut cmd);
@@ -1693,11 +1885,18 @@ fn build_ytdlp_command(
     if ctx.check_proxy_required(url) {
         return Err(crate::ALWAYS_PROXY_BLOCK_MSG.to_string());
     }
-    let mut proxy_cfg_guard = None;
-    if let Some(pu) = validated_proxy {
-        let guard = TempYtdlpConfigGuard::create_proxy_config(&pu)?;
-        cmd.arg("--config-locations").arg(&guard.path);
-        proxy_cfg_guard = Some(guard);
+    let effective_proxy = match proxy_override {
+        Some(ov) if !ov.trim().is_empty() => Some(ov.to_string()),
+        _ => validated_proxy,
+    };
+    let mut guard = TempYtdlpConfigGuard {
+        path: None,
+        staged_cookies_path: None,
+    };
+    if let Some(pu) = effective_proxy {
+        let cfg_path = TempYtdlpConfigGuard::create_proxy_config_file(&pu)?;
+        cmd.arg("--config-locations").arg(&cfg_path);
+        guard.path = Some(cfg_path);
     } else {
         cmd.args(["--proxy", ""]);
         if !is_loop
@@ -1714,14 +1913,52 @@ fn build_ytdlp_command(
         let cb = ctx.settings.cookies_browser.trim().to_ascii_lowercase();
         let cf = ctx.settings.cookies_file.trim();
         if cb == "file" && !cf.is_empty() {
-            cmd.args(["--cookies", cf]);
-        } else if !cb.is_empty() && cb != "none" && cb != "file" {
-            cmd.args(["--cookies-from-browser", &cb]);
+            // Stage a 0o600 temp copy so yt-dlp NEVER overwrites/mutates the user's original cookies.txt!
+            let staged = TempYtdlpConfigGuard::stage_cookies_file(Path::new(cf))?;
+            cmd.arg("--cookies").arg(&staged);
+            guard.staged_cookies_path = Some(staged);
+        } else if let Some(browser_arg) = resolve_ytdlp_browser_arg(&cb) {
+            cmd.args(["--cookies-from-browser", &browser_arg]);
         }
     }
 
     cmd.arg("--").arg(url);
-    Ok((cmd, proxy_cfg_guard))
+    let guard_opt = if guard.path.is_some() || guard.staged_cookies_path.is_some() {
+        Some(guard)
+    } else {
+        None
+    };
+    Ok((cmd, guard_opt))
+}
+
+async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+    drain_excess: bool,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(max_bytes.min(16384));
+    let mut chunk = [0u8; 8192];
+    let mut exceeded = false;
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if !exceeded {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if n <= remaining {
+                buf.extend_from_slice(&chunk[..n]);
+            } else {
+                buf.extend_from_slice(&chunk[..remaining]);
+                exceeded = true;
+                if !drain_excess {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((buf, exceeded))
 }
 
 async fn run_ytdlp_json(
@@ -1730,20 +1967,109 @@ async fn run_ytdlp_json(
     ctx: &ResolverContext,
     use_cookies: bool,
 ) -> Result<Value, String> {
-    let (mut cmd, _proxy_cfg_guard) = build_ytdlp_command(ytdlp_bin, url, ctx, use_cookies)?;
+    let validated_proxy =
+        crate::resolve_validated_proxy(url, ctx.proxy_url.as_deref()).map_err(|_| {
+            "Invalid proxy URL configured for yt-dlp (refusing fail-open direct fallback)"
+                .to_string()
+        })?;
+    if ctx.check_proxy_required(url) {
+        return Err(crate::ALWAYS_PROXY_BLOCK_MSG.to_string());
+    }
+
+    // Relay authenticated socks5:// / socks5h:// proxies via loopback HTTP CONNECT so yt-dlp
+    // and its underlying curl/urllib stacks reliably authenticate without leaking upstream creds.
+    let mut _relay_guard: Option<aether_core::proxy::LocalSocksHttpRelay> = None;
+    let mut proxy_override: Option<String> = None;
+    if let Some(ref pu) = validated_proxy
+        && let Ok(parsed) = Url::parse(pu)
+        && matches!(parsed.scheme(), "socks5" | "socks5h")
+        && (!parsed.username().is_empty() || parsed.password().is_some())
+        && let Some(raw_host) = parsed.host_str()
+    {
+        let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+        let port = parsed.port_or_known_default().unwrap_or(1080);
+        let user = percent_decode_str(parsed.username())
+            .decode_utf8_lossy()
+            .into_owned();
+        let pass = percent_decode_str(parsed.password().unwrap_or(""))
+            .decode_utf8_lossy()
+            .into_owned();
+        let relay =
+            aether_core::proxy::LocalSocksHttpRelay::start(host.to_string(), port, user, pass)
+                .await
+            .map_err(|e| {
+                redact_err_for_ctx(
+                    &format!("Failed starting local SOCKS5 relay for yt-dlp: {e}"),
+                    ctx,
+                )
+            })?;
+        proxy_override = Some(relay.proxy_url.clone());
+        _relay_guard = Some(relay);
+    }
+
+    let (mut cmd, _temp_guard) = build_ytdlp_command_with_proxy(
+        ytdlp_bin,
+        url,
+        ctx,
+        use_cookies,
+        proxy_override.as_deref(),
+    )?;
 
     let _permit = ytdlp_semaphore()
         .acquire()
         .await
         .map_err(|_| "yt-dlp concurrency limiter closed".to_string())?;
 
-    let output = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output())
-        .await
-        .map_err(|_| "yt-dlp metadata extraction timed out".to_string())?
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to launch yt-dlp: {e}"))?;
+    let child_pid = child.id();
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture yt-dlp stdout".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture yt-dlp stderr".to_string())?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let exec_fut = async {
+        let stdout_task = read_bounded_pipe(stdout_pipe, MAX_YTDLP_STDOUT_BYTES, false);
+        let stderr_task = read_bounded_pipe(stderr_pipe, MAX_YTDLP_STDERR_BYTES, true);
+        let (out_res, err_res) = tokio::join!(stdout_task, stderr_task);
+        let (stdout_bytes, stdout_exceeded) =
+            out_res.map_err(|e| format!("Failed reading yt-dlp stdout: {e}"))?;
+        let (stderr_bytes, _) = err_res.map_err(|e| format!("Failed reading yt-dlp stderr: {e}"))?;
+        if stdout_exceeded {
+            if let Some(pid) = child_pid {
+                kill_process_tree_async(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err("yt-dlp metadata output exceeded 32 MiB limit".to_string());
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Failed waiting for yt-dlp: {e}"))?;
+        Ok((status, stdout_bytes, stderr_bytes))
+    };
+
+    let (status, stdout_bytes, stderr_bytes) =
+        match tokio::time::timeout(std::time::Duration::from_secs(45), exec_fut).await {
+            Ok(res) => res?,
+            Err(_) => {
+                if let Some(pid) = child_pid {
+                    kill_process_tree_async(pid).await;
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err("yt-dlp metadata extraction timed out".to_string());
+            }
+        };
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let msg = stderr
             .lines()
             .rev()
@@ -1752,10 +2078,17 @@ async fn run_ytdlp_json(
             .trim()
             .trim_start_matches("ERROR:")
             .trim();
-        return Err(redact_err_for_ctx(msg, ctx));
+        let mut clean = redact_err_for_ctx(msg, ctx);
+        if let Some(ref relay) = _relay_guard {
+            clean = aether_core::security::redact_proxy_secrets(
+                &clean,
+                std::slice::from_ref(&relay.auth_password),
+            );
+        }
+        return Err(clean);
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     serde_json::from_str::<Value>(stdout.trim())
         .map_err(|e| format!("Invalid yt-dlp JSON output: {e}"))
 }
@@ -2360,7 +2693,11 @@ fn analyze_data_uri(url: &str) -> Vec<GrabbedItem> {
     let rest = url
         .strip_prefix("data:")
         .or_else(|| {
-            if url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+            if url
+                .as_bytes()
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
+            {
                 Some(&url[5..])
             } else {
                 None
@@ -2554,19 +2891,21 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
         if debrid_allowed
             && (is_debrid_only_host(&url)
                 || is_file_host(&url)
-                || is_debrid_supported_host(
+                || is_debrid_supported_host_with_local_address(
                     &url,
                     &eff_ctx.settings.debrid_provider,
                     &eff_ctx.settings.debrid_api_key,
                     deb_proxy.as_deref(),
+                    eff_ctx.local_address.as_deref(),
                 )
                 .await
                     == Some(true))
-            && let Some(deb_item) = unrestrict_link(
+            && let Some(deb_item) = unrestrict_link_with_local_address(
                 &eff_ctx.settings.debrid_provider,
                 &eff_ctx.settings.debrid_api_key,
                 &url,
                 deb_proxy.as_deref(),
+                eff_ctx.local_address.as_deref(),
             )
             .await
                 && deb_item.status == "ready" {
@@ -2661,11 +3000,12 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                             l.contains("quota") || l.contains("bandwidth")
                         });
                     if all_quota_err
-                        && let Some(deb) = unrestrict_link(
+                        && let Some(deb) = unrestrict_link_with_local_address(
                             &eff_ctx.settings.debrid_provider,
                             &eff_ctx.settings.debrid_api_key,
                             &url,
                             deb_proxy.as_deref(),
+                            eff_ctx.local_address.as_deref(),
                         )
                         .await
                             && deb.status == "ready" {
@@ -2674,11 +3014,12 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
                     return mega_items;
                 }
                 Err(NetError::MegaQuotaExceeded { .. }) if debrid_allowed => {
-                    if let Some(deb) = unrestrict_link(
+                    if let Some(deb) = unrestrict_link_with_local_address(
                         &eff_ctx.settings.debrid_provider,
                         &eff_ctx.settings.debrid_api_key,
                         &url,
                         deb_proxy.as_deref(),
+                        eff_ctx.local_address.as_deref(),
                     )
                     .await
                         && deb.status == "ready" {
@@ -2897,19 +3238,21 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
         Err(e) => {
             // Unreachable server: try Debrid if supported, else return clean error
             if debrid_allowed
-                && is_debrid_supported_host(
+                && is_debrid_supported_host_with_local_address(
                     &url,
                     &eff_ctx.settings.debrid_provider,
                     &eff_ctx.settings.debrid_api_key,
                     deb_proxy.as_deref(),
+                    eff_ctx.local_address.as_deref(),
                 )
                 .await
                     == Some(true)
-                && let Some(deb_item) = unrestrict_link(
+                && let Some(deb_item) = unrestrict_link_with_local_address(
                     &eff_ctx.settings.debrid_provider,
                     &eff_ctx.settings.debrid_api_key,
                     &url,
                     deb_proxy.as_deref(),
+                    eff_ctx.local_address.as_deref(),
                 )
                 .await
                     && deb_item.status == "ready" {
@@ -3033,22 +3376,24 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
 
     // Step 15a: Debrid fast-path for supported non-hardcoded hosters
     let debrid_match = if debrid_allowed {
-        is_debrid_supported_host(
+        is_debrid_supported_host_with_local_address(
             &url,
             &eff_ctx.settings.debrid_provider,
             &eff_ctx.settings.debrid_api_key,
             deb_proxy.as_deref(),
+            eff_ctx.local_address.as_deref(),
         )
         .await
     } else {
         Some(false)
     };
     if debrid_allowed && debrid_match == Some(true)
-        && let Some(deb_item) = unrestrict_link(
+        && let Some(deb_item) = unrestrict_link_with_local_address(
             &eff_ctx.settings.debrid_provider,
             &eff_ctx.settings.debrid_api_key,
             &url,
             deb_proxy.as_deref(),
+            eff_ctx.local_address.as_deref(),
         )
         .await
             && deb_item.status == "ready" {
@@ -3084,11 +3429,12 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
         if p.status_code >= 400 {
             let can_verify = matches!(p.status_code, 401 | 403 | 429 | 503);
             if can_verify && debrid_allowed && debrid_match.is_none()
-                && let Some(deb_item) = unrestrict_link(
+                && let Some(deb_item) = unrestrict_link_with_local_address(
                     &eff_ctx.settings.debrid_provider,
                     &eff_ctx.settings.debrid_api_key,
                     &url,
                     deb_proxy.as_deref(),
+                    eff_ctx.local_address.as_deref(),
                 )
                 .await
                     && deb_item.status == "ready" {
@@ -3110,11 +3456,12 @@ async fn analyze_url_impl(raw_url: &str, ctx: &ResolverContext) -> Vec<GrabbedIt
 
         if p.is_html {
             if debrid_allowed && debrid_match.is_none()
-                && let Some(deb_item) = unrestrict_link(
+                && let Some(deb_item) = unrestrict_link_with_local_address(
                     &eff_ctx.settings.debrid_provider,
                     &eff_ctx.settings.debrid_api_key,
                     &url,
                     deb_proxy.as_deref(),
+                    eff_ctx.local_address.as_deref(),
                 )
                 .await
                     && deb_item.status == "ready" {
@@ -3587,7 +3934,7 @@ mod tests {
             "proxy URL/credentials must NEVER appear in yt-dlp argv: {args:?}"
         );
         let guard = guard_opt.expect("proxied yt-dlp command must create temp config guard");
-        let cfg_path = guard.path.clone();
+        let cfg_path = guard.path.clone().expect("proxy config path should be set");
         assert!(args.contains(&"--config-locations".to_string()));
         assert!(args.contains(&cfg_path.to_string_lossy().into_owned()));
 
@@ -4025,6 +4372,187 @@ mod tests {
             mega_api_items[0].error.contains("Always-Proxy"),
             "Step 7 MEGA must block when MEGA_API_URL requires proxy, got: {}",
             mega_api_items[0].error
+        );
+    }
+
+    #[tokio::test]
+    async fn multibyte_utf8_input_never_panics_in_analyze_data_uri_or_analyze_url() {
+        // Multi-byte UTF-8 inputs whose byte offset 5 falls mid-codepoint (must NEVER panic!)
+        for input in ["äöü🔥abc", "äöü🔥", "🔥äöüdata:text/plain,x", "日本語テスト"] {
+            let data_items = analyze_data_uri(input);
+            assert_eq!(data_items.len(), 1);
+            assert_eq!(data_items[0].engine, "data");
+
+            let ctx = ResolverContext {
+                allow_magnet_cache: false,
+                ..Default::default()
+            };
+            let _ = analyze_url(input, &ctx).await;
+        }
+
+        // Case-insensitive DATA: URI still parses cleanly
+        let upper_data = analyze_data_uri("DATA:text/plain;base64,SGVsbG8=");
+        assert_eq!(upper_data.len(), 1);
+        assert_eq!(upper_data[0].size_bytes, 5);
+        assert_eq!(upper_data[0].filename, "embedded_data.txt");
+    }
+
+    #[test]
+    fn ytdlp_stages_0600_temp_cookies_copy_maps_firefox_forks_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig_cookies = dir.path().join("cookies.txt");
+        let original_body = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tSECRET\n";
+        std::fs::write(&orig_cookies, original_body).unwrap();
+
+        let mut ctx = ResolverContext::default();
+        ctx.settings.cookies_browser = "file".into();
+        ctx.settings.cookies_file = orig_cookies.to_string_lossy().into_owned();
+
+        let (cmd, guard_opt) = build_ytdlp_command(
+            Path::new("yt-dlp"),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &ctx,
+            true,
+        )
+        .unwrap();
+        let guard = guard_opt.expect("cookies_file must create RAII temp staging guard");
+        let staged_path = guard
+            .staged_cookies_path
+            .clone()
+            .expect("staged_cookies_path must be populated");
+        assert_ne!(
+            staged_path, orig_cookies,
+            "yt-dlp must receive staged temp copy, NEVER the original cookies.txt path"
+        );
+        assert_eq!(std::fs::read_to_string(&staged_path).unwrap(), original_body);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&staged_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "staged cookies.txt copy must be mode 0o600");
+        }
+
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--cookies" && w[1] == staged_path.to_string_lossy()),
+            "expected staged --cookies path in {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == orig_cookies.to_string_lossy().as_ref()),
+            "original cookies.txt path must never be passed directly to yt-dlp"
+        );
+
+        // Simulated yt-dlp mutation of staged copy never touches original cookies.txt
+        std::fs::write(&staged_path, "MUTATED_BY_YTDLP").unwrap();
+        assert_eq!(std::fs::read_to_string(&orig_cookies).unwrap(), original_body);
+
+        drop(guard);
+        assert!(!staged_path.exists(), "Drop must delete staged temp cookies file");
+        assert!(orig_cookies.exists(), "Original cookies.txt must remain intact");
+
+        // LibreWolf & Waterfox profile mapping -> firefox:<profile_dir>
+        let lw_root = dir.path().join("librewolf");
+        let prof_dir = lw_root.join("abcd1234.default-default");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::write(prof_dir.join("cookies.sqlite"), b"sqlite-stub").unwrap();
+
+        let mapped_lw = resolve_ytdlp_browser_arg_with_roots("librewolf", std::slice::from_ref(&lw_root))
+            .expect("librewolf profile must resolve");
+        assert_eq!(mapped_lw, format!("firefox:{}", prof_dir.to_string_lossy()));
+
+        let wf_root = dir.path().join("Waterfox");
+        let wf_prof = wf_root.join("Profiles").join("xyz.default-release");
+        std::fs::create_dir_all(&wf_prof).unwrap();
+        std::fs::write(wf_prof.join("cookies.sqlite"), b"sqlite-stub").unwrap();
+        let mapped_wf = resolve_ytdlp_browser_arg_with_roots("waterfox", std::slice::from_ref(&wf_root))
+            .expect("waterfox Profiles/ subdir must resolve");
+        assert_eq!(mapped_wf, format!("firefox:{}", wf_prof.to_string_lossy()));
+
+        // Missing fork profile returns None (never passes invalid "librewolf" / "waterfox")
+        let empty_dir = dir.path().join("missing");
+        assert_eq!(
+            resolve_ytdlp_browser_arg_with_roots("librewolf", std::slice::from_ref(&empty_dir)),
+            None
+        );
+        assert_eq!(
+            resolve_ytdlp_browser_arg_with_roots("waterfox", std::slice::from_ref(&empty_dir)),
+            None
+        );
+        assert_eq!(
+            resolve_ytdlp_browser_arg_with_roots("firefox", &[]),
+            Some("firefox".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_pipe_caps_oversized_stdout_and_drains_stderr() {
+        let payload = vec![b'A'; 1024];
+        let (buf, exceeded) = read_bounded_pipe(&payload[..], 256, false).await.unwrap();
+        assert!(exceeded);
+        assert_eq!(buf.len(), 256);
+
+        let (buf_ok, exceeded_ok) = read_bounded_pipe(&payload[..], 2048, false).await.unwrap();
+        assert!(!exceeded_ok);
+        assert_eq!(buf_ok.len(), 1024);
+
+        let (err_buf, err_exceeded) = read_bounded_pipe(&payload[..], 128, true).await.unwrap();
+        assert!(err_exceeded);
+        assert_eq!(err_buf.len(), 128);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_ytdlp_json_relays_authenticated_socks5_and_strips_ipv6_brackets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_ytdlp = dir.path().join("fake-ytdlp");
+        let capture_file = dir.path().join("captured_cfg.txt");
+        let script = format!(
+            "#!/bin/sh\n\
+             cfg=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--config-locations\" ]; then\n\
+                 cfg=\"$2\"\n\
+                 shift 2\n\
+                 continue\n\
+               fi\n\
+               shift\n\
+             done\n\
+             if [ -n \"$cfg\" ] && [ -f \"$cfg\" ]; then\n\
+               cat \"$cfg\" > \"{}\"\n\
+             fi\n\
+             printf '{{\"title\":\"relayed\"}}'\n",
+            capture_file.display()
+        );
+        std::fs::write(&fake_ytdlp, script).unwrap();
+        std::fs::set_permissions(&fake_ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ctx = ResolverContext {
+            proxy_url: Some("socks5h://myuser:s3cr3t%21@[::1]:1080".into()),
+            ..Default::default()
+        };
+        let val = run_ytdlp_json(&fake_ytdlp, "https://example.com/watch?v=1", &ctx, false)
+            .await
+            .expect("run_ytdlp_json should succeed with relayed authenticated socks5h proxy");
+        assert_eq!(val["title"], "relayed");
+
+        let cfg_text = std::fs::read_to_string(&capture_file).unwrap();
+        assert!(
+            cfg_text.contains("--proxy 'http://aether:") && cfg_text.contains("@127.0.0.1:"),
+            "authenticated socks5h proxy must be relayed via LocalSocksHttpRelay, saw: {cfg_text:?}"
+        );
+        assert!(
+            !cfg_text.contains("socks5h://")
+                && !cfg_text.contains("myuser")
+                && !cfg_text.contains("s3cr3t"),
+            "upstream SOCKS5 credentials must never appear in yt-dlp config file, saw: {cfg_text:?}"
         );
     }
 }

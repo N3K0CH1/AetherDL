@@ -188,26 +188,36 @@ pub fn format_media_duration(secs: u64) -> String {
     }
 }
 
-/// Human-friendly engine label matching AetherDL v1.8.14 conventions.
-pub fn engine_display_label(item: &DownloadItem) -> String {
+/// Localized human-friendly engine display label.
+pub fn engine_display_label(item: &DownloadItem, tr: Translator) -> String {
     match item.engine.as_str() {
         "http" => {
             if item.quality_label == "Debrid Direct"
                 || item.package_name.starts_with("Debrid (")
             {
-                "Debrid Multi-Chunk".into()
+                tr.t_or("engine.debrid_multichunk", "Debrid Multi-Chunk")
             } else if item.supports_range || item.chunks.len() > 1 {
-                "Multi-Chunk HTTP".into()
+                tr.t_or("engine.http_multichunk", "Multi-Chunk HTTP")
             } else {
-                "HTTP Stream".into()
+                tr.t_or("engine.http_stream", "HTTP Stream")
             }
         }
-        "torrent" => "BitTorrent Engine".into(),
-        "mega" => "Native MEGA AES-CTR".into(),
-        "ytdlp" => "yt-dlp Media Engine".into(),
-        "ftp" | "ftps" => "FTP / FTPS Engine".into(),
-        "data" => "Data URI Decoder".into(),
-        "webkit" => "Browser Capture Stream".into(),
+        "torrent" => {
+            if item.quality_label.to_ascii_lowercase().contains("rpc")
+                || item.quality_label.to_ascii_lowercase().contains("qbittorrent")
+                || item.quality_label.to_ascii_lowercase().contains("transmission")
+                || item.quality_label.to_ascii_lowercase().contains("aria2")
+            {
+                tr.t_or("engine.torrent_rpc", "BitTorrent RPC Engine")
+            } else {
+                tr.t_or("engine.torrent_native", "Native BitTorrent (librqbit)")
+            }
+        }
+        "mega" => tr.t_or("engine.mega", "Native MEGA AES-CTR"),
+        "ytdlp" => tr.t_or("engine.ytdlp", "yt-dlp Media Engine"),
+        "ftp" | "ftps" => tr.t_or("engine.ftp", "FTP / FTPS Engine"),
+        "data" => tr.t_or("engine.data_uri", "Data URI Decoder"),
+        "webkit" => tr.t_or("engine.browser_stream", "Browser Capture Stream"),
         other => other.to_string(),
     }
 }
@@ -284,9 +294,12 @@ pub fn format_timestamp_local(ts_opt: Option<f64>) -> String {
 }
 
 /// Convert a domain [`DownloadItem`] into a Slint [`DownloadRow`].
+#[allow(clippy::too_many_arguments)]
 pub fn download_item_to_row(
     item: &DownloadItem,
     inspected_id: Option<&str>,
+    is_multi_selected: bool,
+    is_kb_focused: bool,
     confirm_cancel_id: Option<&str>,
     queue_rank: Option<usize>,
     now_unix: f64,
@@ -306,7 +319,7 @@ pub fn download_item_to_row(
     } else if item.total_bytes > 0 {
         format!("{}%", (progress * 100.0).floor().clamp(0.0, 100.0) as i32)
     } else if item.is_live && item.status == DownloadStatus::Downloading {
-        "LIVE".to_string()
+        tr.t_or("dl.badge_live", "LIVE")
     } else if item.downloaded_bytes > 0 {
         format_bytes(item.downloaded_bytes)
     } else {
@@ -410,6 +423,8 @@ pub fn download_item_to_row(
         String::new()
     };
 
+    // Avoid duplicating `↑ <upload_speed>` inside torrent_meta when `speed_text` already
+    // displays the live upload speed during `Seeding`.
     let torrent_meta = if item.engine == "torrent"
         && (item.seeders > 0
             || item.peers > 0
@@ -417,16 +432,24 @@ pub fn download_item_to_row(
             || item.share_ratio > 0.0
             || item.status == DownloadStatus::Seeding)
     {
-        tr.fmt_or(
-            "inspector.swarm_stats",
-            "Seeders: {seeders} • Peers: {peers} • ↑ {upload} • Ratio {ratio}",
+        let swarm_short = tr.fmt_or(
+            "dl.card.swarm_short",
+            "S: {seeders} P: {peers}",
             &[
                 ("seeders", &item.seeders.to_string()),
                 ("peers", &item.peers.to_string()),
-                ("upload", &format_speed(item.upload_bps)),
-                ("ratio", &format!("{:.2}", item.share_ratio)),
             ],
-        )
+        );
+        let ratio_str = tr.fmt_or(
+            "dl.card.ratio",
+            "Ratio {ratio}",
+            &[("ratio", &format!("{:.2}", item.share_ratio))],
+        );
+        if item.status == DownloadStatus::Seeding || item.upload_bps <= 0.5 {
+            format!("{swarm_short} • {ratio_str}")
+        } else {
+            format!("{swarm_short} • ↑ {} • {ratio_str}", format_speed(item.upload_bps))
+        }
     } else {
         String::new()
     };
@@ -447,9 +470,9 @@ pub fn download_item_to_row(
         }
         if item.is_live {
             parts.push(if item.live_from_start {
-                "LIVE (From Start)".into()
+                tr.t_or("dl.badge_live_from_start", "LIVE • From Start")
             } else {
-                "LIVE".into()
+                tr.t_or("dl.badge_live", "LIVE")
             });
         }
         parts.join(" • ")
@@ -473,7 +496,7 @@ pub fn download_item_to_row(
         save_dir: SharedString::from(&item.save_dir),
         dest_path: SharedString::from(dest_path),
         engine: SharedString::from(&item.engine),
-        engine_label: SharedString::from(engine_display_label(item)),
+        engine_label: SharedString::from(engine_display_label(item, tr)),
         quality_label: SharedString::from(&item.quality_label),
         category: SharedString::from(&item.category),
         status: SharedString::from(item.status.as_str()),
@@ -501,6 +524,8 @@ pub fn download_item_to_row(
         completed_at_text: SharedString::from(format_timestamp_local(item.completed_at)),
         chunks: ModelRc::new(VecModel::from(chunks_vec)),
         is_selected: inspected_id == Some(item.id.as_str()),
+        is_multi_selected,
+        is_kb_focused,
         confirm_cancel: confirm_cancel_id == Some(item.id.as_str()),
     }
 }
@@ -514,6 +539,8 @@ pub fn grabbed_items_to_rows(
     collapsed_pkgs: &HashSet<String>,
     search_query: &str,
     default_download_dir: &str,
+    thumbnails: &HashMap<String, slint::Image>,
+    kb_focused_id: Option<&str>,
     tr: Translator,
 ) -> Vec<GrabbedRow> {
     let q = search_query.trim().to_ascii_lowercase();
@@ -596,6 +623,9 @@ pub fn grabbed_items_to_rows(
                 status: SharedString::from("ready"),
                 error: SharedString::default(),
                 selected: ready_count > 0 && selected_count == ready_count,
+                is_kb_focused: false,
+                thumbnail: slint::Image::default(),
+                has_thumbnail: false,
                 is_pkg_header: true,
                 pkg_collapsed: collapsed,
                 pkg_count: group.len() as i32,
@@ -620,12 +650,24 @@ pub fn grabbed_items_to_rows(
 
             if !collapsed {
                 for g in group {
-                    out.push(grabbed_item_to_row(g, default_download_dir, tr));
+                    out.push(grabbed_item_to_row(
+                        g,
+                        default_download_dir,
+                        thumbnails,
+                        kb_focused_id,
+                        tr,
+                    ));
                 }
             }
         } else if let Some(single) = group.into_iter().next() {
             // Single-item packages render flat without a package header
-            out.push(grabbed_item_to_row(single, default_download_dir, tr));
+            out.push(grabbed_item_to_row(
+                single,
+                default_download_dir,
+                thumbnails,
+                kb_focused_id,
+                tr,
+            ));
         }
     }
     out
@@ -634,6 +676,8 @@ pub fn grabbed_items_to_rows(
 fn grabbed_item_to_row(
     g: &GrabbedItem,
     default_download_dir: &str,
+    thumbnails: &HashMap<String, slint::Image>,
+    kb_focused_id: Option<&str>,
     tr: Translator,
 ) -> GrabbedRow {
     let size_text = if g.size_bytes > 0 {
@@ -697,6 +741,14 @@ fn grabbed_item_to_row(
         .map(SharedString::from)
         .collect();
 
+    let (thumbnail, has_thumbnail) = if !g.thumbnail.is_empty()
+        && let Some(img) = thumbnails.get(&g.thumbnail)
+    {
+        (img.clone(), true)
+    } else {
+        (slint::Image::default(), false)
+    };
+
     GrabbedRow {
         id: SharedString::from(&g.id),
         url: SharedString::from(&g.url),
@@ -708,6 +760,9 @@ fn grabbed_item_to_row(
         status: SharedString::from(&g.status),
         error: SharedString::from(&g.error),
         selected: g.selected,
+        is_kb_focused: kb_focused_id == Some(g.id.as_str()),
+        thumbnail,
+        has_thumbnail,
         is_pkg_header: false,
         pkg_collapsed: false,
         pkg_count: 1,
@@ -936,9 +991,11 @@ pub fn proxy_ui_to_row(
     } else if !p.enabled {
         tr.t_or("proxy.row.disabled", "Disabled")
     } else if p.quarantined {
-        format!(
-            "Cooldown {}",
-            format_duration_short(p.quarantine_remaining.ceil().max(1.0) as u64)
+        let time_str = format_duration_short(p.quarantine_remaining.ceil().max(1.0) as u64);
+        tr.fmt_or(
+            "proxy.cooldown_prefix",
+            "Cooldown {time}",
+            &[("time", &time_str)],
         )
     } else if p.last_ok_at > 0.0 {
         match (!p.last_ip.is_empty(), p.last_latency_ms) {
@@ -986,22 +1043,56 @@ pub fn engine_status_to_row(e: &EngineStatusRow) -> EngineRow {
     }
 }
 
-/// Convert [`UpdateItemRow`] into Slint [`UpdateRow`].
+/// Convert [`UpdateItemRow`] into Slint [`UpdateRow`] with accurate `"installed"`,
+/// `"update_available"`, and `"missing"` status chips & contextual action button labels.
 pub fn update_item_to_row(u: &UpdateItemRow, tr: Translator) -> UpdateRow {
-    let status_label = match u.status.as_str() {
-        "up_to_date" => tr.t_or("updater.up_to_date", "Up to date"),
-        "update_available" => tr.t_or("updater.update_avail_chip", "Update available"),
-        "not_installed" => tr.t_or("updater.not_installed", "Not installed"),
-        "bundled" => tr.t_or("updater.bundled_chip", "Bundled"),
-        "error" => tr.t_or("updater.check_failed", "Check failed"),
-        other => other.to_string(),
+    let (status_label, status_tone) = match u.status.as_str() {
+        "installed" => (tr.t_or("updater.tool_installed", "Installed"), "emerald"),
+        "up_to_date" => (tr.t_or("updater.up_to_date", "Up to date"), "emerald"),
+        "update_available" => (
+            tr.t_or("updater.tool_update_available", "Update Available"),
+            "amber",
+        ),
+        "missing" | "not_installed" => {
+            (tr.t_or("updater.tool_missing", "Not Installed"), "amber")
+        }
+        "bundled" => (tr.t_or("updater.bundled_chip", "Bundled"), "emerald"),
+        "error" => (tr.t_or("updater.check_failed", "Check failed"), "rose"),
+        other => (other.to_string(), "neutral"),
+    };
+    let current_ver = if u.current_version.is_empty() {
+        tr.t_or("updater.not_installed", "Not installed")
+    } else {
+        tr.fmt_or(
+            "updater.current_ver",
+            "Current: {ver}",
+            &[("ver", &u.current_version)],
+        )
+    };
+    let latest_ver = if u.latest_version.is_empty() {
+        String::new()
+    } else {
+        tr.fmt_or(
+            "updater.latest_ver",
+            "Latest: {ver}",
+            &[("ver", &u.latest_version)],
+        )
+    };
+    let action_label = if u.name.eq_ignore_ascii_case("AetherDL") {
+        tr.t_or("updater.btn_download_app", "Download Update")
+    } else if u.name.eq_ignore_ascii_case("yt-dlp") {
+        tr.t_or("updater.btn_update_ytdlp", "Update yt-dlp")
+    } else {
+        tr.t_or("updater.update_btn", "Update")
     };
     UpdateRow {
         name: SharedString::from(&u.name),
         role: SharedString::from(&u.role),
-        current_version: SharedString::from(&u.current_version),
-        latest_version: SharedString::from(&u.latest_version),
+        current_version: SharedString::from(current_ver),
+        latest_version: SharedString::from(latest_ver),
         status: SharedString::from(status_label),
+        status_tone: SharedString::from(status_tone),
+        action_label: SharedString::from(action_label),
         update_available: u.update_available,
         error: SharedString::from(&u.error),
     }
@@ -1183,6 +1274,9 @@ pub fn settings_to_slint(s: &AppSettings) -> SettingsState {
         reconnect_enabled: s.reconnect_enabled,
         reconnect_command: SharedString::from(&s.reconnect_command),
         reconnect_wait_for_active: s.reconnect_wait_for_active,
+        close_to_tray: s.close_to_tray,
+        minimize_to_tray: s.minimize_to_tray,
+        delete_archive_after_extract: s.delete_archive_after_extract,
     }
 }
 
@@ -1476,6 +1570,8 @@ pub fn build_context_menu_for_download(
             items.push(ctx_item("force_start", tr.t_or("ctx.force_start", "Force Start Immediately"), "", false, false));
         }
         DownloadStatus::Queued => {
+            items.push(ctx_item("move_up", tr.t_or("dl.move_up", "Move Up"), "", false, false));
+            items.push(ctx_item("move_down", tr.t_or("dl.move_down", "Move Down"), "", false, false));
             items.push(ctx_item("move_top", tr.t_or("ctx.move_top", "Move to Top of Queue"), "", false, false));
             items.push(ctx_item("force_start", tr.t_or("ctx.force_start", "Force Start Immediately"), "", false, false));
             items.push(ctx_item("pause", tr.t_or("ctx.pause_transfer", "Pause Transfer"), "", false, false));
@@ -1698,7 +1794,7 @@ pub fn compute_settings_search_matches(query: &str, tr: Translator) -> SettingsS
 
     SettingsSearchMatches {
         appearance: matches_card(
-            "appearance interface language locale i18n english deutsch spanish french theme dark obsidian light pearl glow intensity neon aura card density comfortable compact desktop notifications live speed sparkline graph",
+            "appearance interface language locale i18n english deutsch spanish french theme dark obsidian light pearl glow intensity neon aura card density comfortable compact desktop notifications live speed sparkline graph system tray close to tray minimize to tray background",
             &[
                 "settings.appearance.title",
                 "settings.language.title",
@@ -1708,15 +1804,18 @@ pub fn compute_settings_search_matches(query: &str, tr: Translator) -> SettingsS
                 "menu.view.density",
                 "settings.notifications.title",
                 "settings.sparkline.title",
+                "settings.tray.close_to_tray",
+                "settings.tray.minimize_to_tray",
             ],
         ),
         storage: matches_card(
-            "storage extraction default download directory folder path browse auto extract unpack zip tar 7z rar archive",
+            "storage extraction default download directory folder path browse auto extract unpack zip tar 7z rar archive delete archive after extraction remove cleanup",
             &[
                 "settings.storage.title",
                 "settings.storage.dir_label",
                 "menu.downloads.auto_extract",
                 "settings.storage.extract_sub",
+                "settings.extract.delete_after",
             ],
         ),
         speed: matches_card(
@@ -1912,7 +2011,11 @@ pub fn preview_batch_pattern(pattern: &str, tr: Translator) -> (Vec<String>, usi
         );
     }
     let preview: Vec<String> = expanded.into_iter().take(6).collect();
-    let hint = format!("Ready to generate {total} URL(s).");
+    let hint = tr.fmt_or(
+        "modal.batch.ready_count",
+        "Ready to generate {count} URL(s).",
+        &[("count", &total.to_string())],
+    );
     (preview, total, hint)
 }
 
@@ -2225,18 +2328,19 @@ mod tests {
             ChunkState { id: 1, start: 500, end: 999, current: 500 },
         ];
 
-        let row = download_item_to_row(&item, Some(&item.id), None, None, 1000.0, tr);
+        let row = download_item_to_row(&item, Some(&item.id), false, false, None, None, 1000.0, tr);
         assert_eq!(row.engine_label.as_str(), "Multi-Chunk HTTP");
         assert!(row.is_selected);
         assert_eq!(row.percent_text.as_str(), "50%");
         assert_eq!(row.active_chunks, 1);
         assert_eq!(row.chunks.row_count(), 2);
 
-        // Verify all engine display labels
+        // Verify all localized engine display labels
         for (eng, range, qual, expected) in [
             ("http", false, "Original", "HTTP Stream"),
             ("http", true, "Debrid Direct", "Debrid Multi-Chunk"),
-            ("torrent", true, "BitTorrent", "BitTorrent Engine"),
+            ("torrent", true, "BitTorrent", "Native BitTorrent (librqbit)"),
+            ("torrent", true, "qBittorrent RPC", "BitTorrent RPC Engine"),
             ("mega", true, "MEGA Encrypted", "Native MEGA AES-CTR"),
             ("ytdlp", false, "1080p", "yt-dlp Media Engine"),
             ("ftp", false, "Original", "FTP / FTPS Engine"),
@@ -2248,13 +2352,92 @@ mod tests {
             d.engine = eng.into();
             d.supports_range = range;
             d.quality_label = qual.into();
-            assert_eq!(engine_display_label(&d), expected);
+            assert_eq!(engine_display_label(&d, tr), expected);
         }
+
+        // Verify seeding torrent does NOT duplicate upload speed inside torrent_meta
+        let mut seed_item = item.clone();
+        seed_item.engine = "torrent".into();
+        seed_item.status = DownloadStatus::Seeding;
+        seed_item.seeders = 84;
+        seed_item.peers = 19;
+        seed_item.upload_bps = 6_500_000.0;
+        seed_item.share_ratio = 1.42;
+        let seed_row = download_item_to_row(&seed_item, None, false, false, None, None, 1000.0, tr);
+        assert!(seed_row.speed_text.as_str().contains("↑"));
+        assert!(!seed_row.torrent_meta.as_str().contains("↑"));
+        assert!(seed_row.torrent_meta.as_str().contains("S: 84 P: 19"));
+        assert!(seed_row.torrent_meta.as_str().contains("Ratio 1.42"));
+    }
+
+    #[test]
+    fn update_item_to_row_maps_installed_missing_and_update_available_chips_and_actions() {
+        let tr = Translator::new("en");
+        let app_row = update_item_to_row(
+            &UpdateItemRow {
+                name: "AetherDL".into(),
+                role: "App".into(),
+                current_version: "2.0.0".into(),
+                latest_version: "2.1.0".into(),
+                status: "update_available".into(),
+                update_available: true,
+                error: String::new(),
+            },
+            tr,
+        );
+        assert_eq!(app_row.status.as_str(), "Update Available");
+        assert_eq!(app_row.status_tone.as_str(), "amber");
+        assert_eq!(app_row.action_label.as_str(), "Download Update");
+
+        let ytdlp_row = update_item_to_row(
+            &UpdateItemRow {
+                name: "yt-dlp".into(),
+                role: "Media".into(),
+                current_version: "2026.01.01".into(),
+                latest_version: "2026.12.01".into(),
+                status: "update_available".into(),
+                update_available: true,
+                error: String::new(),
+            },
+            tr,
+        );
+        assert_eq!(ytdlp_row.action_label.as_str(), "Update yt-dlp");
+
+        let missing_row = update_item_to_row(
+            &UpdateItemRow {
+                name: "ffmpeg".into(),
+                role: "Muxer".into(),
+                current_version: String::new(),
+                latest_version: String::new(),
+                status: "missing".into(),
+                update_available: false,
+                error: String::new(),
+            },
+            tr,
+        );
+        assert_eq!(missing_row.status.as_str(), "Not Installed");
+        assert_eq!(missing_row.status_tone.as_str(), "amber");
+
+        let installed_row = update_item_to_row(
+            &UpdateItemRow {
+                name: "ffmpeg".into(),
+                role: "Muxer".into(),
+                current_version: "7.1".into(),
+                latest_version: String::new(),
+                status: "installed".into(),
+                update_available: false,
+                error: String::new(),
+            },
+            tr,
+        );
+        assert_eq!(installed_row.status.as_str(), "Installed");
+        assert_eq!(installed_row.status_tone.as_str(), "emerald");
     }
 
     #[test]
     fn grabbed_items_group_packages_and_collapse_correctly() {
         let tr = Translator::new("en");
+        let empty_thumbs = HashMap::new();
         let mut g1 = GrabbedItem::ready("https://a.test/1.rar".into(), "part1.rar".into());
         g1.package_name = "ReleasePack".into();
         g1.size_bytes = 1024 * 1024;
@@ -2272,7 +2455,7 @@ mod tests {
         let items = vec![g1, g2, solo];
 
         // Expanded: 1 header + 2 children + 1 flat solo = 4 rows
-        let rows_exp = grabbed_items_to_rows(&items, &HashSet::new(), "", "/dl", tr);
+        let rows_exp = grabbed_items_to_rows(&items, &HashSet::new(), "", "/dl", &empty_thumbs, None, tr);
         assert_eq!(rows_exp.len(), 4);
         assert!(rows_exp[0].is_pkg_header);
         assert_eq!(rows_exp[0].pkg_count, 2);
@@ -2286,7 +2469,7 @@ mod tests {
         // Collapsed: 1 header + 1 flat solo = 2 rows
         let mut collapsed = HashSet::new();
         collapsed.insert("ReleasePack".to_string());
-        let rows_col = grabbed_items_to_rows(&items, &collapsed, "", "/dl", tr);
+        let rows_col = grabbed_items_to_rows(&items, &collapsed, "", "/dl", &empty_thumbs, None, tr);
         assert_eq!(rows_col.len(), 2);
         assert!(rows_col[0].is_pkg_header);
         assert!(rows_col[0].pkg_collapsed);
@@ -2296,6 +2479,7 @@ mod tests {
     #[test]
     fn grabbed_items_to_rows_saturates_overflowing_package_sizes() {
         let tr = Translator::new("en");
+        let empty_thumbs = HashMap::new();
         let half_plus = u64::MAX / 2 + 100;
 
         let mut g1 = GrabbedItem::ready("https://a.test/huge1.bin".into(), "huge1.bin".into());
@@ -2306,7 +2490,7 @@ mod tests {
         g2.package_name = "OverflowPack".into();
         g2.size_bytes = half_plus;
 
-        let rows = grabbed_items_to_rows(&[g1, g2], &HashSet::new(), "", "/dl", tr);
+        let rows = grabbed_items_to_rows(&[g1, g2], &HashSet::new(), "", "/dl", &empty_thumbs, None, tr);
         assert_eq!(rows.len(), 3);
         assert!(rows[0].is_pkg_header);
         let expected_max = format_bytes(u64::MAX);

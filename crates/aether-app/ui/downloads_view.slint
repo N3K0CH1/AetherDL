@@ -9,19 +9,21 @@ import { DownloadRow } from "types.slint";
 import {
     GlassSurface, GlassCard, GlassButton, GlowButton, DangerButton, IconButton,
     GlassTextInput, GlassChip, ProgressTrack, ChunkStrip, CategoryIcon, KeyCap,
-    DropdownCycleButton, VectorIcon, GlassScrollView
+    DropdownCycleButton, VectorIcon, GlassScrollView, UiFocusState
 } from "widgets.slint";
 
 component DownloadCard inherits GlassCard {
     in property <DownloadRow> item;
 
-    callback select-item(string);
+    callback select-item(string, bool, bool); // (id, ctrl, shift)
     callback pause-item(string);
     callback resume-item(string);
     callback retry-item(string);
     callback stop-seeding(string);
     callback cancel-item(string, bool);
     callback move-to-top(string);
+    callback move-up(string);
+    callback move-down(string);
     callback open-file(string);
     callback open-extracted(string);
     callback open-folder(string);
@@ -31,10 +33,20 @@ component DownloadCard inherits GlassCard {
     callback context-menu(string, length, length);
     callback card-error-focus-changed(string, bool);
 
-    selected: item.is-selected;
+    property <bool> pressed-ctrl: false;
+    property <bool> pressed-shift: false;
+
+    accessible-role: list-item;
+    accessible-label: item.filename + " — " + item.status-label;
+    accessible-item-selectable: true;
+    accessible-item-selected: item.is-selected || item.is-multi-selected;
+
+    selected: item.is-selected || item.is-multi-selected;
+    kb-focused: item.is-kb-focused;
     hovered: card-ta.has-hover;
-    show-accent: item.status == "downloading" || item.status == "seeding" || item.status == "failed" || item.status == "extracting";
+    show-accent: item.status == "downloading" || item.status == "seeding" || item.status == "failed" || item.status == "extracting" || item.is-multi-selected;
     accent-color:
+        item.is-multi-selected       ? Theme.accent-indigo :
         item.status == "downloading" ? Theme.accent-cyan :
         item.status == "seeding"     ? Theme.accent-emerald :
         item.status == "extracting"  ? Theme.accent-purple :
@@ -46,9 +58,12 @@ component DownloadCard inherits GlassCard {
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
                 root.context-menu(item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.pressed-ctrl = ev.modifiers.control || ev.modifiers.meta;
+                root.pressed-shift = ev.modifiers.shift;
             }
         }
-        clicked => { root.select-item(item.id); }
+        clicked => { root.select-item(item.id, root.pressed-ctrl, root.pressed-shift); }
         double-clicked => {
             if (item.status == "completed") {
                 root.open-file(item.id);
@@ -98,12 +113,13 @@ component DownloadCard inherits GlassCard {
                     }
 
                     if item.is-live: GlassChip {
-                        text: "LIVE";
+                        text: Tr.dl-badge-live;
                         tone: "rose";
                     }
 
                     if item.password-protected: GlassChip {
                         text: Tr.dl-card-password-chip;
+                        icon-commands: "M19 11H5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2z M7 11V7a5 5 0 0 1 10 0v4";
                         tone: "amber";
                         clickable: true;
                         clicked => { root.open-archive-password(item.id); }
@@ -130,23 +146,26 @@ component DownloadCard inherits GlassCard {
                     }
                 }
 
-                // Monospace Metadata Row
+                // Primary Monospace Telemetry Row (never squished by package/engine/swarm metadata)
+                property <bool> has-secondary-meta: item.status == "downloading" || item.status == "seeding" || item.torrent-meta != "";
+                property <bool> pkg-on-secondary: has-secondary-meta && item.torrent-meta == "";
+
                 HorizontalLayout {
                     spacing: 5px;
                     alignment: start;
 
-                    if item.package-name != "": Text {
+                    if !pkg-on-secondary && item.package-name != "": Text {
                         text: item.package-name;
                         font-size: 11.5px;
                         font-weight: 500;
                         color: Theme.text-secondary;
                         vertical-alignment: center;
                         min-width: 0px;
-                        max-width: 150px;
+                        max-width: 170px;
                         overflow: elide;
                     }
 
-                    if item.package-name != "" && item.size-summary != "": Text {
+                    if !pkg-on-secondary && item.package-name != "" && item.size-summary != "": Text {
                         text: "•";
                         font-size: 11px;
                         color: Theme.text-muted;
@@ -191,7 +210,7 @@ component DownloadCard inherits GlassCard {
                         monospace: true;
                     }
 
-                    if item.engine-label != "": Text {
+                    if !has-secondary-meta && item.engine-label != "": Text {
                         text: "• " + item.engine-label;
                         font-size: 11px;
                         color: Theme.text-muted;
@@ -200,22 +219,56 @@ component DownloadCard inherits GlassCard {
                         overflow: elide;
                     }
 
-                    if item.torrent-meta != "": Text {
-                        text: "• " + item.torrent-meta;
-                        font-size: 11px;
-                        font-family: Theme.font-mono;
-                        color: Theme.text-muted;
-                        vertical-alignment: center;
-                        min-width: 0px;
-                        overflow: elide;
-                    }
-
-                    if item.bitrate-text != "" && item.torrent-meta == "": Text {
+                    if !has-secondary-meta && item.bitrate-text != "": Text {
                         text: "• " + item.bitrate-text;
                         font-size: 11px;
                         font-family: Theme.font-mono;
                         color: Theme.text-muted;
                         vertical-alignment: center;
+                    }
+                }
+
+                // Secondary Package / Swarm / Engine Row (Ratio & engine always cleanly visible!)
+                if has-secondary-meta && ((pkg-on-secondary && item.package-name != "") || item.torrent-meta != "" || item.engine-label != ""): HorizontalLayout {
+                    spacing: 5px;
+                    alignment: start;
+
+                    if pkg-on-secondary && item.package-name != "": Text {
+                        text: item.package-name;
+                        font-size: 11px;
+                        font-weight: 500;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                    }
+
+                    if item.torrent-meta != "": Text {
+                        text: item.torrent-meta;
+                        font-size: 11px;
+                        font-weight: 550;
+                        font-family: Theme.font-mono;
+                        color: item.status == "seeding" ? Theme.accent-emerald : Theme.text-secondary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                    }
+
+                    if item.engine-label != "": Text {
+                        text: ((pkg-on-secondary && item.package-name != "") || item.torrent-meta != "" ? "• " : "") + item.engine-label;
+                        font-size: 10.5px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+
+                    if item.bitrate-text != "": Text {
+                        text: "• " + item.bitrate-text;
+                        font-size: 10.5px;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
                     }
                 }
 
@@ -232,6 +285,7 @@ component DownloadCard inherits GlassCard {
                         padding-top: 4px;
                         padding-bottom: 4px;
                         TextInput {
+                            enabled: !UiFocusState.overlay-active;
                             text: item.error;
                             read-only: true;
                             font-size: 11px;
@@ -276,9 +330,24 @@ component DownloadCard inherits GlassCard {
                         clicked => { root.verify-in-app(item.id); }
                     }
 
-                    // Move to Top (when queued)
+                    // Queue Reorder controls (when queued): Move Up, Move Down, Move to Top
                     if item.status == "queued": IconButton {
                         btn-size: 27px;
+                        tooltip: Tr.dl-move-up;
+                        icon-commands: "M18 15l-6-6-6 6";
+                        clicked => { root.move-up(item.id); }
+                    }
+
+                    if item.status == "queued": IconButton {
+                        btn-size: 27px;
+                        tooltip: Tr.dl-move-down;
+                        icon-commands: "M6 9l6 6 6-6";
+                        clicked => { root.move-down(item.id); }
+                    }
+
+                    if item.status == "queued": IconButton {
+                        btn-size: 27px;
+                        tooltip: Tr.ctx-move-top;
                         icon-commands: "M12 19V5 M5 12l7-7 7 7";
                         clicked => { root.move-to-top(item.id); }
                     }
@@ -286,6 +355,7 @@ component DownloadCard inherits GlassCard {
                     // Pause (when downloading)
                     if item.status == "downloading": IconButton {
                         btn-size: 27px;
+                        tooltip: Tr.inspector-pause;
                         icon-commands: "M6 4h4v16H6z M14 4h4v16h-4z";
                         clicked => { root.pause-item(item.id); }
                     }
@@ -300,6 +370,7 @@ component DownloadCard inherits GlassCard {
                     // Resume (when paused)
                     if item.status == "paused": IconButton {
                         btn-size: 27px;
+                        tooltip: Tr.inspector-resume;
                         icon-commands: "M5 3l14 9-14 9V3z";
                         active: true;
                         clicked => { root.resume-item(item.id); }
@@ -308,6 +379,7 @@ component DownloadCard inherits GlassCard {
                     // Retry (when failed)
                     if item.status == "failed": IconButton {
                         btn-size: 27px;
+                        tooltip: Tr.inspector-retry;
                         icon-commands: "M1 4v6h6 M23 20v-6h-6 M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15";
                         active: true;
                         clicked => { root.retry-item(item.id); }
@@ -316,6 +388,7 @@ component DownloadCard inherits GlassCard {
                     // Open File (when completed)
                     if item.status == "completed": IconButton {
                         btn-size: 27px;
+                        tooltip: Tr.inspector-open-file;
                         icon-commands: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6 M15 3h6v6 M10 14L21 3";
                         clicked => { root.open-file(item.id); }
                     }
@@ -331,14 +404,16 @@ component DownloadCard inherits GlassCard {
                     // Inspect toggle
                     IconButton {
                         btn-size: 27px;
+                        tooltip: Tr.inspector-kicker;
                         active: item.is-selected;
                         icon-commands: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01";
-                        clicked => { root.select-item(item.id); }
+                        clicked => { root.select-item(item.id, false, false); }
                     }
 
                     // Reveal Folder
                     IconButton {
                         btn-size: 27px;
+                        tooltip: Tr.inspector-show-folder;
                         icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
                         clicked => { root.open-folder(item.id); }
                     }
@@ -352,6 +427,7 @@ component DownloadCard inherits GlassCard {
                     }
                     if !item.confirm-cancel: IconButton {
                         btn-size: 27px;
+                        tooltip: Tr.ctx-remove-list;
                         danger: true;
                         split-shift-click: true;
                         icon-commands: "M18 6L6 18 M6 6l12 12";
@@ -402,6 +478,8 @@ export component DownloadsView inherits VerticalLayout {
     in property <int> completed-count: 0;
     in property <int> failed-count: 0;
     in property <bool> clear-done-armed: false;
+    in property <int> multi-selected-count: 0;
+    in property <string> multi-selected-label: "";
     in property <length> pane-width: 1000px;
     out property <bool> search-has-focus: search-box.has-focus;
 
@@ -418,14 +496,22 @@ export component DownloadsView inherits VerticalLayout {
     callback open-import-dialog;
     callback open-command-palette;
 
+    // Multi-select batch actions
+    callback batch-pause-selected;
+    callback batch-resume-selected;
+    callback batch-remove-selected;
+    callback clear-multi-selection;
+
     // Row actions
-    callback select-download(string);
+    callback select-download(string, bool, bool);
     callback pause-download(string);
     callback resume-download(string);
     callback retry-download(string);
     callback stop-seeding(string);
     callback cancel-download(string, bool);
     callback move-to-top(string);
+    callback move-up(string);
+    callback move-down(string);
     callback open-file(string);
     callback open-extracted(string);
     callback open-folder(string);
@@ -501,6 +587,7 @@ export component DownloadsView inherits VerticalLayout {
 
         if root.queue-summary-text != "": GlassChip {
             text: root.queue-summary-text;
+            tooltip: Tr.dl-queue-summary-title;
             tone: "cyan";
             monospace: true;
         }
@@ -528,6 +615,8 @@ export component DownloadsView inherits VerticalLayout {
                 horizontal-stretch: 0;
                 compact: true;
                 width: 132px;
+                tooltip: Tr.dl-sort-title;
+                a11y-label: Tr.dl-sort-title;
                 current-value: root.sort-mode;
                 display-label:
                     root.sort-mode == "active" ? Tr.dl-sort-active :
@@ -545,6 +634,7 @@ export component DownloadsView inherits VerticalLayout {
 
             if !root.narrow-toolbar && root.failed-count > 0: GlassButton {
                 text: Tr.dl-retry-failed + " (" + root.failed-count + ")";
+                tooltip: Tr.dl-retry-failed-title;
                 tone: "amber";
                 compact: true;
                 clicked => { root.retry-failed-all(); }
@@ -552,6 +642,7 @@ export component DownloadsView inherits VerticalLayout {
 
             if !root.narrow-toolbar && (root.paused-count > 0 || root.queued-count > 0): GlassButton {
                 text: Tr.dl-start-all;
+                tooltip: Tr.dl-start-all-title;
                 tone: "cyan";
                 compact: true;
                 clicked => { root.start-all(); }
@@ -559,6 +650,7 @@ export component DownloadsView inherits VerticalLayout {
 
             if !root.narrow-toolbar && root.active-count > 0: GlassButton {
                 text: Tr.dl-pause-all;
+                tooltip: Tr.dl-pause-all-title;
                 compact: true;
                 clicked => { root.pause-all(); }
             }
@@ -578,6 +670,7 @@ export component DownloadsView inherits VerticalLayout {
 
             if root.failed-count > 0: GlassButton {
                 text: Tr.dl-retry-failed + " (" + root.failed-count + ")";
+                tooltip: Tr.dl-retry-failed-title;
                 tone: "amber";
                 compact: true;
                 clicked => { root.retry-failed-all(); }
@@ -585,6 +678,7 @@ export component DownloadsView inherits VerticalLayout {
 
             if root.paused-count > 0 || root.queued-count > 0: GlassButton {
                 text: Tr.dl-start-all;
+                tooltip: Tr.dl-start-all-title;
                 tone: "cyan";
                 compact: true;
                 clicked => { root.start-all(); }
@@ -592,6 +686,7 @@ export component DownloadsView inherits VerticalLayout {
 
             if root.active-count > 0: GlassButton {
                 text: Tr.dl-pause-all;
+                tooltip: Tr.dl-pause-all-title;
                 compact: true;
                 clicked => { root.pause-all(); }
             }
@@ -601,6 +696,62 @@ export component DownloadsView inherits VerticalLayout {
                 armed: root.clear-done-armed;
                 compact: true;
                 clicked => { root.clear-done(); }
+            }
+        }
+    }
+
+    // ── Contextual Multi-Selection Batch Bar ──────────────────────────────
+    if root.multi-selected-count > 0: GlassSurface {
+        height: 38px;
+        corner-radius: 10px;
+        surface-bg: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.18 : 0.10);
+        surface-border: Theme.accent-indigo.with-alpha(0.45);
+        show-specular: false;
+
+        HorizontalLayout {
+            padding-left: 11px;
+            padding-right: 8px;
+            spacing: 7px;
+            alignment: stretch;
+
+            Text {
+                text: root.multi-selected-label != "" ? root.multi-selected-label : (root.multi-selected-count + " selected");
+                font-size: 12px;
+                font-weight: 700;
+                font-family: Theme.font-mono;
+                color: Theme.accent-cyan;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                HorizontalLayout {
+                    spacing: 6px;
+                    GlassButton {
+                        text: Tr.dl-batch-pause;
+                        compact: true;
+                        clicked => { root.batch-pause-selected(); }
+                    }
+                    GlassButton {
+                        text: Tr.dl-batch-resume;
+                        tone: "cyan";
+                        compact: true;
+                        clicked => { root.batch-resume-selected(); }
+                    }
+                    DangerButton {
+                        text: Tr.dl-batch-remove;
+                        compact: true;
+                        clicked => { root.batch-remove-selected(); }
+                    }
+                    IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.common-cancel;
+                        icon-commands: "M18 6L6 18 M6 6l12 12";
+                        clicked => { root.clear-multi-selection(); }
+                    }
+                }
             }
         }
     }
@@ -622,19 +773,21 @@ export component DownloadsView inherits VerticalLayout {
         }
 
         dl-list := VerticalLayout {
-            width: parent.width - 8px;
+            width: parent.width - 14px;
             spacing: Theme.card-gap;
             padding-bottom: 6px;
 
             for item in root.downloads: DownloadCard {
                 item: item;
-                select-item(id) => { root.select-download(id); }
+                select-item(id, c, s) => { root.select-download(id, c, s); }
                 pause-item(id) => { root.pause-download(id); }
                 resume-item(id) => { root.resume-download(id); }
                 retry-item(id) => { root.retry-download(id); }
                 stop-seeding(id) => { root.stop-seeding(id); }
                 cancel-item(id, skip) => { root.cancel-download(id, skip); }
                 move-to-top(id) => { root.move-to-top(id); }
+                move-up(id) => { root.move-up(id); }
+                move-down(id) => { root.move-down(id); }
                 open-file(id) => { root.open-file(id); }
                 open-extracted(id) => { root.open-extracted(id); }
                 open-folder(id) => { root.open-folder(id); }
@@ -731,7 +884,7 @@ export component DownloadsView inherits VerticalLayout {
                     GlassChip { text: "MEGA"; tone: "rose"; monospace: true; }
                     GlassChip { text: "BitTorrent"; tone: "emerald"; monospace: true; }
                     GlassChip { text: "yt-dlp"; tone: "pink"; monospace: true; }
-                    GlassChip { text: "Auto-Extract"; tone: "purple"; monospace: true; }
+                    GlassChip { text: Tr.dl-badge-auto-extract; tone: "purple"; monospace: true; }
                     GlassChip { text: "Ctrl+K"; tone: "indigo"; monospace: true; clickable: true; clicked => { root.open-command-palette(); } }
                 }
             }
@@ -797,6 +950,8 @@ export component HistoryView inherits VerticalLayout {
     in-out property <string> search-query: "";
     in property <string> sort-mode: "newest";
     in property <bool> clear-history-armed: false;
+    in property <int> multi-selected-count: 0;
+    in property <string> multi-selected-label: "";
     in property <length> pane-width: 1000px;
     out property <bool> search-has-focus: hist-search.has-focus;
 
@@ -806,8 +961,10 @@ export component HistoryView inherits VerticalLayout {
     callback open-download-dir;
     callback clear-history;
     callback reset-filters;
+    callback batch-remove-selected;
+    callback clear-multi-selection;
 
-    callback select-item(string);
+    callback select-item(string, bool, bool);
     callback open-file(string);
     callback open-folder(string);
     callback open-extracted(string);
@@ -866,6 +1023,8 @@ export component HistoryView inherits VerticalLayout {
                 horizontal-stretch: 0;
                 compact: true;
                 width: 126px;
+                tooltip: Tr.dl-sort-title;
+                a11y-label: Tr.dl-sort-title;
                 current-value: root.sort-mode;
                 display-label:
                     root.sort-mode == "name" ? Tr.dl-sort-name :
@@ -899,6 +1058,8 @@ export component HistoryView inherits VerticalLayout {
                 horizontal-stretch: 0;
                 compact: true;
                 width: 126px;
+                tooltip: Tr.dl-sort-title;
+                a11y-label: Tr.dl-sort-title;
                 current-value: root.sort-mode;
                 display-label:
                     root.sort-mode == "name" ? Tr.dl-sort-name :
@@ -924,29 +1085,86 @@ export component HistoryView inherits VerticalLayout {
         }
     }
 
+    // ── Contextual Multi-Selection Batch Bar ──────────────────────────────
+    if root.multi-selected-count > 0: GlassSurface {
+        height: 38px;
+        corner-radius: 10px;
+        surface-bg: Theme.accent-indigo.with-alpha(Theme.dark-mode ? 0.18 : 0.10);
+        surface-border: Theme.accent-indigo.with-alpha(0.45);
+        show-specular: false;
+
+        HorizontalLayout {
+            padding-left: 11px;
+            padding-right: 8px;
+            spacing: 7px;
+            alignment: stretch;
+
+            Text {
+                text: root.multi-selected-label != "" ? root.multi-selected-label : (root.multi-selected-count + " selected");
+                font-size: 12px;
+                font-weight: 700;
+                font-family: Theme.font-mono;
+                color: Theme.accent-cyan;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                HorizontalLayout {
+                    spacing: 6px;
+                    DangerButton {
+                        text: Tr.dl-batch-remove;
+                        compact: true;
+                        clicked => { root.batch-remove-selected(); }
+                    }
+                    IconButton {
+                        btn-size: 26px;
+                        tooltip: Tr.common-cancel;
+                        icon-commands: "M18 6L6 18 M6 6l12 12";
+                        clicked => { root.clear-multi-selection(); }
+                    }
+                }
+            }
+        }
+    }
+
     // ── Completed List ────────────────────────────────────────────────────
     if items.length > 0: GlassScrollView {
         vertical-stretch: 1;
         content-height: hist-col.preferred-height + 10px;
 
         hist-col := VerticalLayout {
-            width: parent.width - 8px;
+            width: parent.width - 14px;
             spacing: Theme.card-gap;
 
             for item in root.items: GlassCard {
-                selected: item.is-selected;
+                property <bool> pressed-ctrl: false;
+                property <bool> pressed-shift: false;
+
+                accessible-role: list-item;
+                accessible-label: item.filename + " — " + (item.status-label != "" ? item.status-label : Tr.dl-filter-completed);
+                accessible-item-selectable: true;
+                accessible-item-selected: item.is-selected || item.is-multi-selected;
+
+                selected: item.is-selected || item.is-multi-selected;
+                kb-focused: item.is-kb-focused;
                 hovered: hta.has-hover;
                 show-accent: true;
-                accent-color: Theme.accent-emerald;
+                accent-color: item.is-multi-selected ? Theme.accent-indigo : Theme.accent-emerald;
 
                 hta := TouchArea {
                     mouse-cursor: pointer;
                     pointer-event(ev) => {
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
                             root.open-context-menu(item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            pressed-ctrl = ev.modifiers.control || ev.modifiers.meta;
+                            pressed-shift = ev.modifiers.shift;
                         }
                     }
-                    clicked => { root.select-item(item.id); }
+                    clicked => { root.select-item(item.id, pressed-ctrl, pressed-shift); }
                     double-clicked => { root.open-file(item.id); }
                 }
 
@@ -1043,31 +1261,36 @@ export component HistoryView inherits VerticalLayout {
 
                             // Folder
                             IconButton {
+                                tooltip: Tr.inspector-show-folder;
                                 icon-commands: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z";
                                 clicked => { root.open-folder(item.id); }
                             }
 
                             // Inspect / SHA-256
                             IconButton {
+                                tooltip: Tr.inspector-kicker;
                                 active: item.is-selected;
                                 icon-commands: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z M9 12l2 2 4-4";
-                                clicked => { root.select-item(item.id); }
+                                clicked => { root.select-item(item.id, false, false); }
                             }
 
                             // Re-download
                             IconButton {
+                                tooltip: Tr.inspector-redownload;
                                 icon-commands: "M1 4v6h6 M23 20v-6h-6 M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15";
                                 clicked => { root.redownload-item(item.id); }
                             }
 
                             // Copy URL
                             IconButton {
+                                tooltip: Tr.ctx-copy-url;
                                 icon-commands: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2 M9 2h6v4H9z";
                                 clicked => { root.copy-url(item.id); }
                             }
 
                             // Remove
                             IconButton {
+                                tooltip: Tr.ctx-remove-list;
                                 danger: true;
                                 icon-commands: "M18 6L6 18 M6 6l12 12";
                                 clicked => { root.remove-item(item.id); }

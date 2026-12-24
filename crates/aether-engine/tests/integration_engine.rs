@@ -193,7 +193,7 @@ where
         if pred() {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     pred()
 }
@@ -2219,7 +2219,7 @@ where
         if pred() {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(10));
     }
     pred()
 }
@@ -2523,4 +2523,104 @@ fn sync_methods_without_runtime_handle_never_panic_or_wedge_state() {
     assert_eq!(fs::read_to_string(dl_dir.join("no_rt.txt")).unwrap(), "NORT");
 
     rt.block_on(engine.shutdown());
+}
+
+// ── Test 22: Instant Pause & Cancel Wakeups on Stalled Sockets (<100ms) ────────────────────
+
+#[tokio::test]
+async fn instant_pause_and_cancel_wake_stalled_http_sockets_immediately() {
+    use tokio::io::AsyncReadExt;
+
+    let dir = tempdir().unwrap();
+    let engine = make_test_engine(dir.path());
+    engine
+        .update_settings(|s| {
+            s.chunks_per_download = 1;
+        })
+        .unwrap();
+
+    // Mock TCP server that answers headers + 16 bytes, signals readiness, then stalls forever
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let req_notify = Arc::new(tokio::sync::Notify::new());
+    let req_notify_srv = Arc::clone(&req_notify);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let n_srv = Arc::clone(&req_notify_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let method = req.split_whitespace().next().unwrap_or("GET");
+                if method.eq_ignore_ascii_case("HEAD") {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nAccept-Ranges: none\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&[0x42u8; 16]).await;
+                let _ = sock.flush().await;
+                n_srv.notify_waiters();
+                // Stall socket open indefinitely
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+
+    let dl_dir = dir.path().join("downloads");
+    let mut item = DownloadItem::new(
+        format!("http://127.0.0.1:{port}/stalled.bin"),
+        "stalled.bin".into(),
+        dl_dir.to_string_lossy().into_owned(),
+    );
+    item.supports_range = false;
+    let id = item.id.clone();
+
+    let notified_pause = req_notify.notified();
+    tokio::pin!(notified_pause);
+    notified_pause.as_mut().enable();
+    engine.enqueue_items(vec![item]).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), notified_pause)
+        .await
+        .expect("worker must connect to stalled mock server");
+
+    // 1. Instant Pause on stalled socket must unwind worker well under 150ms (vs 30s stall timeout)
+    let pause_t0 = Instant::now();
+    assert!(engine.pause_download(&id));
+    let unwound_pause = wait_until(Duration::from_secs(2), || {
+        !engine.workers.lock().contains_key(&id)
+    })
+    .await;
+    let pause_elapsed = pause_t0.elapsed();
+    assert!(unwound_pause, "paused worker must unwind");
+    assert!(
+        pause_elapsed < Duration::from_millis(150),
+        "instant pause_notify wakeup should unwind stalled socket in <150ms (took {:?})",
+        pause_elapsed
+    );
+
+    // 2. Resume and then instant Cancel (`remove_download`) on stalled socket must also unwind fast!
+    let notified_cancel = req_notify.notified();
+    tokio::pin!(notified_cancel);
+    notified_cancel.as_mut().enable();
+    assert!(engine.resume_download(&id));
+    tokio::time::timeout(Duration::from_secs(5), notified_cancel)
+        .await
+        .expect("resumed worker must reconnect to stalled mock server");
+
+    let cancel_t0 = Instant::now();
+    assert!(engine.remove_download(&id, true).await);
+    let cancel_elapsed = cancel_t0.elapsed();
+    assert!(
+        cancel_elapsed < Duration::from_millis(150),
+        "instant cancel_notify wakeup should unwind stalled socket in <150ms (took {:?})",
+        cancel_elapsed
+    );
+
+    server.abort();
+    engine.shutdown().await;
 }

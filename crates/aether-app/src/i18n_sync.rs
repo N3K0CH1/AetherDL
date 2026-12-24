@@ -26,6 +26,11 @@ pub fn apply_tray_translations(tray: &AppTray, tr: Translator) {
 pub fn apply_translations(window: &AppWindow, tr: Translator) {
     let g = window.global::<Tr>();
     let s = |key: &str, fallback: &str| -> SharedString { SharedString::from(tr.t_or(key, fallback)) };
+    let s_no_emoji = |key: &str, fallback: &str| -> SharedString {
+        let raw = tr.t_or(key, fallback);
+        let cleaned = raw.trim_start_matches(['⚡', '🔒', '⚠', '📁', ' ']);
+        SharedString::from(if cleaned.is_empty() { fallback } else { cleaned })
+    };
 
     g.set_app_name(SharedString::from("AetherDL"));
     g.set_menu_file(s("menu.file", "File"));
@@ -85,6 +90,113 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     let via_prefix = via_tmpl.split("{route}").next().unwrap_or("Via: ");
     g.set_via_prefix(SharedString::from(via_prefix));
     g.set_cap_pill_show(s("cap.pill.show", "Show"));
+    g.set_cap_pill_show_title(s("cap.pill.show_title", "Show Capture Browser"));
+    g.set_cap_pill_cancel_title(s("cap.pill.cancel_title", "Cancel Capture"));
+    g.set_toast_dismiss(s("toast.dismiss", "Dismiss"));
+
+    // Tooltips & Window Chrome
+    g.set_app_brand_tooltip(s("app.brand_tooltip", "AetherDL — Universal Download Manager"));
+    g.set_win_minimize(s("win.minimize", "Minimize"));
+    g.set_win_maximize(s("win.maximize", "Maximize"));
+    g.set_win_restore(s("win.restore", "Restore"));
+    g.set_win_close(s("win.close", "Close"));
+    g.set_top_theme_toggle_title(s("top.theme_toggle_title", "Toggle Dark / Light Theme (Ctrl+T)"));
+    g.set_top_speed_pill_title(s(
+        "top.speed_pill_title",
+        "Aggregate active download speed — click to jump to active downloads",
+    ));
+    g.set_cmd_trigger_title(s(
+        "cmd.trigger_title",
+        "Open Command Palette — search actions, views, proxies & languages (Ctrl+K)",
+    ));
+    g.set_sidebar_clip_watch_title(s(
+        "sidebar.clip_watch_title",
+        "Toggle Automatic Clipboard URL Capture (Ctrl+M)",
+    ));
+    g.set_omnibar_import_title(s(
+        "omnibar.import_title",
+        "Import .txt link list or .torrent (Ctrl+I)",
+    ));
+    g.set_omnibar_batch_title(s(
+        "omnibar.batch_title",
+        "Batch Link Pattern Generator (Ctrl+B)",
+    ));
+    g.set_omnibar_clear_title(s("omnibar.clear_title", "Clear input"));
+    g.set_omnibar_paste_grab_title(s(
+        "omnibar.paste_grab_title",
+        "Analyze URLs from your clipboard in LinkGrabber (Ctrl+Shift+V)",
+    ));
+    g.set_omnibar_grab_links_title(s(
+        "omnibar.grab_links_title",
+        "Inspect & pick formats in LinkGrabber (Enter)",
+    ));
+    g.set_omnibar_download_now_title(s(
+        "omnibar.download_now_title",
+        "Start downloading immediately (Ctrl+Shift+Enter)",
+    ));
+    g.set_dl_start_all_title(s("dl.start_all_title", "Start or resume all transfers (F5)"));
+    g.set_dl_pause_all_title(s("dl.pause_all_title", "Pause all active transfers (F6)"));
+    g.set_dl_retry_failed_title(s("dl.retry_failed_title", "Re-queue all failed transfers"));
+    g.set_dl_sort_title(s("dl.sort_title", "Sort transfers"));
+    g.set_dl_queue_summary_title(s(
+        "dl.queue_summary_title",
+        "Total remaining queue size and estimated completion time",
+    ));
+    g.set_ctx_move_top(s("ctx.move_top", "Move to Top of Queue"));
+    g.set_ctx_remove_list(s("ctx.remove_list", "Remove from List"));
+    g.set_ctx_remove_grabber(s("ctx.remove_grabber", "Remove from LinkGrabber"));
+    g.set_ctx_set_save_folder(s("ctx.set_save_folder", "Set Save Folder…"));
+    g.set_ctx_copy_url(s("ctx.copy_url", "Copy URL"));
+    g.set_grabber_fastest_first_title(s(
+        "grabber.fastest_first_title",
+        "Move Debrid & fast uncapped mirrors to the top",
+    ));
+    g.set_grabber_folder_all_title(s(
+        "grabber.folder_all_title",
+        "Set destination folder for all staged items",
+    ));
+    g.set_grabber_retry_failed_title(s(
+        "grabber.retry_failed_title",
+        "Re-analyze all failed extraction cards",
+    ));
+    g.set_grabber_clear_errors_title(s(
+        "grabber.clear_errors_title",
+        "Remove all failed extraction cards",
+    ));
+    g.set_grabber_batch_fmt_title(s(
+        "grabber.batch_fmt_title",
+        "Set quality for all media links",
+    ));
+    g.set_quotas_auto_resume_title(s(
+        "quotas.auto_resume_title",
+        "Automatically resume quota-paused downloads once timer expires",
+    ));
+    g.set_quotas_global_cap_tip(s(
+        "quotas.global_cap_tip",
+        "Account or link-wide quota enforced by host — IP rotation cannot reset this cap",
+    ));
+    g.set_telemetry_slots_title(s(
+        "telemetry.slots_title",
+        "Click to configure Max Concurrent Downloads",
+    ));
+    g.set_telemetry_speed_title(s("telemetry.speed_title", "Click to configure Speed Limit"));
+    g.set_telemetry_proxy_title(s(
+        "telemetry.proxy_title",
+        "Proxy routing active — click to configure Proxies & Capture",
+    ));
+    g.set_telemetry_debrid_title(s(
+        "telemetry.debrid_title",
+        "Debrid active — click to configure",
+    ));
+    g.set_telemetry_quota_title(s("telemetry.quota_title", "View active host cooldowns"));
+    g.set_settings_debrid_toggle_key_title(s(
+        "settings.debrid.toggle_key_title",
+        "Show or hide API key",
+    ));
+    g.set_settings_pw_mask_title(s(
+        "settings.pw.mask_title",
+        "Reveal or mask saved passwords",
+    ));
 
     g.set_glow_none(s("glow.none", "None"));
     g.set_glow_subtle(s("glow.subtle", "Subtle"));
@@ -148,10 +260,17 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     )));
     g.set_dl_card_stop_seeding(s("dl.card.stop_seeding", "Stop Seeding"));
     g.set_dl_card_verify_in_app(s("dl.card.verify_in_app", "Verify in App"));
-    g.set_dl_card_password_chip(s("dl.card.password_chip", "🔒 Password"));
+    g.set_dl_card_password_chip(s_no_emoji("dl.card.password_chip", "Password"));
     g.set_dl_card_cancel_confirm(s("dl.card.cancel_confirm", "Cancel?"));
     g.set_dl_card_open(s("history.open_btn", "Open"));
     g.set_dl_card_extracted(s("dl.card.open_extracted", "Open Extracted Folder"));
+    g.set_dl_badge_live(s("dl.badge_live", "LIVE"));
+    g.set_dl_badge_auto_extract(s("dl.badge_auto_extract", "Auto-Extract"));
+    g.set_dl_batch_pause(s("dl.batch_pause", "Pause Selected"));
+    g.set_dl_batch_resume(s("dl.batch_resume", "Resume Selected"));
+    g.set_dl_batch_remove(s("dl.batch_remove", "Remove Selected"));
+    g.set_dl_move_up(s("dl.move_up", "Move Up"));
+    g.set_dl_move_down(s("dl.move_down", "Move Down"));
     g.set_dl_empty_ready_title(s("dl.empty.ready_title", "Ready for Any Download Link"));
     g.set_dl_empty_ready_desc(s(
         "dl.empty.ready_desc",
@@ -197,16 +316,20 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     g.set_grabber_batch_360p(s("grabber.batch_fmt.360p", "All: 360p"));
     g.set_grabber_batch_mp3(s("grabber.batch_fmt.mp3", "All: MP3 320k"));
     g.set_grabber_batch_flac(s("grabber.batch_fmt.flac", "All: FLAC Lossless"));
-    g.set_grabber_card_debrid(s("grabber.card.debrid", "⚡ Debrid"));
+    g.set_grabber_card_debrid(s_no_emoji("grabber.card.debrid", "Debrid"));
     g.set_grabber_card_fast_mirror(s("grabber.card.fast_mirror", "Fast Mirror"));
     g.set_grabber_card_slow_tier(s("grabber.card.slow_tier", "Slow Free Tier"));
     g.set_grabber_clear_search(s("grabber.clear_search", "Clear Search"));
+    g.set_grabber_no_match_title(s("grabber.no_match_title", "No Matching Staged Links"));
     g.set_grabber_start_selected_prefix(s("grabber.start_selected_prefix", "Start Selected ("));
+    g.set_grabber_start_visible_prefix(s("grabber.start_visible_prefix", "Start Visible ("));
     g.set_grabber_fastest_first(s("grabber.fastest_first", "Fastest First"));
     g.set_grabber_folder_all(s("grabber.folder_all", "Folder for All…"));
     g.set_grabber_clear_errors(s("grabber.clear_errors", "Clear Errors"));
     g.set_grabber_select_all(s("grabber.select_all", "Select All"));
     g.set_grabber_deselect_all(s("grabber.deselect_all", "Deselect All"));
+    g.set_grabber_select_visible(s("grabber.select_visible", "Select Visible"));
+    g.set_grabber_deselect_visible(s("grabber.deselect_visible", "Deselect Visible"));
     g.set_grabber_clear(s("grabber.clear", "Clear"));
     g.set_grabber_confirm_clear(SharedString::from(tr.fmt_or(
         "grabber.confirm_clear",
@@ -280,12 +403,38 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
         "settings.sparkline.sub",
         "Show real-time throughput graph in sidebar",
     ));
+    g.set_settings_tray_close_to_tray(s("settings.tray.close_to_tray", "Close to System Tray"));
+    g.set_settings_tray_close_to_tray_sub(s(
+        "settings.tray.close_to_tray_sub",
+        "Keep AetherDL running in the background when closing the window",
+    ));
+    g.set_settings_tray_minimize_to_tray(s(
+        "settings.tray.minimize_to_tray",
+        "Minimize to System Tray",
+    ));
+    g.set_settings_tray_minimize_to_tray_sub(s(
+        "settings.tray.minimize_to_tray_sub",
+        "Hide the window to the system tray instead of the taskbar when minimized",
+    ));
+    g.set_settings_slots_unit(s("settings.slots_unit", "slots"));
 
     g.set_settings_storage_title(s("settings.storage.title", "Storage & Extraction"));
     g.set_settings_storage_dir_label(s("settings.storage.dir_label", "Default Download Directory"));
     g.set_settings_storage_extract_sub(s(
         "settings.storage.extract_sub",
         "Automatically unpack .zip, .tar.*, .7z, and .rar files",
+    ));
+    g.set_settings_extract_delete_after(s(
+        "settings.extract.delete_after",
+        "Delete Archive After Extraction",
+    ));
+    g.set_settings_extract_delete_after_sub(s(
+        "settings.extract.delete_after_sub",
+        "Remove source archive files (including multi-part volumes) after successful extraction",
+    ));
+    g.set_settings_capture_active_browser_prefix(s(
+        "settings.capture.active_browser_prefix",
+        "Active Browser: ",
     ));
 
     g.set_settings_speed_title(s("settings.speed.title", "Speed & Multi-Chunk Engine"));
@@ -468,6 +617,7 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     g.set_settings_media_quality_sub(s("settings.media.quality_sub", "Preferred preset for media streams"));
 
     g.set_settings_torrent_title(s("settings.torrent.title", "BitTorrent Engine"));
+    g.set_engine_torrent_native(s("engine.torrent_native", "Native BitTorrent (librqbit)"));
     g.set_settings_torrent_backend(s("settings.torrent.backend", "BitTorrent Backend"));
     g.set_settings_torrent_upload_limit(s("settings.torrent.upload_limit", "Upload Speed Limit (KB/s)"));
     g.set_settings_torrent_upload_limit_sub(s(
@@ -531,8 +681,15 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     g.set_inspector_transferred(s("inspector.transferred", "TRANSFERRED"));
     g.set_inspector_error(s("inspector.error_details", "ERROR DETAILS"));
     g.set_inspector_enc_title(s("inspector.enc_title", "ARCHIVE ENCRYPTION"));
-    g.set_inspector_enc_protected(s("inspector.enc_protected", "🔒 Password-protected archive"));
+    g.set_inspector_enc_protected(s_no_emoji("inspector.enc_protected", "Password-protected archive"));
     g.set_inspector_enc_set(s("inspector.enc_set", "Set Archive Password…"));
+    let chunk_tmpl = tr.t_or("inspector.chunk_num", "Chunk {num}");
+    let chunk_prefix = chunk_tmpl.split("{num}").next().unwrap_or("Chunk").trim();
+    g.set_inspector_chunk_prefix(SharedString::from(if chunk_prefix.is_empty() {
+        "Chunk"
+    } else {
+        chunk_prefix
+    }));
     g.set_inspector_swarm(s("inspector.swarm_title", "BITTORRENT SWARM"));
     g.set_inspector_media(s("inspector.media_profile", "MEDIA STREAM PROFILE"));
     g.set_inspector_source_url(s("inspector.source_url", "SOURCE URL"));
@@ -591,6 +748,8 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     g.set_modal_updater_check_again(s("updater.check_again", "Check Again"));
     g.set_modal_updater_checking(s("updater.checking_btn", "Checking…"));
     g.set_modal_updater_update_btn(s("updater.update_btn", "Update"));
+    g.set_modal_updater_btn_download_app(s("updater.btn_download_app", "Download Update"));
+    g.set_modal_updater_btn_update_ytdlp(s("updater.btn_update_ytdlp", "Update yt-dlp"));
     g.set_modal_updater_not_installed(s("updater.not_installed", "Not installed"));
     g.set_modal_updater_releases(s("updater.open_releases", "Open GitHub Releases"));
     g.set_modal_engines_title(s("modal.engines.title", "Supported Sites & Engines"));
@@ -607,6 +766,18 @@ pub fn apply_translations(window: &AppWindow, tr: Translator) {
     g.set_modal_pw_extract_now(s("modal.pw.extract_now", "Extract Now"));
 
     g.set_about_title(s("about.title", "About AetherDL"));
+    g.set_about_features(s(
+        "about.features",
+        "Native Rust • Slint 1.19 Liquid Glass • BoringSSL / Chrome-TLS • librqbit • Multi-Chunk HTTP/MEGA/Debrid",
+    ));
+    g.set_about_desc(s(
+        "about.desc",
+        "Universal flagship desktop download manager engineered in pure Rust for ultra-low memory footprint, stealth Chrome-TLS impersonation, adaptive 32× multi-chunk segmentation, native MEGA AES-CTR decryption, BitTorrent swarming, automatic proxy rotation, and in-app Cloudflare verification capture.",
+    ));
+    g.set_about_license_notice(s(
+        "about.license_notice",
+        "This program comes with ABSOLUTELY NO WARRANTY; you may redistribute it under the terms of GNU GPL v3.0 or later (combined binaries built with Slint are governed by GNU GPL v3.0), subject to GPL-3.0 §5(d) and §7(b)/(c) attribution and modified-version marking terms. Use the buttons below to view LICENSE and NOTICE.",
+    ));
     g.set_about_original_author(s("about.original_author", "Original Author"));
     g.set_about_view_license(s("about.view_license", "View License (GPL-3.0)"));
     g.set_about_view_notice(s("about.view_notice", "View Notice & Terms"));

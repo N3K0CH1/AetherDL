@@ -14,7 +14,7 @@
 //! - `download_data_uri`: base64 and percent-decoded `data:` URI writer with disk-space check.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -24,12 +24,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
-    ensure_disk_space, fast_preallocate, is_enospc, part_path, safe_replace, safe_unlink,
-    unique_target_filename, win_long_fs_path,
+    enforce_private_permissions, ensure_disk_space, fast_preallocate_async, is_enospc, part_path,
+    pread_at, safe_replace_async, safe_unlink, safe_unlink_async, unique_target_filename,
+    win_long_fs_path,
 };
 use aether_core::models::RouteSpec;
 use aether_core::platform::{
-    configure_async_background_command, find_binary, kill_process_tree,
+    configure_async_background_command, find_binary, kill_process_tree_async,
     spawn_async_command_retry_busy,
 };
 use aether_core::proxy::{normalize_proxy_url, LocalSocksHttpRelay};
@@ -43,13 +44,30 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
 use crate::archives::detect_archive_encryption;
-use crate::http_engine::{EncryptionDetectedCallback, ProgressCallback, ProgressUpdate};
+use crate::http_engine::{
+    wait_for_stop_signal, wait_or_cancel, EncryptionDetectedCallback, ProgressCallback,
+    ProgressUpdate, StopOrTimeout,
+};
 use crate::limiter::{SpeedMeter, TokenBucketLimiter};
-use crate::{CancelToken, NetError, NetResult};
+use crate::{CancelToken, NetError, NetResult, HTTP_SLICE_MAX};
+
+pub(crate) const AMBIENT_PROXY_ENV_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+const MAX_YTDLP_LINE_BYTES: usize = 64 * 1024;
 
 // ── 1. Data-URI Writer ─────────────────────────────────────────────────────────────────────
 
@@ -134,6 +152,8 @@ pub struct FtpDownloadOptions {
     pub limiter: Arc<TokenBucketLimiter>,
     pub pause_token: CancelToken,
     pub cancel_token: CancelToken,
+    pub pause_notify: Option<Arc<Notify>>,
+    pub cancel_notify: Option<Arc<Notify>>,
     pub on_progress: Option<ProgressCallback>,
     pub on_encryption_detected: Option<EncryptionDetectedCallback>,
 }
@@ -220,7 +240,7 @@ fn validate_ftp_peer_ip(host: &str, peer_ip: IpAddr) -> NetResult<()> {
 fn build_webpki_tls_connector() -> NetResult<TlsConnector> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| NetError::Other(format!("Failed to configure FTPS TLS: {e}")))?
@@ -619,6 +639,91 @@ fn flush_ftp_wbuf_checking_enospc<W: Write>(fp: &mut W, wbuf: &[u8]) -> NetResul
     Ok(())
 }
 
+async fn write_ftp_buf_blocking(
+    fp_slot: &mut Option<File>,
+    wbuf: &mut Vec<u8>,
+    flush_after: bool,
+) -> NetResult<u64> {
+    if wbuf.is_empty() && !flush_after {
+        return Ok(0);
+    }
+    let mut fp = fp_slot
+        .take()
+        .ok_or_else(|| NetError::Other("FTP part file handle unavailable".into()))?;
+    let mut owned_buf = std::mem::take(wbuf);
+    let n = owned_buf.len() as u64;
+    let (ret_fp, ret_buf, io_res) = tokio::task::spawn_blocking(move || {
+        let r = if !owned_buf.is_empty() {
+            fp.write_all(&owned_buf)
+                .and_then(|()| if flush_after { fp.flush() } else { Ok(()) })
+        } else if flush_after {
+            fp.flush()
+        } else {
+            Ok(())
+        };
+        owned_buf.clear();
+        (fp, owned_buf, r)
+    })
+    .await
+    .map_err(|e| NetError::Other(format!("FTP write join error: {e}")))?;
+
+    *fp_slot = Some(ret_fp);
+    *wbuf = ret_buf;
+
+    if let Err(io_e) = io_res {
+        if is_enospc(&io_e) {
+            return Err(NetError::InsufficientDiskSpace(
+                "Disk became full writing FTP download".into(),
+            ));
+        }
+        return Err(NetError::Other(format!("FTP write error: {io_e}")));
+    }
+    Ok(n)
+}
+
+async fn check_ftp_tail_encryption_async(
+    part_file_path: &Path,
+    written: u64,
+    filename: &str,
+    password_protected: &mut bool,
+    on_encryption_detected: &Option<EncryptionDetectedCallback>,
+) {
+    if *password_protected || written < 64 {
+        return;
+    }
+    let long_p = win_long_fs_path(part_file_path);
+    let read_res = tokio::task::spawn_blocking(move || {
+        let rf = File::open(&long_p).ok()?;
+        let hlen = written.min(8192) as usize;
+        let tlen = written.min(65536) as usize;
+        let mut hs = vec![0u8; hlen];
+        let mut ts = vec![0u8; tlen];
+        match (
+            pread_at(&rf, 0, &mut hs),
+            pread_at(&rf, written.saturating_sub(tlen as u64), &mut ts),
+        ) {
+            (Ok(hn), Ok(tn)) => {
+                hs.truncate(hn);
+                ts.truncate(tn);
+                Some((hs, ts))
+            }
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some((hs, ts)) = read_res
+        && detect_archive_encryption(&hs, &ts, written) == Some(true)
+    {
+        *password_protected = true;
+        if let Some(cb) = on_encryption_detected {
+            cb(filename);
+        }
+    }
+}
+
 fn parse_epsv_port(msg: &str) -> NetResult<u16> {
     let start = msg
         .find('(')
@@ -762,7 +867,27 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
         return Err(NetError::Paused);
     }
 
-    let mut ctl = match FtpControl::connect(&parsed).await {
+    let connect_res = match wait_or_cancel(
+        FtpControl::connect(&parsed),
+        None,
+        &opts.pause_token,
+        &opts.cancel_token,
+        opts.pause_notify.as_ref(),
+        opts.cancel_notify.as_ref(),
+        None,
+    )
+    .await
+    {
+        StopOrTimeout::Ready(r) => r,
+        StopOrTimeout::Stopped | StopOrTimeout::TimedOut => {
+            return Err(if opts.cancel_token.load(Ordering::Relaxed) {
+                NetError::Cancelled
+            } else {
+                NetError::Paused
+            });
+        }
+    };
+    let mut ctl = match connect_res {
         Ok(c) => c,
         Err(e) => {
             if opts.cancel_token.load(Ordering::Relaxed) {
@@ -784,7 +909,26 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
         return Err(NetError::Paused);
     }
 
-    let total_sz = ctl.query_size(&remote_path).await.unwrap_or(0);
+    let total_sz = match wait_or_cancel(
+        ctl.query_size(&remote_path),
+        None,
+        &opts.pause_token,
+        &opts.cancel_token,
+        opts.pause_notify.as_ref(),
+        opts.cancel_notify.as_ref(),
+        None,
+    )
+    .await
+    {
+        StopOrTimeout::Ready(sz) => sz.unwrap_or(0),
+        StopOrTimeout::Stopped | StopOrTimeout::TimedOut => {
+            return Err(if opts.cancel_token.load(Ordering::Relaxed) {
+                NetError::Cancelled
+            } else {
+                NetError::Paused
+            });
+        }
+    };
     if opts.cancel_token.load(Ordering::Relaxed) {
         return Err(NetError::Cancelled);
     }
@@ -811,18 +955,28 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
             if opts.pause_token.load(Ordering::Relaxed) {
                 return Err(NetError::Paused);
             }
+            let mut password_protected = false;
+            check_ftp_tail_encryption_async(
+                &part_file_path,
+                total_sz,
+                &filename,
+                &mut password_protected,
+                &opts.on_encryption_detected,
+            )
+            .await;
             if win_long_fs_path(&target_path).exists() && part_file_path != target_path {
                 filename = unique_target_filename(&opts.save_dir, &filename);
                 target_path = opts.save_dir.join(&filename);
             }
-            safe_replace(&part_file_path, &target_path)
+            safe_replace_async(&part_file_path, &target_path)
+                .await
                 .map_err(|e| NetError::Other(format!("Failed to promote FTP part: {e}")))?;
             return Ok(FtpDownloadOutcome {
                 final_path: target_path,
                 filename,
                 total_bytes: total_sz,
                 downloaded_bytes: total_sz,
-                password_protected: false,
+                password_protected,
             });
         }
         if existing > total_sz {
@@ -830,10 +984,27 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
         }
     }
 
-    let (mut data_stream, use_rest) = match ctl
-        .open_transfer_stream(&remote_path, &mut existing)
-        .await
+    let open_stream_res = match wait_or_cancel(
+        ctl.open_transfer_stream(&remote_path, &mut existing),
+        None,
+        &opts.pause_token,
+        &opts.cancel_token,
+        opts.pause_notify.as_ref(),
+        opts.cancel_notify.as_ref(),
+        None,
+    )
+    .await
     {
+        StopOrTimeout::Ready(r) => r,
+        StopOrTimeout::Stopped | StopOrTimeout::TimedOut => {
+            return Err(if opts.cancel_token.load(Ordering::Relaxed) {
+                NetError::Cancelled
+            } else {
+                NetError::Paused
+            });
+        }
+    };
+    let (mut data_stream, use_rest) = match open_stream_res {
         Ok(res) => res,
         Err(e) => {
             if opts.cancel_token.load(Ordering::Relaxed) {
@@ -864,16 +1035,17 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
     } else {
         open_opts.truncate(true);
     }
-    let mut fp = open_opts
+    let fp = open_opts
         .open(win_long_fs_path(&part_file_path))
         .map_err(|e| NetError::Other(format!("Failed to open FTP part: {e}")))?;
     if !use_rest && total_sz > 0 {
-        let _ = fast_preallocate(&fp, total_sz, true);
+        let _ = fast_preallocate_async(&fp, total_sz, true).await;
     }
+    let mut fp_slot = Some(fp);
 
     let mut written = existing;
     let mut meter = SpeedMeter::new();
-    let mut wbuf = Vec::with_capacity(256 * 1024);
+    let mut wbuf = Vec::with_capacity(HTTP_SLICE_MAX);
     let mut recv_buf = vec![0u8; 256 * 1024];
     let mut head_buf = Vec::new();
     let mut enc_done = use_rest;
@@ -890,27 +1062,37 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
             recv_buf.len()
         };
 
-        let n = match tokio::time::timeout(
-            Duration::from_secs(2),
+        let n = match wait_or_cancel(
             data_stream.read(&mut recv_buf[..read_cap]),
+            Some(Duration::from_secs(2)),
+            &opts.pause_token,
+            &opts.cancel_token,
+            opts.pause_notify.as_ref(),
+            opts.cancel_notify.as_ref(),
+            None,
         )
         .await
         {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
+            StopOrTimeout::Ready(Ok(0)) => break,
+            StopOrTimeout::Ready(Ok(n)) => n,
+            StopOrTimeout::Ready(Err(e)) => {
                 if should_stop() {
                     break;
                 }
-                flush_ftp_wbuf_checking_enospc(&mut fp, &wbuf)?;
+                if let Some(ref mut fp_ref) = fp_slot {
+                    flush_ftp_wbuf_checking_enospc(fp_ref, &wbuf)?;
+                }
                 return Err(NetError::Other(format!("FTP data read error: {e}")));
             }
-            Err(_) => {
+            StopOrTimeout::Stopped => break,
+            StopOrTimeout::TimedOut => {
                 if should_stop() {
                     break;
                 }
                 if last_data.elapsed() >= stall_limit {
-                    flush_ftp_wbuf_checking_enospc(&mut fp, &wbuf)?;
+                    if let Some(ref mut fp_ref) = fp_slot {
+                        flush_ftp_wbuf_checking_enospc(fp_ref, &wbuf)?;
+                    }
                     return Err(NetError::Other(
                         "FTP transfer timed out while waiting for data (25s stall)".into(),
                     ));
@@ -942,18 +1124,12 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
             }
         }
 
-        let thresh = opts.limiter.effective_flush_bytes(written + wbuf.len() as u64);
+        let thresh = opts
+            .limiter
+            .effective_flush_bytes(written + wbuf.len() as u64);
         if wbuf.len() >= thresh || last_flush.elapsed() >= Duration::from_millis(100) {
-            if let Err(io_e) = fp.write_all(&wbuf) {
-                if is_enospc(&io_e) {
-                    return Err(NetError::InsufficientDiskSpace(
-                        "Disk became full writing FTP download".into(),
-                    ));
-                }
-                return Err(NetError::Other(format!("FTP write error: {io_e}")));
-            }
-            written += wbuf.len() as u64;
-            wbuf.clear();
+            let flushed = write_ftp_buf_blocking(&mut fp_slot, &mut wbuf, false).await?;
+            written += flushed;
             last_flush = Instant::now();
         }
 
@@ -980,19 +1156,9 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
         }
     }
 
-    if !wbuf.is_empty() {
-        if let Err(io_e) = fp.write_all(&wbuf) {
-            if is_enospc(&io_e) {
-                return Err(NetError::InsufficientDiskSpace(
-                    "Disk became full writing FTP download".into(),
-                ));
-            }
-            return Err(NetError::Other(format!("FTP write error: {io_e}")));
-        }
-        written += wbuf.len() as u64;
-    }
-    let _ = fp.flush();
-    drop(fp);
+    let flushed_tail = write_ftp_buf_blocking(&mut fp_slot, &mut wbuf, true).await?;
+    written += flushed_tail;
+    drop(fp_slot);
     if !should_stop() {
         let _ = tokio::time::timeout(Duration::from_secs(5), data_stream.shutdown()).await;
     }
@@ -1000,19 +1166,39 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
 
     if opts.cancel_token.load(Ordering::Relaxed) {
         if written == 0 {
-            let _ = safe_unlink(&part_file_path);
+            let _ = safe_unlink_async(&part_file_path).await;
         }
         return Err(NetError::Cancelled);
     }
     if opts.pause_token.load(Ordering::Relaxed) {
         if written == 0 {
-            let _ = safe_unlink(&part_file_path);
+            let _ = safe_unlink_async(&part_file_path).await;
         }
         return Err(NetError::Paused);
     }
 
     // Read 226 transfer complete reply — always reject non-2xx completion codes (even when total_sz == 0)
-    match ctl.read_response().await {
+    let reply_226 = match wait_or_cancel(
+        ctl.read_response(),
+        None,
+        &opts.pause_token,
+        &opts.cancel_token,
+        opts.pause_notify.as_ref(),
+        opts.cancel_notify.as_ref(),
+        None,
+    )
+    .await
+    {
+        StopOrTimeout::Ready(r) => r,
+        StopOrTimeout::Stopped | StopOrTimeout::TimedOut => {
+            return Err(if opts.cancel_token.load(Ordering::Relaxed) {
+                NetError::Cancelled
+            } else {
+                NetError::Paused
+            });
+        }
+    };
+    match reply_226 {
         Ok((code, msg)) => {
             if code / 100 != 2 {
                 if opts.cancel_token.load(Ordering::Relaxed) {
@@ -1054,11 +1240,23 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
     if opts.pause_token.load(Ordering::Relaxed) {
         return Err(NetError::Paused);
     }
+
+    // Tail-64 KiB archive encryption check (matching HTTP & MEGA!)
+    check_ftp_tail_encryption_async(
+        &part_file_path,
+        written,
+        &filename,
+        &mut password_protected,
+        &opts.on_encryption_detected,
+    )
+    .await;
+
     if win_long_fs_path(&target_path).exists() && part_file_path != target_path {
         filename = unique_target_filename(&opts.save_dir, &filename);
         target_path = opts.save_dir.join(&filename);
     }
-    safe_replace(&part_file_path, &target_path)
+    safe_replace_async(&part_file_path, &target_path)
+        .await
         .map_err(|e| NetError::Other(format!("Failed to finalize FTP download: {e}")))?;
 
     Ok(FtpDownloadOutcome {
@@ -1071,6 +1269,311 @@ pub async fn download_ftp(opts: FtpDownloadOptions) -> NetResult<FtpDownloadOutc
 }
 
 // ── 3. Async yt-dlp Subprocess Adapter ─────────────────────────────────────────────────────
+
+/// RAII temporary `0o600` yt-dlp `--config-locations` file guard holding `--proxy '...'` so
+/// proxy URLs and credentials NEVER appear on process `argv`.
+pub(crate) struct TempYtdlpConfigGuard {
+    pub(crate) path: PathBuf,
+}
+
+impl TempYtdlpConfigGuard {
+    pub(crate) fn create_proxy_config(proxy_url: &str) -> NetResult<Self> {
+        if proxy_url.contains('\n') || proxy_url.contains('\r') || proxy_url.contains('\0') {
+            return Err(NetError::ProxyTransport(
+                "Invalid control character in proxy URL for yt-dlp".into(),
+            ));
+        }
+        let path = std::env::temp_dir().join(format!(
+            "aether-ytdlp-cfg-{}-{}.conf",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let escaped = proxy_url.replace('\'', "'\\''");
+        let content = format!("--proxy '{escaped}'\n");
+        let write_res: std::io::Result<()> = (|| {
+            #[cfg(unix)]
+            let mut f = {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)?
+            };
+            #[cfg(not(unix))]
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            f.write_all(content.as_bytes())?;
+            f.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&path);
+            return Err(NetError::ProxyTransport(format!(
+                "Failed writing yt-dlp proxy config: {e}"
+            )));
+        }
+        enforce_private_permissions(&path, false);
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempYtdlpConfigGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Maximum user `cookies.txt` size staged for `yt-dlp` (16 MiB).
+const MAX_STAGED_COOKIES_BYTES: usize = 16 * 1024 * 1024;
+
+/// RAII `0o600` temp copy of a user-supplied `cookies.txt` so `yt-dlp --cookies` never mutates
+/// the user's original cookie jar file.
+struct TempCookieCopyGuard {
+    path: PathBuf,
+}
+
+impl TempCookieCopyGuard {
+    fn stage_copy(src: &Path) -> NetResult<Self> {
+        use std::io::Read;
+        let file = File::open(win_long_fs_path(src))
+            .map_err(|e| NetError::Other(format!("Failed reading cookies file: {e}")))?;
+        let mut data = Vec::new();
+        file.take((MAX_STAGED_COOKIES_BYTES + 1) as u64)
+            .read_to_end(&mut data)
+            .map_err(|e| NetError::Other(format!("Failed reading cookies file: {e}")))?;
+        if data.len() > MAX_STAGED_COOKIES_BYTES {
+            return Err(NetError::Other(
+                "Cookies file exceeds 16 MiB limit".into(),
+            ));
+        }
+        let path = std::env::temp_dir().join(format!(
+            "aether-ytdlp-cookies-{}-{}.txt",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write_res: std::io::Result<()> = (|| {
+            #[cfg(unix)]
+            let mut f = {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)?
+            };
+            #[cfg(not(unix))]
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            f.write_all(&data)?;
+            f.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&path);
+            return Err(NetError::Other(format!(
+                "Failed staging temporary cookies file: {e}"
+            )));
+        }
+        enforce_private_permissions(&path, false);
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempCookieCopyGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Cancel-safe bounded newline reader capping every single line at `max_bytes` so unbounded
+/// garbage output without `\n` can never OOM the host process.
+struct BoundedLineReader<R> {
+    reader: BufReader<R>,
+    buf: Vec<u8>,
+    discarding: bool,
+    max_bytes: usize,
+}
+
+impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
+    fn new(inner: R, max_bytes: usize) -> Self {
+        Self {
+            reader: BufReader::new(inner),
+            buf: Vec::with_capacity(256),
+            discarding: false,
+            max_bytes: max_bytes.max(64),
+        }
+    }
+
+    async fn next_line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        loop {
+            let chunk = self.reader.fill_buf().await?;
+            if chunk.is_empty() {
+                if self.buf.is_empty() && !self.discarding {
+                    return Ok(None);
+                }
+                self.discarding = false;
+                return Ok(Some(std::mem::take(&mut self.buf)));
+            }
+            if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+                if !self.discarding {
+                    let rem = self.max_bytes.saturating_sub(self.buf.len());
+                    let take = nl_pos.min(rem);
+                    self.buf.extend_from_slice(&chunk[..take]);
+                }
+                self.reader.consume(nl_pos + 1);
+                self.discarding = false;
+                return Ok(Some(std::mem::take(&mut self.buf)));
+            }
+            let len = chunk.len();
+            if !self.discarding {
+                let rem = self.max_bytes.saturating_sub(self.buf.len());
+                let take = len.min(rem);
+                self.buf.extend_from_slice(&chunk[..take]);
+                if self.buf.len() >= self.max_bytes {
+                    self.discarding = true;
+                }
+            }
+            self.reader.consume(len);
+        }
+    }
+}
+
+fn find_newest_firefox_profile_dir(roots: &[PathBuf]) -> Option<PathBuf> {
+    fn consider_dir(dir: &Path, best: &mut Option<(std::time::SystemTime, PathBuf)>) {
+        let db = dir.join("cookies.sqlite");
+        if let Ok(meta) = fs::metadata(win_long_fs_path(&db))
+            && meta.is_file()
+        {
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+                *best = Some((mtime, dir.to_path_buf()));
+            }
+        }
+    }
+
+    fn scan_parent(parent: &Path, best: &mut Option<(std::time::SystemTime, PathBuf)>) {
+        let Ok(rd) = fs::read_dir(win_long_fs_path(parent)) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if dir.is_dir() {
+                consider_dir(&dir, best);
+            }
+        }
+    }
+
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        // Handle direct profile dir, child profile dirs, and `<root>/Profiles/<profile>`.
+        consider_dir(root, &mut best);
+        scan_parent(root, &mut best);
+        let profiles_sub = root.join("Profiles");
+        if profiles_sub.is_dir() {
+            scan_parent(&profiles_sub, &mut best);
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Map AetherDL's `cookies_browser` setting into a `yt-dlp --cookies-from-browser` argument.
+///
+/// `yt-dlp` does not natively recognize `librewolf` or `waterfox`, so those Firefox forks are
+/// mapped to `firefox:<profile_dir>` only when a concrete profile directory containing
+/// `cookies.sqlite` is found (returning `None` instead of a nonexistent fallback path).
+pub fn resolve_ytdlp_cookies_browser_arg(browser: &str) -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    resolve_ytdlp_cookies_browser_arg_with_roots(
+        browser,
+        home.as_deref(),
+        xdg_cfg.as_deref(),
+        appdata.as_deref(),
+    )
+}
+
+fn resolve_ytdlp_cookies_browser_arg_with_roots(
+    browser: &str,
+    home: Option<&Path>,
+    xdg_config: Option<&Path>,
+    appdata: Option<&Path>,
+) -> Option<String> {
+    let b = browser.trim().to_ascii_lowercase();
+    match b.as_str() {
+        "" | "none" | "file" => return None,
+        "librewolf" | "waterfox" => {}
+        _ => return Some(b),
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(h) = home {
+            let app_support = h.join("Library").join("Application Support");
+            if b == "librewolf" {
+                candidates.push(app_support.join("librewolf"));
+                candidates.push(app_support.join("LibreWolf"));
+            } else {
+                candidates.push(app_support.join("Waterfox"));
+            }
+        }
+        let _ = (xdg_config, appdata);
+    }
+    #[cfg(windows)]
+    {
+        let roaming = appdata
+            .map(Path::to_path_buf)
+            .or_else(|| home.map(|h| h.join("AppData").join("Roaming")));
+        if let Some(r) = roaming {
+            if b == "librewolf" {
+                candidates.push(r.join("librewolf"));
+                candidates.push(r.join("LibreWolf"));
+            } else {
+                candidates.push(r.join("Waterfox"));
+            }
+        }
+        let _ = xdg_config;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(h) = home {
+            let cfg = xdg_config
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| h.join(".config"));
+            let var = h.join(".var").join("app");
+            if b == "librewolf" {
+                candidates.push(cfg.join("librewolf").join("librewolf"));
+                candidates.push(h.join(".librewolf"));
+                candidates.push(
+                    var.join("io.gitlab.librewolf-community")
+                        .join("config")
+                        .join("librewolf")
+                        .join("librewolf"),
+                );
+                candidates.push(var.join("io.gitlab.librewolf-community").join(".librewolf"));
+            } else {
+                candidates.push(h.join(".waterfox"));
+                candidates.push(var.join("net.waterfox.waterfox").join(".waterfox"));
+                candidates.push(cfg.join("waterfox"));
+            }
+        }
+        let _ = appdata;
+    }
+
+    find_newest_firefox_profile_dir(&candidates)
+        .map(|profile_dir| format!("firefox:{}", profile_dir.display()))
+}
 
 pub struct YtdlpOptions {
     pub url: String,
@@ -1090,6 +1593,8 @@ pub struct YtdlpOptions {
     pub known_total_bytes: u64,
     pub pause_token: CancelToken,
     pub cancel_token: CancelToken,
+    pub pause_notify: Option<Arc<Notify>>,
+    pub cancel_notify: Option<Arc<Notify>>,
     pub on_progress: Option<ProgressCallback>,
     /// Optional binary path override (defaults to `find_binary("yt-dlp")`).
     pub ytdlp_bin_override: Option<PathBuf>,
@@ -1266,10 +1771,8 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
     let format_arg = build_ytdlp_format_arg(&opts, ffmpeg_ok)?;
     let outtmpl = escape_ytdlp_output_template(&opts.save_dir, &stem);
 
-    let has_cookies = (!opts.cookies_browser.is_empty()
-        && opts.cookies_browser != "none"
-        && opts.cookies_browser != "file")
-        || (opts.cookies_browser == "file" && !opts.cookies_file.trim().is_empty());
+    let has_cookies = (opts.cookies_browser == "file" && !opts.cookies_file.trim().is_empty())
+        || resolve_ytdlp_cookies_browser_arg(&opts.cookies_browser).is_some();
 
     // Collect proxy secrets for redaction and resolve effective `--proxy` argument upfront
     // (failing closed on invalid proxy URLs and relaying authenticated SOCKS5 via LocalSocksHttpRelay
@@ -1430,33 +1933,50 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                 }
             }
 
+            let mut _temp_cookie_guard: Option<TempCookieCopyGuard> = None;
             if use_cookies {
                 if opts.cookies_browser == "file" && !opts.cookies_file.trim().is_empty() {
+                    let staged = TempCookieCopyGuard::stage_copy(Path::new(opts.cookies_file.trim()))?;
                     args.push("--cookies".into());
-                    args.push(opts.cookies_file.trim().to_string());
-                } else if !opts.cookies_browser.is_empty() && opts.cookies_browser != "none" {
+                    args.push(staged.path.to_string_lossy().into_owned());
+                    _temp_cookie_guard = Some(staged);
+                } else if let Some(browser_arg) =
+                    resolve_ytdlp_cookies_browser_arg(&opts.cookies_browser)
+                {
                     args.push("--cookies-from-browser".into());
-                    args.push(opts.cookies_browser.clone());
+                    args.push(browser_arg);
                 }
             }
 
-            args.push("--proxy".into());
-            args.push(effective_proxy_arg.clone());
-            if effective_proxy_arg.is_empty()
-                && opts.route.proxy_url.is_none()
-                && let Some(ref local) = opts.route.local_address
-            {
-                let clean = local.trim();
-                if !clean.is_empty() && !is_loopback_url(&opts.url) {
-                    args.push("--source-address".into());
-                    args.push(clean.to_string());
+            let mut _proxy_cfg_guard: Option<TempYtdlpConfigGuard> = None;
+            if effective_proxy_arg.is_empty() {
+                args.push("--proxy".into());
+                args.push(String::new());
+                if opts.route.proxy_url.is_none()
+                    && let Some(ref local) = opts.route.local_address
+                {
+                    let clean = local.trim();
+                    if !clean.is_empty() && !is_loopback_url(&opts.url) {
+                        args.push("--source-address".into());
+                        args.push(clean.to_string());
+                    }
                 }
+            } else {
+                // SECURITY: Never place proxy credentials on process argv!
+                // Write `--proxy '...'` to a `0o600` temp file cleaned up on Drop.
+                let guard = TempYtdlpConfigGuard::create_proxy_config(&effective_proxy_arg)?;
+                args.push("--config-locations".into());
+                args.push(guard.path.to_string_lossy().into_owned());
+                _proxy_cfg_guard = Some(guard);
             }
 
             args.push("--".into());
             args.push(opts.url.clone());
 
             let mut cmd = tokio::process::Command::new(&ytdlp_bin);
+            for var in AMBIENT_PROXY_ENV_VARS {
+                cmd.env_remove(var);
+            }
             cmd.args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1472,22 +1992,20 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
             let stdout = child.stdout.take().unwrap();
             let stderr = child.stderr.take().unwrap();
 
-            // Drain BOTH stdout and stderr concurrently in a single cancel-safe select! loop:
-            // - Under `--print`, real yt-dlp emits `AETHER_PROG|...` progress lines on stderr
-            //   while emitting `AETHER_FILE:...` on stdout (mocks or other modes may emit
-            //   progress on stdout too), so parse progress from BOTH streams.
-            // - `BufReader::split(b'\n')` (`Split::next_segment`) is cancel-safe across the
-            //   250ms cancel/pause tick (never discarding partial lines) and tolerates non-UTF-8
-            //   bytes cleanly.
-            let mut out_lines = BufReader::new(stdout).split(b'\n');
-            let mut err_lines = BufReader::new(stderr).split(b'\n');
+            // Drain BOTH stdout and stderr concurrently with a cancel-safe 64 KiB/line cap
+            // and instant pause_notify / cancel_notify wakeup!
+            let mut out_lines = BoundedLineReader::new(stdout, MAX_YTDLP_LINE_BYTES);
+            let mut err_lines = BoundedLineReader::new(stderr, MAX_YTDLP_LINE_BYTES);
             let mut out_done = false;
             let mut err_done = false;
-            let mut tick = tokio::time::interval_at(
-                tokio::time::Instant::now() + Duration::from_millis(250),
-                Duration::from_millis(250),
+            let stop_fut = wait_for_stop_signal(
+                &opts.pause_token,
+                &opts.cancel_token,
+                opts.pause_notify.as_ref(),
+                opts.cancel_notify.as_ref(),
+                None,
             );
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tokio::pin!(stop_fut);
 
             let mut stream_done: HashMap<String, u64> = HashMap::new();
             let mut stream_total: HashMap<String, u64> = HashMap::new();
@@ -1522,18 +2040,28 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
 
             while !out_done || !err_done {
                 if opts.cancel_token.load(Ordering::Relaxed) {
-                    kill_process_tree(pid);
+                    kill_process_tree_async(pid).await;
                     let _ = child.wait().await;
                     return Err(NetError::Cancelled);
                 }
                 if opts.pause_token.load(Ordering::Relaxed) {
-                    kill_process_tree(pid);
+                    kill_process_tree_async(pid).await;
                     let _ = child.wait().await;
                     return Err(NetError::Paused);
                 }
 
                 tokio::select! {
-                    res = out_lines.next_segment(), if !out_done => {
+                    biased;
+                    _ = &mut stop_fut => {
+                        kill_process_tree_async(pid).await;
+                        let _ = child.wait().await;
+                        return Err(if opts.cancel_token.load(Ordering::Relaxed) {
+                            NetError::Cancelled
+                        } else {
+                            NetError::Paused
+                        });
+                    }
+                    res = out_lines.next_line(), if !out_done => {
                         match res {
                             Ok(Some(raw)) => {
                                 let line = String::from_utf8_lossy(&raw);
@@ -1552,7 +2080,7 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                             }
                         }
                     }
-                    res = err_lines.next_segment(), if !err_done => {
+                    res = err_lines.next_line(), if !err_done => {
                         match res {
                             Ok(Some(raw)) => {
                                 let line = String::from_utf8_lossy(&raw);
@@ -1569,7 +2097,6 @@ pub async fn download_ytdlp(opts: YtdlpOptions) -> NetResult<PathBuf> {
                             }
                         }
                     }
-                    _ = tick.tick() => {}
                 }
             }
 
@@ -1736,6 +2263,8 @@ mod tests {
             known_total_bytes: 0,
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             ytdlp_bin_override: Some(mock_bin.clone()),
         })
@@ -1770,6 +2299,8 @@ mod tests {
             known_total_bytes: 0,
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             ytdlp_bin_override: Some(mock_bin),
         })
@@ -1809,6 +2340,8 @@ mod tests {
             known_total_bytes: 0,
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             ytdlp_bin_override: Some(lb_bin),
         })
@@ -1974,6 +2507,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
         })
@@ -2281,6 +2816,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
         })
@@ -2394,6 +2931,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
         })
@@ -2495,6 +3034,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
         })
@@ -2521,6 +3062,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
         })
@@ -2637,6 +3180,8 @@ mod tests {
                 limiter: Arc::new(TokenBucketLimiter::new(0)),
                 pause_token: pause_tok,
                 cancel_token: Arc::new(AtomicBool::new(false)),
+                pause_notify: None,
+                cancel_notify: None,
                 on_progress: None,
                 on_encryption_detected: None,
             })
@@ -2682,6 +3227,8 @@ mod tests {
                 limiter: Arc::new(TokenBucketLimiter::new(0)),
                 pause_token: pause_tok,
                 cancel_token: Arc::new(AtomicBool::new(false)),
+                pause_notify: None,
+                cancel_notify: None,
                 on_progress: None,
                 on_encryption_detected: None,
             })
@@ -2795,6 +3342,8 @@ mod tests {
                 limiter: Arc::new(TokenBucketLimiter::new(0)),
                 pause_token: Arc::new(AtomicBool::new(false)),
                 cancel_token: Arc::new(AtomicBool::new(false)),
+                pause_notify: None,
+                cancel_notify: None,
                 on_progress: None,
                 on_encryption_detected: None,
             })
@@ -2816,6 +3365,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
         })
@@ -2834,6 +3385,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
         })
@@ -2860,6 +3413,8 @@ mod tests {
                 limiter: Arc::new(TokenBucketLimiter::new(0)),
                 pause_token: Arc::new(AtomicBool::new(false)),
                 cancel_token: Arc::new(AtomicBool::new(false)),
+                pause_notify: None,
+                cancel_notify: None,
                 on_progress: None,
                 on_encryption_detected: None,
             })
@@ -2899,6 +3454,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: pause_tok,
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
         })
@@ -3036,6 +3593,8 @@ mod tests {
                 limiter: Arc::new(TokenBucketLimiter::new(0)),
                 pause_token: pause_tok,
                 cancel_token: Arc::new(AtomicBool::new(false)),
+                pause_notify: None,
+                cancel_notify: None,
                 on_progress: None,
                 on_encryption_detected: None,
             })
@@ -3069,6 +3628,8 @@ mod tests {
                 limiter: Arc::new(TokenBucketLimiter::new(0)),
                 pause_token: pause_tok,
                 cancel_token: Arc::new(AtomicBool::new(false)),
+                pause_notify: None,
+                cancel_notify: None,
                 on_progress: None,
                 on_encryption_detected: None,
             })
@@ -3102,6 +3663,8 @@ mod tests {
                 limiter: Arc::new(TokenBucketLimiter::new(0)),
                 pause_token: Arc::new(AtomicBool::new(false)),
                 cancel_token: cancel_tok,
+                pause_notify: None,
+                cancel_notify: None,
                 on_progress: None,
                 on_encryption_detected: None,
             })
@@ -3114,5 +3677,281 @@ mod tests {
             );
             assert!(!dir.path().join("cancel_426.bin").exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ytdlp_proxy_config_hides_creds_strips_env_caps_lines_and_stages_cookies() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let orig_cookies = dir.path().join("user_cookies.txt");
+        let original_cookie_text = "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\tabc123\n";
+        fs::write(&orig_cookies, original_cookie_text).unwrap();
+
+        let args_log = dir.path().join("args.log");
+        let cfg_copy = dir.path().join("cfg_seen.txt");
+        let cfg_mode_log = dir.path().join("cfg_mode.txt");
+        let env_log = dir.path().join("env.log");
+        let out_file = dir.path().join("sec_clip.mp4");
+
+        // Mock yt-dlp that:
+        // 1. Records argv, config-locations content & mode, and ambient proxy env vars
+        // 2. Deliberately mutates whatever `--cookies` file it was given (proving original stays untouched!)
+        // 3. Emits a >128 KiB garbage line without newline on stderr before succeeding!
+        let mock_bin = dir.path().join("mock-yt-dlp-sec");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > '{args_log}'\n\
+             env | grep -iE '^(http_proxy|https_proxy|all_proxy|no_proxy)=' > '{env_log}' || true\n\
+             PREV=''\n\
+             for a in \"$@\"; do\n\
+               if [ \"$PREV\" = '--config-locations' ]; then\n\
+                 cat \"$a\" > '{cfg_copy}'\n\
+                 stat -c '%a' \"$a\" > '{cfg_mode_log}' 2>/dev/null || echo 600 > '{cfg_mode_log}'\n\
+               fi\n\
+               if [ \"$PREV\" = '--cookies' ]; then\n\
+                 printf 'MUTATED_BY_YTDLP\\n' > \"$a\"\n\
+               fi\n\
+               PREV=\"$a\"\n\
+             done\n\
+             awk 'BEGIN{{for(i=0;i<140000;i++) printf \"X\"; printf \"\\n\"}}' >&2\n\
+             printf 'MP4DATA' > '{out_file}'\n\
+             echo 'AETHER_FILE:{out_file}'\n",
+            args_log = args_log.display(),
+            env_log = env_log.display(),
+            cfg_copy = cfg_copy.display(),
+            cfg_mode_log = cfg_mode_log.display(),
+            out_file = out_file.display(),
+        );
+        fs::write(&mock_bin, script).unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut route = RouteSpec::direct();
+        route.is_direct = false;
+        route.scheme = "http".into();
+        route.host = "proxy.example".into();
+        route.port = 8080;
+        route.username = "bob".into();
+        route.password = "TopSecretProxyPw77".into();
+        route.proxy_url = Some("http://bob:TopSecretProxyPw77@proxy.example:8080".into());
+
+        let res = download_ytdlp(YtdlpOptions {
+            url: "https://example.com/watch?v=sec".into(),
+            save_dir: dir.path().to_path_buf(),
+            filename: "sec_clip.mp4".into(),
+            format_id: "best".into(),
+            ydl_format_spec: String::new(),
+            container: "mp4".into(),
+            codec: "auto".into(),
+            is_live: false,
+            live_from_start: false,
+            cookies_browser: "file".into(),
+            cookies_file: orig_cookies.to_string_lossy().into_owned(),
+            route,
+            chunks_per_download: 1,
+            speed_limit_kbps: 0,
+            known_total_bytes: 0,
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            ytdlp_bin_override: Some(mock_bin),
+        })
+        .await
+        .unwrap();
+        assert_eq!(res, out_file);
+
+        // 1. Proxy credentials NEVER appeared on process argv!
+        let argv_txt = fs::read_to_string(&args_log).unwrap();
+        assert!(
+            !argv_txt.contains("TopSecretProxyPw77"),
+            "proxy password MUST NEVER appear in yt-dlp argv: {argv_txt}"
+        );
+        assert!(
+            argv_txt.contains("--config-locations"),
+            "proxy must be passed via --config-locations: {argv_txt}"
+        );
+        // 2. Config file contained `--proxy '...'`, had mode 0600, and was deleted after Drop!
+        let cfg_seen = fs::read_to_string(&cfg_copy).unwrap();
+        assert!(
+            cfg_seen.contains("--proxy 'http://bob:TopSecretProxyPw77@proxy.example:8080"),
+            "unexpected yt-dlp proxy config contents: {cfg_seen:?}"
+        );
+        assert_eq!(fs::read_to_string(&cfg_mode_log).unwrap().trim(), "600");
+        let cfg_path_arg = argv_txt
+            .lines()
+            .skip_while(|l| *l != "--config-locations")
+            .nth(1)
+            .unwrap();
+        assert!(
+            !Path::new(cfg_path_arg).exists(),
+            "temp yt-dlp proxy config must be deleted on Drop"
+        );
+        // 3. Ambient proxy env vars were stripped
+        assert!(
+            fs::read_to_string(&env_log).unwrap().trim().is_empty(),
+            "all 8 ambient proxy env vars must be stripped"
+        );
+        // 4. Original user cookies.txt was NEVER mutated and staged temp copy was deleted on Drop
+        assert_eq!(fs::read_to_string(&orig_cookies).unwrap(), original_cookie_text);
+        let cookies_path_arg = argv_txt
+            .lines()
+            .skip_while(|l| *l != "--cookies")
+            .nth(1)
+            .unwrap();
+        assert_ne!(cookies_path_arg, orig_cookies.to_string_lossy());
+        assert!(
+            !Path::new(cookies_path_arg).exists(),
+            "staged temp cookies file must be deleted on Drop"
+        );
+    }
+
+    #[test]
+    fn ytdlp_cookies_browser_maps_librewolf_and_waterfox_to_firefox_profile_root() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let lw_prof = home.join(".librewolf").join("abc123.default-release");
+        let wf_prof = home.join(".waterfox").join("Profiles").join("xyz789.default");
+
+        // When no profile with cookies.sqlite exists, MUST return None (never nonexistent fallback!)
+        assert_eq!(
+            resolve_ytdlp_cookies_browser_arg_with_roots("librewolf", Some(home), None, None),
+            None
+        );
+        assert_eq!(
+            resolve_ytdlp_cookies_browser_arg_with_roots("waterfox", Some(home), None, None),
+            None
+        );
+        assert_eq!(
+            resolve_ytdlp_cookies_browser_arg_with_roots("none", Some(home), None, None),
+            None
+        );
+
+        fs::create_dir_all(&lw_prof).unwrap();
+        fs::write(lw_prof.join("cookies.sqlite"), b"sqlite").unwrap();
+        fs::create_dir_all(&wf_prof).unwrap();
+        fs::write(wf_prof.join("cookies.sqlite"), b"sqlite").unwrap();
+
+        assert_eq!(
+            resolve_ytdlp_cookies_browser_arg_with_roots("firefox", Some(home), None, None)
+                .as_deref(),
+            Some("firefox")
+        );
+        assert_eq!(
+            resolve_ytdlp_cookies_browser_arg_with_roots("chrome", Some(home), None, None)
+                .as_deref(),
+            Some("chrome")
+        );
+        let mapped_lw =
+            resolve_ytdlp_cookies_browser_arg_with_roots("librewolf", Some(home), None, None)
+                .expect("librewolf profile with cookies.sqlite must resolve");
+        assert_eq!(mapped_lw, format!("firefox:{}", lw_prof.display()));
+        let mapped_wf =
+            resolve_ytdlp_cookies_browser_arg_with_roots("waterfox", Some(home), None, None)
+                .expect("waterfox profile with cookies.sqlite must resolve");
+        assert_eq!(mapped_wf, format!("firefox:{}", wf_prof.display()));
+    }
+
+    #[test]
+    fn temp_cookie_copy_guard_caps_at_16_mib() {
+        let dir = tempdir().unwrap();
+        let big = dir.path().join("huge_cookies.txt");
+        let f = File::create(&big).unwrap();
+        f.set_len((MAX_STAGED_COOKIES_BYTES + 1) as u64).unwrap();
+        let err = TempCookieCopyGuard::stage_copy(&big)
+            .err()
+            .expect("cookies file > 16 MiB must be rejected");
+        assert!(err.to_string().contains("16 MiB"));
+    }
+
+    #[tokio::test]
+    async fn ftp_detects_tail_64kib_archive_encryption() {
+        // Build a 16 KiB synthetic 7z payload whose AES coder ID lives past the initial 8 KiB head!
+        let total = 16 * 1024usize;
+        let mut payload = vec![0x33u8; total];
+        let next_off = (total - 32 - 16) as u64;
+        let next_sz = 16u64;
+        payload[0..6].copy_from_slice(b"7z\xbc\xaf\x27\x1c");
+        payload[12..20].copy_from_slice(&next_off.to_le_bytes());
+        payload[20..28].copy_from_slice(&next_sz.to_le_bytes());
+        let tail_hdr = 32 + next_off as usize;
+        payload[tail_hdr] = 0x17;
+        payload[tail_hdr + 2] = 0x24;
+        payload[tail_hdr + 3..tail_hdr + 7].copy_from_slice(&[0x06, 0xF1, 0x07, 0x01]);
+        let payload = Arc::new(payload);
+
+        let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctl_port = ctl_listener.local_addr().unwrap().port();
+        let payload_srv = Arc::clone(&payload);
+
+        tokio::spawn(async move {
+            if let Ok((mut ctl_sock, _)) = ctl_listener.accept().await {
+                let _ = ctl_sock.write_all(b"220 Ready\r\n").await;
+                let mut reader = BufReader::new(&mut ctl_sock);
+                let mut data_listener: Option<TcpListener> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim().to_string();
+                    let upper = cmd.to_ascii_uppercase();
+                    if upper.starts_with("USER ") {
+                        let _ = reader.get_mut().write_all(b"331 Pass\r\n").await;
+                    } else if upper.starts_with("PASS ") {
+                        let _ = reader.get_mut().write_all(b"230 Ok\r\n").await;
+                    } else if upper.starts_with("TYPE ") {
+                        let _ = reader.get_mut().write_all(b"200 Binary\r\n").await;
+                    } else if upper.starts_with("SIZE ") {
+                        let r = format!("213 {}\r\n", payload_srv.len());
+                        let _ = reader.get_mut().write_all(r.as_bytes()).await;
+                    } else if upper == "EPSV" {
+                        let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let dp = dl.local_addr().unwrap().port();
+                        data_listener = Some(dl);
+                        let r = format!("229 Entering Extended Passive Mode (|||{dp}|)\r\n");
+                        let _ = reader.get_mut().write_all(r.as_bytes()).await;
+                    } else if upper.starts_with("RETR ") {
+                        let _ = reader.get_mut().write_all(b"150 Sending\r\n").await;
+                        if let Some(dl) = data_listener.take()
+                            && let Ok((mut ds, _)) = dl.accept().await
+                        {
+                            let _ = ds.write_all(&payload_srv).await;
+                            let _ = ds.shutdown().await;
+                        }
+                        let _ = reader.get_mut().write_all(b"226 Complete\r\n").await;
+                    } else if upper == "QUIT" {
+                        let _ = reader.get_mut().write_all(b"221 Bye\r\n").await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let enc_seen = Arc::new(AtomicBool::new(false));
+        let enc_flag = Arc::clone(&enc_seen);
+        let out = download_ftp(FtpDownloadOptions {
+            url: format!("ftp://127.0.0.1:{ctl_port}/pub/tail_enc.7z"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "tail_enc.7z".into(),
+            persisted_downloaded_bytes: 0,
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            on_encryption_detected: Some(Arc::new(move |_| {
+                enc_flag.store(true, Ordering::SeqCst);
+            })),
+        })
+        .await
+        .unwrap();
+
+        assert!(out.password_protected);
+        assert!(enc_seen.load(Ordering::SeqCst));
     }
 }

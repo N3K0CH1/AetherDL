@@ -461,6 +461,8 @@ async fn mega_parallel_streaming_decryption_and_509_contiguous_prefix_truncation
         limiter: Arc::new(TokenBucketLimiter::new(0)),
         pause_token: Arc::new(AtomicBool::new(false)),
         cancel_token: Arc::new(AtomicBool::new(false)),
+        pause_notify: None,
+        cancel_notify: None,
         on_progress: None,
         on_encryption_detected: None,
         api_url_override: Some(api_url.clone()),
@@ -485,6 +487,8 @@ async fn mega_parallel_streaming_decryption_and_509_contiguous_prefix_truncation
         limiter: Arc::new(TokenBucketLimiter::new(0)),
         pause_token: Arc::new(AtomicBool::new(false)),
         cancel_token: Arc::new(AtomicBool::new(false)),
+        pause_notify: None,
+        cancel_notify: None,
         on_progress: None,
         on_encryption_detected: None,
         api_url_override: Some(api_url),
@@ -640,6 +644,8 @@ async fn ytdlp_adapter_parses_progress_and_supports_cooperative_cancel() {
         known_total_bytes: 0,
         pause_token: Arc::new(AtomicBool::new(false)),
         cancel_token: Arc::new(AtomicBool::new(false)),
+        pause_notify: None,
+        cancel_notify: None,
         on_progress: Some(Arc::new(move |u| {
             max_cb.fetch_max(u.downloaded_bytes as usize, Ordering::SeqCst);
         })),
@@ -651,15 +657,29 @@ async fn ytdlp_adapter_parses_progress_and_supports_cooperative_cancel() {
     assert_eq!(res, out_file);
     assert_eq!(max_seen.load(Ordering::SeqCst), 1_024_000);
 
-    // Cooperative cancel kills long-running yt-dlp child cleanly
+    // Cooperative cancel kills long-running yt-dlp child cleanly and wakes immediately via cancel_notify
     let slow_bin = dir.path().join("slow-yt-dlp");
-    fs::write(&slow_bin, "#!/bin/sh\nsleep 30\n").unwrap();
+    let ready_marker = dir.path().join("slow-yt-dlp.ready");
+    fs::write(
+        &slow_bin,
+        format!("#!/bin/sh\ntouch '{}'\nsleep 30\n", ready_marker.display()),
+    )
+    .unwrap();
     fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
     let cancel_bg = cancel.clone();
+    let cancel_notify_bg = cancel_notify.clone();
+    let ready_poll = ready_marker.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        for _ in 0..40 {
+            if ready_poll.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         cancel_bg.store(true, Ordering::SeqCst);
+        cancel_notify_bg.notify_waiters();
     });
     let err = download_ytdlp(YtdlpOptions {
         url: "https://example.com/watch?v=slow".into(),
@@ -679,6 +699,8 @@ async fn ytdlp_adapter_parses_progress_and_supports_cooperative_cancel() {
         known_total_bytes: 0,
         pause_token: Arc::new(AtomicBool::new(false)),
         cancel_token: cancel,
+        pause_notify: None,
+        cancel_notify: Some(cancel_notify),
         on_progress: None,
         ytdlp_bin_override: Some(slow_bin),
     })
@@ -702,7 +724,7 @@ async fn ytdlp_adapter_parses_stderr_progress_across_ticks_and_preserves_last_er
     let script = format!(
         "#!/bin/sh\n\
          printf 'AETHER_PROG|512000|' >&2\n\
-         sleep 0.35\n\
+         sleep 0.25\n\
          printf '1024000|NA|256000|2|stderr_clip.mp4\\n' >&2\n\
          echo 'AETHER_PROG|1024000|1024000|NA|512000|0|stderr_clip.mp4' >&2\n\
          printf 'FAKE_MP4' > '{}'\n\
@@ -733,6 +755,8 @@ async fn ytdlp_adapter_parses_stderr_progress_across_ticks_and_preserves_last_er
         known_total_bytes: 0,
         pause_token: Arc::new(AtomicBool::new(false)),
         cancel_token: Arc::new(AtomicBool::new(false)),
+        pause_notify: None,
+        cancel_notify: None,
         on_progress: Some(Arc::new(move |u| {
             seen_cb.lock().push((u.downloaded_bytes, u.total_bytes));
         })),
@@ -778,6 +802,8 @@ async fn ytdlp_adapter_parses_stderr_progress_across_ticks_and_preserves_last_er
         known_total_bytes: 0,
         pause_token: Arc::new(AtomicBool::new(false)),
         cancel_token: Arc::new(AtomicBool::new(false)),
+        pause_notify: None,
+        cancel_notify: None,
         on_progress: Some(Arc::new(move |u| {
             err_prog_cb.fetch_max(u.downloaded_bytes as usize, Ordering::SeqCst);
         })),

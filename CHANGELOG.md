@@ -2,6 +2,36 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [2.1.0] — 2026-12-24
+
+### Performance, Reliability, Security, Capture, OS Integration & Slint UI/UX Overhaul
+
+#### Download Engine, Networking & BitTorrent Performance/Security
+- **True Parallel Multi-Chunk HTTP/1.1 Sockets:** Assigned dedicated per-worker HTTP/1.1 TCP sockets across Mode A multi-chunk downloads, Mode B Stream-First mid-stream splitting, and parallel MEGA AES-128-CTR workers — eliminating HTTP/2 single-socket multiplexing bottlenecks on CDNs.
+- **DNS Caching, Pooled TLS Client & Certificate Store Support:** Restored the single-flight 60 s LRU DNS cache with working-IP promotion, pooled `wreq::Client` reuse, Safari User-Agent profile support, `SSL_CERT_FILE` / `SSL_CERT_DIR` custom CA bundle loading, and transparent `Content-Encoding` decompression.
+- **Instant Pause/Cancel, Dynamic Straggler Recovery & Async Disk I/O:** Replaced polling delays with `tokio::sync::Notify` for `<1 ms` instant Pause/Cancel responsiveness, added a dynamic 10 s straggler timeout, moved disk writes/preallocation onto `tokio::task::spawn_blocking`, and added native macOS `F_PREALLOCATE` support.
+- **BitTorrent Security, Persistence & Protocol Completeness:**
+  - Enforced fail-closed `torrent_require_encryption` with automatic fallback to encrypted RPC daemons when native transport encryption is unavailable.
+  - Added `librqbit` fast-resume, isolated public/private session persistence, and selective `only_files` downloads.
+  - Restored full `aria2c` RPC flags, hardened `rtorrent` with `OwnedFd` and `EINTR`-safe PTY draining, and implemented BEP-15 UDP and HTTP tracker scraping.
+- **`yt-dlp` & Analyzer Hardening:** Wrote `yt-dlp` proxy credentials into `0o600` config files with staged cookie copies to avoid shared-file mutation or argv leaks, and fixed a UTF-8 char-boundary slice panic in `analyzer.rs`.
+
+#### Archives, Real Updater & Engine Efficiency
+- **Hardened Multi-Format & Split Archive Extraction:** Switched to `MultiGzDecoder` / `MultiBzDecoder` for multi-member compressed streams with `.tar.*` CLI fallback, eliminated the Cartesian `passwords × extractors` subprocess storm, sanitized Windows-illegal archive member paths, implemented a zero-copy `.001` `MultiVolumeReader`, and added optional `delete_archive_after_extract` (covering complete multi-part sets).
+- **Real In-App Updater:** Implemented live `yt-dlp` release version checking and `yt-dlp -U` updates alongside a SHA-256-verified AetherDL release downloader and installer launcher.
+- **Low-Overhead Scheduler & Power Management:** Cached rolling host quota sums in memory (eliminating 34–68 SQLite queries/sec under load), moved `disk_usage` probes to an async cache, pre-canonicalized directory keys, serialized `update_settings` database persistence, and added active-download OS sleep inhibition.
+
+#### Capture, Browser Cookies & OS Integration
+- **Cross-Platform Browser Cookie Decryption & Reuse:** Implemented Linux Chromium `v11` Secret Service and KWallet 5/6 decryption via `zbus 5`, Windows `v20` App-Bound Encryption and sharing-lock diagnostics with DPAPI buffer zeroization, macOS 1003-iteration Keychain decryption, a 30 s / `mtime` browser cookie cache, and `capture-cookies.txt` reuse across normal downloads and LinkGrabber.
+- **Hardened & Responsive CDP Capture Pipeline:** Added CDP `Network.*` broadcast filtering with a decoupled async event pump, restored `Browser.downloadWillBegin` HTTP probe-and-handoff, wired per-GUID browser stream cancellation, suppressed duplicate headless-promotion toasts, added startup fast-fail with safe `process_group(0)` and `flatpak kill`, and guarded `kill_process_tree` against `pid <= 1`.
+- **Desktop Shell, Wayland, Tray & Windows Polish:** Added Linux `file://` URI decoding, Linux D-Bus `StatusNotifierWatcher` tray availability detection with `close_to_tray` / `minimize_to_tray` preferences, native Wayland `wayland-data-control` clipboard support with a zero-idle-CPU clipboard actor, Windows AUMID registration with coalesced notifications and `<longPathAware>` / `PerMonitorV2` application manifest, `--` argument delimiters in Windows `magnet:` / `.torrent` registry handlers, and proper `rfd` native dialog window parenting.
+
+#### Slint UI/UX, Accessibility, Binary Size & CI Speed
+- **Visual Polish & GPU Efficiency:** Added true OS monospace font detection, fixed download card metadata truncation and duplicate seeding speed displays, added LinkGrabber video thumbnails, implemented a dirty-checked premultiplied HiDPI throughput sparkline, cut GPU `backdrop-blur` passes by ~80%, and introduced coalesced / tray-aware UI state refreshes.
+- **Usability, Keyboard Navigation & Accessibility:** Wired 44 hover tooltips, added Slint accessibility annotations, draggable scrollbars, keyboard navigation and modal auto-focus, multi-select batch actions with Move Up/Down queue reordering, and persistent window geometry restoration.
+- **Complete 12-Language i18n & Code Cleanup:** Expanded all 12 embedded locales to 721 verified keys (8,652 strings) with lazy per-locale loading and cleaned up `VectorIcon` components.
+- **Leaner Binaries & Faster CI:** Removed `rav1e`, `ring`, `xz2`, `zopfli`, `notify-rust`, `zbus 6.8`, and 11 unused dependencies; enabled `opt-level = "s"`, fat LTO, and `panic = "abort"` for release builds; and adopted `cargo-nextest`, `doctest = false`, and slim dev debug profiles across CI (`ubuntu-latest` + `windows-latest`).
+
 ## [2.0.0] — 2026-12-24
 
 ### Complete Native Rust 2024 + Slint 1.19 Rewrite

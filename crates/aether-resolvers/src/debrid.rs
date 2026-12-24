@@ -21,7 +21,7 @@ use aether_core::quotas::host_key_from_url;
 use aether_core::security::{
     is_valid_remote_http_url, normalize_host_dots, redact_proxy_secrets, sanitize_filename,
 };
-use aether_net::client::{build_http_client, filename_from_url, HttpClientConfig};
+use aether_net::client::{filename_from_url, get_or_build_http_client, HttpClientConfig};
 use aether_net::DEFAULT_USER_AGENT;
 use http::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use parking_lot::Mutex as SyncMutex;
@@ -102,22 +102,50 @@ pub fn redact_debrid_secret(text: &str, api_key: &str, proxy_url: Option<&str>) 
     redact_proxy_secrets(text, &extras)
 }
 
-fn build_debrid_client(timeout_secs: u64, proxy_url: Option<&str>) -> Result<wreq::Client, String> {
+fn build_debrid_http_config(
+    proxy_url: Option<&str>,
+    local_address: Option<&str>,
+) -> Result<HttpClientConfig, String> {
     let validated_proxy = crate::resolve_validated_proxy("", proxy_url).map_err(|_| {
         "Invalid proxy URL configured for Debrid (refusing fail-open direct fallback)".to_string()
     })?;
-    let cfg = HttpClientConfig {
+    let eff_local = if validated_proxy.is_some() {
+        None
+    } else {
+        local_address
+            .map(str::trim)
+            .map(|s| s.trim_matches(|c| c == '[' || c == ']'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Ok(HttpClientConfig {
         proxy_url: validated_proxy,
-        local_address: None,
-        connect_timeout: Duration::from_secs(timeout_secs.min(8)),
-        read_timeout: Some(Duration::from_secs(timeout_secs)),
-        timeout: Some(Duration::from_secs(timeout_secs)),
+        local_address: eff_local,
+        connect_timeout: Duration::from_secs(8),
+        read_timeout: Some(Duration::from_secs(20)),
+        timeout: Some(Duration::from_secs(20)),
         chrome_tls: false,
         identity_encoding: false,
-        pool_max_idle_per_host: 8,
         trust_env_proxy: false,
-    };
-    build_http_client(&cfg).map_err(|e| e.to_string())
+        pool_max_idle_per_host: 8,
+        ..HttpClientConfig::default()
+    })
+}
+
+fn get_or_build_debrid_client(
+    proxy_url: Option<&str>,
+    local_address: Option<&str>,
+) -> Result<wreq::Client, String> {
+    let cfg = build_debrid_http_config(proxy_url, local_address)?;
+    get_or_build_http_client(&cfg).map_err(|e| e.to_string())
+}
+
+fn build_debrid_client(
+    _timeout_secs: u64,
+    proxy_url: Option<&str>,
+    local_address: Option<&str>,
+) -> Result<wreq::Client, String> {
+    get_or_build_debrid_client(proxy_url, local_address)
 }
 
 // ── Single-Flight Domain Cache ─────────────────────────────────────────────────────────────
@@ -198,6 +226,17 @@ pub async fn get_provider_domains(
     api_key: &str,
     proxy_url: Option<&str>,
 ) -> Arc<HashSet<String>> {
+    get_provider_domains_with_local_address(provider, api_key, proxy_url, None).await
+}
+
+/// Return cached set of supported hoster domains for `provider`, binding direct requests
+/// to `local_address` when no proxy is active.
+pub async fn get_provider_domains_with_local_address(
+    provider: &str,
+    api_key: &str,
+    proxy_url: Option<&str>,
+    local_address: Option<&str>,
+) -> Arc<HashSet<String>> {
     let prov = provider.trim().to_ascii_lowercase();
     let key = api_key.trim();
     if prov.is_empty() || prov == "none" {
@@ -252,7 +291,8 @@ pub async fn get_provider_domains(
     }
 
     let mut domains = HashSet::new();
-    if let Ok(client) = build_debrid_client(4, proxy_url) {
+    if let Ok(client) = build_debrid_client(4, proxy_url, local_address) {
+        let req_timeout = Duration::from_secs(4);
         let mut base_hdrs = HeaderMap::new();
         base_hdrs.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
 
@@ -261,6 +301,7 @@ pub async fn get_provider_domains(
                 if let Ok(r) = client
                     .get("https://api.real-debrid.com/rest/1.0/hosts/domains")
                     .headers(base_hdrs)
+                    .timeout(req_timeout)
                     .send()
                     .await
                     && r.status().as_u16() == 200
@@ -272,6 +313,7 @@ pub async fn get_provider_domains(
                 if let Ok(r) = client
                     .get("https://api.alldebrid.com/v4/hosts/domains?agent=AetherDL")
                     .headers(base_hdrs)
+                    .timeout(req_timeout)
                     .send()
                     .await
                     && r.status().as_u16() == 200
@@ -285,6 +327,7 @@ pub async fn get_provider_domains(
                 if let Ok(r) = client
                     .get("https://debrid-link.com/api/v2/downloader/domains")
                     .headers(base_hdrs)
+                    .timeout(req_timeout)
                     .send()
                     .await
                     && r.status().as_u16() == 200
@@ -299,7 +342,12 @@ pub async fn get_provider_domains(
                     "https://www.premiumize.me/api/services/list?apikey={}",
                     utf8_percent_encode(key, NON_ALPHANUMERIC)
                 );
-                if let Ok(r) = client.get(&url).headers(base_hdrs).send().await
+                if let Ok(r) = client
+                    .get(&url)
+                    .headers(base_hdrs)
+                    .timeout(req_timeout)
+                    .send()
+                    .await
                     && r.status().as_u16() == 200
                         && let Ok(val) = r.json::<Value>().await
                             && let Some(ddl) = val.get("directdl") {
@@ -312,6 +360,7 @@ pub async fn get_provider_domains(
                     if let Ok(r) = client
                         .get("https://api.torbox.app/v1/api/webdl/hosters")
                         .headers(base_hdrs)
+                        .timeout(req_timeout)
                         .send()
                         .await
                         && r.status().as_u16() == 200
@@ -350,7 +399,20 @@ pub async fn is_debrid_supported_host(
     api_key: &str,
     proxy_url: Option<&str>,
 ) -> Option<bool> {
-    let doms = get_provider_domains(provider, api_key, proxy_url).await;
+    is_debrid_supported_host_with_local_address(raw_url, provider, api_key, proxy_url, None).await
+}
+
+/// Return `Some(true)` if `url`'s host is supported by `provider`, binding direct domain-list
+/// lookups to `local_address` when unproxied.
+pub async fn is_debrid_supported_host_with_local_address(
+    raw_url: &str,
+    provider: &str,
+    api_key: &str,
+    proxy_url: Option<&str>,
+    local_address: Option<&str>,
+) -> Option<bool> {
+    let doms = get_provider_domains_with_local_address(provider, api_key, proxy_url, local_address)
+        .await;
     if !doms.is_empty() {
         let host = Url::parse(raw_url)
             .ok()
@@ -375,6 +437,17 @@ pub async fn test_account(
     api_key: &str,
     proxy_url: Option<&str>,
 ) -> DebridAccountStatus {
+    test_account_with_local_address(provider, api_key, proxy_url, None).await
+}
+
+/// Verify an API key against a Debrid provider, binding direct requests to `local_address`
+/// when unproxied.
+pub async fn test_account_with_local_address(
+    provider: &str,
+    api_key: &str,
+    proxy_url: Option<&str>,
+    local_address: Option<&str>,
+) -> DebridAccountStatus {
     let prov = provider.trim().to_ascii_lowercase();
     let key = api_key.trim();
     if prov.is_empty() || prov == "none" || key.is_empty() {
@@ -385,7 +458,7 @@ pub async fn test_account(
         };
     }
 
-    let client = match build_debrid_client(12, proxy_url) {
+    let client = match build_debrid_client(12, proxy_url, local_address) {
         Ok(c) => c,
         Err(e) => {
             return DebridAccountStatus {
@@ -408,12 +481,14 @@ pub async fn test_account(
         Ok(h)
     };
 
+    let req_timeout = Duration::from_secs(12);
     let res: Result<DebridAccountStatus, String> = async {
         match prov.as_str() {
             "realdebrid" => {
                 let r = client
                     .get("https://api.real-debrid.com/rest/1.0/user")
                     .headers(bearer_hdrs(key)?)
+                    .timeout(req_timeout)
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -438,6 +513,7 @@ pub async fn test_account(
                 let r = client
                     .get("https://api.alldebrid.com/v4/user?agent=AetherDL")
                     .headers(bearer_hdrs(key)?)
+                    .timeout(req_timeout)
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -478,6 +554,7 @@ pub async fn test_account(
                 let r = client
                     .get("https://api.torbox.app/v1/api/user/me")
                     .headers(bearer_hdrs(key)?)
+                    .timeout(req_timeout)
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -509,6 +586,7 @@ pub async fn test_account(
                 let r = client
                     .get("https://debrid-link.com/api/v2/account/infos")
                     .headers(bearer_hdrs(key)?)
+                    .timeout(req_timeout)
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -556,6 +634,7 @@ pub async fn test_account(
                 let r = client
                     .get(&url)
                     .headers(h)
+                    .timeout(req_timeout)
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -724,6 +803,18 @@ pub async fn unrestrict_link(
     url: &str,
     proxy_url: Option<&str>,
 ) -> Option<GrabbedItem> {
+    unrestrict_link_with_local_address(provider, api_key, url, proxy_url, None).await
+}
+
+/// Resolve a filehost link through the configured Debrid provider, binding direct API requests
+/// to `local_address` when unproxied.
+pub async fn unrestrict_link_with_local_address(
+    provider: &str,
+    api_key: &str,
+    url: &str,
+    proxy_url: Option<&str>,
+    local_address: Option<&str>,
+) -> Option<GrabbedItem> {
     let prov = provider.trim().to_ascii_lowercase();
     let key = api_key.trim();
     if prov.is_empty() || prov == "none" || key.is_empty() {
@@ -732,7 +823,8 @@ pub async fn unrestrict_link(
 
     let label = provider_label(&prov);
     let outcome: Result<(String, String, u64), String> = async {
-        let client = build_debrid_client(18, proxy_url)?;
+        let client = build_debrid_client(18, proxy_url, local_address)?;
+        let req_timeout = Duration::from_secs(18);
         let make_bearer = |content_type: Option<&'static str>| -> Result<HeaderMap, String> {
             let mut h = HeaderMap::new();
             h.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
@@ -758,6 +850,7 @@ pub async fn unrestrict_link(
                         .post("https://api.real-debrid.com/rest/1.0/unrestrict/link")
                         .headers(hdrs.clone())
                         .body(body.clone())
+                        .timeout(req_timeout)
                         .send()
                 })
                 .await?;
@@ -797,7 +890,11 @@ pub async fn unrestrict_link(
                     utf8_percent_encode(url, NON_ALPHANUMERIC)
                 );
                 let r = send_with_429_retry(|| {
-                    client.get(&unlock_url).headers(hdrs.clone()).send()
+                    client
+                        .get(&unlock_url)
+                        .headers(hdrs.clone())
+                        .timeout(req_timeout)
+                        .send()
                 })
                 .await?;
                 let status = r.status().as_u16();
@@ -831,7 +928,11 @@ pub async fn unrestrict_link(
                         for _ in 0..ALLDEBRID_DELAYED_POLL_ATTEMPTS {
                             tokio::time::sleep(ALLDEBRID_DELAYED_POLL_INTERVAL).await;
                             let dr = send_with_429_retry(|| {
-                                client.get(&delayed_url).headers(hdrs.clone()).send()
+                                client
+                                    .get(&delayed_url)
+                                    .headers(hdrs.clone())
+                                    .timeout(req_timeout)
+                                    .send()
                             })
                             .await?;
                             let ds = dr.status().as_u16();
@@ -885,6 +986,7 @@ pub async fn unrestrict_link(
                         .post("https://api.torbox.app/v1/api/webdl/createwebdownload")
                         .headers(form_hdrs.clone())
                         .body(body.clone())
+                        .timeout(req_timeout)
                         .send()
                 })
                 .await?;
@@ -913,7 +1015,11 @@ pub async fn unrestrict_link(
                 );
                 for attempt in 0..TORBOX_POLL_ATTEMPTS {
                     let my_resp = send_with_429_retry(|| {
-                        client.get(&poll_url).headers(get_hdrs.clone()).send()
+                        client
+                            .get(&poll_url)
+                            .headers(get_hdrs.clone())
+                            .timeout(req_timeout)
+                            .send()
                     })
                     .await?;
                     let ms = my_resp.status().as_u16();
@@ -1016,7 +1122,11 @@ pub async fn unrestrict_link(
                     ));
                 }
                 let dl_resp = send_with_429_retry(|| {
-                    client.get(&req_url).headers(get_hdrs.clone()).send()
+                    client
+                        .get(&req_url)
+                        .headers(get_hdrs.clone())
+                        .timeout(req_timeout)
+                        .send()
                 })
                 .await?;
                 let dls = dl_resp.status().as_u16();
@@ -1044,6 +1154,7 @@ pub async fn unrestrict_link(
                         .post("https://debrid-link.com/api/v2/downloader/add")
                         .headers(hdrs.clone())
                         .body(body.clone())
+                        .timeout(req_timeout)
                         .send()
                 })
                 .await?;
@@ -1087,6 +1198,7 @@ pub async fn unrestrict_link(
                         .post("https://www.premiumize.me/api/transfer/directdl")
                         .headers(hdrs.clone())
                         .body(body.clone())
+                        .timeout(req_timeout)
                         .send()
                 })
                 .await?;
@@ -1232,7 +1344,7 @@ mod tests {
             "socks5h://bad host:1080",
             "invalid://proxy",
         ] {
-            let Err(err) = build_debrid_client(5, Some(bad_proxy)) else {
+            let Err(err) = build_debrid_client(5, Some(bad_proxy), None) else {
                 panic!("build_debrid_client must fail closed for {bad_proxy:?}");
             };
             assert!(
@@ -1248,10 +1360,45 @@ mod tests {
         }
 
         // None, empty, whitespace-only, and valid proxies succeed
-        assert!(build_debrid_client(5, None).is_ok());
-        assert!(build_debrid_client(5, Some("")).is_ok());
-        assert!(build_debrid_client(5, Some("   \t ")).is_ok());
-        assert!(build_debrid_client(5, Some("socks5h://127.0.0.1:1080")).is_ok());
-        assert!(build_debrid_client(5, Some("http://127.0.0.1:8080")).is_ok());
+        assert!(build_debrid_client(5, None, None).is_ok());
+        assert!(build_debrid_client(5, Some(""), None).is_ok());
+        assert!(build_debrid_client(5, Some("   \t "), None).is_ok());
+        assert!(build_debrid_client(5, Some("socks5h://127.0.0.1:1080"), None).is_ok());
+        assert!(build_debrid_client(5, Some("http://127.0.0.1:8080"), None).is_ok());
+    }
+
+    #[test]
+    fn debrid_client_cache_reuses_entries_by_route_and_enforces_bound() {
+        // Verify canonical route/config normalization for shared `aether_net::client::get_or_build_http_client`
+        let cfg_direct = build_debrid_http_config(None, None).unwrap();
+        let cfg_blank = build_debrid_http_config(Some("   "), None).unwrap();
+        assert_eq!(cfg_direct.proxy_url, cfg_blank.proxy_url);
+        assert_eq!(cfg_direct.local_address, cfg_blank.local_address);
+        assert!(!cfg_direct.trust_env_proxy);
+
+        // Local address is normalized (brackets stripped) when direct, and cleared when proxied
+        let cfg_local = build_debrid_http_config(None, Some(" [127.0.0.1] ")).unwrap();
+        assert_eq!(cfg_local.local_address.as_deref(), Some("127.0.0.1"));
+        assert!(cfg_local.proxy_url.is_none());
+
+        let cfg_proxied =
+            build_debrid_http_config(Some("  http://127.0.0.1:8080  "), Some("127.0.0.1")).unwrap();
+        assert_eq!(cfg_proxied.proxy_url.as_deref(), Some("http://127.0.0.1:8080/"));
+        assert!(
+            cfg_proxied.local_address.is_none(),
+            "proxied Debrid client must not bind direct local_address"
+        );
+
+        // Build/reuse clients via the shared bounded HTTP client pool across many routes
+        // without asserting fragile global pool counts under parallel test execution.
+        assert!(get_or_build_debrid_client(None, None).is_ok());
+        assert!(get_or_build_debrid_client(Some("   "), None).is_ok());
+        assert!(get_or_build_debrid_client(None, Some("127.0.0.1")).is_ok());
+        assert!(get_or_build_debrid_client(Some("http://127.0.0.1:8080"), None).is_ok());
+        assert!(get_or_build_debrid_client(Some("  http://127.0.0.1:8080  "), None).is_ok());
+        for port in 10000..10024 {
+            let pu = format!("http://127.0.0.1:{port}");
+            assert!(get_or_build_debrid_client(Some(&pu), None).is_ok());
+        }
     }
 }

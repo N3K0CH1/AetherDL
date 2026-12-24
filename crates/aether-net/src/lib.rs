@@ -23,26 +23,29 @@ use std::sync::Arc;
 use thiserror::Error;
 
 pub use adapters::{
-    download_data_uri, download_ftp, download_ytdlp, probe_ftp, FtpDownloadOptions,
-    FtpDownloadOutcome, FtpProbeResult, YtdlpOptions,
+    download_data_uri, download_ftp, download_ytdlp, probe_ftp, resolve_ytdlp_cookies_browser_arg,
+    FtpDownloadOptions, FtpDownloadOutcome, FtpProbeResult, YtdlpOptions,
 };
 pub use archives::{
     archive_stem, detect_archive_encryption, detect_archive_file_encryption, extract_archive,
-    is_extractable_archive_name, split_archive_info, ArchiveError, ExtractOptions,
-    SplitArchiveInfo, SplitArchiveKind,
+    is_extractable_archive_name, sanitize_archive_member_path, split_archive_info, ArchiveError,
+    ExtractOptions, MultiVolumeReader, SplitArchiveInfo, SplitArchiveKind,
 };
 pub use chunk_pool::ChunkPoolCoordinator;
 pub use client::{
-    build_http_client, clear_chrome_tls_hosts, compute_sec_fetch_site, detect_captcha_or_challenge,
-    is_chrome_tls_host, mark_chrome_tls_host, mark_chrome_tls_host_ttl, origin_referer,
-    parse_content_disposition, parse_content_range, parse_strong_etag, probe_http,
-    probe_http_with_client_guarded, send_with_redirects, send_with_redirects_guarded,
-    HttpClientConfig, ManagedCookieJar, ProbeResult, RedirectHopGuard, RedirectResponse,
+    build_http_client, clear_chrome_tls_hosts, clear_dns_cache, clear_http_client_pool,
+    compute_sec_fetch_site, detect_captcha_or_challenge, get_or_build_http_client,
+    infer_tls_profile, is_chrome_tls_host, mark_chrome_tls_host, mark_chrome_tls_host_ttl,
+    origin_referer, parse_content_disposition, parse_content_range, parse_strong_etag, probe_http,
+    probe_http_with_client_guarded, promote_working_ip, send_with_redirects,
+    send_with_redirects_guarded, HttpClientConfig, ManagedCookieJar, ProbeResult, RedirectHopGuard,
+    RedirectResponse,
 };
 pub use http_engine::{
-    download_http, global_host_caps, EncryptionDetectedCallback, HttpDownloadOptions,
-    HttpDownloadOutcome, PreInterceptVerdict, ProgressCallback, ProgressUpdate,
-    RedirectHopGuardCallback, RefreshUrlCallback, RuntimeHostCapTable,
+    download_http, global_host_caps, wait_for_stop_signal, wait_or_cancel,
+    EncryptionDetectedCallback, HttpDownloadOptions, HttpDownloadOutcome, PreInterceptVerdict,
+    ProgressCallback, ProgressUpdate, RedirectHopGuardCallback, RefreshUrlCallback,
+    RuntimeHostCapTable, StopOrTimeout,
 };
 pub use limiter::{SpeedMeter, TokenBucketLimiter};
 pub use mega::{
@@ -51,10 +54,12 @@ pub use mega::{
     MegaCtrDecryptor, MegaDownloadOptions, MegaDownloadOutcome, MegaFileMeta, MegaLinkKind,
     MegaParsedUrl,
 };
-pub use reconnect::{ReconnectCoordinator, ReconnectHooks, ReconnectResult};
+pub use reconnect::{AlwaysProxyCheckFn, ReconnectCoordinator, ReconnectHooks, ReconnectResult};
 pub use updater::{
-    check_app_release_update, check_for_updates, detect_local_tools, is_newer_version,
-    parse_version_tuple, UpdateCheckReport,
+    check_app_release_update, check_for_updates, check_for_updates_with_overrides,
+    check_ytdlp_release_update, detect_local_tools, download_and_verify_app_update,
+    is_newer_version, parse_version_tuple, update_ytdlp, UpdateCheckReport,
+    UpdateProgressCallback, GITHUB_LATEST_RELEASE_API, YTDLP_LATEST_RELEASE_API,
 };
 
 /// Shared cooperative cancellation / pause flag.

@@ -16,8 +16,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aether_core::fs_io::{
-    ensure_disk_space, fast_preallocate, is_enospc, safe_replace, safe_unlink,
-    unique_target_filename, win_long_fs_path,
+    ensure_disk_space, fast_preallocate_async, is_enospc, pread_at, safe_replace_async,
+    safe_unlink_async, unique_target_filename, win_long_fs_path,
 };
 use aether_core::models::{infer_category, ChunkState, GrabbedItem, RouteSpec};
 use aether_core::quotas::parse_retry_after_header;
@@ -33,16 +33,22 @@ use http::Method;
 use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 use url::Url;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::archives::detect_archive_encryption;
 use crate::chunk_pool::ChunkPoolCoordinator;
 use crate::client::{
-    build_http_client, map_wreq_error, parse_content_range, send_with_redirects, HttpClientConfig,
+    build_http_client, get_or_build_http_client, map_wreq_error, parse_content_range,
+    send_with_redirects, HttpClientConfig,
 };
-use crate::http_engine::{EncryptionDetectedCallback, ProgressCallback, ProgressUpdate};
+use crate::http_engine::{
+    dynamic_stall_timeout, sleep_interruptible_notify, wait_or_cancel, EncryptionDetectedCallback,
+    ProgressCallback, ProgressUpdate, StopOrTimeout, SOLO_STALL_TIMEOUT,
+};
 use crate::limiter::{SpeedMeter, TokenBucketLimiter};
-use crate::{CancelToken, NetError, NetResult, DEFAULT_USER_AGENT};
+use crate::{CancelToken, NetError, NetResult, DEFAULT_USER_AGENT, HTTP_SLICE_MAX};
 
 pub const MEGA_API_URL: &str = "https://g.api.mega.co.nz/cs";
 pub const MEGA_FOLDER_MAX_ITEMS: usize = 500;
@@ -337,7 +343,7 @@ async fn mega_api_call(
     cfg.connect_timeout = Duration::from_secs(6);
     cfg.read_timeout = Some(Duration::from_secs(12));
     cfg.identity_encoding = false;
-    let client = build_http_client(&cfg)?;
+    let client = get_or_build_http_client(&cfg)?;
 
     let resp = client
         .post(&url_str)
@@ -388,6 +394,13 @@ pub struct MegaFileMeta {
     pub dl_url: String,
     pub aes_key: [u8; 16],
     pub iv_nonce: [u8; 8],
+}
+
+impl Drop for MegaFileMeta {
+    fn drop(&mut self) {
+        self.aes_key.zeroize();
+        self.iv_nonce.zeroize();
+    }
 }
 
 /// Query MEGA API for file metadata and fresh encrypted HTTPS stream URL.
@@ -468,13 +481,13 @@ pub async fn resolve_mega_url(
             "Missing MEGA decryption key (#...) or invalid link format.".into(),
         ));
     };
-    let raw_key = mega_b64decode(&parsed.key)?;
+    let raw_key = Zeroizing::new(mega_b64decode(&parsed.key)?);
 
     if parsed.kind == MegaLinkKind::File {
         let meta =
             fetch_mega_file_download(&parsed.id, &raw_key, "", route, api_url_override).await?;
         let mut item = GrabbedItem::ready(url.to_string(), meta.filename.clone());
-        item.resolved_url = meta.dl_url;
+        item.resolved_url = meta.dl_url.clone();
         item.package_name = "MEGA".into();
         item.size_bytes = meta.size;
         item.engine = "mega".into();
@@ -488,7 +501,7 @@ pub async fn resolve_mega_url(
     if raw_key.len() < 16 {
         return Err(NetError::MegaPermanent("Invalid MEGA folder key".into()));
     }
-    let mut folder_key = [0u8; 16];
+    let mut folder_key = Zeroizing::new([0u8; 16]);
     folder_key.copy_from_slice(&raw_key[..16]);
 
     let api_base = api_url_override.unwrap_or(MEGA_API_URL);
@@ -632,13 +645,13 @@ fn decrypt_mega_folder_node(
         let Ok(enc_bytes) = mega_b64decode(enc_b64) else {
             continue;
         };
-        let Ok(dec_key) = aes_ecb_decrypt(&enc_bytes, folder_key) else {
+        let Ok(dec_key) = aes_ecb_decrypt(&enc_bytes, folder_key).map(Zeroizing::new) else {
             continue;
         };
         if dec_key.len() < min_len {
             continue;
         }
-        let aes_k = if is_file {
+        let aes_k = Zeroizing::new(if is_file {
             match split_file_key(&dec_key) {
                 Ok((k, _)) => k,
                 Err(_) => continue,
@@ -647,9 +660,9 @@ fn decrypt_mega_folder_node(
             let mut k16 = [0u8; 16];
             k16.copy_from_slice(&dec_key[..16]);
             k16
-        };
+        });
         if let Ok(attrs) = decrypt_attr(attr_b64, &aes_k) {
-            return Some((dec_key, attrs));
+            return Some((dec_key.to_vec(), attrs));
         }
     }
     None
@@ -669,6 +682,8 @@ pub struct MegaDownloadOptions {
     pub limiter: Arc<TokenBucketLimiter>,
     pub pause_token: CancelToken,
     pub cancel_token: CancelToken,
+    pub pause_notify: Option<Arc<Notify>>,
+    pub cancel_notify: Option<Arc<Notify>>,
     pub on_progress: Option<ProgressCallback>,
     pub on_encryption_detected: Option<EncryptionDetectedCallback>,
     pub api_url_override: Option<String>,
@@ -774,21 +789,65 @@ fn contiguous_prefix(base_offset: u64, chunks: &[ChunkState], total_size: u64) -
     prefix.clamp(base_offset, total_size)
 }
 
+/// Offload head (8 KiB) + tail (64 KiB) archive encryption inspection for a completed MEGA file.
+async fn check_mega_tail_encryption_async(
+    part_path: &Path,
+    total_size: u64,
+    filename: &str,
+    password_protected: &Arc<AtomicBool>,
+    on_encryption_detected: &Option<EncryptionDetectedCallback>,
+) {
+    if total_size < 64 || password_protected.load(Ordering::Relaxed) {
+        return;
+    }
+    let long_p = win_long_fs_path(part_path);
+    let read_res = tokio::task::spawn_blocking(move || {
+        let rf = File::open(&long_p).ok()?;
+        let hlen = total_size.min(8192) as usize;
+        let tlen = total_size.min(65536) as usize;
+        let mut hs = vec![0u8; hlen];
+        let mut ts = vec![0u8; tlen];
+        match (
+            pread_at(&rf, 0, &mut hs),
+            pread_at(&rf, total_size.saturating_sub(tlen as u64), &mut ts),
+        ) {
+            (Ok(hn), Ok(tn)) => {
+                hs.truncate(hn);
+                ts.truncate(tn);
+                Some((hs, ts))
+            }
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some((hs, ts)) = read_res
+        && detect_archive_encryption(&hs, &ts, total_size) == Some(true)
+        && !password_protected.swap(true, Ordering::AcqRel)
+        && let Some(cb) = on_encryption_detected
+    {
+        cb(filename);
+    }
+}
+
 /// Download and AES-128-CTR decrypt a MEGA file with parallel multi-chunk streaming (up to 6
-/// workers, straggler bisection up to 48 chunks), single-stream fallback, HTTP 509 cooldown
-/// handling, and crash-safe contiguous prefix truncation on pause/509/downshift/error!
+/// independent HTTP/1.1 workers, straggler bisection up to 48 chunks), single-stream fallback,
+/// HTTP 509 cooldown handling, and crash-safe contiguous prefix truncation on pause/509/downshift/error!
 pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownloadOutcome> {
     let parsed = parse_mega_url(&opts.url)
         .ok_or_else(|| NetError::MegaPermanent("Invalid MEGA URL".into()))?;
-    let raw_key = mega_b64decode(&parsed.key)?;
+    let raw_key = Zeroizing::new(mega_b64decode(&parsed.key)?);
 
     let mut folder_id = String::new();
     let mut file_id = parsed.id.clone();
     if let Some(rest) = opts.resolved_url.strip_prefix("mega-node://")
-        && let Some((fid, nid)) = rest.split_once('/') {
-            folder_id = fid.to_string();
-            file_id = nid.to_string();
-        }
+        && let Some((fid, nid)) = rest.split_once('/')
+    {
+        folder_id = fid.to_string();
+        file_id = nid.to_string();
+    }
 
     let api_override = opts.api_url_override.as_deref();
     let api_base = api_override.unwrap_or(MEGA_API_URL);
@@ -808,8 +867,8 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
         (
             opts.resolved_url.clone(),
             opts.expected_size,
-            k,
-            iv,
+            Zeroizing::new(k),
+            Zeroizing::new(iv),
             sanitize_filename(&opts.filename),
         )
     } else {
@@ -818,11 +877,11 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
                 .await?;
         url_is_fresh = true;
         (
-            meta.dl_url,
+            meta.dl_url.clone(),
             meta.size,
-            meta.aes_key,
-            meta.iv_nonce,
-            meta.filename,
+            Zeroizing::new(meta.aes_key),
+            Zeroizing::new(meta.iv_nonce),
+            meta.filename.clone(),
         )
     };
 
@@ -842,20 +901,19 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
         (uniq, tp.clone(), aether_core::fs_io::part_path(&tp))
     };
 
-    let existing_init = fs::metadata(win_long_fs_path(&part_path))
+    let mut existing_init = fs::metadata(win_long_fs_path(&part_path))
         .map(|m| m.len())
         .unwrap_or(0);
-    let existing_init = if total_size > 0 && existing_init > total_size {
-        0
-    } else {
-        existing_init
-    };
+    if total_size > 0 && existing_init > total_size {
+        existing_init = 0;
+    }
 
     if total_size > 0 {
         ensure_disk_space(&opts.save_dir, total_size, Some(&part_path))
             .map_err(NetError::InsufficientDiskSpace)?;
     }
 
+    let password_protected = Arc::new(AtomicBool::new(false));
     if total_size > 0 && existing_init == total_size {
         if opts.cancel_token.load(Ordering::Relaxed) {
             return Err(NetError::Cancelled);
@@ -863,12 +921,21 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
         if opts.pause_token.load(Ordering::Relaxed) {
             return Err(NetError::Paused);
         }
+        check_mega_tail_encryption_async(
+            &part_path,
+            total_size,
+            &filename,
+            &password_protected,
+            &opts.on_encryption_detected,
+        )
+        .await;
         if win_long_fs_path(&part_path).exists() {
             if win_long_fs_path(&target_path).exists() && part_path != target_path {
                 filename = unique_target_filename(&opts.save_dir, &filename);
                 target_path = opts.save_dir.join(&filename);
             }
-            safe_replace(&part_path, &target_path)
+            safe_replace_async(&part_path, &target_path)
+                .await
                 .map_err(|e| NetError::Other(format!("Failed to finalize MEGA file: {e}")))?;
         }
         return Ok(MegaDownloadOutcome {
@@ -876,12 +943,11 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
             filename,
             total_bytes: total_size,
             downloaded_bytes: total_size,
-            password_protected: false,
+            password_protected: password_protected.load(Ordering::Relaxed),
             used_parallel: false,
         });
     }
 
-    let password_protected = Arc::new(AtomicBool::new(false));
     let should_stop = {
         let p = opts.pause_token.clone();
         let c = opts.cancel_token.clone();
@@ -896,66 +962,97 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
         && total_size.saturating_sub(existing_init) >= MEGA_MULTI_CHUNK_THRESHOLD
         && !should_stop()
     {
-        match run_mega_parallel(
-            &opts,
-            &dl_url,
-            aes_key,
-            iv_nonce,
-            &part_path,
-            total_size,
-            existing_init,
-            eff_parallel,
-            &password_protected,
-        )
-        .await
-        {
-            Ok(true) => {
-                used_parallel = true;
-                if opts.cancel_token.load(Ordering::Relaxed) {
-                    return Err(NetError::Cancelled);
-                }
-                if opts.pause_token.load(Ordering::Relaxed) {
-                    return Err(NetError::Paused);
-                }
-                if win_long_fs_path(&target_path).exists() && part_path != target_path {
-                    filename = unique_target_filename(&opts.save_dir, &filename);
-                    target_path = opts.save_dir.join(&filename);
-                }
-                safe_replace(&part_path, &target_path)
-                    .map_err(|e| NetError::Other(format!("Failed to promote MEGA part: {e}")))?;
-                return Ok(MegaDownloadOutcome {
-                    final_path: target_path,
-                    filename,
-                    total_bytes: total_size,
-                    downloaded_bytes: total_size,
-                    password_protected: password_protected.load(Ordering::Relaxed),
-                    used_parallel,
-                });
-            }
-            Ok(false) => {
-                // Clean downshift to single-stream (contiguous prefix already truncated!)
-            }
-            Err(e) if should_fast_fail_mega_parallel(&e) => return Err(e),
-            Err(_) => {
-                // Refresh URL once before falling back to single-stream if API available
-                url_is_fresh = true;
-                match fetch_mega_file_download(
-                    &file_id,
-                    &raw_key,
-                    &folder_id,
-                    &opts.route,
-                    api_override,
-                )
-                .await
-                {
-                    Ok(meta) => {
-                        dl_url = meta.dl_url;
-                        if meta.size > 0 {
-                            total_size = meta.size;
-                        }
+        for parallel_try in 0..2u8 {
+            match run_mega_parallel(
+                &opts,
+                &dl_url,
+                &aes_key,
+                &iv_nonce,
+                &part_path,
+                total_size,
+                existing_init,
+                eff_parallel,
+                &password_protected,
+            )
+            .await
+            {
+                Ok(true) => {
+                    used_parallel = true;
+                    if opts.cancel_token.load(Ordering::Relaxed) {
+                        return Err(NetError::Cancelled);
                     }
-                    Err(e) if should_fast_fail_mega_parallel(&e) => return Err(e),
-                    Err(_) => {}
+                    if opts.pause_token.load(Ordering::Relaxed) {
+                        return Err(NetError::Paused);
+                    }
+                    check_mega_tail_encryption_async(
+                        &part_path,
+                        total_size,
+                        &filename,
+                        &password_protected,
+                        &opts.on_encryption_detected,
+                    )
+                    .await;
+                    if win_long_fs_path(&target_path).exists() && part_path != target_path {
+                        filename = unique_target_filename(&opts.save_dir, &filename);
+                        target_path = opts.save_dir.join(&filename);
+                    }
+                    safe_replace_async(&part_path, &target_path)
+                        .await
+                        .map_err(|e| {
+                            NetError::Other(format!("Failed to promote MEGA part: {e}"))
+                        })?;
+                    return Ok(MegaDownloadOutcome {
+                        final_path: target_path,
+                        filename,
+                        total_bytes: total_size,
+                        downloaded_bytes: total_size,
+                        password_protected: password_protected.load(Ordering::Relaxed),
+                        used_parallel,
+                    });
+                }
+                Ok(false) => {
+                    // Clean downshift to single-stream (contiguous prefix already truncated!)
+                    break;
+                }
+                Err(e) if should_fast_fail_mega_parallel(&e) => return Err(e),
+                Err(_) => {
+                    // When parallel mode fails on an expired cached MEGA `gfs` URL, refresh once
+                    // and retry `run_mega_parallel` once before falling back to single-stream!
+                    if should_stop() || url_is_fresh {
+                        break;
+                    }
+                    let can_retry_parallel = parallel_try == 0 && !url_is_fresh && !should_stop();
+                    url_is_fresh = true;
+                    match fetch_mega_file_download(
+                        &file_id,
+                        &raw_key,
+                        &folder_id,
+                        &opts.route,
+                        api_override,
+                    )
+                    .await
+                    {
+                        Ok(meta) => {
+                            dl_url = meta.dl_url.clone();
+                            if meta.size > 0 {
+                                total_size = meta.size;
+                            }
+                            existing_init = fs::metadata(win_long_fs_path(&part_path))
+                                .map(|m| m.len())
+                                .unwrap_or(0)
+                                .min(total_size);
+                            if can_retry_parallel
+                                && total_size.saturating_sub(existing_init)
+                                    >= MEGA_MULTI_CHUNK_THRESHOLD
+                                && !should_stop()
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(e) if should_fast_fail_mega_parallel(&e) => return Err(e),
+                        Err(_) => break,
+                    }
                 }
             }
         }
@@ -965,8 +1062,8 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
     if let Err(e) = run_mega_single_stream(
         &opts,
         &dl_url,
-        aes_key,
-        iv_nonce,
+        &aes_key,
+        &iv_nonce,
         &part_path,
         total_size,
         &password_protected,
@@ -984,15 +1081,15 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
             .await
             {
                 Ok(meta) => {
-                    dl_url = meta.dl_url;
+                    dl_url = meta.dl_url.clone();
                     if meta.size > 0 {
                         total_size = meta.size;
                     }
                     run_mega_single_stream(
                         &opts,
                         &dl_url,
-                        aes_key,
-                        iv_nonce,
+                        &aes_key,
+                        &iv_nonce,
                         &part_path,
                         total_size,
                         &password_protected,
@@ -1014,11 +1111,28 @@ pub async fn stream_mega_file(opts: MegaDownloadOptions) -> NetResult<MegaDownlo
         return Err(NetError::Paused);
     }
 
+    let final_check_sz = if total_size > 0 {
+        total_size
+    } else {
+        fs::metadata(win_long_fs_path(&part_path))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    check_mega_tail_encryption_async(
+        &part_path,
+        final_check_sz,
+        &filename,
+        &password_protected,
+        &opts.on_encryption_detected,
+    )
+    .await;
+
     if win_long_fs_path(&target_path).exists() && part_path != target_path {
         filename = unique_target_filename(&opts.save_dir, &filename);
         target_path = opts.save_dir.join(&filename);
     }
-    safe_replace(&part_path, &target_path)
+    safe_replace_async(&part_path, &target_path)
+        .await
         .map_err(|e| NetError::Other(format!("Failed to promote MEGA part: {e}")))?;
 
     Ok(MegaDownloadOutcome {
@@ -1044,8 +1158,8 @@ fn clamp_mega_workers(num_workers: usize, rem_total: u64) -> usize {
 async fn run_mega_parallel(
     opts: &MegaDownloadOptions,
     dl_url: &str,
-    aes_key: [u8; 16],
-    iv_nonce: [u8; 8],
+    aes_key: &Zeroizing<[u8; 16]>,
+    iv_nonce: &Zeroizing<[u8; 8]>,
     part_path: &Path,
     total_size: u64,
     start_offset: u64,
@@ -1085,7 +1199,7 @@ async fn run_mega_parallel(
         .open(win_long_fs_path(part_path))
         .map_err(|e| NetError::Other(format!("Failed to open MEGA part file: {e}")))?;
 
-    if let Err(e) = fast_preallocate(&file, total_size, false) {
+    if let Err(e) = fast_preallocate_async(&file, total_size, false).await {
         let _ = file.set_len(base_offset);
         if is_enospc(&e) {
             return Err(NetError::InsufficientDiskSpace(
@@ -1120,29 +1234,36 @@ async fn run_mega_parallel(
         prefix
     };
 
-    let cfg = HttpClientConfig::for_target(
+    // Give each MEGA parallel worker its OWN `force_http1: true` `wreq::Client` backed by the
+    // shared `SsrfSafeResolver` DNS cache so all 6 workers open genuinely independent TCP sockets!
+    let mut cfg = HttpClientConfig::for_target(
         dl_url,
         opts.route.proxy_url.as_deref(),
         opts.route.local_address.as_deref(),
     );
-    let client = match build_http_client(&cfg) {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            truncate_to_prefix(&file, &coord);
-            return Err(e);
+    cfg.force_http1 = true;
+    cfg.pool_max_idle_per_host = 2;
+    let mut worker_clients = Vec::with_capacity(eff_workers);
+    for _ in 0..eff_workers {
+        match build_http_client(&cfg) {
+            Ok(c) => worker_clients.push(c),
+            Err(e) => {
+                truncate_to_prefix(&file, &coord);
+                return Err(e);
+            }
         }
-    };
+    }
 
     let abort_ev = Arc::new(AtomicBool::new(false));
     let downshift_ev = Arc::new(AtomicBool::new(false));
+    let stop_any = Arc::new(AtomicBool::new(false));
     let meter = Arc::new(Mutex::new(SpeedMeter::new()));
     let head_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let head_done = Arc::new(AtomicBool::new(base_offset > 0));
     let last_report = Arc::new(Mutex::new(Instant::now()));
 
     let mut handles = Vec::with_capacity(eff_workers);
-    for worker_id in 0..eff_workers {
-        let client = client.clone();
+    for (worker_id, client) in worker_clients.into_iter().enumerate() {
         let file = file.clone();
         let coord = coord.clone();
         let meter = meter.clone();
@@ -1151,8 +1272,11 @@ async fn run_mega_parallel(
         let last_report = last_report.clone();
         let abort_ev = abort_ev.clone();
         let downshift_ev = downshift_ev.clone();
+        let stop_any = stop_any.clone();
         let pause_tok = opts.pause_token.clone();
         let cancel_tok = opts.cancel_token.clone();
+        let pause_notify = opts.pause_notify.clone();
+        let cancel_notify = opts.cancel_notify.clone();
         let limiter = opts.limiter.clone();
         let dl_url = dl_url.to_string();
         let proxy_url = cfg.proxy_url.clone();
@@ -1160,6 +1284,8 @@ async fn run_mega_parallel(
         let on_enc = opts.on_encryption_detected.clone();
         let pw_flag = password_protected.clone();
         let fname_enc = opts.filename.clone();
+        let worker_aes_key = Zeroizing::new(**aes_key);
+        let worker_iv_nonce = Zeroizing::new(**iv_nonce);
 
         handles.push(tokio::spawn(async move {
             let w_stop = || {
@@ -1168,9 +1294,20 @@ async fn run_mega_parallel(
                     || abort_ev.load(Ordering::Relaxed)
                     || downshift_ev.load(Ordering::Relaxed)
             };
+            let signal_abort = || {
+                abort_ev.store(true, Ordering::Release);
+                stop_any.store(true, Ordering::Release);
+                coord.notify_all();
+            };
+            let signal_downshift = || {
+                downshift_ev.store(true, Ordering::Release);
+                stop_any.store(true, Ordering::Release);
+                coord.notify_all();
+            };
 
             let mut cur_chunk = Some(worker_id);
             let mut result: NetResult<()> = Ok(());
+            let mut plain_buf: Vec<u8> = Vec::with_capacity(HTTP_SLICE_MAX);
 
             while let Some(chunk_idx) = cur_chunk {
                 if w_stop() {
@@ -1190,26 +1327,38 @@ async fn run_mega_parallel(
                         break;
                     }
                     let req_end = end;
-                    let mut dec = make_ctr_keystream(&aes_key, &iv_nonce, pos);
+                    let mut dec = make_ctr_keystream(&worker_aes_key, &worker_iv_nonce, pos);
                     let mut hdrs = HashMap::new();
                     hdrs.insert("Range".into(), format!("bytes={pos}-{req_end}"));
                     hdrs.insert("Accept-Encoding".into(), "identity".into());
 
-                    let send_res = send_with_redirects(
-                        &client,
-                        Method::GET,
-                        &dl_url,
-                        &hdrs,
-                        true,
-                        proxy_url.as_deref(),
+                    let send_res = match wait_or_cancel(
+                        send_with_redirects(
+                            &client,
+                            Method::GET,
+                            &dl_url,
+                            &hdrs,
+                            true,
+                            proxy_url.as_deref(),
+                            None,
+                        ),
                         None,
+                        &pause_tok,
+                        &cancel_tok,
+                        pause_notify.as_ref(),
+                        cancel_notify.as_ref(),
+                        Some(&stop_any),
                     )
-                    .await;
+                    .await
+                    {
+                        StopOrTimeout::Ready(r) => r,
+                        StopOrTimeout::Stopped | StopOrTimeout::TimedOut => break,
+                    };
 
                     let rr = match send_res {
                         Ok(r) => r,
                         Err(e) if e.is_permanent() || e.is_proxy_transport() => {
-                            abort_ev.store(true, Ordering::Release);
+                            signal_abort();
                             result = Err(e);
                             break;
                         }
@@ -1221,11 +1370,19 @@ async fn run_mega_parallel(
                             }
                             w_try += 1;
                             if w_try >= 3 || w_stop() {
-                                abort_ev.store(true, Ordering::Release);
+                                signal_abort();
                                 result = Err(e);
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(350 * w_try as u64)).await;
+                            sleep_interruptible_notify(
+                                Duration::from_millis(350 * w_try as u64),
+                                &pause_tok,
+                                &cancel_tok,
+                                pause_notify.as_ref(),
+                                cancel_notify.as_ref(),
+                                Some(&stop_any),
+                            )
+                            .await;
                             continue;
                         }
                     };
@@ -1249,7 +1406,7 @@ async fn run_mega_parallel(
                             .get(http::header::RETRY_AFTER)
                             .and_then(|v| v.to_str().ok());
                         let (wait_seconds, exact) = parse_retry_after_header(mega_tl, ra);
-                        abort_ev.store(true, Ordering::Release);
+                        signal_abort();
                         result = Err(NetError::MegaQuotaExceeded {
                             wait_seconds,
                             exact,
@@ -1257,27 +1414,35 @@ async fn run_mega_parallel(
                         break;
                     }
                     if status == 407 && proxy_url.is_some() {
-                        abort_ev.store(true, Ordering::Release);
+                        signal_abort();
                         result = Err(NetError::ProxyTransport(
                             "HTTP 407 Proxy Authentication Required".into(),
                         ));
                         break;
                     }
                     if status == 200 || status == 429 {
-                        downshift_ev.store(true, Ordering::Release);
+                        signal_downshift();
                         break;
                     }
                     if matches!(status, 502 | 503) {
                         w_try += 1;
                         if w_try < 3 && !w_stop() {
-                            tokio::time::sleep(Duration::from_millis(350 * w_try as u64)).await;
+                            sleep_interruptible_notify(
+                                Duration::from_millis(350 * w_try as u64),
+                                &pause_tok,
+                                &cancel_tok,
+                                pause_notify.as_ref(),
+                                cancel_notify.as_ref(),
+                                Some(&stop_any),
+                            )
+                            .await;
                             continue;
                         }
-                        downshift_ev.store(true, Ordering::Release);
+                        signal_downshift();
                         break;
                     }
                     if status != 206 {
-                        abort_ev.store(true, Ordering::Release);
+                        signal_abort();
                         result = Err(NetError::Other(format!(
                             "MEGA stream returned HTTP {status}"
                         )));
@@ -1292,7 +1457,7 @@ async fn run_mega_parallel(
                     match parse_content_range(cr) {
                         Some((cr_start, _, _)) if cr_start == pos => {}
                         _ => {
-                            downshift_ev.store(true, Ordering::Release);
+                            signal_downshift();
                             break;
                         }
                     }
@@ -1301,13 +1466,35 @@ async fn run_mega_parallel(
                         break;
                     }
                     let mut stream = rr.response.bytes_stream();
-                    let mut plain_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                    plain_buf.clear();
                     let mut last_flush = Instant::now();
                     let mut cached_bver = coord.bisect_version();
                     let mut stream_err: Option<NetError> = None;
 
                     while !w_stop() {
-                        let Some(item) = stream.next().await else {
+                        let stall_timeout = dynamic_stall_timeout(coord.alive_worker_count());
+                        let next_item = match wait_or_cancel(
+                            stream.next(),
+                            Some(stall_timeout),
+                            &pause_tok,
+                            &cancel_tok,
+                            pause_notify.as_ref(),
+                            cancel_notify.as_ref(),
+                            Some(&stop_any),
+                        )
+                        .await
+                        {
+                            StopOrTimeout::Ready(it) => it,
+                            StopOrTimeout::Stopped => break,
+                            StopOrTimeout::TimedOut => {
+                                stream_err = Some(NetError::Other(format!(
+                                    "MEGA chunk {chunk_idx} stalled ({}s timeout)",
+                                    stall_timeout.as_secs()
+                                )));
+                                break;
+                            }
+                        };
+                        let Some(item) = next_item else {
                             break;
                         };
                         if w_stop() {
@@ -1354,39 +1541,47 @@ async fn run_mega_parallel(
                             || last_flush.elapsed() >= Duration::from_millis(100)
                             || pos + plain_buf.len() as u64 > end
                         {
-                            let flush_res = coord.flush_coalesced_buffer(
-                                &file,
-                                chunk_idx,
-                                pos,
-                                &mut plain_buf,
-                                Some(&meter),
-                                Some(|prev_pos: u64, written: &[u8]| {
-                                    if chunk_idx == 0
-                                        && !head_done.load(Ordering::Relaxed)
-                                        && prev_pos < 8192
-                                    {
-                                        let mut hb = head_buf.lock();
-                                        if prev_pos == hb.len() as u64 {
-                                            let need = 8192usize.saturating_sub(hb.len());
-                                            hb.extend_from_slice(&written[..written.len().min(need)]);
-                                            if hb.len() >= 64 {
-                                                let enc_det =
-                                                    detect_archive_encryption(&hb, &[], total_size);
-                                                if enc_det == Some(true)
-                                                    && !pw_flag.swap(true, Ordering::AcqRel)
-                                                    && let Some(ref cb) = on_enc {
+                            let flush_res = coord
+                                .flush_coalesced_buffer_async(
+                                    &file,
+                                    chunk_idx,
+                                    pos,
+                                    &mut plain_buf,
+                                    Some(&meter),
+                                    Some(|prev_pos: u64, written: &[u8]| {
+                                        if chunk_idx == 0
+                                            && !head_done.load(Ordering::Relaxed)
+                                            && prev_pos < 8192
+                                        {
+                                            let mut hb = head_buf.lock();
+                                            if prev_pos == hb.len() as u64 {
+                                                let need = 8192usize.saturating_sub(hb.len());
+                                                hb.extend_from_slice(
+                                                    &written[..written.len().min(need)],
+                                                );
+                                                if hb.len() >= 64 {
+                                                    let enc_det = detect_archive_encryption(
+                                                        &hb,
+                                                        &[],
+                                                        total_size,
+                                                    );
+                                                    if enc_det == Some(true)
+                                                        && !pw_flag.swap(true, Ordering::AcqRel)
+                                                        && let Some(ref cb) = on_enc
+                                                    {
                                                         cb(&fname_enc);
                                                     }
-                                                if enc_det.is_some() || hb.len() >= 8192 {
-                                                    head_done.store(true, Ordering::Relaxed);
+                                                    if enc_det.is_some() || hb.len() >= 8192 {
+                                                        head_done.store(true, Ordering::Relaxed);
+                                                    }
                                                 }
+                                            } else {
+                                                head_done.store(true, Ordering::Relaxed);
                                             }
-                                        } else {
-                                            head_done.store(true, Ordering::Relaxed);
                                         }
-                                    }
-                                }),
-                            );
+                                    }),
+                                )
+                                .await;
                             match flush_res {
                                 Ok((new_pos, new_end, finished)) => {
                                     pos = new_pos;
@@ -1418,7 +1613,7 @@ async fn run_mega_parallel(
                                     }
                                 }
                                 Err(e) => {
-                                    abort_ev.store(true, Ordering::Release);
+                                    signal_abort();
                                     stream_err = Some(e);
                                     break;
                                 }
@@ -1427,19 +1622,22 @@ async fn run_mega_parallel(
                     }
 
                     if !plain_buf.is_empty() {
-                        match coord.flush_coalesced_buffer::<fn(u64, &[u8])>(
-                            &file,
-                            chunk_idx,
-                            pos,
-                            &mut plain_buf,
-                            Some(&meter),
-                            None,
-                        ) {
+                        match coord
+                            .flush_coalesced_buffer_async::<fn(u64, &[u8])>(
+                                &file,
+                                chunk_idx,
+                                pos,
+                                &mut plain_buf,
+                                Some(&meter),
+                                None,
+                            )
+                            .await
+                        {
                             Ok((new_pos, _, _)) => {
                                 pos = new_pos;
                             }
                             Err(e) => {
-                                abort_ev.store(true, Ordering::Release);
+                                signal_abort();
                                 if stream_err.is_none()
                                     || matches!(e, NetError::InsufficientDiskSpace(_))
                                 {
@@ -1454,7 +1652,7 @@ async fn run_mega_parallel(
                             e,
                             NetError::InsufficientDiskSpace(_) | NetError::ProxyTransport(_)
                         ) {
-                            abort_ev.store(true, Ordering::Release);
+                            signal_abort();
                             result = Err(e);
                             break;
                         }
@@ -1468,11 +1666,19 @@ async fn run_mega_parallel(
                         }
                         w_try += 1;
                         if w_try >= 3 {
-                            abort_ev.store(true, Ordering::Release);
+                            signal_abort();
                             result = Err(e);
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(350 * w_try as u64)).await;
+                        sleep_interruptible_notify(
+                            Duration::from_millis(350 * w_try as u64),
+                            &pause_tok,
+                            &cancel_tok,
+                            pause_notify.as_ref(),
+                            cancel_notify.as_ref(),
+                            Some(&stop_any),
+                        )
+                        .await;
                         continue;
                     }
 
@@ -1483,9 +1689,17 @@ async fn run_mega_parallel(
                     }
                     w_try += 1;
                     if w_try < 3 {
-                        tokio::time::sleep(Duration::from_millis(350 * w_try as u64)).await;
+                        sleep_interruptible_notify(
+                            Duration::from_millis(350 * w_try as u64),
+                            &pause_tok,
+                            &cancel_tok,
+                            pause_notify.as_ref(),
+                            cancel_notify.as_ref(),
+                            Some(&stop_any),
+                        )
+                        .await;
                     } else {
-                        abort_ev.store(true, Ordering::Release);
+                        signal_abort();
                         result = Err(NetError::Other(format!(
                             "Incomplete MEGA chunk {chunk_idx}"
                         )));
@@ -1497,7 +1711,7 @@ async fn run_mega_parallel(
                     break;
                 }
 
-                let (next_idx, _, _) = coord
+                let (next_idx, bisect_snap, bisect_done) = coord
                     .claim_next_chunk_async(
                         worker_id,
                         w_stop,
@@ -1505,6 +1719,27 @@ async fn run_mega_parallel(
                         false,
                     )
                     .await;
+                if let Some(snap) = bisect_snap
+                    && let Some(ref cb) = on_progress
+                {
+                    let mut lr = last_report.lock();
+                    *lr = Instant::now();
+                    drop(lr);
+                    let done = base_offset + bisect_done;
+                    let bps = meter.lock().sample();
+                    let eta = if total_size > done && bps > 1.0 {
+                        ((total_size - done) as f64 / bps) as u64
+                    } else {
+                        0
+                    };
+                    cb(ProgressUpdate {
+                        downloaded_bytes: done,
+                        total_bytes: total_size,
+                        speed_bps: bps,
+                        eta_seconds: eta,
+                        chunks: snap,
+                    });
+                }
                 cur_chunk = next_idx;
             }
 
@@ -1544,11 +1779,53 @@ async fn run_mega_parallel(
     Ok(true)
 }
 
+async fn write_mega_buf_blocking(
+    fp_slot: &mut Option<File>,
+    plain_buf: &mut Vec<u8>,
+    flush_after: bool,
+) -> NetResult<u64> {
+    if plain_buf.is_empty() && !flush_after {
+        return Ok(0);
+    }
+    let mut fp = fp_slot
+        .take()
+        .ok_or_else(|| NetError::Other("MEGA part file handle unavailable".into()))?;
+    let mut owned_buf = std::mem::take(plain_buf);
+    let n = owned_buf.len() as u64;
+    let (ret_fp, ret_buf, io_res) = tokio::task::spawn_blocking(move || {
+        let r = if !owned_buf.is_empty() {
+            fp.write_all(&owned_buf)
+                .and_then(|()| if flush_after { fp.flush() } else { Ok(()) })
+        } else if flush_after {
+            fp.flush()
+        } else {
+            Ok(())
+        };
+        owned_buf.clear();
+        (fp, owned_buf, r)
+    })
+    .await
+    .map_err(|e| NetError::Other(format!("MEGA disk write join error: {e}")))?;
+
+    *fp_slot = Some(ret_fp);
+    *plain_buf = ret_buf;
+
+    if let Err(e) = io_res {
+        if is_enospc(&e) {
+            return Err(NetError::InsufficientDiskSpace(
+                "Disk became full while writing MEGA download".into(),
+            ));
+        }
+        return Err(NetError::Other(format!("MEGA disk write failed: {e}")));
+    }
+    Ok(n)
+}
+
 async fn run_mega_single_stream(
     opts: &MegaDownloadOptions,
     dl_url: &str,
-    aes_key: [u8; 16],
-    iv_nonce: [u8; 8],
+    aes_key: &Zeroizing<[u8; 16]>,
+    iv_nonce: &Zeroizing<[u8; 8]>,
     part_path: &Path,
     total_size: u64,
     password_protected: &Arc<AtomicBool>,
@@ -1558,11 +1835,12 @@ async fn run_mega_single_stream(
         opts.route.proxy_url.as_deref(),
         opts.route.local_address.as_deref(),
     );
-    let client = build_http_client(&cfg)?;
+    let client = get_or_build_http_client(&cfg)?;
     let should_stop = || {
         opts.pause_token.load(Ordering::Relaxed) || opts.cancel_token.load(Ordering::Relaxed)
     };
     let mut force_restart = false;
+    let mut plain_buf = Vec::with_capacity(HTTP_SLICE_MAX);
 
     for attempt in 0..3u32 {
         if should_stop() {
@@ -1584,17 +1862,36 @@ async fn run_mega_single_stream(
             hdrs.insert("Range".into(), format!("bytes={existing}-"));
         }
 
-        let rr = match send_with_redirects(
-            &client,
-            Method::GET,
-            dl_url,
-            &hdrs,
-            true,
-            cfg.proxy_url.as_deref(),
+        let send_res = match wait_or_cancel(
+            send_with_redirects(
+                &client,
+                Method::GET,
+                dl_url,
+                &hdrs,
+                true,
+                cfg.proxy_url.as_deref(),
+                None,
+            ),
+            None,
+            &opts.pause_token,
+            &opts.cancel_token,
+            opts.pause_notify.as_ref(),
+            opts.cancel_notify.as_ref(),
             None,
         )
         .await
         {
+            StopOrTimeout::Ready(r) => r,
+            StopOrTimeout::Stopped | StopOrTimeout::TimedOut => {
+                return Err(if opts.cancel_token.load(Ordering::Relaxed) {
+                    NetError::Cancelled
+                } else {
+                    NetError::Paused
+                });
+            }
+        };
+
+        let rr = match send_res {
             Ok(r) => r,
             Err(e) => {
                 if opts.cancel_token.load(Ordering::Relaxed) {
@@ -1609,7 +1906,15 @@ async fn run_mega_single_stream(
                 if e.is_permanent() || e.is_proxy_transport() || attempt >= 2 {
                     return Err(e);
                 }
-                tokio::time::sleep(Duration::from_secs((attempt + 1) as u64)).await;
+                sleep_interruptible_notify(
+                    Duration::from_secs((attempt + 1) as u64),
+                    &opts.pause_token,
+                    &opts.cancel_token,
+                    opts.pause_notify.as_ref(),
+                    opts.cancel_notify.as_ref(),
+                    None,
+                )
+                .await;
                 continue;
             }
         };
@@ -1687,78 +1992,47 @@ async fn run_mega_single_stream(
         } else {
             open_opts.truncate(true);
         }
-        let mut fp = open_opts
+        let fp = open_opts
             .open(win_long_fs_path(part_path))
             .map_err(|e| NetError::Other(format!("Failed to open MEGA part: {e}")))?;
         if offset == 0 && total_size > 0 {
-            let _ = fast_preallocate(&fp, total_size, true);
+            let _ = fast_preallocate_async(&fp, total_size, true).await;
         }
+        let mut fp_slot = Some(fp);
 
-        let mut dec = make_ctr_keystream(&aes_key, &iv_nonce, offset);
+        let mut dec = make_ctr_keystream(aes_key, iv_nonce, offset);
         let mut written = offset;
         let mut meter = SpeedMeter::new();
         let mut head_buf = Vec::new();
         let mut head_done = offset > 0;
-        let mut plain_buf = Vec::with_capacity(256 * 1024);
+        plain_buf.clear();
         let mut last_flush = Instant::now();
         let mut stream = rr.response.bytes_stream();
 
-        let flush_single = |fp: &mut fs::File,
-                            plain_buf: &mut Vec<u8>,
-                            written: &mut u64,
-                            meter: &mut SpeedMeter,
-                            head_buf: &mut Vec<u8>,
-                            head_done: &mut bool|
-         -> NetResult<()> {
-            if !plain_buf.is_empty() {
-                if !*head_done && *written < 8192 {
-                    let need = 8192usize.saturating_sub(head_buf.len());
-                    head_buf.extend_from_slice(&plain_buf[..plain_buf.len().min(need)]);
-                }
-                if let Err(e) = fp.write_all(plain_buf) {
-                    if is_enospc(&e) {
-                        return Err(NetError::InsufficientDiskSpace(
-                            "Disk became full while writing MEGA download".into(),
-                        ));
-                    }
-                    return Err(NetError::Other(format!("MEGA disk write failed: {e}")));
-                }
-                let n = plain_buf.len() as u64;
-                *written += n;
-                plain_buf.clear();
-                meter.record(n);
-                if !*head_done && head_buf.len() >= 64 {
-                    let det = detect_archive_encryption(head_buf, &[], total_size);
-                    if det == Some(true) && !password_protected.swap(true, Ordering::AcqRel)
-                        && let Some(ref cb) = opts.on_encryption_detected {
-                            cb(&opts.filename);
-                        }
-                    if det.is_some() || head_buf.len() >= 8192 {
-                        *head_done = true;
-                    }
-                }
-            }
-            if let Some(ref cb) = opts.on_progress {
-                let bps = meter.sample();
-                let eta = if total_size > *written && bps > 1.0 {
-                    ((total_size - *written) as f64 / bps) as u64
-                } else {
-                    0
-                };
-                cb(ProgressUpdate {
-                    downloaded_bytes: *written,
-                    total_bytes: total_size,
-                    speed_bps: bps,
-                    eta_seconds: eta,
-                    chunks: Vec::new(),
-                });
-            }
-            Ok(())
-        };
-
         let mut stream_err: Option<NetError> = None;
         while !should_stop() {
-            let Some(item) = stream.next().await else {
+            let next_item = match wait_or_cancel(
+                stream.next(),
+                Some(SOLO_STALL_TIMEOUT),
+                &opts.pause_token,
+                &opts.cancel_token,
+                opts.pause_notify.as_ref(),
+                opts.cancel_notify.as_ref(),
+                None,
+            )
+            .await
+            {
+                StopOrTimeout::Ready(it) => it,
+                StopOrTimeout::Stopped => break,
+                StopOrTimeout::TimedOut => {
+                    stream_err = Some(NetError::Other(format!(
+                        "MEGA stream stalled ({}s timeout)",
+                        SOLO_STALL_TIMEOUT.as_secs()
+                    )));
+                    break;
+                }
+            };
+            let Some(item) = next_item else {
                 break;
             };
             if should_stop() {
@@ -1784,28 +2058,85 @@ async fn run_mega_single_stream(
             plain_buf.extend_from_slice(&enc_chunk);
             dec.apply_keystream(&mut plain_buf[off..]);
 
-            let thresh = select_mega_flush_bytes(written - offset + plain_buf.len() as u64, &opts.limiter);
+            let thresh = select_mega_flush_bytes(
+                written - offset + plain_buf.len() as u64,
+                &opts.limiter,
+            );
             if plain_buf.len() >= thresh || last_flush.elapsed() >= Duration::from_millis(100) {
-                flush_single(
-                    &mut fp,
-                    &mut plain_buf,
-                    &mut written,
-                    &mut meter,
-                    &mut head_buf,
-                    &mut head_done,
-                )?;
+                if !head_done && written < 8192 {
+                    let need = 8192usize.saturating_sub(head_buf.len());
+                    head_buf.extend_from_slice(&plain_buf[..plain_buf.len().min(need)]);
+                }
+                let n = write_mega_buf_blocking(&mut fp_slot, &mut plain_buf, false).await?;
+                written += n;
+                meter.record(n);
+                if !head_done && head_buf.len() >= 64 {
+                    let det = detect_archive_encryption(&head_buf, &[], total_size);
+                    if det == Some(true)
+                        && !password_protected.swap(true, Ordering::AcqRel)
+                        && let Some(ref cb) = opts.on_encryption_detected
+                    {
+                        cb(&opts.filename);
+                    }
+                    if det.is_some() || head_buf.len() >= 8192 {
+                        head_done = true;
+                    }
+                }
+                if let Some(ref cb) = opts.on_progress {
+                    let bps = meter.sample();
+                    let eta = if total_size > written && bps > 1.0 {
+                        ((total_size - written) as f64 / bps) as u64
+                    } else {
+                        0
+                    };
+                    cb(ProgressUpdate {
+                        downloaded_bytes: written,
+                        total_bytes: total_size,
+                        speed_bps: bps,
+                        eta_seconds: eta,
+                        chunks: Vec::new(),
+                    });
+                }
                 last_flush = Instant::now();
             }
         }
-        flush_single(
-            &mut fp,
-            &mut plain_buf,
-            &mut written,
-            &mut meter,
-            &mut head_buf,
-            &mut head_done,
-        )?;
-        let _ = fp.flush();
+
+        if !plain_buf.is_empty() {
+            if !head_done && written < 8192 {
+                let need = 8192usize.saturating_sub(head_buf.len());
+                head_buf.extend_from_slice(&plain_buf[..plain_buf.len().min(need)]);
+            }
+            let n = write_mega_buf_blocking(&mut fp_slot, &mut plain_buf, true).await?;
+            written += n;
+            meter.record(n);
+            if !head_done && head_buf.len() >= 64 {
+                let det = detect_archive_encryption(&head_buf, &[], total_size);
+                if det == Some(true)
+                    && !password_protected.swap(true, Ordering::AcqRel)
+                    && let Some(ref cb) = opts.on_encryption_detected
+                {
+                    cb(&opts.filename);
+                }
+            }
+        } else {
+            let _ = write_mega_buf_blocking(&mut fp_slot, &mut plain_buf, true).await;
+        }
+        if let Some(ref cb) = opts.on_progress {
+            let bps = meter.sample();
+            let eta = if total_size > written && bps > 1.0 {
+                ((total_size - written) as f64 / bps) as u64
+            } else {
+                0
+            };
+            cb(ProgressUpdate {
+                downloaded_bytes: written,
+                total_bytes: total_size,
+                speed_bps: bps,
+                eta_seconds: eta,
+                chunks: Vec::new(),
+            });
+        }
+        drop(fp_slot);
 
         if let Some(e) = stream_err {
             if opts.cancel_token.load(Ordering::Relaxed) {
@@ -1820,18 +2151,34 @@ async fn run_mega_single_stream(
             if e.is_permanent() || e.is_proxy_transport() || attempt >= 2 {
                 return Err(e);
             }
-            tokio::time::sleep(Duration::from_secs((attempt + 1) as u64)).await;
+            sleep_interruptible_notify(
+                Duration::from_secs((attempt + 1) as u64),
+                &opts.pause_token,
+                &opts.cancel_token,
+                opts.pause_notify.as_ref(),
+                opts.cancel_notify.as_ref(),
+                None,
+            )
+            .await;
             continue;
         }
         if should_stop() {
             if written == 0 {
-                let _ = safe_unlink(part_path);
+                let _ = safe_unlink_async(part_path).await;
             }
             return Ok(());
         }
         if total_size > 0 && written < total_size {
             if attempt < 2 {
-                tokio::time::sleep(Duration::from_secs((attempt + 1) as u64)).await;
+                sleep_interruptible_notify(
+                    Duration::from_secs((attempt + 1) as u64),
+                    &opts.pause_token,
+                    &opts.cancel_token,
+                    opts.pause_notify.as_ref(),
+                    opts.cancel_notify.as_ref(),
+                    None,
+                )
+                .await;
                 continue;
             }
             return Err(NetError::Other(format!(
@@ -2022,6 +2369,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
@@ -2064,6 +2413,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port2}/cs")),
@@ -2136,6 +2487,8 @@ mod tests {
                 limiter: Arc::new(TokenBucketLimiter::new(0)),
                 pause_token: Arc::new(AtomicBool::new(false)),
                 cancel_token: Arc::new(AtomicBool::new(false)),
+                pause_notify: None,
+                cancel_notify: None,
                 on_progress: None,
                 on_encryption_detected: None,
                 api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
@@ -2186,6 +2539,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(true)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some("http://127.0.0.1:9/cs".into()),
@@ -2209,6 +2564,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(true)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some("http://127.0.0.1:9/cs".into()),
@@ -2232,6 +2589,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some("http://127.0.0.1:9/cs".into()),
@@ -2343,6 +2702,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some("http://g.api.mega.co.nz/cs".into()),
@@ -2373,6 +2734,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some("http://g.api.mega.co.nz/cs".into()),
@@ -2425,6 +2788,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{direct_port}/cs")),
@@ -2623,6 +2988,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
@@ -2710,6 +3077,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some("http://g.api.mega.co.nz/cs".into()),
@@ -2794,6 +3163,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port}/cs_quota")),
@@ -2826,6 +3197,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port}/cs_perm")),
@@ -2892,6 +3265,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some("http://g.api.mega.co.nz/cs".into()),
@@ -2924,6 +3299,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port}/cs_transient")),
@@ -3059,6 +3436,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port}/cs_ok")),
@@ -3086,6 +3465,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port}/cs_quota")),
@@ -3112,6 +3493,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port}/cs_perm")),
@@ -3138,6 +3521,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port}/cs_transient")),
@@ -3164,6 +3549,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some(format!("http://127.0.0.1:{port}/cs_stale_fresh")),
@@ -3220,6 +3607,8 @@ mod tests {
             limiter: Arc::new(TokenBucketLimiter::new(0)),
             pause_token: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
             on_progress: None,
             on_encryption_detected: None,
             api_url_override: Some("http://g.api.mega.co.nz/cs".into()),
@@ -3315,6 +3704,8 @@ mod tests {
                 limiter: Arc::new(TokenBucketLimiter::new(0)),
                 pause_token: pause_tok,
                 cancel_token: Arc::new(AtomicBool::new(false)),
+                pause_notify: None,
+                cancel_notify: None,
                 on_progress: None,
                 on_encryption_detected: None,
                 api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
@@ -3365,6 +3756,8 @@ mod tests {
                 limiter: Arc::new(TokenBucketLimiter::new(0)),
                 pause_token: pause_tok,
                 cancel_token: Arc::new(AtomicBool::new(false)),
+                pause_notify: None,
+                cancel_notify: None,
                 on_progress: None,
                 on_encryption_detected: None,
                 api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
@@ -3379,5 +3772,245 @@ mod tests {
             );
             assert_eq!(fs::read(&part).unwrap(), sentinel);
         }
+    }
+
+    #[tokio::test]
+    async fn mega_parallel_expired_gfs_url_refreshes_and_retries_parallel_with_tail_encryption_check() {
+        use aether_core::fs_io::compute_file_sha256;
+        use sha2::{Digest, Sha256};
+        use tempfile::tempdir;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let raw_key: [u8; 32] = [0x44u8; 32];
+        let (aes_key, iv_nonce) = split_file_key(&raw_key).unwrap();
+        let key_b64 = mega_b64encode(&raw_key);
+
+        let mut attr_plain = b"MEGA{\"n\":\"enc_tail.7z\"}".to_vec();
+        while !attr_plain.len().is_multiple_of(16) {
+            attr_plain.push(0);
+        }
+        let mut attr_ct = attr_plain.clone();
+        let mut cbc_enc = cbc::Encryptor::<Aes128>::new((&aes_key).into(), (&[0u8; 16]).into());
+        for chunk in attr_ct.as_chunks_mut::<16>().0 {
+            let mut blk = aes::Block::default();
+            blk.copy_from_slice(chunk);
+            cbc_enc.encrypt_block(&mut blk);
+            chunk.copy_from_slice(&blk);
+        }
+        let attr_b64 = mega_b64encode(&attr_ct);
+
+        // Build a 2.1 MiB synthetic 7z payload whose AES coder ID sits in the tail 64 KiB!
+        let total_len = 2_100_000usize;
+        let mut plain = vec![0x5Au8; total_len];
+        let next_hdr_offset = (total_len - 32 - 16) as u64;
+        let next_hdr_size = 16u64;
+        plain[0..6].copy_from_slice(b"7z\xbc\xaf\x27\x1c");
+        plain[12..20].copy_from_slice(&next_hdr_offset.to_le_bytes());
+        plain[20..28].copy_from_slice(&next_hdr_size.to_le_bytes());
+        let tail_hdr_pos = 32 + next_hdr_offset as usize;
+        plain[tail_hdr_pos] = 0x17; // EncodedHeader in tail
+        plain[tail_hdr_pos + 2] = 0x24; // coder flags (id_size = 4)
+        plain[tail_hdr_pos + 3..tail_hdr_pos + 7].copy_from_slice(&[0x06, 0xF1, 0x07, 0x01]);
+        let expected_sha = hex::encode(Sha256::digest(&plain));
+
+        let mut enc = make_ctr_keystream(&aes_key, &iv_nonce, 0);
+        let ct = Arc::new(enc.decrypt_copy(&plain));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ct_srv = Arc::clone(&ct);
+        let attr_srv = attr_b64.clone();
+        let distinct_fresh_peers = Arc::new(Mutex::new(HashSet::<std::net::SocketAddr>::new()));
+        let peers_srv = Arc::clone(&distinct_fresh_peers);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, peer)) = listener.accept().await {
+                let ct = Arc::clone(&ct_srv);
+                let attr_b64 = attr_srv.clone();
+                let peers_srv = Arc::clone(&peers_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let mut hdrs = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let clen: usize = hdrs
+                        .get("content-length")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    if clen > 0 {
+                        let mut body = vec![0u8; clen];
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    drop(reader);
+
+                    if path.starts_with("/cs") {
+                        let body = format!(
+                            r#"[{{"g":"http://127.0.0.1:{port}/fresh_blob","s":{},"at":"{attr_b64}"}}]"#,
+                            ct.len()
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if path == "/expired_blob" {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if path == "/fresh_blob" {
+                        peers_srv.lock().insert(peer);
+                        if let Some(rv) = hdrs.get("range")
+                            && let Some(spec) = rv.strip_prefix("bytes=")
+                        {
+                            let (s_s, e_s) = spec.split_once('-').unwrap_or((spec, ""));
+                            let start: usize = s_s.parse().unwrap_or(0);
+                            let end: usize = e_s
+                                .parse()
+                                .unwrap_or(ct.len() - 1)
+                                .min(ct.len() - 1);
+                            let slice = &ct[start..=end];
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                ct.len(),
+                                slice.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                            return;
+                        }
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let enc_cb_fired = Arc::new(AtomicBool::new(false));
+        let enc_cb_flag = Arc::clone(&enc_cb_fired);
+
+        let out = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_refresh_par".into(),
+            url: format!("https://mega.nz/file/RefreshPar1#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/expired_blob"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "enc_tail.7z".into(),
+            expected_size: total_len as u64,
+            max_chunks: 4,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_notify: None,
+            cancel_notify: None,
+            on_progress: None,
+            on_encryption_detected: Some(Arc::new(move |_| {
+                enc_cb_flag.store(true, Ordering::SeqCst);
+            })),
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            out.used_parallel,
+            "expired cached MEGA gfs URL must refresh and retry parallel mode before falling back"
+        );
+        assert!(out.password_protected, "tail-64 KiB 7z AES header must be detected");
+        assert!(enc_cb_fired.load(Ordering::SeqCst));
+        assert_eq!(compute_file_sha256(&out.final_path).unwrap(), expected_sha);
+        assert!(
+            distinct_fresh_peers.lock().len() >= 2,
+            "parallel MEGA workers must use independent TCP sockets"
+        );
+    }
+
+    #[tokio::test]
+    async fn mega_cancel_notify_wakes_immediately_on_hung_server() {
+        use tempfile::tempdir;
+        use tokio::net::TcpListener;
+
+        let raw_key: [u8; 32] = [0x55u8; 32];
+        let key_b64 = mega_b64encode(&raw_key);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Notify::new());
+        let seen_srv = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                seen_srv.notify_waiters();
+                held.push(sock);
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let cancel_tok = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        let ct_bg = Arc::clone(&cancel_tok);
+        let cn_bg = Arc::clone(&cancel_notify);
+        let seen_bg = Arc::clone(&seen);
+
+        let started = Instant::now();
+        tokio::spawn(async move {
+            seen_bg.notified().await;
+            ct_bg.store(true, Ordering::Release);
+            cn_bg.notify_waiters();
+        });
+
+        let err = stream_mega_file(MegaDownloadOptions {
+            download_id: "m_hung".into(),
+            url: format!("https://mega.nz/file/HungTest1#{key_b64}"),
+            resolved_url: format!("http://127.0.0.1:{port}/hung"),
+            save_dir: dir.path().to_path_buf(),
+            filename: "hung.bin".into(),
+            expected_size: 1024,
+            max_chunks: 1,
+            route: RouteSpec::direct(),
+            limiter: Arc::new(TokenBucketLimiter::new(0)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            cancel_token: cancel_tok,
+            pause_notify: None,
+            cancel_notify: Some(cancel_notify),
+            on_progress: None,
+            on_encryption_detected: None,
+            api_url_override: Some(format!("http://127.0.0.1:{port}/cs")),
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, NetError::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "MEGA cancel_notify must wake immediately without stalling, took {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -5,6 +5,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 aether-core = { workspace = true }
 aether-net = { workspace = true }
@@ -24,14 +27,11 @@ hex = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 pbkdf2 = { workspace = true }
-hmac = { workspace = true }
 rand = { workspace = true }
 percent-encoding = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 tracing = { workspace = true }
-chrono = { workspace = true }
 uuid = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -6,7 +6,7 @@
 import { Theme } from "theme.slint";
 import { Tr } from "i18n.slint";
 import { CapturePillState } from "types.slint";
-import { VectorIcon, KeyCap } from "widgets.slint";
+import { VectorIcon, KeyCap, TooltipState } from "widgets.slint";
 
 component MenuRow inherits Rectangle {
     in property <string> label;
@@ -15,6 +15,10 @@ component MenuRow inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> danger: false;
     callback clicked;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
 
     height: 30px;
     border-radius: 7px;
@@ -107,6 +111,10 @@ component TitleMenuTrigger inherits Rectangle {
     in property <bool> compact: false;
     callback clicked;
 
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+
     horizontal-stretch: 0;
     height: 28px;
     border-radius: 7px;
@@ -127,7 +135,10 @@ component TitleMenuTrigger inherits Rectangle {
 
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => {
+            TooltipState.hide();
+            root.clicked();
+        }
     }
 }
 
@@ -137,7 +148,7 @@ export component TitleBar inherits Rectangle {
     in property <string> active-status-text: "Idle";
     in property <bool> has-active-downloads: false;
     in property <CapturePillState> capture-pill;
-    in property <string> app-version: "2.0.0";
+    in property <string> app-version: "2.1.0";
     in property <bool> compact-brand: false;
     in property <bool> compact-layout: false;
 
@@ -208,6 +219,7 @@ export component TitleBar inherits Rectangle {
         help-pop.close();
     }
 
+    accessible-role: window-title-bar;
     height: 44px;
     border-radius: Theme.is-maximized ? 0px : 14px;
     background: Theme.chrome-bg;
@@ -230,30 +242,57 @@ export component TitleBar inherits Rectangle {
         spacing: 6px;
         alignment: stretch;
 
-        // ── Brand Logo + Title ────────────────────────────────────────────
-        HorizontalLayout {
+        // ── Brand Logo + Title (Draggable + Double-Click Maximize) ────────
+        Rectangle {
             horizontal-stretch: 0;
-            spacing: 8px;
-            alignment: center;
+            width: brand-row.preferred-width;
+            background: transparent;
 
-            VerticalLayout {
+            brand-row := HorizontalLayout {
+                spacing: 8px;
                 alignment: center;
-                horizontal-stretch: 0;
-                Image {
-                    width: 24px;
-                    height: 24px;
-                    source: @image-url("../../../assets/icons/64.png");
-                    image-fit: contain;
+
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Image {
+                        width: 24px;
+                        height: 24px;
+                        source: @image-url("../../../assets/icons/64.png");
+                        image-fit: contain;
+                        accessible-role: none;
+                    }
+                }
+
+                if !root.compact-brand: Text {
+                    text: Tr.app-name;
+                    font-size: 14px;
+                    font-weight: 750;
+                    letter-spacing: 0.2px;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
                 }
             }
 
-            if !root.compact-brand: Text {
-                text: Tr.app-name;
-                font-size: 14px;
-                font-weight: 750;
-                letter-spacing: 0.2px;
-                color: Theme.text-primary;
-                vertical-alignment: center;
+            TouchArea {
+                mouse-cursor: default;
+                changed has-hover => {
+                    if (self.has-hover) {
+                        TooltipState.show(Tr.app-brand-tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                    } else {
+                        TooltipState.hide-if(Tr.app-brand-tooltip);
+                    }
+                }
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                        TooltipState.hide();
+                        root.start-window-drag();
+                    }
+                }
+                double-clicked => {
+                    TooltipState.hide();
+                    root.toggle-maximize();
+                }
             }
         }
 
@@ -676,7 +715,14 @@ export component TitleBar inherits Rectangle {
                             }
                             cap-show-ta := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.capture-show-browser(); }
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        TooltipState.show(Tr.cap-pill-show-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                    } else {
+                                        TooltipState.hide-if(Tr.cap-pill-show-title);
+                                    }
+                                }
+                                clicked => { TooltipState.hide(); root.capture-show-browser(); }
                             }
                         }
                     }
@@ -689,6 +735,9 @@ export component TitleBar inherits Rectangle {
                             height: 20px;
                             border-radius: 10px;
                             background: cap-cancel-ta.has-hover ? Theme.accent-rose.with-alpha(0.24) : transparent;
+                            accessible-role: button;
+                            accessible-label: Tr.cap-pill-cancel-title;
+                            accessible-action-default => { root.capture-cancel(); }
                             Text {
                                 text: "×";
                                 font-size: 13px;
@@ -699,7 +748,14 @@ export component TitleBar inherits Rectangle {
                             }
                             cap-cancel-ta := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.capture-cancel(); }
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        TooltipState.show(Tr.cap-pill-cancel-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                    } else {
+                                        TooltipState.hide-if(Tr.cap-pill-cancel-title);
+                                    }
+                                }
+                                clicked => { TooltipState.hide(); root.capture-cancel(); }
                             }
                         }
                     }
@@ -777,7 +833,14 @@ export component TitleBar inherits Rectangle {
 
                 spd-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.jump-active-downloads(); }
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            TooltipState.show(Tr.top-speed-pill-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                        } else {
+                            TooltipState.hide-if(Tr.top-speed-pill-title);
+                        }
+                    }
+                    clicked => { TooltipState.hide(); root.jump-active-downloads(); }
                 }
             }
         }
@@ -792,9 +855,12 @@ export component TitleBar inherits Rectangle {
                 width: 28px;
                 height: 28px;
                 border-radius: 14px;
-                background: theme-ta.has-hover ? Theme.pill-hover : Theme.pill-bg;
+                background: theme-ta.pressed ? Theme.pill-hover.darker(0.10) : (theme-ta.has-hover ? Theme.pill-hover : Theme.pill-bg);
                 border-width: 1px;
                 border-color: theme-ta.has-hover ? Theme.border-strong : Theme.border-card;
+                accessible-role: button;
+                accessible-label: Tr.top-theme-toggle-title;
+                accessible-action-default => { root.toggle-theme(); }
 
                 VectorIcon {
                     width: 14px;
@@ -807,7 +873,14 @@ export component TitleBar inherits Rectangle {
 
                 theme-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { root.toggle-theme(); }
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            TooltipState.show(Tr.top-theme-toggle-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                        } else {
+                            TooltipState.hide-if(Tr.top-theme-toggle-title);
+                        }
+                    }
+                    clicked => { TooltipState.hide(); root.toggle-theme(); }
                 }
             }
         }
@@ -839,7 +912,10 @@ export component TitleBar inherits Rectangle {
                             width: 30px;
                             height: 24px;
                             border-radius: 12px;
-                            background: min-ta.has-hover ? Theme.pill-hover : transparent;
+                            background: min-ta.pressed ? Theme.pill-hover.darker(0.10) : (min-ta.has-hover ? Theme.pill-hover : transparent);
+                            accessible-role: button;
+                            accessible-label: Tr.win-minimize;
+                            accessible-action-default => { root.minimize-window(); }
                             VectorIcon {
                                 width: 11px;
                                 height: 11px;
@@ -848,7 +924,14 @@ export component TitleBar inherits Rectangle {
                             }
                             min-ta := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.minimize-window(); }
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        TooltipState.show(Tr.win-minimize, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                    } else {
+                                        TooltipState.hide-if(Tr.win-minimize);
+                                    }
+                                }
+                                clicked => { TooltipState.hide(); root.minimize-window(); }
                             }
                         }
                     }
@@ -861,7 +944,10 @@ export component TitleBar inherits Rectangle {
                             width: 30px;
                             height: 24px;
                             border-radius: 12px;
-                            background: max-ta.has-hover ? Theme.pill-hover : transparent;
+                            background: max-ta.pressed ? Theme.pill-hover.darker(0.10) : (max-ta.has-hover ? Theme.pill-hover : transparent);
+                            accessible-role: button;
+                            accessible-label: Theme.is-maximized ? Tr.win-restore : Tr.win-maximize;
+                            accessible-action-default => { root.toggle-maximize(); }
                             VectorIcon {
                                 width: 11px;
                                 height: 11px;
@@ -872,7 +958,14 @@ export component TitleBar inherits Rectangle {
                             }
                             max-ta := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.toggle-maximize(); }
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        TooltipState.show(Theme.is-maximized ? Tr.win-restore : Tr.win-maximize, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                    } else {
+                                        TooltipState.hide-if(Theme.is-maximized ? Tr.win-restore : Tr.win-maximize);
+                                    }
+                                }
+                                clicked => { TooltipState.hide(); root.toggle-maximize(); }
                             }
                         }
                     }
@@ -885,7 +978,10 @@ export component TitleBar inherits Rectangle {
                             width: 30px;
                             height: 24px;
                             border-radius: 12px;
-                            background: cls-ta.has-hover ? Theme.accent-rose.with-alpha(0.28) : transparent;
+                            background: cls-ta.pressed ? Theme.accent-rose.with-alpha(0.38) : (cls-ta.has-hover ? Theme.accent-rose.with-alpha(0.28) : transparent);
+                            accessible-role: button;
+                            accessible-label: Tr.win-close;
+                            accessible-action-default => { root.close-window(); }
                             VectorIcon {
                                 width: 11px;
                                 height: 11px;
@@ -894,7 +990,14 @@ export component TitleBar inherits Rectangle {
                             }
                             cls-ta := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.close-window(); }
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        TooltipState.show(Tr.win-close, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                                    } else {
+                                        TooltipState.hide-if(Tr.win-close);
+                                    }
+                                }
+                                clicked => { TooltipState.hide(); root.close-window(); }
                             }
                         }
                     }

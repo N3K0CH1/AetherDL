@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -762,13 +762,19 @@ pub fn detect_archive_file_encryption(archive_path: &Path) -> Option<bool> {
 
 // ── Path Validation, Zip-Slip Guard & Symlink Stripping ────────────────────────────────────
 
-/// Validate an archive member path against zip-slip (`..`), absolute paths, NUL bytes,
-/// NTFS Alternate Data Streams / drive letters (`:`), and Win32 reserved device names.
+/// Validate and sanitize an archive member path against zip-slip (`..`), absolute paths,
+/// NUL bytes, and NTFS Alternate Data Streams / drive letters (`:`).
+///
+/// When `sanitize_windows` is `true`, Windows-illegal characters (`< > " | ? *` and ASCII
+/// control characters), trailing dots/spaces, and Windows reserved device stems (`CON`, `PRN`,
+/// `AUX`, `NUL`, `COM1..9`, `LPT1..9`, `CONIN$`, `CONOUT$`) are cleanly sanitized (rather than
+/// hard-failing benign Linux-authored archives with `UnsafePath`).
 ///
 /// Returns the safe relative `PathBuf` under `dest_dir` (empty `PathBuf` for bare `.`).
-pub fn validate_archive_member_path(
+pub fn sanitize_archive_member_path(
     raw_name: &str,
     dest_dir: &Path,
+    sanitize_windows: bool,
 ) -> Result<PathBuf, ArchiveError> {
     if raw_name.contains('\0') {
         return Err(ArchiveError::UnsafePath(raw_name.into()));
@@ -785,25 +791,40 @@ pub fn validate_archive_member_path(
         if seg == ".." || seg.contains(':') {
             return Err(ArchiveError::UnsafePath(raw_name.into()));
         }
-        let trimmed = seg.trim_end_matches(['.', ' ']);
-        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        let trimmed_check = seg.trim_end_matches(['.', ' ']);
+        if trimmed_check.is_empty() || trimmed_check == "." || trimmed_check == ".." {
             return Err(ArchiveError::UnsafePath(raw_name.into()));
         }
-        let stem0 = trimmed
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(['.', ' '])
-            .to_ascii_lowercase();
-        if WIN_RESERVED_STEMS.contains(&stem0.as_str()) {
-            return Err(ArchiveError::UnsafePath(format!(
-                "{raw_name} (reserved device stem)"
-            )));
-        }
-        if cfg!(windows) && seg.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
-            return Err(ArchiveError::UnsafePath(raw_name.into()));
-        }
-        rel.push(seg);
+        let clean_seg: String = if sanitize_windows {
+            let replaced: String = seg
+                .chars()
+                .map(|c| {
+                    if c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*') {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let stripped = replaced.trim_end_matches(['.', ' ']);
+            if stripped.is_empty() || stripped == "." || stripped == ".." {
+                return Err(ArchiveError::UnsafePath(raw_name.into()));
+            }
+            let stem0 = stripped
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(['.', ' '])
+                .to_ascii_lowercase();
+            if WIN_RESERVED_STEMS.contains(&stem0.as_str()) {
+                format!("_{stripped}")
+            } else {
+                stripped.to_string()
+            }
+        } else {
+            seg.to_string()
+        };
+        rel.push(&clean_seg);
     }
 
     // Verify no Component::ParentDir / RootDir / Prefix snuck in
@@ -815,6 +836,48 @@ pub fn validate_archive_member_path(
     let candidate = dest_dir.join(&rel);
     if !candidate.starts_with(dest_dir) {
         return Err(ArchiveError::UnsafePath(raw_name.into()));
+    }
+    Ok(rel)
+}
+
+/// Validate an archive member path for native Rust extraction, sanitizing Windows-illegal
+/// characters, trailing dots/spaces, and reserved device stems on Windows while keeping
+/// `..`, absolute paths, NUL bytes, and drive letters / NTFS ADS strictly rejected.
+pub fn validate_archive_member_path(
+    raw_name: &str,
+    dest_dir: &Path,
+) -> Result<PathBuf, ArchiveError> {
+    sanitize_archive_member_path(raw_name, dest_dir, cfg!(windows))
+}
+
+/// Strict archive member validation used before invoking external CLI extractors (`7z`, `unrar`,
+/// `bsdtar`, `unzip`) whose output filenames cannot be rewritten in-flight.
+fn validate_cli_archive_member_path(
+    raw_name: &str,
+    dest_dir: &Path,
+) -> Result<PathBuf, ArchiveError> {
+    let rel = sanitize_archive_member_path(raw_name, dest_dir, false)?;
+    for comp in rel.components() {
+        let seg = comp.as_os_str().to_string_lossy();
+        let trimmed = seg.trim_end_matches(['.', ' ']);
+        let stem0 = trimmed
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ' '])
+            .to_ascii_lowercase();
+        if WIN_RESERVED_STEMS.contains(&stem0.as_str()) {
+            return Err(ArchiveError::UnsafePath(format!(
+                "{raw_name} (reserved device stem)"
+            )));
+        }
+        if cfg!(windows)
+            && seg
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+        {
+            return Err(ArchiveError::UnsafePath(raw_name.into()));
+        }
     }
     Ok(rel)
 }
@@ -926,7 +989,16 @@ fn safe_extract_zip(
 ) -> Result<(), ArchiveError> {
     let file = File::open(win_long_fs_path(archive_path))
         .map_err(|e| ArchiveError::Failed(format!("Failed to open ZIP: {e}")))?;
-    let mut archive = zip::ZipArchive::new(file)
+    safe_extract_zip_reader(file, dest_dir, password, cancel)
+}
+
+fn safe_extract_zip_reader<R: Read + Seek>(
+    reader: R,
+    dest_dir: &Path,
+    password: &str,
+    cancel: &Option<CancelToken>,
+) -> Result<(), ArchiveError> {
+    let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| ArchiveError::Failed(format!("Invalid ZIP archive: {e}")))?;
 
     let mut total_uncompressed = 0u64;
@@ -989,6 +1061,7 @@ fn safe_extract_zip(
             other => ArchiveError::Failed(format!("ZIP entry open failed: {other}")),
         })?;
 
+        let entry_encrypted = zf.encrypted();
         let mut out = OpenOptions::new()
             .create(true)
             .write(true)
@@ -998,12 +1071,22 @@ fn safe_extract_zip(
         loop {
             check_cancelled(cancel)?;
             let n = zf.read(&mut copy_buf).map_err(|e| {
-                let low = e.to_string().to_ascii_lowercase();
-                if low.contains("password") || low.contains("mac") || low.contains("crc") {
-                    ArchiveError::WrongPassword(format!("ZIP decryption error: {e}"))
-                } else {
-                    map_io_err(e, "ZIP read error")
+                if is_enospc(&e) {
+                    return ArchiveError::InsufficientDiskSpace(
+                        "Disk became full while extracting ZIP".into(),
+                    );
                 }
+                if entry_encrypted {
+                    let low = e.to_string().to_ascii_lowercase();
+                    if low.contains("password")
+                        || low.contains("crc")
+                        || low.contains("authentication code")
+                        || low.contains("hmac")
+                    {
+                        return ArchiveError::WrongPassword(format!("ZIP decryption error: {e}"));
+                    }
+                }
+                map_io_err(e, "ZIP read error")
             })?;
             if n == 0 {
                 break;
@@ -1015,6 +1098,30 @@ fn safe_extract_zip(
     Ok(())
 }
 
+/// Inspect a 7z `ArchiveEntry`'s Win32 + Unix attributes for symlinks, reparse points, or
+/// special device/FIFO/socket nodes (matching ZIP/TAR/CLI symlink rejection).
+fn is_7z_entry_unsafe_link_or_special(entry: &ArchiveEntry) -> bool {
+    if !entry.has_windows_attributes {
+        return false;
+    }
+    let attrs = entry.windows_attributes;
+    // Win32 FILE_ATTRIBUTE_REPARSE_POINT (symlink / NTFS junction)
+    if (attrs & 0x0400) != 0 {
+        return true;
+    }
+    // Unix `st_mode` packed into upper 16 bits by 7-Zip / p7zip
+    let posix_mode = (attrs >> 16) & 0xFFFF;
+    let file_type = posix_mode & 0o170000;
+    matches!(
+        file_type,
+        0o120000 // S_IFLNK
+            | 0o060000 // S_IFBLK
+            | 0o020000 // S_IFCHR
+            | 0o010000 // S_IFIFO
+            | 0o140000 // S_IFSOCK
+    )
+}
+
 fn safe_extract_7z(
     archive_path: &Path,
     dest_dir: &Path,
@@ -1022,18 +1129,56 @@ fn safe_extract_7z(
     cancel: &Option<CancelToken>,
 ) -> Result<(), ArchiveError> {
     let long_p = win_long_fs_path(archive_path);
+    let file = File::open(&long_p)
+        .map_err(|e| ArchiveError::Failed(format!("Failed to open 7z: {e}")))?;
+    safe_extract_7z_reader(file, dest_dir, password, cancel)
+}
+
+fn map_7z_extract_error(e: SevenZError, is_encrypted: bool) -> ArchiveError {
+    match e {
+        SevenZError::PasswordRequired => {
+            ArchiveError::PasswordRequired("7z archive requires a password".into())
+        }
+        SevenZError::MaybeBadPassword(ref io_e) if is_enospc(io_e) => {
+            ArchiveError::InsufficientDiskSpace("Disk became full while extracting 7z".into())
+        }
+        SevenZError::Io(ref io_e, _) if is_enospc(io_e) => {
+            ArchiveError::InsufficientDiskSpace("Disk became full while extracting 7z".into())
+        }
+        SevenZError::MaybeBadPassword(_) | SevenZError::ChecksumVerificationFailed
+            if is_encrypted =>
+        {
+            ArchiveError::WrongPassword("Incorrect 7z password".into())
+        }
+        SevenZError::MaybeBadPassword(io_e) => {
+            ArchiveError::Failed(format!("7z extraction failed: {io_e}"))
+        }
+        SevenZError::ChecksumVerificationFailed => {
+            ArchiveError::Failed("7z checksum verification failed (corrupt archive)".into())
+        }
+        other => ArchiveError::Failed(format!("7z extraction failed: {other}")),
+    }
+}
+
+fn safe_extract_7z_reader<R: Read + Seek>(
+    source: R,
+    dest_dir: &Path,
+    password: &str,
+    cancel: &Option<CancelToken>,
+) -> Result<(), ArchiveError> {
     let pw = if password.is_empty() {
         Password::empty()
     } else {
         Password::from(password)
     };
-    let file = File::open(&long_p)
-        .map_err(|e| ArchiveError::Failed(format!("Failed to open 7z: {e}")))?;
 
-    // Inspect entries upfront for path safety & disk space before writing anything!
-    let mut reader = sevenz_rust2::ArchiveReader::new(file, pw.clone()).map_err(|e| match e {
+    // Inspect entries upfront for path safety, symlinks/special nodes & disk space before writing!
+    let mut reader = sevenz_rust2::ArchiveReader::new(source, pw.clone()).map_err(|e| match e {
         SevenZError::PasswordRequired => {
             ArchiveError::PasswordRequired("7z archive requires a password".into())
+        }
+        SevenZError::MaybeBadPassword(ref io_e) if is_enospc(io_e) => {
+            ArchiveError::InsufficientDiskSpace("Disk became full while opening 7z".into())
         }
         SevenZError::MaybeBadPassword(_) => {
             ArchiveError::WrongPassword("Incorrect 7z password".into())
@@ -1042,18 +1187,43 @@ fn safe_extract_7z(
     })?;
 
     let mut total_uncompressed = 0u64;
-    for entry in &reader.archive().files {
-        let _ = validate_archive_member_path(entry.name(), dest_dir)?;
-        total_uncompressed = total_uncompressed.saturating_add(entry.size());
-    }
+    let mut encrypted_entry_names: HashSet<String> = HashSet::new();
+    let archive_has_encrypted = {
+        let arc = reader.archive();
+        let mut any_enc = false;
+        for (idx, entry) in arc.files.iter().enumerate() {
+            if is_7z_entry_unsafe_link_or_special(entry) {
+                return Err(ArchiveError::UnsafePath(format!(
+                    "7z symlink/reparse or special entry rejected: {}",
+                    entry.name()
+                )));
+            }
+            let _ = validate_archive_member_path(entry.name(), dest_dir)?;
+            total_uncompressed = total_uncompressed.saturating_add(entry.size());
+            if arc.is_file_encrypted(idx) {
+                any_enc = true;
+                encrypted_entry_names.insert(entry.name().to_string());
+            }
+        }
+        any_enc
+    };
     ensure_disk_space(dest_dir, total_uncompressed, None)
         .map_err(ArchiveError::InsufficientDiskSpace)?;
 
     let cancel_err = Arc::new(AtomicBool::new(false));
     let cancel_err_cb = cancel_err.clone();
+    let unsafe_err: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
+    let unsafe_err_cb = Arc::clone(&unsafe_err);
+    let saw_any_entry = AtomicBool::new(false);
+    let cur_entry_encrypted = AtomicBool::new(archive_has_encrypted);
     let mut copy_buf = vec![0u8; 256 * 1024];
 
     let res = reader.for_each_entries(|entry: &ArchiveEntry, data: &mut dyn Read| {
+        saw_any_entry.store(true, Ordering::Relaxed);
+        cur_entry_encrypted.store(
+            encrypted_entry_names.contains(entry.name()),
+            Ordering::Relaxed,
+        );
         if cancel
             .as_ref()
             .map(|c| c.load(Ordering::Relaxed))
@@ -1062,8 +1232,20 @@ fn safe_extract_7z(
             cancel_err_cb.store(true, Ordering::Relaxed);
             return Ok(false);
         }
-        let rel = validate_archive_member_path(entry.name(), dest_dir)
-            .map_err(|e| SevenZError::Other(e.to_string().into()))?;
+        if is_7z_entry_unsafe_link_or_special(entry) {
+            *unsafe_err_cb.lock() = Some(format!(
+                "7z symlink/reparse or special entry rejected: {}",
+                entry.name()
+            ));
+            return Ok(false);
+        }
+        let rel = match validate_archive_member_path(entry.name(), dest_dir) {
+            Ok(r) => r,
+            Err(e) => {
+                *unsafe_err_cb.lock() = Some(e.to_string());
+                return Ok(false);
+            }
+        };
         if rel.as_os_str().is_empty() {
             return Ok(true);
         }
@@ -1103,19 +1285,16 @@ fn safe_extract_7z(
     if cancel_err.load(Ordering::Relaxed) {
         return Err(ArchiveError::Cancelled);
     }
+    if let Some(msg) = unsafe_err.lock().take() {
+        return Err(ArchiveError::UnsafePath(msg));
+    }
 
-    res.map_err(|e| match e {
-        SevenZError::PasswordRequired => {
-            ArchiveError::PasswordRequired("7z archive requires a password".into())
-        }
-        SevenZError::MaybeBadPassword(_) | SevenZError::ChecksumVerificationFailed => {
-            ArchiveError::WrongPassword("Incorrect 7z password or corrupt stream".into())
-        }
-        SevenZError::Io(io_e, _) if is_enospc(&io_e) => {
-            ArchiveError::InsufficientDiskSpace("Disk became full while extracting 7z".into())
-        }
-        other => ArchiveError::Failed(format!("7z extraction failed: {other}")),
-    })
+    let active_entry_encrypted = if saw_any_entry.load(Ordering::Relaxed) {
+        cur_entry_encrypted.load(Ordering::Relaxed)
+    } else {
+        archive_has_encrypted
+    };
+    res.map_err(|e| map_7z_extract_error(e, active_entry_encrypted))
 }
 
 fn safe_extract_tar_reader<R: Read>(
@@ -1192,46 +1371,195 @@ fn safe_extract_tar_reader<R: Read>(
     Ok(())
 }
 
+fn is_compressed_tar_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let base = match lower.rsplit_once('.') {
+        Some((prefix, ext)) if ext.len() >= 3 && ext.bytes().all(|b| b.is_ascii_digit()) => prefix,
+        _ => lower.as_str(),
+    };
+    base.ends_with(".tar.gz")
+        || base.ends_with(".tgz")
+        || base.ends_with(".tar.xz")
+        || base.ends_with(".txz")
+        || base.ends_with(".tar.bz2")
+        || base.ends_with(".tbz2")
+        || base.ends_with(".tar.zst")
+        || base.ends_with(".tzst")
+}
+
+fn is_tar_archive_name(lower_name: &str) -> bool {
+    lower_name.ends_with(".tar") || is_compressed_tar_name(lower_name)
+}
+
+fn safe_extract_tar_from_reader<R: Read>(
+    reader: R,
+    archive_name: &str,
+    dest_dir: &Path,
+    cancel: &Option<CancelToken>,
+) -> Result<(), ArchiveError> {
+    let low = archive_name.to_ascii_lowercase();
+    if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
+        // MultiGzDecoder handles concatenated multi-stream pigz/bgzip archives without truncating!
+        let dec = flate2::read::MultiGzDecoder::new(reader);
+        safe_extract_tar_reader(dec, dest_dir, cancel)
+    } else if low.ends_with(".tar.zst") || low.ends_with(".tzst") {
+        let dec = zstd::stream::read::Decoder::new(reader)
+            .map_err(|e| ArchiveError::Failed(format!("Zstd init failed: {e}")))?;
+        safe_extract_tar_reader(dec, dest_dir, cancel)
+    } else if low.ends_with(".tar.xz") || low.ends_with(".txz") {
+        let dec = lzma_rust2::XzReader::new(reader, true);
+        safe_extract_tar_reader(dec, dest_dir, cancel)
+    } else if low.ends_with(".tar.bz2") || low.ends_with(".tbz2") {
+        // MultiBzDecoder handles concatenated multi-stream pbzip2/lbzip2 archives!
+        let dec = bzip2::read::MultiBzDecoder::new(reader);
+        safe_extract_tar_reader(dec, dest_dir, cancel)
+    } else {
+        safe_extract_tar_reader(reader, dest_dir, cancel)
+    }
+}
+
 fn safe_extract_tar(
     archive_path: &Path,
     dest_dir: &Path,
     cancel: &Option<CancelToken>,
 ) -> Result<(), ArchiveError> {
-    let low = archive_path
+    let name = archive_path
         .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let file = File::open(win_long_fs_path(archive_path))
         .map_err(|e| ArchiveError::Failed(format!("Failed to open TAR: {e}")))?;
+    safe_extract_tar_from_reader(file, &name, dest_dir, cancel)
+}
 
-    if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
-        let dec = flate2::read::GzDecoder::new(file);
-        safe_extract_tar_reader(dec, dest_dir, cancel)
-    } else if low.ends_with(".tar.zst") || low.ends_with(".tzst") {
-        let dec = zstd::stream::read::Decoder::new(file)
-            .map_err(|e| ArchiveError::Failed(format!("Zstd init failed: {e}")))?;
-        safe_extract_tar_reader(dec, dest_dir, cancel)
-    } else if low.ends_with(".tar.xz") || low.ends_with(".txz") {
-        let dec = xz2::read::XzDecoder::new(file);
-        safe_extract_tar_reader(dec, dest_dir, cancel)
-    } else if low.ends_with(".tar.bz2") || low.ends_with(".tbz2") {
-        let dec = bzip2::read::BzDecoder::new(file);
-        safe_extract_tar_reader(dec, dest_dir, cancel)
-    } else {
-        safe_extract_tar_reader(file, dest_dir, cancel)
+// ── Zero-Copy `.001/.002/...` Multi-Volume Reader (`Read + Seek`) & Legacy Joiner ──────────
+
+struct VolumeSlice {
+    path: PathBuf,
+    start: u64,
+    len: u64,
+}
+
+/// Zero-copy virtual `Read + Seek` stream spanning sorted contiguous `.001`, `.002`, ... split
+/// volume files without copying multi-GB archives into a temporary joined file.
+///
+/// Keeps at most ONE underlying OS file descriptor open at a time so archives with hundreds
+/// of volumes never exhaust process FD limits.
+pub struct MultiVolumeReader {
+    volumes: Vec<VolumeSlice>,
+    total_len: u64,
+    pos: u64,
+    current: Option<(usize, File)>,
+}
+
+impl MultiVolumeReader {
+    /// Open a zero-copy reader over an ordered list of split volume paths.
+    pub fn open(volume_paths: Vec<PathBuf>) -> io::Result<Self> {
+        let mut volumes = Vec::with_capacity(volume_paths.len());
+        let mut offset = 0u64;
+        for path in volume_paths {
+            let meta = fs::metadata(win_long_fs_path(&path))?;
+            let len = meta.len();
+            if len == 0 {
+                continue;
+            }
+            let next_offset = offset.checked_add(len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Multi-volume archive size overflow")
+            })?;
+            volumes.push(VolumeSlice {
+                path,
+                start: offset,
+                len,
+            });
+            offset = next_offset;
+        }
+        Ok(Self {
+            volumes,
+            total_len: offset,
+            pos: 0,
+            current: None,
+        })
+    }
+
+    pub fn total_len(&self) -> u64 {
+        self.total_len
+    }
+
+    fn volume_index_for(&self, pos: u64) -> Option<usize> {
+        if pos >= self.total_len || self.volumes.is_empty() {
+            return None;
+        }
+        let idx = self.volumes.partition_point(|v| v.start <= pos);
+        idx.checked_sub(1)
+    }
+
+    fn ensure_open(&mut self, idx: usize, local_offset: u64) -> io::Result<&mut File> {
+        let need_open = match self.current {
+            Some((cur_idx, _)) => cur_idx != idx,
+            None => true,
+        };
+        if need_open {
+            let file = File::open(win_long_fs_path(&self.volumes[idx].path))?;
+            self.current = Some((idx, file));
+        }
+        let (_, f) = self.current.as_mut().unwrap();
+        f.seek(SeekFrom::Start(local_offset))?;
+        Ok(f)
     }
 }
 
-// ── Pure-Rust `.001/.002/...` Byte-Split Volume Joiner ─────────────────────────────────────
+impl Read for MultiVolumeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total_len {
+            return Ok(0);
+        }
+        let Some(idx) = self.volume_index_for(self.pos) else {
+            return Ok(0);
+        };
+        let vol_start = self.volumes[idx].start;
+        let vol_len = self.volumes[idx].len;
+        let local_off = self.pos - vol_start;
+        let avail = (vol_len - local_off).min(buf.len() as u64) as usize;
+        if avail == 0 {
+            return Ok(0);
+        }
+        let file = self.ensure_open(idx, local_off)?;
+        let n = file.read(&mut buf[..avail])?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
 
-/// Reassemble contiguous `.001`, `.002`, ... byte-split volumes into a hidden temp file.
-pub fn join_byte_split_volumes(
+impl Seek for MultiVolumeReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let target: i128 = match style {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::End(delta) => (self.total_len as i128).checked_add(delta as i128).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Seek overflow")
+            })?,
+            SeekFrom::Current(delta) => (self.pos as i128).checked_add(delta as i128).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Seek overflow")
+            })?,
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot seek before start of multi-volume archive",
+            ));
+        }
+        let new_pos = u64::try_from(target).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Seek position exceeds u64")
+        })?;
+        self.pos = new_pos;
+        Ok(self.pos)
+    }
+}
+
+fn collect_byte_split_volumes(
     parent_dir: &Path,
     base_inner: &str,
-    cancel: &Option<CancelToken>,
-) -> Result<Option<PathBuf>, ArchiveError> {
+) -> Result<Vec<PathBuf>, ArchiveError> {
     let mut vols = Vec::new();
-    let mut total_bytes = 0u64;
     let mut vol_idx = 1u32;
     loop {
         let cand = parent_dir.join(format!("{base_inner}.{vol_idx:03}"));
@@ -1249,13 +1577,70 @@ pub fn join_byte_split_volumes(
             }
             break;
         }
-        total_bytes = total_bytes.saturating_add(fs::metadata(&long_cand).map(|m| m.len()).unwrap_or(0));
         vols.push(cand);
         vol_idx += 1;
     }
+    Ok(vols)
+}
+
+fn detect_multivolume_encryption(vols: &[PathBuf]) -> Option<bool> {
+    let mut reader = MultiVolumeReader::open(vols.to_vec()).ok()?;
+    let size = reader.total_len();
+    if size < 8 {
+        return None;
+    }
+    let head_len = size.min(8192) as usize;
+    let mut head = vec![0u8; head_len];
+    reader.read_exact(&mut head).ok()?;
+
+    if head.starts_with(b"PK\x03\x04") {
+        reader.seek(SeekFrom::Start(0)).ok()?;
+        if let Ok(archive) = zip::ZipArchive::new(reader)
+            && !archive.is_empty()
+        {
+            for idx in 0..archive.len() {
+                if let Ok(entry) = archive.by_index_data(idx)
+                    && entry.encrypted()
+                {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        return detect_archive_encryption(&head, &[], size);
+    }
+
+    let tail = if size > 8192 {
+        let tlen = size.min(65536) as usize;
+        let mut buf = vec![0u8; tlen];
+        if reader.seek(SeekFrom::Start(size - tlen as u64)).is_ok()
+            && reader.read_exact(&mut buf).is_ok()
+        {
+            buf
+        } else {
+            Vec::new()
+        }
+    } else {
+        head.clone()
+    };
+    detect_archive_encryption(&head, &tail, size)
+}
+
+/// Reassemble contiguous `.001`, `.002`, ... byte-split volumes into a hidden temp file
+/// (used only as a fallback when a non-7z external CLI requires a single contiguous file).
+pub fn join_byte_split_volumes(
+    parent_dir: &Path,
+    base_inner: &str,
+    cancel: &Option<CancelToken>,
+) -> Result<Option<PathBuf>, ArchiveError> {
+    let vols = collect_byte_split_volumes(parent_dir, base_inner)?;
     if vols.is_empty() {
         return Ok(None);
     }
+    let total_bytes: u64 = vols
+        .iter()
+        .map(|p| fs::metadata(win_long_fs_path(p)).map(|m| m.len()).unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
 
     ensure_disk_space(parent_dir, total_bytes, None)
         .map_err(ArchiveError::InsufficientDiskSpace)?;
@@ -1543,15 +1928,28 @@ fn run_listing_cli(
     Ok(stdout)
 }
 
-fn is_password_error_text(low: &str) -> bool {
+fn is_password_error_text(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    if low.contains("unsupported") || low.contains("unknown method") {
+        return false;
+    }
     const MARKERS: &[&str] = &[
         "wrong password",
         "incorrect password",
         "bad password",
+        "invalid password",
         "password required",
-        "passphrase",
-        "encrypted",
+        "enter password",
+        "missing password",
+        "password is incorrect",
+        "passphrase required",
+        "incorrect passphrase",
+        "wrong passphrase",
         "cannot open encrypted",
+        "can not open encrypted",
+        "data error in encrypted file",
+        "checksum error in the encrypted file",
+        "crc failed in encrypted file",
     ];
     MARKERS.iter().any(|m| low.contains(m))
 }
@@ -2017,7 +2415,7 @@ fn validate_7z_slt_listing(stdout: &str, dest_dir: &Path) -> Result<(), ArchiveE
                     return Err(ArchiveError::UnsafePath("Empty 7z entry path rejected".into()));
                 }
                 // Preserve exact leading/trailing spaces in `Path = ...` value.
-                let _ = validate_archive_member_path(val, dest_dir)?;
+                let _ = validate_cli_archive_member_path(val, dest_dir)?;
                 cur_path = Some(val.to_string());
             }
             "Symbolic Link" | "Hard Link" | "Link" | "Copy Link" | "Device Major"
@@ -2137,7 +2535,7 @@ fn validate_unrar_vt_listing(stdout: &str, dest_dir: &Path) -> Result<bool, Arch
                 if name.is_empty() {
                     return Err(ArchiveError::UnsafePath("Empty RAR entry name rejected".into()));
                 }
-                let _ = validate_archive_member_path(name, dest_dir)?;
+                let _ = validate_cli_archive_member_path(name, dest_dir)?;
                 cur_name = Some(name.to_string());
                 saw_named = true;
                 expect_type_next = true;
@@ -2384,7 +2782,7 @@ fn validate_unzip_zipinfo_listing(
         if name.is_empty() {
             continue;
         }
-        let _ = validate_archive_member_path(name, dest_dir)?;
+        let _ = validate_cli_archive_member_path(name, dest_dir)?;
     }
     Ok(())
 }
@@ -2427,7 +2825,7 @@ fn validate_bsdtar_listing(
                 "Archive non-regular or malformed bsdtar entry rejected: {line}"
             )));
         }
-        let _ = validate_archive_member_path(name, dest_dir)?;
+        let _ = validate_cli_archive_member_path(name, dest_dir)?;
         let valid_suffix = v_line.strip_suffix(name).is_some_and(|prefix| {
             let basic_ok = (prefix.ends_with(' ') || prefix.ends_with('\t'))
                 && !prefix.contains(" link to ")
@@ -2547,7 +2945,7 @@ fn run_unrar_cli(
         for line in lb_out.lines() {
             let member = line.trim_end_matches('\r');
             if !member.is_empty() {
-                let _ = validate_archive_member_path(member, dest_dir)?;
+                let _ = validate_cli_archive_member_path(member, dest_dir)?;
             }
         }
     }
@@ -2807,6 +3205,379 @@ fn clean_passwords(raw: &[String]) -> Vec<String> {
     out
 }
 
+/// After `7z` unpacks a compressed TAR (`.tar.gz`, `.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`,
+/// or `.tar.*.001`), `7z` only strips the outer compression layer leaving a single `.tar` file
+/// in `stage_dir`. Move that intermediate `.tar` to a sibling temp path, reset `stage_dir`, and
+/// run the second-stage TAR unpack (`safe_extract_tar` -> `bsdtar` -> `7z`).
+fn maybe_unpack_7z_staged_tar(
+    stage_dir: &Path,
+    archive_name: &str,
+    opts: &ExtractOptions,
+) -> Result<(), ArchiveError> {
+    if !is_compressed_tar_name(&archive_name.to_ascii_lowercase()) {
+        return Ok(());
+    }
+    let Ok(rd) = fs::read_dir(win_long_fs_path(stage_dir)) else {
+        return Ok(());
+    };
+    let entries: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            !p.file_name()
+                .map(|n| n.to_string_lossy().starts_with(".__aether_"))
+                .unwrap_or(false)
+        })
+        .collect();
+    if entries.len() != 1 {
+        return Ok(());
+    }
+    let only = &entries[0];
+    let is_regular = fs::symlink_metadata(win_long_fs_path(only))
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false);
+    if !is_regular {
+        return Ok(());
+    }
+    let only_name = only
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !only_name.ends_with(".tar") {
+        return Ok(());
+    }
+
+    let parent = parent_dir_or_dot(stage_dir).unwrap_or_else(|| Path::new("."));
+    let tag = &Uuid::new_v4().simple().to_string()[..8];
+    let temp_tar = parent.join(format!(".__aether_stage_tar_{tag}.tar"));
+
+    struct TempTarGuard(PathBuf);
+    impl Drop for TempTarGuard {
+        fn drop(&mut self) {
+            let _ = safe_unlink(&self.0);
+        }
+    }
+
+    if safe_replace(only, &temp_tar).is_err() {
+        fs::copy(win_long_fs_path(only), win_long_fs_path(&temp_tar))
+            .map_err(|e| map_io_err(e, "Failed staging intermediate TAR"))?;
+        let _ = safe_unlink(only);
+    }
+    let _temp_guard = TempTarGuard(temp_tar.clone());
+
+    reset_staging_dir(stage_dir)?;
+    let first_err = match safe_extract_tar(&temp_tar, stage_dir, &opts.cancel_token) {
+        Ok(()) => return Ok(()),
+        Err(e @ ArchiveError::Cancelled)
+        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+        Err(e) => e,
+    };
+    if !opts.disable_external_tools {
+        if let Some(bin) = find_bsdtar_bin() {
+            check_cancelled(&opts.cancel_token)?;
+            reset_staging_dir(stage_dir)?;
+            match run_bsdtar_cli(&bin, &temp_tar, stage_dir, "", &opts.cancel_token) {
+                Ok(()) => return Ok(()),
+                Err(e @ ArchiveError::Cancelled)
+                | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        if let Some(bin) = find_7z_bin() {
+            check_cancelled(&opts.cancel_token)?;
+            reset_staging_dir(stage_dir)?;
+            match run_7z_cli(&bin, &temp_tar, stage_dir, "", &opts.cancel_token) {
+                Ok(()) => return Ok(()),
+                Err(e @ ArchiveError::Cancelled)
+                | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+    Err(first_err)
+}
+
+fn extract_tar_with_fallbacks(
+    archive_path: &Path,
+    stage_dir: &Path,
+    opts: &ExtractOptions,
+) -> Result<(), ArchiveError> {
+    reset_staging_dir(stage_dir)?;
+    let first_err = match safe_extract_tar(archive_path, stage_dir, &opts.cancel_token) {
+        Ok(()) => return Ok(()),
+        Err(e @ ArchiveError::Cancelled)
+        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+        Err(e) => e,
+    };
+
+    if opts.disable_external_tools {
+        return Err(first_err);
+    }
+    if let Some(bin) = find_bsdtar_bin() {
+        check_cancelled(&opts.cancel_token)?;
+        reset_staging_dir(stage_dir)?;
+        match run_bsdtar_cli(&bin, archive_path, stage_dir, "", &opts.cancel_token) {
+            Ok(()) => return Ok(()),
+            Err(e @ ArchiveError::Cancelled)
+            | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+            | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if let Some(bin) = find_7z_bin() {
+        check_cancelled(&opts.cancel_token)?;
+        reset_staging_dir(stage_dir)?;
+        let archive_name = archive_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match run_7z_cli(&bin, archive_path, stage_dir, "", &opts.cancel_token) {
+            Ok(()) => {
+                maybe_unpack_7z_staged_tar(stage_dir, &archive_name, opts)?;
+                return Ok(());
+            }
+            Err(e @ ArchiveError::Cancelled)
+            | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+            | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Err(first_err)
+}
+
+fn extract_byte_split_zero_copy(
+    archive_path: &Path,
+    base_inner: &str,
+    stage_dir: &Path,
+    opts: &ExtractOptions,
+) -> Result<(), ArchiveError> {
+    let parent = parent_dir_or_dot(archive_path).unwrap_or_else(|| Path::new("."));
+    let vols = collect_byte_split_volumes(parent, base_inner)?;
+    if vols.is_empty() {
+        return Err(ArchiveError::Failed("No split volumes found to extract".into()));
+    }
+
+    let inner_low = base_inner.to_ascii_lowercase();
+    let sevenz = if opts.disable_external_tools {
+        None
+    } else {
+        find_7z_bin()
+    };
+
+    // 1. Multi-volume TAR / compressed TAR (.tar.001, .tar.gz.001, .tar.zst.001, ...)
+    if is_tar_archive_name(&inner_low) {
+        reset_staging_dir(stage_dir)?;
+        let mv = MultiVolumeReader::open(vols)
+            .map_err(|e| ArchiveError::Failed(format!("Failed opening split TAR volumes: {e}")))?;
+        match safe_extract_tar_from_reader(mv, base_inner, stage_dir, &opts.cancel_token) {
+            Ok(()) => return Ok(()),
+            Err(e @ ArchiveError::Cancelled)
+            | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+            | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+            Err(first_err) => {
+                if opts.disable_external_tools {
+                    return Err(first_err);
+                }
+                // For compressed TAR splits (`.tar.gz.001`, `.tar.xz.001`, ...), prefer single-pass
+                // `bsdtar` before two-pass `7z` (which extracts a `.tar` intermediate first).
+                if is_compressed_tar_name(&inner_low)
+                    && let Some(bsdtar_bin) = find_bsdtar_bin()
+                    && let Some(joined) =
+                        join_byte_split_volumes(parent, base_inner, &opts.cancel_token)?
+                {
+                    check_cancelled(&opts.cancel_token)?;
+                    reset_staging_dir(stage_dir)?;
+                    let bsd_res =
+                        run_bsdtar_cli(&bsdtar_bin, &joined, stage_dir, "", &opts.cancel_token);
+                    let _ = safe_unlink(&joined);
+                    match bsd_res {
+                        Ok(()) => return Ok(()),
+                        Err(e @ ArchiveError::Cancelled)
+                        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+                // Fallback to 7z directly on `.001` (zero-copy!) with second-stage TAR unpack if needed
+                if let Some(ref bin) = sevenz {
+                    check_cancelled(&opts.cancel_token)?;
+                    reset_staging_dir(stage_dir)?;
+                    match run_7z_cli(bin, archive_path, stage_dir, "", &opts.cancel_token) {
+                        Ok(()) => {
+                            maybe_unpack_7z_staged_tar(stage_dir, base_inner, opts)?;
+                            return Ok(());
+                        }
+                        Err(e @ ArchiveError::Cancelled)
+                        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+                if !is_compressed_tar_name(&inner_low)
+                    && let Some(joined) =
+                        join_byte_split_volumes(parent, base_inner, &opts.cancel_token)?
+                {
+                    let res = extract_tar_with_fallbacks(&joined, stage_dir, opts);
+                    let _ = safe_unlink(&joined);
+                    return res;
+                }
+                return Err(first_err);
+            }
+        }
+    }
+
+    let pwds = clean_passwords(&opts.passwords);
+    let is_encrypted = detect_multivolume_encryption(&vols) == Some(true);
+    if is_encrypted && pwds.is_empty() {
+        return Err(ArchiveError::PasswordRequired(
+            "Archive is password-protected (add passwords in Settings -> Archive Passwords)".into(),
+        ));
+    }
+    let mut candidates: Vec<String> = Vec::with_capacity(pwds.len() + 1);
+    if is_encrypted {
+        candidates.extend(pwds.iter().cloned());
+        candidates.push(String::new());
+    } else {
+        candidates.push(String::new());
+        candidates.extend(pwds.iter().cloned());
+    }
+
+    // 2. Multi-volume ZIP (.zip.001) — zero-copy native `MultiVolumeReader` -> `7z` direct on `.001`!
+    if inner_low.ends_with(".zip") {
+        let mut last_err: Option<ArchiveError> = None;
+        let mut native_failed_non_pw = false;
+        for pw in &candidates {
+            check_cancelled(&opts.cancel_token)?;
+            reset_staging_dir(stage_dir)?;
+            let mv = MultiVolumeReader::open(vols.clone())
+                .map_err(|e| ArchiveError::Failed(format!("Failed opening split ZIP volumes: {e}")))?;
+            match safe_extract_zip_reader(mv, stage_dir, pw, &opts.cancel_token) {
+                Ok(()) => return Ok(()),
+                Err(e @ ArchiveError::Cancelled)
+                | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                Err(e @ ArchiveError::WrongPassword(_))
+                | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    native_failed_non_pw = true;
+                }
+            }
+            if let Some(ref bin) = sevenz {
+                check_cancelled(&opts.cancel_token)?;
+                reset_staging_dir(stage_dir)?;
+                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                    Ok(()) => return Ok(()),
+                    Err(e @ ArchiveError::Cancelled)
+                    | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e @ ArchiveError::WrongPassword(_))
+                    | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+        if native_failed_non_pw
+            && !opts.disable_external_tools
+            && let Some(joined) = join_byte_split_volumes(parent, base_inner, &opts.cancel_token)?
+        {
+            let res = extract_into_staging(&joined, stage_dir, opts);
+            let _ = safe_unlink(&joined);
+            return res;
+        }
+        return Err(finalize_password_error(is_encrypted, &pwds, last_err));
+    }
+
+    // 3. Multi-volume 7z (.7z.001) — zero-copy native `MultiVolumeReader` -> `7z` direct on `.001`!
+    if inner_low.ends_with(".7z") {
+        let mut last_err: Option<ArchiveError> = None;
+        for pw in &candidates {
+            check_cancelled(&opts.cancel_token)?;
+            reset_staging_dir(stage_dir)?;
+            let mv = MultiVolumeReader::open(vols.clone())
+                .map_err(|e| ArchiveError::Failed(format!("Failed opening split 7z volumes: {e}")))?;
+            match safe_extract_7z_reader(mv, stage_dir, pw, &opts.cancel_token) {
+                Ok(()) => return Ok(()),
+                Err(e @ ArchiveError::Cancelled)
+                | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                Err(e @ ArchiveError::WrongPassword(_))
+                | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => last_err = Some(e),
+            }
+            if let Some(ref bin) = sevenz {
+                check_cancelled(&opts.cancel_token)?;
+                reset_staging_dir(stage_dir)?;
+                match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                    Ok(()) => return Ok(()),
+                    Err(e @ ArchiveError::Cancelled)
+                    | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e @ ArchiveError::WrongPassword(_))
+                    | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+        return Err(finalize_password_error(is_encrypted, &pwds, last_err));
+    }
+
+    // 4. Multi-volume RAR (.rar.001): `7z` handles `.001` natively without joining;
+    //    only join into a temp file if `7z` is unavailable or fails for `unrar`/`bsdtar`.
+    if inner_low.ends_with(".rar")
+        && let Some(ref bin) = sevenz
+    {
+        let mut last_err: Option<ArchiveError> = None;
+        let mut non_pw_fail = false;
+        for pw in &candidates {
+            check_cancelled(&opts.cancel_token)?;
+            reset_staging_dir(stage_dir)?;
+            match run_7z_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                Ok(()) => return Ok(()),
+                Err(e @ ArchiveError::Cancelled)
+                | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                Err(e @ ArchiveError::WrongPassword(_))
+                | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    non_pw_fail = true;
+                }
+            }
+        }
+        if !non_pw_fail {
+            return Err(finalize_password_error(is_encrypted, &pwds, last_err));
+        }
+    }
+
+    // Fallback: join into temporary contiguous file for non-7z CLIs (e.g. `unrar`)
+    let Some(joined) = join_byte_split_volumes(parent, base_inner, &opts.cancel_token)? else {
+        return Err(ArchiveError::Failed("No split volumes found to join".into()));
+    };
+    let inner_res = extract_into_staging(&joined, stage_dir, opts);
+    let _ = safe_unlink(&joined);
+    inner_res
+}
+
 fn extract_into_staging(
     archive_path: &Path,
     stage_dir: &Path,
@@ -2819,31 +3590,16 @@ fn extract_into_staging(
         .unwrap_or_default();
     let lower = name.to_ascii_lowercase();
 
-    // 1. Byte-split numeric volumes (.7z.001, .zip.001, .rar.001, .tar.gz.001, ...)
+    // 1. Byte-split numeric volumes (.7z.001, .zip.001, .rar.001, .tar.gz.001, ...) via zero-copy MultiVolumeReader
     if let Some(caps) = split_num_re().captures(&name) {
         let base_inner = &caps["base"];
-        let parent = parent_dir_or_dot(archive_path).unwrap_or_else(|| Path::new("."));
-        let Some(joined) = join_byte_split_volumes(parent, base_inner, &opts.cancel_token)? else {
-            return Err(ArchiveError::Failed("No split volumes found to join".into()));
-        };
-        let inner_res = extract_into_staging(&joined, stage_dir, opts);
-        let _ = safe_unlink(&joined);
-        return inner_res;
+        return extract_byte_split_zero_copy(archive_path, base_inner, stage_dir, opts);
     }
 
     // 2. Native Rust TAR + compressed TAR (.tar, .tar.gz, .tgz, .tar.zst, .tzst, .tar.xz, .txz, .tar.bz2, .tbz2)
-    if lower.ends_with(".tar")
-        || lower.ends_with(".tar.gz")
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".tar.xz")
-        || lower.ends_with(".txz")
-        || lower.ends_with(".tar.bz2")
-        || lower.ends_with(".tbz2")
-        || lower.ends_with(".tar.zst")
-        || lower.ends_with(".tzst")
-    {
-        reset_staging_dir(stage_dir)?;
-        return safe_extract_tar(archive_path, stage_dir, &opts.cancel_token);
+    //    with bsdtar / 7z fallback on non-security extraction errors!
+    if is_tar_archive_name(&lower) {
+        return extract_tar_with_fallbacks(archive_path, stage_dir, opts);
     }
 
     let pwds = clean_passwords(&opts.passwords);
@@ -2886,7 +3642,8 @@ fn extract_into_staging(
 
     let mut last_err: Option<ArchiveError> = None;
 
-    // 3. ZIP (native Rust `zip` crate with AES support, plus 7z / bsdtar / unzip fallbacks)
+    // 3. ZIP (native Rust `zip` crate with AES support, plus 7z / bsdtar / unzip fallbacks;
+    //    short-circuits straight to next password on definitive WrongPassword / PasswordRequired!)
     if lower.ends_with(".zip") {
         let has_winzip_vols = parent_dir_or_dot(archive_path)
             .and_then(|d| fs::read_dir(win_long_fs_path(d)).ok())
@@ -2920,6 +3677,11 @@ fn extract_into_staging(
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
                     | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e @ ArchiveError::WrongPassword(_))
+                    | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                        last_err = Some(e);
+                        continue;
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -2931,40 +3693,52 @@ fn extract_into_staging(
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
                     | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e @ ArchiveError::WrongPassword(_))
+                    | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                        last_err = Some(e);
+                        continue;
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
             if let Some(ref bin) = bsdtar
-                && (!pw.is_empty() || !is_encrypted) {
-                    check_cancelled(&opts.cancel_token)?;
-                    reset_staging_dir(stage_dir)?;
-                    match run_bsdtar_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
-                        Ok(()) => return Ok(()),
-                        Err(e @ ArchiveError::Cancelled)
-                        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
-                        Err(e) => last_err = Some(e),
+                && (!pw.is_empty() || !is_encrypted)
+            {
+                check_cancelled(&opts.cancel_token)?;
+                reset_staging_dir(stage_dir)?;
+                match run_bsdtar_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                    Ok(()) => return Ok(()),
+                    Err(e @ ArchiveError::Cancelled)
+                    | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e @ ArchiveError::WrongPassword(_))
+                    | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                        last_err = Some(e);
+                        continue;
                     }
+                    Err(e) => last_err = Some(e),
                 }
+            }
             if let Some(ref bin) = unzip
                 && !has_winzip_vols
                 && (!pw.is_empty() || !is_encrypted)
             {
-                    check_cancelled(&opts.cancel_token)?;
-                    reset_staging_dir(stage_dir)?;
-                    match run_unzip_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
-                        Ok(()) => return Ok(()),
-                        Err(e @ ArchiveError::Cancelled)
-                        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
-                        Err(e) => last_err = Some(e),
-                    }
+                check_cancelled(&opts.cancel_token)?;
+                reset_staging_dir(stage_dir)?;
+                match run_unzip_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                    Ok(()) => return Ok(()),
+                    Err(e @ ArchiveError::Cancelled)
+                    | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e) => last_err = Some(e),
                 }
+            }
         }
         return Err(finalize_password_error(is_encrypted, &pwds, last_err));
     }
 
-    // 4. 7z (native Rust `sevenz-rust2` with AES256, plus 7z / bsdtar fallbacks)
+    // 4. 7z (native Rust `sevenz-rust2` with AES256, plus 7z / bsdtar fallbacks;
+    //    short-circuits on definitive WrongPassword / PasswordRequired!)
     if lower.ends_with(".7z") {
         for pw in &candidates {
             check_cancelled(&opts.cancel_token)?;
@@ -2974,6 +3748,11 @@ fn extract_into_staging(
                 Err(e @ ArchiveError::Cancelled)
                 | Err(e @ ArchiveError::InsufficientDiskSpace(_))
                 | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                Err(e @ ArchiveError::WrongPassword(_))
+                | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                    last_err = Some(e);
+                    continue;
+                }
                 Err(e) => last_err = Some(e),
             }
             if let Some(ref bin) = sevenz {
@@ -2984,26 +3763,33 @@ fn extract_into_staging(
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
                     | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e @ ArchiveError::WrongPassword(_))
+                    | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                        last_err = Some(e);
+                        continue;
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
             if let Some(ref bin) = bsdtar
-                && !is_encrypted && pw.is_empty() {
-                    check_cancelled(&opts.cancel_token)?;
-                    reset_staging_dir(stage_dir)?;
-                    match run_bsdtar_cli(bin, archive_path, stage_dir, "", &opts.cancel_token) {
-                        Ok(()) => return Ok(()),
-                        Err(e @ ArchiveError::Cancelled)
-                        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
-                        Err(e) => last_err = Some(e),
-                    }
+                && !is_encrypted
+                && pw.is_empty()
+            {
+                check_cancelled(&opts.cancel_token)?;
+                reset_staging_dir(stage_dir)?;
+                match run_bsdtar_cli(bin, archive_path, stage_dir, "", &opts.cancel_token) {
+                    Ok(()) => return Ok(()),
+                    Err(e @ ArchiveError::Cancelled)
+                    | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e) => last_err = Some(e),
                 }
+            }
         }
         return Err(finalize_password_error(is_encrypted, &pwds, last_err));
     }
 
-    // 5. RAR (unrar -ol- -> 7z -> bsdtar)
+    // 5. RAR (unrar -ol- -> 7z -> bsdtar; short-circuits on definitive WrongPassword / PasswordRequired!)
     if lower.ends_with(".rar") {
         if is_encrypted && unrar.is_none() && sevenz.is_none() {
             return Err(ArchiveError::ToolMissing(
@@ -3017,17 +3803,23 @@ fn extract_into_staging(
         }
         for pw in &candidates {
             if let Some(ref bin) = unrar
-                && pw != "-" {
-                    check_cancelled(&opts.cancel_token)?;
-                    reset_staging_dir(stage_dir)?;
-                    match run_unrar_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
-                        Ok(()) => return Ok(()),
-                        Err(e @ ArchiveError::Cancelled)
-                        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
-                        Err(e) => last_err = Some(e),
+                && pw != "-"
+            {
+                check_cancelled(&opts.cancel_token)?;
+                reset_staging_dir(stage_dir)?;
+                match run_unrar_cli(bin, archive_path, stage_dir, pw, &opts.cancel_token) {
+                    Ok(()) => return Ok(()),
+                    Err(e @ ArchiveError::Cancelled)
+                    | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e @ ArchiveError::WrongPassword(_))
+                    | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                        last_err = Some(e);
+                        continue;
                     }
+                    Err(e) => last_err = Some(e),
                 }
+            }
             if let Some(ref bin) = sevenz {
                 check_cancelled(&opts.cancel_token)?;
                 reset_staging_dir(stage_dir)?;
@@ -3036,21 +3828,28 @@ fn extract_into_staging(
                     Err(e @ ArchiveError::Cancelled)
                     | Err(e @ ArchiveError::InsufficientDiskSpace(_))
                     | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e @ ArchiveError::WrongPassword(_))
+                    | Err(e @ ArchiveError::PasswordRequired(_)) => {
+                        last_err = Some(e);
+                        continue;
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
             if let Some(ref bin) = bsdtar
-                && !is_encrypted && pw.is_empty() {
-                    check_cancelled(&opts.cancel_token)?;
-                    reset_staging_dir(stage_dir)?;
-                    match run_bsdtar_cli(bin, archive_path, stage_dir, "", &opts.cancel_token) {
-                        Ok(()) => return Ok(()),
-                        Err(e @ ArchiveError::Cancelled)
-                        | Err(e @ ArchiveError::InsufficientDiskSpace(_))
-                        | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
-                        Err(e) => last_err = Some(e),
-                    }
+                && !is_encrypted
+                && pw.is_empty()
+            {
+                check_cancelled(&opts.cancel_token)?;
+                reset_staging_dir(stage_dir)?;
+                match run_bsdtar_cli(bin, archive_path, stage_dir, "", &opts.cancel_token) {
+                    Ok(()) => return Ok(()),
+                    Err(e @ ArchiveError::Cancelled)
+                    | Err(e @ ArchiveError::InsufficientDiskSpace(_))
+                    | Err(e @ ArchiveError::UnsafePath(_)) => return Err(e),
+                    Err(e) => last_err = Some(e),
                 }
+            }
         }
         return Err(finalize_password_error(is_encrypted, &pwds, last_err));
     }
@@ -3137,15 +3936,37 @@ mod tests {
     }
 
     #[test]
-    fn zip_slip_ads_and_reserved_names_rejected() {
+    fn zip_slip_ads_and_windows_sanitization_work_cleanly() {
         let dir = tempdir().unwrap();
+        // Traversal, absolute paths, NUL bytes, drive letters & ADS MUST stay strictly rejected!
         assert!(validate_archive_member_path("../evil.txt", dir.path()).is_err());
         assert!(validate_archive_member_path("/etc/passwd", dir.path()).is_err());
         assert!(validate_archive_member_path("foo/../../bar", dir.path()).is_err());
         assert!(validate_archive_member_path("good.txt:Zone.Identifier", dir.path()).is_err());
         assert!(validate_archive_member_path("C:evil.exe", dir.path()).is_err());
-        assert!(validate_archive_member_path("sub/CON.txt", dir.path()).is_err());
+        assert!(validate_archive_member_path("bad\0name.txt", dir.path()).is_err());
         assert!(validate_archive_member_path("sub/good_file.txt", dir.path()).is_ok());
+
+        // Windows-illegal characters, trailing dots/spaces, and reserved stems are cleanly sanitized
+        // rather than failing benign Linux-authored archives!
+        assert_eq!(
+            sanitize_archive_member_path("sub/CON.txt", dir.path(), true).unwrap(),
+            PathBuf::from("sub/_CON.txt")
+        );
+        assert_eq!(
+            sanitize_archive_member_path("sub/AUX", dir.path(), true).unwrap(),
+            PathBuf::from("sub/_AUX")
+        );
+        assert_eq!(
+            sanitize_archive_member_path("sub/NUL.tar.gz", dir.path(), true).unwrap(),
+            PathBuf::from("sub/_NUL.tar.gz")
+        );
+        assert_eq!(
+            sanitize_archive_member_path("dir/a<b>c\"d|e?f*g . ", dir.path(), true).unwrap(),
+            PathBuf::from("dir/a_b_c_d_e_f_g")
+        );
+        // External CLI pre-listing remains strict on reserved device stems
+        assert!(validate_cli_archive_member_path("sub/CON.txt", dir.path()).is_err());
     }
 
     #[test]
@@ -4687,5 +5508,400 @@ drwxr-xr-x@  0 user group 0 Dec 23 15:00 docs/\n\
                 "symlinked .003 volume must be excluded"
             );
         }
+    }
+
+    #[test]
+    fn multi_stream_tar_gz_and_tar_bz2_extract_all_members_without_truncation() {
+        use bzip2::write::BzEncoder;
+        use flate2::write::GzEncoder;
+
+        // Build a raw TAR with two files spanning > 2 blocks, then compress into TWO concatenated
+        // gzip members (like `pigz`) and TWO concatenated bzip2 members (like `pbzip2`)!
+        let tar_bytes = {
+            let mut tb = tar::Builder::new(Vec::new());
+            let body1 = b"first-member-payload-0123456789".repeat(200);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(body1.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            tb.append_data(&mut h1, "part1/alpha.txt", &body1[..])
+                .unwrap();
+
+            let body2 = b"second-member-payload-abcdefghij".repeat(200);
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(body2.len() as u64);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            tb.append_data(&mut h2, "part2/beta.txt", &body2[..])
+                .unwrap();
+            tb.into_inner().unwrap()
+        };
+        let split_at = tar_bytes.len() / 2;
+
+        // Multi-stream .tar.gz (pigz-style)
+        let dir = tempdir().unwrap();
+        let mut gz_concat = Vec::new();
+        for slice in [&tar_bytes[..split_at], &tar_bytes[split_at..]] {
+            let mut enc = GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(slice).unwrap();
+            gz_concat.extend_from_slice(&enc.finish().unwrap());
+        }
+        let tgz_path = dir.path().join("pigz_multi.tar.gz");
+        fs::write(&tgz_path, &gz_concat).unwrap();
+        let out_gz = extract_archive(
+            &tgz_path,
+            &ExtractOptions {
+                disable_external_tools: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fs::read(out_gz.join("part1/alpha.txt")).unwrap(),
+            b"first-member-payload-0123456789".repeat(200)
+        );
+        assert_eq!(
+            fs::read(out_gz.join("part2/beta.txt")).unwrap(),
+            b"second-member-payload-abcdefghij".repeat(200)
+        );
+
+        // Multi-stream .tar.bz2 (pbzip2-style)
+        let mut bz_concat = Vec::new();
+        for slice in [&tar_bytes[..split_at], &tar_bytes[split_at..]] {
+            let mut enc = BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+            enc.write_all(slice).unwrap();
+            bz_concat.extend_from_slice(&enc.finish().unwrap());
+        }
+        let tbz_path = dir.path().join("pbzip2_multi.tar.bz2");
+        fs::write(&tbz_path, &bz_concat).unwrap();
+        let out_bz = extract_archive(
+            &tbz_path,
+            &ExtractOptions {
+                disable_external_tools: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fs::read(out_bz.join("part1/alpha.txt")).unwrap(),
+            b"first-member-payload-0123456789".repeat(200)
+        );
+        assert_eq!(
+            fs::read(out_bz.join("part2/beta.txt")).unwrap(),
+            b"second-member-payload-abcdefghij".repeat(200)
+        );
+    }
+
+    #[test]
+    fn zero_copy_multivolume_reader_and_split_zip_7z_tar_extraction_create_no_joined_copy() {
+        let dir = tempdir().unwrap();
+
+        // 1. Direct Read + Seek tests across 3 unevenly sized volumes
+        let v1 = dir.path().join("raw.bin.001");
+        let v2 = dir.path().join("raw.bin.002");
+        let v3 = dir.path().join("raw.bin.003");
+        fs::write(&v1, b"AAAAABBBBB").unwrap();
+        fs::write(&v2, b"CCCCC").unwrap();
+        fs::write(&v3, b"DDDDDEEEEEFFFFF").unwrap();
+
+        let mut mv = MultiVolumeReader::open(vec![v1, v2, v3]).unwrap();
+        assert_eq!(mv.total_len(), 30);
+        let mut all = Vec::new();
+        mv.read_to_end(&mut all).unwrap();
+        assert_eq!(all, b"AAAAABBBBBCCCCCDDDDDEEEEEFFFFF");
+        mv.seek(SeekFrom::Start(8)).unwrap();
+        let mut mid = [0u8; 9];
+        mv.read_exact(&mut mid).unwrap();
+        assert_eq!(&mid, b"BBCCCCCDD");
+        mv.seek(SeekFrom::End(-5)).unwrap();
+        let mut tail = [0u8; 5];
+        mv.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail, b"FFFFF");
+        assert!(mv.seek(SeekFrom::Start(0)).is_ok());
+        assert!(mv.seek(SeekFrom::Current(-1)).is_err());
+
+        // 2. Zero-copy `.zip.001` + `.zip.002` + `.zip.003` extraction!
+        let zip_bytes = {
+            let mut cur = io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                zw.start_file("sub/hello.txt", SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(&b"zero-copy-zip-volume-data!".repeat(100))
+                    .unwrap();
+                zw.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+        let chunk_sz = (zip_bytes.len() / 3).max(1);
+        for (idx, chunk) in zip_bytes.chunks(chunk_sz).enumerate() {
+            fs::write(
+                dir.path().join(format!("splitzip.zip.{:03}", idx + 1)),
+                chunk,
+            )
+            .unwrap();
+        }
+        let zip001 = dir.path().join("splitzip.zip.001");
+        let out_zip = extract_archive(
+            &zip001,
+            &ExtractOptions {
+                disable_external_tools: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fs::read(out_zip.join("sub/hello.txt")).unwrap(),
+            b"zero-copy-zip-volume-data!".repeat(100)
+        );
+        // Ensure zero `.__aether_joined_*` files remain or were needed
+        assert!(
+            !fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".__aether_joined_"))
+        );
+
+        // 3. Zero-copy `.7z.001` + `.7z.002` extraction!
+        let sz_bytes = {
+            let mut cur = io::Cursor::new(Vec::new());
+            {
+                let mut sw = sevenz_rust2::ArchiveWriter::new(&mut cur).unwrap();
+                let data = b"zero-copy-7z-volume-payload!".repeat(80);
+                sw.push_archive_entry(
+                    ArchiveEntry::new_file("dir/item.txt"),
+                    Some(io::Cursor::new(data)),
+                )
+                .unwrap();
+                sw.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+        let half = (sz_bytes.len() / 2).max(1);
+        fs::write(dir.path().join("split7z.7z.001"), &sz_bytes[..half]).unwrap();
+        fs::write(dir.path().join("split7z.7z.002"), &sz_bytes[half..]).unwrap();
+        let out_7z = extract_archive(
+            &dir.path().join("split7z.7z.001"),
+            &ExtractOptions {
+                disable_external_tools: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fs::read(out_7z.join("dir/item.txt")).unwrap(),
+            b"zero-copy-7z-volume-payload!".repeat(80)
+        );
+    }
+
+    #[test]
+    fn sevenz_symlink_and_reparse_point_entries_are_rejected() {
+        let mut regular = ArchiveEntry::new_file("ok.txt");
+        regular.has_windows_attributes = true;
+        regular.windows_attributes = (0o100644u32 << 16) | 0x20;
+        assert!(!is_7z_entry_unsafe_link_or_special(&regular));
+
+        let mut unix_symlink = ArchiveEntry::new_file("evil_link");
+        unix_symlink.has_windows_attributes = true;
+        unix_symlink.windows_attributes = (0o120777u32 << 16) | 0x20;
+        assert!(is_7z_entry_unsafe_link_or_special(&unix_symlink));
+
+        let mut win_reparse = ArchiveEntry::new_file("evil_junction");
+        win_reparse.has_windows_attributes = true;
+        win_reparse.windows_attributes = 0x0400; // FILE_ATTRIBUTE_REPARSE_POINT
+        assert!(is_7z_entry_unsafe_link_or_special(&win_reparse));
+
+        // End-to-end: build a real 7z archive carrying a Unix S_IFLNK attribute and assert safe_extract_7z rejects it!
+        let dir = tempdir().unwrap();
+        let sz_path = dir.path().join("symlink_attack.7z");
+        {
+            let mut sw = sevenz_rust2::ArchiveWriter::create(&sz_path).unwrap();
+            let mut entry = ArchiveEntry::new_file("escape_link");
+            entry.has_windows_attributes = true;
+            entry.windows_attributes = 0o120777u32 << 16;
+            sw.push_archive_entry(entry, Some(io::Cursor::new(b"/etc/passwd".to_vec())))
+                .unwrap();
+            sw.finish().unwrap();
+        }
+        let err = extract_archive(
+            &sz_path,
+            &ExtractOptions {
+                disable_external_tools: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::UnsafePath(_)),
+            "7z archive with Unix S_IFLNK attribute must be rejected with UnsafePath, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn wrong_password_short_circuits_directly_to_next_password_without_extractor_storm() {
+        let dir = tempdir().unwrap();
+        let zp = dir.path().join("aes_pw_loop.zip");
+        {
+            let f = File::create(&zp).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .with_aes_encryption(zip::AesMode::Aes256, "correct-horse-battery");
+            zw.start_file("secret.txt", opts).unwrap();
+            zw.write_all(b"top secret payload").unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Many wrong passwords before the valid one: native WrongPassword MUST short-circuit
+        // straight to the next password without spawning external CLIs on every wrong guess.
+        let mut pw_list: Vec<String> = (0..16).map(|i| format!("wrong-guess-{i}")).collect();
+        pw_list.push("correct-horse-battery".into());
+        let started = Instant::now();
+        let out = extract_archive(
+            &zp,
+            &ExtractOptions {
+                passwords: pw_list,
+                disable_external_tools: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read(out.join("secret.txt")).unwrap(), b"top secret payload");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "password loop took too long ({:?}), suggesting Cartesian extractor storm",
+            started.elapsed()
+        );
+
+        // When all passwords are wrong, return WrongPassword cleanly
+        let err = extract_archive(
+            &zp,
+            &ExtractOptions {
+                passwords: vec!["nope1".into(), "nope2".into()],
+                disable_external_tools: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ArchiveError::WrongPassword(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn wrong_password_mapping_gates_on_encryption_and_preserves_enospc() {
+        // 1. 7z ENOSPC wrapped in MaybeBadPassword MUST return InsufficientDiskSpace even if encrypted
+        #[cfg(unix)]
+        let enospc_err = io::Error::from_raw_os_error(28);
+        #[cfg(windows)]
+        let enospc_err = io::Error::from_raw_os_error(112);
+        assert!(matches!(
+            map_7z_extract_error(SevenZError::MaybeBadPassword(enospc_err), true),
+            ArchiveError::InsufficientDiskSpace(_)
+        ));
+
+        // 2. Unencrypted 7z ChecksumVerificationFailed / MaybeBadPassword must NOT map to WrongPassword
+        assert!(matches!(
+            map_7z_extract_error(SevenZError::ChecksumVerificationFailed, false),
+            ArchiveError::Failed(_)
+        ));
+        assert!(matches!(
+            map_7z_extract_error(
+                SevenZError::MaybeBadPassword(io::Error::other("corrupt stream")),
+                false
+            ),
+            ArchiveError::Failed(_)
+        ));
+        // Encrypted 7z checksum / bad-password errors DO map to WrongPassword
+        assert!(matches!(
+            map_7z_extract_error(SevenZError::ChecksumVerificationFailed, true),
+            ArchiveError::WrongPassword(_)
+        ));
+        assert!(matches!(
+            map_7z_extract_error(
+                SevenZError::MaybeBadPassword(io::Error::other("bad key")),
+                true
+            ),
+            ArchiveError::WrongPassword(_)
+        ));
+
+        // 3. Corrupt unencrypted ZIP entry returns Failed, NEVER WrongPassword
+        let mut zip_bytes = {
+            let mut cur = io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cur);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                zw.start_file("corrupt.bin", opts).unwrap();
+                zw.write_all(&b"hello corrupt zip payload ".repeat(64))
+                    .unwrap();
+                zw.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+        // Flip a byte inside the compressed deflate payload (well past the 30+11 local header)
+        let flip_idx = 50.min(zip_bytes.len() - 1);
+        zip_bytes[flip_idx] ^= 0xFF;
+        let out_dir = tempdir().unwrap();
+        let zip_err = safe_extract_zip_reader(
+            io::Cursor::new(zip_bytes),
+            out_dir.path(),
+            "",
+            &None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(zip_err, ArchiveError::Failed(_)),
+            "corrupt unencrypted ZIP must return Failed (not WrongPassword), got: {zip_err:?}"
+        );
+
+        // 4. is_password_error_text rejects unsupported/unknown method and bare 'encrypted'
+        assert!(!is_password_error_text("Unsupported Method for encrypted archive"));
+        assert!(!is_password_error_text("unknown method: zstd"));
+        assert!(!is_password_error_text("encrypted header metadata info"));
+        assert!(is_password_error_text("Can not open encrypted archive. Wrong password?"));
+        assert!(is_password_error_text("CRC failed in encrypted file. Incorrect password"));
+        assert!(is_password_error_text("Enter password (will not be echoed):"));
+    }
+
+    #[test]
+    fn maybe_unpack_7z_staged_tar_unpacks_single_inner_tar_file() {
+        let dir = tempdir().unwrap();
+        let stage_dir = dir.path().join("stage");
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        // Simulate 7z stage-1 output for `release.tar.gz`: a single `release.tar` file in stage_dir
+        let inner_tar = stage_dir.join("release.tar");
+        {
+            let f = File::create(&inner_tar).unwrap();
+            let mut tb = tar::Builder::new(f);
+            let data = b"two-stage-compressed-tar-contents!";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "sub/hello.txt", &data[..]).unwrap();
+            tb.finish().unwrap();
+        }
+
+        // Non-compressed-tar names must leave stage_dir untouched
+        assert!(!is_compressed_tar_name("bundle.7z"));
+        assert!(is_compressed_tar_name("release.tar.gz"));
+        assert!(is_compressed_tar_name("release.tgz"));
+        assert!(is_compressed_tar_name("release.tar.xz.001"));
+        let opts = ExtractOptions::default();
+        maybe_unpack_7z_staged_tar(&stage_dir, "bundle.7z", &opts).unwrap();
+        assert!(inner_tar.is_file());
+
+        // Compressed TAR name triggers stage-2 TAR unpack and removes the intermediate `.tar`
+        maybe_unpack_7z_staged_tar(&stage_dir, "release.tar.gz", &opts).unwrap();
+        assert!(!inner_tar.exists(), "intermediate .tar file should be removed");
+        assert_eq!(
+            fs::read(stage_dir.join("sub/hello.txt")).unwrap(),
+            b"two-stage-compressed-tar-contents!"
+        );
     }
 }

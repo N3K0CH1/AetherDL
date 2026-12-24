@@ -98,6 +98,7 @@ component SettingToggleRow inherits HorizontalLayout {
         horizontal-stretch: 0;
         GlassSwitch {
             checked: root.checked;
+            a11y-label: root.title;
             toggled(v) => { root.toggled(v); }
         }
     }
@@ -108,6 +109,10 @@ component ThemeSwatchCard inherits Rectangle {
     in property <bool> is-dark-swatch: true;
     in property <bool> selected: false;
     callback clicked;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
 
     height: 76px;
     horizontal-stretch: 1;
@@ -187,6 +192,54 @@ component SettingsLeftColumn inherits VerticalLayout {
     in property <string> debrid-status-text: "";
     in property <bool> debrid-connected: false;
     in property <bool> debrid-testing: false;
+    out property <bool> any-input-focused:
+        (root.show-speed && root.speed-limit-focused)
+        || (root.show-proxies && (root.proxy-bulk-focused || (root.show-advanced-proxy && (root.proxy-hosts-focused || root.reconnect-cmd-focused))))
+        || (root.show-debrid && root.has-debrid-key-input && root.debrid-key-focused);
+
+    property <bool> speed-limit-focused: false;
+    property <bool> proxy-bulk-focused: false;
+    property <bool> proxy-hosts-focused: false;
+    property <bool> reconnect-cmd-focused: false;
+    property <bool> debrid-key-focused: false;
+    property <bool> has-debrid-key-input: root.settings.debrid-provider != "none";
+
+    public function reset-input-focus() {
+        root.speed-limit-focused = false;
+        root.proxy-bulk-focused = false;
+        root.proxy-hosts-focused = false;
+        root.reconnect-cmd-focused = false;
+        root.debrid-key-focused = false;
+    }
+
+    changed show-speed => {
+        if (!root.show-speed) { root.speed-limit-focused = false; }
+    }
+    changed show-proxies => {
+        if (!root.show-proxies) {
+            root.proxy-bulk-focused = false;
+            root.proxy-hosts-focused = false;
+            root.reconnect-cmd-focused = false;
+        }
+    }
+    changed show-advanced-proxy => {
+        if (!root.show-advanced-proxy) {
+            root.proxy-hosts-focused = false;
+            root.reconnect-cmd-focused = false;
+        }
+    }
+    changed show-debrid => {
+        if (!root.show-debrid) { root.debrid-key-focused = false; }
+    }
+    changed has-debrid-key-input => {
+        if (!root.has-debrid-key-input) { root.debrid-key-focused = false; }
+    }
+
+    property <bool> speed-limit-invalid:
+        root.speed-limit-input != ""
+        && (!root.speed-limit-input.is-float()
+            || root.speed-limit-input.to-float() < 0.0
+            || root.speed-limit-input.to-float() != round(root.speed-limit-input.to-float()));
 
     callback set-language(string);
     callback set-theme(string);
@@ -194,6 +247,8 @@ component SettingsLeftColumn inherits VerticalLayout {
     callback set-card-density(string);
     callback set-notifications(bool);
     callback set-show-speed-graph(bool);
+    callback set-close-to-tray(bool);
+    callback set-minimize-to-tray(bool);
     callback set-max-concurrent(int);
     callback set-chunks-per-download(int);
     callback set-speed-limit-text(string);
@@ -342,6 +397,20 @@ component SettingsLeftColumn inherits VerticalLayout {
                 checked: root.settings.show-speed-graph;
                 toggled(v) => { root.set-show-speed-graph(v); }
             }
+
+            SettingToggleRow {
+                title: Tr.settings-tray-close-to-tray;
+                subtitle: Tr.settings-tray-close-to-tray-sub;
+                checked: root.settings.close-to-tray;
+                toggled(v) => { root.set-close-to-tray(v); }
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-tray-minimize-to-tray;
+                subtitle: Tr.settings-tray-minimize-to-tray-sub;
+                checked: root.settings.minimize-to-tray;
+                toggled(v) => { root.set-minimize-to-tray(v); }
+            }
         }
     }
 
@@ -364,13 +433,14 @@ component SettingsLeftColumn inherits VerticalLayout {
                 spacing: 5px;
                 HorizontalLayout {
                     Text { text: Tr.settings-speed-max-concurrent; font-size: 12.5px; font-weight: 600; color: Theme.text-primary; horizontal-stretch: 1; vertical-alignment: center; }
-                    GlassChip { text: root.settings.max-concurrent + " slots"; tone: "cyan"; monospace: true; }
+                    GlassChip { text: root.settings.max-concurrent + " " + Tr.settings-slots-unit; tone: "cyan"; monospace: true; }
                 }
                 Text { text: Tr.settings-speed-max-concurrent-sub; font-size: 11px; color: Theme.text-muted; }
                 GlassSlider {
                     minimum: 1;
                     maximum: 10;
                     value: root.settings.max-concurrent;
+                    a11y-label: Tr.settings-speed-max-concurrent;
                     changed(v) => { root.set-max-concurrent(v); }
                 }
             }
@@ -387,6 +457,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                     minimum: 1;
                     maximum: 32;
                     value: root.settings.chunks-per-download;
+                    a11y-label: Tr.settings-speed-chunks;
                     changed(v) => { root.set-chunks-per-download(v); }
                 }
             }
@@ -409,9 +480,11 @@ component SettingsLeftColumn inherits VerticalLayout {
                         compact: true;
                         monospace: true;
                         clearable: false;
+                        invalid: root.speed-limit-invalid;
                         text <=> root.speed-limit-input;
                         accepted(v) => { root.set-speed-limit-text(v); }
                         edited(v) => { root.set-speed-limit-text(v); }
+                        focus-changed(f) => { root.speed-limit-focused = f; }
                     }
                 }
             }
@@ -484,6 +557,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                 height: 66px;
                 text <=> root.proxy-bulk-input;
                 placeholder: Tr.proxy-bulk-placeholder;
+                focus-changed(f) => { root.proxy-bulk-focused = f; }
             }
 
             FlexboxLayout {
@@ -615,11 +689,13 @@ component SettingsLeftColumn inherits VerticalLayout {
                                 alignment: center;
                                 IconButton {
                                     btn-size: 26px;
+                                    tooltip: Tr.proxy-btn-test-all;
                                     icon-commands: "M22 12h-4l-3 9L9 3l-3 9H2";
                                     clicked => { root.test-single-proxy(px.id); }
                                 }
                                 IconButton {
                                     btn-size: 26px;
+                                    tooltip: Tr.ctx-remove-list;
                                     danger: true;
                                     icon-commands: "M18 6L6 18 M6 6l12 12";
                                     clicked => { root.remove-proxy(px.id); }
@@ -684,6 +760,14 @@ component SettingsLeftColumn inherits VerticalLayout {
                         height: 26px;
                         border-radius: 7px;
                         background: adv-proxy-ta.has-hover ? Theme.pill-hover : transparent;
+                        accessible-role: button;
+                        accessible-label: Tr.proxy-advanced-title;
+                        accessible-expandable: true;
+                        accessible-expanded: root.show-advanced-proxy;
+                        accessible-action-default => {
+                            root.show-advanced-proxy = !root.show-advanced-proxy;
+                            if (!root.show-advanced-proxy) { root.restore-key-focus(); }
+                        }
 
                         HorizontalLayout {
                             padding-left: 4px;
@@ -740,6 +824,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                                 placeholder: Tr.proxy-hosts-filter-placeholder;
                                 accepted(v) => { root.set-proxy-hosts-filter(v); }
                                 edited(v) => { root.set-proxy-hosts-filter(v); }
+                                focus-changed(f) => { root.proxy-hosts-focused = f; }
                             }
                         }
 
@@ -765,6 +850,7 @@ component SettingsLeftColumn inherits VerticalLayout {
                                 placeholder: Tr.proxy-reconnect-placeholder;
                                 accepted(v) => { root.set-reconnect-command(v); }
                                 edited(v) => { root.set-reconnect-command(v); }
+                                focus-changed(f) => { root.reconnect-cmd-focused = f; }
                             }
                             GlassButton {
                                 compact: true;
@@ -917,10 +1003,12 @@ component SettingsLeftColumn inherits VerticalLayout {
                         placeholder: Tr.settings-debrid-key-placeholder;
                         edited(v) => { root.set-debrid-api-key(v); }
                         accepted(v) => { root.set-debrid-api-key(v); }
+                        focus-changed(f) => { root.debrid-key-focused = f; }
                     }
                     GlassButton {
                         compact: true;
                         text: root.reveal-debrid-key ? Tr.common-hide : Tr.common-show;
+                        tooltip: Tr.settings-debrid-toggle-key-title;
                         clicked => { root.reveal-debrid-key = !root.reveal-debrid-key; }
                     }
                     GlowButton {
@@ -969,14 +1057,89 @@ component SettingsRightColumn inherits VerticalLayout {
     in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
     in-out property <bool> show-advanced-torrent: false;
     in property <string> updater-summary-text: "";
+    in property <string> app-version: "2.1.0";
     in-out property <string> torrent-upload-input: "0";
     in-out property <string> torrent-seed-time-input: "0";
-    in-out property <string> torrent-max-peers-input: "120";
+    in-out property <string> torrent-max-peers-input: "200";
     in-out property <string> torrent-listen-port-input: "6881";
+    out property <bool> any-input-focused:
+        (root.show-storage && root.download-dir-focused)
+        || (root.show-passwords && root.new-password-focused)
+        || (root.show-browser && root.has-cookies-file-input && root.cookies-file-focused)
+        || (root.show-torrent && (root.torrent-upload-focused || (root.show-advanced-torrent && (root.torrent-seed-time-focused || root.torrent-max-peers-focused || root.torrent-listen-port-focused))));
+
+    property <bool> download-dir-focused: false;
+    property <bool> new-password-focused: false;
+    property <bool> cookies-file-focused: false;
+    property <bool> torrent-upload-focused: false;
+    property <bool> torrent-seed-time-focused: false;
+    property <bool> torrent-max-peers-focused: false;
+    property <bool> torrent-listen-port-focused: false;
+    property <bool> has-cookies-file-input: root.settings.cookies-browser == "file";
+
+    public function reset-input-focus() {
+        root.download-dir-focused = false;
+        root.new-password-focused = false;
+        root.cookies-file-focused = false;
+        root.torrent-upload-focused = false;
+        root.torrent-seed-time-focused = false;
+        root.torrent-max-peers-focused = false;
+        root.torrent-listen-port-focused = false;
+    }
+
+    changed show-storage => {
+        if (!root.show-storage) { root.download-dir-focused = false; }
+    }
+    changed show-passwords => {
+        if (!root.show-passwords) { root.new-password-focused = false; }
+    }
+    changed show-browser => {
+        if (!root.show-browser) { root.cookies-file-focused = false; }
+    }
+    changed has-cookies-file-input => {
+        if (!root.has-cookies-file-input) { root.cookies-file-focused = false; }
+    }
+    changed show-torrent => {
+        if (!root.show-torrent) {
+            root.torrent-upload-focused = false;
+            root.torrent-seed-time-focused = false;
+            root.torrent-max-peers-focused = false;
+            root.torrent-listen-port-focused = false;
+        }
+    }
+    changed show-advanced-torrent => {
+        if (!root.show-advanced-torrent) {
+            root.torrent-seed-time-focused = false;
+            root.torrent-max-peers-focused = false;
+            root.torrent-listen-port-focused = false;
+        }
+    }
+
+    property <bool> torrent-upload-invalid:
+        root.torrent-upload-input != ""
+        && (!root.torrent-upload-input.is-float()
+            || root.torrent-upload-input.to-float() < 0.0
+            || root.torrent-upload-input.to-float() != round(root.torrent-upload-input.to-float()));
+    property <bool> torrent-seed-time-invalid:
+        root.torrent-seed-time-input != ""
+        && (!root.torrent-seed-time-input.is-float()
+            || root.torrent-seed-time-input.to-float() < 0.0
+            || root.torrent-seed-time-input.to-float() != round(root.torrent-seed-time-input.to-float()));
+    property <bool> torrent-max-peers-invalid:
+        !root.torrent-max-peers-input.is-float()
+        || root.torrent-max-peers-input.to-float() < 10.0
+        || root.torrent-max-peers-input.to-float() > 500.0
+        || root.torrent-max-peers-input.to-float() != round(root.torrent-max-peers-input.to-float());
+    property <bool> torrent-listen-port-invalid:
+        !root.torrent-listen-port-input.is-float()
+        || root.torrent-listen-port-input.to-float() < 1024.0
+        || root.torrent-listen-port-input.to-float() > 65535.0
+        || root.torrent-listen-port-input.to-float() != round(root.torrent-listen-port-input.to-float());
 
     callback browse-download-dir;
     callback set-download-dir(string);
     callback set-auto-extract(bool);
+    callback set-delete-archive-after-extract(bool);
     callback add-archive-password(string);
     callback remove-archive-password(string);
     callback clear-archive-passwords;
@@ -1029,6 +1192,7 @@ component SettingsRightColumn inherits VerticalLayout {
                         clearable: false;
                         accepted(v) => { root.set-download-dir(v); }
                         edited(v) => { root.set-download-dir(v); }
+                        focus-changed(f) => { root.download-dir-focused = f; }
                     }
                     GlassButton {
                         text: Tr.common-browse;
@@ -1042,6 +1206,13 @@ component SettingsRightColumn inherits VerticalLayout {
                 subtitle: Tr.settings-storage-extract-sub;
                 checked: root.settings.auto-extract;
                 toggled(v) => { root.set-auto-extract(v); }
+            }
+
+            SettingToggleRow {
+                title: Tr.settings-extract-delete-after;
+                subtitle: Tr.settings-extract-delete-after-sub;
+                checked: root.settings.delete-archive-after-extract;
+                toggled(v) => { root.set-delete-archive-after-extract(v); }
             }
         }
     }
@@ -1069,6 +1240,7 @@ component SettingsRightColumn inherits VerticalLayout {
                     horizontal-stretch: 0;
                     GlassButton {
                         text: root.reveal-passwords ? Tr.common-hide : Tr.common-show;
+                        tooltip: Tr.settings-pw-mask-title;
                         compact: true;
                         clicked => { root.reveal-passwords = !root.reveal-passwords; }
                     }
@@ -1090,6 +1262,7 @@ component SettingsRightColumn inherits VerticalLayout {
                     is-password: !root.reveal-passwords;
                     text <=> root.new-password-input;
                     placeholder: Tr.settings-pw-placeholder;
+                    focus-changed(f) => { root.new-password-focused = f; }
                     accepted(v) => {
                         if (v != "") {
                             root.add-archive-password(v);
@@ -1268,6 +1441,7 @@ component SettingsRightColumn inherits VerticalLayout {
                         clearable: false;
                         accepted(v) => { root.set-cookies-file(v); }
                         edited(v) => { root.set-cookies-file(v); }
+                        focus-changed(f) => { root.cookies-file-focused = f; }
                     }
                     GlassButton {
                         compact: true;
@@ -1330,16 +1504,16 @@ component SettingsRightColumn inherits VerticalLayout {
                         popup-min-width: 210px;
                         current-value: root.settings.torrent-engine;
                         display-label:
-                            root.settings.torrent-engine == "native" || root.settings.torrent-engine == "librqbit" ? "Native librqbit" :
+                            root.settings.torrent-engine == "native" || root.settings.torrent-engine == "librqbit" ? Tr.engine-torrent-native :
                             root.settings.torrent-engine == "qbittorrent"  ? "qBittorrent" :
                             root.settings.torrent-engine == "transmission" ? "Transmission" :
                             root.settings.torrent-engine == "rtorrent"     ? "rTorrent" :
                             root.settings.torrent-engine == "aria2c" || root.settings.torrent-engine == "aria2" ? "aria2c" :
-                                                                             "Auto (Best)";
+                                                                             Tr.settings-browser-auto-best;
                         options: ["auto", "native", "qbittorrent", "transmission", "rtorrent", "aria2c"];
                         option-labels: [
-                            "Auto (Best Available)",
-                            "Native librqbit (Rust)",
+                            Tr.settings-browser-auto-best,
+                            Tr.engine-torrent-native,
                             "qBittorrent",
                             "Transmission",
                             "rTorrent",
@@ -1367,9 +1541,11 @@ component SettingsRightColumn inherits VerticalLayout {
                         compact: true;
                         monospace: true;
                         clearable: false;
+                        invalid: root.torrent-upload-invalid;
                         text <=> root.torrent-upload-input;
                         accepted(v) => { root.set-torrent-upload-limit-text(v); }
                         edited(v) => { root.set-torrent-upload-limit-text(v); }
+                        focus-changed(f) => { root.torrent-upload-focused = f; }
                     }
                 }
             }
@@ -1419,6 +1595,14 @@ component SettingsRightColumn inherits VerticalLayout {
                         height: 26px;
                         border-radius: 7px;
                         background: adv-tor-ta.has-hover ? Theme.pill-hover : transparent;
+                        accessible-role: button;
+                        accessible-label: Tr.settings-torrent-advanced;
+                        accessible-expandable: true;
+                        accessible-expanded: root.show-advanced-torrent;
+                        accessible-action-default => {
+                            root.show-advanced-torrent = !root.show-advanced-torrent;
+                            if (!root.show-advanced-torrent) { root.restore-key-focus(); }
+                        }
 
                         HorizontalLayout {
                             padding-left: 4px;
@@ -1470,8 +1654,10 @@ component SettingsRightColumn inherits VerticalLayout {
                             Text { text: Tr.settings-torrent-seed-time; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
                             GlassTextInput {
                                 width: 96px; compact: true; monospace: true; clearable: false;
+                                invalid: root.torrent-seed-time-invalid;
                                 text <=> root.torrent-seed-time-input;
                                 edited(v) => { root.set-torrent-seed-time-text(v); }
+                                focus-changed(f) => { root.torrent-seed-time-focused = f; }
                             }
                         }
                         HorizontalLayout {
@@ -1479,8 +1665,10 @@ component SettingsRightColumn inherits VerticalLayout {
                             Text { text: Tr.settings-torrent-max-peers; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
                             GlassTextInput {
                                 width: 96px; compact: true; monospace: true; clearable: false;
+                                invalid: root.torrent-max-peers-invalid;
                                 text <=> root.torrent-max-peers-input;
                                 edited(v) => { root.set-torrent-max-peers-text(v); }
+                                focus-changed(f) => { root.torrent-max-peers-focused = f; }
                             }
                         }
                         HorizontalLayout {
@@ -1488,8 +1676,10 @@ component SettingsRightColumn inherits VerticalLayout {
                             Text { text: Tr.settings-torrent-port; font-size: 12px; color: Theme.text-primary; vertical-alignment: center; horizontal-stretch: 1; }
                             GlassTextInput {
                                 width: 96px; compact: true; monospace: true; clearable: false;
+                                invalid: root.torrent-listen-port-invalid;
                                 text <=> root.torrent-listen-port-input;
                                 edited(v) => { root.set-torrent-listen-port-text(v); }
+                                focus-changed(f) => { root.torrent-listen-port-focused = f; }
                             }
                         }
 
@@ -1526,7 +1716,7 @@ component SettingsRightColumn inherits VerticalLayout {
                 title: Tr.settings-updater-title;
                 icon-tone: Theme.accent-cyan;
                 icon-commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12";
-                badge-text: "v2.0.0";
+                badge-text: "v" + root.app-version;
                 badge-tone: "cyan";
             }
 
@@ -1558,8 +1748,11 @@ export component SettingsView inherits VerticalLayout {
     in-out property <SettingsState> settings;
     in-out property <string> active-category: "all"; // all|interface|downloads|network|media|integrations
     in-out property <string> search-query: "";
+    in property <string> app-version: "2.1.0";
     in property <length> pane-width: 1000px;
     out property <bool> search-has-focus: set-search-wide.has-focus || set-search-narrow.has-focus;
+    out property <bool> any-input-focused:
+        self.search-has-focus || left-col.any-input-focused || right-col.any-input-focused;
 
     // Optional search match flags (default true when search empty)
     in property <bool> match-appearance: true;
@@ -1627,11 +1820,14 @@ export component SettingsView inherits VerticalLayout {
     callback set-card-density(string);
     callback set-notifications(bool);
     callback set-show-speed-graph(bool);
+    callback set-close-to-tray(bool);
+    callback set-minimize-to-tray(bool);
 
     // Storage & Speed
     callback browse-download-dir;
     callback set-download-dir(string);
     callback set-auto-extract(bool);
+    callback set-delete-archive-after-extract(bool);
     callback set-max-concurrent(int);
     callback set-chunks-per-download(int);
     callback set-speed-limit-text(string);
@@ -1706,6 +1902,15 @@ export component SettingsView inherits VerticalLayout {
         }
     }
 
+    public function reset-input-focus() {
+        left-col.reset-input-focus();
+        right-col.reset-input-focus();
+    }
+
+    changed active-category => {
+        root.reset-input-focus();
+    }
+
     property <bool> show-appearance: (active-category == "all" || active-category == "interface") && match-appearance;
     property <bool> show-storage:    (active-category == "all" || active-category == "downloads") && match-storage;
     property <bool> show-speed:      (active-category == "all" || active-category == "downloads") && match-speed;
@@ -1732,7 +1937,7 @@ export component SettingsView inherits VerticalLayout {
     }
 
     changed use-two-cols => {
-        if (!set-search-wide.has-focus && !set-search-narrow.has-focus) {
+        if (!root.any-input-focused) {
             root.restore-key-focus();
         }
     }
@@ -1815,21 +2020,31 @@ export component SettingsView inherits VerticalLayout {
     }
 
     // ── Responsive 2-Column / 1-Column Scrollable Cards Container ─────────
-    if any-card-visible: GlassScrollView {
+    // Single persistent instance of Left & Right columns: resizing across 820px or
+    // toggling Inspector NEVER destroys or recreates any of the 10 settings cards!
+    Rectangle {
         vertical-stretch: 1;
-        content-height: (root.use-two-cols ? two-col-wrap.preferred-height : one-col-wrap.preferred-height) + 16px;
 
-        // 2-Column Masonry Grid on wide viewports (>= 820px) with multiple cards
-        two-col-wrap := HorizontalLayout {
-            visible: root.use-two-cols;
-            width: parent.width - 8px;
-            height: self.preferred-height;
-            spacing: 12px;
-            alignment: stretch;
+        GlassScrollView {
+            visible: any-card-visible;
+            width: 100%;
+            height: 100%;
+            content-height: cards-stage.height + 16px;
 
-            if root.use-two-cols: SettingsLeftColumn {
-                horizontal-stretch: 1;
-                min-width: 0px;
+            cards-stage := Rectangle {
+            width: max(0px, parent.width - 14px);
+            height: root.use-two-cols
+                ? max(left-col.preferred-height, right-col.preferred-height)
+                : ((root.has-left-cards ? left-col.preferred-height : 0px)
+                    + (root.has-left-cards && root.has-right-cards ? 12px : 0px)
+                    + (root.has-right-cards ? right-col.preferred-height : 0px));
+
+            left-col := SettingsLeftColumn {
+                visible: root.has-left-cards;
+                x: 0px;
+                y: 0px;
+                width: root.use-two-cols ? max(0px, (parent.width - 12px) / 2) : parent.width;
+                height: root.has-left-cards ? self.preferred-height : 0px;
                 settings <=> root.settings;
                 show-appearance: root.show-appearance;
                 show-speed: root.show-speed;
@@ -1856,6 +2071,8 @@ export component SettingsView inherits VerticalLayout {
                 set-card-density(d)           => { root.set-card-density(d); }
                 set-notifications(v)          => { root.set-notifications(v); }
                 set-show-speed-graph(v)       => { root.set-show-speed-graph(v); }
+                set-close-to-tray(v)          => { root.set-close-to-tray(v); }
+                set-minimize-to-tray(v)       => { root.set-minimize-to-tray(v); }
                 set-max-concurrent(n)         => { root.set-max-concurrent(n); }
                 set-chunks-per-download(n)    => { root.set-chunks-per-download(n); }
                 set-speed-limit-text(s)       => { root.set-speed-limit-text(s); }
@@ -1890,15 +2107,19 @@ export component SettingsView inherits VerticalLayout {
                 restore-key-focus             => { root.restore-key-focus(); }
             }
 
-            if root.use-two-cols: SettingsRightColumn {
-                horizontal-stretch: 1;
-                min-width: 0px;
+            right-col := SettingsRightColumn {
+                visible: root.has-right-cards;
+                x: root.use-two-cols ? (parent.width + 12px) / 2 : 0px;
+                y: root.use-two-cols ? 0px : (root.has-left-cards ? left-col.preferred-height + 12px : 0px);
+                width: root.use-two-cols ? max(0px, (parent.width - 12px) / 2) : parent.width;
+                height: root.has-right-cards ? self.preferred-height : 0px;
                 settings <=> root.settings;
                 show-storage: root.show-storage;
                 show-passwords: root.show-passwords;
                 show-browser: root.show-browser;
                 show-torrent: root.show-torrent;
                 show-updater: root.show-updater;
+                app-version: root.app-version;
                 archive-passwords: root.archive-passwords;
                 reveal-passwords <=> root.reveal-passwords;
                 new-password-input <=> root.new-password-input;
@@ -1916,195 +2137,77 @@ export component SettingsView inherits VerticalLayout {
                 torrent-max-peers-input <=> root.torrent-max-peers-input;
                 torrent-listen-port-input <=> root.torrent-listen-port-input;
 
-                browse-download-dir              => { root.browse-download-dir(); }
-                set-download-dir(d)              => { root.set-download-dir(d); }
-                set-auto-extract(v)              => { root.set-auto-extract(v); }
-                add-archive-password(p)          => { root.add-archive-password(p); }
-                remove-archive-password(p)       => { root.remove-archive-password(p); }
-                clear-archive-passwords          => { root.clear-archive-passwords(); }
-                set-auto-open-capture(v)         => { root.set-auto-open-capture(v); }
-                set-capture-browser(b)           => { root.set-capture-browser(b); }
-                clear-capture-session            => { root.clear-capture-session(); }
-                set-cookies-browser(b)           => { root.set-cookies-browser(b); }
-                set-cookies-file(f)              => { root.set-cookies-file(f); }
-                browse-cookies-file              => { root.browse-cookies-file(); }
-                test-cookies                     => { root.test-cookies(); }
-                set-torrent-engine(e)            => { root.set-torrent-engine(e); }
-                set-torrent-upload-limit-text(s) => { root.set-torrent-upload-limit-text(s); }
-                set-torrent-seed-ratio(r)        => { root.set-torrent-seed-ratio(r); }
-                set-torrent-seed-time-text(s)    => { root.set-torrent-seed-time-text(s); }
-                set-torrent-max-peers-text(s)    => { root.set-torrent-max-peers-text(s); }
-                set-torrent-listen-port-text(s)  => { root.set-torrent-listen-port-text(s); }
-                set-torrent-dht(v)               => { root.set-torrent-dht(v); }
-                set-torrent-encryption(v)        => { root.set-torrent-encryption(v); }
-                set-torrent-sequential(v)        => { root.set-torrent-sequential(v); }
-                open-updater-modal               => { root.open-updater-modal(); }
-                open-engines-modal               => { root.open-engines-modal(); }
-                restore-key-focus                => { root.restore-key-focus(); }
+                browse-download-dir               => { root.browse-download-dir(); }
+                set-download-dir(d)               => { root.set-download-dir(d); }
+                set-auto-extract(v)               => { root.set-auto-extract(v); }
+                set-delete-archive-after-extract(v) => { root.set-delete-archive-after-extract(v); }
+                add-archive-password(p)           => { root.add-archive-password(p); }
+                remove-archive-password(p)        => { root.remove-archive-password(p); }
+                clear-archive-passwords           => { root.clear-archive-passwords(); }
+                set-auto-open-capture(v)          => { root.set-auto-open-capture(v); }
+                set-capture-browser(b)            => { root.set-capture-browser(b); }
+                clear-capture-session             => { root.clear-capture-session(); }
+                set-cookies-browser(b)            => { root.set-cookies-browser(b); }
+                set-cookies-file(f)               => { root.set-cookies-file(f); }
+                browse-cookies-file               => { root.browse-cookies-file(); }
+                test-cookies                      => { root.test-cookies(); }
+                set-torrent-engine(e)             => { root.set-torrent-engine(e); }
+                set-torrent-upload-limit-text(s)  => { root.set-torrent-upload-limit-text(s); }
+                set-torrent-seed-ratio(r)         => { root.set-torrent-seed-ratio(r); }
+                set-torrent-seed-time-text(s)     => { root.set-torrent-seed-time-text(s); }
+                set-torrent-max-peers-text(s)     => { root.set-torrent-max-peers-text(s); }
+                set-torrent-listen-port-text(s)   => { root.set-torrent-listen-port-text(s); }
+                set-torrent-dht(v)                => { root.set-torrent-dht(v); }
+                set-torrent-encryption(v)         => { root.set-torrent-encryption(v); }
+                set-torrent-sequential(v)         => { root.set-torrent-sequential(v); }
+                open-updater-modal                => { root.open-updater-modal(); }
+                open-engines-modal                => { root.open-engines-modal(); }
+                restore-key-focus                 => { root.restore-key-focus(); }
             }
         }
-
-        // Single-Column Layout on narrow viewports (< 820px) or single-card views
-        one-col-wrap := VerticalLayout {
-            visible: !root.use-two-cols;
-            width: parent.width - 8px;
-            height: self.preferred-height;
-            spacing: 12px;
-            alignment: start;
-
-            if !root.use-two-cols && root.has-left-cards: SettingsLeftColumn {
-                settings <=> root.settings;
-                show-appearance: root.show-appearance;
-                show-speed: root.show-speed;
-                show-proxies: root.show-proxies;
-                show-media: root.show-media;
-                show-debrid: root.show-debrid;
-                speed-limit-input <=> root.speed-limit-input;
-                proxies: root.proxies;
-                proxy-pool-badge: root.proxy-pool-badge;
-                proxy-pool-badge-tone: root.proxy-pool-badge-tone;
-                proxy-bulk-input <=> root.proxy-bulk-input;
-                proxy-scanning: root.proxy-scanning;
-                proxy-testing-all: root.proxy-testing-all;
-                clear-proxies-armed: root.clear-proxies-armed;
-                show-advanced-proxy <=> root.show-advanced-proxy;
-                reveal-debrid-key <=> root.reveal-debrid-key;
-                debrid-status-text: root.debrid-status-text;
-                debrid-connected: root.debrid-connected;
-                debrid-testing: root.debrid-testing;
-
-                set-language(l)               => { root.set-language(l); }
-                set-theme(t)                  => { root.set-theme(t); }
-                set-glow-intensity(g)         => { root.set-glow-intensity(g); }
-                set-card-density(d)           => { root.set-card-density(d); }
-                set-notifications(v)          => { root.set-notifications(v); }
-                set-show-speed-graph(v)       => { root.set-show-speed-graph(v); }
-                set-max-concurrent(n)         => { root.set-max-concurrent(n); }
-                set-chunks-per-download(n)    => { root.set-chunks-per-download(n); }
-                set-speed-limit-text(s)       => { root.set-speed-limit-text(s); }
-                set-quota-auto-resume(v)      => { root.set-quota-auto-resume(v); }
-                set-proxy-mode(m)             => { root.set-proxy-mode(m); }
-                add-proxy-preset(p)           => { root.add-proxy-preset(p); }
-                add-bulk-proxies(b)           => { root.add-bulk-proxies(b); }
-                scan-local-proxies            => { root.scan-local-proxies(); }
-                test-all-proxies              => { root.test-all-proxies(); }
-                clear-all-proxies             => { root.clear-all-proxies(); }
-                toggle-proxy-enabled(id, v)   => { root.toggle-proxy-enabled(id, v); }
-                test-single-proxy(id)         => { root.test-single-proxy(id); }
-                remove-proxy(id)              => { root.remove-proxy(id); }
-                set-proxy-bypass-debrid(v)    => { root.set-proxy-bypass-debrid(v); }
-                set-proxy-capture-affinity(v) => { root.set-proxy-capture-affinity(v); }
-                set-capture-auto-advance(v)   => { root.set-capture-auto-advance(v); }
-                set-dual-stack-failover(v)    => { root.set-dual-stack-failover(v); }
-                set-auto-discover-proxies(v)  => { root.set-auto-discover-proxies(v); }
-                set-proxy-hosts-filter(s)     => { root.set-proxy-hosts-filter(s); }
-                set-reconnect-enabled(v)      => { root.set-reconnect-enabled(v); }
-                set-reconnect-wait-active(v)  => { root.set-reconnect-wait-active(v); }
-                set-reconnect-command(s)      => { root.set-reconnect-command(s); }
-                test-reconnect-command        => { root.test-reconnect-command(); }
-                set-clipboard-monitor(v)      => { root.set-clipboard-monitor(v); }
-                set-deep-page-scan(v)         => { root.set-deep-page-scan(v); }
-                set-auto-start-direct(v)      => { root.set-auto-start-direct(v); }
-                set-default-quality(q)        => { root.set-default-quality(q); }
-                set-debrid-provider(p)        => { root.set-debrid-provider(p); }
-                set-debrid-api-key(k)         => { root.set-debrid-api-key(k); }
-                test-debrid-key               => { root.test-debrid-key(); }
-                set-premium-multi-chunk(v)    => { root.set-premium-multi-chunk(v); }
-                restore-key-focus             => { root.restore-key-focus(); }
-            }
-
-            if !root.use-two-cols && root.has-right-cards: SettingsRightColumn {
-                settings <=> root.settings;
-                show-storage: root.show-storage;
-                show-passwords: root.show-passwords;
-                show-browser: root.show-browser;
-                show-torrent: root.show-torrent;
-                show-updater: root.show-updater;
-                archive-passwords: root.archive-passwords;
-                reveal-passwords <=> root.reveal-passwords;
-                new-password-input <=> root.new-password-input;
-                clear-passwords-armed: root.clear-passwords-armed;
-                capture-browser-status: root.capture-browser-status;
-                cookies-status-text: root.cookies-status-text;
-                cookies-testing: root.cookies-testing;
-                torrent-status-badge: root.torrent-status-badge;
-                torrent-status-badge-tone: root.torrent-status-badge-tone;
-                torrent-status-sub: root.torrent-status-sub;
-                show-advanced-torrent <=> root.show-advanced-torrent;
-                updater-summary-text: root.updater-summary-text;
-                torrent-upload-input <=> root.torrent-upload-input;
-                torrent-seed-time-input <=> root.torrent-seed-time-input;
-                torrent-max-peers-input <=> root.torrent-max-peers-input;
-                torrent-listen-port-input <=> root.torrent-listen-port-input;
-
-                browse-download-dir              => { root.browse-download-dir(); }
-                set-download-dir(d)              => { root.set-download-dir(d); }
-                set-auto-extract(v)              => { root.set-auto-extract(v); }
-                add-archive-password(p)          => { root.add-archive-password(p); }
-                remove-archive-password(p)       => { root.remove-archive-password(p); }
-                clear-archive-passwords          => { root.clear-archive-passwords(); }
-                set-auto-open-capture(v)         => { root.set-auto-open-capture(v); }
-                set-capture-browser(b)           => { root.set-capture-browser(b); }
-                clear-capture-session            => { root.clear-capture-session(); }
-                set-cookies-browser(b)           => { root.set-cookies-browser(b); }
-                set-cookies-file(f)              => { root.set-cookies-file(f); }
-                browse-cookies-file              => { root.browse-cookies-file(); }
-                test-cookies                     => { root.test-cookies(); }
-                set-torrent-engine(e)            => { root.set-torrent-engine(e); }
-                set-torrent-upload-limit-text(s) => { root.set-torrent-upload-limit-text(s); }
-                set-torrent-seed-ratio(r)        => { root.set-torrent-seed-ratio(r); }
-                set-torrent-seed-time-text(s)    => { root.set-torrent-seed-time-text(s); }
-                set-torrent-max-peers-text(s)    => { root.set-torrent-max-peers-text(s); }
-                set-torrent-listen-port-text(s)  => { root.set-torrent-listen-port-text(s); }
-                set-torrent-dht(v)               => { root.set-torrent-dht(v); }
-                set-torrent-encryption(v)        => { root.set-torrent-encryption(v); }
-                set-torrent-sequential(v)        => { root.set-torrent-sequential(v); }
-                open-updater-modal               => { root.open-updater-modal(); }
-                open-engines-modal               => { root.open-engines-modal(); }
-                restore-key-focus                => { root.restore-key-focus(); }
-            }
         }
-    }
 
-    // ── Empty Search State (No Matching Settings) ─────────────────────────
-    if !any-card-visible: Rectangle {
-        vertical-stretch: 1;
+        // ── Empty Search State (No Matching Settings) ─────────────────────────
+        if !any-card-visible: Rectangle {
+            width: 100%;
+            height: 100%;
 
-        GlassSurface {
-            width: min(440px, parent.width - 24px);
-            height: se-col.preferred-height + 40px;
-            x: (parent.width - self.width) / 2;
-            y: max(16px, (parent.height - self.height) / 2 - 12px);
-            surface-bg: Theme.card-bg;
+            GlassSurface {
+                width: min(440px, parent.width - 24px);
+                height: se-col.preferred-height + 40px;
+                x: (parent.width - self.width) / 2;
+                y: max(16px, (parent.height - self.height) / 2 - 12px);
+                surface-bg: Theme.card-bg;
 
-            se-col := VerticalLayout {
-                padding: 22px;
-                spacing: 10px;
-                alignment: center;
-
-                Text {
-                    text: Tr.settings-search-empty-title;
-                    font-size: 15.5px;
-                    font-weight: 700;
-                    color: Theme.text-primary;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: Tr.settings-search-empty-desc;
-                    font-size: 12.5px;
-                    color: Theme.text-secondary;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
+                se-col := VerticalLayout {
+                    padding: 22px;
+                    spacing: 10px;
                     alignment: center;
-                    GlowButton {
-                        text: Tr.grabber-clear-search;
-                        clicked => {
-                            root.search-query = "";
-                            root.search-changed("");
-                            root.active-category = "all";
-                            root.category-changed("all");
+
+                    Text {
+                        text: Tr.settings-search-empty-title;
+                        font-size: 15.5px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: Tr.settings-search-empty-desc;
+                        font-size: 12.5px;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        GlowButton {
+                            text: Tr.grabber-clear-search;
+                            clicked => {
+                                root.search-query = "";
+                                root.search-changed("");
+                                root.active-category = "all";
+                                root.category-changed("all");
+                            }
                         }
                     }
                 }

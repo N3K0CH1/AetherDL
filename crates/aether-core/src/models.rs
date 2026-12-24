@@ -5,6 +5,7 @@
 //! Domain data models, validation bounds, and UI snapshot structures.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -231,7 +232,44 @@ pub fn clean_chunks(raw: &[ChunkState]) -> Option<Vec<ChunkState>> {
     Some(out)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+fn default_window_coord() -> i32 {
+    i32::MIN
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "cookie"
+            | "set-cookie"
+            | "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "x-auth-token"
+    )
+}
+
+struct RedactedHeaders<'a>(&'a HashMap<String, String>);
+
+impl fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (k, v) in self.0 {
+            if is_sensitive_header_name(k) {
+                map.entry(k, &"<redacted>");
+            } else {
+                map.entry(k, v);
+            }
+        }
+        map.finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DownloadItem {
     pub id: String,
     pub url: String,
@@ -382,6 +420,66 @@ impl DownloadItem {
     }
 }
 
+impl fmt::Debug for DownloadItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_url = redact_proxy_secrets(&self.url, &[]);
+        let safe_resolved = if self.resolved_url.starts_with("torrent-b64://") {
+            "<torrent-b64>".to_string()
+        } else {
+            redact_proxy_secrets(&self.resolved_url, &[])
+        };
+        let safe_err = redact_proxy_secrets(&self.error, &[]);
+        f.debug_struct("DownloadItem")
+            .field("id", &self.id)
+            .field("url", &safe_url)
+            .field("resolved_url", &safe_resolved)
+            .field("filename", &self.filename)
+            .field("package_name", &self.package_name)
+            .field("save_dir", &self.save_dir)
+            .field("engine", &self.engine)
+            .field("format_id", &self.format_id)
+            .field("quality_label", &self.quality_label)
+            .field("category", &self.category)
+            .field("thumbnail", &self.thumbnail)
+            .field("total_bytes", &self.total_bytes)
+            .field("downloaded_bytes", &self.downloaded_bytes)
+            .field("speed_bps", &self.speed_bps)
+            .field("eta_seconds", &self.eta_seconds)
+            .field("status", &self.status)
+            .field("error", &safe_err)
+            .field("chunks", &self.chunks)
+            .field("supports_range", &self.supports_range)
+            .field("created_at", &self.created_at)
+            .field("completed_at", &self.completed_at)
+            .field("auto_extract", &self.auto_extract)
+            .field("priority", &self.priority)
+            .field("sha256", &self.sha256)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("is_live", &self.is_live)
+            .field("live_from_start", &self.live_from_start)
+            .field("container", &self.container)
+            .field("codec", &self.codec)
+            .field("ydl_format_spec", &self.ydl_format_spec)
+            .field("extra_headers", &RedactedHeaders(&self.extra_headers))
+            .field("host_key", &self.host_key)
+            .field("quota_reset_at", &self.quota_reset_at)
+            .field("seeders", &self.seeders)
+            .field("peers", &self.peers)
+            .field("upload_bps", &self.upload_bps)
+            .field("share_ratio", &self.share_ratio)
+            .field("torrent_gid", &self.torrent_gid)
+            .field("etag", &self.etag)
+            .field("last_modified", &self.last_modified)
+            .field("password_protected", &self.password_protected)
+            .field("uploaded_bytes", &self.uploaded_bytes)
+            .field("seeding_elapsed_secs", &self.seeding_elapsed_secs)
+            .field("route_id", &self.route_id)
+            .field("route_label", &self.route_label)
+            .field("extracted_dir", &self.extracted_dir)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaStreamInfo {
     pub format_id: String,
@@ -397,7 +495,7 @@ pub struct MediaStreamInfo {
     pub has_video: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct GrabbedItem {
     pub id: String,
     pub url: String,
@@ -495,7 +593,63 @@ impl GrabbedItem {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl fmt::Debug for GrabbedItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_url = if self.url.starts_with("torrent-b64://") {
+            "<torrent-b64>".to_string()
+        } else {
+            redact_proxy_secrets(&self.url, &[])
+        };
+        let safe_resolved = if self.resolved_url.starts_with("torrent-b64://") {
+            "<torrent-b64>".to_string()
+        } else {
+            redact_proxy_secrets(&self.resolved_url, &[])
+        };
+        let safe_err = redact_proxy_secrets(&self.error, &[]);
+        f.debug_struct("GrabbedItem")
+            .field("id", &self.id)
+            .field("url", &safe_url)
+            .field("resolved_url", &safe_resolved)
+            .field("filename", &self.filename)
+            .field("package_name", &self.package_name)
+            .field("size_bytes", &self.size_bytes)
+            .field("engine", &self.engine)
+            .field("category", &self.category)
+            .field("thumbnail", &self.thumbnail)
+            .field("duration", &self.duration)
+            .field("uploader", &self.uploader)
+            .field("formats", &self.formats)
+            .field("selected_format", &self.selected_format)
+            .field("selected", &self.selected)
+            .field("status", &self.status)
+            .field("error", &safe_err)
+            .field("supports_range", &self.supports_range)
+            .field("save_dir", &self.save_dir)
+            .field("size_by_format", &self.size_by_format)
+            .field("size_estimated", &self.size_estimated)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("fps", &self.fps)
+            .field("is_live", &self.is_live)
+            .field("was_live", &self.was_live)
+            .field("live_from_start", &self.live_from_start)
+            .field("selected_container", &self.selected_container)
+            .field("selected_codec", &self.selected_codec)
+            .field("available_containers", &self.available_containers)
+            .field("available_codecs", &self.available_codecs)
+            .field("media_streams", &self.media_streams)
+            .field("audio_streams", &self.audio_streams)
+            .field("resolved_format_spec", &self.resolved_format_spec)
+            .field("extra_headers", &RedactedHeaders(&self.extra_headers))
+            .field("host_key", &self.host_key)
+            .field("can_open_browser", &self.can_open_browser)
+            .field("speed_tier", &self.speed_tier)
+            .field("route_id", &self.route_id)
+            .field("route_label", &self.route_label)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub download_dir: String,
     pub max_concurrent: u32,
@@ -540,6 +694,96 @@ pub struct AppSettings {
     pub reconnect_enabled: bool,
     pub reconnect_command: String,
     pub reconnect_wait_for_active: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub delete_archive_after_extract: bool,
+    #[serde(default)]
+    pub window_width: u32,
+    #[serde(default)]
+    pub window_height: u32,
+    #[serde(default = "default_window_coord")]
+    pub window_x: i32,
+    #[serde(default = "default_window_coord")]
+    pub window_y: i32,
+    #[serde(default)]
+    pub window_maximized: bool,
+}
+
+impl fmt::Debug for AppSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_key = if self.debrid_api_key.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        let redacted_pws = format!("<{} redacted>", self.archive_passwords.len());
+        let safe_reconnect_cmd = redact_proxy_secrets(&self.reconnect_command, &[]);
+        f.debug_struct("AppSettings")
+            .field("download_dir", &self.download_dir)
+            .field("max_concurrent", &self.max_concurrent)
+            .field("chunks_per_download", &self.chunks_per_download)
+            .field("speed_limit_kbps", &self.speed_limit_kbps)
+            .field("theme", &self.theme)
+            .field("glow_intensity", &self.glow_intensity)
+            .field("card_density", &self.card_density)
+            .field("clipboard_monitor", &self.clipboard_monitor)
+            .field("auto_extract", &self.auto_extract)
+            .field("archive_passwords", &redacted_pws)
+            .field("deep_page_scan", &self.deep_page_scan)
+            .field("auto_start_direct", &self.auto_start_direct)
+            .field("auto_open_capture", &self.auto_open_capture)
+            .field("capture_browser", &self.capture_browser)
+            .field("default_quality", &self.default_quality)
+            .field("cookies_browser", &self.cookies_browser)
+            .field("cookies_file", &self.cookies_file)
+            .field("debrid_provider", &self.debrid_provider)
+            .field("debrid_api_key", &redacted_key)
+            .field("premium_multi_chunk", &self.premium_multi_chunk)
+            .field("quota_auto_resume", &self.quota_auto_resume)
+            .field("torrent_engine", &self.torrent_engine)
+            .field("torrent_upload_limit_kbps", &self.torrent_upload_limit_kbps)
+            .field("torrent_seed_ratio", &self.torrent_seed_ratio)
+            .field("torrent_seed_time_mins", &self.torrent_seed_time_mins)
+            .field("torrent_max_peers", &self.torrent_max_peers)
+            .field("torrent_listen_port", &self.torrent_listen_port)
+            .field("torrent_enable_dht", &self.torrent_enable_dht)
+            .field(
+                "torrent_require_encryption",
+                &self.torrent_require_encryption,
+            )
+            .field("torrent_sequential", &self.torrent_sequential)
+            .field("show_speed_graph", &self.show_speed_graph)
+            .field("notifications", &self.notifications)
+            .field("language", &self.language)
+            .field("proxy_mode", &self.proxy_mode)
+            .field("proxy_bypass_debrid", &self.proxy_bypass_debrid)
+            .field("proxy_capture_affinity", &self.proxy_capture_affinity)
+            .field("proxy_hosts_filter", &self.proxy_hosts_filter)
+            .field("dual_stack_failover", &self.dual_stack_failover)
+            .field(
+                "auto_discover_local_proxies",
+                &self.auto_discover_local_proxies,
+            )
+            .field("capture_auto_advance", &self.capture_auto_advance)
+            .field("reconnect_enabled", &self.reconnect_enabled)
+            .field("reconnect_command", &safe_reconnect_cmd)
+            .field("reconnect_wait_for_active", &self.reconnect_wait_for_active)
+            .field("close_to_tray", &self.close_to_tray)
+            .field("minimize_to_tray", &self.minimize_to_tray)
+            .field(
+                "delete_archive_after_extract",
+                &self.delete_archive_after_extract,
+            )
+            .field("window_width", &self.window_width)
+            .field("window_height", &self.window_height)
+            .field("window_x", &self.window_x)
+            .field("window_y", &self.window_y)
+            .field("window_maximized", &self.window_maximized)
+            .finish()
+    }
 }
 
 impl Default for AppSettings {
@@ -588,6 +832,14 @@ impl Default for AppSettings {
             reconnect_enabled: false,
             reconnect_command: String::new(),
             reconnect_wait_for_active: true,
+            close_to_tray: true,
+            minimize_to_tray: false,
+            delete_archive_after_extract: false,
+            window_width: 0,
+            window_height: 0,
+            window_x: i32::MIN,
+            window_y: i32::MIN,
+            window_maximized: false,
         }
     }
 }
@@ -638,6 +890,18 @@ impl AppSettings {
         }
         self.reconnect_command = self.reconnect_command.trim().to_string();
         self.proxy_hosts_filter = self.proxy_hosts_filter.trim().to_string();
+        if self.window_width != 0 {
+            self.window_width = self.window_width.clamp(760, 7680);
+        }
+        if self.window_height != 0 {
+            self.window_height = self.window_height.clamp(520, 4320);
+        }
+        if self.window_x != i32::MIN {
+            self.window_x = self.window_x.clamp(-16384, 16384);
+        }
+        if self.window_y != i32::MIN {
+            self.window_y = self.window_y.clamp(-16384, 16384);
+        }
 
         // Dedupe archive passwords preserving insertion order and stripping CR/LF
         let mut seen = Vec::with_capacity(self.archive_passwords.len());
@@ -697,6 +961,21 @@ impl AppSettings {
             let mut tmp = *cur as u64;
             get_u64(k, &mut tmp);
             *cur = tmp.min(u32::MAX as u64) as u32;
+        };
+        let get_i32 = |k: &str, cur: &mut i32| {
+            if let Some(v) = map.get(k) {
+                if let Some(n) = v.as_i64() {
+                    *cur = n.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                } else if let Some(f) = v.as_f64() {
+                    if f.is_finite() {
+                        *cur = f.clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                    }
+                } else if let Some(st) = v.as_str()
+                    && let Ok(n) = st.trim().parse::<i32>()
+                {
+                    *cur = n;
+                }
+            }
         };
 
         get_str("download_dir", &mut s.download_dir);
@@ -763,6 +1042,17 @@ impl AppSettings {
         get_bool("reconnect_enabled", &mut s.reconnect_enabled);
         get_str("reconnect_command", &mut s.reconnect_command);
         get_bool("reconnect_wait_for_active", &mut s.reconnect_wait_for_active);
+        get_bool("close_to_tray", &mut s.close_to_tray);
+        get_bool("minimize_to_tray", &mut s.minimize_to_tray);
+        get_bool(
+            "delete_archive_after_extract",
+            &mut s.delete_archive_after_extract,
+        );
+        get_u32("window_width", &mut s.window_width);
+        get_u32("window_height", &mut s.window_height);
+        get_i32("window_x", &mut s.window_x);
+        get_i32("window_y", &mut s.window_y);
+        get_bool("window_maximized", &mut s.window_maximized);
 
         s.sanitize();
         s
@@ -777,7 +1067,7 @@ impl AppSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProxyEntry {
     pub id: String,
     pub label: String,
@@ -796,6 +1086,39 @@ pub struct ProxyEntry {
     pub last_ok_at: f64,
     pub last_error: String,
     pub created_at: f64,
+}
+
+impl fmt::Debug for ProxyEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_pw = if self.password.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        let extra: Vec<String> = if self.password.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.password.clone()]
+        };
+        let safe_err = redact_proxy_secrets(&self.last_error, &extra);
+        f.debug_struct("ProxyEntry")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &redacted_pw)
+            .field("enabled", &self.enabled)
+            .field("tor_isolate", &self.tor_isolate)
+            .field("priority", &self.priority)
+            .field("last_ip", &self.last_ip)
+            .field("last_latency_ms", &self.last_latency_ms)
+            .field("last_ok_at", &self.last_ok_at)
+            .field("last_error", &safe_err)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 impl ProxyEntry {
@@ -874,7 +1197,7 @@ pub struct ProxySummary {
     pub auto_discover_local_proxies: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RouteSpec {
     pub route_id: String,
     pub label: String,
@@ -887,6 +1210,38 @@ pub struct RouteSpec {
     pub username: String,
     pub password: String,
     pub local_address: Option<String>,
+}
+
+impl fmt::Debug for RouteSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let extra: Vec<String> = if self.password.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.password.clone()]
+        };
+        let safe_proxy_url = self
+            .proxy_url
+            .as_ref()
+            .map(|u| redact_proxy_secrets(u, &extra));
+        let redacted_pw = if self.password.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("RouteSpec")
+            .field("route_id", &self.route_id)
+            .field("label", &self.label)
+            .field("proxy_url", &safe_proxy_url)
+            .field("redacted_url", &self.redacted_url)
+            .field("is_direct", &self.is_direct)
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &redacted_pw)
+            .field("local_address", &self.local_address)
+            .finish()
+    }
 }
 
 impl RouteSpec {
@@ -1122,5 +1477,130 @@ mod tests {
         let cleaned = clean_chunks(&single_byte).unwrap();
         assert_eq!(cleaned[0].current, 101);
         assert_eq!(cleaned[0].downloaded_bytes(), 1);
+    }
+
+    #[test]
+    fn redacting_debug_hides_all_sensitive_credentials() {
+        let settings = AppSettings {
+            debrid_api_key: "rd-super-secret-token-999".into(),
+            archive_passwords: vec!["myArchiveSecret!".into()],
+            reconnect_command: "curl http://admin:router-secret-pw@192.168.1.1/reboot?apikey=router-api-secret".into(),
+            ..Default::default()
+        };
+        let dbg_s = format!("{settings:?}");
+        assert!(!dbg_s.contains("rd-super-secret-token-999"));
+        assert!(!dbg_s.contains("myArchiveSecret!"));
+        assert!(!dbg_s.contains("router-secret-pw"));
+        assert!(!dbg_s.contains("router-api-secret"));
+        assert!(dbg_s.contains("<redacted>"));
+        assert!(dbg_s.contains("<1 redacted>"));
+
+        let proxy = ProxyEntry {
+            id: "p1".into(),
+            label: "Edge".into(),
+            scheme: "socks5h".into(),
+            host: "proxy.example".into(),
+            port: 1080,
+            username: "alice".into(),
+            password: "proxy-secret-password".into(),
+            enabled: true,
+            tor_isolate: false,
+            priority: 1,
+            last_ip: String::new(),
+            last_latency_ms: None,
+            last_ok_at: 0.0,
+            last_error: "failed http://alice:proxy-secret-password@proxy.example:1080".into(),
+            created_at: 0.0,
+        };
+        let dbg_p = format!("{proxy:?}");
+        assert!(!dbg_p.contains("proxy-secret-password"));
+        assert!(dbg_p.contains("<redacted>"));
+
+        let route = RouteSpec {
+            route_id: "p1".into(),
+            label: "Edge".into(),
+            proxy_url: Some("socks5h://alice:route-secret-pw@proxy.example:1080".into()),
+            redacted_url: "socks5h://***@proxy.example:1080".into(),
+            is_direct: false,
+            scheme: "socks5h".into(),
+            host: "proxy.example".into(),
+            port: 1080,
+            username: "alice".into(),
+            password: "route-secret-pw".into(),
+            local_address: None,
+        };
+        let dbg_r = format!("{route:?}");
+        assert!(!dbg_r.contains("route-secret-pw"));
+        assert!(dbg_r.contains("<redacted>"));
+
+        let mut item = DownloadItem::new(
+            "https://example.com/file.zip".into(),
+            "file.zip".into(),
+            "/tmp".into(),
+        );
+        item.extra_headers
+            .insert("Cookie".into(), "session=super-secret-cookie".into());
+        item.extra_headers
+            .insert("Authorization".into(), "Bearer super-secret-jwt".into());
+        item.extra_headers
+            .insert("Referer".into(), "https://example.com/page".into());
+        let dbg_i = format!("{item:?}");
+        assert!(!dbg_i.contains("super-secret-cookie"));
+        assert!(!dbg_i.contains("super-secret-jwt"));
+        assert!(dbg_i.contains("https://example.com/page"));
+
+        let mut grabbed = GrabbedItem::ready(
+            "https://user:grab-url-secret@example.com/file.zip?token=grab-tok-secret".into(),
+            "file.zip".into(),
+        );
+        grabbed.resolved_url = "torrent-b64://SUPER_SECRET_TORRENT_PAYLOAD".into();
+        grabbed.error = "failed via http://alice:err-secret-pw@proxy.local:8080".into();
+        grabbed
+            .extra_headers
+            .insert("Cookie".into(), "sid=grabbed-secret-cookie".into());
+        grabbed
+            .extra_headers
+            .insert("Authorization".into(), "Bearer grabbed-secret-jwt".into());
+        grabbed
+            .extra_headers
+            .insert("Referer".into(), "https://example.com/ref".into());
+        let dbg_g = format!("{grabbed:?}");
+        assert!(!dbg_g.contains("grab-url-secret"));
+        assert!(!dbg_g.contains("grab-tok-secret"));
+        assert!(!dbg_g.contains("SUPER_SECRET_TORRENT_PAYLOAD"));
+        assert!(!dbg_g.contains("err-secret-pw"));
+        assert!(!dbg_g.contains("grabbed-secret-cookie"));
+        assert!(!dbg_g.contains("grabbed-secret-jwt"));
+        assert!(dbg_g.contains("<torrent-b64>"));
+        assert!(dbg_g.contains("<redacted>"));
+        assert!(dbg_g.contains("https://example.com/ref"));
+    }
+
+    #[test]
+    fn settings_v21_defaults_and_window_bounds_sanitization() {
+        let mut s = AppSettings {
+            window_width: 300,
+            window_height: 99_999,
+            window_x: 50_000,
+            window_y: -50_000,
+            ..Default::default()
+        };
+        assert!(s.close_to_tray);
+        assert!(!s.minimize_to_tray);
+        assert!(!s.delete_archive_after_extract);
+        assert!(!s.window_maximized);
+        s.sanitize();
+        assert_eq!(s.window_width, 760);
+        assert_eq!(s.window_height, 4320);
+        assert_eq!(s.window_x, 16384);
+        assert_eq!(s.window_y, -16384);
+
+        // Sentinel defaults (0 / i32::MIN) stay untouched by sanitize()
+        let mut def = AppSettings::default();
+        def.sanitize();
+        assert_eq!(def.window_width, 0);
+        assert_eq!(def.window_height, 0);
+        assert_eq!(def.window_x, i32::MIN);
+        assert_eq!(def.window_y, i32::MIN);
     }
 }

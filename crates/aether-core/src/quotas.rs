@@ -6,7 +6,9 @@
 //! and RFC 9110 / MEGA header retry parsing across 39 mapped filehosters.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -345,9 +347,18 @@ pub struct QuotaSnapshot {
 type CooldownKey = (String, String);
 type CooldownEntry = (f64, String, bool);
 
+/// TTL for cached per-host rolling byte-usage totals so 500ms telemetry ticks do not
+/// hammer SQLite with 17+ `SUM(bytes)` queries per tick.
+const USAGE_CACHE_TTL: Duration = Duration::from_secs(30);
+
 pub struct QuotaTracker {
     db: Arc<Database>,
     cooldown_cache: RwLock<HashMap<CooldownKey, CooldownEntry>>,
+    /// Per-host `(used_bytes, fetched_at, entry_gen)` rolling-window cache tracked on a monotonic clock.
+    usage_cache: RwLock<HashMap<String, (u64, Instant, u64)>>,
+    /// Monotonic generation bumped on every usage mutation so concurrent SQLite reads never
+    /// overwrite fresher `record_bytes` / `reset_usage` / `reload_from_db` state.
+    usage_gen: AtomicU64,
 }
 
 impl QuotaTracker {
@@ -355,6 +366,8 @@ impl QuotaTracker {
         let tracker = Self {
             db,
             cooldown_cache: RwLock::new(HashMap::new()),
+            usage_cache: RwLock::new(HashMap::new()),
+            usage_gen: AtomicU64::new(0),
         };
         tracker.reload_from_db();
         tracker
@@ -366,18 +379,76 @@ impl QuotaTracker {
             let mut map = self.cooldown_cache.write();
             map.clear();
             for (hk, rid, reset_at, reason, exact) in rows {
-                if reset_at > now {
+                if reset_at.is_finite() && reset_at > now {
                     map.insert((hk, rid), (reset_at, reason, exact));
                 }
             }
         }
+        let mut cache = self.usage_cache.write();
+        self.usage_gen.fetch_add(1, Ordering::AcqRel);
+        cache.clear();
     }
 
     pub fn record_bytes(&self, host_key: &str, bytes: u64) {
         if host_key.is_empty() || bytes == 0 {
             return;
         }
+        let pre_gen = self.usage_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let _ = self.db.record_quota_bytes(host_key, bytes);
+        let mut cache = self.usage_cache.write();
+        self.usage_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some((used, _, entry_gen)) = cache.get_mut(host_key) {
+            if *entry_gen < pre_gen {
+                *used = used.saturating_add(bytes);
+            } else {
+                // Entry was populated concurrently with our SQLite write; drop so next read
+                // fetches exact ground truth without risking double-counting.
+                cache.remove(host_key);
+            }
+        }
+    }
+
+    /// Cheap lock-only check for whether any host/route currently has an unexpired cooldown.
+    /// Executes ZERO SQLite queries.
+    pub fn has_active_cooldowns(&self) -> bool {
+        let now = unix_now_f64();
+        self.cooldown_cache
+            .read()
+            .values()
+            .any(|(reset_at, _, _)| *reset_at > now)
+    }
+
+    /// Cheap lock-only count of currently active (unexpired) route cooldown entries.
+    /// Executes ZERO SQLite queries.
+    pub fn active_cooldown_count(&self) -> usize {
+        let now = unix_now_f64();
+        self.cooldown_cache
+            .read()
+            .values()
+            .filter(|(reset_at, _, _)| *reset_at > now)
+            .count()
+    }
+
+    /// Evict expired cooldown entries from the in-memory cache (and SQLite only when any expired).
+    /// Returns `true` if at least one expired cooldown was popped.
+    pub fn pop_expired_cooldowns_if_any(&self) -> bool {
+        let now = unix_now_f64();
+        {
+            let map = self.cooldown_cache.read();
+            if !map.values().any(|(reset_at, _, _)| *reset_at <= now) {
+                return false;
+            }
+        }
+        let removed = {
+            let mut map = self.cooldown_cache.write();
+            let before = map.len();
+            map.retain(|_, (reset_at, _, _)| *reset_at > now);
+            map.len() < before
+        };
+        if removed {
+            let _ = self.db.prune_expired_cooldowns(now);
+        }
+        removed
     }
 
     pub fn set_cooldown(
@@ -391,7 +462,11 @@ impl QuotaTracker {
         if host_key.is_empty() {
             return 0.0;
         }
-        let clamped = wait_seconds.clamp(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS);
+        let clamped = if wait_seconds.is_finite() {
+            wait_seconds.clamp(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS)
+        } else {
+            MIN_COOLDOWN_SECONDS
+        };
         let reset_at = unix_now_f64() + clamped;
         let eff_route = if route_id.trim().is_empty() {
             "direct"
@@ -488,25 +563,103 @@ impl QuotaTracker {
     }
 
     pub fn reset_usage(&self, host_key: &str) {
-        let _ = self.db.clear_quota_events(host_key);
+        self.usage_gen.fetch_add(1, Ordering::AcqRel);
+        let ok = self.db.clear_quota_events(host_key).is_ok();
+        let mut cache = self.usage_cache.write();
+        let post_gen = self.usage_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if ok {
+            cache.insert(host_key.to_string(), (0, Instant::now(), post_gen));
+        } else {
+            cache.remove(host_key);
+        }
+    }
+
+    fn resolve_used_bytes_map(&self, keys: &[(String, u64)], now: f64) -> HashMap<String, u64> {
+        let mut out = HashMap::with_capacity(keys.len());
+        let mut stale: Vec<(&str, f64)> = Vec::new();
+        let mono_now = Instant::now();
+        let gen_before = {
+            let cache = self.usage_cache.read();
+            let current_gen = self.usage_gen.load(Ordering::Acquire);
+            for (hk, window_secs) in keys {
+                match cache.get(hk) {
+                    Some(&(used, fetched_at, _))
+                        if mono_now.saturating_duration_since(fetched_at) < USAGE_CACHE_TTL =>
+                    {
+                        out.insert(hk.clone(), used);
+                    }
+                    _ => stale.push((hk.as_str(), now - *window_secs as f64)),
+                }
+            }
+            current_gen
+        };
+        if !stale.is_empty()
+            && let Ok(fresh) = self.db.sum_quota_bytes_batch(&stale)
+        {
+            let fetched_at = Instant::now();
+            let mut cache = self.usage_cache.write();
+            let can_cache = self.usage_gen.load(Ordering::Acquire) == gen_before;
+            for (hk, _) in &stale {
+                let used = fresh.get(*hk).copied().unwrap_or(0);
+                if can_cache {
+                    cache.insert((*hk).to_string(), (used, fetched_at, gen_before));
+                }
+                out.insert((*hk).to_string(), used);
+            }
+        }
+        out
     }
 
     pub fn get_snapshot(&self) -> QuotaSnapshot {
         let now = unix_now_f64();
-        let map = self.cooldown_cache.read();
 
-        let mut hosts = Vec::with_capacity(QUOTA_HOSTS.len());
+        // Snapshot only active (unexpired) cooldowns under the read guard, then drop the lock
+        // before running SQLite I/O in `resolve_used_bytes_map`.
+        let mut active_by_host: HashMap<String, Vec<(String, f64, String, bool)>> = HashMap::new();
+        {
+            let map = self.cooldown_cache.read();
+            for ((hk, rid), (reset_at, reason, exact)) in map.iter() {
+                if *reset_at > now {
+                    active_by_host.entry(hk.clone()).or_default().push((
+                        rid.clone(),
+                        *reset_at,
+                        reason.clone(),
+                        *exact,
+                    ));
+                }
+            }
+        }
+
+        // Deterministic sort of route cooldowns per host by route key
+        for routes in active_by_host.values_mut() {
+            routes.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        // Collect all 17 primary hosts + any extra hosters with an ACTIVE cooldown (sorted by host key)
+        let mut seen_keys: Vec<String> = QUOTA_HOSTS.iter().map(|s| s.key.to_string()).collect();
+        let mut extra_keys: Vec<String> = active_by_host
+            .keys()
+            .filter(|hk| !seen_keys.contains(*hk))
+            .cloned()
+            .collect();
+        extra_keys.sort();
+        seen_keys.extend(extra_keys);
+
+        let key_windows: Vec<(String, u64)> = seen_keys
+            .iter()
+            .map(|hk| {
+                let w = lookup_quota_spec(hk)
+                    .map(|s| s.window_seconds)
+                    .unwrap_or(86_400);
+                (hk.clone(), w)
+            })
+            .collect();
+        let used_map = self.resolve_used_bytes_map(&key_windows, now);
+
+        let mut hosts = Vec::with_capacity(seen_keys.len());
         let mut active_hosts = 0usize;
         let mut active_routes = 0usize;
         let mut next_reset = u64::MAX;
-
-        // Collect all 17 primary hosts + any dynamically cooled extra hosters
-        let mut seen_keys: Vec<String> = QUOTA_HOSTS.iter().map(|s| s.key.to_string()).collect();
-        for (hk, _) in map.keys() {
-            if !seen_keys.contains(hk) {
-                seen_keys.push(hk.clone());
-            }
-        }
 
         for hk in seen_keys {
             let spec = lookup_quota_spec(&hk);
@@ -526,10 +679,7 @@ impl QuotaTracker {
                 });
             let note = spec.map(|s| s.note.to_string()).unwrap_or_default();
 
-            let used = self
-                .db
-                .sum_quota_bytes(&hk, now - window_secs as f64)
-                .unwrap_or(0);
+            let used = used_map.get(&hk).copied().unwrap_or(0);
             let pct = if soft_limit > 0 {
                 ((used as f64 / soft_limit as f64) * 100.0).clamp(0.0, 100.0) as f32
             } else {
@@ -543,30 +693,29 @@ impl QuotaTracker {
             let mut primary_reason = String::new();
             let mut primary_exact = false;
 
-            for ((mhk, rid), (reset_at, reason, exact)) in map.iter() {
-                if mhk != &hk || *reset_at <= now {
-                    continue;
-                }
-                let rem = (*reset_at - now).ceil().max(0.0) as u64;
-                if matches!(rid.as_str(), "direct" | "direct_ipv4" | "direct_ipv6") {
-                    if *reset_at > direct_reset {
-                        direct_reset = *reset_at;
+            if let Some(routes) = active_by_host.get(&hk) {
+                for (rid, reset_at, reason, exact) in routes {
+                    let rem = (*reset_at - now).ceil().max(0.0) as u64;
+                    if matches!(rid.as_str(), "direct" | "direct_ipv4" | "direct_ipv6") {
+                        if *reset_at > direct_reset {
+                            direct_reset = *reset_at;
+                        }
+                    } else {
+                        proxy_cool_cnt += 1;
                     }
-                } else {
-                    proxy_cool_cnt += 1;
+                    if earliest_reset == 0.0 || *reset_at < earliest_reset {
+                        earliest_reset = *reset_at;
+                        primary_reason = reason.clone();
+                        primary_exact = *exact;
+                    }
+                    route_cds.push(RouteCooldownEntry {
+                        route_id: rid.clone(),
+                        reset_at: *reset_at,
+                        remaining_seconds: rem,
+                        reason: reason.clone(),
+                        exact: *exact,
+                    });
                 }
-                if earliest_reset == 0.0 || *reset_at < earliest_reset {
-                    earliest_reset = *reset_at;
-                    primary_reason = reason.clone();
-                    primary_exact = *exact;
-                }
-                route_cds.push(RouteCooldownEntry {
-                    route_id: rid.clone(),
-                    reset_at: *reset_at,
-                    remaining_seconds: rem,
-                    reason: reason.clone(),
-                    exact: *exact,
-                });
             }
 
             if !route_cds.is_empty() {
@@ -676,5 +825,153 @@ mod tests {
         // Proxy route cooldown and global-cap host cooldown MUST survive
         assert!(qt_reloaded.is_route_cooling("fileq", "proxy_abc").is_some());
         assert!(qt_reloaded.is_route_cooling("gdrive", "direct").is_some());
+    }
+
+    #[test]
+    fn usage_cache_tracks_record_and_reset_and_lock_only_cooldown_helpers_work() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("q_cache.db")).unwrap());
+        let qt = QuotaTracker::new(db);
+
+        assert!(!qt.has_active_cooldowns());
+        assert_eq!(qt.active_cooldown_count(), 0);
+        assert!(!qt.pop_expired_cooldowns_if_any());
+
+        // Populate cache via snapshot, then record_bytes and reset_usage
+        let snap0 = qt.get_snapshot();
+        let mega0 = snap0.hosts.iter().find(|h| h.host == "mega").unwrap();
+        assert_eq!(mega0.used_bytes, 0);
+
+        qt.record_bytes("mega", 4096);
+        qt.record_bytes("mega", 1024);
+        let snap1 = qt.get_snapshot();
+        let mega1 = snap1.hosts.iter().find(|h| h.host == "mega").unwrap();
+        assert_eq!(mega1.used_bytes, 5120);
+
+        qt.reset_usage("mega");
+        let snap2 = qt.get_snapshot();
+        let mega2 = snap2.hosts.iter().find(|h| h.host == "mega").unwrap();
+        assert_eq!(mega2.used_bytes, 0);
+
+        // Lock-only cooldown helpers + expired pruning
+        qt.set_cooldown("mega", 60.0, "509", true, "direct");
+        assert!(qt.has_active_cooldowns());
+        assert_eq!(qt.active_cooldown_count(), 1);
+        assert!(!qt.pop_expired_cooldowns_if_any());
+
+        // Inject an already-expired cooldown directly into cache and verify pop_expired_cooldowns_if_any()
+        qt.cooldown_cache.write().insert(
+            ("pixeldrain".into(), "direct".into()),
+            (1.0, "expired".into(), true),
+        );
+        assert!(qt.pop_expired_cooldowns_if_any());
+        assert!(!qt.pop_expired_cooldowns_if_any());
+        assert_eq!(qt.active_cooldown_count(), 1);
+    }
+
+    #[test]
+    fn non_finite_cooldown_defaults_to_min_and_never_immortalizes() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("q_nan.db")).unwrap());
+        let qt = QuotaTracker::new(db);
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let before = unix_now_f64();
+            let reset_at = qt.set_cooldown("mega", bad, "bad-header", false, "direct");
+            assert!(reset_at.is_finite(), "reset_at must be finite for {bad}");
+            let delta = reset_at - before;
+            assert!(
+                (MIN_COOLDOWN_SECONDS - 0.5..=MIN_COOLDOWN_SECONDS + 2.0).contains(&delta),
+                "expected ~{MIN_COOLDOWN_SECONDS}s cooldown for {bad}, got {delta}s"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_hides_expired_extra_hosters_and_sorts_deterministically() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("q_sort.db")).unwrap());
+        let qt = QuotaTracker::new(db);
+
+        // Add active extra hosters out of alphabetical order and multiple routes out of order
+        qt.set_cooldown("turbobit", 120.0, "wait", true, "proxy_z");
+        qt.set_cooldown("turbobit", 90.0, "wait", true, "direct");
+        qt.set_cooldown("turbobit", 150.0, "wait", true, "proxy_a");
+        qt.set_cooldown("alfafile", 120.0, "wait", true, "direct");
+
+        // Inject an expired extra hoster directly into cache (ghost card regression check)
+        qt.cooldown_cache.write().insert(
+            ("katfile".into(), "direct".into()),
+            (1.0, "expired".into(), true),
+        );
+
+        let snap = qt.get_snapshot();
+        // Expired extra hoster `katfile` MUST NOT appear as a ghost card
+        assert!(
+            snap.hosts.iter().all(|h| h.host != "katfile"),
+            "expired extra hoster must not appear in snapshot"
+        );
+        // Active extra hosters appear after the 17 primary hosts in sorted order
+        let extra_hosts: Vec<&str> = snap.hosts[QUOTA_HOSTS.len()..]
+            .iter()
+            .map(|h| h.host.as_str())
+            .collect();
+        assert_eq!(extra_hosts, vec!["alfafile", "turbobit"]);
+
+        // Route cooldowns for `turbobit` are deterministically sorted by route_id
+        let tb = snap.hosts.iter().find(|h| h.host == "turbobit").unwrap();
+        let routes: Vec<&str> = tb
+            .route_cooldowns
+            .iter()
+            .map(|r| r.route_id.as_str())
+            .collect();
+        assert_eq!(routes, vec!["direct", "proxy_a", "proxy_z"]);
+    }
+
+    #[test]
+    fn usage_cache_never_caches_zero_on_sqlite_error_and_bumps_generation() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("q_err.db");
+        let db = Arc::new(Database::open(&db_path).unwrap());
+        let qt = QuotaTracker::new(db.clone());
+
+        let g0 = qt.usage_gen.load(Ordering::Acquire);
+        qt.record_bytes("mega", 2048);
+        let g1 = qt.usage_gen.load(Ordering::Acquire);
+        assert!(g1 > g0);
+
+        qt.reset_usage("mega");
+        let g2 = qt.usage_gen.load(Ordering::Acquire);
+        assert!(g2 > g1);
+
+        qt.reload_from_db();
+        let g3 = qt.usage_gen.load(Ordering::Acquire);
+        assert!(g3 > g2);
+
+        // Simulate a SQLite query error by temporarily dropping `quota_events` via a second handle
+        {
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute("DROP TABLE quota_events", []).unwrap();
+        }
+        let keys = vec![("mega".to_string(), 6 * 3600)];
+        let failed = qt.resolve_used_bytes_map(&keys, unix_now_f64());
+        assert!(failed.is_empty());
+        assert!(
+            !qt.usage_cache.read().contains_key("mega"),
+            "SQLite error MUST NOT poison usage_cache with 0"
+        );
+
+        // Recreate table and insert real usage; next lookup must hit SQLite and see the real total
+        {
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute(
+                "CREATE TABLE quota_events (id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL, bytes INTEGER NOT NULL, ts REAL NOT NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        qt.record_bytes("mega", 8192);
+        let recovered = qt.resolve_used_bytes_map(&keys, unix_now_f64());
+        assert_eq!(recovered.get("mega").copied(), Some(8192));
     }
 }

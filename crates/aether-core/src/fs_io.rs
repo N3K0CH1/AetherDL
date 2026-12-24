@@ -161,6 +161,7 @@ pub fn pread_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
 
 /// Fast OS-assisted preallocation:
 /// - Linux: `fallocate(FALLOC_FL_KEEP_SIZE)` for single-stream or `mode=0` for multi-chunk
+/// - macOS: `fcntl(F_PREALLOCATE)` (contiguous first, fallback non-contiguous)
 /// - Windows NTFS: marks sparse (`FSCTL_SET_SPARSE`) before `set_len` to avoid VDL zero-fill stalls
 pub fn fast_preallocate(file: &File, size: u64, keep_size: bool) -> io::Result<()> {
     if size == 0 {
@@ -174,6 +175,7 @@ pub fn fast_preallocate(file: &File, size: u64, keep_size: bool) -> io::Result<(
         use std::os::unix::io::AsRawFd;
         let mode = if keep_size { libc::FALLOC_FL_KEEP_SIZE } else { 0 };
         if let Ok(len64) = libc::off64_t::try_from(size) {
+            // SAFETY: `file.as_raw_fd()` is an open writable file descriptor.
             let rc = unsafe { libc::fallocate64(file.as_raw_fd(), mode, 0, len64) };
             if rc == 0 {
                 if !keep_size && file.metadata().map(|m| m.len() > size).unwrap_or(false) {
@@ -191,7 +193,41 @@ pub fn fast_preallocate(file: &File, size: u64, keep_size: bool) -> io::Result<(
         }
         Ok(())
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let current_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let delta = size.saturating_sub(current_len);
+        if delta > 0
+            && let Ok(len64) = libc::off_t::try_from(delta)
+        {
+            let mut store = libc::fstore_t {
+                fst_flags: libc::F_ALLOCATECONTIG,
+                fst_posmode: libc::F_PEOFPOSMODE,
+                fst_offset: 0,
+                fst_length: len64,
+                fst_bytesalloc: 0,
+            };
+            // SAFETY: `file.as_raw_fd()` is open and `store` is a valid initialized `libc::fstore_t`.
+            let mut rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
+            if rc == -1 {
+                store.fst_flags = libc::F_ALLOCATEALL;
+                // SAFETY: same as above, retrying non-contiguous preallocation.
+                rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
+            }
+            if rc == -1 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOSPC) {
+                    return Err(err);
+                }
+            }
+        }
+        if !keep_size {
+            file.set_len(size)?;
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
     {
         if !keep_size {
             file.set_len(size)?;
@@ -498,6 +534,41 @@ pub fn safe_rmtree(path: &Path) -> io::Result<()> {
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::other("failed to remove directory")))
+}
+
+/// Async counterpart of [`fast_preallocate`] running on Tokio's blocking pool so
+/// preallocation never stalls async executor worker threads.
+pub async fn fast_preallocate_async(file: &File, size: u64, keep_size: bool) -> io::Result<()> {
+    let dup = file.try_clone()?;
+    tokio::task::spawn_blocking(move || fast_preallocate(&dup, size, keep_size))
+        .await
+        .map_err(|e| io::Error::other(format!("fast_preallocate_async join error: {e}")))?
+}
+
+/// Async counterpart of [`safe_replace`] running on Tokio's blocking pool so Windows AV-lock
+/// retry sleeps never stall async executor worker threads.
+pub async fn safe_replace_async(src: &Path, dst: &Path) -> io::Result<()> {
+    let src = src.to_path_buf();
+    let dst = dst.to_path_buf();
+    tokio::task::spawn_blocking(move || safe_replace(&src, &dst))
+        .await
+        .map_err(|e| io::Error::other(format!("safe_replace_async join error: {e}")))?
+}
+
+/// Async counterpart of [`safe_unlink`] running on Tokio's blocking pool.
+pub async fn safe_unlink_async(path: &Path) -> io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || safe_unlink(&path))
+        .await
+        .map_err(|e| io::Error::other(format!("safe_unlink_async join error: {e}")))?
+}
+
+/// Async counterpart of [`safe_rmtree`] running on Tokio's blocking pool.
+pub async fn safe_rmtree_async(path: &Path) -> io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || safe_rmtree(&path))
+        .await
+        .map_err(|e| io::Error::other(format!("safe_rmtree_async join error: {e}")))?
 }
 
 fn make_tree_writable_no_follow(dir: &Path) {
@@ -833,5 +904,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn async_fs_io_helpers_preallocate_replace_unlink_and_rmtree() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&src)
+            .unwrap();
+        fast_preallocate_async(&f, 8192, false).await.unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 8192);
+        drop(f);
+
+        safe_replace_async(&src, &dst).await.unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::metadata(&dst).unwrap().len(), 8192);
+
+        safe_unlink_async(&dst).await.unwrap();
+        assert!(!dst.exists());
+
+        let nested = dir.path().join("sub").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("leaf.txt"), b"ok").unwrap();
+        safe_rmtree_async(&dir.path().join("sub")).await.unwrap();
+        assert!(!dir.path().join("sub").exists());
     }
 }

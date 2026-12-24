@@ -47,6 +47,8 @@ export struct DownloadRow {
     completed-at-text: string,
     chunks: [ChunkBarData],
     is-selected: bool,
+    is-multi-selected: bool,
+    is-kb-focused: bool,
     confirm-cancel: bool,
 }
 
@@ -61,6 +63,9 @@ export struct GrabbedRow {
     status: string,
     error: string,
     selected: bool,
+    is-kb-focused: bool,
+    thumbnail: image,
+    has-thumbnail: bool,
     is-pkg-header: bool,
     pkg-collapsed: bool,
     pkg-count: int,
@@ -129,6 +134,8 @@ export struct UpdateRow {
     current-version: string,
     latest-version: string,
     status: string,
+    status-tone: string,
+    action-label: string,
     update-available: bool,
     error: string,
 }
@@ -218,4 +225,7 @@ export struct SettingsState {
     reconnect-enabled: bool,
     reconnect-command: string,
     reconnect-wait-for-active: bool,
+    close-to-tray: bool,
+    minimize-to-tray: bool,
+    delete-archive-after-extract: bool,
 }

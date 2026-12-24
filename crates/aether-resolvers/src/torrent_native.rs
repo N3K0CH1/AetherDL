@@ -5,33 +5,42 @@
 //! Embedded pure-Rust BitTorrent backend powered by `librqbit` 9.1.0.
 //!
 //! Works out of the box on both Linux and Windows with zero C++ dependencies,
-//! lazy shared `Session` initialization, DHT/port/peer/rate-limit controls,
+//! lazy shared `Session` initialization with isolated public/private fast-resume
+//! persistence, DHT/port/peer/rate-limit controls, selective file downloads,
 //! live stats polling, pause/resume/remove, and clean shutdown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use aether_core::fs_io::{enforce_private_permissions, safe_replace};
 use aether_core::models::AppSettings;
-use aether_core::platform::default_download_dir;
+use aether_core::platform::{app_data_dir, default_download_dir};
 use librqbit::api::TorrentIdOrHash;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
     ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
-    TorrentStatsState,
+    SessionPersistenceConfig, TorrentStatsState,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
-use tracing::warn;
 
 use crate::bencode::{
     enrich_magnet_trackers, inject_trackers_into_torrent, is_raw_torrent_private,
-    looks_like_private_magnet, parse_torrent_bytes, validate_magnet_uri,
+    looks_like_private_magnet, normalize_infohash_hex, parse_torrent_bytes, validate_magnet_uri,
 };
+
+/// Actionable fail-closed error returned whenever forced BitTorrent MSE/PE peer encryption
+/// is required and the embedded `librqbit` backend is selected.
+pub const NATIVE_ENCRYPTION_UNSUPPORTED_ERR: &str =
+    "Embedded librqbit engine does not support forced BitTorrent peer encryption (MSE/PE). \
+     Install and select qBittorrent, Transmission, aria2c, or rTorrent, or disable 'Require \
+     BitTorrent Encryption' in Settings.";
 
 /// Configuration for the embedded `librqbit` BitTorrent session and external RPC daemons.
 #[derive(Debug, Clone)]
@@ -44,10 +53,10 @@ pub struct NativeTorrentConfig {
     pub dl_limit_kbps: u64,
     pub ul_limit_kbps: u64,
     pub ipv4_only: bool,
-    /// Require BitTorrent MSE/PE transport encryption on external RPC daemons.
+    /// Require BitTorrent MSE/PE transport encryption.
     ///
-    /// Note: embedded `librqbit` 9.1.0 does not implement MSE/PE protocol encryption;
-    /// `ensure_session` logs a warning when enabled on the native backend.
+    /// Embedded `librqbit` 9.1.0 does not implement MSE/PE peer encryption; when enabled,
+    /// `NativeTorrentManager` fails closed before starting any session or making network contact.
     pub require_encryption: bool,
     /// Download pieces sequentially from start to end (and prioritize head/tail pieces).
     pub sequential: bool,
@@ -114,9 +123,20 @@ impl NativeTorrentConfig {
 
     /// Build `librqbit` `AddTorrentOptions` honoring save directory, peer cap, and sequential tuning.
     pub fn build_add_options(&self, save_dir: &Path) -> AddTorrentOptions {
+        self.build_add_options_with_files(save_dir, None)
+    }
+
+    /// Build `librqbit` `AddTorrentOptions` honoring save directory, optional selective file
+    /// indices (`only_files`), peer cap, and sequential tuning.
+    pub fn build_add_options_with_files(
+        &self,
+        save_dir: &Path,
+        only_files: Option<Vec<usize>>,
+    ) -> AddTorrentOptions {
         AddTorrentOptions {
             overwrite: true,
             output_folder: Some(save_dir.to_string_lossy().into_owned()),
+            only_files,
             peer_limit: Some(self.max_peers.clamp(10, 500) as usize),
             peer_opts: self.peer_connection_options(),
             ..AddTorrentOptions::default()
@@ -150,6 +170,119 @@ fn kbps_to_non_zero_bps(kbps: u64) -> Option<NonZeroU32> {
     NonZeroU32::new(bps)
 }
 
+/// Default root directory storing isolated native `librqbit` session persistence state.
+pub fn default_persistence_root() -> PathBuf {
+    app_data_dir().join("torrents")
+}
+
+/// Resolve the strictly isolated fast-resume persistence directory (`session_public` vs `session_private`).
+pub fn session_persistence_dir_in(root: &Path, is_private: bool) -> PathBuf {
+    if is_private {
+        root.join("session_private")
+    } else {
+        root.join("session_public")
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("Failed creating torrent session directory: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed creating torrent session directory: {e}"))?;
+    }
+    enforce_private_permissions(dir, true);
+    Ok(())
+}
+
+/// Inspect `librqbit`'s persisted `session.json` (if present) without starting a session
+/// to check whether `key` (lowercase infohash hex or numeric torrent ID) is stored on disk.
+fn session_json_contains_gid(persist_dir: &Path, key: &str) -> bool {
+    let db_path = persist_dir.join("session.json");
+    let Ok(raw) = fs::read(&db_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(torrents) = val.get("torrents").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    torrents.iter().any(|(id_str, entry)| {
+        id_str.eq_ignore_ascii_case(key)
+            || entry
+                .get("info_hash")
+                .and_then(|v| v.as_str())
+                .is_some_and(|ih| ih.eq_ignore_ascii_case(key))
+    })
+}
+
+/// Fallback removal directly from `session.json` (plus `.torrent`/`.bitv` sidecars) for
+/// persisted entries that could not be hydrated by an offline session (e.g. unresolved magnet).
+fn prune_unhydrated_session_json_entry(persist_dir: &Path, key: &str) -> Result<bool, String> {
+    let db_path = persist_dir.join("session.json");
+    let Ok(raw) = fs::read(&db_path) else {
+        return Ok(false);
+    };
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    let Some(torrents) = val.get_mut("torrents").and_then(|v| v.as_object_mut()) else {
+        return Ok(false);
+    };
+    let mut removed_hashes = Vec::new();
+    let mut removed_keys = Vec::new();
+    for (id_str, entry) in torrents.iter() {
+        let matched = id_str.eq_ignore_ascii_case(key)
+            || entry
+                .get("info_hash")
+                .and_then(|v| v.as_str())
+                .is_some_and(|ih| ih.eq_ignore_ascii_case(key));
+        if matched {
+            removed_keys.push(id_str.clone());
+            if let Some(ih) = entry.get("info_hash").and_then(|v| v.as_str()) {
+                removed_hashes.push(ih.to_ascii_lowercase());
+            }
+        }
+    }
+    if removed_keys.is_empty() {
+        return Ok(false);
+    }
+    for k in removed_keys {
+        torrents.remove(&k);
+    }
+    let encoded = serde_json::to_vec(&val)
+        .map_err(|e| format!("Failed serializing pruned session.json: {e}"))?;
+    let tmp_path = persist_dir.join(format!(
+        "session.json.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(e) = fs::write(&tmp_path, &encoded) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed writing pruned session.json: {e}"));
+    }
+    enforce_private_permissions(&tmp_path, false);
+    if let Err(e) = safe_replace(&tmp_path, &db_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed replacing pruned session.json: {e}"));
+    }
+    enforce_private_permissions(&db_path, false);
+    for ih in removed_hashes {
+        let _ = fs::remove_file(persist_dir.join(format!("{ih}.torrent")));
+        let _ = fs::remove_file(persist_dir.join(format!("{ih}.bitv")));
+    }
+    Ok(true)
+}
+
 struct ManagedHandle {
     id: usize,
     handle: Arc<ManagedTorrent>,
@@ -162,6 +295,7 @@ pub struct NativeTorrentManager {
     public_session: AsyncMutex<Option<Arc<Session>>>,
     private_session: AsyncMutex<Option<Arc<Session>>>,
     handles: RwLock<HashMap<String, ManagedHandle>>,
+    persistence_root: PathBuf,
 }
 
 impl Default for NativeTorrentManager {
@@ -172,10 +306,17 @@ impl Default for NativeTorrentManager {
 
 impl NativeTorrentManager {
     pub fn new() -> Self {
+        Self::with_persistence_root(default_persistence_root())
+    }
+
+    /// Construct a `NativeTorrentManager` storing fast-resume state under `persistence_root`
+    /// (`session_public` / `session_private`). Useful for isolated tests and custom data dirs.
+    pub fn with_persistence_root(persistence_root: PathBuf) -> Self {
         Self {
             public_session: AsyncMutex::new(None),
             private_session: AsyncMutex::new(None),
             handles: RwLock::new(HashMap::new()),
+            persistence_root,
         }
     }
 
@@ -184,9 +325,26 @@ impl NativeTorrentManager {
         librqbit::version()
     }
 
-    /// Build `librqbit::SessionOptions` with DHT, LSD, and UPnP strictly disabled for private sessions.
+    /// Build `librqbit::SessionOptions` with fast-resume persistence enabled under the default
+    /// `app_data_dir()/torrents/{session_public,session_private}` directories, strictly disabling
+    /// DHT, LSD, and UPnP for private sessions.
     pub fn build_session_options(cfg: &NativeTorrentConfig, is_private: bool) -> SessionOptions {
+        Self::build_session_options_with_persistence_root(
+            cfg,
+            is_private,
+            &default_persistence_root(),
+        )
+    }
+
+    /// Build `librqbit::SessionOptions` with fast-resume persistence isolated under
+    /// `persistence_root/{session_public,session_private}`.
+    pub fn build_session_options_with_persistence_root(
+        cfg: &NativeTorrentConfig,
+        is_private: bool,
+        persistence_root: &Path,
+    ) -> SessionOptions {
         let effective_private = is_private || cfg.private_mode;
+        let persist_dir = session_persistence_dir_in(persistence_root, effective_private);
         let dht_cfg = if cfg.enable_dht && !effective_private {
             Some(DhtSessionConfig {
                 bootstrap_addrs: None,
@@ -212,8 +370,10 @@ impl NativeTorrentManager {
         SessionOptions {
             dht: dht_cfg,
             disable_trackers: false,
-            fastresume: false,
-            persistence: None,
+            fastresume: true,
+            persistence: Some(SessionPersistenceConfig::Json {
+                folder: Some(persist_dir),
+            }),
             listen: Some(ListenerOptions {
                 mode: ListenerMode::TcpAndUtp,
                 listen_addr,
@@ -240,16 +400,26 @@ impl NativeTorrentManager {
     }
 
     /// Lazily initialize (or reuse) the appropriate `librqbit::Session` (`public` vs `private`).
+    ///
+    /// Fails closed whenever `cfg.require_encryption == true`.
     pub async fn ensure_session(&self, cfg: &NativeTorrentConfig) -> Result<Arc<Session>, String> {
         self.ensure_session_for_privacy(cfg, cfg.private_mode).await
     }
 
     /// Lazily initialize (or reuse) the public or isolated private `librqbit::Session`.
+    ///
+    /// Fails closed BEFORE creating directories or opening sockets whenever
+    /// `cfg.require_encryption == true`, because `librqbit` 9.1.0 does not implement
+    /// forced BitTorrent MSE/PE peer encryption.
     pub async fn ensure_session_for_privacy(
         &self,
         cfg: &NativeTorrentConfig,
         is_private: bool,
     ) -> Result<Arc<Session>, String> {
+        if cfg.require_encryption {
+            return Err(NATIVE_ENCRYPTION_UNSUPPORTED_ERR.to_string());
+        }
+
         let effective_private = is_private || cfg.private_mode;
         let slot = if effective_private {
             &self.private_session
@@ -265,38 +435,150 @@ impl NativeTorrentManager {
             return Ok(Arc::clone(sess));
         }
 
-        let _ = std::fs::create_dir_all(&cfg.default_save_dir);
+        let _ = fs::create_dir_all(&cfg.default_save_dir);
+        let persist_dir = session_persistence_dir_in(&self.persistence_root, effective_private);
+        ensure_private_dir(&persist_dir)?;
 
-        if cfg.require_encryption {
-            // librqbit 9.1.0 does not implement BitTorrent MSE/PE (RC4) peer encryption.
-            warn!(
-                "torrent_require_encryption is enabled, but embedded librqbit {} does not support \
-                 BitTorrent MSE/PE transport encryption; use qBittorrent, Transmission, aria2c, \
-                 or rTorrent for mandatory encrypted peer handshakes",
-                Self::version()
-            );
-        }
-
-        let opts = Self::build_session_options(cfg, effective_private);
+        let opts = Self::build_session_options_with_persistence_root(
+            cfg,
+            effective_private,
+            &self.persistence_root,
+        );
         let sess = Session::new_with_opts(cfg.default_save_dir.clone(), opts)
             .await
             .map_err(|e| format!("Failed to start native librqbit session: {e}"))?;
+
+        // Re-index any torrents restored from fast-resume persistence so poll/pause/resume/remove work immediately.
+        let restored: Vec<(usize, Arc<ManagedTorrent>)> = sess.with_torrents(|torrents| {
+            torrents
+                .map(|(id, handle)| (id, Arc::clone(handle)))
+                .collect()
+        });
+        if !restored.is_empty() {
+            let mut map = self.handles.write();
+            for (id, handle) in restored {
+                let gid = handle.info_hash().as_string().to_ascii_lowercase();
+                let key = if gid.is_empty() { id.to_string() } else { gid };
+                map.entry(key).or_insert_with(|| ManagedHandle {
+                    id,
+                    handle,
+                    session: Arc::clone(&sess),
+                });
+            }
+        }
 
         *guard = Some(Arc::clone(&sess));
         Ok(sess)
     }
 
-    fn register_response(
+    /// Reject adding a torrent whose infohash already exists in the opposite session
+    /// (public vs private) so `self.handles` can never collide or orphan a live handle.
+    async fn ensure_no_cross_session_collision(
+        &self,
+        info_hash: &str,
+        target_is_private: bool,
+        target_session: &Arc<Session>,
+    ) -> Result<(), String> {
+        let key = info_hash.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let target_label = if target_is_private { "private" } else { "public" };
+        let opp_label = if target_is_private { "public" } else { "private" };
+
+        if let Some(existing_same) = self
+            .handles
+            .read()
+            .get(&key)
+            .map(|e| Arc::ptr_eq(&e.session, target_session))
+            && !existing_same
+        {
+            return Err(format!(
+                "Torrent {key} is already active in the {opp_label} session and cannot be added to the {target_label} session; remove it first."
+            ));
+        }
+
+        let opp_slot = if target_is_private {
+            &self.public_session
+        } else {
+            &self.private_session
+        };
+        let opp_guard = opp_slot.lock().await;
+        if let Some(ref opp_sess) = *opp_guard {
+            let exists_in_opp = opp_sess.with_torrents(|torrents| {
+                for (_, h) in torrents {
+                    if h.info_hash().as_string().eq_ignore_ascii_case(&key) {
+                        return true;
+                    }
+                }
+                false
+            });
+            if exists_in_opp {
+                return Err(format!(
+                    "Torrent {key} is already active in the {opp_label} session and cannot be added to the {target_label} session; remove it first."
+                ));
+            }
+        } else {
+            let opp_persist_dir =
+                session_persistence_dir_in(&self.persistence_root, !target_is_private);
+            if session_json_contains_gid(&opp_persist_dir, &key) {
+                return Err(format!(
+                    "Torrent {key} is already persisted in the {opp_label} session and cannot be added to the {target_label} session; remove it first."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn register_response(
         &self,
         resp: AddTorrentResponse,
         session: Arc<Session>,
+        only_files: Option<Vec<usize>>,
     ) -> Result<String, String> {
-        let (id, handle) = match resp {
-            AddTorrentResponse::Added(id, h) | AddTorrentResponse::AlreadyManaged(id, h) => (id, h),
+        let (id, handle, already_managed) = match resp {
+            AddTorrentResponse::Added(id, h) => (id, h, false),
+            AddTorrentResponse::AlreadyManaged(id, h) => (id, h, true),
             AddTorrentResponse::ListOnly(_) => {
                 return Err("Torrent added in list-only mode unexpectedly".into());
             }
         };
+
+        if already_managed {
+            // If paused while still initializing, unpause first so `wait_until_initialized()`
+            // can complete before `update_only_files()` (librqbit rejects updating an initializing torrent).
+            if matches!(
+                handle.stats().state,
+                TorrentStatsState::Initializing { paused: true }
+            ) {
+                session
+                    .unpause(&handle)
+                    .await
+                    .map_err(|e| format!("librqbit unpause on re-add failed: {e}"))?;
+            }
+            if let Some(files) = only_files {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    handle.wait_until_initialized(),
+                )
+                .await;
+                let selected: HashSet<usize> = files.into_iter().collect();
+                session
+                    .update_only_files(&handle, &selected)
+                    .await
+                    .map_err(|e| format!("librqbit update_only_files on re-add failed: {e}"))?;
+            }
+            if matches!(
+                handle.stats().state,
+                TorrentStatsState::Paused | TorrentStatsState::Initializing { paused: true }
+            ) {
+                session
+                    .unpause(&handle)
+                    .await
+                    .map_err(|e| format!("librqbit unpause on re-add failed: {e}"))?;
+            }
+        }
+
         let gid = handle.info_hash().as_string().to_ascii_lowercase();
         let key = if gid.is_empty() {
             id.to_string()
@@ -322,21 +604,38 @@ impl NativeTorrentManager {
         save_dir: &Path,
         cfg: &NativeTorrentConfig,
     ) -> Result<String, String> {
-        let _parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
+        self.add_torrent_bytes_with_files(raw, save_dir, cfg, None)
+            .await
+    }
+
+    /// Add raw `.torrent` bytes to `save_dir` with optional selective file indices (`only_files`).
+    pub async fn add_torrent_bytes_with_files(
+        &self,
+        raw: &[u8],
+        save_dir: &Path,
+        cfg: &NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> Result<String, String> {
+        let parsed = parse_torrent_bytes(raw).map_err(|e| e.to_string())?;
+        if cfg.require_encryption {
+            return Err(NATIVE_ENCRYPTION_UNSUPPORTED_ERR.to_string());
+        }
         let is_priv = cfg.private_mode || is_raw_torrent_private(raw, &[]);
         let sess = self.ensure_session_for_privacy(cfg, is_priv).await?;
-        let _ = std::fs::create_dir_all(save_dir);
+        self.ensure_no_cross_session_collision(&parsed.info_hash, is_priv, &sess)
+            .await?;
+        let _ = fs::create_dir_all(save_dir);
         let payload = if is_priv {
             raw.to_vec()
         } else {
             inject_trackers_into_torrent(raw, &[])
         };
-        let opts = cfg.build_add_options(save_dir);
+        let opts = cfg.build_add_options_with_files(save_dir, only_files.clone());
         let resp = sess
             .add_torrent(AddTorrent::from_bytes(payload), Some(opts))
             .await
             .map_err(|e| format!("librqbit add_torrent_bytes failed: {e}"))?;
-        self.register_response(resp, sess)
+        self.register_response(resp, sess, only_files).await
     }
 
     /// Add a `magnet:?` URI to `save_dir` (routing private magnets to the isolated no-DHT/no-LSD
@@ -347,22 +646,77 @@ impl NativeTorrentManager {
         save_dir: &Path,
         cfg: &NativeTorrentConfig,
     ) -> Result<String, String> {
+        self.add_magnet_with_files(magnet_url, save_dir, cfg, None)
+            .await
+    }
+
+    /// Add a `magnet:?` URI to `save_dir` with optional selective file indices (`only_files`).
+    pub async fn add_magnet_with_files(
+        &self,
+        magnet_url: &str,
+        save_dir: &Path,
+        cfg: &NativeTorrentConfig,
+        only_files: Option<Vec<usize>>,
+    ) -> Result<String, String> {
         let meta = validate_magnet_uri(magnet_url).map_err(|e| e.to_string())?;
+        if cfg.require_encryption {
+            return Err(NATIVE_ENCRYPTION_UNSUPPORTED_ERR.to_string());
+        }
         let clean_url = magnet_url.trim_matches(' ');
         let is_priv = cfg.private_mode || looks_like_private_magnet(&meta.trackers);
         let sess = self.ensure_session_for_privacy(cfg, is_priv).await?;
-        let _ = std::fs::create_dir_all(save_dir);
+        if let Some(norm_hash) = normalize_infohash_hex(&meta.info_hash) {
+            self.ensure_no_cross_session_collision(&norm_hash, is_priv, &sess)
+                .await?;
+        }
+        let _ = fs::create_dir_all(save_dir);
         let target_url = if is_priv {
             clean_url.to_string()
         } else {
             enrich_magnet_trackers(clean_url)
         };
-        let opts = cfg.build_add_options(save_dir);
+        let opts = cfg.build_add_options_with_files(save_dir, only_files.clone());
         let resp = sess
             .add_torrent(AddTorrent::from_url(target_url), Some(opts))
             .await
             .map_err(|e| format!("librqbit add_magnet failed: {e}"))?;
-        self.register_response(resp, sess)
+        self.register_response(resp, sess, only_files).await
+    }
+
+    /// Live-update the selected file indices (`only_files`) for an already-managed torrent.
+    pub async fn update_only_files(&self, gid: &str, only_files: &[usize]) -> Result<(), String> {
+        let key = gid.trim().to_ascii_lowercase();
+        let entry = self
+            .handles
+            .read()
+            .get(&key)
+            .map(|e| (Arc::clone(&e.handle), Arc::clone(&e.session)));
+        let Some((h, sess)) = entry else {
+            return Err(format!("Torrent handle not found: {key}"));
+        };
+        if matches!(h.stats().state, TorrentStatsState::Initializing { .. }) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                h.wait_until_initialized(),
+            )
+            .await;
+        }
+        let selected: HashSet<usize> = only_files.iter().copied().collect();
+        sess.update_only_files(&h, &selected)
+            .await
+            .map_err(|e| format!("librqbit update_only_files failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Return the currently selected file indices for a managed torrent, if restricted.
+    pub fn only_files(&self, gid: &str) -> Option<Vec<usize>> {
+        let key = gid.trim().to_ascii_lowercase();
+        let handle = self
+            .handles
+            .read()
+            .get(&key)
+            .map(|entry| Arc::clone(&entry.handle))?;
+        handle.only_files()
     }
 
     /// Poll live statistics for a managed torrent handle.
@@ -463,22 +817,130 @@ impl NativeTorrentManager {
     }
 
     /// Remove a torrent from its owning session, optionally deleting its downloaded files.
+    ///
+    /// Also checks uninitialized fast-resume persistence directories (`session_public` /
+    /// `session_private`) on cold restart so a torrent deleted before lazy session startup
+    /// is never resurrected later.
     pub async fn remove(&self, gid: &str, delete_files: bool) -> Result<(), String> {
         let key = gid.trim().to_ascii_lowercase();
-        let entry = self.handles.write().remove(&key);
-        let Some(entry) = entry else {
+        if key.is_empty() {
             return Ok(());
-        };
-        entry
-            .session
-            .delete(TorrentIdOrHash::Id(entry.id), delete_files)
-            .await
-            .map_err(|e| format!("librqbit delete failed: {e}"))?;
+        }
+        let removed_entry = self.handles.write().remove(&key);
+        if let Some(entry) = removed_entry {
+            entry
+                .session
+                .delete(TorrentIdOrHash::Id(entry.id), delete_files)
+                .await
+                .map_err(|e| format!("librqbit delete failed: {e}"))?;
+            return Ok(());
+        }
+
+        // Not yet in `self.handles` (e.g. cold restart before lazy init): scan active sessions
+        // and on-disk persistence stores so deleted torrents can never be resurrected later.
+        for is_private in [false, true] {
+            let slot = if is_private {
+                &self.private_session
+            } else {
+                &self.public_session
+            };
+            let guard = slot.lock().await;
+            if let Some(ref sess) = *guard {
+                let matched_id = sess.with_torrents(|torrents| {
+                    for (id, h) in torrents {
+                        if h.info_hash().as_string().eq_ignore_ascii_case(&key)
+                            || id.to_string() == key
+                        {
+                            return Some(id);
+                        }
+                    }
+                    None
+                });
+                if let Some(id) = matched_id {
+                    sess.delete(TorrentIdOrHash::Id(id), delete_files)
+                        .await
+                        .map_err(|e| format!("librqbit delete failed: {e}"))?;
+                    return Ok(());
+                }
+                continue;
+            }
+
+            let persist_dir = session_persistence_dir_in(&self.persistence_root, is_private);
+            if !session_json_contains_gid(&persist_dir, &key) {
+                continue;
+            }
+
+            // Open a strictly offline temporary session (no DHT, no trackers, no listeners, no LSD)
+            // so persisted torrent metadata + files are deleted cleanly without any network traffic.
+            let offline_opts = SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                fastresume: true,
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(persist_dir.clone()),
+                }),
+                listen: None,
+                disable_local_service_discovery: true,
+                ..SessionOptions::default()
+            };
+            let temp_sess = Session::new_with_opts(persist_dir.clone(), offline_opts)
+                .await
+                .map_err(|e| format!("Failed opening offline persistence session for delete: {e}"))?;
+            let matched = temp_sess.with_torrents(|torrents| {
+                for (id, h) in torrents {
+                    if h.info_hash().as_string().eq_ignore_ascii_case(&key)
+                        || id.to_string() == key
+                    {
+                        return Some((id, Arc::clone(h)));
+                    }
+                }
+                None
+            });
+            if let Some((id, handle)) = matched {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    handle.wait_until_initialized(),
+                )
+                .await;
+                let del_res = temp_sess
+                    .delete(TorrentIdOrHash::Id(id), delete_files)
+                    .await
+                    .map_err(|e| format!("librqbit persisted delete failed: {e}"));
+                temp_sess.stop().await;
+                del_res?;
+                return Ok(());
+            }
+            temp_sess.stop().await;
+            if prune_unhydrated_session_json_entry(&persist_dir, &key)? {
+                return Ok(());
+            }
+        }
         Ok(())
     }
 
     /// Update global download/upload bandwidth caps (0 = unlimited) across active sessions.
     pub async fn update_limits(&self, dl_limit_kbps: u64, ul_limit_kbps: u64) {
+        self.update_limits_with_options(dl_limit_kbps, ul_limit_kbps, None, None)
+            .await;
+    }
+
+    /// Update live knobs across active embedded `librqbit` 9.1.0 sessions.
+    ///
+    /// Live-applied immediately on both public and private sessions:
+    /// - Global download and upload rate limits (`Session::ratelimits`).
+    ///
+    /// Note on `librqbit` 9.1.0 immutable per-torrent options:
+    /// - `peer_limit` (`max_peers`) and `peer_max_request_window` (`sequential` tuning) are
+    ///   captured immutably in `Session` and `ManagedTorrentOptions` when torrents are added;
+    ///   subsequent `add_magnet*` / `add_torrent_bytes*` calls automatically apply updated
+    ///   values from `NativeTorrentConfig`.
+    pub async fn update_limits_with_options(
+        &self,
+        dl_limit_kbps: u64,
+        ul_limit_kbps: u64,
+        _max_peers: Option<u32>,
+        _sequential: Option<bool>,
+    ) {
         let dl = kbps_to_non_zero_bps(dl_limit_kbps);
         let ul = kbps_to_non_zero_bps(ul_limit_kbps);
         if let Some(ref sess) = *self.public_session.lock().await {
@@ -508,9 +970,50 @@ impl NativeTorrentManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    use crate::bencode::{bencode, BencodeValue};
+
+    fn sample_single_file_torrent() -> Vec<u8> {
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(64));
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"sample.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xAA; 20]));
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        bencode(&BencodeValue::Dict(root))
+    }
+
+    fn sample_multi_file_torrent() -> Vec<u8> {
+        let make_file = |name: &[u8], len: i64| {
+            let mut d = BTreeMap::new();
+            d.insert(b"length".to_vec(), BencodeValue::Int(len));
+            d.insert(
+                b"path".to_vec(),
+                BencodeValue::List(vec![BencodeValue::Bytes(name.to_vec())]),
+            );
+            BencodeValue::Dict(d)
+        };
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"pack".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xBB; 20]));
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![
+                make_file(b"a.txt", 100),
+                make_file(b"b.txt", 200),
+                make_file(b"c.txt", 300),
+            ]),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        bencode(&BencodeValue::Dict(root))
+    }
 
     #[test]
-    fn native_config_maps_settings_listen_addr_and_sequential_options() {
+    fn native_config_maps_settings_listen_addr_sequential_and_only_files() {
         let settings = AppSettings {
             download_dir: "/tmp/aether-dl-test".into(),
             torrent_enable_dht: false,
@@ -547,10 +1050,15 @@ mod tests {
         // Sequential mode applies tighter request window in AddTorrentOptions
         let add_seq = cfg.build_add_options(Path::new("/tmp/out"));
         assert_eq!(add_seq.peer_limit, Some(150));
+        assert!(add_seq.only_files.is_none());
         assert_eq!(
             add_seq.peer_opts.and_then(|p| p.max_request_window),
             Some(32)
         );
+
+        // Selective file indices propagate cleanly into AddTorrentOptions::only_files
+        let add_sel = cfg.build_add_options_with_files(Path::new("/tmp/out"), Some(vec![0, 2]));
+        assert_eq!(add_sel.only_files, Some(vec![0, 2]));
 
         cfg.sequential = false;
         let add_non_seq = cfg.build_add_options(Path::new("/tmp/out"));
@@ -560,7 +1068,8 @@ mod tests {
     #[tokio::test]
     async fn native_manager_lazy_state_and_clean_shutdown() {
         assert!(!NativeTorrentManager::version().is_empty());
-        let mgr = NativeTorrentManager::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = NativeTorrentManager::with_persistence_root(dir.path().to_path_buf());
         let stats = mgr.poll_stats("0123456789abcdef0123456789abcdef01234567");
         assert_eq!(stats.state, "removed");
         mgr.update_limits(1024, 512).await;
@@ -568,7 +1077,8 @@ mod tests {
     }
 
     #[test]
-    fn private_session_options_strictly_disable_dht_lsd_and_upnp() {
+    fn private_session_options_strictly_disable_dht_lsd_upnp_and_isolate_persistence() {
+        let root = Path::new("/tmp/aether-persist-root");
         let cfg = NativeTorrentConfig {
             enable_dht: true,
             private_mode: false,
@@ -576,13 +1086,23 @@ mod tests {
             ..NativeTorrentConfig::default()
         };
 
-        let pub_opts = NativeTorrentManager::build_session_options(&cfg, false);
+        let pub_opts =
+            NativeTorrentManager::build_session_options_with_persistence_root(&cfg, false, root);
+        assert!(pub_opts.fastresume, "public session MUST enable fastresume");
         assert!(pub_opts.dht.is_some());
         assert!(!pub_opts.disable_local_service_discovery);
         assert!(pub_opts.listen.as_ref().unwrap().enable_upnp_port_forwarding);
         assert_eq!(pub_opts.listen.as_ref().unwrap().listen_addr.port(), 6881);
+        match &pub_opts.persistence {
+            Some(SessionPersistenceConfig::Json { folder: Some(f) }) => {
+                assert_eq!(f, &root.join("session_public"));
+            }
+            _ => panic!("expected Json persistence folder session_public"),
+        }
 
-        let priv_opts = NativeTorrentManager::build_session_options(&cfg, true);
+        let priv_opts =
+            NativeTorrentManager::build_session_options_with_persistence_root(&cfg, true, root);
+        assert!(priv_opts.fastresume, "private session MUST enable fastresume");
         assert!(priv_opts.dht.is_none(), "private session MUST disable DHT");
         assert!(
             priv_opts.disable_local_service_discovery,
@@ -597,19 +1117,28 @@ mod tests {
             0,
             "private session uses ephemeral port to avoid colliding with public session"
         );
+        match &priv_opts.persistence {
+            Some(SessionPersistenceConfig::Json { folder: Some(f) }) => {
+                assert_eq!(f, &root.join("session_private"));
+            }
+            _ => panic!("expected Json persistence folder session_private"),
+        }
     }
 
     #[tokio::test]
-    async fn native_manager_isolates_private_session_from_public_session() {
+    async fn native_manager_isolates_private_session_persistence_and_updates_limits_live() {
         let dir = tempfile::tempdir().unwrap();
+        let persist_root = dir.path().join("torrents");
         let cfg = NativeTorrentConfig {
-            default_save_dir: dir.path().to_path_buf(),
+            default_save_dir: dir.path().join("dl"),
             enable_dht: false, // avoid real DHT bootstrap traffic in unit test
             listen_port: 0,
             private_mode: false,
+            dl_limit_kbps: 500,
+            ul_limit_kbps: 100,
             ..NativeTorrentConfig::default()
         };
-        let mgr = NativeTorrentManager::new();
+        let mgr = NativeTorrentManager::with_persistence_root(persist_root.clone());
         let pub_sess = mgr.ensure_session_for_privacy(&cfg, false).await.unwrap();
         let priv_sess = mgr.ensure_session_for_privacy(&cfg, true).await.unwrap();
         assert!(
@@ -617,14 +1146,113 @@ mod tests {
             "public and private sessions MUST be distinct instances"
         );
         assert!(priv_sess.get_dht().is_none());
+        assert!(persist_root.join("session_public").is_dir());
+        assert!(persist_root.join("session_private").is_dir());
+
+        // Live rate-limit updates apply immediately to both public and private sessions
+        mgr.update_limits_with_options(2048, 512, Some(120), Some(true))
+            .await;
+        assert_eq!(
+            pub_sess.ratelimits.get_download_bps().map(NonZeroU32::get),
+            Some(2048 * 1024)
+        );
+        assert_eq!(
+            pub_sess.ratelimits.get_upload_bps().map(NonZeroU32::get),
+            Some(512 * 1024)
+        );
+        assert_eq!(
+            priv_sess.ratelimits.get_download_bps().map(NonZeroU32::get),
+            Some(2048 * 1024)
+        );
+        assert_eq!(
+            priv_sess.ratelimits.get_upload_bps().map(NonZeroU32::get),
+            Some(512 * 1024)
+        );
+
+        // Setting 0 removes limits live
+        mgr.update_limits(0, 0).await;
+        assert!(pub_sess.ratelimits.get_download_bps().is_none());
+        assert!(priv_sess.ratelimits.get_upload_bps().is_none());
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_manager_fails_closed_when_require_encryption_is_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist_root = dir.path().join("torrents");
+        let cfg = NativeTorrentConfig {
+            default_save_dir: dir.path().join("dl"),
+            enable_dht: false,
+            listen_port: 0,
+            require_encryption: true,
+            ..NativeTorrentConfig::default()
+        };
+        let mgr = NativeTorrentManager::with_persistence_root(persist_root.clone());
+        let valid_magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Iso";
+        let valid_torrent = sample_single_file_torrent();
+
+        let err_sess = mgr.ensure_session(&cfg).await.err().unwrap();
+        assert_eq!(err_sess, NATIVE_ENCRYPTION_UNSUPPORTED_ERR);
+
+        let err_priv_sess = mgr
+            .ensure_session_for_privacy(&cfg, true)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err_priv_sess, NATIVE_ENCRYPTION_UNSUPPORTED_ERR);
+
+        let err_mag = mgr
+            .add_magnet(valid_magnet, &cfg.default_save_dir, &cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(err_mag, NATIVE_ENCRYPTION_UNSUPPORTED_ERR);
+
+        let err_tor = mgr
+            .add_torrent_bytes(&valid_torrent, &cfg.default_save_dir, &cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(err_tor, NATIVE_ENCRYPTION_UNSUPPORTED_ERR);
+
+        // Zero session initialization or persistence directory creation occurred
+        assert!(mgr.public_session.lock().await.is_none());
+        assert!(mgr.private_session.lock().await.is_none());
+        assert!(!persist_root.exists());
+    }
+
+    #[tokio::test]
+    async fn native_manager_supports_selective_only_files_add_and_live_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist_root = dir.path().join("torrents");
+        let save_dir = dir.path().join("dl");
+        let cfg = NativeTorrentConfig {
+            default_save_dir: save_dir.clone(),
+            enable_dht: false,
+            listen_port: 0,
+            private_mode: true, // keep strictly isolated (no trackers/DHT/LSD)
+            ..NativeTorrentConfig::default()
+        };
+        let mgr = NativeTorrentManager::with_persistence_root(persist_root);
+        let raw = sample_multi_file_torrent();
+
+        let gid = mgr
+            .add_torrent_bytes_with_files(&raw, &save_dir, &cfg, Some(vec![0, 2]))
+            .await
+            .unwrap();
+        let mut initial = mgr.only_files(&gid).unwrap();
+        initial.sort_unstable();
+        assert_eq!(initial, vec![0, 2]);
+
+        // Live-update selected files to [1]
+        mgr.update_only_files(&gid, &[1]).await.unwrap();
+        assert_eq!(mgr.only_files(&gid), Some(vec![1]));
+
+        mgr.remove(&gid, false).await.unwrap();
         mgr.shutdown().await;
     }
 
     #[tokio::test]
     async fn native_manager_rejects_invalid_magnets_and_torrents_before_starting_session() {
-        use std::collections::BTreeMap;
-        use crate::bencode::{bencode, BencodeValue};
-
         let dir = tempfile::tempdir().unwrap();
         let cfg = NativeTorrentConfig {
             default_save_dir: dir.path().to_path_buf(),
@@ -632,7 +1260,7 @@ mod tests {
             listen_port: 0,
             ..NativeTorrentConfig::default()
         };
-        let mgr = NativeTorrentManager::new();
+        let mgr = NativeTorrentManager::with_persistence_root(dir.path().join("torrents"));
         let hex40 = "0123456789abcdef0123456789abcdef01234567";
 
         for bad_magnet in [
@@ -679,5 +1307,134 @@ mod tests {
             mgr.private_session.lock().await.is_none(),
             "private librqbit session must never be initialized on rejected inputs"
         );
+    }
+
+    #[tokio::test]
+    async fn already_managed_readd_updates_only_files_and_unpauses() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_dir = dir.path().join("dl");
+        let cfg = NativeTorrentConfig {
+            default_save_dir: save_dir.clone(),
+            enable_dht: false,
+            listen_port: 0,
+            private_mode: true,
+            ..NativeTorrentConfig::default()
+        };
+        let mgr = NativeTorrentManager::with_persistence_root(dir.path().join("torrents"));
+        let raw = sample_multi_file_torrent();
+
+        let gid = mgr
+            .add_torrent_bytes_with_files(&raw, &save_dir, &cfg, Some(vec![0]))
+            .await
+            .unwrap();
+        assert_eq!(mgr.only_files(&gid), Some(vec![0]));
+
+        mgr.pause(&gid).await.unwrap();
+        assert_eq!(mgr.poll_stats(&gid).state, "paused");
+
+        // Re-adding AlreadyManaged torrent with updated only_files MUST apply the new selection AND unpause!
+        let gid2 = mgr
+            .add_torrent_bytes_with_files(&raw, &save_dir, &cfg, Some(vec![1, 2]))
+            .await
+            .unwrap();
+        assert_eq!(gid2, gid);
+        let mut sel = mgr.only_files(&gid).unwrap();
+        sel.sort_unstable();
+        assert_eq!(sel, vec![1, 2]);
+        assert_ne!(
+            mgr.poll_stats(&gid).state,
+            "paused",
+            "re-adding paused AlreadyManaged torrent must unpause it"
+        );
+
+        mgr.remove(&gid, false).await.unwrap();
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cold_restart_remove_deletes_persisted_torrent_and_prevents_resurrection() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist_root = dir.path().join("torrents");
+        let save_dir = dir.path().join("dl");
+        fs::create_dir_all(&save_dir).unwrap();
+        let cfg = NativeTorrentConfig {
+            default_save_dir: save_dir.clone(),
+            enable_dht: false,
+            listen_port: 0,
+            private_mode: true,
+            ..NativeTorrentConfig::default()
+        };
+        let raw = sample_single_file_torrent();
+
+        // Session 1: add torrent, write payload file, then shut down cleanly (persisting session.json)
+        let gid = {
+            let mgr1 = NativeTorrentManager::with_persistence_root(persist_root.clone());
+            let g = mgr1.add_torrent_bytes(&raw, &save_dir, &cfg).await.unwrap();
+            let payload_file = save_dir.join("sample.bin");
+            fs::write(&payload_file, vec![0x42u8; 64]).unwrap();
+            mgr1.shutdown().await;
+            g
+        };
+
+        let priv_persist = session_persistence_dir_in(&persist_root, true);
+        assert!(
+            session_json_contains_gid(&priv_persist, &gid),
+            "persisted session_private/session.json must contain {gid} after shutdown"
+        );
+
+        // Session 2 (cold restart BEFORE lazy init): remove(gid, true) must clean disk + persistence!
+        let mgr2 = NativeTorrentManager::with_persistence_root(persist_root.clone());
+        assert!(mgr2.private_session.lock().await.is_none());
+        mgr2.remove(&gid, true).await.unwrap();
+
+        assert!(
+            !session_json_contains_gid(&priv_persist, &gid),
+            "cold-restart remove MUST erase {gid} from session_private/session.json"
+        );
+        assert!(
+            !save_dir.join("sample.bin").exists(),
+            "cold-restart remove(delete_files=true) MUST delete downloaded payload file"
+        );
+
+        // Lazy startup later MUST NOT resurrect the deleted torrent!
+        let _sess = mgr2.ensure_session_for_privacy(&cfg, true).await.unwrap();
+        assert_eq!(mgr2.poll_stats(&gid).state, "removed");
+        mgr2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cross_session_public_and_private_infohash_collision_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_dir = dir.path().join("dl");
+        let pub_cfg = NativeTorrentConfig {
+            default_save_dir: save_dir.clone(),
+            enable_dht: false,
+            listen_port: 0,
+            private_mode: false,
+            ..NativeTorrentConfig::default()
+        };
+        let priv_cfg = NativeTorrentConfig {
+            private_mode: true,
+            ..pub_cfg.clone()
+        };
+        let mgr = NativeTorrentManager::with_persistence_root(dir.path().join("torrents"));
+        let raw = sample_single_file_torrent();
+
+        let gid = mgr
+            .add_torrent_bytes(&raw, &save_dir, &pub_cfg)
+            .await
+            .unwrap();
+        let err = mgr
+            .add_torrent_bytes(&raw, &save_dir, &priv_cfg)
+            .await
+            .expect_err("adding same infohash to opposite session must fail cleanly");
+        assert!(
+            err.contains("already active in the public session"),
+            "unexpected collision error: {err}"
+        );
+        assert_ne!(mgr.poll_stats(&gid).state, "removed");
+
+        mgr.remove(&gid, false).await.unwrap();
+        mgr.shutdown().await;
     }
 }

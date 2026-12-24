@@ -5,7 +5,7 @@
 
 import { Theme } from "theme.slint";
 import { Tr } from "i18n.slint";
-import { GlassSurface, VectorIcon, KeyCap, GlassSwitch } from "widgets.slint";
+import { GlassSurface, VectorIcon, KeyCap, GlassSwitch, GlassScrollView, TooltipState } from "widgets.slint";
 
 component NavItem inherits Rectangle {
     in property <string> label;
@@ -14,6 +14,11 @@ component NavItem inherits Rectangle {
     in property <int> badge-count: 0;
     in property <string> badge-tone: "neutral"; // neutral | cyan | amber
     callback clicked;
+
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.clicked(); }
 
     height: 36px;
     border-radius: 10px;
@@ -112,6 +117,11 @@ component CategoryChipRow inherits Rectangle {
     in property <bool> active: false;
     callback clicked;
 
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.clicked(); }
+
     height: 27px;
     border-radius: 8px;
     background: active
@@ -197,6 +207,7 @@ export component Sidebar inherits GlassSurface {
     callback select-category(string);
     callback toggle-clipboard(bool);
 
+    accessible-role: navigation;
     width: narrow-mode ? 210px : 232px;
     surface-bg: Theme.chrome-bg;
     surface-border: Theme.border-chrome;
@@ -210,9 +221,12 @@ export component Sidebar inherits GlassSurface {
         Rectangle {
             height: 34px;
             border-radius: 10px;
-            background: cmd-ta.has-hover ? Theme.pill-hover : Theme.input-bg;
+            background: cmd-ta.pressed ? Theme.pill-hover.darker(0.10) : (cmd-ta.has-hover ? Theme.pill-hover : Theme.input-bg);
             border-width: 1px;
             border-color: cmd-ta.has-hover ? Theme.border-strong : Theme.border-card;
+            accessible-role: button;
+            accessible-label: Tr.cmd-trigger-label;
+            accessible-action-default => { root.open-command-palette(); }
 
             HorizontalLayout {
                 padding-left: 10px;
@@ -247,18 +261,24 @@ export component Sidebar inherits GlassSurface {
 
             cmd-ta := TouchArea {
                 mouse-cursor: pointer;
-                clicked => { root.open-command-palette(); }
+                changed has-hover => {
+                    if (self.has-hover) {
+                        TooltipState.show(Tr.cmd-trigger-title, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                    } else {
+                        TooltipState.hide-if(Tr.cmd-trigger-title);
+                    }
+                }
+                clicked => { TooltipState.hide(); root.open-command-palette(); }
             }
         }
 
-        // ── Scrollable Middle Navigation Area ─────────────────────────────
-        Flickable {
+        // ── Scrollable Middle Navigation Area (with draggable scrollbar) ──
+        GlassScrollView {
             vertical-stretch: 1;
-            content-width: self.width;
-            content-height: nav-body.preferred-height;
+            content-height: nav-body.preferred-height + 4px;
 
             nav-body := VerticalLayout {
-                width: parent.width;
+                width: parent.width - 8px;
                 spacing: 4px;
 
                 // TRANSFERS section
@@ -447,7 +467,7 @@ export component Sidebar inherits GlassSurface {
                     }
                 }
 
-                // Rust tiny-skia rendered sparkline image
+                // Rust tiny-skia rendered HiDPI sparkline image (424x92 = 2x of 212x46)
                 Rectangle {
                     height: 46px;
                     border-radius: 7px;
@@ -460,7 +480,8 @@ export component Sidebar inherits GlassSurface {
                         width: 100%;
                         height: 100%;
                         source: root.sparkline-image;
-                        image-fit: fill;
+                        image-fit: contain;
+                        accessible-role: none;
                     }
                 }
 
@@ -484,7 +505,7 @@ export component Sidebar inherits GlassSurface {
 
         // ── Bottom Dock: Clipboard Watch Card ─────────────────────────────
         Rectangle {
-            height: 48px;
+            min-height: 48px;
             border-radius: 12px;
             background: Theme.card-bg;
             border-width: 1px;
@@ -495,11 +516,14 @@ export component Sidebar inherits GlassSurface {
             HorizontalLayout {
                 padding-left: 11px;
                 padding-right: 10px;
-                spacing: 9px;
+                padding-top: 7px;
+                padding-bottom: 7px;
+                spacing: 8px;
                 alignment: stretch;
 
                 VerticalLayout {
                     alignment: center;
+                    horizontal-stretch: 0;
                     Rectangle {
                         width: 8px;
                         height: 8px;
@@ -511,15 +535,16 @@ export component Sidebar inherits GlassSurface {
                 }
 
                 VerticalLayout {
+                    min-width: 0px;
                     horizontal-stretch: 1;
                     alignment: center;
-                    spacing: 1px;
+                    spacing: 2px;
                     Text {
                         text: Tr.sidebar-clip-watch;
-                        font-size: 12px;
+                        font-size: 11.5px;
                         font-weight: 650;
                         color: Theme.text-primary;
-                        overflow: elide;
+                        wrap: word-wrap;
                     }
                     Text {
                         text: clipboard-monitor ? Tr.sidebar-clip-active : Tr.sidebar-clip-paused;
@@ -530,8 +555,11 @@ export component Sidebar inherits GlassSurface {
 
                 VerticalLayout {
                     alignment: center;
+                    horizontal-stretch: 0;
                     GlassSwitch {
                         checked: root.clipboard-monitor;
+                        a11y-label: Tr.sidebar-clip-watch;
+                        tooltip: Tr.sidebar-clip-watch-title;
                         toggled(val) => { root.toggle-clipboard(val); }
                     }
                 }

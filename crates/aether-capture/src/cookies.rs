@@ -7,9 +7,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use aes::Aes128;
 use aes_gcm::aead::{Aead, KeyInit};
@@ -27,6 +29,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 use url::Url;
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
 use aether_core::fs_io::{
     enforce_private_permissions, safe_replace, safe_rmtree, safe_unlink, win_long_fs_path,
@@ -42,14 +45,36 @@ pub const MAX_COOKIE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_COOKIE_EXPIRY_UNIX: i64 = 253_402_300_799;
 /// Offset in seconds between Chromium WebKit epoch (1601-01-01) and Unix epoch (1970-01-01).
 const WEBKIT_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+/// TTL for in-memory browser cookie extraction cache entries.
+const BROWSER_COOKIE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Upper bound on cached browser DB fingerprints to keep memory bounded.
+const BROWSER_COOKIE_CACHE_MAX_ENTRIES: usize = 32;
+
+type BrowserCookieCacheKey = (String, PathBuf, u128, u64);
+
+struct CachedBrowserCookies {
+    inserted_at: Instant,
+    cookies: Vec<StoredCookie>,
+}
 
 static CAPTURE_COOKIE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static BROWSER_COOKIE_CACHE: OnceLock<Mutex<HashMap<BrowserCookieCacheKey, CachedBrowserCookies>>> =
+    OnceLock::new();
 
 fn capture_cookie_lock() -> &'static Mutex<()> {
     CAPTURE_COOKIE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn browser_cookie_cache() -> &'static Mutex<HashMap<BrowserCookieCacheKey, CachedBrowserCookies>> {
+    BROWSER_COOKIE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear the process-wide in-memory browser cookie extraction cache.
+pub fn clear_browser_cookie_cache() {
+    browser_cookie_cache().lock().clear();
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCookie {
     pub domain: String,
     pub include_subdomains: bool,
@@ -60,6 +85,21 @@ pub struct StoredCookie {
     pub expires: i64,
     pub name: String,
     pub value: String,
+}
+
+impl fmt::Debug for StoredCookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredCookie")
+            .field("domain", &self.domain)
+            .field("include_subdomains", &self.include_subdomains)
+            .field("path", &self.path)
+            .field("secure", &self.secure)
+            .field("http_only", &self.http_only)
+            .field("expires", &self.expires)
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 impl StoredCookie {
@@ -538,10 +578,14 @@ struct CookieBrowserDef {
     id: &'static str,
     label: &'static str,
     engine: BrowserEngine,
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     keyring_services: &'static [&'static str],
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     keyring_users: &'static [&'static str],
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    linux_secret_apps: &'static [&'static str],
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    kwallet_entries: &'static [(&'static str, &'static str)],
 }
 
 const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
@@ -551,6 +595,8 @@ const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
         engine: BrowserEngine::Firefox,
         keyring_services: &[],
         keyring_users: &[],
+        linux_secret_apps: &[],
+        kwallet_entries: &[],
     },
     CookieBrowserDef {
         id: "librewolf",
@@ -558,6 +604,8 @@ const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
         engine: BrowserEngine::Firefox,
         keyring_services: &[],
         keyring_users: &[],
+        linux_secret_apps: &[],
+        kwallet_entries: &[],
     },
     CookieBrowserDef {
         id: "waterfox",
@@ -565,6 +613,8 @@ const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
         engine: BrowserEngine::Firefox,
         keyring_services: &[],
         keyring_users: &[],
+        linux_secret_apps: &[],
+        kwallet_entries: &[],
     },
     CookieBrowserDef {
         id: "chrome",
@@ -572,6 +622,8 @@ const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
         engine: BrowserEngine::Chromium,
         keyring_services: &["Chrome Safe Storage", "chrome"],
         keyring_users: &["Chrome", "chrome"],
+        linux_secret_apps: &["chrome", "google-chrome"],
+        kwallet_entries: &[("Chrome Keys", "Chrome Safe Storage")],
     },
     CookieBrowserDef {
         id: "chromium",
@@ -579,6 +631,8 @@ const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
         engine: BrowserEngine::Chromium,
         keyring_services: &["Chromium Safe Storage", "chromium"],
         keyring_users: &["Chromium", "chromium"],
+        linux_secret_apps: &["chromium"],
+        kwallet_entries: &[("Chromium Keys", "Chromium Safe Storage")],
     },
     CookieBrowserDef {
         id: "brave",
@@ -586,6 +640,8 @@ const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
         engine: BrowserEngine::Chromium,
         keyring_services: &["Brave Safe Storage", "brave"],
         keyring_users: &["Brave", "brave"],
+        linux_secret_apps: &["brave", "brave-browser"],
+        kwallet_entries: &[("Brave Keys", "Brave Safe Storage")],
     },
     CookieBrowserDef {
         id: "edge",
@@ -593,6 +649,11 @@ const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
         engine: BrowserEngine::Chromium,
         keyring_services: &["Microsoft Edge Safe Storage", "edge", "Chromium Safe Storage"],
         keyring_users: &["Microsoft Edge", "Chromium", "edge"],
+        linux_secret_apps: &["edge", "microsoft-edge"],
+        kwallet_entries: &[
+            ("Microsoft Edge Keys", "Microsoft Edge Safe Storage"),
+            ("Chromium Keys", "Chromium Safe Storage"),
+        ],
     },
     CookieBrowserDef {
         id: "vivaldi",
@@ -600,6 +661,11 @@ const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
         engine: BrowserEngine::Chromium,
         keyring_services: &["Vivaldi Safe Storage", "Chromium Safe Storage", "vivaldi"],
         keyring_users: &["Vivaldi", "Chromium", "vivaldi"],
+        linux_secret_apps: &["vivaldi"],
+        kwallet_entries: &[
+            ("Vivaldi Keys", "Vivaldi Safe Storage"),
+            ("Chromium Keys", "Chromium Safe Storage"),
+        ],
     },
     CookieBrowserDef {
         id: "opera",
@@ -607,11 +673,43 @@ const COOKIE_BROWSER_DEFS: &[CookieBrowserDef] = &[
         engine: BrowserEngine::Chromium,
         keyring_services: &["Opera Safe Storage", "Chromium Safe Storage", "opera"],
         keyring_users: &["Opera", "Chromium", "opera"],
+        linux_secret_apps: &["opera"],
+        kwallet_entries: &[
+            ("Opera Keys", "Opera Safe Storage"),
+            ("Chromium Keys", "Chromium Safe Storage"),
+        ],
     },
 ];
 
-fn candidate_browser_roots(browser_id: &str) -> Vec<PathBuf> {
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn candidate_browser_roots_macos(home: &Path, browser_id: &str) -> Vec<PathBuf> {
+    let app_support = home.join("Library").join("Application Support");
     let mut out = Vec::new();
+    match browser_id {
+        "firefox" => out.push(app_support.join("Firefox").join("Profiles")),
+        "librewolf" => out.push(app_support.join("LibreWolf").join("Profiles")),
+        "waterfox" => out.push(app_support.join("Waterfox").join("Profiles")),
+        "chrome" => out.push(app_support.join("Google").join("Chrome")),
+        "chromium" => out.push(app_support.join("Chromium")),
+        "brave" => out.push(app_support.join("BraveSoftware").join("Brave-Browser")),
+        "edge" => out.push(app_support.join("Microsoft Edge")),
+        "vivaldi" => out.push(app_support.join("Vivaldi")),
+        "opera" => out.push(app_support.join("com.operasoftware.Opera")),
+        _ => {}
+    }
+    out
+}
+
+fn candidate_browser_roots(browser_id: &str) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = user_home_dir().unwrap_or_else(|| PathBuf::from("."));
+        return candidate_browser_roots_macos(&home, browser_id);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let mut out = Vec::new();
+    #[cfg(not(target_os = "macos"))]
     let home = user_home_dir().unwrap_or_else(|| PathBuf::from("."));
 
     #[cfg(windows)]
@@ -663,7 +761,7 @@ fn candidate_browser_roots(browser_id: &str) -> Vec<PathBuf> {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let cfg = env::var("XDG_CONFIG_HOME")
             .ok()
@@ -767,6 +865,7 @@ fn candidate_browser_roots(browser_id: &str) -> Vec<PathBuf> {
             _ => {}
         }
     }
+    #[cfg(not(target_os = "macos"))]
     out
 }
 
@@ -887,6 +986,96 @@ pub fn load_browser_cookies(
     }
 }
 
+fn cookie_db_file_fingerprint(db_path: &Path) -> Option<(u128, u64)> {
+    let meta = fs::metadata(win_long_fs_path(db_path)).ok()?;
+    let mut mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut size = meta.len();
+
+    // Include SQLite WAL sibling metadata so uncheckpointed browser cookie writes invalidate cache.
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    if let Ok(wal_meta) = fs::metadata(win_long_fs_path(&wal_path))
+        && wal_meta.is_file()
+    {
+        let wal_mtime = wal_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        mtime_nanos = mtime_nanos.max(wal_mtime);
+        size = size.saturating_add(wal_meta.len());
+    }
+    Some((mtime_nanos, size))
+}
+
+fn load_cached_or_extract<F>(
+    browser_id: &str,
+    db_path: &Path,
+    extractor: F,
+) -> Result<Vec<StoredCookie>, CaptureError>
+where
+    F: FnOnce() -> Result<Vec<StoredCookie>, CaptureError>,
+{
+    let fp = cookie_db_file_fingerprint(db_path);
+    if let Some((mtime_nanos, size)) = fp {
+        let key = (
+            browser_id.to_string(),
+            db_path.to_path_buf(),
+            mtime_nanos,
+            size,
+        );
+        let now = Instant::now();
+        let mut cache = browser_cookie_cache().lock();
+        if let Some(entry) = cache.get(&key) {
+            if now.saturating_duration_since(entry.inserted_at) < BROWSER_COOKIE_CACHE_TTL {
+                return Ok(entry.cookies.clone());
+            }
+            cache.remove(&key);
+        }
+    }
+
+    let cookies = extractor()?;
+    if !cookies.is_empty()
+        && let Some((mtime_nanos, size)) = fp
+    {
+        let now = Instant::now();
+        let key = (
+            browser_id.to_string(),
+            db_path.to_path_buf(),
+            mtime_nanos,
+            size,
+        );
+        let mut cache = browser_cookie_cache().lock();
+        cache.retain(|k, v| {
+            now.saturating_duration_since(v.inserted_at) < BROWSER_COOKIE_CACHE_TTL
+                && !(k.0 == browser_id && k.1 == db_path)
+        });
+        if cache.len() >= BROWSER_COOKIE_CACHE_MAX_ENTRIES
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.inserted_at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(
+            key,
+            CachedBrowserCookies {
+                inserted_at: now,
+                cookies: cookies.clone(),
+            },
+        );
+    }
+    Ok(cookies)
+}
+
 fn extract_browser_def_cookies(def: &CookieBrowserDef) -> Result<Vec<StoredCookie>, CaptureError> {
     let mut candidates: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
     for root in candidate_browser_roots(def.id) {
@@ -906,10 +1095,10 @@ fn extract_browser_def_cookies(def: &CookieBrowserDef) -> Result<Vec<StoredCooki
     }
     let mut last_err = None;
     for (root, db_path, _) in candidates {
-        let res = match def.engine {
+        let res = load_cached_or_extract(def.id, &db_path, || match def.engine {
             BrowserEngine::Firefox => read_firefox_cookies_db(&db_path),
             BrowserEngine::Chromium => read_chromium_cookies_db(&db_path, &root, def),
-        };
+        });
         match res {
             Ok(list) if !list.is_empty() => return Ok(list),
             Ok(_) => {}
@@ -924,6 +1113,20 @@ fn extract_browser_def_cookies(def: &CookieBrowserDef) -> Result<Vec<StoredCooki
     } else {
         Ok(Vec::new())
     }
+}
+
+fn classify_cookie_copy_error(src_db: &Path, err: &std::io::Error) -> CaptureError {
+    // WinError 32 (`ERROR_SHARING_VIOLATION`): Chromium holds an exclusive file lock on `Network\Cookies`.
+    if err.raw_os_error() == Some(32) {
+        return CaptureError::Cookie(format!(
+            "Cookie database {} is locked by the running browser (Windows sharing violation, error 32). Close the browser first, use Firefox, export a cookies.txt file, or sign in via AetherDL's Capture Browser.",
+            src_db.display()
+        ));
+    }
+    CaptureError::Cookie(format!(
+        "could not copy cookie DB {}: {err}",
+        src_db.display()
+    ))
 }
 
 /// Copy a live SQLite DB (+ `-wal` and `-shm` siblings if present) into a private temporary dir
@@ -948,10 +1151,7 @@ impl TempSqliteCopy {
         let dst_db = base_tmp.join(db_name);
         if let Err(err) = copy_file_private(src_db, &dst_db) {
             let _ = safe_rmtree(&base_tmp);
-            return Err(CaptureError::Cookie(format!(
-                "could not copy cookie DB {}: {err}",
-                src_db.display()
-            )));
+            return Err(classify_cookie_copy_error(src_db, &err));
         }
         for suffix in ["-wal", "-shm"] {
             let mut side_src = src_db.as_os_str().to_os_string();
@@ -1049,6 +1249,40 @@ pub fn derive_chromium_linux_key(password: &[u8]) -> [u8; 16] {
     key
 }
 
+/// Derive a 16-byte AES-128 key for Chromium macOS v10 using PBKDF2-HMAC-SHA1 (`saltysalt`, 1003 iters).
+pub fn derive_chromium_macos_key(password: &[u8]) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    let _ = pbkdf2::<Hmac<Sha1>>(password, b"saltysalt", 1003, &mut key);
+    key
+}
+
+fn decrypt_chromium_cbc_with_key(
+    encrypted: &[u8],
+    key: &[u8; 16],
+    host_key: &str,
+    meta_version: i64,
+    allow_v11: bool,
+) -> Option<String> {
+    if encrypted.len() < 3 + 16 {
+        return None;
+    }
+    let prefix = &encrypted[..3];
+    if prefix != b"v10" && !(allow_v11 && prefix == b"v11") {
+        return None;
+    }
+    let ciphertext = &encrypted[3..];
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+        return None;
+    }
+    let iv = [b' '; 16];
+    let mut buf = Zeroizing::new(ciphertext.to_vec());
+    let plain = cbc::Decryptor::<Aes128>::new(key.into(), &iv.into())
+        .decrypt_padded::<Pkcs7>(&mut buf)
+        .ok()?;
+    let trimmed = strip_chromium_v24_domain_hash(plain, host_key, meta_version);
+    std::str::from_utf8(trimmed).ok().map(str::to_string)
+}
+
 /// Decrypt a Chromium Linux `v10` or `v11` AES-128-CBC encrypted cookie blob (IV = 16 ASCII spaces).
 pub fn decrypt_chromium_linux_value(
     encrypted: &[u8],
@@ -1056,25 +1290,23 @@ pub fn decrypt_chromium_linux_value(
     host_key: &str,
     meta_version: i64,
 ) -> Option<String> {
-    if encrypted.len() < 3 + 16 {
-        return None;
-    }
-    let prefix = &encrypted[..3];
-    if prefix != b"v10" && prefix != b"v11" {
-        return None;
-    }
-    let ciphertext = &encrypted[3..];
-    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
-        return None;
-    }
-    let key = derive_chromium_linux_key(password);
-    let iv = [b' '; 16];
-    let mut buf = ciphertext.to_vec();
-    let plain = cbc::Decryptor::<Aes128>::new(&key.into(), &iv.into())
-        .decrypt_padded::<Pkcs7>(&mut buf)
-        .ok()?;
-    let trimmed = strip_chromium_v24_domain_hash(plain, host_key, meta_version);
-    std::str::from_utf8(trimmed).ok().map(str::to_string)
+    let mut key = derive_chromium_linux_key(password);
+    let res = decrypt_chromium_cbc_with_key(encrypted, &key, host_key, meta_version, true);
+    key.zeroize();
+    res
+}
+
+/// Decrypt a Chromium macOS `v10` AES-128-CBC encrypted cookie blob (PBKDF2 1003 iters, IV = 16 ASCII spaces).
+pub fn decrypt_chromium_macos_value(
+    encrypted: &[u8],
+    password: &[u8],
+    host_key: &str,
+    meta_version: i64,
+) -> Option<String> {
+    let mut key = derive_chromium_macos_key(password);
+    let res = decrypt_chromium_cbc_with_key(encrypted, &key, host_key, meta_version, false);
+    key.zeroize();
+    res
 }
 
 /// Decrypt a Chromium Windows `v10`/`v11` AES-256-GCM encrypted cookie blob
@@ -1097,7 +1329,7 @@ pub fn decrypt_chromium_windows_gcm_value(
     let cipher = Aes256Gcm::new_from_slice(master_key).ok()?;
     let nonce_arr: [u8; 12] = nonce_bytes.try_into().ok()?;
     let nonce = Nonce::from(nonce_arr);
-    let plain = cipher.decrypt(&nonce, ciphertext).ok()?;
+    let plain = Zeroizing::new(cipher.decrypt(&nonce, ciphertext).ok()?);
     let trimmed = strip_chromium_v24_domain_hash(&plain, host_key, meta_version);
     std::str::from_utf8(trimmed).ok().map(str::to_string)
 }
@@ -1122,15 +1354,16 @@ pub fn extract_local_state_dpapi_blob(local_state_json: &str) -> Option<Vec<u8>>
 }
 
 #[cfg(windows)]
-fn dpapi_unprotect(dpapi_blob: &[u8]) -> Option<Vec<u8>> {
+fn dpapi_unprotect(dpapi_blob: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
 
     if dpapi_blob.is_empty() {
         return None;
     }
+    let cb_data = u32::try_from(dpapi_blob.len()).ok()?;
     let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: dpapi_blob.len() as u32,
+        cbData: cb_data,
         pbData: dpapi_blob.as_ptr() as *mut u8,
     };
     let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -1151,20 +1384,25 @@ fn dpapi_unprotect(dpapi_blob: &[u8]) -> Option<Vec<u8>> {
     if ok == 0 || out_blob.pbData.is_null() {
         return None;
     }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    let res = slice.to_vec();
+    let out_len = out_blob.cbData as usize;
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_len) };
+    let res = Zeroizing::new(slice.to_vec());
     unsafe {
+        if out_len > 0 {
+            let out_mut = std::slice::from_raw_parts_mut(out_blob.pbData, out_len);
+            out_mut.zeroize();
+        }
         let _ = LocalFree(out_blob.pbData as _);
     }
     Some(res)
 }
 
 #[cfg(not(windows))]
-fn dpapi_unprotect(_dpapi_blob: &[u8]) -> Option<Vec<u8>> {
+fn dpapi_unprotect(_dpapi_blob: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     None
 }
 
-fn load_windows_chromium_master_key(profile_root: &Path) -> Option<Vec<u8>> {
+fn load_windows_chromium_master_key(profile_root: &Path) -> Option<Zeroizing<Vec<u8>>> {
     let local_state = profile_root.join("Local State");
     let text = fs::read_to_string(win_long_fs_path(&local_state)).ok()?;
     let dpapi_blob = extract_local_state_dpapi_blob(&text)?;
@@ -1176,30 +1414,363 @@ fn load_windows_chromium_master_key(profile_root: &Path) -> Option<Vec<u8>> {
     }
 }
 
-fn load_linux_chromium_v11_secret(def: &CookieBrowserDef) -> Option<Vec<u8>> {
-    #[cfg(not(windows))]
-    {
-        for service in def.keyring_services {
-            for user in def.keyring_users {
-                if let Ok(entry) = keyring::Entry::new(service, user) {
-                    if let Ok(secret) = entry.get_password()
-                        && !secret.is_empty() {
-                            return Some(secret.into_bytes());
-                        }
-                    if let Ok(secret) = entry.get_secret()
-                        && !secret.is_empty() {
-                            return Some(secret);
-                        }
+#[cfg(target_os = "linux")]
+mod linux_secret {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use serde::Deserialize;
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Type, Value};
+    use zeroize::Zeroizing;
+
+    use super::CookieBrowserDef;
+
+    #[derive(Deserialize, Type)]
+    pub(super) struct SecretServiceSecret {
+        pub(super) _session: OwnedObjectPath,
+        pub(super) _parameters: Vec<u8>,
+        pub(super) value: Vec<u8>,
+        pub(super) _content_type: String,
+    }
+
+    pub(super) fn load_linux_chromium_v11_secret(
+        def: &CookieBrowserDef,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        if def.linux_secret_apps.is_empty() && def.kwallet_entries.is_empty() {
+            return None;
+        }
+        let apps = def.linux_secret_apps;
+        let kwallet_entries = def.kwallet_entries;
+        std::thread::Builder::new()
+            .name("aether-secret".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                    .ok()?;
+                rt.block_on(async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        query_linux_secret_async(apps, kwallet_entries),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                })
+            })
+            .ok()?
+            .join()
+            .ok()
+            .flatten()
+    }
+
+    async fn query_linux_secret_async(
+        apps: &[&str],
+        kwallet_entries: &[(&str, &str)],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        let conn = zbus::connection::Builder::session()
+            .ok()?
+            .build()
+            .await
+            .ok()?;
+
+        if !apps.is_empty()
+            && let Some(secret) = query_secret_service(&conn, apps).await
+        {
+            return Some(secret);
+        }
+        if !kwallet_entries.is_empty()
+            && let Some(secret) = query_kwallet(&conn, kwallet_entries).await
+        {
+            return Some(secret);
+        }
+        None
+    }
+
+    async fn query_secret_service(
+        conn: &zbus::Connection,
+        apps: &[&str],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        let open_msg = conn
+            .call_method(
+                Some("org.freedesktop.secrets"),
+                "/org/freedesktop/secrets",
+                Some("org.freedesktop.Secret.Service"),
+                "OpenSession",
+                &("plain", Value::from("")),
+            )
+            .await
+            .ok()?;
+        let (_output, session_path): (OwnedValue, OwnedObjectPath) =
+            open_msg.body().deserialize().ok()?;
+
+        let result = search_secret_service_items(conn, &session_path, apps).await;
+
+        let _ = conn
+            .call_method(
+                Some("org.freedesktop.secrets"),
+                session_path.as_ref(),
+                Some("org.freedesktop.Secret.Session"),
+                "Close",
+                &(),
+            )
+            .await;
+
+        result
+    }
+
+    async fn item_prefers_v2_schema(
+        conn: &zbus::Connection,
+        item_path: &OwnedObjectPath,
+    ) -> bool {
+        let Ok(msg) = conn
+            .call_method(
+                Some("org.freedesktop.secrets"),
+                item_path.as_ref(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.Secret.Item", "Attributes"),
+            )
+            .await
+        else {
+            return false;
+        };
+        let Ok(val): Result<OwnedValue, _> = msg.body().deserialize() else {
+            return false;
+        };
+        let Ok(attrs): Result<HashMap<String, String>, _> = HashMap::try_from(val) else {
+            return false;
+        };
+        attrs
+            .get("xdg:schema")
+            .is_some_and(|s| s == "chrome_libsecret_os_crypt_password_v2")
+    }
+
+    async fn search_secret_service_items(
+        conn: &zbus::Connection,
+        session_path: &OwnedObjectPath,
+        apps: &[&str],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        for &app_name in apps {
+            let mut attrs: HashMap<&str, &str> = HashMap::new();
+            attrs.insert("application", app_name);
+            let Ok(search_msg) = conn
+                .call_method(
+                    Some("org.freedesktop.secrets"),
+                    "/org/freedesktop/secrets",
+                    Some("org.freedesktop.Secret.Service"),
+                    "SearchItems",
+                    &(attrs,),
+                )
+                .await
+            else {
+                continue;
+            };
+            let Ok((unlocked, locked)): Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), _> =
+                search_msg.body().deserialize()
+            else {
+                continue;
+            };
+
+            let mut candidates = unlocked;
+            if candidates.is_empty() && !locked.is_empty() {
+                let locked_refs: Vec<ObjectPath<'_>> = locked.iter().map(|p| p.as_ref()).collect();
+                if let Ok(unlock_msg) = conn
+                    .call_method(
+                        Some("org.freedesktop.secrets"),
+                        "/org/freedesktop/secrets",
+                        Some("org.freedesktop.Secret.Service"),
+                        "Unlock",
+                        &(locked_refs,),
+                    )
+                    .await
+                    && let Ok((unlocked_now, _prompt)) = unlock_msg
+                        .body()
+                        .deserialize::<(Vec<OwnedObjectPath>, OwnedObjectPath)>()
+                {
+                    candidates = unlocked_now;
+                }
+            }
+
+            if candidates.len() > 1 {
+                let mut preferred = Vec::new();
+                let mut others = Vec::new();
+                for path in candidates {
+                    if item_prefers_v2_schema(conn, &path).await {
+                        preferred.push(path);
+                    } else {
+                        others.push(path);
+                    }
+                }
+                preferred.extend(others);
+                candidates = preferred;
+            }
+
+            for item_path in candidates {
+                let Ok(sec_msg) = conn
+                    .call_method(
+                        Some("org.freedesktop.secrets"),
+                        item_path.as_ref(),
+                        Some("org.freedesktop.Secret.Item"),
+                        "GetSecret",
+                        &(session_path.as_ref(),),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                if let Ok(secret) = sec_msg.body().deserialize::<SecretServiceSecret>()
+                    && !secret.value.is_empty()
+                {
+                    return Some(Zeroizing::new(secret.value));
                 }
             }
         }
         None
     }
-    #[cfg(windows)]
-    {
-        let _ = def;
+
+    async fn query_kwallet(
+        conn: &zbus::Connection,
+        entries: &[(&str, &str)],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        for (service, path) in [
+            ("org.kde.kwalletd6", "/modules/kwalletd6"),
+            ("org.kde.kwalletd5", "/modules/kwalletd5"),
+        ] {
+            let Ok(enabled_msg) = conn
+                .call_method(
+                    Some(service),
+                    path,
+                    Some("org.kde.KWallet"),
+                    "isEnabled",
+                    &(),
+                )
+                .await
+            else {
+                continue;
+            };
+            let Ok(enabled): Result<bool, _> = enabled_msg.body().deserialize() else {
+                continue;
+            };
+            if !enabled {
+                continue;
+            }
+
+            let Ok(wallet_msg) = conn
+                .call_method(
+                    Some(service),
+                    path,
+                    Some("org.kde.KWallet"),
+                    "networkWallet",
+                    &(),
+                )
+                .await
+            else {
+                continue;
+            };
+            let Ok(wallet): Result<String, _> = wallet_msg.body().deserialize() else {
+                continue;
+            };
+            if wallet.trim().is_empty() {
+                continue;
+            }
+
+            let Ok(open_msg) = conn
+                .call_method(
+                    Some(service),
+                    path,
+                    Some("org.kde.KWallet"),
+                    "open",
+                    &(wallet.as_str(), 0i64, "AetherDL"),
+                )
+                .await
+            else {
+                continue;
+            };
+            let Ok(handle): Result<i32, _> = open_msg.body().deserialize() else {
+                continue;
+            };
+            if handle < 0 {
+                continue;
+            }
+
+            let mut found = None;
+            for &(folder, key) in entries {
+                let Ok(pw_msg) = conn
+                    .call_method(
+                        Some(service),
+                        path,
+                        Some("org.kde.KWallet"),
+                        "readPassword",
+                        &(handle, folder, key, "AetherDL"),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                if let Ok(pw) = pw_msg.body().deserialize::<String>()
+                    && !pw.is_empty()
+                {
+                    found = Some(Zeroizing::new(pw.into_bytes()));
+                    break;
+                }
+            }
+
+            let _ = conn
+                .call_method(
+                    Some(service),
+                    path,
+                    Some("org.kde.KWallet"),
+                    "close",
+                    &(handle, false, "AetherDL"),
+                )
+                .await;
+
+            if found.is_some() {
+                return found;
+            }
+        }
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+fn load_linux_chromium_v11_secret(def: &CookieBrowserDef) -> Option<Zeroizing<Vec<u8>>> {
+    linux_secret::load_linux_chromium_v11_secret(def)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+fn load_linux_chromium_v11_secret(_def: &CookieBrowserDef) -> Option<Zeroizing<Vec<u8>>> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn load_macos_chromium_secret(def: &CookieBrowserDef) -> Option<Zeroizing<Vec<u8>>> {
+    for service in def.keyring_services {
+        for user in def.keyring_users {
+            if let Ok(entry) = keyring::Entry::new(service, user) {
+                if let Ok(secret) = entry.get_password()
+                    && !secret.is_empty()
+                {
+                    return Some(Zeroizing::new(secret.into_bytes()));
+                }
+                if let Ok(secret) = entry.get_secret()
+                    && !secret.is_empty()
+                {
+                    return Some(Zeroizing::new(secret));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+fn load_macos_chromium_secret(_def: &CookieBrowserDef) -> Option<Zeroizing<Vec<u8>>> {
+    None
 }
 
 fn webkit_utc_to_unix(expires_utc: i64) -> i64 {
@@ -1219,6 +1790,26 @@ fn read_chromium_cookies_db(
     profile_root: &Path,
     def: &CookieBrowserDef,
 ) -> Result<Vec<StoredCookie>, CaptureError> {
+    read_chromium_cookies_db_with_secret_loader(
+        db_path,
+        profile_root,
+        def,
+        load_linux_chromium_v11_secret,
+        load_macos_chromium_secret,
+    )
+}
+
+fn read_chromium_cookies_db_with_secret_loader<FL, FM>(
+    db_path: &Path,
+    profile_root: &Path,
+    def: &CookieBrowserDef,
+    linux_secret_loader: FL,
+    macos_secret_loader: FM,
+) -> Result<Vec<StoredCookie>, CaptureError>
+where
+    FL: Fn(&CookieBrowserDef) -> Option<Zeroizing<Vec<u8>>>,
+    FM: Fn(&CookieBrowserDef) -> Option<Zeroizing<Vec<u8>>>,
+{
     let copied = TempSqliteCopy::copy_from(db_path)?;
     let conn = Connection::open_with_flags(&copied.db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|e| CaptureError::Cookie(format!("Chromium SQLite open failed: {e}")))?;
@@ -1235,7 +1826,8 @@ fn read_chromium_cookies_db(
     } else {
         None
     };
-    let mut linux_v11_secret: Option<Option<Vec<u8>>> = None;
+    let mut linux_v11_secret: Option<Option<Zeroizing<Vec<u8>>>> = None;
+    let mut macos_v10_secret: Option<Option<Zeroizing<Vec<u8>>>> = None;
 
     let mut stmt = conn
         .prepare(
@@ -1267,29 +1859,61 @@ fn read_chromium_cookies_db(
         .map_err(|e| CaptureError::Cookie(format!("Chromium query iteration failed: {e}")))?;
 
     let mut out = Vec::new();
+    let mut decrypted_or_nonempty = 0usize;
     let mut failed_decrypt = 0usize;
+    let mut saw_v20 = 0usize;
+    let mut saw_v11 = 0usize;
+    let mut linux_v11_secret_missing = false;
+    let mut macos_secret_missing = false;
+
     for item in rows.flatten() {
         let (host_key, path, is_secure, is_http_only, expires_utc, name, value, encrypted) = item;
+        if value.is_empty() && encrypted.starts_with(b"v20") {
+            saw_v20 += 1;
+            failed_decrypt += 1;
+            continue;
+        }
+        let was_encrypted = value.is_empty() && !encrypted.is_empty();
         let final_val = if !value.is_empty() {
             Some(value)
         } else if encrypted.is_empty() {
             Some(String::new())
         } else if cfg!(windows) {
             if let Some(ref mk) = win_master_key {
-                decrypt_chromium_windows_gcm_value(&encrypted, mk, &host_key, meta_version)
+                decrypt_chromium_windows_gcm_value(&encrypted, mk.as_slice(), &host_key, meta_version)
             } else {
-                dpapi_unprotect(&encrypted)
-                    .and_then(|b| String::from_utf8(b).ok())
+                dpapi_unprotect(&encrypted).and_then(|b| String::from_utf8(b.to_vec()).ok())
+            }
+        } else if cfg!(target_os = "macos") {
+            if encrypted.starts_with(b"v10") {
+                let secret = macos_v10_secret
+                    .get_or_insert_with(|| macos_secret_loader(def))
+                    .as_deref();
+                match secret {
+                    Some(pw) => {
+                        decrypt_chromium_macos_value(&encrypted, pw, &host_key, meta_version)
+                    }
+                    None => {
+                        macos_secret_missing = true;
+                        None
+                    }
+                }
+            } else {
+                None
             }
         } else if encrypted.starts_with(b"v10") {
             decrypt_chromium_linux_value(&encrypted, b"peanuts", &host_key, meta_version)
         } else if encrypted.starts_with(b"v11") {
+            saw_v11 += 1;
             let secret = linux_v11_secret
-                .get_or_insert_with(|| load_linux_chromium_v11_secret(def))
+                .get_or_insert_with(|| linux_secret_loader(def))
                 .as_deref();
             match secret {
                 Some(pw) => decrypt_chromium_linux_value(&encrypted, pw, &host_key, meta_version),
-                None => decrypt_chromium_linux_value(&encrypted, b"peanuts", &host_key, meta_version),
+                None => {
+                    linux_v11_secret_missing = true;
+                    decrypt_chromium_linux_value(&encrypted, b"peanuts", &host_key, meta_version)
+                }
             }
         } else {
             None
@@ -1299,6 +1923,7 @@ fn read_chromium_cookies_db(
             failed_decrypt += 1;
             continue;
         };
+        let has_usable_value = !val.is_empty() || was_encrypted;
         let ck = StoredCookie {
             include_subdomains: host_key.starts_with('.'),
             domain: host_key,
@@ -1310,11 +1935,31 @@ fn read_chromium_cookies_db(
             value: val,
         };
         if let Some(clean) = ck.sanitized() {
+            if has_usable_value {
+                decrypted_or_nonempty += 1;
+            }
             out.push(clean);
         }
     }
 
-    if out.is_empty() && failed_decrypt > 0 {
+    if decrypted_or_nonempty == 0 && failed_decrypt > 0 {
+        if saw_v20 > 0 {
+            return Err(CaptureError::Cookie(
+                "Chrome/Edge/Brave on Windows encrypt cookies with App-Bound Encryption (v20), which external apps cannot decrypt. Use Firefox, export a cookies.txt file, or sign in via AetherDL's Capture Browser.".into(),
+            ));
+        }
+        if saw_v11 > 0 && linux_v11_secret_missing {
+            return Err(CaptureError::Cookie(format!(
+                "{} cookies are encrypted with Linux v11 keyring storage, but the Safe Storage secret could not be read from GNOME Keyring (Secret Service) or KDE KWallet. Unlock your desktop keyring, export a cookies.txt file, or sign in via AetherDL's Capture Browser.",
+                def.label
+            )));
+        }
+        if macos_secret_missing {
+            return Err(CaptureError::Cookie(format!(
+                "{} cookies could not be decrypted because the macOS Keychain Safe Storage secret was unavailable. Grant Keychain access, export a cookies.txt file, or sign in via AetherDL's Capture Browser.",
+                def.label
+            )));
+        }
         warn!(
             browser = def.id,
             failed_decrypt, "Chromium cookies present but could not be decrypted"
@@ -1578,5 +2223,326 @@ mod tests {
         assert_eq!(ch_cookies[0].name, "chr_ck");
         assert_eq!(ch_cookies[0].value, "plain_wal");
         drop(conn_ch);
+    }
+
+    #[test]
+    fn stored_cookie_debug_redacts_value() {
+        let ck = StoredCookie {
+            domain: ".secret-host.test".into(),
+            include_subdomains: true,
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            expires: 0,
+            name: "session_id".into(),
+            value: "SUPER_SECRET_COOKIE_TOKEN_987654".into(),
+        };
+        let dbg = format!("{ck:?}");
+        assert!(dbg.contains("session_id"), "cookie name should remain visible");
+        assert!(dbg.contains("<redacted>"), "cookie value must be redacted");
+        assert!(
+            !dbg.contains("SUPER_SECRET_COOKIE_TOKEN_987654"),
+            "cookie value MUST NEVER appear in Debug output: {dbg}"
+        );
+    }
+
+    #[test]
+    fn macos_browser_roots_and_1003_iter_cbc_decryption() {
+        let home = Path::new("/Users/tester");
+        assert_eq!(
+            candidate_browser_roots_macos(home, "chrome"),
+            vec![PathBuf::from(
+                "/Users/tester/Library/Application Support/Google/Chrome"
+            )]
+        );
+        assert_eq!(
+            candidate_browser_roots_macos(home, "chromium"),
+            vec![PathBuf::from(
+                "/Users/tester/Library/Application Support/Chromium"
+            )]
+        );
+        assert_eq!(
+            candidate_browser_roots_macos(home, "brave"),
+            vec![PathBuf::from(
+                "/Users/tester/Library/Application Support/BraveSoftware/Brave-Browser"
+            )]
+        );
+        assert_eq!(
+            candidate_browser_roots_macos(home, "edge"),
+            vec![PathBuf::from(
+                "/Users/tester/Library/Application Support/Microsoft Edge"
+            )]
+        );
+        assert_eq!(
+            candidate_browser_roots_macos(home, "vivaldi"),
+            vec![PathBuf::from(
+                "/Users/tester/Library/Application Support/Vivaldi"
+            )]
+        );
+        assert_eq!(
+            candidate_browser_roots_macos(home, "opera"),
+            vec![PathBuf::from(
+                "/Users/tester/Library/Application Support/com.operasoftware.Opera"
+            )]
+        );
+        assert_eq!(
+            candidate_browser_roots_macos(home, "firefox"),
+            vec![PathBuf::from(
+                "/Users/tester/Library/Application Support/Firefox/Profiles"
+            )]
+        );
+        assert_eq!(
+            candidate_browser_roots_macos(home, "librewolf"),
+            vec![PathBuf::from(
+                "/Users/tester/Library/Application Support/LibreWolf/Profiles"
+            )]
+        );
+        assert_eq!(
+            candidate_browser_roots_macos(home, "waterfox"),
+            vec![PathBuf::from(
+                "/Users/tester/Library/Application Support/Waterfox/Profiles"
+            )]
+        );
+
+        let pw = b"macos-keychain-safe-storage-secret";
+        let mac_key = derive_chromium_macos_key(pw);
+        let linux_key = derive_chromium_linux_key(pw);
+        assert_ne!(
+            mac_key, linux_key,
+            "macOS 1003-iteration key must differ from Linux 1-iteration key"
+        );
+
+        let host_key = ".macos-test.example";
+        let secret_val = b"mac_cookie_value_42";
+        let mut plain_v24 = Sha256::digest(host_key.as_bytes()).to_vec();
+        plain_v24.extend_from_slice(secret_val);
+        let iv = [b' '; 16];
+        let mut buf = vec![0u8; plain_v24.len() + 16];
+        buf[..plain_v24.len()].copy_from_slice(&plain_v24);
+        let ct = cbc::Encryptor::<Aes128>::new(&mac_key.into(), &iv.into())
+            .encrypt_padded::<Pkcs7>(&mut buf, plain_v24.len())
+            .unwrap();
+        let mut blob_v10 = b"v10".to_vec();
+        blob_v10.extend_from_slice(ct);
+
+        assert_eq!(
+            decrypt_chromium_macos_value(&blob_v10, pw, host_key, 24).as_deref(),
+            Some("mac_cookie_value_42")
+        );
+        // Linux 1-iter key must NOT decrypt macOS 1003-iter cookie
+        assert!(decrypt_chromium_linux_value(&blob_v10, pw, host_key, 24).is_none());
+    }
+
+    #[test]
+    fn chromium_v20_and_linux_v11_errors_and_sharing_violation_diagnostics() {
+        let chrome_def = COOKIE_BROWSER_DEFS
+            .iter()
+            .find(|d| d.id == "chrome")
+            .unwrap();
+
+        // 1. Windows v20 App-Bound Encryption returns actionable error instead of Ok(vec![])
+        let dir_v20 = tempdir().unwrap();
+        let db_v20 = dir_v20.path().join("Cookies");
+        let conn = Connection::open(&db_v20).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT, value TEXT);
+             INSERT INTO meta VALUES ('version', '24');
+             CREATE TABLE cookies (host_key TEXT, path TEXT, is_secure INTEGER, is_httponly INTEGER, expires_utc INTEGER, name TEXT, value TEXT, encrypted_value BLOB);",
+        )
+        .unwrap();
+        let mut v20_blob = b"v20".to_vec();
+        v20_blob.extend_from_slice(&[0xABu8; 48]);
+        conn.execute(
+            "INSERT INTO cookies VALUES ('.example.com', '/', 1, 1, 0, 'sid', '', ?1)",
+            rusqlite::params![v20_blob],
+        )
+        .unwrap();
+        drop(conn);
+
+        let err_v20 = read_chromium_cookies_db_with_secret_loader(
+            &db_v20,
+            dir_v20.path(),
+            chrome_def,
+            |_| None,
+            |_| None,
+        )
+        .unwrap_err();
+        let msg_v20 = err_v20.to_string();
+        assert!(
+            msg_v20.contains("App-Bound Encryption (v20)"),
+            "expected v20 diagnostic, got: {msg_v20}"
+        );
+
+        // 1b. An unrelated empty-value cookie MUST NOT suppress v20 / v11 / Keychain errors!
+        {
+            let conn = Connection::open(&db_v20).unwrap();
+            conn.execute(
+                "INSERT INTO cookies VALUES ('.empty.example', '/', 0, 0, 0, 'empty_flag', '', X'')",
+                [],
+            )
+            .unwrap();
+        }
+        let err_v20_with_empty = read_chromium_cookies_db_with_secret_loader(
+            &db_v20,
+            dir_v20.path(),
+            chrome_def,
+            |_| None,
+            |_| None,
+        )
+        .unwrap_err();
+        assert!(
+            err_v20_with_empty
+                .to_string()
+                .contains("App-Bound Encryption (v20)"),
+            "empty-value cookie must NOT hide v20 diagnostic, got: {err_v20_with_empty}"
+        );
+
+        // 2. Sharing violation (WinError 32) returns actionable browser-locked diagnostic
+        let io_err = std::io::Error::from_raw_os_error(32);
+        let lock_err = classify_cookie_copy_error(&db_v20, &io_err);
+        let lock_msg = lock_err.to_string();
+        assert!(
+            lock_msg.contains("locked by the running browser") && lock_msg.contains("32"),
+            "expected sharing violation diagnostic, got: {lock_msg}"
+        );
+
+        // 3. Linux v11 keyring failure vs successful secret loader
+        #[cfg(target_os = "linux")]
+        {
+            let dir_v11 = tempdir().unwrap();
+            let db_v11 = dir_v11.path().join("Cookies");
+            let conn11 = Connection::open(&db_v11).unwrap();
+            conn11
+                .execute_batch(
+                    "CREATE TABLE meta (key TEXT, value TEXT);
+                     INSERT INTO meta VALUES ('version', '24');
+                     CREATE TABLE cookies (host_key TEXT, path TEXT, is_secure INTEGER, is_httponly INTEGER, expires_utc INTEGER, name TEXT, value TEXT, encrypted_value BLOB);",
+                )
+                .unwrap();
+            let host_key = ".v11-test.example";
+            let secret_pw = b"real-gnome-keyring-v11-password";
+            let key = derive_chromium_linux_key(secret_pw);
+            let mut plain = Sha256::digest(host_key.as_bytes()).to_vec();
+            plain.extend_from_slice(b"decrypted_v11_cookie");
+            let iv = [b' '; 16];
+            let mut buf = vec![0u8; plain.len() + 16];
+            buf[..plain.len()].copy_from_slice(&plain);
+            let ct = cbc::Encryptor::<Aes128>::new(&key.into(), &iv.into())
+                .encrypt_padded::<Pkcs7>(&mut buf, plain.len())
+                .unwrap();
+            let mut blob_v11 = b"v11".to_vec();
+            blob_v11.extend_from_slice(ct);
+            conn11
+                .execute(
+                    "INSERT INTO cookies VALUES (?1, '/', 1, 1, 0, 'auth', '', ?2)",
+                    rusqlite::params![host_key, blob_v11],
+                )
+                .unwrap();
+            drop(conn11);
+
+            // Missing keyring secret -> actionable GNOME Keyring / KWallet error (even with an empty cookie present)
+            {
+                let conn11_empty = Connection::open(&db_v11).unwrap();
+                conn11_empty
+                    .execute(
+                        "INSERT INTO cookies VALUES ('.empty-v11.example', '/', 0, 0, 0, 'flag', '', X'')",
+                        [],
+                    )
+                    .unwrap();
+            }
+            let err_v11 = read_chromium_cookies_db_with_secret_loader(
+                &db_v11,
+                dir_v11.path(),
+                chrome_def,
+                |_| None,
+                |_| None,
+            )
+            .unwrap_err();
+            let msg_v11 = err_v11.to_string();
+            assert!(
+                msg_v11.contains("GNOME Keyring") && msg_v11.contains("KWallet"),
+                "expected GNOME Keyring / KWallet diagnostic even with empty-value cookie, got: {msg_v11}"
+            );
+
+            // Provided keyring secret -> decrypts cleanly
+            let ok_v11 = read_chromium_cookies_db_with_secret_loader(
+                &db_v11,
+                dir_v11.path(),
+                chrome_def,
+                |_| Some(Zeroizing::new(secret_pw.to_vec())),
+                |_| None,
+            )
+            .unwrap();
+            assert_eq!(ok_v11.len(), 2);
+            let decrypted_auth = ok_v11.iter().find(|c| c.name == "auth").unwrap();
+            assert_eq!(decrypted_auth.value, "decrypted_v11_cookie");
+
+            // Verify SecretServiceSecret zvariant signature matches Freedesktop `(oayays)`
+            use zbus::zvariant::Type;
+            assert_eq!(
+                linux_secret::SecretServiceSecret::SIGNATURE.to_string(),
+                "(oayays)"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_cookie_cache_hits_invalidates_on_change_and_clears() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        clear_browser_cookie_cache();
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("cookies.sqlite");
+        fs::write(&db_path, b"db-v1").unwrap();
+
+        let calls = AtomicUsize::new(0);
+        let mk_cookie = |val: &str| StoredCookie {
+            domain: ".cache.example".into(),
+            include_subdomains: true,
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            expires: 0,
+            name: "tok".into(),
+            value: val.into(),
+        };
+
+        // 1st call -> cache miss
+        let c1 = load_cached_or_extract("firefox-test", &db_path, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![mk_cookie("v1")])
+        })
+        .unwrap();
+        assert_eq!(c1[0].value, "v1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2nd call on unchanged file -> cache hit (extractor NOT invoked)
+        let c2 = load_cached_or_extract("firefox-test", &db_path, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![mk_cookie("should-not-run")])
+        })
+        .unwrap();
+        assert_eq!(c2[0].value, "v1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // File content/size changes -> fingerprint changes -> cache miss
+        fs::write(&db_path, b"db-v2-longer-payload").unwrap();
+        let c3 = load_cached_or_extract("firefox-test", &db_path, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![mk_cookie("v2")])
+        })
+        .unwrap();
+        assert_eq!(c3[0].value, "v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Explicit cache clear forces re-read even when file is unchanged
+        clear_browser_cookie_cache();
+        let c4 = load_cached_or_extract("firefox-test", &db_path, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![mk_cookie("v3")])
+        })
+        .unwrap();
+        assert_eq!(c4[0].value, "v3");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

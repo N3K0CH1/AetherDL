@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use aether_core::models::AppSettings;
 use aether_core::platform::{
-    configure_async_background_command, kill_process_tree, spawn_async_command_retry_busy,
+    configure_async_background_command, kill_process_tree, kill_process_tree_async,
+    spawn_async_command_retry_busy,
 };
 use aether_core::quotas::QuotaTracker;
 use aether_core::security::redact_proxy_secrets;
@@ -26,7 +27,10 @@ use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::client::{build_http_client, send_with_redirects, HttpClientConfig};
+use crate::client::{
+    clear_chrome_tls_hosts, clear_dns_cache, clear_http_client_pool, get_or_build_http_client,
+    send_with_redirects, HttpClientConfig,
+};
 use crate::{CancelToken, RECONNECT_MIN_INTERVAL_SECONDS};
 
 const DEFAULT_IP_PROBES: &[&str] = &[
@@ -48,6 +52,7 @@ pub type ListActiveTransfersFn =
 pub type TransferActionFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type TransferRunningFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type ResumeTransfersFn = Arc<dyn Fn(&[String]) + Send + Sync>;
+pub type AlwaysProxyCheckFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Callbacks allowing `ReconnectCoordinator` to inspect and gate active transfers
 /// without tight coupling to `DownloadManager`.
@@ -61,6 +66,8 @@ pub struct ReconnectHooks {
     pub is_transfer_running: TransferRunningFn,
     /// Re-queue temporarily paused transfers once reconnect completes.
     pub resume_transfers: ResumeTransfersFn,
+    /// Optional live check returning `true` if the user enabled `always_proxy` mode mid-wait.
+    pub is_always_proxy: Option<AlwaysProxyCheckFn>,
 }
 
 impl Default for ReconnectHooks {
@@ -70,6 +77,7 @@ impl Default for ReconnectHooks {
             pause_transfer: Arc::new(|_| {}),
             is_transfer_running: Arc::new(|_| false),
             resume_transfers: Arc::new(|_| {}),
+            is_always_proxy: None,
         }
     }
 }
@@ -232,7 +240,24 @@ impl ReconnectCoordinator {
         settings: &AppSettings,
         probe_url_override: Option<&str>,
     ) -> String {
-        if settings.proxy_mode.eq_ignore_ascii_case("always_proxy") {
+        Self::probe_direct_ip_guarded(settings, probe_url_override, None, None, None).await
+    }
+
+    async fn probe_direct_ip_guarded(
+        settings: &AppSettings,
+        probe_url_override: Option<&str>,
+        hooks: Option<&ReconnectHooks>,
+        cancel_token: Option<&CancelToken>,
+        shutdown_token: Option<&CancelToken>,
+    ) -> String {
+        let is_always_proxy_fn = hooks.and_then(|h| h.is_always_proxy.as_ref());
+        let aborted_now = || {
+            settings.proxy_mode.eq_ignore_ascii_case("always_proxy")
+                || is_always_proxy_fn.is_some_and(|f| f())
+                || cancel_token.is_some_and(|c| c.load(Ordering::Relaxed))
+                || shutdown_token.is_some_and(|s| s.load(Ordering::Relaxed))
+        };
+        if aborted_now() {
             return String::new();
         }
         let candidates: Vec<&str> = match probe_url_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -241,22 +266,36 @@ impl ReconnectCoordinator {
         };
 
         for target in candidates {
+            if aborted_now() {
+                return String::new();
+            }
             let mut cfg = HttpClientConfig::for_target(target, None, None);
             cfg.connect_timeout = Duration::from_secs(4);
             cfg.read_timeout = Some(Duration::from_secs(6));
             cfg.timeout = Some(Duration::from_secs(6));
             cfg.identity_encoding = false;
             cfg.trust_env_proxy = false;
-            let Ok(client) = build_http_client(&cfg) else {
+            let Ok(client) = get_or_build_http_client(&cfg) else {
                 continue;
             };
             let mut hdrs = HashMap::new();
             hdrs.insert("Accept".into(), "application/json, text/plain;q=0.9".into());
-            let Ok(rr) = send_with_redirects(&client, Method::GET, target, &hdrs, false, None, None)
-                .await
+            let Some(send_res) = race_with_stop_or_always_proxy(
+                send_with_redirects(&client, Method::GET, target, &hdrs, false, None, None),
+                cancel_token,
+                shutdown_token,
+                is_always_proxy_fn,
+            )
+            .await
             else {
+                return String::new();
+            };
+            let Ok(rr) = send_res else {
                 continue;
             };
+            if aborted_now() {
+                return String::new();
+            }
             if rr.response.status().as_u16() >= 400 {
                 continue;
             }
@@ -270,9 +309,22 @@ impl ReconnectCoordinator {
             if ctype.contains("text/html") || ctype.contains("xhtml") {
                 continue;
             }
-            let Ok(body) = rr.response.text().await else {
+            let Some(body_res) = race_with_stop_or_always_proxy(
+                rr.response.text(),
+                cancel_token,
+                shutdown_token,
+                is_always_proxy_fn,
+            )
+            .await
+            else {
+                return String::new();
+            };
+            let Ok(body) = body_res else {
                 continue;
             };
+            if aborted_now() {
+                return String::new();
+            }
             if let Some(ip) = parse_strict_ip_response(&body) {
                 return ip;
             }
@@ -297,14 +349,27 @@ impl ReconnectCoordinator {
         let is_stopped = || {
             cancel_token.load(Ordering::Relaxed) || shutdown_token.load(Ordering::Relaxed)
         };
+        let is_always_proxy_now = || {
+            settings.proxy_mode.eq_ignore_ascii_case("always_proxy")
+                || hooks.is_always_proxy.as_ref().is_some_and(|f| f())
+        };
         let entry_gen = self.success_gen.load(Ordering::Acquire);
 
         let mut waiter_guard = WaiterGuard::new(&self.state, trigger_download_id);
 
-        // Interruptible lock acquisition so cancel/pause never hangs waiting on a peer's reconnect
+        // Interruptible lock acquisition so cancel/pause or live always_proxy switch never hangs
         let guard = loop {
             if let Ok(g) = self.exec_lock.try_lock() {
                 break g;
+            }
+            if is_always_proxy_now() {
+                drop(waiter_guard);
+                return ReconnectResult {
+                    ok: false,
+                    old_ip: String::new(),
+                    new_ip: String::new(),
+                    message: "Reconnect skipped in Always Proxy mode".into(),
+                };
             }
             if is_stopped() {
                 drop(waiter_guard);
@@ -315,10 +380,29 @@ impl ReconnectCoordinator {
                     message: "Reconnect cancelled".into(),
                 };
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         };
 
         waiter_guard.disarm();
+
+        if is_always_proxy_now() {
+            drop(guard);
+            return ReconnectResult {
+                ok: false,
+                old_ip: String::new(),
+                new_ip: String::new(),
+                message: "Reconnect skipped in Always Proxy mode".into(),
+            };
+        }
+        if is_stopped() {
+            drop(guard);
+            return ReconnectResult {
+                ok: false,
+                old_ip: String::new(),
+                new_ip: String::new(),
+                message: "Reconnect cancelled".into(),
+            };
+        }
 
         if !manual_test && self.success_gen.load(Ordering::Acquire) != entry_gen
             && let Some(last) = self.state.lock().last_ok.clone()
@@ -363,6 +447,10 @@ impl ReconnectCoordinator {
         let is_stopped = || {
             cancel_token.load(Ordering::Relaxed) || shutdown_token.load(Ordering::Relaxed)
         };
+        let is_always_proxy_now = || {
+            settings.proxy_mode.eq_ignore_ascii_case("always_proxy")
+                || hooks.is_always_proxy.as_ref().is_some_and(|f| f())
+        };
 
         let cmd = settings.reconnect_command.trim();
         if cmd.is_empty() {
@@ -375,7 +463,7 @@ impl ReconnectCoordinator {
         }
 
         // Never run direct reconnect under `always_proxy` mode!
-        if settings.proxy_mode.eq_ignore_ascii_case("always_proxy") {
+        if is_always_proxy_now() {
             return ReconnectResult {
                 ok: false,
                 old_ip: String::new(),
@@ -424,6 +512,14 @@ impl ReconnectCoordinator {
 
         if !manual_test {
             loop {
+                if is_always_proxy_now() {
+                    return ReconnectResult {
+                        ok: false,
+                        old_ip: String::new(),
+                        new_ip: String::new(),
+                        message: "Reconnect aborted (switched to Always Proxy mode)".into(),
+                    };
+                }
                 if is_stopped() {
                     return ReconnectResult {
                         ok: false,
@@ -440,12 +536,12 @@ impl ReconnectCoordinator {
                     if non_resumable.is_empty() && resumable.is_empty() {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
 
                 if !non_resumable.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
 
@@ -457,20 +553,55 @@ impl ReconnectCoordinator {
                         (hooks.pause_transfer)(rid);
                     }
                     let unwind_deadline = Instant::now() + Duration::from_secs(3);
-                    while Instant::now() < unwind_deadline && !is_stopped() {
+                    while Instant::now() < unwind_deadline
+                        && !is_stopped()
+                        && !is_always_proxy_now()
+                    {
                         if !resumable.iter().any(|rid| (hooks.is_transfer_running)(rid)) {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if is_always_proxy_now() {
+                        return ReconnectResult {
+                            ok: false,
+                            old_ip: String::new(),
+                            new_ip: String::new(),
+                            message: "Reconnect aborted (switched to Always Proxy mode)".into(),
+                        };
                     }
                 }
                 break;
             }
         }
 
-        let old_ip = Self::probe_direct_ip(settings, probe_url_override).await;
+        if is_always_proxy_now() {
+            return ReconnectResult {
+                ok: false,
+                old_ip: String::new(),
+                new_ip: String::new(),
+                message: "Reconnect aborted (switched to Always Proxy mode)".into(),
+            };
+        }
+
+        let old_ip = Self::probe_direct_ip_guarded(
+            settings,
+            probe_url_override,
+            Some(hooks),
+            Some(cancel_token),
+            Some(shutdown_token),
+        )
+        .await;
         if !manual_test {
             self.state.lock().last_auto_mono = Some(Instant::now());
+        }
+        if is_always_proxy_now() {
+            return ReconnectResult {
+                ok: false,
+                old_ip,
+                new_ip: String::new(),
+                message: "Reconnect aborted (switched to Always Proxy mode)".into(),
+            };
         }
         if is_stopped() {
             return ReconnectResult {
@@ -522,8 +653,25 @@ impl ReconnectCoordinator {
         let deadline = Instant::now() + cmd_timeout;
 
         let exit_status = loop {
+            if is_always_proxy_now() {
+                kill_process_tree_async(pid).await;
+                pending_guard.active_child_pid = None;
+                let _ = child.wait().await;
+                if let Some(t) = stdout_task {
+                    t.abort();
+                }
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
+                return ReconnectResult {
+                    ok: false,
+                    old_ip,
+                    new_ip: String::new(),
+                    message: "Reconnect aborted (switched to Always Proxy mode)".into(),
+                };
+            }
             if is_stopped() {
-                kill_process_tree(pid);
+                kill_process_tree_async(pid).await;
                 pending_guard.active_child_pid = None;
                 let _ = child.wait().await;
                 if let Some(t) = stdout_task {
@@ -546,7 +694,7 @@ impl ReconnectCoordinator {
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        kill_process_tree(pid);
+                        kill_process_tree_async(pid).await;
                         pending_guard.active_child_pid = None;
                         let _ = child.wait().await;
                         if let Some(t) = stdout_task {
@@ -565,10 +713,10 @@ impl ReconnectCoordinator {
                             ),
                         };
                     }
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 Err(e) => {
-                    kill_process_tree(pid);
+                    kill_process_tree_async(pid).await;
                     pending_guard.active_child_pid = None;
                     if let Some(t) = stdout_task {
                         t.abort();
@@ -630,6 +778,14 @@ impl ReconnectCoordinator {
         // Poll for IP rotation (default 6 x 1s)
         let mut new_ip = String::new();
         for p_idx in 0..poll_attempts {
+            if is_always_proxy_now() {
+                return ReconnectResult {
+                    ok: false,
+                    old_ip,
+                    new_ip: String::new(),
+                    message: "Reconnect aborted (switched to Always Proxy mode)".into(),
+                };
+            }
             if is_stopped() {
                 return ReconnectResult {
                     ok: false,
@@ -638,7 +794,14 @@ impl ReconnectCoordinator {
                     message: "Reconnect cancelled".into(),
                 };
             }
-            let cand = Self::probe_direct_ip(settings, probe_url_override).await;
+            let cand = Self::probe_direct_ip_guarded(
+                settings,
+                probe_url_override,
+                Some(hooks),
+                Some(cancel_token),
+                Some(shutdown_token),
+            )
+            .await;
             if !cand.is_empty() {
                 new_ip = cand;
                 if new_ip != old_ip {
@@ -647,14 +810,17 @@ impl ReconnectCoordinator {
             }
             if p_idx + 1 < poll_attempts {
                 let sleep_end = Instant::now() + poll_interval;
-                while Instant::now() < sleep_end && !is_stopped() {
+                while Instant::now() < sleep_end && !is_stopped() && !is_always_proxy_now() {
                     let rem = sleep_end.saturating_duration_since(Instant::now());
-                    tokio::time::sleep(rem.min(Duration::from_millis(100))).await;
+                    tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
                 }
             }
         }
 
         if !new_ip.is_empty() && new_ip != old_ip {
+            clear_dns_cache();
+            clear_chrome_tls_hosts();
+            clear_http_client_pool();
             quotas.clear_direct_ip_scoped_cooldowns();
             let msg = format!(
                 "Reconnected successfully ({} -> {new_ip})",
@@ -683,6 +849,62 @@ impl ReconnectCoordinator {
             old_ip,
             new_ip,
             message: fail_msg,
+        }
+    }
+}
+
+async fn race_with_stop_or_always_proxy<F, T>(
+    fut: F,
+    cancel_token: Option<&CancelToken>,
+    shutdown_token: Option<&CancelToken>,
+    is_always_proxy: Option<&AlwaysProxyCheckFn>,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let stopped_now = || {
+        cancel_token.is_some_and(|c| c.load(Ordering::Relaxed))
+            || shutdown_token.is_some_and(|s| s.load(Ordering::Relaxed))
+            || is_always_proxy.is_some_and(|f| f())
+    };
+    if stopped_now() {
+        return None;
+    }
+    let dummy_cancel = Arc::new(AtomicBool::new(false));
+    let dummy_shutdown = Arc::new(AtomicBool::new(false));
+    let c_tok = cancel_token.unwrap_or(&dummy_cancel);
+    let s_tok = shutdown_token.unwrap_or(&dummy_shutdown);
+    let ap_flag = Arc::new(AtomicBool::new(false));
+    let watcher = async {
+        if let Some(ap_fn) = is_always_proxy {
+            loop {
+                if ap_fn() {
+                    ap_flag.store(true, Ordering::Release);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        } else {
+            std::future::pending::<()>().await
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = watcher => None,
+        res = crate::http_engine::wait_or_cancel(
+            fut,
+            None,
+            c_tok,
+            s_tok,
+            None,
+            None,
+            Some(&ap_flag),
+        ) => match res {
+            crate::http_engine::StopOrTimeout::Ready(v) => {
+                if stopped_now() { None } else { Some(v) }
+            }
+            crate::http_engine::StopOrTimeout::Stopped
+            | crate::http_engine::StopOrTimeout::TimedOut => None,
         }
     }
 }
@@ -842,6 +1064,7 @@ mod tests {
             resume_transfers: Arc::new(move |ids| {
                 resumed_cb.lock().extend(ids.iter().cloned());
             }),
+            is_always_proxy: None,
         };
         let s = AppSettings {
             proxy_mode: "off".into(),
@@ -893,5 +1116,227 @@ mod tests {
                 res.message
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reconnect_aborts_immediately_on_live_always_proxy_switch_and_clears_caches_on_rotation()
+    {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("r_live.db")).unwrap());
+        let quotas = QuotaTracker::new(db);
+
+        // 1. Live `is_always_proxy` flip during `wait_for_active` aborts immediately without running command!
+        let coord_wait = Arc::new(ReconnectCoordinator::new());
+        let live_ap = Arc::new(AtomicBool::new(false));
+        let live_ap_cb = live_ap.clone();
+        let marker_file = dir.path().join("must_not_exist.txt");
+        let cmd_str = format!("echo ran > '{}'", marker_file.display());
+        let hooks = ReconnectHooks {
+            list_active_transfers: Arc::new(|_, _| (vec!["dl_active".into()], Vec::new())),
+            pause_transfer: Arc::new(|_| {}),
+            is_transfer_running: Arc::new(|_| false),
+            resume_transfers: Arc::new(|_| {}),
+            is_always_proxy: Some(Arc::new(move || live_ap_cb.load(Ordering::SeqCst))),
+        };
+        let s_wait = AppSettings {
+            proxy_mode: "off".into(),
+            reconnect_enabled: true,
+            reconnect_wait_for_active: true,
+            reconnect_command: cmd_str,
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let live_ap_flip = live_ap.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            live_ap_flip.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let aborted = coord_wait
+            .try_reconnect(&s_wait, &quotas, &hooks, "trig", &cancel, &shutdown, false, None)
+            .await;
+        assert!(!aborted.ok);
+        assert!(
+            aborted.message.to_ascii_lowercase().contains("always proxy"),
+            "expected always-proxy abort message, got: {}",
+            aborted.message
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            !marker_file.exists(),
+            "reconnect command must never execute after live always_proxy switch"
+        );
+
+        // 2. Verified IP rotation clears DNS cache and Chrome-TLS host cache!
+        crate::client::mark_chrome_tls_host("reconnect-cache-check.example");
+        crate::client::seed_dns_cache_entry_for_test(
+            "reconnect-cache-check.example",
+            "93.184.216.34".parse().unwrap(),
+        );
+        assert!(crate::client::is_chrome_tls_host("reconnect-cache-check.example"));
+        assert!(crate::client::dns_cache_contains_for_test("reconnect-cache-check.example"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let ip = if n == 0 { "198.51.100.11" } else { "203.0.113.88" };
+                let body = format!(r#"{{"ip":"{ip}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let coord_rot = ReconnectCoordinator::new();
+        coord_rot.configure_timings(3, Duration::from_millis(15), Duration::from_secs(5));
+        let s_rot = AppSettings {
+            proxy_mode: "off".into(),
+            reconnect_enabled: true,
+            reconnect_command: if cfg!(windows) { "exit /b 0" } else { "true" }.into(),
+            ..Default::default()
+        };
+        let rot_res = coord_rot
+            .try_reconnect(
+                &s_rot,
+                &quotas,
+                &ReconnectHooks::default(),
+                "dl_rot",
+                &cancel,
+                &shutdown,
+                false,
+                Some(&format!("http://127.0.0.1:{port}/ip")),
+            )
+            .await;
+        assert!(rot_res.ok, "expected rotation ok, got: {:?}", rot_res);
+        assert!(
+            !crate::client::is_chrome_tls_host("reconnect-cache-check.example"),
+            "verified IP rotation must clear Chrome-TLS host cache"
+        );
+        assert!(
+            !crate::client::dns_cache_contains_for_test("reconnect-cache-check.example"),
+            "verified IP rotation must clear DNS cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_always_proxy_switch_kills_running_reconnect_child_and_aborts_stalling_probe() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("r_child_ap.db")).unwrap());
+        let quotas = QuotaTracker::new(db);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // 1. Live always_proxy flip during direct IP probe aborts stalling probe immediately
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = stall_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(sock);
+            }
+        });
+        let probe_ap = Arc::new(AtomicBool::new(false));
+        let probe_ap_cb = Arc::clone(&probe_ap);
+        let probe_hooks = ReconnectHooks {
+            is_always_proxy: Some(Arc::new(move || probe_ap_cb.load(Ordering::SeqCst))),
+            ..Default::default()
+        };
+        let probe_ap_flip = Arc::clone(&probe_ap);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            probe_ap_flip.store(true, Ordering::SeqCst);
+        });
+        let probe_start = Instant::now();
+        let ip = ReconnectCoordinator::probe_direct_ip_guarded(
+            &AppSettings::default(),
+            Some(&format!("http://127.0.0.1:{stall_port}/stall")),
+            Some(&probe_hooks),
+            Some(&cancel),
+            Some(&shutdown),
+        )
+        .await;
+        assert!(ip.is_empty(), "aborted probe must return empty IP");
+        assert!(
+            probe_start.elapsed() < Duration::from_secs(2),
+            "live always_proxy flip must abort stalling IP probe quickly, took {:?}",
+            probe_start.elapsed()
+        );
+
+        // 2. Live always_proxy flip while reconnect subprocess is running kills child and aborts
+        let ip_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ip_port = ip_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = ip_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"ip":"198.51.100.77"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let child_ap = Arc::new(AtomicBool::new(false));
+        let child_ap_cb = Arc::clone(&child_ap);
+        let child_hooks = ReconnectHooks {
+            is_always_proxy: Some(Arc::new(move || child_ap_cb.load(Ordering::SeqCst))),
+            ..Default::default()
+        };
+        let child_ap_flip = Arc::clone(&child_ap);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            child_ap_flip.store(true, Ordering::SeqCst);
+        });
+
+        let coord = ReconnectCoordinator::new();
+        coord.configure_timings(1, Duration::from_millis(20), Duration::from_secs(30));
+        let s_cmd = AppSettings {
+            proxy_mode: "off".into(),
+            reconnect_enabled: true,
+            reconnect_command: if cfg!(windows) {
+                "ping -n 30 127.0.0.1 >nul".into()
+            } else {
+                "sleep 30".into()
+            },
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let res = coord
+            .try_reconnect(
+                &s_cmd,
+                &quotas,
+                &child_hooks,
+                "dl_child_ap",
+                &cancel,
+                &shutdown,
+                false,
+                Some(&format!("http://127.0.0.1:{ip_port}/ip")),
+            )
+            .await;
+        assert!(!res.ok);
+        assert!(
+            res.message.to_ascii_lowercase().contains("always proxy"),
+            "expected always-proxy abort message during child wait, got: {}",
+            res.message
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "live always_proxy flip must kill reconnect child quickly instead of waiting 30s, took {:?}",
+            started.elapsed()
+        );
     }
 }

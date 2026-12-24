@@ -7,9 +7,11 @@
 //! `Sec-Fetch-Site` headers, HTTP probing (`HEAD` -> `Range: bytes=0-0` -> `GET`),
 //! anti-bot challenge detection, and Chrome-TLS host TTL cache.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aether_core::proxy::normalize_proxy_url;
@@ -25,13 +27,20 @@ use http::{Method, StatusCode};
 use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
+use wreq::tls::trust::{CertStore, Certificate};
 use wreq_util::{Emulation, Platform, Profile};
 
 use crate::{NetError, NetResult, DEFAULT_USER_AGENT, MAX_REDIRECT_HOPS};
 
 const CHROME_TLS_CACHE_DEFAULT_TTL_SECS: u64 = 1800;
 const CHROME_TLS_CACHE_CAP: usize = 128;
+const DNS_CACHE_CAP: usize = 512;
+const DNS_POSITIVE_TTL: Duration = Duration::from_secs(60);
+const DNS_NEGATIVE_TTL: Duration = Duration::from_secs(1);
+const CLIENT_POOL_CAP: usize = 64;
 
 const NAV_ONLY_HEADER_KEYS: &[&str] = &[
     "sec-fetch-user",
@@ -148,8 +157,8 @@ pub fn clear_chrome_tls_hosts() {
 
 // ── Client Builder Configuration ───────────────────────────────────────────────────────────
 
-/// Builder configuration for constructing an SSRF-safe, Chrome 136 TLS impersonating `wreq::Client`.
-#[derive(Debug, Clone)]
+/// Builder configuration for constructing an SSRF-safe, browser-TLS impersonating `wreq::Client`.
+#[derive(Clone)]
 pub struct HttpClientConfig {
     pub proxy_url: Option<String>,
     pub local_address: Option<String>,
@@ -160,6 +169,35 @@ pub struct HttpClientConfig {
     pub identity_encoding: bool,
     pub pool_max_idle_per_host: usize,
     pub trust_env_proxy: bool,
+    /// When `true`, force strictly HTTP/1.1 (`http1_only()` + `http2(false)` on TLS emulation)
+    /// so parallel multi-chunk workers open genuinely independent TCP sockets instead of
+    /// multiplexing onto a single HTTP/2 connection.
+    pub force_http1: bool,
+    /// Optional `User-Agent` hint used to infer the matching browser TLS profile
+    /// (`Profile::Safari18` for Safari UAs without Chrome/Chromium; `Profile::Chrome136` otherwise).
+    pub user_agent: Option<String>,
+}
+
+impl fmt::Debug for HttpClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_proxy = self
+            .proxy_url
+            .as_deref()
+            .map(|p| redact_proxy_secrets(p, &[]));
+        f.debug_struct("HttpClientConfig")
+            .field("proxy_url", &safe_proxy)
+            .field("local_address", &self.local_address)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("timeout", &self.timeout)
+            .field("chrome_tls", &self.chrome_tls)
+            .field("identity_encoding", &self.identity_encoding)
+            .field("pool_max_idle_per_host", &self.pool_max_idle_per_host)
+            .field("trust_env_proxy", &self.trust_env_proxy)
+            .field("force_http1", &self.force_http1)
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
 }
 
 impl Default for HttpClientConfig {
@@ -174,6 +212,8 @@ impl Default for HttpClientConfig {
             identity_encoding: true,
             pool_max_idle_per_host: 32,
             trust_env_proxy: false,
+            force_http1: false,
+            user_agent: None,
         }
     }
 }
@@ -203,9 +243,214 @@ impl HttpClientConfig {
     }
 }
 
-/// Custom `wreq::dns::Resolve` implementation that eliminates DNS-rebinding TOCTOU by
-/// validating every resolved IP address at connection time and failing closed on lookup
-/// errors, empty results, or internal/private IPs for non-loopback hostnames.
+/// Infer the appropriate `wreq_util::Profile` from an optional `User-Agent` header.
+///
+/// Safari UAs (containing `Safari/` without `Chrome/`, `Chromium/`, `CriOS/`, `Edg/`, `OPR/`,
+/// `Firefox/`, or `FxiOS/`) map to `Profile::Safari18`; all other UAs default to
+/// `Profile::Chrome136`.
+pub fn infer_tls_profile(user_agent: Option<&str>) -> Profile {
+    let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Profile::Chrome136;
+    };
+    let low = ua.to_ascii_lowercase();
+    let is_safari = low.contains("safari/")
+        && !low.contains("chrome/")
+        && !low.contains("chromium/")
+        && !low.contains("crios/")
+        && !low.contains("edg/")
+        && !low.contains("edga/")
+        && !low.contains("edgios/")
+        && !low.contains("opr/")
+        && !low.contains("firefox/")
+        && !low.contains("fxios/");
+    if is_safari {
+        Profile::Safari18
+    } else {
+        Profile::Chrome136
+    }
+}
+
+fn tls_profile_tag(chrome_tls: bool, user_agent: Option<&str>) -> &'static str {
+    if !chrome_tls {
+        return "none";
+    }
+    match infer_tls_profile(user_agent) {
+        Profile::Safari18 => "safari18",
+        _ => "chrome136",
+    }
+}
+
+// ── Single-Flight 60s Positive / 1s Negative Bounded LRU DNS Cache ─────────────────────────
+
+#[derive(Clone)]
+enum DnsCacheOutcome {
+    Positive(Vec<IpAddr>),
+    Negative { message: String, is_ssrf: bool },
+}
+
+struct DnsCacheEntry {
+    outcome: DnsCacheOutcome,
+    expires_at: Instant,
+}
+
+struct DnsCacheState {
+    order: VecDeque<String>,
+    entries: HashMap<String, DnsCacheEntry>,
+    in_flight: HashMap<String, Arc<AsyncMutex<()>>>,
+}
+
+impl DnsCacheState {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::with_capacity(DNS_CACHE_CAP),
+            entries: HashMap::with_capacity(DNS_CACHE_CAP),
+            in_flight: HashMap::new(),
+        }
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+    }
+
+    fn get(&mut self, key: &str, now: Instant) -> Option<DnsCacheOutcome> {
+        let expired = match self.entries.get(key) {
+            Some(entry) if entry.expires_at > now => false,
+            Some(_) => true,
+            None => return None,
+        };
+        if expired {
+            self.entries.remove(key);
+            self.order.retain(|k| k != key);
+            return None;
+        }
+        let outcome = self.entries.get(key).map(|e| e.outcome.clone());
+        self.touch(key);
+        outcome
+    }
+
+    fn insert(&mut self, key: String, outcome: DnsCacheOutcome, ttl: Duration, now: Instant) {
+        if self.entries.len() >= DNS_CACHE_CAP && !self.entries.contains_key(&key) {
+            self.entries.retain(|_, v| v.expires_at > now);
+            self.order.retain(|k| self.entries.contains_key(k));
+            while self.entries.len() >= DNS_CACHE_CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.touch(&key);
+        self.entries.insert(
+            key,
+            DnsCacheEntry {
+                outcome,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    fn promote_working_ip(&mut self, host: &str, ip: IpAddr) {
+        let key = normalize_dns_key(host);
+        if key.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let promoted = if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.expires_at <= now {
+                false
+            } else if let DnsCacheOutcome::Positive(ref mut ips) = entry.outcome {
+                if let Some(pos) = ips.iter().position(|&x| x == ip) {
+                    if pos > 0 {
+                        let chosen = ips.remove(pos);
+                        ips.insert(0, chosen);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if promoted {
+            self.touch(&key);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+fn dns_cache() -> &'static Mutex<DnsCacheState> {
+    static CACHE: OnceLock<Mutex<DnsCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(DnsCacheState::new()))
+}
+
+fn normalize_dns_key(host: &str) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    normalize_host_dots(unbracketed)
+}
+
+/// Promote a known-working `ip` to the front of the cached DNS address list for `host`.
+pub fn promote_working_ip(host: &str, ip: IpAddr) {
+    dns_cache().lock().promote_working_ip(host, ip);
+}
+
+/// Clear all positive and negative entries from the process-wide SSRF-safe DNS cache.
+pub fn clear_dns_cache() {
+    dns_cache().lock().clear();
+}
+
+#[cfg(test)]
+pub(crate) fn seed_dns_cache_entry_for_test(host: &str, ip: IpAddr) {
+    let key = normalize_dns_key(host);
+    dns_cache().lock().insert(
+        key,
+        DnsCacheOutcome::Positive(vec![ip]),
+        DNS_POSITIVE_TTL,
+        Instant::now(),
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn dns_cache_contains_for_test(host: &str) -> bool {
+    let key = normalize_dns_key(host);
+    dns_cache().lock().entries.contains_key(&key)
+}
+
+struct DnsFlightCleanup {
+    key: String,
+    lock: Arc<AsyncMutex<()>>,
+}
+
+impl Drop for DnsFlightCleanup {
+    fn drop(&mut self) {
+        let mut cache = dns_cache().lock();
+        if let Some(existing) = cache.in_flight.get(&self.key)
+            && Arc::ptr_eq(existing, &self.lock)
+            && Arc::strong_count(existing) <= 2
+        {
+            cache.in_flight.remove(&self.key);
+        }
+    }
+}
+
+/// Custom `wreq::dns::Resolve` implementation with a process-wide bounded (512-entry)
+/// single-flight 60s positive / 1s negative LRU DNS cache that eliminates DNS-rebinding TOCTOU
+/// by validating every resolved IP address BEFORE caching or returning, and failing closed on
+/// lookup errors, empty results, or internal/private IPs for non-loopback hostnames.
 #[derive(Debug, Clone, Default)]
 pub struct SsrfSafeResolver;
 
@@ -232,56 +477,392 @@ fn validate_resolved_addrs(host: &str, addrs: Vec<SocketAddr>) -> Result<Vec<Soc
     Ok(addrs)
 }
 
+fn outcome_to_dns_result(outcome: DnsCacheOutcome) -> Result<Vec<SocketAddr>, std::io::Error> {
+    match outcome {
+        DnsCacheOutcome::Positive(ips) => {
+            Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect())
+        }
+        DnsCacheOutcome::Negative { message, is_ssrf } => {
+            let kind = if is_ssrf {
+                std::io::ErrorKind::PermissionDenied
+            } else {
+                std::io::ErrorKind::Other
+            };
+            Err(std::io::Error::new(kind, message))
+        }
+    }
+}
+
+async fn resolve_host_ssrf_cached(host: &str) -> Result<Vec<SocketAddr>, std::io::Error> {
+    let key = normalize_dns_key(host);
+    if key.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "DNS lookup failed for empty hostname",
+        ));
+    }
+
+    // Fast path for raw IP literals (validated directly without caching)
+    if let Ok(ip) = key.parse::<IpAddr>() {
+        return validate_resolved_addrs(&key, vec![SocketAddr::new(ip, 0)]).map_err(|msg| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+        });
+    }
+
+    // Fast cache hit
+    if let Some(hit) = dns_cache().lock().get(&key, Instant::now()) {
+        return outcome_to_dns_result(hit);
+    }
+
+    // Single-flight per-host deduplication
+    let flight_lock = {
+        let mut cache = dns_cache().lock();
+        if let Some(hit) = cache.get(&key, Instant::now()) {
+            return outcome_to_dns_result(hit);
+        }
+        cache
+            .in_flight
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    };
+    // Move `flight_lock` directly into `cleanup` so no extra stack Arc keeps
+    // `Arc::strong_count` >= 3 during `DnsFlightCleanup::drop`.
+    let cleanup = DnsFlightCleanup {
+        key: key.clone(),
+        lock: flight_lock,
+    };
+    let _flight_guard = cleanup.lock.lock().await;
+
+    // Re-check cache after acquiring single-flight lock
+    if let Some(hit) = dns_cache().lock().get(&key, Instant::now()) {
+        return outcome_to_dns_result(hit);
+    }
+
+    let lookup_res: std::io::Result<Vec<SocketAddr>> =
+        tokio::net::lookup_host((key.as_str(), 0))
+            .await
+            .map(Iterator::collect);
+    let now = Instant::now();
+    match lookup_res {
+        Ok(raw_addrs) => {
+            let mut seen = HashSet::new();
+            let deduped: Vec<SocketAddr> = raw_addrs
+                .into_iter()
+                .filter(|sa| seen.insert(sa.ip()))
+                .map(|sa| SocketAddr::new(sa.ip(), 0))
+                .collect();
+            match validate_resolved_addrs(&key, deduped) {
+                Ok(validated) => {
+                    let ips: Vec<IpAddr> = validated.iter().map(SocketAddr::ip).collect();
+                    dns_cache().lock().insert(
+                        key,
+                        DnsCacheOutcome::Positive(ips),
+                        DNS_POSITIVE_TTL,
+                        now,
+                    );
+                    Ok(validated)
+                }
+                Err(msg) => {
+                    let is_ssrf = msg.contains("SSRF blocked:");
+                    let outcome = DnsCacheOutcome::Negative {
+                        message: msg,
+                        is_ssrf,
+                    };
+                    dns_cache()
+                        .lock()
+                        .insert(key, outcome.clone(), DNS_NEGATIVE_TTL, now);
+                    outcome_to_dns_result(outcome)
+                }
+            }
+        }
+        Err(e) => {
+            let outcome = DnsCacheOutcome::Negative {
+                message: format!("DNS lookup failed for {host}: {e}"),
+                is_ssrf: false,
+            };
+            dns_cache()
+                .lock()
+                .insert(key, outcome.clone(), DNS_NEGATIVE_TTL, now);
+            outcome_to_dns_result(outcome)
+        }
+    }
+}
+
 impl wreq::dns::Resolve for SsrfSafeResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+            let validated = resolve_host_ssrf_cached(&host)
                 .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        e.kind(),
-                        format!("DNS lookup failed for {host}: {e}"),
-                    ))
-                })?
-                .collect();
-            let validated = validate_resolved_addrs(&host, addrs).map_err(
-                |msg| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        msg,
-                    ))
-                },
-            )?;
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
             let iter: wreq::dns::Addrs = Box::new(validated.into_iter());
             Ok(iter)
         })
     }
 }
 
-/// Build a `wreq::Client` with Chrome 136 TLS + HTTP/2 impersonation, `redirect::Policy::none()`,
-/// optional proxy (`wreq::Proxy::all`), optional IPv4/IPv6 `local_address`, SSRF-hardened DNS
-/// resolution for direct connections, and clean streaming defaults.
+// ── Custom CA Environment Support (`SSL_CERT_FILE` / `SSL_CERT_DIR`) ───────────────────────
+
+const CERT_STORE_CACHE_CAP: usize = 16;
+
+#[cfg(test)]
+static CUSTOM_CERT_DISK_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct CertStoreCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, Option<CertStore>>,
+}
+
+impl CertStoreCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::with_capacity(CERT_STORE_CACHE_CAP),
+            entries: HashMap::with_capacity(CERT_STORE_CACHE_CAP),
+        }
+    }
+
+    fn get(&mut self, fp: &str) -> Option<Option<CertStore>> {
+        let hit = self.entries.get(fp).cloned()?;
+        if let Some(pos) = self.order.iter().position(|k| k == fp) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(fp.to_string());
+        Some(hit)
+    }
+
+    fn insert(&mut self, fp: String, store: Option<CertStore>) {
+        if self.entries.len() >= CERT_STORE_CACHE_CAP
+            && !self.entries.contains_key(&fp)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == &fp) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(fp.clone());
+        self.entries.insert(fp, store);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+fn cert_store_cache() -> &'static Mutex<CertStoreCache> {
+    static CACHE: OnceLock<Mutex<CertStoreCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CertStoreCache::new()))
+}
+
+fn collect_custom_env_cert_paths() -> (Vec<std::path::PathBuf>, String) {
+    let cert_file = std::env::var("SSL_CERT_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cert_dir = std::env::var("SSL_CERT_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if cert_file.is_none() && cert_dir.is_none() {
+        return (Vec::new(), String::new());
+    }
+
+    let mut candidate_paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(f) = cert_file {
+        candidate_paths.push(std::path::PathBuf::from(f));
+    }
+    if let Some(d) = cert_dir
+        && let Ok(entries) = std::fs::read_dir(&d)
+    {
+        let mut dir_paths: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        dir_paths.sort();
+        candidate_paths.extend(dir_paths);
+    }
+
+    let mut existing_paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut fp_hasher = Sha256::new();
+    for path in candidate_paths {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 16 * 1024 * 1024 {
+            continue;
+        }
+        fp_hasher.update(path.to_string_lossy().as_bytes());
+        fp_hasher.update([0u8]);
+        fp_hasher.update(meta.len().to_le_bytes());
+        if let Ok(mtime) = meta.modified()
+            && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+        {
+            fp_hasher.update(dur.as_secs().to_le_bytes());
+            fp_hasher.update(dur.subsec_nanos().to_le_bytes());
+        }
+        fp_hasher.update([1u8]);
+        existing_paths.push(path);
+    }
+
+    if existing_paths.is_empty() {
+        return (Vec::new(), String::new());
+    }
+    (existing_paths, hex::encode(fp_hasher.finalize()))
+}
+
+fn load_or_cached_custom_env_cert_store(
+    paths: &[std::path::PathBuf],
+    fingerprint: &str,
+) -> Option<CertStore> {
+    if fingerprint.is_empty() || paths.is_empty() {
+        return None;
+    }
+    if let Some(cached) = cert_store_cache().lock().get(fingerprint) {
+        return cached;
+    }
+
+    let built = build_custom_env_cert_store_from_paths(paths);
+    let mut cache = cert_store_cache().lock();
+    if let Some(existing) = cache.get(fingerprint) {
+        return existing;
+    }
+    cache.insert(fingerprint.to_string(), built.clone());
+    built
+}
+
+fn build_custom_env_cert_store_from_paths(paths: &[std::path::PathBuf]) -> Option<CertStore> {
+    let mut parsed_certs: Vec<Certificate> = Vec::new();
+    for path in paths {
+        #[cfg(test)]
+        CUSTOM_CERT_DISK_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+            continue;
+        }
+        if let Ok(stack) = Certificate::stack_from_pem(&bytes)
+            && !stack.is_empty()
+        {
+            parsed_certs.extend(stack);
+        }
+    }
+
+    // If no valid PEM certificates were found in SSL_CERT_FILE / SSL_CERT_DIR,
+    // cleanly skip overriding wreq's built-in webpki-roots store instead of failing closed.
+    if parsed_certs.is_empty() {
+        return None;
+    }
+
+    // Always include Mozilla's compiled-in WebPKI roots alongside custom env CAs and
+    // standard system CA bundles so setting `SSL_CERT_FILE` on Windows or minimal Linux
+    // NEVER breaks normal public HTTPS verification!
+    let mut all_certs: Vec<Certificate> = Vec::with_capacity(
+        parsed_certs.len() + webpki_root_certs::TLS_SERVER_ROOT_CERTS.len(),
+    );
+    all_certs.extend(parsed_certs);
+    for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        if let Ok(cert) = Certificate::from_der(der.as_ref()) {
+            all_certs.push(cert);
+        }
+    }
+
+    #[cfg(unix)]
+    let system_bundles: &[&str] = &[
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ];
+    #[cfg(not(unix))]
+    let system_bundles: &[&str] = &[];
+
+    for sys_path in system_bundles {
+        if let Ok(bytes) = std::fs::read(sys_path)
+            && let Ok(stack) = Certificate::stack_from_pem(&bytes)
+        {
+            all_certs.extend(stack);
+            break;
+        }
+    }
+
+    // Pass all pre-parsed Certificate values in a single `add_der_certs` call so any duplicate
+    // CA certs between system bundles and webpki-root-certs are skipped without failing build().
+    CertStore::builder()
+        .set_default_paths()
+        .add_der_certs(all_certs.clone())
+        .build()
+        .or_else(|_| CertStore::builder().add_der_certs(all_certs).build())
+        .ok()
+}
+
+fn build_browser_emulation(
+    profile: Profile,
+    platform: Platform,
+    force_http1: bool,
+) -> wreq::Emulation {
+    let mut emu = wreq::IntoEmulation::into_emulation(
+        Emulation::builder()
+            .profile(profile)
+            .platform(platform)
+            .http2(!force_http1)
+            .headers(false)
+            .build(),
+    );
+    // Strip ALPS (`h2`) when forcing HTTP/1.1 so ALPN=`http/1.1` never pairs with ALPS=`h2`.
+    if force_http1
+        && let Some(ref mut tls_opts) = emu.tls_options
+    {
+        tls_opts.alps_protocols = None;
+        tls_opts.alps_use_new_codepoint = false;
+    }
+    emu
+}
+
+/// Build a `wreq::Client` with browser TLS impersonation (Chrome 136 / Safari 18 inferred from
+/// `user_agent`), optional `force_http1` (`http1_only()` + `http2(false)` + ALPS stripped),
+/// `redirect::Policy::none()`, optional proxy (`wreq::Proxy::all`), optional IPv4/IPv6
+/// `local_address`, SSRF-hardened cached DNS resolution for direct connections, optional
+/// `SSL_CERT_FILE`/`SSL_CERT_DIR` custom CAs, and clean streaming defaults.
 pub fn build_http_client(cfg: &HttpClientConfig) -> NetResult<wreq::Client> {
+    let (paths, fp) = collect_custom_env_cert_paths();
+    let custom_store = load_or_cached_custom_env_cert_store(&paths, &fp);
+    build_http_client_with_cert_store(cfg, custom_store)
+}
+
+fn build_http_client_with_cert_store(
+    cfg: &HttpClientConfig,
+    custom_store: Option<CertStore>,
+) -> NetResult<wreq::Client> {
     let mut builder = wreq::Client::builder();
 
-    // Apply Chrome 136 TLS + HTTP/2 impersonation FIRST (before fine-tuning options).
+    // Apply browser TLS impersonation FIRST (before fine-tuning HTTP/1/2 & timeout options).
     // Disable built-in default navigation headers so we manage headers coherently per request.
     if cfg.chrome_tls {
-        let platform = if cfg!(windows) {
+        let profile = infer_tls_profile(cfg.user_agent.as_deref());
+        let platform = if matches!(profile, Profile::Safari18) {
+            Platform::MacOS
+        } else if cfg!(windows) {
             Platform::Windows
         } else if cfg!(target_os = "macos") {
             Platform::MacOS
         } else {
             Platform::Linux
         };
-        let emu = Emulation::builder()
-            .profile(Profile::Chrome136)
-            .platform(platform)
-            .http2(true)
-            .headers(false)
-            .build();
+        let emu = build_browser_emulation(profile, platform, cfg.force_http1);
         builder = builder.emulation(emu);
+    }
+
+    if cfg.force_http1 {
+        builder = builder.http1_only();
+    }
+
+    if let Some(store) = custom_store {
+        builder = builder.tls_cert_store(store);
     }
 
     // Always disable automatic redirects: we follow manually with SSRF & cookie guards.
@@ -353,9 +934,413 @@ pub fn build_http_client(cfg: &HttpClientConfig) -> NetResult<wreq::Client> {
     })
 }
 
+// ── Shared Pooled `wreq::Client` Cache ─────────────────────────────────────────────────────
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ClientPoolKey {
+    proxy_url: Option<String>,
+    local_address: Option<String>,
+    chrome_tls: bool,
+    identity_encoding: bool,
+    force_http1: bool,
+    trust_env_proxy: bool,
+    pool_max_idle_per_host: usize,
+    accept_invalid_certs: bool,
+    ca_fingerprint: String,
+    tls_profile: &'static str,
+    connect_timeout_ms: u128,
+    read_timeout_ms: Option<u128>,
+    timeout_ms: Option<u128>,
+}
+
+struct ClientPoolCache {
+    order: VecDeque<ClientPoolKey>,
+    entries: HashMap<ClientPoolKey, wreq::Client>,
+}
+
+impl ClientPoolCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::with_capacity(CLIENT_POOL_CAP),
+            entries: HashMap::with_capacity(CLIENT_POOL_CAP),
+        }
+    }
+
+    fn get(&mut self, key: &ClientPoolKey) -> Option<wreq::Client> {
+        let client = self.entries.get(key).cloned()?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(client)
+    }
+
+    fn insert(&mut self, key: ClientPoolKey, client: wreq::Client) {
+        if self.entries.len() >= CLIENT_POOL_CAP && !self.entries.contains_key(&key)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, client);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+fn client_pool_cache() -> &'static Mutex<ClientPoolCache> {
+    static POOL: OnceLock<Mutex<ClientPoolCache>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(ClientPoolCache::new()))
+}
+
+/// Clear all pooled `wreq::Client` instances (e.g. after external IP reconnect rotation).
+pub fn clear_http_client_pool() {
+    client_pool_cache().lock().clear();
+    cert_store_cache().lock().clear();
+}
+
+/// Return a pooled `wreq::Client` matching `cfg` (reusing BoringSSL contexts, TLS session tickets,
+/// and keep-alive pools across probes, resolvers, and single-stream calls), building and caching a
+/// new one on cache miss.
+pub fn get_or_build_http_client(cfg: &HttpClientConfig) -> NetResult<wreq::Client> {
+    let norm_proxy = match cfg
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let Some(norm) = normalize_proxy_url(raw) else {
+                return Err(NetError::ProxyTransport(
+                    "Invalid proxy URL configured (refusing fail-open direct fallback)".into(),
+                ));
+            };
+            Some(norm)
+        }
+        None => None,
+    };
+    let norm_local = if norm_proxy.is_some() {
+        None
+    } else {
+        cfg.local_address
+            .as_deref()
+            .map(|s| s.trim().trim_matches(|c| c == '[' || c == ']').to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let (custom_cert_paths, ca_fingerprint) = collect_custom_env_cert_paths();
+    let key = ClientPoolKey {
+        proxy_url: norm_proxy,
+        local_address: norm_local,
+        chrome_tls: cfg.chrome_tls,
+        identity_encoding: cfg.identity_encoding,
+        force_http1: cfg.force_http1,
+        trust_env_proxy: cfg.trust_env_proxy,
+        pool_max_idle_per_host: cfg.pool_max_idle_per_host,
+        accept_invalid_certs: false,
+        ca_fingerprint: ca_fingerprint.clone(),
+        tls_profile: tls_profile_tag(cfg.chrome_tls, cfg.user_agent.as_deref()),
+        connect_timeout_ms: cfg.connect_timeout.as_millis(),
+        read_timeout_ms: cfg.read_timeout.map(|d| d.as_millis()),
+        timeout_ms: cfg.timeout.map(|d| d.as_millis()),
+    };
+
+    if let Some(cached) = client_pool_cache().lock().get(&key) {
+        return Ok(cached);
+    }
+
+    let custom_store = load_or_cached_custom_env_cert_store(&custom_cert_paths, &ca_fingerprint);
+    let client = build_http_client_with_cert_store(cfg, custom_store)?;
+    let mut pool = client_pool_cache().lock();
+    if let Some(existing) = pool.get(&key) {
+        return Ok(existing);
+    }
+    pool.insert(key, client.clone());
+    Ok(client)
+}
+
+// ── Transparent Content-Encoding Decompression Helpers ─────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentEncodingKind {
+    Identity,
+    Gzip,
+    Deflate,
+    Zstd,
+    Brotli,
+}
+
+pub(crate) fn parse_content_encoding(headers: &HeaderMap) -> ContentEncodingKind {
+    let raw = headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let token = raw.split(',').next_back().unwrap_or("").trim();
+    match token {
+        "" | "identity" => ContentEncodingKind::Identity,
+        "gzip" | "x-gzip" => ContentEncodingKind::Gzip,
+        "deflate" => ContentEncodingKind::Deflate,
+        "zstd" | "zst" => ContentEncodingKind::Zstd,
+        "br" => ContentEncodingKind::Brotli,
+        _ => ContentEncodingKind::Identity,
+    }
+}
+
+/// Decompress up to `max_bytes` from a bounded prefix slice according to `enc`,
+/// falling back cleanly to the raw slice if the payload is truncated or non-conforming.
+pub(crate) fn decompress_bytes_bounded(
+    raw: &[u8],
+    enc: ContentEncodingKind,
+    max_bytes: usize,
+) -> Vec<u8> {
+    if raw.is_empty() || matches!(enc, ContentEncodingKind::Identity) {
+        return raw[..raw.len().min(max_bytes)].to_vec();
+    }
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    fn read_limited(mut r: impl Read, out: &mut Vec<u8>, max_bytes: usize) -> bool {
+        let mut buf = [0u8; 4096];
+        let mut produced = false;
+        while out.len() < max_bytes {
+            let cap = (max_bytes - out.len()).min(buf.len());
+            match r.read(&mut buf[..cap]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    produced = true;
+                }
+                Err(_) => break,
+            }
+        }
+        produced
+    }
+
+    let ok = match enc {
+        ContentEncodingKind::Gzip => {
+            read_limited(flate2::read::MultiGzDecoder::new(raw), &mut out, max_bytes)
+        }
+        ContentEncodingKind::Deflate => {
+            if read_limited(flate2::read::ZlibDecoder::new(raw), &mut out, max_bytes) {
+                true
+            } else {
+                out.clear();
+                read_limited(flate2::read::DeflateDecoder::new(raw), &mut out, max_bytes)
+            }
+        }
+        ContentEncodingKind::Zstd => match zstd::stream::read::Decoder::new(raw) {
+            Ok(dec) => read_limited(dec, &mut out, max_bytes),
+            Err(_) => false,
+        },
+        ContentEncodingKind::Brotli => {
+            read_limited(brotli::Decompressor::new(raw, 4096), &mut out, max_bytes)
+        }
+        ContentEncodingKind::Identity => false,
+    };
+
+    if ok && !out.is_empty() {
+        out
+    } else {
+        raw[..raw.len().min(max_bytes)].to_vec()
+    }
+}
+
+const MAX_DEFLATE_PROBE_BUF: usize = 64 * 1024;
+
+enum StreamDecoderInner {
+    Identity,
+    Gzip(Box<flate2::write::MultiGzDecoder<Vec<u8>>>),
+    DeflateZlib {
+        dec: Box<flate2::write::ZlibDecoder<Vec<u8>>>,
+        initial_buf: Vec<u8>,
+        seen_output: bool,
+    },
+    DeflateRaw(Box<flate2::write::DeflateDecoder<Vec<u8>>>),
+    Zstd(Box<zstd::stream::write::Decoder<'static, Vec<u8>>>),
+    Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
+}
+
+/// Streaming decompressor for residual `Content-Encoding` responses (`gzip`, `x-gzip`,
+/// `deflate` zlib/raw, `zstd`, `br`) when a server ignores `Accept-Encoding: identity`.
+pub(crate) struct StreamDecompressor {
+    inner: StreamDecoderInner,
+}
+
+impl StreamDecompressor {
+    pub(crate) fn new(kind: ContentEncodingKind) -> NetResult<Self> {
+        let inner = match kind {
+            ContentEncodingKind::Identity => StreamDecoderInner::Identity,
+            ContentEncodingKind::Gzip => {
+                StreamDecoderInner::Gzip(Box::new(flate2::write::MultiGzDecoder::new(Vec::new())))
+            }
+            ContentEncodingKind::Deflate => StreamDecoderInner::DeflateZlib {
+                dec: Box::new(flate2::write::ZlibDecoder::new(Vec::new())),
+                initial_buf: Vec::new(),
+                seen_output: false,
+            },
+            ContentEncodingKind::Zstd => {
+                let dec = zstd::stream::write::Decoder::new(Vec::new())
+                    .map_err(|e| NetError::Other(format!("Failed to init zstd decoder: {e}")))?;
+                StreamDecoderInner::Zstd(Box::new(dec))
+            }
+            ContentEncodingKind::Brotli => StreamDecoderInner::Brotli(Box::new(
+                brotli::DecompressorWriter::new(Vec::new(), 4096),
+            )),
+        };
+        Ok(Self { inner })
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        !matches!(self.inner, StreamDecoderInner::Identity)
+    }
+
+    pub(crate) fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> NetResult<()> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        match &mut self.inner {
+            StreamDecoderInner::Identity => {
+                out.extend_from_slice(input);
+                Ok(())
+            }
+            StreamDecoderInner::Gzip(dec) => {
+                dec.write_all(input)
+                    .map_err(|e| NetError::Other(format!("Gzip stream decode error: {e}")))?;
+                out.extend_from_slice(dec.get_ref());
+                dec.get_mut().clear();
+                Ok(())
+            }
+            StreamDecoderInner::DeflateZlib {
+                dec,
+                initial_buf,
+                seen_output,
+            } => {
+                let can_fallback = !*seen_output
+                    && initial_buf.len().saturating_add(input.len()) <= MAX_DEFLATE_PROBE_BUF;
+                if can_fallback {
+                    initial_buf.extend_from_slice(input);
+                } else if !*seen_output {
+                    initial_buf.clear();
+                    initial_buf.shrink_to_fit();
+                }
+                match dec.write_all(input) {
+                    Ok(()) => {
+                        if !dec.get_ref().is_empty() {
+                            *seen_output = true;
+                            initial_buf.clear();
+                            initial_buf.shrink_to_fit();
+                            out.extend_from_slice(dec.get_ref());
+                            dec.get_mut().clear();
+                        }
+                        Ok(())
+                    }
+                    Err(_) if can_fallback => {
+                        // Fallback to RFC 1951 raw deflate replaying ALL buffered initial chunks
+                        let mut raw = Box::new(flate2::write::DeflateDecoder::new(Vec::new()));
+                        raw.write_all(initial_buf).map_err(|e| {
+                            NetError::Other(format!("Deflate stream decode error: {e}"))
+                        })?;
+                        out.extend_from_slice(raw.get_ref());
+                        raw.get_mut().clear();
+                        self.inner = StreamDecoderInner::DeflateRaw(raw);
+                        Ok(())
+                    }
+                    Err(e) => Err(NetError::Other(format!("Deflate stream decode error: {e}"))),
+                }
+            }
+            StreamDecoderInner::DeflateRaw(dec) => {
+                dec.write_all(input)
+                    .map_err(|e| NetError::Other(format!("Deflate stream decode error: {e}")))?;
+                out.extend_from_slice(dec.get_ref());
+                dec.get_mut().clear();
+                Ok(())
+            }
+            StreamDecoderInner::Zstd(dec) => {
+                dec.write_all(input)
+                    .map_err(|e| NetError::Other(format!("Zstd stream decode error: {e}")))?;
+                out.extend_from_slice(dec.get_ref());
+                dec.get_mut().clear();
+                Ok(())
+            }
+            StreamDecoderInner::Brotli(dec) => {
+                dec.write_all(input)
+                    .map_err(|e| NetError::Other(format!("Brotli stream decode error: {e}")))?;
+                out.extend_from_slice(dec.get_ref());
+                dec.get_mut().clear();
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self, out: &mut Vec<u8>) -> NetResult<()> {
+        match &mut self.inner {
+            StreamDecoderInner::Identity => Ok(()),
+            StreamDecoderInner::Gzip(dec) => {
+                dec.try_finish()
+                    .map_err(|e| NetError::Other(format!("Gzip stream finish error: {e}")))?;
+                out.extend_from_slice(dec.get_ref());
+                dec.get_mut().clear();
+                Ok(())
+            }
+            StreamDecoderInner::DeflateZlib {
+                dec,
+                initial_buf,
+                seen_output,
+            } => match dec.try_finish() {
+                Ok(()) => {
+                    out.extend_from_slice(dec.get_ref());
+                    dec.get_mut().clear();
+                    initial_buf.clear();
+                    Ok(())
+                }
+                Err(_) if !*seen_output && !initial_buf.is_empty() => {
+                    let mut raw = Box::new(flate2::write::DeflateDecoder::new(Vec::new()));
+                    raw.write_all(initial_buf).map_err(|e| {
+                        NetError::Other(format!("Deflate stream finish error: {e}"))
+                    })?;
+                    raw.try_finish().map_err(|e| {
+                        NetError::Other(format!("Deflate stream finish error: {e}"))
+                    })?;
+                    out.extend_from_slice(raw.get_ref());
+                    raw.get_mut().clear();
+                    self.inner = StreamDecoderInner::DeflateRaw(raw);
+                    Ok(())
+                }
+                Err(e) => Err(NetError::Other(format!("Deflate stream finish error: {e}"))),
+            },
+            StreamDecoderInner::DeflateRaw(dec) => {
+                dec.try_finish()
+                    .map_err(|e| NetError::Other(format!("Deflate stream finish error: {e}")))?;
+                out.extend_from_slice(dec.get_ref());
+                dec.get_mut().clear();
+                Ok(())
+            }
+            StreamDecoderInner::Zstd(dec) => {
+                dec.flush()
+                    .map_err(|e| NetError::Other(format!("Zstd stream finish error: {e}")))?;
+                out.extend_from_slice(dec.get_ref());
+                dec.get_mut().clear();
+                Ok(())
+            }
+            StreamDecoderInner::Brotli(dec) => {
+                dec.close()
+                    .map_err(|e| NetError::Other(format!("Brotli stream finish error: {e}")))?;
+                out.extend_from_slice(dec.get_ref());
+                dec.get_mut().clear();
+                Ok(())
+            }
+        }
+    }
+}
+
 // ── RFC 6265 Cookie Jar ────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct StoredCookie {
     name: String,
     value: String,
@@ -367,11 +1352,33 @@ struct StoredCookie {
     from_https: bool,
 }
 
+impl fmt::Debug for StoredCookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredCookie")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("domain", &self.domain)
+            .field("path", &self.path)
+            .field("secure", &self.secure)
+            .field("from_https", &self.from_https)
+            .finish()
+    }
+}
+
 /// Manual RFC 6265 cookie jar used across manual redirect hops so `Set-Cookie` headers
 /// propagate cleanly on same-site hops without leaking cross-site or over HTTPS->HTTP downgrades.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ManagedCookieJar {
     cookies: Vec<StoredCookie>,
+}
+
+impl fmt::Debug for ManagedCookieJar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedCookieJar")
+            .field("count", &self.cookies.len())
+            .field("cookies", &self.cookies)
+            .finish()
+    }
 }
 
 impl ManagedCookieJar {
@@ -833,8 +1840,10 @@ pub fn map_wreq_error(err: wreq::Error, proxy_url: Option<&str>) -> NetError {
                 extra_secrets.push(pw.to_string());
             }
     // Check nested source chain for SSRF DNS resolver rejections (fail immediately as HTTP 403)
+    // and preserve SsrfSafeResolver DNS lookup error messages.
     {
         let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+        let mut dns_err_msg: Option<String> = None;
         while let Some(e) = cur {
             let s = e.to_string();
             if s.contains("SSRF blocked:") {
@@ -843,7 +1852,18 @@ pub fn map_wreq_error(err: wreq::Error, proxy_url: Option<&str>) -> NetError {
                     redact_proxy_secrets(&s, &extra_secrets),
                 );
             }
+            if dns_err_msg.is_none()
+                && (s.contains("DNS lookup failed for ")
+                    || s.contains("DNS lookup returned no addresses for "))
+            {
+                dns_err_msg = Some(redact_proxy_secrets(&s, &extra_secrets));
+            }
             cur = e.source();
+        }
+        if let Some(msg) = dns_err_msg
+            && proxy_url.is_none()
+        {
+            return NetError::Other(msg);
         }
     }
     let msg = redact_proxy_secrets(&err.to_string(), &extra_secrets);
@@ -935,8 +1955,9 @@ pub fn prepare_request_headers(
     out
 }
 
-/// DNS-rebinding SSRF check for direct connections targeting public hosts (fails closed).
-async fn verify_dns_not_internal(url: &Url) -> NetResult<()> {
+/// Fast synchronous IP-literal SSRF check (hostname DNS lookups + SSRF validation run once
+/// inside `SsrfSafeResolver` with single-flight 60s LRU caching, eliminating double `lookup_host`).
+fn verify_literal_ip_not_internal(url: &Url) -> NetResult<()> {
     let Some(host) = url.host_str() else {
         return Err(NetError::permanent_http(400, "URL missing hostname"));
     };
@@ -944,35 +1965,13 @@ async fn verify_dns_not_internal(url: &Url) -> NetResult<()> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        if is_internal_ip(ip) {
-            return Err(NetError::permanent_http(
-                403,
-                format!("Blocked direct connection to internal IP {ip}"),
-            ));
-        }
-        return Ok(());
-    }
-    let port = url.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
-        .await
-        .map_err(|e| NetError::Other(format!("DNS lookup failed for {host}: {e}")))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(NetError::Other(format!(
-            "DNS lookup returned no addresses for {host}"
-        )));
-    }
-    for addr in addrs {
-        if is_internal_ip(addr.ip()) {
-            return Err(NetError::permanent_http(
-                403,
-                format!(
-                    "Blocked DNS resolution from remote host {host} to internal IP {}",
-                    addr.ip()
-                ),
-            ));
-        }
+    if let Ok(ip) = clean_host.parse::<IpAddr>()
+        && is_internal_ip(ip)
+    {
+        return Err(NetError::permanent_http(
+            403,
+            format!("Blocked direct connection to internal IP {ip}"),
+        ));
     }
     Ok(())
 }
@@ -1059,16 +2058,43 @@ pub async fn send_with_redirects_guarded(
             guard(&cur_url).map_err(NetError::ProxyRequired)?;
         }
         if seen_remote_hop && proxy_url.is_none() {
-            verify_dns_not_internal(&parsed_cur).await?;
+            verify_literal_ip_not_internal(&parsed_cur)?;
         }
 
         let hdr_map = prepare_request_headers(&cur_method, &cur_url, &cur_headers, stream, &jar);
-        let resp = client
+        let has_range_hdr = hdr_map.contains_key(http::header::RANGE);
+        let mut req_builder = client
             .request(cur_method.clone(), &cur_url)
-            .headers(hdr_map)
+            .headers(hdr_map);
+        // For streaming downloads (`stream == true`) or explicit `Range` requests, keep
+        // tower-http auto-decompression disabled so `Content-Encoding` stays intact in
+        // `resp.headers()` for `parse_content_encoding` / `StreamDecompressor` and
+        // `is_encoded_stream` properly disables Range-resume and multi-chunk splitting.
+        if !stream && !has_range_hdr {
+            req_builder = req_builder
+                .gzip(true)
+                .brotli(true)
+                .deflate(true)
+                .zstd(true);
+        } else {
+            req_builder = req_builder
+                .gzip(false)
+                .brotli(false)
+                .deflate(false)
+                .zstd(false);
+        }
+        let resp = req_builder
             .send()
             .await
             .map_err(|e| map_wreq_error(e, proxy_url))?;
+
+        // Promote the connected IP to the front of SsrfSafeResolver's DNS cache on direct hops
+        if proxy_url.is_none()
+            && let Some(host) = parsed_cur.host_str()
+            && let Some(remote) = resp.remote_addr()
+        {
+            promote_working_ip(host, remote.ip());
+        }
 
         if resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED && proxy_url.is_some() {
             return Err(NetError::ProxyTransport(
@@ -1269,16 +2295,24 @@ fn extract_probe_from_response(
 }
 
 async fn read_body_prefix(resp: wreq::Response, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let enc = parse_content_encoding(resp.headers());
+    // When reading a compressed prefix (e.g. gzipped or brotli HTML error page), read slightly more
+    // wire bytes so decompression yields up to `max_bytes` of plaintext.
+    let wire_cap = if matches!(enc, ContentEncodingKind::Identity) {
+        max_bytes
+    } else {
+        max_bytes.saturating_mul(2).min(64 * 1024)
+    };
+    let mut out = Vec::with_capacity(wire_cap.min(8192));
     let mut stream = resp.bytes_stream();
     while let Some(Ok(chunk)) = stream.next().await {
-        let take = (max_bytes - out.len()).min(chunk.len());
+        let take = (wire_cap - out.len()).min(chunk.len());
         out.extend_from_slice(&chunk[..take]);
-        if out.len() >= max_bytes {
+        if out.len() >= wire_cap {
             break;
         }
     }
-    out
+    decompress_bytes_bounded(&out, enc, max_bytes)
 }
 
 /// Probe an HTTP/HTTPS URL using `HEAD` -> `Range: bytes=0-0` (draining 1 byte on 206) -> `GET` fallback.
@@ -1292,7 +2326,11 @@ pub async fn probe_http(
     cfg.connect_timeout = Duration::from_secs(8);
     cfg.read_timeout = Some(Duration::from_secs(12));
     cfg.chrome_tls = true;
-    let client = build_http_client(&cfg)?;
+    cfg.user_agent = extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, v)| v.clone());
+    let client = get_or_build_http_client(&cfg)?;
     probe_http_with_client(&client, url, extra_headers, cfg.proxy_url.as_deref(), true).await
 }
 
@@ -1778,9 +2816,11 @@ mod tests {
             .await;
         assert!(bad_res.is_err(), "DNS lookup failure must fail closed");
 
-        // verify_dns_not_internal also fails closed on unresolvable host
-        let bad_url = Url::parse("https://definitely-nonexistent-host.invalid/file.bin").unwrap();
-        assert!(verify_dns_not_internal(&bad_url).await.is_err());
+        // Literal IP SSRF guard also fails closed on internal IPs
+        let bad_ip_url = Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        assert!(verify_literal_ip_not_internal(&bad_ip_url).is_err());
+        let ok_ip_url = Url::parse("https://93.184.216.34/file.bin").unwrap();
+        assert!(verify_literal_ip_not_internal(&ok_ip_url).is_ok());
     }
 
     #[test]
@@ -2663,5 +3703,497 @@ mod tests {
                 "{url}: expected ProxyTransport(407) instead of swallowing, got: {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn redacting_debug_hides_proxy_passwords_and_cookie_values() {
+        let cfg = HttpClientConfig {
+            proxy_url: Some("socks5h://alice:SuperSecretPass99@proxy.example:1080".into()),
+            force_http1: true,
+            ..Default::default()
+        };
+        let dbg_cfg = format!("{cfg:?}");
+        assert!(
+            !dbg_cfg.contains("SuperSecretPass99"),
+            "HttpClientConfig Debug leaked proxy password: {dbg_cfg}"
+        );
+        assert!(dbg_cfg.contains("force_http1: true"));
+
+        let mut jar = ManagedCookieJar::new();
+        jar.absorb_set_cookie(
+            "session_id=UltraSecretCookieToken42; Path=/; Secure",
+            "https://example.com/login",
+        );
+        let dbg_jar = format!("{jar:?}");
+        assert!(
+            !dbg_jar.contains("UltraSecretCookieToken42"),
+            "ManagedCookieJar Debug leaked cookie value: {dbg_jar}"
+        );
+        assert!(dbg_jar.contains("session_id"));
+        assert!(dbg_jar.contains("<redacted>"));
+    }
+
+    #[test]
+    fn infer_tls_profile_detects_safari_vs_chrome_and_edge() {
+        assert_eq!(infer_tls_profile(None), Profile::Chrome136);
+        assert_eq!(
+            infer_tls_profile(Some(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+            )),
+            Profile::Safari18
+        );
+        assert_eq!(
+            infer_tls_profile(Some(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+            )),
+            Profile::Chrome136
+        );
+        assert_eq!(
+            infer_tls_profile(Some(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0"
+            )),
+            Profile::Chrome136
+        );
+    }
+
+    #[test]
+    fn dns_cache_lru_ttl_promote_and_clear_work_cleanly() {
+        clear_dns_cache();
+        let now = Instant::now();
+        {
+            let mut cache = dns_cache().lock();
+            cache.insert(
+                "cdn.example".into(),
+                DnsCacheOutcome::Positive(vec![
+                    "93.184.216.34".parse().unwrap(),
+                    "93.184.216.35".parse().unwrap(),
+                ]),
+                DNS_POSITIVE_TTL,
+                now,
+            );
+        }
+        promote_working_ip("cdn.example.", "93.184.216.35".parse().unwrap());
+        {
+            let mut cache = dns_cache().lock();
+            let hit = cache.get("cdn.example", Instant::now());
+            match hit {
+                Some(DnsCacheOutcome::Positive(ips)) => {
+                    assert_eq!(
+                        ips,
+                        vec![
+                            "93.184.216.35".parse::<IpAddr>().unwrap(),
+                            "93.184.216.34".parse::<IpAddr>().unwrap()
+                        ]
+                    );
+                }
+                _ => panic!("expected positive DNS cache hit"),
+            }
+            // Promoting an IP not in the validated list must NOT inject unvalidated IPs
+            cache.promote_working_ip("cdn.example", "127.0.0.1".parse().unwrap());
+            let hit2 = cache.get("cdn.example", Instant::now());
+            match hit2 {
+                Some(DnsCacheOutcome::Positive(ips)) => {
+                    assert!(!ips.contains(&"127.0.0.1".parse::<IpAddr>().unwrap()));
+                }
+                _ => panic!("expected positive DNS cache hit"),
+            }
+            // LRU bound enforcement (<= 512 entries)
+            for i in 0..(DNS_CACHE_CAP + 32) {
+                cache.insert(
+                    format!("host-{i}.example"),
+                    DnsCacheOutcome::Positive(vec!["93.184.216.34".parse().unwrap()]),
+                    DNS_POSITIVE_TTL,
+                    Instant::now(),
+                );
+            }
+            assert!(cache.entries.len() <= DNS_CACHE_CAP);
+        }
+        clear_dns_cache();
+        assert!(dns_cache().lock().entries.is_empty());
+    }
+
+    #[test]
+    fn client_pool_reuses_and_separates_force_http1_and_safari_configs() {
+        // Test pool key differentiation directly so parallel tests sharing the global pool
+        // cannot race assertions.
+        let mut local_pool = ClientPoolCache::new();
+        let cfg_h2 = HttpClientConfig::default();
+        let cfg_h1 = HttpClientConfig {
+            force_http1: true,
+            ..Default::default()
+        };
+        let mut cfg_safari = cfg_h1.clone();
+        cfg_safari.user_agent = Some(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15"
+                .into(),
+        );
+
+        let key_of = |c: &HttpClientConfig| ClientPoolKey {
+            proxy_url: c.proxy_url.clone(),
+            local_address: c.local_address.clone(),
+            chrome_tls: c.chrome_tls,
+            identity_encoding: c.identity_encoding,
+            force_http1: c.force_http1,
+            trust_env_proxy: c.trust_env_proxy,
+            pool_max_idle_per_host: c.pool_max_idle_per_host,
+            accept_invalid_certs: false,
+            ca_fingerprint: String::new(),
+            tls_profile: tls_profile_tag(c.chrome_tls, c.user_agent.as_deref()),
+            connect_timeout_ms: c.connect_timeout.as_millis(),
+            read_timeout_ms: c.read_timeout.map(|d| d.as_millis()),
+            timeout_ms: c.timeout.map(|d| d.as_millis()),
+        };
+
+        let k_h2 = key_of(&cfg_h2);
+        let k_h1 = key_of(&cfg_h1);
+        let k_safari = key_of(&cfg_safari);
+        assert!(k_h2 != k_h1);
+        assert!(k_h1 != k_safari);
+        assert_eq!(k_h2.tls_profile, "chrome136");
+        assert_eq!(k_safari.tls_profile, "safari18");
+
+        let c1 = get_or_build_http_client(&cfg_h2).unwrap();
+        let c2 = get_or_build_http_client(&cfg_h1).unwrap();
+        let c3 = get_or_build_http_client(&cfg_safari).unwrap();
+        local_pool.insert(k_h2.clone(), c1);
+        local_pool.insert(k_h1.clone(), c2);
+        local_pool.insert(k_safari.clone(), c3);
+        assert_eq!(local_pool.entries.len(), 3);
+        assert!(local_pool.get(&k_h2).is_some());
+        assert!(local_pool.get(&k_h1).is_some());
+        assert!(local_pool.get(&k_safari).is_some());
+    }
+
+    #[tokio::test]
+    async fn probe_http_detects_gzip_compressed_cloudflare_challenge() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let html = "<!doctype html><html><head><title>Just a moment...</title></head><body><div class=\"cf-turnstile\"></div></body></html>";
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(html.as_bytes()).unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let compressed_srv = Arc::new(compressed);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = Arc::clone(&compressed_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let method = req_line.split_whitespace().next().unwrap_or("GET").to_string();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    drop(reader);
+
+                    if method == "HEAD" {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let res = probe_http(
+            &format!("http://127.0.0.1:{port}/protected"),
+            &HashMap::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status_code, 403);
+        assert!(res.is_html);
+        assert!(
+            res.challenge_detected
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("cloudflare")),
+            "expected gzip-compressed Cloudflare challenge to be detected, got: {:?}",
+            res.challenge_detected
+        );
+    }
+
+    #[test]
+    fn stream_decompressor_handles_gzip_deflate_and_zstd() {
+        use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+        use flate2::Compression;
+
+        let plain = b"AetherDL transparent stream decompression payload repeated! ".repeat(512);
+
+        // 1. Gzip (multi-chunk streaming feed)
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&plain).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Gzip).unwrap();
+        let mut out = Vec::new();
+        for ch in gz_bytes.chunks(37) {
+            dec.push(ch, &mut out).unwrap();
+        }
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, plain);
+
+        // 2. Zlib deflate
+        let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
+        zl.write_all(&plain).unwrap();
+        let zl_bytes = zl.finish().unwrap();
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Deflate).unwrap();
+        out.clear();
+        for ch in zl_bytes.chunks(41) {
+            dec.push(ch, &mut out).unwrap();
+        }
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, plain);
+
+        // 3. Raw RFC 1951 deflate fallback
+        let mut df = DeflateEncoder::new(Vec::new(), Compression::default());
+        df.write_all(&plain).unwrap();
+        let df_bytes = df.finish().unwrap();
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Deflate).unwrap();
+        out.clear();
+        for ch in df_bytes.chunks(53) {
+            dec.push(ch, &mut out).unwrap();
+        }
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, plain);
+
+        // 4. Zstd
+        let zst_bytes = zstd::stream::encode_all(&plain[..], 1).unwrap();
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Zstd).unwrap();
+        out.clear();
+        for ch in zst_bytes.chunks(47) {
+            dec.push(ch, &mut out).unwrap();
+        }
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, plain);
+
+        // 5. Brotli streaming + bounded helper
+        let mut br_bytes = Vec::new();
+        {
+            let mut bw = brotli::CompressorWriter::new(&mut br_bytes, 4096, 4, 22);
+            bw.write_all(&plain).unwrap();
+        }
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Brotli).unwrap();
+        out.clear();
+        for ch in br_bytes.chunks(31) {
+            dec.push(ch, &mut out).unwrap();
+        }
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, plain);
+        let bounded =
+            decompress_bytes_bounded(&br_bytes, ContentEncodingKind::Brotli, plain.len() + 64);
+        assert_eq!(bounded, plain);
+
+        // 6. Raw RFC 1951 deflate fed 1 byte at a time (must replay ALL initial chunks!)
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Deflate).unwrap();
+        out.clear();
+        for ch in df_bytes.chunks(1) {
+            dec.push(ch, &mut out).unwrap();
+        }
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, plain);
+
+        // 7. Tiny raw RFC 1951 deflate payload whose fallback triggers in finish()
+        let tiny = b"hi";
+        let mut df_tiny = DeflateEncoder::new(Vec::new(), Compression::default());
+        df_tiny.write_all(tiny).unwrap();
+        let df_tiny_bytes = df_tiny.finish().unwrap();
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Deflate).unwrap();
+        out.clear();
+        for ch in df_tiny_bytes.chunks(1) {
+            dec.push(ch, &mut out).unwrap();
+        }
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, tiny);
+    }
+
+    #[tokio::test]
+    async fn dns_flight_cleanup_clears_in_flight_entries_after_resolution() {
+        let missing_host = "definitely-nonexistent-dns-flight-cleanup-check.invalid";
+        {
+            let mut cache = dns_cache().lock();
+            cache.entries.remove("localhost");
+            cache.entries.remove(missing_host);
+        }
+
+        // Concurrent lookups for the same host share single-flight and clean up on completion
+        let (r1, r2) = tokio::join!(
+            resolve_host_ssrf_cached("localhost"),
+            resolve_host_ssrf_cached("localhost"),
+        );
+        assert!(r1.is_ok() && r2.is_ok());
+
+        // Negative lookup also cleans up in_flight
+        let _ = resolve_host_ssrf_cached(missing_host).await;
+
+        let cache = dns_cache().lock();
+        assert!(
+            !cache.in_flight.contains_key("localhost"),
+            "in_flight map leaked 'localhost' entry after resolution"
+        );
+        assert!(
+            !cache.in_flight.contains_key(missing_host),
+            "in_flight map leaked negative-lookup entry after resolution"
+        );
+    }
+
+    #[test]
+    fn force_http1_emulation_strips_alps_protocols() {
+        let emu_h2 = build_browser_emulation(Profile::Chrome136, Platform::Linux, false);
+        let tls_h2 = emu_h2.tls_options.expect("Chrome136 should define tls_options");
+        assert!(
+            tls_h2.alps_protocols.is_some(),
+            "HTTP/2 Chrome136 emulation should retain ALPS protocols"
+        );
+
+        let emu_h1 = build_browser_emulation(Profile::Chrome136, Platform::Linux, true);
+        let tls_h1 = emu_h1.tls_options.expect("Chrome136 h1 should retain tls_options");
+        assert!(
+            tls_h1.alps_protocols.is_none(),
+            "force_http1 MUST strip ALPS protocols so ALPN=http/1.1 never pairs with ALPS=h2"
+        );
+        assert!(!tls_h1.alps_use_new_codepoint);
+    }
+
+    #[test]
+    fn custom_env_cert_store_includes_webpki_roots_and_caches_by_fingerprint() {
+        use base64::Engine as _;
+
+        assert!(
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() > 50,
+            "expected compiled-in WebPKI root certificates"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pem_path = dir.path().join("custom_ca.pem");
+        let der = webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        std::fs::write(&pem_path, pem).unwrap();
+
+        let unique_fp = format!("unit-test-fp-{}", uuid::Uuid::new_v4().simple());
+        let before = CUSTOM_CERT_DISK_READS.load(std::sync::atomic::Ordering::Relaxed);
+        let store1 = load_or_cached_custom_env_cert_store(std::slice::from_ref(&pem_path), &unique_fp)
+            .expect("valid PEM + WebPKI roots must construct CertStore");
+        let after_first = CUSTOM_CERT_DISK_READS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after_first > before,
+            "first uncached load should read cert file from disk"
+        );
+
+        let store2 = load_or_cached_custom_env_cert_store(std::slice::from_ref(&pem_path), &unique_fp)
+            .expect("cached fingerprint must return CertStore");
+        let after_second = CUSTOM_CERT_DISK_READS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            after_second, after_first,
+            "second call with identical fingerprint must hit CertStore cache without disk reads"
+        );
+
+        // Verify constructed CertStore builds a usable wreq::Client cleanly
+        let _client = wreq::Client::builder()
+            .tls_cert_store(store1)
+            .build()
+            .expect("wreq Client with WebPKI + custom CertStore must build");
+        let _client2 = wreq::Client::builder()
+            .tls_cert_store(store2)
+            .build()
+            .expect("cached CertStore must build");
+    }
+
+    #[tokio::test]
+    async fn send_with_redirects_guarded_stream_preserves_content_encoding_header() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let plain = b"streaming-gzip-preserved-header-payload!".repeat(64);
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&plain).unwrap();
+        let gz_bytes = Arc::new(gz.finish().unwrap());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let gz_srv = Arc::clone(&gz_bytes);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = Arc::clone(&gz_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    drop(reader);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let cfg = HttpClientConfig {
+            identity_encoding: true,
+            ..Default::default()
+        };
+        let client = build_http_client(&cfg).unwrap();
+        let rr = send_with_redirects_guarded(
+            &client,
+            Method::GET,
+            &format!("http://127.0.0.1:{port}/file.bin"),
+            &HashMap::new(),
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            parse_content_encoding(rr.response.headers()),
+            ContentEncodingKind::Gzip,
+            "stream=true MUST preserve Content-Encoding header instead of silently auto-decompressing"
+        );
+        let raw_wire = rr.response.bytes().await.unwrap();
+        let mut dec = StreamDecompressor::new(ContentEncodingKind::Gzip).unwrap();
+        let mut out = Vec::new();
+        dec.push(&raw_wire, &mut out).unwrap();
+        dec.finish(&mut out).unwrap();
+        assert_eq!(out, plain);
     }
 }

@@ -30,8 +30,8 @@ use aether_net::adapters::{
     download_data_uri, download_ftp, download_ytdlp, FtpDownloadOptions, YtdlpOptions,
 };
 use aether_net::http_engine::{
-    download_http, EncryptionDetectedCallback, HttpDownloadOptions, PreInterceptVerdict,
-    ProgressCallback, ProgressUpdate, RefreshUrlCallback,
+    download_http, wait_or_cancel, EncryptionDetectedCallback, HttpDownloadOptions,
+    PreInterceptVerdict, ProgressCallback, ProgressUpdate, RefreshUrlCallback,
 };
 use aether_net::mega::{stream_mega_file, MegaDownloadOptions};
 use aether_net::{CancelToken, NetError, NetResult, QUOTA_FLUSH_BYTES};
@@ -39,15 +39,19 @@ use aether_resolvers::bencode::{
     load_torrent_b64_from_resolved, normalize_infohash_hex, parse_magnet_url, parse_torrent_bytes,
     save_torrent_bytes_to_disk,
 };
-use aether_resolvers::{is_file_host, resolve_file_host, ResolverContext, ResolverError};
+use aether_resolvers::{
+    is_file_host, resolve_file_host, ResolverContext, ResolverError, TorrentEngineKind,
+};
 use base64::Engine as _;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::archives_ctrl::{ExtractOutcome, PostExtractDecision};
 use crate::manager::{
     clean_route_label, normalized_filename_key, normalized_save_dir_key,
-    unique_filename_avoiding_set, ActiveTaskGuard, AetherEngine, WorkerRegistration,
+    normalized_save_dir_key_cached, unique_filename_avoiding_set, ActiveTaskGuard, AetherEngine,
+    WorkerRegistration,
 };
 use crate::EngineEvent;
 
@@ -144,6 +148,8 @@ impl AetherEngine {
             run_id,
             pause_token,
             cancel_token,
+            pause_notify,
+            cancel_notify,
             exit_guard,
             prior_exits,
         } = reg;
@@ -170,8 +176,15 @@ impl AetherEngine {
             Ok(())
         } else {
             self.claim_io_owner(&download_id, run_id);
-            self.run_download_worker_inner(&download_id, run_id, &pause_token, &cancel_token)
-                .await
+            self.run_download_worker_inner(
+                &download_id,
+                run_id,
+                &pause_token,
+                &cancel_token,
+                &pause_notify,
+                &cancel_notify,
+            )
+            .await
         };
 
         if let Err(err) = result {
@@ -250,6 +263,7 @@ impl AetherEngine {
 
         // Release worker maps & exit barrier BEFORE notifying the scheduler
         drop(task_guard);
+        self.refresh_sleep_inhibitor();
         self.scheduler_notify.notify_one();
     }
 
@@ -259,6 +273,8 @@ impl AetherEngine {
         run_id: u64,
         pause_token: &CancelToken,
         cancel_token: &CancelToken,
+        pause_notify: &Arc<Notify>,
+        cancel_notify: &Arc<Notify>,
     ) -> NetResult<()> {
         let should_stop = || {
             cancel_token.load(Ordering::Acquire)
@@ -409,7 +425,7 @@ impl AetherEngine {
                     if it.host_key.is_empty() && !eff_hk.is_empty() {
                         it.host_key = eff_hk.clone();
                     }
-                    let _ = self.db.upsert_download(it, false);
+                    self.persist_download(it, false);
                 }
             }
             self.emit_downloads_updated(false);
@@ -428,6 +444,8 @@ impl AetherEngine {
                         is_captured,
                         pause_token,
                         cancel_token,
+                        pause_notify,
+                        cancel_notify,
                     )
                     .await
                     .map(Some)
@@ -441,6 +459,8 @@ impl AetherEngine {
                         &route,
                         pause_token,
                         cancel_token,
+                        pause_notify,
+                        cancel_notify,
                     )
                     .await
                     .map(Some)
@@ -454,6 +474,8 @@ impl AetherEngine {
                         &route,
                         pause_token,
                         cancel_token,
+                        pause_notify,
+                        cancel_notify,
                     )
                     .await
                     .map(Some)
@@ -465,6 +487,8 @@ impl AetherEngine {
                         &cur_item,
                         pause_token,
                         cancel_token,
+                        pause_notify,
+                        cancel_notify,
                     )
                     .await
                     .map(Some)
@@ -490,7 +514,7 @@ impl AetherEngine {
                             it.filename = fname_final;
                             it.total_bytes = sz;
                             it.downloaded_bytes = sz;
-                            let _ = self.db.upsert_download(it, false);
+                            self.persist_download(it, false);
                         }
                     }
                     Ok(Some(p))
@@ -503,6 +527,8 @@ impl AetherEngine {
                         &settings,
                         pause_token,
                         cancel_token,
+                        pause_notify,
+                        cancel_notify,
                     )
                     .await
                 }
@@ -528,6 +554,8 @@ impl AetherEngine {
                                 true,
                                 pause_token,
                                 cancel_token,
+                                pause_notify,
+                                cancel_notify,
                             )
                             .await
                         {
@@ -716,6 +744,8 @@ impl AetherEngine {
                                 &mut tried_routes,
                                 pause_token,
                                 cancel_token,
+                                pause_notify,
+                                cancel_notify,
                             )
                             .await
                         {
@@ -833,6 +863,8 @@ impl AetherEngine {
                                 &mut tried_routes,
                                 pause_token,
                                 cancel_token,
+                                pause_notify,
+                                cancel_notify,
                             )
                             .await
                         {
@@ -902,7 +934,7 @@ impl AetherEngine {
                                 && !it.resolved_url.starts_with("torrent-")
                             {
                                 it.resolved_url.clear();
-                                let _ = self.db.upsert_download(it, false);
+                                self.persist_download(it, false);
                             }
                         }
                         warn!(id = %download_id, route = %route.route_id, "Proxy transport error; hopping to next route");
@@ -926,6 +958,8 @@ impl AetherEngine {
                                     &mut tried_routes,
                                     pause_token,
                                     cancel_token,
+                                    pause_notify,
+                                    cancel_notify,
                                 )
                                 .await
                             {
@@ -984,7 +1018,7 @@ impl AetherEngine {
                 && let Some(it) = map.get_mut(download_id)
             {
                 it.strip_sensitive_headers();
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
             }
         }
 
@@ -1090,6 +1124,8 @@ impl AetherEngine {
         is_captured: bool,
         pause_token: &CancelToken,
         cancel_token: &CancelToken,
+        pause_notify: &Arc<Notify>,
+        cancel_notify: &Arc<Notify>,
     ) -> NetResult<PathBuf> {
         let mut target_url = if !item.resolved_url.is_empty()
             && (item.resolved_url.starts_with("http://")
@@ -1099,6 +1135,7 @@ impl AetherEngine {
         } else {
             item.url.clone()
         };
+        let initial_target_url = target_url.clone();
         let mut extra_headers = item.extra_headers.clone();
         let mut filename = item.filename.clone();
         let mut total_bytes = item.total_bytes;
@@ -1154,15 +1191,29 @@ impl AetherEngine {
                         for (k, v) in &best.extra_headers {
                             extra_headers.insert(k.clone(), v.clone());
                         }
+                        let mut dir_cache: HashMap<String, String> = {
+                            let distinct: HashSet<String> = {
+                                let map = self.downloads.read();
+                                map.values().map(|d| d.save_dir.clone()).collect()
+                            };
+                            let mut c = HashMap::with_capacity(distinct.len() + 1);
+                            for sd in distinct {
+                                c.insert(sd.clone(), normalized_save_dir_key(Path::new(&sd)));
+                            }
+                            c
+                        };
                         {
                             let mut map = self.downloads.write();
                             let save_dir_path = PathBuf::from(&item.save_dir);
-                            let dir_key = normalized_save_dir_key(&save_dir_path);
+                            let dir_key =
+                                normalized_save_dir_key_cached(&mut dir_cache, &item.save_dir);
                             let cur_name_key = normalized_filename_key(&filename);
                             let collides_with_other = map.values().any(|other| {
                                 other.id != download_id
-                                    && normalized_save_dir_key(Path::new(&other.save_dir))
-                                        == dir_key
+                                    && normalized_save_dir_key_cached(
+                                        &mut dir_cache,
+                                        &other.save_dir,
+                                    ) == dir_key
                                     && normalized_filename_key(&other.filename) == cur_name_key
                             });
                             if collides_with_other {
@@ -1170,8 +1221,10 @@ impl AetherEngine {
                                     .values()
                                     .filter(|other| {
                                         other.id != download_id
-                                            && normalized_save_dir_key(Path::new(&other.save_dir))
-                                                == dir_key
+                                            && normalized_save_dir_key_cached(
+                                                &mut dir_cache,
+                                                &other.save_dir,
+                                            ) == dir_key
                                     })
                                     .map(|other| normalized_filename_key(&other.filename))
                                     .collect();
@@ -1193,7 +1246,7 @@ impl AetherEngine {
                                     it.quality_label = "Debrid Direct".into();
                                 }
                                 it.extra_headers = extra_headers.clone();
-                                let _ = self.db.upsert_download(it, false);
+                                self.persist_download(it, false);
                             }
                         }
                     } else if let Some(err_item) = resolved_items.first() {
@@ -1226,14 +1279,19 @@ impl AetherEngine {
             }
         }
 
-        // Attach loaded cookie if still absent after resolution
-        if !extra_headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("cookie"))
-            && let Some(ck) = loaded_cookie
-                && !ck.is_empty() {
-                    extra_headers.insert("Cookie".into(), ck);
-                }
+        // Attach RFC 6265-scoped cookie if still absent after resolution.
+        // If `resolve_file_host()` changed `target_url` (e.g., to a Debrid CDN, third-party
+        // mirror, or HTTP downgrade), discard `loaded_cookie` and reload cookies scoped for the
+        // resolved `target_url` so filehoster/`Secure` cookies never leak cross-site.
+        self.attach_post_resolution_cookie(
+            &mut extra_headers,
+            &initial_target_url,
+            &target_url,
+            loaded_cookie,
+            is_captured,
+            settings,
+        )
+        .await;
 
         let quota_batcher = Arc::new(QuotaBatcher::new(
             host_key.clone(),
@@ -1286,7 +1344,7 @@ impl AetherEngine {
                     }
                 };
                 if let Some(it) = to_persist {
-                    let _ = eng.db.update_download_progress(&it);
+                    eng.persist_download_progress(&it);
                 }
             })
         };
@@ -1325,7 +1383,7 @@ impl AetherEngine {
                     {
                         if !it.password_protected {
                             it.password_protected = true;
-                            let _ = eng.db.upsert_download(it, false);
+                            eng.persist_download(it, false);
                             true
                         } else {
                             false
@@ -1385,14 +1443,25 @@ impl AetherEngine {
         // Only run the orphan-preallocated `.aetherpart` unlink when `download_id` is the sole owner.
         let mut saved_chunks = item.chunks.clone();
         let save_dir_path = PathBuf::from(&item.save_dir);
-        let dir_key = normalized_save_dir_key(&save_dir_path);
+        let mut dir_cache: HashMap<String, String> = {
+            let distinct: HashSet<String> = {
+                let map = self.downloads.read();
+                map.values().map(|d| d.save_dir.clone()).collect()
+            };
+            let mut c = HashMap::with_capacity(distinct.len() + 1);
+            for sd in distinct {
+                c.insert(sd.clone(), normalized_save_dir_key(Path::new(&sd)));
+            }
+            c
+        };
+        let dir_key = normalized_save_dir_key_cached(&mut dir_cache, &item.save_dir);
         let mut sole_owner = true;
         {
             let mut map = self.downloads.write();
             let cur_name_key = normalized_filename_key(&filename);
             let other_owns_name = map.values().any(|other| {
                 other.id != download_id
-                    && normalized_save_dir_key(Path::new(&other.save_dir)) == dir_key
+                    && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir) == dir_key
                     && normalized_filename_key(&other.filename) == cur_name_key
                     && ((saved_chunks.is_empty() && item.downloaded_bytes == 0)
                         || other.status == DownloadStatus::Downloading
@@ -1405,7 +1474,8 @@ impl AetherEngine {
                     .values()
                     .filter(|other| {
                         other.id != download_id
-                            && normalized_save_dir_key(Path::new(&other.save_dir)) == dir_key
+                            && normalized_save_dir_key_cached(&mut dir_cache, &other.save_dir)
+                                == dir_key
                     })
                     .map(|other| normalized_filename_key(&other.filename))
                     .collect();
@@ -1419,7 +1489,7 @@ impl AetherEngine {
                     it.filename = unique_name;
                     it.chunks.clear();
                     it.downloaded_bytes = 0;
-                    let _ = self.db.upsert_download(it, false);
+                    self.persist_download(it, false);
                 }
             }
         }
@@ -1450,7 +1520,7 @@ impl AetherEngine {
                         {
                             it.downloaded_bytes = 0;
                             it.chunks.clear();
-                            let _ = self.db.upsert_download(it, false);
+                            self.persist_download(it, false);
                         }
                     }
                     saved_chunks.clear();
@@ -1497,6 +1567,8 @@ impl AetherEngine {
             limiter: Arc::clone(&self.limiter),
             pause_token: Arc::clone(pause_token),
             cancel_token: Arc::clone(cancel_token),
+            pause_notify: Some(Arc::clone(pause_notify)),
+            cancel_notify: Some(Arc::clone(cancel_notify)),
             on_progress: Some(on_progress),
             on_preintercept,
             on_encryption_detected: Some(on_encryption_detected),
@@ -1518,7 +1590,7 @@ impl AetherEngine {
                     }
                 };
                 if let Some(it) = to_persist {
-                    let _ = self.db.update_download_progress(&it);
+                    self.persist_download_progress(&it);
                 }
                 return Err(err);
             }
@@ -1539,7 +1611,7 @@ impl AetherEngine {
                 it.last_modified = outcome.last_modified.clone();
                 it.chunks.clear();
                 it.password_protected |= outcome.password_protected;
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
             }
         }
         Ok(outcome.final_path)
@@ -1555,6 +1627,8 @@ impl AetherEngine {
         route: &RouteSpec,
         pause_token: &CancelToken,
         cancel_token: &CancelToken,
+        pause_notify: &Arc<Notify>,
+        cancel_notify: &Arc<Notify>,
     ) -> NetResult<PathBuf> {
         let quota_batcher = Arc::new(QuotaBatcher::new(
             "mega".into(),
@@ -1607,7 +1681,7 @@ impl AetherEngine {
                     }
                 };
                 if let Some(it) = to_persist {
-                    let _ = eng.db.update_download_progress(&it);
+                    eng.persist_download_progress(&it);
                 }
             })
         };
@@ -1623,7 +1697,7 @@ impl AetherEngine {
                         && !it.password_protected
                     {
                         it.password_protected = true;
-                        let _ = eng.db.upsert_download(it, false);
+                        eng.persist_download(it, false);
                         true
                     } else {
                         false
@@ -1651,6 +1725,8 @@ impl AetherEngine {
             limiter: Arc::clone(&self.limiter),
             pause_token: Arc::clone(pause_token),
             cancel_token: Arc::clone(cancel_token),
+            pause_notify: Some(Arc::clone(pause_notify)),
+            cancel_notify: Some(Arc::clone(cancel_notify)),
             on_progress: Some(on_progress),
             on_encryption_detected: Some(on_encryption_detected),
             api_url_override: None,
@@ -1669,7 +1745,7 @@ impl AetherEngine {
                     }
                 };
                 if let Some(it) = to_persist {
-                    let _ = self.db.update_download_progress(&it);
+                    self.persist_download_progress(&it);
                 }
                 return Err(err);
             }
@@ -1686,7 +1762,7 @@ impl AetherEngine {
                 it.downloaded_bytes = outcome.downloaded_bytes;
                 it.chunks.clear();
                 it.password_protected |= outcome.password_protected;
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
             }
         }
         Ok(outcome.final_path)
@@ -1702,6 +1778,8 @@ impl AetherEngine {
         route: &RouteSpec,
         pause_token: &CancelToken,
         cancel_token: &CancelToken,
+        pause_notify: &Arc<Notify>,
+        cancel_notify: &Arc<Notify>,
     ) -> NetResult<PathBuf> {
         let last_db_flush = Arc::new(Mutex::new(Instant::now()));
         let on_progress: ProgressCallback = {
@@ -1736,7 +1814,7 @@ impl AetherEngine {
                     }
                 };
                 if let Some(it) = to_persist {
-                    let _ = eng.db.update_download_progress(&it);
+                    eng.persist_download_progress(&it);
                 }
             })
         };
@@ -1759,6 +1837,8 @@ impl AetherEngine {
             known_total_bytes: item.total_bytes,
             pause_token: Arc::clone(pause_token),
             cancel_token: Arc::clone(cancel_token),
+            pause_notify: Some(Arc::clone(pause_notify)),
+            cancel_notify: Some(Arc::clone(cancel_notify)),
             on_progress: Some(on_progress),
             ytdlp_bin_override: None,
         })
@@ -1775,7 +1855,7 @@ impl AetherEngine {
                     }
                 };
                 if let Some(it) = to_persist {
-                    let _ = self.db.update_download_progress(&it);
+                    self.persist_download_progress(&it);
                 }
                 return Err(err);
             }
@@ -1796,12 +1876,13 @@ impl AetherEngine {
                 it.filename = final_name;
                 it.total_bytes = final_sz.max(it.total_bytes);
                 it.downloaded_bytes = final_sz;
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
             }
         }
         Ok(out_path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_ftp_hop(
         self: &Arc<Self>,
         download_id: &str,
@@ -1809,6 +1890,8 @@ impl AetherEngine {
         item: &DownloadItem,
         pause_token: &CancelToken,
         cancel_token: &CancelToken,
+        pause_notify: &Arc<Notify>,
+        cancel_notify: &Arc<Notify>,
     ) -> NetResult<PathBuf> {
         let last_db_flush = Arc::new(Mutex::new(Instant::now()));
         let on_progress: ProgressCallback = {
@@ -1843,7 +1926,7 @@ impl AetherEngine {
                     }
                 };
                 if let Some(it) = to_persist {
-                    let _ = eng.db.update_download_progress(&it);
+                    eng.persist_download_progress(&it);
                 }
             })
         };
@@ -1859,7 +1942,7 @@ impl AetherEngine {
                         && !it.password_protected
                     {
                         it.password_protected = true;
-                        let _ = eng.db.upsert_download(it, false);
+                        eng.persist_download(it, false);
                         true
                     } else {
                         false
@@ -1883,6 +1966,8 @@ impl AetherEngine {
             limiter: Arc::clone(&self.limiter),
             pause_token: Arc::clone(pause_token),
             cancel_token: Arc::clone(cancel_token),
+            pause_notify: Some(Arc::clone(pause_notify)),
+            cancel_notify: Some(Arc::clone(cancel_notify)),
             on_progress: Some(on_progress),
             on_encryption_detected: Some(on_encryption_detected),
         })
@@ -1899,7 +1984,7 @@ impl AetherEngine {
                     }
                 };
                 if let Some(it) = to_persist {
-                    let _ = self.db.update_download_progress(&it);
+                    self.persist_download_progress(&it);
                 }
                 return Err(err);
             }
@@ -1914,12 +1999,13 @@ impl AetherEngine {
                 it.total_bytes = outcome.total_bytes;
                 it.downloaded_bytes = outcome.downloaded_bytes;
                 it.password_protected |= outcome.password_protected;
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
             }
         }
         Ok(outcome.final_path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_torrent_download(
         self: &Arc<Self>,
         download_id: &str,
@@ -1928,7 +2014,18 @@ impl AetherEngine {
         settings: &AppSettings,
         pause_token: &CancelToken,
         cancel_token: &CancelToken,
+        pause_notify: &Arc<Notify>,
+        cancel_notify: &Arc<Notify>,
     ) -> NetResult<Option<PathBuf>> {
+        // Fail-closed check for `torrent_require_encryption` BEFORE touching disk or resuming
+        // any previously started unencrypted `Native` GID — surfaces the clear actionable error
+        // directly on the `DownloadItem` without pointless retries.
+        let effective_kind = TorrentEngineKind::resolve_effective_kind(
+            &settings.torrent_engine,
+            settings.torrent_require_encryption,
+        )
+        .map_err(NetError::Other)?;
+
         let save_dir = PathBuf::from(&item.save_dir);
         fs::create_dir_all(win_long_fs_path(&save_dir))
             .map_err(|e| NetError::Other(format!("Failed creating torrent save dir: {e}")))?;
@@ -1956,7 +2053,7 @@ impl AetherEngine {
                     && let Some(it) = map.get_mut(download_id)
                 {
                     it.resolved_url = tf;
-                    let _ = self.db.upsert_download(it, false);
+                    self.persist_download(it, false);
                 }
             }
             raw_torrent_bytes = Some(raw);
@@ -2012,11 +2109,21 @@ impl AetherEngine {
             None
         };
 
-        // Resume existing GID if still alive, else add fresh to TorrentSession
+        // Resume existing GID ONLY if still alive AND compatible with `effective_kind`
+        // (never resume an unencrypted `Native` GID after `torrent_require_encryption` was enabled).
         let mut gid = item.torrent_gid.clone();
         let mut resumed_existing = false;
         if !gid.is_empty() {
-            if let Ok(st) = self.torrents.poll_stats(&gid).await {
+            let recorded_kind = self.torrent_gid_engines.lock().get(&gid).copied();
+            let engine_compatible = match recorded_kind {
+                Some(prev_kind) => prev_kind == effective_kind,
+                None => !settings.torrent_require_encryption,
+            };
+            if !engine_compatible {
+                self.torrent_gid_engines.lock().remove(&gid);
+                let _ = self.torrents.remove(&gid, false).await;
+                gid.clear();
+            } else if let Ok(st) = self.torrents.poll_stats(&gid).await {
                 if st.state != "removed" {
                     let _ = self.torrents.resume(&gid).await;
                     self.torrents
@@ -2029,9 +2136,11 @@ impl AetherEngine {
                         .await;
                     resumed_existing = true;
                 } else {
+                    self.torrent_gid_engines.lock().remove(&gid);
                     gid.clear();
                 }
             } else {
+                self.torrent_gid_engines.lock().remove(&gid);
                 gid.clear();
             }
         }
@@ -2061,6 +2170,7 @@ impl AetherEngine {
                 "Started BitTorrent transfer"
             );
             gid = new_gid;
+            self.torrent_gid_engines.lock().insert(gid.clone(), kind);
             let removed_concurrently = {
                 let mut map = self.downloads.write();
                 match map.get_mut(download_id) {
@@ -2072,7 +2182,7 @@ impl AetherEngine {
                                 || self.is_io_owner(download_id, run_id))
                         {
                             it.torrent_gid = gid.clone();
-                            let _ = self.db.upsert_download(it, false);
+                            self.persist_download(it, false);
                         }
                         false
                     }
@@ -2080,6 +2190,7 @@ impl AetherEngine {
                 }
             };
             if removed_concurrently {
+                self.torrent_gid_engines.lock().remove(&gid);
                 let _ = self.torrents.remove(&gid, false).await;
                 return Err(NetError::Cancelled);
             }
@@ -2156,11 +2267,12 @@ impl AetherEngine {
                     >= TORRENT_ZERO_PEER_METADATA_TIMEOUT_SECS
                 {
                     if self.is_current_worker(download_id, run_id) {
+                        self.torrent_gid_engines.lock().remove(&gid);
                         let _ = self.torrents.remove(&gid, false).await;
                         let mut map = self.downloads.write();
                         if let Some(it) = map.get_mut(download_id) {
                             it.torrent_gid.clear();
-                            let _ = self.db.upsert_download(it, false);
+                            self.persist_download(it, false);
                         }
                     }
                     return Err(NetError::Other(
@@ -2275,7 +2387,7 @@ impl AetherEngine {
                 }
             };
             if let Some(it) = to_persist {
-                let _ = self.db.update_download_progress(&it);
+                self.persist_download_progress(&it);
             }
 
             if seeding_now {
@@ -2297,6 +2409,7 @@ impl AetherEngine {
 
                 if seed_done {
                     if self.is_current_worker(download_id, run_id) {
+                        self.torrent_gid_engines.lock().remove(&gid);
                         let _ = self.torrents.remove(&gid, false).await;
                         let mut map = self.downloads.write();
                         if self.is_current_worker(download_id, run_id)
@@ -2305,7 +2418,7 @@ impl AetherEngine {
                             it.torrent_gid.clear();
                             it.uploaded_bytes = cum_ul_bytes;
                             it.seeding_elapsed_secs = cum_seed_secs;
-                            let _ = self.db.upsert_download(it, false);
+                            self.persist_download(it, false);
                         }
                     }
                     completed_cleanly = true;
@@ -2317,7 +2430,16 @@ impl AetherEngine {
                 was_seeding = false;
             }
 
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = wait_or_cancel(
+                tokio::time::sleep(Duration::from_millis(500)),
+                None,
+                pause_token,
+                cancel_token,
+                Some(pause_notify),
+                Some(cancel_notify),
+                None,
+            )
+            .await;
         }
 
         if self.is_current_worker(download_id, run_id) {
@@ -2425,7 +2547,7 @@ impl AetherEngine {
                     it.downloaded_bytes = 0;
                     it.chunks.clear();
                 }
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
             }
         }
         if let Some(sp) = stale_part
@@ -2456,6 +2578,8 @@ impl AetherEngine {
         tried_routes: &mut HashSet<String>,
         pause_token: &CancelToken,
         cancel_token: &CancelToken,
+        pause_notify: &Arc<Notify>,
+        cancel_notify: &Arc<Notify>,
     ) -> bool {
         let is_stopped = || {
             // Load `cancel_token` strictly BEFORE `shutting_down`.
@@ -2474,9 +2598,17 @@ impl AetherEngine {
         let w_id = download_id.to_string();
         let w_cancel = Arc::clone(cancel_token);
         let w_pause = Arc::clone(pause_token);
+        let w_cn = Arc::clone(cancel_notify);
+        let w_pn = Arc::clone(pause_notify);
         let w_out = Arc::clone(&stop_flag);
         let watcher_guard = AbortOnDrop(tokio::spawn(async move {
             loop {
+                let cn_fut = w_cn.notified();
+                let pn_fut = w_pn.notified();
+                tokio::pin!(cn_fut);
+                tokio::pin!(pn_fut);
+                cn_fut.as_mut().enable();
+                pn_fut.as_mut().enable();
                 let cancelled = w_cancel.load(Ordering::Acquire);
                 if cancelled
                     || w_pause.load(Ordering::Acquire)
@@ -2486,7 +2618,12 @@ impl AetherEngine {
                     w_out.store(true, Ordering::Release);
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::select! {
+                    biased;
+                    _ = cn_fut => {}
+                    _ = pn_fut => {}
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
             }
         }));
 
@@ -2597,7 +2734,7 @@ impl AetherEngine {
                 }
                 it.quota_reset_at = earliest;
                 it.error = self.redact_error(reason, None);
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
                 (true, shutting_down)
             } else {
                 (false, shutting_down)
@@ -2623,7 +2760,7 @@ impl AetherEngine {
                 it.speed_bps = 0.0;
                 it.upload_bps = 0.0;
                 it.eta_seconds = 0;
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
                 (true, shutting_down)
             } else {
                 (false, shutting_down)
@@ -2662,7 +2799,7 @@ impl AetherEngine {
                     it.eta_seconds = 0;
                     it.error = err_msg.to_string();
                 }
-                let _ = self.db.upsert_download(it, false);
+                self.persist_download(it, false);
                 (true, shutting_down)
             } else {
                 (false, shutting_down)
@@ -2673,6 +2810,11 @@ impl AetherEngine {
         }
     }
 
+    /// Load an RFC 6265-scoped `Cookie` header for `url`.
+    /// ALWAYS loads `capture-cookies.txt` (when present) and merges it with desktop browser /
+    /// custom `cookies.txt` cookies even when `is_captured == false` so Cloudflare `cf_clearance`
+    /// and host login sessions solved once in Capture Browser are automatically reused on
+    /// subsequent normal downloads, expired-URL re-resolutions, and LinkGrabber probes.
     pub(crate) async fn load_cookie_header_for_url(
         &self,
         url: &str,
@@ -2680,41 +2822,60 @@ impl AetherEngine {
         settings: &AppSettings,
     ) -> Option<String> {
         let url_s = url.to_string();
-        if is_captured {
-            return tokio::task::spawn_blocking(move || {
-                let cks = load_capture_cookies();
-                let hdr = cookie_header_for_url(&cks, &url_s);
-                if hdr.is_empty() {
-                    None
-                } else {
-                    Some(hdr)
-                }
-            })
-            .await
-            .ok()
-            .flatten();
-        }
-        let browser = settings.cookies_browser.clone();
-        if browser.is_empty() || browser == "none" {
-            return None;
-        }
-        let custom = if settings.cookies_file.trim().is_empty() {
+        let browser = if is_captured {
+            String::new()
+        } else {
+            settings.cookies_browser.clone()
+        };
+        let custom = if is_captured || settings.cookies_file.trim().is_empty() {
             None
         } else {
             Some(PathBuf::from(settings.cookies_file.trim()))
         };
         tokio::task::spawn_blocking(move || {
-            let cks = load_browser_cookies(&browser, custom.as_deref(), Some(&url_s)).ok()?;
-            let hdr = cookie_header_for_url(&cks, &url_s);
-            if hdr.is_empty() {
-                None
+            let capture_cks = load_capture_cookies();
+            let browser_cks = if !browser.is_empty() && browser != "none" {
+                load_browser_cookies(&browser, custom.as_deref(), Some(&url_s)).unwrap_or_default()
             } else {
-                Some(hdr)
-            }
+                Vec::new()
+            };
+            merge_and_format_cookie_header(capture_cks, browser_cks, &url_s)
         })
         .await
         .ok()
         .flatten()
+    }
+
+    /// Attach an RFC 6265-scoped `Cookie` header to `extra_headers` after optional
+    /// `resolve_file_host()` rewriting. When `target_url != initial_target_url`, discards
+    /// `initial_cookie` and reloads cookies scoped specifically for `target_url` so
+    /// filehoster or `Secure` cookies are never leaked cross-site or over an HTTP downgrade.
+    pub(crate) async fn attach_post_resolution_cookie(
+        &self,
+        extra_headers: &mut HashMap<String, String>,
+        initial_target_url: &str,
+        target_url: &str,
+        initial_cookie: Option<String>,
+        is_captured: bool,
+        settings: &AppSettings,
+    ) {
+        if extra_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("cookie"))
+        {
+            return;
+        }
+        let scoped_cookie = if target_url != initial_target_url {
+            self.load_cookie_header_for_url(target_url, is_captured, settings)
+                .await
+        } else {
+            initial_cookie
+        };
+        if let Some(ck) = scoped_cookie
+            && !ck.is_empty()
+        {
+            extra_headers.insert("Cookie".into(), ck);
+        }
     }
 
     pub(crate) fn build_resolver_context(
@@ -2754,6 +2915,25 @@ impl AetherEngine {
     }
 }
 
+/// Merge capture cookies (higher precedence) with browser/file cookies and format an
+/// RFC 6265-scoped `Cookie` header for `target_url`.
+pub(crate) fn merge_and_format_cookie_header(
+    mut capture_cookies: Vec<aether_capture::cookies::StoredCookie>,
+    browser_cookies: Vec<aether_capture::cookies::StoredCookie>,
+    target_url: &str,
+) -> Option<String> {
+    capture_cookies.extend(browser_cookies);
+    if capture_cookies.is_empty() {
+        return None;
+    }
+    let hdr = cookie_header_for_url(&capture_cookies, target_url);
+    if hdr.is_empty() {
+        None
+    } else {
+        Some(hdr)
+    }
+}
+
 /// Ensure a path is strictly non-empty when building a path inside a directory.
 #[allow(dead_code)]
 pub(crate) fn safe_join_child(parent: &Path, filename: &str) -> PathBuf {
@@ -2764,6 +2944,31 @@ pub(crate) fn safe_join_child(parent: &Path, filename: &str) -> PathBuf {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn torrent_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    /// Clean synthetic `http://tracker.example.com:6969/announce` test entries from
+    /// `app_data_dir()/torrents/session_private` when every persisted torrent is a synthetic
+    /// unit-test artifact, preventing cross-test `librqbit` fast-resume collisions.
+    fn purge_synthetic_test_torrent_persistence() {
+        let sess_dir = aether_core::platform::app_data_dir()
+            .join("torrents")
+            .join("session_private");
+        let json_path = sess_dir.join("session.json");
+        let Ok(raw) = fs::read_to_string(&json_path) else {
+            return;
+        };
+        let tracker_cnt = raw.matches("\"trackers\"").count();
+        let synth_cnt = raw
+            .matches("http://tracker.example.com:6969/announce")
+            .count();
+        if tracker_cnt > 0 && tracker_cnt == synth_cnt {
+            let _ = aether_core::fs_io::safe_rmtree(&sess_dir);
+        }
+    }
 
     #[tokio::test]
     async fn worker_registration_chains_prior_exits_and_invalidates_stale_worker() {
@@ -2857,6 +3062,8 @@ mod tests {
 
     #[tokio::test]
     async fn rapid_pause_resume_pause_still_pauses_active_torrent_in_backend() {
+        let _torrent_lock = torrent_test_lock().lock().await;
+        purge_synthetic_test_torrent_persistence();
         use aether_resolvers::bencode::{bencode, BencodeValue};
         use std::collections::BTreeMap;
 
@@ -2952,11 +3159,15 @@ mod tests {
             "early NetError::Paused exit in run_download_worker MUST pause active BitTorrent GID in backend"
         );
 
+        let _ = engine.torrents.remove(&gid, false).await;
         engine.shutdown().await;
+        purge_synthetic_test_torrent_persistence();
     }
 
     #[tokio::test]
     async fn pause_then_resume_to_queued_while_slots_full_is_not_reverted_by_exiting_worker() {
+        let _torrent_lock = torrent_test_lock().lock().await;
+        purge_synthetic_test_torrent_persistence();
         use aether_resolvers::bencode::{bencode, BencodeValue};
         use std::collections::BTreeMap;
 
@@ -3128,7 +3339,7 @@ mod tests {
         });
 
         // Give the torrent worker loop time to enter polling, then Pause -> Resume while slot is full
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(35)).await;
         assert!(engine.pause_download(&dl_id2));
         assert!(engine.resume_download(&dl_id2));
         assert_eq!(
@@ -3151,7 +3362,10 @@ mod tests {
             "paused"
         );
 
+        let _ = engine.torrents.remove(&gid1, false).await;
+        let _ = engine.torrents.remove(&gid2, false).await;
         engine.shutdown().await;
+        purge_synthetic_test_torrent_persistence();
     }
 
     #[tokio::test]
@@ -3336,6 +3550,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_torrent_worker_retains_io_owner_and_removes_gid_after_cancel_all_tasks() {
+        let _torrent_lock = torrent_test_lock().lock().await;
+        purge_synthetic_test_torrent_persistence();
         use aether_resolvers::bencode::{bencode, BencodeValue};
         use std::collections::BTreeMap;
 
@@ -3433,6 +3649,8 @@ mod tests {
                 &settings,
                 &reg.pause_token,
                 &reg.cancel_token,
+                &reg.pause_notify,
+                &reg.cancel_notify,
             )
             .await;
         assert!(matches!(res, Err(NetError::Cancelled)));
@@ -3449,10 +3667,13 @@ mod tests {
         );
 
         engine.shutdown().await;
+        purge_synthetic_test_torrent_persistence();
     }
 
     #[tokio::test]
     async fn superseded_torrent_worker_persists_new_gid_and_concurrent_remove_cleans_up() {
+        let _torrent_lock = torrent_test_lock().lock().await;
+        purge_synthetic_test_torrent_persistence();
         use aether_resolvers::bencode::{bencode, BencodeValue};
         use std::collections::BTreeMap;
 
@@ -3544,6 +3765,8 @@ mod tests {
                 &settings,
                 &reg1.pause_token,
                 &reg1.cancel_token,
+                &reg1.pause_notify,
+                &reg1.cancel_notify,
             )
             .await;
         assert!(matches!(res1, Err(NetError::Paused)));
@@ -3603,8 +3826,19 @@ mod tests {
         // Intentionally omitted from `engine.downloads` to simulate concurrent removal.
         let pause2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pause_n2 = Arc::new(Notify::new());
+        let cancel_n2 = Arc::new(Notify::new());
         let res2 = engine
-            .execute_torrent_download(&dl_id2, 9001, &item2, &settings, &pause2, &cancel2)
+            .execute_torrent_download(
+                &dl_id2,
+                9001,
+                &item2,
+                &settings,
+                &pause2,
+                &cancel2,
+                &pause_n2,
+                &cancel_n2,
+            )
             .await;
         assert!(
             matches!(res2, Err(NetError::Cancelled)),
@@ -3650,6 +3884,8 @@ mod tests {
                 &settings,
                 &reg3.pause_token,
                 &reg3.cancel_token,
+                &reg3.pause_notify,
+                &reg3.cancel_notify,
             )
             .await;
         assert!(matches!(res3, Err(NetError::Cancelled)));
@@ -3671,6 +3907,7 @@ mod tests {
         drop(guard3);
 
         engine.shutdown().await;
+        purge_synthetic_test_torrent_persistence();
     }
 
     #[tokio::test]
@@ -4204,6 +4441,8 @@ mod tests {
 
     #[tokio::test]
     async fn torrent_shutdown_preserves_gid_and_pauses_never_removes() {
+        let _torrent_lock = torrent_test_lock().lock().await;
+        purge_synthetic_test_torrent_persistence();
         use aether_resolvers::bencode::{bencode, BencodeValue};
         use std::collections::BTreeMap;
 
@@ -4283,6 +4522,8 @@ mod tests {
                 &settings,
                 &reg1.pause_token,
                 &reg1.cancel_token,
+                &reg1.pause_notify,
+                &reg1.cancel_notify,
             )
             .await;
         assert!(
@@ -4359,8 +4600,11 @@ mod tests {
         assert_eq!(db_item2.status, DownloadStatus::Paused);
         assert_eq!(db_item2.torrent_gid, gid2);
 
+        let _ = engine.torrents.remove(&gid1, false).await;
+        let _ = engine.torrents.remove(&gid2, false).await;
         engine.shutting_down.store(false, Ordering::Release);
         engine.shutdown().await;
+        purge_synthetic_test_torrent_persistence();
     }
 
     #[tokio::test]
@@ -4831,6 +5075,8 @@ mod tests {
                 &mut tried1,
                 &reg1.pause_token,
                 &reg1.cancel_token,
+                &reg1.pause_notify,
+                &reg1.cancel_notify,
             )
             .await;
         assert!(!ok1, "trigger_worker_reconnect must return false when pause_token is set");
@@ -4910,6 +5156,8 @@ mod tests {
         let reg2 = eng.register_worker_task(&did2);
         let pause2 = Arc::clone(&reg2.pause_token);
         let cancel2 = Arc::clone(&reg2.cancel_token);
+        let pause_n2 = Arc::clone(&reg2.pause_notify);
+        let cancel_n2 = Arc::clone(&reg2.cancel_notify);
         let run2 = reg2.run_id;
         let guard2 = ActiveTaskGuard::worker(Arc::clone(&eng), did2.clone(), run2, reg2.exit_guard);
         while ev_rx.try_recv().is_ok() {}
@@ -4930,6 +5178,8 @@ mod tests {
                     &mut tried,
                     &pause2,
                     &cancel2,
+                    &pause_n2,
+                    &cancel_n2,
                 )
                 .await;
             (ok, tried)
@@ -5107,5 +5357,353 @@ mod tests {
 
         drop(guard_blk_e2e);
         eng_e2e.shutdown().await;
+    }
+
+    #[test]
+    fn merge_and_format_cookie_header_reuses_capture_cookies_with_strict_rfc6265_scoping() {
+        use aether_capture::cookies::StoredCookie;
+
+        let capture_cks = vec![
+            StoredCookie {
+                domain: ".host.example".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: 0,
+                name: "cf_clearance".into(),
+                value: "fresh_capture_token".into(),
+            },
+            StoredCookie {
+                domain: "dl.host.example".into(),
+                include_subdomains: false,
+                path: "/files".into(),
+                secure: false,
+                http_only: false,
+                expires: 0,
+                name: "dl_slot".into(),
+                value: "slot_abc".into(),
+            },
+        ];
+        let browser_cks = vec![
+            StoredCookie {
+                domain: ".host.example".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                expires: 0,
+                name: "cf_clearance".into(),
+                value: "stale_browser_token".into(),
+            },
+            StoredCookie {
+                domain: ".host.example".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: false,
+                http_only: false,
+                expires: 0,
+                name: "account_session".into(),
+                value: "logged_in_user".into(),
+            },
+        ];
+
+        // HTTPS matching host & path: capture `cf_clearance` takes precedence + merged with browser session
+        let https_hdr = merge_and_format_cookie_header(
+            capture_cks.clone(),
+            browser_cks.clone(),
+            "https://dl.host.example/files/pack.zip",
+        )
+        .expect("matching HTTPS URL must receive merged cookies");
+        assert!(https_hdr.contains("cf_clearance=fresh_capture_token"));
+        assert!(!https_hdr.contains("stale_browser_token"));
+        assert!(https_hdr.contains("account_session=logged_in_user"));
+        assert!(https_hdr.contains("dl_slot=slot_abc"));
+
+        // Plain HTTP: `Secure` cookie (`cf_clearance`) MUST be excluded!
+        let http_hdr = merge_and_format_cookie_header(
+            capture_cks.clone(),
+            browser_cks.clone(),
+            "http://dl.host.example/files/pack.zip",
+        )
+        .expect("non-secure cookies still match HTTP");
+        assert!(!http_hdr.contains("cf_clearance"));
+        assert!(http_hdr.contains("account_session=logged_in_user"));
+        assert!(http_hdr.contains("dl_slot=slot_abc"));
+
+        // Unrelated domain: zero cookie leakage!
+        let other_hdr = merge_and_format_cookie_header(
+            capture_cks,
+            browser_cks,
+            "https://unrelated.example/files/pack.zip",
+        );
+        assert!(other_hdr.is_none());
+    }
+
+    #[tokio::test]
+    async fn torrent_require_encryption_fails_closed_on_native_without_retries() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let engine = AetherEngine::open(&dir.path().join("aether.db")).unwrap();
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.torrent_engine = "native".into();
+                s.torrent_require_encryption = true;
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+
+        let mut item = DownloadItem::new(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test".into(),
+            "test".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        item.engine = "torrent".into();
+        item.status = DownloadStatus::Downloading;
+        let dl_id = item.id.clone();
+        engine.db.upsert_download(&item, true).unwrap();
+        engine.downloads.write().insert(dl_id.clone(), item);
+
+        let reg = engine.register_worker_task(&dl_id);
+        let started = Instant::now();
+        Arc::clone(&engine).run_download_worker(dl_id.clone(), reg).await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "fail-closed torrent encryption check must fail immediately without retries"
+        );
+        let failed = engine.downloads.read().get(&dl_id).unwrap().clone();
+        assert_eq!(failed.status, DownloadStatus::Failed);
+        assert!(
+            failed.error.to_ascii_lowercase().contains("encryption"),
+            "expected actionable encryption error on DownloadItem, got: {}",
+            failed.error
+        );
+        assert!(failed.torrent_gid.is_empty());
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_file_host_does_not_leak_hoster_or_secure_cookies_cross_site() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let cookies_file = dir.path().join("cookies.txt");
+        // Write Netscape cookies:
+        // - `catbox_sess` (non-secure) & `catbox_sec` (Secure) for `.catbox.moe`
+        // - `cdn_tok` for `thirdparty-cdn.example`
+        // - `rg_sec` (Secure) & `rg_pref` (non-secure) for `.rapidgator.net`
+        fs::write(
+            &cookies_file,
+            concat!(
+                "# Netscape HTTP Cookie File\n",
+                ".catbox.moe\tTRUE\t/\tFALSE\t0\tcatbox_sess\tHOSTER_SECRET_COOKIE\n",
+                ".catbox.moe\tTRUE\t/\tTRUE\t0\tcatbox_sec\tHOSTER_SECURE_ONLY\n",
+                "thirdparty-cdn.example\tFALSE\t/\tFALSE\t0\tcdn_tok\tCDN_SCOPED_OK\n",
+                ".rapidgator.net\tTRUE\t/\tTRUE\t0\trg_sec\tRG_SECURE_SECRET\n",
+                ".rapidgator.net\tTRUE\t/\tFALSE\t0\trg_pref\tRG_PLAIN_PREF\n",
+            ),
+        )
+        .unwrap();
+
+        let engine = AetherEngine::open(&dir.path().join("aether.db")).unwrap();
+        engine
+            .update_settings(|s| {
+                s.download_dir = dl_dir.to_string_lossy().into_owned();
+                s.cookies_browser = "file".into();
+                s.cookies_file = cookies_file.to_string_lossy().into_owned();
+                s.notifications = false;
+                s.auto_discover_local_proxies = false;
+            })
+            .unwrap();
+        let settings = engine.get_settings();
+
+        // 1. Direct unit check of `attach_post_resolution_cookie`:
+        //    - Same URL keeps initial cookies
+        let initial_rg = engine
+            .load_cookie_header_for_url("https://rapidgator.net/file/123", false, &settings)
+            .await;
+        assert!(
+            initial_rg
+                .as_deref()
+                .is_some_and(|c| c.contains("RG_SECURE_SECRET") && c.contains("RG_PLAIN_PREF"))
+        );
+        let mut same_hdrs = HashMap::new();
+        engine
+            .attach_post_resolution_cookie(
+                &mut same_hdrs,
+                "https://rapidgator.net/file/123",
+                "https://rapidgator.net/file/123",
+                initial_rg.clone(),
+                false,
+                &settings,
+            )
+            .await;
+        assert!(same_hdrs
+            .get("Cookie")
+            .is_some_and(|c| c.contains("RG_SECURE_SECRET")));
+
+        //    - Cross-site Debrid CDN URL MUST discard filehoster cookies (zero leak!)
+        let mut debrid_hdrs = HashMap::new();
+        engine
+            .attach_post_resolution_cookie(
+                &mut debrid_hdrs,
+                "https://rapidgator.net/file/123",
+                "https://dl.real-debrid.com/d/TOKEN/file.bin",
+                initial_rg.clone(),
+                false,
+                &settings,
+            )
+            .await;
+        assert!(
+            !debrid_hdrs.contains_key("Cookie"),
+            "filehoster cookies MUST NEVER leak cross-site to Debrid CDN: {debrid_hdrs:?}"
+        );
+
+        //    - Same-host HTTPS -> HTTP downgrade MUST strip `Secure` cookie!
+        let mut downgrade_hdrs = HashMap::new();
+        engine
+            .attach_post_resolution_cookie(
+                &mut downgrade_hdrs,
+                "https://rapidgator.net/file/123",
+                "http://rapidgator.net/dl/123",
+                initial_rg,
+                false,
+                &settings,
+            )
+            .await;
+        let down_ck = downgrade_hdrs.get("Cookie").cloned().unwrap_or_default();
+        assert!(
+            !down_ck.contains("RG_SECURE_SECRET"),
+            "Secure cookie must NOT leak after HTTPS->HTTP downgrade: {down_ck}"
+        );
+        assert!(
+            down_ck.contains("RG_PLAIN_PREF"),
+            "non-Secure cookie on same host remains valid: {down_ck}"
+        );
+
+        // 2. End-to-end `execute_http_download` + `resolve_file_host()` via local HTTP proxy:
+        //    `http://files.catbox.moe/abc.bin` redirects 302 -> `http://thirdparty-cdn.example/payload.bin`
+        let payload = b"resolved-cross-site-payload-bytes".to_vec();
+        let catbox_cookies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cdn_cookies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let srv_payload = payload.clone();
+        let srv_catbox = Arc::clone(&catbox_cookies);
+        let srv_cdn = Arc::clone(&cdn_cookies);
+        let proxy_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = srv_payload.clone();
+                let cb_log = Arc::clone(&srv_catbox);
+                let cdn_log = Arc::clone(&srv_cdn);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut lines = req.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let target = parts.next().unwrap_or("/");
+                    let mut cookie_val = String::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("cookie")
+                        {
+                            cookie_val = v.trim().to_string();
+                        }
+                    }
+                    if target.contains("files.catbox.moe") {
+                        cb_log.lock().push(cookie_val);
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: http://thirdparty-cdn.example/payload.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if target.contains("thirdparty-cdn.example") {
+                        cdn_log.lock().push(cookie_val);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        if !method.eq_ignore_ascii_case("HEAD") {
+                            let _ = sock.write_all(&data).await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let mut item = DownloadItem::new(
+            "http://files.catbox.moe/abc.bin".into(),
+            "abc.bin".into(),
+            dl_dir.to_string_lossy().into_owned(),
+        );
+        item.status = DownloadStatus::Downloading;
+        let dl_id = item.id.clone();
+        engine.db.upsert_download(&item, true).unwrap();
+        engine.downloads.write().insert(dl_id.clone(), item.clone());
+
+        let mut route = RouteSpec::direct();
+        route.route_id = "test_proxy".into();
+        route.is_direct = false;
+        route.proxy_url = Some(format!("http://127.0.0.1:{proxy_port}"));
+
+        let reg = engine.register_worker_task(&dl_id);
+        let final_path = engine
+            .execute_http_hop(
+                &dl_id,
+                reg.run_id,
+                &item,
+                &settings,
+                &route,
+                "catbox.moe",
+                false,
+                false,
+                &reg.pause_token,
+                &reg.cancel_token,
+                &reg.pause_notify,
+                &reg.cancel_notify,
+            )
+            .await
+            .expect("proxied resolved download must succeed");
+
+        assert_eq!(fs::read(&final_path).unwrap(), payload);
+        let cb_seen = catbox_cookies.lock().clone();
+        let cdn_seen = cdn_cookies.lock().clone();
+        assert!(
+            cb_seen.iter().any(|c| c.contains("HOSTER_SECRET_COOKIE")),
+            "filehoster resolver request should receive hoster cookie; saw {cb_seen:?}"
+        );
+        assert!(
+            !cdn_seen.is_empty(),
+            "resolved cross-site CDN must have been contacted"
+        );
+        for c in &cdn_seen {
+            assert!(
+                !c.contains("HOSTER_SECRET_COOKIE") && !c.contains("HOSTER_SECURE_ONLY"),
+                "filehoster cookies MUST NEVER leak to resolved cross-site host: {cdn_seen:?}"
+            );
+        }
+        assert!(
+            cdn_seen.iter().any(|c| c.contains("CDN_SCOPED_OK")),
+            "resolved host should receive its own RFC 6265-scoped cookies; saw {cdn_seen:?}"
+        );
+
+        proxy_srv.abort();
+        engine.shutdown().await;
     }
 }

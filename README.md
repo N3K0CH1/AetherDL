@@ -35,7 +35,7 @@ Multi-chunk HTTP (up to 32 chunks with End-Game Tail Bisection), 4K media, BitTo
   <img src="docs/screenshots/hero-dark.png" alt="AetherDL Downloads view with the docked Transfer Inspector, multi-chunk progress, proxy route chip and live throughput sparkline" width="100%" />
 </picture>
 
-<sub>This screenshot follows your GitHub theme: <strong>Dark Obsidian</strong> 🌙 in dark mode and <strong>Light Pearl</strong> ☀️ in light mode. Native <strong>Rust + Slint</strong> Liquid Glass UI on Linux &amp; Windows, <strong>v2.0.0</strong>.</sub>
+<sub>This screenshot follows your GitHub theme: <strong>Dark Obsidian</strong> 🌙 in dark mode and <strong>Light Pearl</strong> ☀️ in light mode. Native <strong>Rust + Slint</strong> Liquid Glass UI on Linux &amp; Windows, <strong>v2.1.0</strong>.</sub>
 
 </div>
 
@@ -50,19 +50,19 @@ Multi-chunk HTTP (up to 32 chunks with End-Game Tail Bisection), 4K media, BitTo
 > **One command, single native binary.** Installs the compiled Rust + Slint executable to `~/.local/share/aether-dl` (no Python, GTK, or WebKitGTK required), preserves your existing `aether.db` from v1.8.x, and registers desktop + `magnet:` / `.torrent` handlers.
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v2.0.0/AetherDL-2.0.0-linux-installer.run && chmod +x AetherDL-2.0.0-linux-installer.run && ./AetherDL-2.0.0-linux-installer.run
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v2.1.0/AetherDL-2.1.0-linux-installer.run && chmod +x AetherDL-2.1.0-linux-installer.run && ./AetherDL-2.1.0-linux-installer.run
 ```
 
 ### 🪟 Windows 10 / 11 (x64 — No Admin / UAC Required)
 
 > **Standalone native installer or portable ZIP.** Single compiled **Rust + Slint** executable with zero Python or WebView2 runtime overhead, native Windows 11 styling, Start Menu integration, single-instance CLI forwarding, and `magnet:` / `.torrent` associations.
 
-- **Installer (`.exe`):** [**`AetherDL-2.0.0-windows-x64-setup.exe`**](https://github.com/N3K0CH1/AetherDL/releases/download/v2.0.0/AetherDL-2.0.0-windows-x64-setup.exe) *(installs per-user to `%LOCALAPPDATA%\Programs\AetherDL`, preserves `%LOCALAPPDATA%\aether-dl\aether.db` & downloads on upgrade/uninstall)*
-- **Portable (`.zip`):** [**`AetherDL-2.0.0-windows-x64-portable.zip`**](https://github.com/N3K0CH1/AetherDL/releases/download/v2.0.0/AetherDL-2.0.0-windows-x64-portable.zip) *(extract anywhere and run `AetherDL.exe`)*
+- **Installer (`.exe`):** [**`AetherDL-2.1.0-windows-x64-setup.exe`**](https://github.com/N3K0CH1/AetherDL/releases/download/v2.1.0/AetherDL-2.1.0-windows-x64-setup.exe) *(installs per-user to `%LOCALAPPDATA%\Programs\AetherDL`, preserves `%LOCALAPPDATA%\aether-dl\aether.db` & downloads on upgrade/uninstall)*
+- **Portable (`.zip`):** [**`AetherDL-2.1.0-windows-x64-portable.zip`**](https://github.com/N3K0CH1/AetherDL/releases/download/v2.1.0/AetherDL-2.1.0-windows-x64-portable.zip) *(extract anywhere and run `AetherDL.exe`)*
 
 ```powershell
 # PowerShell one-liner to download & launch the Windows installer:
-Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v2.0.0/AetherDL-2.0.0-windows-x64-setup.exe" -OutFile "AetherDL-2.0.0-windows-x64-setup.exe"; .\AetherDL-2.0.0-windows-x64-setup.exe
+Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v2.1.0/AetherDL-2.1.0-windows-x64-setup.exe" -OutFile "AetherDL-2.1.0-windows-x64-setup.exe"; .\AetherDL-2.1.0-windows-x64-setup.exe
 ```
 
 <table>
@@ -94,9 +94,9 @@ App launcher / Start Menu entry, single-instance CLI, and `magnet:` / `.torrent`
 <br />
 
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v2.0.0/AetherDL-2.0.0-linux.tar.gz
-tar -xzf AetherDL-2.0.0-linux.tar.gz
-cd AetherDL-2.0.0-linux
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v2.1.0/AetherDL-2.1.0-linux.tar.gz
+tar -xzf AetherDL-2.1.0-linux.tar.gz
+cd AetherDL-2.1.0-linux
 ./install.sh            # ./install.sh --check verifies optional companion tools
 ```
 
@@ -109,15 +109,15 @@ cd AetherDL-2.0.0-linux
 
 **Linux:**
 ```bash
-curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v2.0.0/SHA256SUMS-linux.txt
+curl -fLO https://github.com/N3K0CH1/AetherDL/releases/download/v2.1.0/SHA256SUMS-linux.txt
 sha256sum -c --ignore-missing SHA256SUMS-linux.txt
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v2.0.0/SHA256SUMS-windows.txt" -OutFile "SHA256SUMS-windows.txt"
+Invoke-WebRequest -Uri "https://github.com/N3K0CH1/AetherDL/releases/download/v2.1.0/SHA256SUMS-windows.txt" -OutFile "SHA256SUMS-windows.txt"
 Get-Content .\SHA256SUMS-windows.txt
-Get-FileHash .\AetherDL-2.0.0-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\AetherDL-2.1.0-windows-x64-setup.exe -Algorithm SHA256
 ```
 
 </details>
@@ -160,10 +160,10 @@ pwsh -File scripts/build-windows.ps1     # builds dist/*-portable.zip, dist/*-se
 
 ### 🚄 32-Chunk End-Game Tail Bisection & Parallel MEGA
 
-- **1–32 parallel chunks** over HTTP/HTTPS, with `If-Range` resume, work-stealing and **Dynamic End-Game Straggler Tail Bisection** (idle workers automatically bisect active chunks with `>= 1 MiB` remaining — and down to `256 KiB` for slow stragglers or `64 KiB` for stalled streams — so a single slow TCP stream never stalls completion).
+- **1–32 parallel chunks** over dedicated per-worker HTTP/1.1 TCP sockets (bypassing HTTP/2 single-socket CDN multiplexing), with `If-Range` resume, `<1 ms` instant Pause/Cancel, work-stealing and **Dynamic End-Game Straggler Tail Bisection** (idle workers automatically bisect active chunks with `>= 1 MiB` remaining — and down to `256 KiB` for slow stragglers or `64 KiB` for stalled streams — so a single slow TCP stream never stalls completion).
 - **Stream-First splitting:** on unknown file hosters, the download starts as a single plain `GET` and only splits into chunks mid-stream once `Range` support is confirmed. Single-use tokens never get burned.
-- **Lock-free parallel random-access I/O:** instant `fallocate(2)` + `pwrite` on Linux and 64-bit `OVERLAPPED` `WriteFile` + Defender-resilient atomic `.aetherpart` promotion on Windows, in adaptive `256 KiB → 1 MiB` slices with `TCP_NODELAY`.
-- **Native MEGA AES-128-CTR:** up to 6 sockets download and decrypt in parallel with crash-safe prefix recovery.
+- **Lock-free async parallel random-access I/O:** instant `fallocate(2)` + `pwrite` on Linux, native `F_PREALLOCATE` on macOS, and 64-bit `OVERLAPPED` `WriteFile` + Defender-resilient atomic `.aetherpart` promotion on Windows, in adaptive `256 KiB → 1 MiB` slices with `TCP_NODELAY`.
+- **Native MEGA AES-128-CTR:** up to 6 dedicated sockets download and decrypt in parallel with crash-safe prefix recovery.
 
 </td>
 <td width="50%" valign="top">
@@ -195,7 +195,7 @@ pwsh -File scripts/build-windows.ps1     # builds dist/*-portable.zip, dist/*-se
 
 - **`yt-dlp` + `FFmpeg` + `Deno`:** pick any combination of container (`MKV`/`MP4`/`WEBM`), resolution (`4K`–`360p`) and codec (`AV1`/`VP9`/`H.264`), with a live bitrate and size preview.
 - DVR livestream capture *(From Start)*, **FLAC** and **MP3 320k** extraction.
-- **Built-in pure-Rust BitTorrent (`librqbit`)** ready out of the box, plus automatic detection of `qbittorrent-nox`, `transmission-daemon`, `rtorrent` and `aria2c`.
+- **Built-in pure-Rust BitTorrent (`librqbit`)** ready out of the box with fast-resume, selective file downloads, BEP-15 tracker scraping, and fail-closed encryption, plus automatic detection of `qbittorrent-nox`, `transmission-daemon`, `rtorrent` and `aria2c`.
 - **BitTorrent v2 / hybrid** support. **Private-tracker passkeys** are never written to your downloads folder, and private torrents use an isolated no-DHT/no-LSD session.
 
 </td>
@@ -205,7 +205,7 @@ pwsh -File scripts/build-windows.ps1     # builds dist/*-portable.zip, dist/*-se
 
 ### 🌍 Native Rust + Slint Craftsmanship, 12 Languages & Smart Workflow
 
-**Unified zero-runtime Liquid Glass UI** compiled natively with **Rust + Slint** (GPU-accelerated `backdrop-blur`, native `SystemTrayIcon`, instant startup, low RAM footprint) across **Linux (Wayland & X11)** and **Windows 10/11** • **Full-window Drag-and-Drop Overlay** for URLs, `.torrent` & `.txt` lists • **Live Queue Summary Pill** (`Remaining: X GB • ~Ys`) • **Exact File-Manager Highlighting** (Win32 `SHOpenFolderAndSelectItems` & FreeDesktop `FileManager1`) • **12 languages** with instant switching • **`Ctrl+K` Command Palette** • Early **encrypted ZIP / RAR4 / RAR5 / 7z** detection & saved **Archive Passwords** • **SHA-256 verifier** • 100% WCAG AA contrast in Dark Obsidian & Light Pearl
+**Unified zero-runtime Liquid Glass UI** compiled natively with **Rust + Slint** (lean GPU `backdrop-blur`, HiDPI sparkline, native `SystemTrayIcon` with close/minimize-to-tray, persistent window geometry, low RAM footprint) across **Linux (Wayland & X11)** and **Windows 10/11** • **Multi-select Batch Actions & Queue Reordering** • **LinkGrabber Video Thumbnails** • **Full-window Drag-and-Drop Overlay** for URLs, `.torrent` & `.txt` lists • **Active-Download OS Sleep Inhibition** & **SHA-256-Verified In-App Updater** • **Exact File-Manager Highlighting** (Win32 `SHOpenFolderAndSelectItems` & FreeDesktop `FileManager1`) • **12 languages** (721 keys, lazy per-locale loading) • **`Ctrl+K` Command Palette** • Early **encrypted ZIP / RAR4 / RAR5 / 7z** detection, zero-copy `.001` multi-volume extraction, optional delete-after-extract & saved **Archive Passwords** • **SHA-256 verifier** • 100% WCAG AA contrast in Dark Obsidian & Light Pearl
 
 </td>
 </tr>
@@ -264,9 +264,9 @@ pwsh -File scripts/build-windows.ps1     # builds dist/*-portable.zip, dist/*-se
 
 | Engine | Sources | Highlights |
 | :--- | :--- | :--- |
-| 🚄 **Multi-Chunk HTTP/HTTPS** | Direct links, CDNs, release assets, `data:` URIs | 1–32 chunks, Dynamic End-Game Tail Bisection, Stream-First splitting, BoringSSL Chrome-TLS HTTP/2 (`wreq`), `If-Range` resume |
-| 🎬 **yt-dlp + FFmpeg + Deno** | YouTube & 1,000+ sites, playlists, livestreams | Container × resolution × codec picker, DVR recording, FLAC/MP3, EJS challenge solver |
-| 🧲 **BitTorrent (5 engines)** | `magnet:` URIs & `.torrent` files | Built-in `librqbit` + qBittorrent / Transmission / rTorrent / aria2c, v2/hybrid, private-mode DHT/LSD isolation, seeding controls |
+| 🚄 **Multi-Chunk HTTP/HTTPS** | Direct links, CDNs, release assets, `data:` URIs | 1–32 per-worker HTTP/1.1 TCP sockets, Dynamic End-Game Tail Bisection, Stream-First splitting, BoringSSL Chrome-TLS (`wreq`), `<1 ms` Pause/Cancel, `If-Range` resume |
+| 🎬 **yt-dlp + FFmpeg + Deno** | YouTube & 1,000+ sites, playlists, livestreams | Container × resolution × codec picker, video thumbnails, DVR recording, FLAC/MP3, EJS challenge solver, built-in `yt-dlp -U` updates |
+| 🧲 **BitTorrent (5 engines)** | `magnet:` URIs & `.torrent` files | Built-in `librqbit` (fast-resume & selective files) + qBittorrent / Transmission / rTorrent / aria2c, v2/hybrid, fail-closed encryption, private-mode DHT/LSD isolation, BEP-15 scrape |
 | 🔐 **Native MEGA** | `mega.nz` / `mega.co.nz` files & folders | Pure-Rust AES-128-CTR parallel decryption (up to 6 sockets), crash-safe resume, `509` quota countdown |
 | 🗂️ **File Hosters & Debrid** | 30+ hosters + 5 Debrid services | Streaming HTML resolvers with SSRF-safe DNS, Debrid unlocking, mirror speed ranking |
 | 🧭 **Guided Browser Capture** | Gated, countdown & CAPTCHA download pages | Chromium/Edge CDP with isolated-world probes & ad shield, hands captured links directly to the multi-chunk engine |
@@ -300,7 +300,7 @@ AllDebrid • Real-Debrid • Debrid-Link • Premiumize • TorBox. These also 
 
 `Auto (OS locale)` • 🇬🇧 English • 🇩🇪 Deutsch • 🇪🇸 Español • 🇫🇷 Français • 🇵🇹 Português • 🇮🇹 Italiano • 🇷🇺 Русский • 🇵🇱 Polski • 🇹🇷 Türkçe • 🇯🇵 日本語 • 🇨🇳 简体中文 • 🇰🇷 한국어
 
-<sub>642 keys × 12 languages = 7,704 strings, every key and placeholder verified across all 12 • change it under Settings → Interface or from <code>Ctrl+K</code></sub>
+<sub>721 keys × 12 languages = 8,652 strings (lazy per-locale loading), every key and placeholder verified across all 12 • change it under Settings → Interface or from <code>Ctrl+K</code></sub>
 
 </div>
 
@@ -350,8 +350,8 @@ aether-dl ~/links.txt                         # import a list of links
 aether-dl "magnet:?xt=urn:btih:..."           # magnet links (also registered as the OS protocol handler)
 ```
 
-- **Windows 10 / 11 (x64):** Single native **Rust + Slint** executable with frameless Liquid Glass UI, native `SystemTrayIcon`, single-instance Mutex & localhost IPC handoff, `FOLDERID_Downloads` Known Folder integration, Win32 `SHOpenFolderAndSelectItems` file highlighting, WinRT Toast notifications, and automatic discovery of `WinGet` / `Scoop` / `Chocolatey` / `yt-dlp` / `FFmpeg` / `Deno` / `7-Zip` / `WinRAR` / `qBittorrent` / `Transmission` / `aria2c` plus pre-installed Edge/Chrome/Brave CDP capture.
-- **Linux Desktops:** GNOME • KDE Plasma • Hyprland • Sway • COSMIC • Cinnamon • XFCE, on **Wayland & X11**. Single native **Rust + Slint** executable (`winit` + FemtoVG GPU / software fallback) with `dev.n3k0ch1.AetherDL` XDG app ID, native `SystemTrayIcon`, persistent clipboard actor, FreeDesktop `FileManager1` file reveal, and zero Python/GTK/WebKitGTK runtime dependencies.
+- **Windows 10 / 11 (x64):** Single native **Rust + Slint** executable with frameless Liquid Glass UI, `<longPathAware>` & `PerMonitorV2` HiDPI manifest, native `SystemTrayIcon`, single-instance Mutex & localhost IPC handoff, `FOLDERID_Downloads` Known Folder integration, Win32 `SHOpenFolderAndSelectItems` file highlighting, coalesced WinRT Toast notifications with AUMID registration, and automatic discovery of `WinGet` / `Scoop` / `Chocolatey` / `yt-dlp` / `FFmpeg` / `Deno` / `7-Zip` / `WinRAR` / `qBittorrent` / `Transmission` / `aria2c` plus pre-installed Edge/Chrome/Brave CDP capture.
+- **Linux Desktops:** GNOME • KDE Plasma • Hyprland • Sway • COSMIC • Cinnamon • XFCE, on **Wayland & X11**. Single native **Rust + Slint** executable (`winit` + FemtoVG GPU / software fallback) with `dev.n3k0ch1.AetherDL` XDG app ID, D-Bus `StatusNotifierWatcher` tray detection & close/minimize-to-tray preferences, native Wayland `wayland-data-control` zero-idle-CPU clipboard actor, Secret Service / KWallet 5/6 browser cookie decryption, FreeDesktop `FileManager1` file reveal, and zero Python/GTK/WebKitGTK runtime dependencies.
   - **Built-in out of the box:** Multi-chunk HTTP/HTTPS, BitTorrent (`librqbit`), native MEGA, FTP/FTPS, ZIP / 7z / tar.gz / tar.xz / tar.zst / tar.bz2 extraction.
   - **Optional companion tools (detected automatically on Linux & Windows):** `yt-dlp`, `ffmpeg`, `deno` / `node` / `bun`, `unrar` / `7z` (for RAR archives), external BitTorrent daemons (`qbittorrent-nox`, `transmission-daemon`, `rtorrent`, `aria2c`), and Edge / Chrome / Chromium / Brave (for Guided Browser Capture).
   - **Verified on:** Windows 10 & Windows 11 (x64), Ubuntu 24.04, Debian 12, Fedora / Bazzite, Arch Linux.
@@ -434,19 +434,19 @@ Debrid services such as Real-Debrid and AllDebrid **flag accounts used from many
 </details>
 
 <details>
-<summary><strong>How is the codebase organized? (Modular v2.0.0 Rust + Slint Workspace)</strong></summary>
+<summary><strong>How is the codebase organized? (Modular v2.1.0 Rust + Slint Workspace)</strong></summary>
 
 <br />
 
-AetherDL v2.0 is a clean 7-crate **Rust 2024 + Slint** workspace:
+AetherDL v2.1 is a clean 7-crate **Rust 2024 + Slint** workspace:
 
-- **`crates/aether-core/`** (`models.rs`, `security.rs`, `platform.rs`, `fs_io.rs`, `database.rs`, `quotas.rs`, `proxy.rs`): Shared models, SSRF & credential-redaction primitives, cross-platform IPC/Win32/FreeDesktop helpers, lock-free `pwrite`/`OVERLAPPED` disk I/O, v1.8-compatible SQLite WAL database, 39-host quota tracker, and unified proxy pool (`LocalSocksHttpRelay`, dual-stack IPv4/IPv6, Tor/Mullvad presets).
-- **`crates/aether-i18n/`** (`lib.rs`, `locales/*.json`): Embedded 12-language localization catalog (642 keys × 12 languages = 7,704 verified strings) with OS locale auto-detection.
-- **`crates/aether-net/`** (`client.rs`, `limiter.rs`, `chunk_pool.rs`, `http_engine.rs`, `mega.rs`, `archives.rs`, `adapters.rs`, `reconnect.rs`, `updater.rs`): BoringSSL Chrome-TLS HTTP/2 client (`wreq`) with SSRF-safe DNS, reservation `TokenBucketLimiter`, 3-tier End-Game Tail Bisection `ChunkPoolCoordinator`, Mode A/B/C multi-chunk & Stream-First HTTP engines, native AES-128-CTR MEGA engine, native + external archive extraction, `yt-dlp`/FTP/FTPS/`data:` adapters, safe-gated IP reconnect, and GitHub release updater.
-- **`crates/aether-capture/`** (`policy.rs`, `cdp.rs`, `chromium.rs`, `cookies.rs`, `assets/js/*`): Guided Browser Capture over Chromium/Edge CDP (`tokio-tungstenite`), cached isolated-world probes, hardened JS/CSS flow-assistant & ad-shield scripts, and Firefox/Chromium/Netscape cookie importers.
-- **`crates/aether-resolvers/`** (`debrid.rs`, `filehosters.rs`, `cloud_shares.rs`, `direct_code.rs`, `analyzer.rs`, `bencode.rs`, `torrent_native.rs`, `torrent_rpc.rs`): 30+ hoster/cloud/code resolvers, 5 Debrid providers, 16-step `LinkAnalyzer`, BitTorrent v1/v2/hybrid bencode parser, built-in `librqbit` native BitTorrent engine, and authenticated RPC bridges for qBittorrent, Transmission, rTorrent, and aria2c.
-- **`crates/aether-engine/`** (`lib.rs`, `manager.rs`, `worker.rs`, `archives_ctrl.rs`, `grabber.rs`, `capture_bridge.rs`): Async `DownloadManager` queue scheduler, worker lifecycle orchestration, LinkGrabber staging, archive extraction controller, and capture bridge.
-- **`crates/aether-app/`** (`src/*`, `ui/*.slint`): Native Slint Liquid Glass desktop UI with GPU `backdrop-blur`, native `SystemTrayIcon`, persistent clipboard actor, keyboard shortcuts, and reactive engine controller.
+- **`crates/aether-core/`** (`models.rs`, `security.rs`, `platform.rs`, `fs_io.rs`, `database.rs`, `quotas.rs`, `proxy.rs`): Shared models, SSRF & credential-redaction primitives, cross-platform IPC/Win32/FreeDesktop helpers, lock-free `pwrite`/`OVERLAPPED`/`F_PREALLOCATE` disk I/O, v1.8-compatible SQLite WAL database, cached 39-host quota tracker, and unified proxy pool (`LocalSocksHttpRelay`, dual-stack IPv4/IPv6, Tor/Mullvad presets).
+- **`crates/aether-i18n/`** (`lib.rs`, `locales/*.json`): Embedded 12-language localization catalog (721 keys × 12 languages = 8,652 verified strings, lazy per-locale loading) with OS locale auto-detection.
+- **`crates/aether-net/`** (`client.rs`, `limiter.rs`, `chunk_pool.rs`, `http_engine.rs`, `mega.rs`, `archives.rs`, `adapters.rs`, `reconnect.rs`, `updater.rs`): Pooled BoringSSL Chrome-TLS client (`wreq`) with single-flight 60 s LRU DNS cache, per-worker HTTP/1.1 multi-chunk TCP sockets, reservation `TokenBucketLimiter`, 3-tier End-Game Tail Bisection `ChunkPoolCoordinator`, Mode A/B/C multi-chunk & Stream-First HTTP engines, native AES-128-CTR MEGA engine, zero-copy `.001` & native/external archive extraction, `yt-dlp`/FTP/FTPS/`data:` adapters, safe-gated IP reconnect, and SHA-256-verified GitHub/`yt-dlp` updater.
+- **`crates/aether-capture/`** (`policy.rs`, `cdp.rs`, `chromium.rs`, `cookies.rs`, `assets/js/*`): Guided Browser Capture over Chromium/Edge CDP (`tokio-tungstenite`) with decoupled async pump & broadcast filtering, cached isolated-world probes, hardened JS/CSS flow-assistant & ad-shield scripts, and Secret Service / KWallet / DPAPI / Keychain browser cookie importers.
+- **`crates/aether-resolvers/`** (`debrid.rs`, `filehosters.rs`, `cloud_shares.rs`, `direct_code.rs`, `analyzer.rs`, `bencode.rs`, `torrent_native.rs`, `torrent_rpc.rs`): 30+ hoster/cloud/code resolvers, 5 Debrid providers, 16-step `LinkAnalyzer`, BitTorrent v1/v2/hybrid bencode parser & BEP-15 tracker scrape, built-in `librqbit` native BitTorrent engine with fast-resume, and authenticated RPC bridges for qBittorrent, Transmission, rTorrent, and aria2c.
+- **`crates/aether-engine/`** (`lib.rs`, `manager.rs`, `worker.rs`, `archives_ctrl.rs`, `grabber.rs`, `capture_bridge.rs`): Async `DownloadManager` queue scheduler with OS sleep inhibition, worker lifecycle orchestration, LinkGrabber staging, archive extraction controller, and capture bridge.
+- **`crates/aether-app/`** (`src/*`, `ui/*.slint`): Native Slint Liquid Glass desktop UI with optimized GPU `backdrop-blur`, HiDPI sparkline, native `SystemTrayIcon`, Wayland/X11/Win32 clipboard actor, keyboard shortcuts, accessibility annotations, and reactive engine controller.
 
 </details>
 
@@ -454,12 +454,12 @@ AetherDL v2.0 is a clean 7-crate **Rust 2024 + Slint** workspace:
 
 ## 🧪 Testing & Contributing
 
-AetherDL ships with a zero-warning dual-OS Rust test suite verified in CI on both **Ubuntu Linux** and **Microsoft Windows** (`cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace`). It covers 1–32 chunk HTTP & Dynamic End-Game Tail Bisection, Stream-First splitting, lock-free `pwrite` & Win32 `OVERLAPPED` I/O, SSRF/DNS-rebinding guards, authenticated `LocalSocksHttpRelay` and proxy rotation, native AES-128-CTR MEGA, pure-Rust BitTorrent bencode & private-mode isolation, archive encryption detection & symlink protection, SQLite WAL migrations & tombstones, 30+ hoster resolvers, CDP isolated-world capture policies, engine orchestration, and 12-language i18n key/placeholder parity.
+AetherDL ships with a zero-warning dual-OS Rust test suite verified in CI on both **Ubuntu Linux** and **Microsoft Windows** (`cargo clippy --workspace --all-targets -- -D warnings` + `cargo nextest run --workspace --no-fail-fast`). It covers 1–32 chunk HTTP & Dynamic End-Game Tail Bisection, Stream-First splitting, lock-free `pwrite` & Win32 `OVERLAPPED` I/O, SSRF/DNS-rebinding guards, authenticated `LocalSocksHttpRelay` and proxy rotation, native AES-128-CTR MEGA, pure-Rust BitTorrent bencode & private-mode isolation, archive encryption detection & symlink protection, SQLite WAL migrations & tombstones, 30+ hoster resolvers, CDP isolated-world capture policies, engine orchestration, and 12-language i18n key/placeholder parity.
 
 ```bash
 bash -n run.sh install-desktop.sh scripts/build-release.sh
 cargo clippy --workspace --all-targets -- -D warnings
-AETHER_DISABLE_STARTUP_PROXY_SCAN=1 cargo test --workspace
+AETHER_DISABLE_STARTUP_PROXY_SCAN=1 cargo nextest run --workspace --no-fail-fast
 ```
 
 Bug reports, hoster fixes and feature ideas are welcome. Please use the [issue forms](https://github.com/N3K0CH1/AetherDL/issues/new/choose) and read [CONTRIBUTING.md](CONTRIBUTING.md) first. To report a security issue privately, see [SECURITY.md](SECURITY.md).

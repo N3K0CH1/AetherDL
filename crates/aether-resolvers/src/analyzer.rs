@@ -3602,6 +3602,7 @@ mod tests {
         }
 
         // All 8 ambient proxy env vars must be explicitly removed
+        // (Windows `Command::get_envs()` deduplicates keys case-insensitively; Unix is case-sensitive).
         let envs: Vec<(String, Option<String>)> = std_cmd
             .get_envs()
             .map(|(k, v)| {
@@ -3611,18 +3612,29 @@ mod tests {
                 )
             })
             .collect();
-        for expected in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "NO_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-            "no_proxy",
-        ] {
+        let expected_keys: &[&str] = if cfg!(windows) {
+            &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
+        } else {
+            &[
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+            ]
+        };
+        for expected in expected_keys {
             assert!(
-                envs.iter().any(|(k, v)| k == expected && v.is_none()),
+                envs.iter().any(|(k, v)| {
+                    (if cfg!(windows) {
+                        k.eq_ignore_ascii_case(expected)
+                    } else {
+                        k == expected
+                    }) && v.is_none()
+                }),
                 "expected env_remove({expected}) in {envs:?}"
             );
         }

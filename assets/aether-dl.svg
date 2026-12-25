@@ -1,47 +1,154 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
   <defs>
-    <linearGradient id="bgShell" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0b1533"/>
-      <stop offset="52%" stop-color="#141e46"/>
-      <stop offset="100%" stop-color="#221341"/>
+    <!-- Smoked obsidian optical glass tile -->
+    <linearGradient id="tileBg" x1="256" y1="20" x2="256" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171d2c"/>
+      <stop offset="28%" stop-color="#0d111d"/>
+      <stop offset="100%" stop-color="#060810"/>
     </linearGradient>
-    <linearGradient id="prismRing" x1="18" y1="14" x2="110" y2="114" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38bdf8"/>
+
+    <!-- Overhead curved liquid-glass dome specular highlight -->
+    <linearGradient id="topDome" x1="256" y1="22" x2="256" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="48%" stop-color="#cbd5e1" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Brushed dark-glass outer metallic rim -->
+    <linearGradient id="tileRim" x1="256" y1="20" x2="256" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e2e8f0" stop-opacity="0.62"/>
+      <stop offset="25%" stop-color="#64748b" stop-opacity="0.34"/>
+      <stop offset="75%" stop-color="#475569" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0.46"/>
+    </linearGradient>
+
+    <!-- Inner recessed bevel ring -->
+    <linearGradient id="innerRim" x1="40" y1="40" x2="472" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#e879f9" stop-opacity="0.24"/>
+    </linearGradient>
+
+    <!-- Soft ambient caustic bounce glows -->
+    <radialGradient id="causticLeft" cx="152" cy="404" r="142" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#0ea5e9" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="causticRight" cx="360" cy="404" r="142" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e879f9" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#a855f7" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="causticCenter" cx="256" cy="410" r="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.26"/>
+      <stop offset="60%" stop-color="#38bdf8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Left crystal leg: electric cyan to luminous sky-ice -->
+    <linearGradient id="leftBladeOuter" x1="256" y1="84" x2="108" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#bae6fd"/>
+      <stop offset="45%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="leftBladeInner" x1="252" y1="118" x2="146" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.90"/>
+      <stop offset="50%" stop-color="#0284c7" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#67e8f9" stop-opacity="0.86"/>
+    </linearGradient>
+
+    <!-- Right crystal leg: royal indigo to luminous orchid -->
+    <linearGradient id="rightBladeOuter" x1="256" y1="84" x2="404" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93c5fd"/>
+      <stop offset="35%" stop-color="#818cf8"/>
+      <stop offset="72%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#e879f9"/>
+    </linearGradient>
+    <linearGradient id="rightBladeInner" x1="260" y1="118" x2="366" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c7d2fe" stop-opacity="0.86"/>
+      <stop offset="52%" stop-color="#6d28d9" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#f5d0fe" stop-opacity="0.88"/>
+    </linearGradient>
+
+    <!-- Interlocking diamond crown facet -->
+    <linearGradient id="crownFacet" x1="230" y1="84" x2="282" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f0f9ff"/>
+      <stop offset="42%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+
+    <!-- Glowing cyan -> indigo -> orchid baseline pill bar -->
+    <linearGradient id="basePill" x1="184" y1="392" x2="328" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22d3ee"/>
       <stop offset="50%" stop-color="#818cf8"/>
-      <stop offset="100%" stop-color="#f472b6"/>
+      <stop offset="100%" stop-color="#e879f9"/>
     </linearGradient>
-    <linearGradient id="prismBody" x1="28" y1="22" x2="100" y2="106" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.48"/>
-      <stop offset="50%" stop-color="#818cf8" stop-opacity="0.34"/>
-      <stop offset="100%" stop-color="#f472b6" stop-opacity="0.44"/>
-    </linearGradient>
-    <linearGradient id="arrowFill" x1="48" y1="34" x2="80" y2="92" gradientUnits="userSpaceOnUse">
+
+    <!-- Pure sculpted white downward arrow -->
+    <linearGradient id="arrowCrystal" x1="256" y1="264" x2="256" y2="348" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#bae6fd"/>
+      <stop offset="72%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#dbeafe"/>
     </linearGradient>
-    <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="4.5" result="blur"/>
+
+    <filter id="prismGlow" x="-24%" y="-24%" width="148%" height="148%">
+      <feGaussianBlur stdDeviation="8" result="b"/>
       <feMerge>
-        <feMergeNode in="blur"/>
+        <feMergeNode in="b"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
+    <filter id="arrowGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <clipPath id="squircleClip">
+      <path d="M492.00 256.00 L491.92 312.87 L491.68 333.10 L491.28 348.09 L490.72 360.42 L490.00 371.06 L489.11 380.51 L488.06 389.04 L486.85 396.84 L485.47 404.04 L483.93 410.72 L482.21 416.95 L480.33 422.79 L478.27 428.26 L476.03 433.42 L473.61 438.27 L471.01 442.84 L468.22 447.15 L465.23 451.22 L462.04 455.05 L458.65 458.65 L455.05 462.04 L451.22 465.23 L447.15 468.22 L442.84 471.01 L438.27 473.61 L433.42 476.03 L428.26 478.27 L422.79 480.33 L416.95 482.21 L410.72 483.93 L404.04 485.47 L396.84 486.85 L389.04 488.06 L380.51 489.11 L371.06 490.00 L360.42 490.72 L348.09 491.28 L333.10 491.68 L312.87 491.92 L256.00 492.00 L199.13 491.92 L178.90 491.68 L163.91 491.28 L151.58 490.72 L140.94 490.00 L131.49 489.11 L122.96 488.06 L115.16 486.85 L107.96 485.47 L101.28 483.93 L95.05 482.21 L89.21 480.33 L83.74 478.27 L78.58 476.03 L73.73 473.61 L69.16 471.01 L64.85 468.22 L60.78 465.23 L56.95 462.04 L53.35 458.65 L49.96 455.05 L46.77 451.22 L43.78 447.15 L40.99 442.84 L38.39 438.27 L35.97 433.42 L33.73 428.26 L31.67 422.79 L29.79 416.95 L28.07 410.72 L26.53 404.04 L25.15 396.84 L23.94 389.04 L22.89 380.51 L22.00 371.06 L21.28 360.42 L20.72 348.09 L20.32 333.10 L20.08 312.87 L20.00 256.00 L20.08 199.13 L20.32 178.90 L20.72 163.91 L21.28 151.58 L22.00 140.94 L22.89 131.49 L23.94 122.96 L25.15 115.16 L26.53 107.96 L28.07 101.28 L29.79 95.05 L31.67 89.21 L33.73 83.74 L35.97 78.58 L38.39 73.73 L40.99 69.16 L43.78 64.85 L46.77 60.78 L49.96 56.95 L53.35 53.35 L56.95 49.96 L60.78 46.77 L64.85 43.78 L69.16 40.99 L73.73 38.39 L78.58 35.97 L83.74 33.73 L89.21 31.67 L95.05 29.79 L101.28 28.07 L107.96 26.53 L115.16 25.15 L122.96 23.94 L131.49 22.89 L140.94 22.00 L151.58 21.28 L163.91 20.72 L178.90 20.32 L199.13 20.08 L256.00 20.00 L312.87 20.08 L333.10 20.32 L348.09 20.72 L360.42 21.28 L371.06 22.00 L380.51 22.89 L389.04 23.94 L396.84 25.15 L404.04 26.53 L410.72 28.07 L416.95 29.79 L422.79 31.67 L428.26 33.73 L433.42 35.97 L438.27 38.39 L442.84 40.99 L447.15 43.78 L451.22 46.77 L455.05 49.96 L458.65 53.35 L462.04 56.95 L465.23 60.78 L468.22 64.85 L471.01 69.16 L473.61 73.73 L476.03 78.58 L478.27 83.74 L480.33 89.21 L482.21 95.05 L483.93 101.28 L485.47 107.96 L486.85 115.16 L488.06 122.96 L489.11 131.49 L490.00 140.94 L490.72 151.58 L491.28 163.91 L491.68 178.90 L491.92 199.13 Z"/>
+    </clipPath>
   </defs>
 
-  <!-- Outer rounded squircle -->
-  <rect x="6" y="6" width="116" height="116" rx="30" fill="url(#bgShell)" stroke="url(#prismRing)" stroke-width="3.5"/>
+  <!-- Smoked-obsidian continuous superellipse tile -->
+  <path d="M492.00 256.00 L491.92 312.87 L491.68 333.10 L491.28 348.09 L490.72 360.42 L490.00 371.06 L489.11 380.51 L488.06 389.04 L486.85 396.84 L485.47 404.04 L483.93 410.72 L482.21 416.95 L480.33 422.79 L478.27 428.26 L476.03 433.42 L473.61 438.27 L471.01 442.84 L468.22 447.15 L465.23 451.22 L462.04 455.05 L458.65 458.65 L455.05 462.04 L451.22 465.23 L447.15 468.22 L442.84 471.01 L438.27 473.61 L433.42 476.03 L428.26 478.27 L422.79 480.33 L416.95 482.21 L410.72 483.93 L404.04 485.47 L396.84 486.85 L389.04 488.06 L380.51 489.11 L371.06 490.00 L360.42 490.72 L348.09 491.28 L333.10 491.68 L312.87 491.92 L256.00 492.00 L199.13 491.92 L178.90 491.68 L163.91 491.28 L151.58 490.72 L140.94 490.00 L131.49 489.11 L122.96 488.06 L115.16 486.85 L107.96 485.47 L101.28 483.93 L95.05 482.21 L89.21 480.33 L83.74 478.27 L78.58 476.03 L73.73 473.61 L69.16 471.01 L64.85 468.22 L60.78 465.23 L56.95 462.04 L53.35 458.65 L49.96 455.05 L46.77 451.22 L43.78 447.15 L40.99 442.84 L38.39 438.27 L35.97 433.42 L33.73 428.26 L31.67 422.79 L29.79 416.95 L28.07 410.72 L26.53 404.04 L25.15 396.84 L23.94 389.04 L22.89 380.51 L22.00 371.06 L21.28 360.42 L20.72 348.09 L20.32 333.10 L20.08 312.87 L20.00 256.00 L20.08 199.13 L20.32 178.90 L20.72 163.91 L21.28 151.58 L22.00 140.94 L22.89 131.49 L23.94 122.96 L25.15 115.16 L26.53 107.96 L28.07 101.28 L29.79 95.05 L31.67 89.21 L33.73 83.74 L35.97 78.58 L38.39 73.73 L40.99 69.16 L43.78 64.85 L46.77 60.78 L49.96 56.95 L53.35 53.35 L56.95 49.96 L60.78 46.77 L64.85 43.78 L69.16 40.99 L73.73 38.39 L78.58 35.97 L83.74 33.73 L89.21 31.67 L95.05 29.79 L101.28 28.07 L107.96 26.53 L115.16 25.15 L122.96 23.94 L131.49 22.89 L140.94 22.00 L151.58 21.28 L163.91 20.72 L178.90 20.32 L199.13 20.08 L256.00 20.00 L312.87 20.08 L333.10 20.32 L348.09 20.72 L360.42 21.28 L371.06 22.00 L380.51 22.89 L389.04 23.94 L396.84 25.15 L404.04 26.53 L410.72 28.07 L416.95 29.79 L422.79 31.67 L428.26 33.73 L433.42 35.97 L438.27 38.39 L442.84 40.99 L447.15 43.78 L451.22 46.77 L455.05 49.96 L458.65 53.35 L462.04 56.95 L465.23 60.78 L468.22 64.85 L471.01 69.16 L473.61 73.73 L476.03 78.58 L478.27 83.74 L480.33 89.21 L482.21 95.05 L483.93 101.28 L485.47 107.96 L486.85 115.16 L488.06 122.96 L489.11 131.49 L490.00 140.94 L490.72 151.58 L491.28 163.91 L491.68 178.90 L491.92 199.13 Z" fill="url(#tileBg)"/>
 
-  <!-- Soft ambient corner blooms -->
-  <circle cx="38" cy="34" r="24" fill="#38bdf8" fill-opacity="0.22"/>
-  <circle cx="92" cy="94" r="26" fill="#f472b6" fill-opacity="0.22"/>
+  <g clip-path="url(#squircleClip)">
+    <!-- Curved overhead liquid-glass dome highlight -->
+    <path d="M64 22 H448 C468 22 482 32 486 48 C460 72 372 86 256 86 C140 86 52 72 26 48 C30 32 44 22 64 22 Z" fill="url(#topDome)"/>
 
-  <!-- Top glass specular arc -->
-  <path d="M24 14 H104" stroke="rgba(255,255,255,0.45)" stroke-width="2" stroke-linecap="round"/>
+    <!-- Smooth radial caustic bounce glows on tile floor -->
+    <rect x="0" y="230" width="512" height="282" fill="url(#causticLeft)"/>
+    <rect x="0" y="230" width="512" height="282" fill="url(#causticRight)"/>
+    <rect x="0" y="250" width="512" height="262" fill="url(#causticCenter)"/>
 
-  <!-- Luminous central hexagon prism -->
-  <path d="M64 21 L100 42 V86 L64 107 L28 86 V42 L64 21 Z" fill="url(#prismBody)" stroke="url(#prismRing)" stroke-width="4.5" filter="url(#softGlow)"/>
+    <!-- Right faceted crystal blade (interlocking behind apex) -->
+    <path d="M256 82 L404 396 C407 402 403 408 396 408 H350 C345 408 341 405 339 400 L256 218 L228 152 Z" fill="url(#rightBladeOuter)" fill-opacity="0.90" filter="url(#prismGlow)"/>
+    <path d="M256 106 L388 394 H356 L256 178 Z" fill="url(#rightBladeInner)" fill-opacity="0.72"/>
+    <path d="M256 82 L404 396 C407 402 403 408 396 408 H350 C345 408 341 405 339 400 L256 218" stroke="#f5d0fe" stroke-opacity="0.80" stroke-width="3.2" stroke-linejoin="round"/>
 
-  <!-- Bold high-contrast download arrow (crisp even at 24px taskbar size) -->
-  <path d="M64 38 V76 M64 76 L46 58 M64 76 L82 58" stroke="url(#arrowFill)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" filter="url(#softGlow)"/>
-  <path d="M46 88 H82" stroke="#38bdf8" stroke-width="6.5" stroke-linecap="round" filter="url(#softGlow)"/>
+    <!-- Left faceted crystal blade (crossing over at diamond apex) -->
+    <path d="M256 82 L108 396 C105 402 109 408 116 408 H162 C167 408 171 405 173 400 L284 152 Z" fill="url(#leftBladeOuter)" fill-opacity="0.92" filter="url(#prismGlow)"/>
+    <path d="M256 106 L124 394 H156 L256 178 Z" fill="url(#leftBladeInner)" fill-opacity="0.74"/>
+    <path d="M256 82 L108 396 C105 402 109 408 116 408 H162 C167 408 171 405 173 400 L256 218" stroke="#e0f2fe" stroke-opacity="0.86" stroke-width="3.2" stroke-linejoin="round"/>
+
+    <!-- Diamond refractive crown crystal facets -->
+    <polygon points="256,82 287,148 256,214 225,148" fill="url(#crownFacet)" fill-opacity="0.72"/>
+    <polygon points="256,82 273,134 256,160 239,134" fill="#ffffff" fill-opacity="0.62"/>
+    <path d="M256 82 L287 148 L256 214 L225 148 Z" stroke="#ffffff" stroke-opacity="0.78" stroke-width="2.4" stroke-linejoin="round"/>
+
+    <!-- Sleek glowing cyan -> indigo -> orchid baseline pill bar -->
+    <rect x="186" y="384" width="140" height="22" rx="11" fill="url(#basePill)" filter="url(#prismGlow)"/>
+    <rect x="192" y="387.5" width="128" height="5.5" rx="2.75" fill="#ffffff" fill-opacity="0.52"/>
+    <rect x="186" y="384" width="140" height="22" rx="11" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.8"/>
+
+    <!-- Centered, cleanly proportioned pure-white downward download arrow -->
+    <path d="M256 268 V346 M256 346 L225 315 M256 346 L287 315" stroke="url(#arrowCrystal)" stroke-width="19" stroke-linecap="round" stroke-linejoin="round" filter="url(#arrowGlow)"/>
+  </g>
+
+  <!-- Crisp brushed-glass outer superellipse bevel rim + subtle recessed inner hairline -->
+  <path d="M490.50 256.00 L490.42 312.51 L490.18 332.61 L489.78 347.50 L489.23 359.75 L488.51 370.33 L487.63 379.71 L486.59 388.19 L485.38 395.95 L484.01 403.10 L482.48 409.74 L480.78 415.93 L478.90 421.73 L476.85 427.17 L474.63 432.29 L472.23 437.11 L469.64 441.65 L466.87 445.94 L463.90 449.97 L460.73 453.78 L457.36 457.36 L453.78 460.73 L449.97 463.90 L445.94 466.87 L441.65 469.64 L437.11 472.23 L432.29 474.63 L427.17 476.85 L421.73 478.90 L415.93 480.78 L409.74 482.48 L403.10 484.01 L395.95 485.38 L388.19 486.59 L379.71 487.63 L370.33 488.51 L359.75 489.23 L347.50 489.78 L332.61 490.18 L312.51 490.42 L256.00 490.50 L199.49 490.42 L179.39 490.18 L164.50 489.78 L152.25 489.23 L141.67 488.51 L132.29 487.63 L123.81 486.59 L116.05 485.38 L108.90 484.01 L102.26 482.48 L96.07 480.78 L90.27 478.90 L84.83 476.85 L79.71 474.63 L74.89 472.23 L70.35 469.64 L66.06 466.87 L62.03 463.90 L58.22 460.73 L54.64 457.36 L51.27 453.78 L48.10 449.97 L45.13 445.94 L42.36 441.65 L39.77 437.11 L37.37 432.29 L35.15 427.17 L33.10 421.73 L31.22 415.93 L29.52 409.74 L27.99 403.10 L26.62 395.95 L25.41 388.19 L24.37 379.71 L23.49 370.33 L22.77 359.75 L22.22 347.50 L21.82 332.61 L21.58 312.51 L21.50 256.00 L21.58 199.49 L21.82 179.39 L22.22 164.50 L22.77 152.25 L23.49 141.67 L24.37 132.29 L25.41 123.81 L26.62 116.05 L27.99 108.90 L29.52 102.26 L31.22 96.07 L33.10 90.27 L35.15 84.83 L37.37 79.71 L39.77 74.89 L42.36 70.35 L45.13 66.06 L48.10 62.03 L51.27 58.22 L54.64 54.64 L58.22 51.27 L62.03 48.10 L66.06 45.13 L70.35 42.36 L74.89 39.77 L79.71 37.37 L84.83 35.15 L90.27 33.10 L96.07 31.22 L102.26 29.52 L108.90 27.99 L116.05 26.62 L123.81 25.41 L132.29 24.37 L141.67 23.49 L152.25 22.77 L164.50 22.22 L179.39 21.82 L199.49 21.58 L256.00 21.50 L312.51 21.58 L332.61 21.82 L347.50 22.22 L359.75 22.77 L370.33 23.49 L379.71 24.37 L388.19 25.41 L395.95 26.62 L403.10 27.99 L409.74 29.52 L415.93 31.22 L421.73 33.10 L427.17 35.15 L432.29 37.37 L437.11 39.77 L441.65 42.36 L445.94 45.13 L449.97 48.10 L453.78 51.27 L457.36 54.64 L460.73 58.22 L463.90 62.03 L466.87 66.06 L469.64 70.35 L472.23 74.89 L474.63 79.71 L476.85 84.83 L478.90 90.27 L480.78 96.07 L482.48 102.26 L484.01 108.90 L485.38 116.05 L486.59 123.81 L487.63 132.29 L488.51 141.67 L489.23 152.25 L489.78 164.50 L490.18 179.39 L490.42 199.49 Z" stroke="url(#tileRim)" stroke-width="3.2"/>
+  <path d="M480.00 256.00 L479.92 309.98 L479.70 329.18 L479.32 343.40 L478.78 355.11 L478.10 365.21 L477.26 374.18 L476.26 382.27 L475.11 389.68 L473.81 396.51 L472.34 402.85 L470.71 408.77 L468.92 414.31 L466.96 419.51 L464.84 424.40 L462.55 429.00 L460.08 433.34 L457.43 437.43 L454.59 441.29 L451.57 444.92 L448.35 448.35 L444.92 451.57 L441.29 454.59 L437.43 457.43 L433.34 460.08 L429.00 462.55 L424.40 464.84 L419.51 466.96 L414.31 468.92 L408.77 470.71 L402.85 472.34 L396.51 473.81 L389.68 475.11 L382.27 476.26 L374.18 477.26 L365.21 478.10 L355.11 478.78 L343.40 479.32 L329.18 479.70 L309.98 479.92 L256.00 480.00 L202.02 479.92 L182.82 479.70 L168.60 479.32 L156.89 478.78 L146.79 478.10 L137.82 477.26 L129.73 476.26 L122.32 475.11 L115.49 473.81 L109.15 472.34 L103.23 470.71 L97.69 468.92 L92.49 466.96 L87.60 464.84 L83.00 462.55 L78.66 460.08 L74.57 457.43 L70.71 454.59 L67.08 451.57 L63.65 448.35 L60.43 444.92 L57.41 441.29 L54.57 437.43 L51.92 433.34 L49.45 429.00 L47.16 424.40 L45.04 419.51 L43.08 414.31 L41.29 408.77 L39.66 402.85 L38.19 396.51 L36.89 389.68 L35.74 382.27 L34.74 374.18 L33.90 365.21 L33.22 355.11 L32.68 343.40 L32.30 329.18 L32.08 309.98 L32.00 256.00 L32.08 202.02 L32.30 182.82 L32.68 168.60 L33.22 156.89 L33.90 146.79 L34.74 137.82 L35.74 129.73 L36.89 122.32 L38.19 115.49 L39.66 109.15 L41.29 103.23 L43.08 97.69 L45.04 92.49 L47.16 87.60 L49.45 83.00 L51.92 78.66 L54.57 74.57 L57.41 70.71 L60.43 67.08 L63.65 63.65 L67.08 60.43 L70.71 57.41 L74.57 54.57 L78.66 51.92 L83.00 49.45 L87.60 47.16 L92.49 45.04 L97.69 43.08 L103.23 41.29 L109.15 39.66 L115.49 38.19 L122.32 36.89 L129.73 35.74 L137.82 34.74 L146.79 33.90 L156.89 33.22 L168.60 32.68 L182.82 32.30 L202.02 32.08 L256.00 32.00 L309.98 32.08 L329.18 32.30 L343.40 32.68 L355.11 33.22 L365.21 33.90 L374.18 34.74 L382.27 35.74 L389.68 36.89 L396.51 38.19 L402.85 39.66 L408.77 41.29 L414.31 43.08 L419.51 45.04 L424.40 47.16 L429.00 49.45 L433.34 51.92 L437.43 54.57 L441.29 57.41 L444.92 60.43 L448.35 63.65 L451.57 67.08 L454.59 70.71 L457.43 74.57 L460.08 78.66 L462.55 83.00 L464.84 87.60 L466.96 92.49 L468.92 97.69 L470.71 103.23 L472.34 109.15 L473.81 115.49 L475.11 122.32 L476.26 129.73 L477.26 137.82 L478.10 146.79 L478.78 156.89 L479.32 168.60 L479.70 182.82 L479.92 202.02 Z" stroke="url(#innerRim)" stroke-width="1.6"/>
 </svg>

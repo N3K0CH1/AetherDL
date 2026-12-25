@@ -3,7 +3,7 @@
 // Additional terms under GNU GPL v3.0 Section 7(b)/(c) apply — see LICENSE and NOTICE.
 
 //! Headless Slint software-renderer screenshot generator for visual UI/UX verification
-//! and `docs/screenshots/*.png` generation of AetherDL 3.0.0 across Obsidian Studio,
+//! and `docs/screenshots/*.png` generation of AetherDL 3.0.1 across Obsidian Studio,
 //! Light Pearl, LinkGrabber (with video thumbnail), Host Quotas, Proxies Settings,
 //! Command Palette, and German Localization.
 
@@ -355,7 +355,7 @@ fn main() {
         })
         .collect();
 
-    app.set_app_version(s("3.0.0"));
+    app.set_app_version(s("3.0.1"));
     app.set_speed_text(s("129.4 MB/s"));
     app.set_active_status_text(s("4 active"));
     app.set_has_active_downloads(true);

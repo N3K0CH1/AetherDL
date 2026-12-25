@@ -2,6 +2,18 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.0.1] — 2026-12-25
+
+### New "Prism Monogram" Optical Liquid-Glass Brand Identity & Icon Suite
+
+- **New "Prism Monogram" App Icon (`assets/icons/{16..512}.png`, `assets/icons/aether.ico`, `assets/aether-dl.svg`):**
+  - Replaced the legacy v1/v2 icon across all desktop surfaces with a completely new **Optical Kinetic Glass** emblem matching the v3 workspace: a smoked-obsidian continuous superellipse (`n = 4.55`) glass tile housing an interlocking diamond-faceted **Cyan → Royal Indigo → Orchid** crystal `A` prism, a sculpted pure-white downward download arrow, and a luminous chromatic baseline pill bar.
+  - Regenerated the complete **8-size transparent PNG suite (`16×16` through `512×512`)** with 4× supersampled continuous superellipse alpha masking, zero-halo edge decontamination across pure black and pure white surfaces, and tuned micro-sharpening for small taskbar/tray sizes (`16×16`–`64×64`).
+  - Rebuilt the **7-layer multi-resolution Windows `aether.ico`** (`16, 24, 32, 48, 64, 128, 256 px`) embedded into `AetherDL.exe`, the Inno Setup wizard, and Windows AUMID toast notifications.
+  - Handcrafted a matching continuous-superellipse scalable vector **`assets/aether-dl.svg`** for Linux `hicolor/scalable/apps` desktop themes.
+- **HiDPI Documentation & Showcase Refresh (`README.md`, `docs/screenshots/*`):**
+  - Upgraded the GitHub `README.md` hero emblem to `assets/icons/256.png` (`2×` HiDPI crispness) and re-rendered all 13 native WebP screenshots plus the 60fps AMD Radeon RX 9070 XT motion showcase reel with the new Prism Monogram logo live in the TitleBar and Focus Mode header.
+
 ## [3.0.0] — 2026-12-25
 
 ### Optical Kinetic Glass Redesign, 3-Layer OpenGL GPU Pipeline, Maximum-Throughput Engine & Full-Codebase Hardening

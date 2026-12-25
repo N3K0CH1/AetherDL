@@ -177,7 +177,7 @@ export component TitleBar inherits Rectangle {
     in property <bool> has-active-downloads: false;
     in property <CapturePillState> capture-pill;
     in property <bool> hide-capture-pill: false;
-    in property <string> app-version: "3.0.1";
+    in property <string> app-version: "3.0.2";
     in property <string> route-shield-label: "Direct";
     in property <string> route-shield-tone: "neutral"; // neutral | emerald | indigo | amber
     in property <bool> focus-mode: false;
@@ -193,7 +193,6 @@ export component TitleBar inherits Rectangle {
     in property <bool> show-speed-graph: true;
 
     // ── Window & Action Callbacks ─────────────────────────────────────────
-    callback start-window-drag;
     callback minimize-window;
     callback toggle-maximize;
     callback close-window;
@@ -298,24 +297,25 @@ export component TitleBar inherits Rectangle {
                 }
             }
 
-            TouchArea {
-                mouse-cursor: default;
-                changed has-hover => {
-                    if (self.has-hover) {
-                        TooltipState.show(Tr.app-brand-tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
-                    } else {
-                        TooltipState.hide-if(Tr.app-brand-tooltip);
+            WindowMoveArea {
+                TouchArea {
+                    mouse-cursor: default;
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            TooltipState.show(Tr.app-brand-tooltip, self.absolute-position.x + self.width / 2, self.absolute-position.y, self.height);
+                        } else {
+                            TooltipState.hide-if(Tr.app-brand-tooltip);
+                        }
                     }
-                }
-                pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            TooltipState.hide();
+                        }
+                    }
+                    double-clicked => {
                         TooltipState.hide();
-                        root.start-window-drag();
+                        root.toggle-maximize();
                     }
-                }
-                double-clicked => {
-                    TooltipState.hide();
-                    root.toggle-maximize();
                 }
             }
         }
@@ -692,15 +692,12 @@ export component TitleBar inherits Rectangle {
             horizontal-stretch: 1;
             min-width: 12px;
 
-            TouchArea {
-                mouse-cursor: default;
-                pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                        root.start-window-drag();
+            WindowMoveArea {
+                TouchArea {
+                    mouse-cursor: default;
+                    double-clicked => {
+                        root.toggle-maximize();
                     }
-                }
-                double-clicked => {
-                    root.toggle-maximize();
                 }
             }
         }

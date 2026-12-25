@@ -989,19 +989,27 @@ async fn grabber_batch_start_data_uri_redownload_and_clear_completed() {
     .await;
     assert!(ready);
 
-    // Rename & organize packages
-    let ids: Vec<String> = engine
-        .grabber_snapshot()
-        .items
-        .into_iter()
-        .map(|g| g.id)
-        .collect();
-    engine.grabber_rename(&ids[0], "first.txt");
-    engine.grabber_rename(&ids[1], "second.txt");
+    // Rename & organize packages (match by payload URL since concurrent grabber probes can finish in either order)
+    let snap_items = engine.grabber_snapshot().items;
+    let id1 = snap_items
+        .iter()
+        .find(|g| g.url.contains("QWV0aGVyREwtMQ=="))
+        .expect("first data URI item")
+        .id
+        .clone();
+    let id2 = snap_items
+        .iter()
+        .find(|g| g.url.contains("QWV0aGVyREwtMg=="))
+        .expect("second data URI item")
+        .id
+        .clone();
+    engine.grabber_rename(&id1, "first.txt");
+    engine.grabber_rename(&id2, "second.txt");
     {
         let mut g = engine.grabbed.write();
-        g[0].package_name = "PkgA".into();
-        g[1].package_name = "PkgB".into();
+        for item in g.iter_mut() {
+            item.package_name = if item.id == id1 { "PkgA".into() } else { "PkgB".into() };
+        }
     }
     engine.grabber_set_package_dir("PkgA", &dl_dir.to_string_lossy());
     engine.grabber_set_all_dir(&dl_dir.to_string_lossy());

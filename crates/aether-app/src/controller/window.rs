@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aether_core::models::AppSettings;
-use slint::winit_030::{winit::window::ResizeDirection, WinitWindowAccessor};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, PhysicalPosition};
 
 use super::{PendingWindowGeometry, UiController, ACTIVE_TRAY};
@@ -359,37 +359,6 @@ impl UiController {
     // ── Callback Wiring: Window Controls & System Tray ─────────────────────
 
     pub(super) fn wire_window_management(self: &Arc<Self>, window: &AppWindow) {
-        let weak = window.as_weak();
-        window.on_start_window_drag(move || {
-            if let Some(w) = weak.upgrade() {
-                w.window().with_winit_window(|ww| {
-                    let _ = ww.drag_window();
-                });
-            }
-        });
-
-        let weak = window.as_weak();
-        window.on_start_window_resize(move |dir| {
-            let Some(resize_dir) = (match dir.as_str() {
-                "n" => Some(ResizeDirection::North),
-                "s" => Some(ResizeDirection::South),
-                "e" => Some(ResizeDirection::East),
-                "w" => Some(ResizeDirection::West),
-                "nw" => Some(ResizeDirection::NorthWest),
-                "ne" => Some(ResizeDirection::NorthEast),
-                "sw" => Some(ResizeDirection::SouthWest),
-                "se" => Some(ResizeDirection::SouthEast),
-                _ => None,
-            }) else {
-                return;
-            };
-            if let Some(w) = weak.upgrade() {
-                w.window().with_winit_window(|ww| {
-                    let _ = ww.drag_resize_window(resize_dir);
-                });
-            }
-        });
-
         let ctrl = Arc::clone(self);
         let weak = window.as_weak();
         window.on_minimize_window(move || {

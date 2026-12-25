@@ -32,7 +32,6 @@ export component FocusModeOverlay inherits Rectangle {
     callback pause-all;
     callback start-all;
     callback toggle-theme;
-    callback start-window-drag;
     callback minimize-window;
     callback toggle-maximize;
     callback close-window;
@@ -56,18 +55,16 @@ export component FocusModeOverlay inherits Rectangle {
             height: 36px;
             background: transparent;
 
-            // Background frameless drag bar (double-click maximizes, press starts drag)
-            TouchArea {
-                mouse-cursor: default;
-                pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+            // Background frameless drag bar (double-click maximizes, drag past threshold moves window)
+            WindowMoveArea {
+                enabled: root.open;
+                TouchArea {
+                    enabled: root.open;
+                    mouse-cursor: default;
+                    double-clicked => {
                         TooltipState.hide();
-                        root.start-window-drag();
+                        root.toggle-maximize();
                     }
-                }
-                double-clicked => {
-                    TooltipState.hide();
-                    root.toggle-maximize();
                 }
             }
 

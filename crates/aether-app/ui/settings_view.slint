@@ -1399,7 +1399,7 @@ component SettingsRightColumn inherits VerticalLayout {
     in property <string> torrent-status-sub: "Native Rust BitTorrent engine (librqbit)";
     in-out property <bool> show-advanced-torrent: false;
     in property <string> updater-summary-text: "";
-    in property <string> app-version: "3.0.1";
+    in property <string> app-version: "3.0.2";
     in-out property <string> torrent-upload-input: "0";
     in-out property <string> torrent-seed-time-input: "0";
     in-out property <string> torrent-max-peers-input: "200";
@@ -2140,7 +2140,7 @@ export component SettingsView inherits VerticalLayout {
     in property <image> core-image;
     in-out property <string> active-category: "all"; // all|interface|downloads|network|media|integrations
     in-out property <string> search-query: "";
-    in property <string> app-version: "3.0.1";
+    in property <string> app-version: "3.0.2";
     in property <length> pane-width: 1000px;
     in property <length> window-height: 0px;
     out property <bool> search-has-focus: set-search-wide.has-focus || set-search-narrow.has-focus;

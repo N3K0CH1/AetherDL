@@ -5,7 +5,7 @@
 ; Inno Setup 6 installer script for AetherDL 3.0 (Native Rust + Slint, Windows 10 / 11 x64).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.1"
+  #define MyAppVersion "3.0.2"
 #endif
 
 #define MyAppName "AetherDL"

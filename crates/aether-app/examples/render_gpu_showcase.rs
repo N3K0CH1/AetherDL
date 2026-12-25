@@ -702,7 +702,7 @@ fn main() {
 
     let tr = Translator::new("en");
     apply_translations(&window, tr);
-    window.set_app_version(s("3.0.1"));
+    window.set_app_version(s("3.0.2"));
     window.global::<Theme>().set_dark_mode(true);
     window.global::<Theme>().set_glow_intensity(s("vivid"));
     window.global::<Theme>().set_accent_variant(s("prism"));

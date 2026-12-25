@@ -2,6 +2,19 @@
 
 All notable changes to **AetherDL** are documented in this file.
 
+## [3.0.2] — 2026-12-25
+
+### Critical Frameless Input Fix (Unclickable Window After Drag/Resize/Titlebar Click)
+
+- **Fixed Permanent Mouse-Grab Deadlock on Frameless Window Drag & Resize (`app.slint`, `titlebar.slint`, `focus_mode.slint`, `controller/window.rs`):**
+  - Previously, pressing on the TitleBar drag spacer, Brand logo, Focus Mode header bar, or any of the 8 manual resize border strips invoked `winit::Window::drag_window()` / `drag_resize_window()` directly inside a Slint `TouchArea`'s `pointer-event(down)` handler. Because `TouchArea` grabs mouse input on press (`InputEventResult::GrabMouse`) while the OS compositor (Wayland `xdg_toplevel.move`/`resize`, X11 `_NET_WM_MOVERESIZE`, Windows `WM_NCLBUTTONDOWN`) consumes the mouse release internally without ever delivering `MouseInput(Released)`, `i-slint-backend-winit`'s `CursorLeft` guard left the drag/resize `TouchArea` permanently holding Slint's mouse grab — causing every subsequent click anywhere in the entire window to re-trigger `drag_window()` / `drag_resize_window()` instead of clicking buttons, menus, or window controls.
+  - Replaced all manual TitleBar / Brand / Focus Mode drag `TouchArea`s with Slint 1.19's native **`WindowMoveArea`** (threshold-gated compositor move that cleanly cancels child grabs without grabbing the mouse and restores native double-click-to-maximize).
+  - Replaced all 8 manual frameless resize border `TouchArea` strips with Slint 1.19's native **`Window.resize-border-width`** (`Theme.is-maximized ? 0px : 6px`), which handles directional cursors and `drag_resize_window` directly inside `winitwindowadapter` before dispatching any pointer press into the Slint item tree.
+- **Overlay Scrim Input Hardening (`app.slint`, `overlays.slint`):**
+  - Gated closing fade scrim `TouchArea`s on `CommandPaletteOverlay`, `ModalOverlay`, and the narrow-screen floating Inspector drawer with explicit `enabled:` bindings so clicks pass through immediately during close animations.
+- **Automated Regression Coverage (`crates/aether-app/src/main.rs`):**
+  - Added headless Slint UI regression test `frameless_window_drag_and_edge_clicks_never_wedge_input` verifying TitleBar spacer, Brand logo, Focus Mode header drags (explicitly omitting `PointerReleased` to replicate Wayland/X11/Win32 compositor grabs), double-click maximize, and 6 px border presses never block subsequent clicks.
+
 ## [3.0.1] — 2026-12-25
 
 ### New "Prism Monogram" Optical Liquid-Glass Brand Identity & Icon Suite

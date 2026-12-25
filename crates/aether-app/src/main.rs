@@ -815,4 +815,152 @@ mod tests {
         assert!(!text.contains("supersecret"), "secrets must be redacted from crash.log");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn frameless_window_drag_and_edge_clicks_never_wedge_input() {
+        use slint::platform::software_renderer::{
+            MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+        };
+        use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent as SlintEvent};
+        use slint::{LogicalPosition, PhysicalSize};
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct HeadlessTestPlatform {
+            window: Rc<MinimalSoftwareWindow>,
+        }
+        impl Platform for HeadlessTestPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.window.clone())
+            }
+        }
+
+        let sw = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(HeadlessTestPlatform { window: sw.clone() }))
+            .expect("set_platform must succeed once in aether-app tests");
+
+        let app = AppWindow::new().expect("AppWindow must instantiate headlessly");
+        app.global::<Theme>().set_glow_intensity("none".into());
+        sw.set_size(PhysicalSize::new(1280, 820));
+        app.show().expect("headless show");
+        slint::platform::update_timers_and_animations();
+        let mut frame = vec![PremultipliedRgbaColor::default(); 1280 * 820];
+        sw.request_redraw();
+        sw.draw_if_needed(|r| {
+            r.render(&mut frame, 1280);
+        });
+
+        let theme_clicks = Rc::new(Cell::new(0u32));
+        let max_toggles = Rc::new(Cell::new(0u32));
+        let selected_view = Rc::new(RefCell::new(String::from("downloads")));
+
+        {
+            let c = Rc::clone(&theme_clicks);
+            app.on_toggle_theme(move || c.set(c.get() + 1));
+        }
+        {
+            let c = Rc::clone(&max_toggles);
+            app.on_toggle_maximize(move || c.set(c.get() + 1));
+        }
+        {
+            let v = Rc::clone(&selected_view);
+            let weak = app.as_weak();
+            app.on_select_view(move |next| {
+                *v.borrow_mut() = next.to_string();
+                if let Some(w) = weak.upgrade() {
+                    w.set_active_view(next);
+                }
+            });
+        }
+
+        let click = |x: f32, y: f32| {
+            let p = LogicalPosition::new(x, y);
+            sw.dispatch_event(SlintEvent::PointerMoved { position: p });
+            sw.dispatch_event(SlintEvent::PointerPressed {
+                position: p,
+                button: PointerEventButton::Left,
+            });
+            sw.dispatch_event(SlintEvent::PointerReleased {
+                position: p,
+                button: PointerEventButton::Left,
+            });
+        };
+
+        // Drag past WindowMoveArea's threshold WITHOUT PointerReleased — replicating
+        // Wayland xdg_toplevel.move / X11 _NET_WM_MOVERESIZE / Win32 WM_NCLBUTTONDOWN,
+        // where the compositor consumes the release and never sends MouseInput(Released).
+        let drag_without_release = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            let p0 = LogicalPosition::new(x0, y0);
+            sw.dispatch_event(SlintEvent::PointerMoved { position: p0 });
+            sw.dispatch_event(SlintEvent::PointerPressed {
+                position: p0,
+                button: PointerEventButton::Left,
+            });
+            for step in 1..=8 {
+                let t = step as f32 / 8.0;
+                sw.dispatch_event(SlintEvent::PointerMoved {
+                    position: LogicalPosition::new(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t),
+                });
+            }
+        };
+
+        // 1. Plain single click on TitleBar spacer must not wedge subsequent clicks
+        click(640.0, 30.0);
+        click(1138.0, 32.0);
+        assert_eq!(theme_clicks.get(), 1, "Theme toggle must fire after TitleBar click");
+
+        // 2. Plain single click on Brand logo must not wedge subsequent clicks
+        click(60.0, 30.0);
+        click(1138.0, 32.0);
+        assert_eq!(theme_clicks.get(), 2, "Theme toggle must fire after Brand click");
+
+        // 3. TitleBar spacer drag without PointerReleased must NOT leave any TouchArea grabbing!
+        drag_without_release(640.0, 30.0, 700.0, 54.0);
+        click(1138.0, 32.0);
+        assert_eq!(
+            theme_clicks.get(),
+            3,
+            "Theme toggle must fire immediately after compositor-consumed TitleBar drag"
+        );
+
+        // 4. Brand logo drag without PointerReleased must NOT leave any TouchArea grabbing!
+        drag_without_release(60.0, 30.0, 120.0, 54.0);
+        click(44.0, 152.0);
+        assert_eq!(
+            selected_view.borrow().as_str(),
+            "grabber",
+            "Sidebar navigation must fire immediately after compositor-consumed Brand drag"
+        );
+
+        // 5. Double-clicking TitleBar spacer must invoke toggle-maximize
+        click(640.0, 30.0);
+        click(640.0, 30.0);
+        assert_eq!(max_toggles.get(), 1, "Double-clicking TitleBar spacer must toggle maximize");
+
+        // 6. Clicking the 6px East border must not wedge input (handled natively by Window.resize-border-width)
+        sw.dispatch_event(SlintEvent::PointerMoved {
+            position: LogicalPosition::new(1278.0, 410.0),
+        });
+        sw.dispatch_event(SlintEvent::PointerPressed {
+            position: LogicalPosition::new(1278.0, 410.0),
+            button: PointerEventButton::Left,
+        });
+        click(1138.0, 32.0);
+        assert_eq!(theme_clicks.get(), 4, "Theme toggle must fire after border press");
+
+        // 7. Focus Mode header drag without PointerReleased must NOT wedge Focus Mode buttons!
+        app.set_focus_mode(true);
+        slint::platform::update_timers_and_animations();
+        sw.request_redraw();
+        sw.draw_if_needed(|r| {
+            r.render(&mut frame, 1280);
+        });
+        drag_without_release(640.0, 36.0, 700.0, 60.0);
+        // Click Focus Mode theme button (top-right before Exit & window controls)
+        click(1110.0, 36.0);
+        assert!(
+            !app.get_focus_mode() || theme_clicks.get() == 5,
+            "Focus Mode top controls must remain clickable after header drag"
+        );
+    }
 }

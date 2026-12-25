@@ -58,6 +58,7 @@ export component CommandPaletteOverlay inherits Rectangle {
 
     // Click scrim to close
     TouchArea {
+        enabled: root.open;
         clicked => { root.dismiss(); }
     }
 
@@ -339,7 +340,7 @@ component AutoFocusTextInput inherits GlassTextInput {
 // ═══════════════════════════════════════════════════════════════════════════
 export component ModalOverlay inherits Rectangle {
     in property <string> active-modal: "none"; // shortcuts|batch|capture|updater|engines|archive-password|about
-    in property <string> app-version: "3.0.1";
+    in property <string> app-version: "3.0.2";
 
     // 1. Shortcuts
     in property <[ShortcutRow]> shortcuts: [];
@@ -424,6 +425,7 @@ export component ModalOverlay inherits Rectangle {
     background: Theme.scrim-bg;
 
     TouchArea {
+        enabled: root.is-open;
         clicked => { root.dismiss(); }
     }
 
